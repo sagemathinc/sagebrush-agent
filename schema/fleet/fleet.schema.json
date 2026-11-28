@@ -1516,7 +1516,7 @@
           "items": {
             "$ref": "#/$defs/id"
           },
-          "maxItems": 64,
+          "maxItems": 135,
           "uniqueItems": true
         }
       }
@@ -1713,7 +1713,7 @@
           "items": {
             "$ref": "#/$defs/grant_agent"
           },
-          "maxItems": 64
+          "maxItems": 135
         },
         "tags": {
           "type": "array",

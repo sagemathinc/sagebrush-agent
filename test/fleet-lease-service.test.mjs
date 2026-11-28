@@ -170,20 +170,21 @@ test("the guards: a configured source limit out of range is a 500 and charges no
 test("the per-host lease budget scales with the host's granted agents; one agent's leases are bounded on their own", async () => {
   const w = await world();
   const withAgents = (n) => w.ctx({ grantedAgents: async () => n });
-  assert.equal(await leaseHostLimit(withAgents(4096), w.fleet, w.hostA), 120 + 4096);
+  assert.equal(await leaseHostLimit(withAgents(HOST_MAX_AGENTS), w.fleet, w.hostA), 120 + HOST_MAX_AGENTS);
   assert.equal(await leaseHostLimit(withAgents(10), w.fleet, w.hostA), 130);
   assert.equal(await leaseHostLimit(w.ctx(), w.fleet, w.hostA), LEASE_RATE_HOST.limit, "no count from the Worker: the full host's bound");
-  // a host granted 4,096 agents renewing each once every 2 minutes (2,048 a minute) stays under its budget
-  w.st.counts.set(`lease-host:${w.hostA}`, 2048);
-  let r = await w.send(w.request().bytes, withAgents(4096));
-  assert.notEqual(r.status, 429, "2,049th lease in the minute accepted for a 4,096-agent host");
+  // a host granted its full bound, renewing each agent once every 2 minutes, stays under its budget
+  const half = Math.ceil(HOST_MAX_AGENTS / 2);
+  w.st.counts.set(`lease-host:${w.hostA}`, half);
+  let r = await w.send(w.request().bytes, withAgents(HOST_MAX_AGENTS));
+  assert.notEqual(r.status, 429, "the next lease in the minute is accepted for a full host");
   // past its formula it's refused: a 10-agent host at 130
   w.st.counts.clear(); w.st.counts.set(`lease-host:${w.hostA}`, 130);
   r = await w.send(w.request().bytes, withAgents(10));
   assert.deepEqual([r.status, errorOf(r)], [429, "rate"]);
   // one agent: 6 a minute
   w.st.counts.clear(); w.st.counts.set(`lease-agent:${w.hostA}/${w.agent}`, LEASE_RATE_AGENT.limit);
-  r = await w.send(w.request().bytes, withAgents(4096));
+  r = await w.send(w.request().bytes, withAgents(HOST_MAX_AGENTS));
   assert.deepEqual([r.status, errorOf(r)], [429, "rate"]);
 });
 

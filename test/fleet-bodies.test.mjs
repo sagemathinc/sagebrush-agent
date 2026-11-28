@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 import { compile, FleetError, newId, keyFromSeed, sha256b64, FREEZE } from "../lib/fleet/index.mjs";
+import { GRANT_AGENTS_MAX } from "../lib/fleet/core/agent-bounds.mjs";
 
 const read = (f) => JSON.parse(readFileSync(new URL(`../schema/fleet/${f}`, import.meta.url), "utf8"));
 const doc = read("fleet.schema.json");
@@ -55,7 +56,7 @@ test("fleet bodies: an extra field, a missing one, a wrong id, a non-canonical v
     { ...s, extra: 1 }, (({ cert, ...r }) => r)(s), { ...s, host: "X".repeat(26) }, { ...s, gen: 0 }, { ...s, cert: h.slice(0, 42) + "B" },
     { ...s, aud: "https://evil.example" }, { ...s, agents: [{ ...a0, config: { shell: "full" } }] }, { ...s, agents: [{ ...a0, config_schema: 2 }] },
     { ...s, agents: [{ ...a0, name: "own" }] }, { ...s, agents: [{ ...a0, tags: [tag, tag] }] }, { ...s, agents: [{ ...a0, workspace: [] }] },
-    { ...s, agents: [{ ...a0, broker: ["root"] }] }, { ...s, agents: Array(65).fill(a0) }, { ...s, no_expiry_ack: false },
+    { ...s, agents: [{ ...a0, broker: ["root"] }] }, { ...s, agents: Array(GRANT_AGENTS_MAX + 1).fill(a0) }, { ...s, no_expiry_ack: false },
     { ...s, offline: { revocation_check_s: 0, horizon_s: 3600 } },
   ]) assert.ok(refused(g, x), JSON.stringify(x).slice(0, 120));
   assert.equal(g({ ...s, not_after_ms: null, no_expiry_ack: true }), true, "no expiry, acknowledged");

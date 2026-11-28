@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, newId, sha256b64 } from "../lib/fleet/index.mjs";
 import { Supervisor } from "../lib/fleet/host/executor.mjs";
+import { MAX_CARRIED } from "../lib/fleet/host/grant.mjs";
 import { raiseFence } from "../lib/fleet/host/fence.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { planGrant, parseStep } from "../lib/fleet/host/plan.mjs";
@@ -1468,6 +1469,19 @@ for (const listed of [true, false]) {
     await s.close();
   });
 }
+
+test("Z02: a plan never carries more than MAX_CARRIED prove steps: past it the grant is refused in_progress and nothing is accepted", async () => {
+  const s = await setup();
+  const ids = Array.from({ length: MAX_CARRIED + 1 }, () => newId()).sort();
+  const real = s.store.grants.pendingProofs.bind(s.store.grants);
+  s.store.grants.pendingProofs = () => ids; // (the carry's count, not the proofs themselves, is what's checked)
+  const r = await s.sup.submit({ kind: "grant", bytes: grant(1, [entry(A)]) });
+  assert.deepEqual([r.status, r.reason, r.carried], ["refused", "in_progress", MAX_CARRIED + 1]);
+  assert.equal(s.store.grants.highwater.gen, 0, "nothing accepted");
+  s.store.grants.pendingProofs = real;
+  assert.equal((await s.sup.submit({ kind: "grant", bytes: grant(1, [entry(A)]) })).status, "applied", "at no carry it applies");
+  await s.close();
+});
 
 test("plan: prove steps parse; the planner itself never makes one", () => {
   assert.deepEqual(parseStep(`prove:${A}`), { kind: "prove", agent: A });

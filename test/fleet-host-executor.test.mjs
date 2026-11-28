@@ -1483,6 +1483,36 @@ test("Z02: a plan never carries more than MAX_CARRIED prove steps: past it the g
   await s.close();
 });
 
+test("Z02: a supersession whose carry (pending proofs plus the held plan's unfinished agents) passes MAX_CARRIED is refused, naming the way out", async () => {
+  const fx = fakeFx();
+  let g1valid = true;
+  fx.start = async (id) => { fx.u(id).active = true; throw new FleetError("unit_failed", "exited"); };
+  const sysStop = fx.sys.stop, sysCount = fx.sys.procCount;
+  fx.sys.stop = () => { throw new Error("EIO"); };
+  fx.sys.procCount = () => 1;
+  const v = (b) => { const r = verify(b); if (r.body.gen === 1 && !g1valid) throw new FleetError("grant_expired", "expired"); return r; };
+  const s = await setup({ fx });
+  s.sup.verify = v;
+  // grant 1 is held, unfinished, with A and B still to finish
+  assert.notEqual((await s.sup.submit({ kind: "grant", bytes: grant(1, [entry(A), entry(B)]) })).status, "applied");
+  const steps = s.store.grants.steps();
+  const real = s.store.grants.pendingProofs.bind(s.store.grants);
+  const held = real();
+  // other agents' pending proofs bring the carry to one past the bound once A and B are added by the supersession
+  const others = Array.from({ length: MAX_CARRIED - 1 - held.filter((x) => x !== A && x !== B).length }, () => newId());
+  s.store.grants.pendingProofs = () => [...new Set([...real(), ...others])].sort();
+  g1valid = false; // grant 1 expires: grant 2 would supersede the held application
+  const r = await s.sup.submit({ kind: "grant", bytes: grant(2, [entry(C)]) });
+  assert.deepEqual([r.status, r.reason, r.carried, r.max], ["refused", "in_progress", MAX_CARRIED + 1, MAX_CARRIED]);
+  assert.ok(r.unfinished >= 2 && r.pending_proof + r.unfinished >= r.carried, JSON.stringify({ ...r, next: undefined }));
+  assert.match(r.next, /prove the pending agents down/);
+  assert.equal(s.store.grants.highwater.gen, 1, "grant 2 isn't accepted");
+  assert.deepEqual(s.store.grants.steps(), steps, "the held plan is unchanged");
+  s.store.grants.pendingProofs = real;
+  fx.sys.stop = sysStop; fx.sys.procCount = sysCount;
+  await s.close();
+});
+
 test("plan: prove steps parse; the planner itself never makes one", () => {
   assert.deepEqual(parseStep(`prove:${A}`), { kind: "prove", agent: A });
   const p = planGrant({ agents: [entry(A)] }, { agents: [entry(B)] }, { agent: (id) => (id === A ? { state: "running", start_failed: null } : null) });

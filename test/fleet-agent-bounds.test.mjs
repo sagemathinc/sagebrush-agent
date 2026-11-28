@@ -7,6 +7,7 @@ import { readFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { test as hostTest } from "./host-linux-only.mjs";
 import { FleetError, keyFromSeed, newId, seal, sha256b64 } from "../lib/fleet/index.mjs";
 import { canonText, SIGNED_MAX } from "../lib/fleet/core/canonical.mjs";
 import { GRANT_AGENT_MIN_BYTES, GRANT_AGENTS_MAX, GRANT_SIGNED_EMPTY_MIN_BYTES, HOST_MAX_AGENTS } from "../lib/fleet/core/agent-bounds.mjs";
@@ -131,7 +132,7 @@ const registryOf = (n, tag) => ({
   agents: Object.fromEntries(Array.from({ length: n }, (_, i) => [newId(), { uid: UID_RANGE[0] + i, state: "running", life: 0, gen: 1, tags: [tag], start_failed: null }])),
 });
 
-test("the registry enforces its bound: 10,000 agents load; a 10,001st is refused uid_exhausted, and no file can hold more", async () => {
+hostTest("the registry enforces its bound: 10,000 agents load; a 10,001st is refused uid_exhausted, and no file can hold more", async () => {
   assert.equal(REGISTRY_MAX_AGENTS, UID_RANGE[1] - UID_RANGE[0] + 1);
   assert.equal(REGISTRY_MAX_AGENTS, 10_000);
   const tag = newId();

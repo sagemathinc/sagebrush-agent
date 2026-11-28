@@ -143,6 +143,30 @@ test("601 bad-signature requests from one source: the 601st is refused rate, and
   assert.equal(lookups, before, "refused before the host lookup");
 });
 
+test("a clock-skew refusal is charged to the source (it comes before the signature is checked): the bound's N+1th skewed request is refused rate", async () => {
+  const w = await world();
+  const c = () => w.ctx({ peek: async (k, limit) => (w.st.counts.get(k) ?? 0) < limit });
+  w.st.counts.set("lease-src:198.51.100.7", SOURCE_FAIL_LIMIT - 1);
+  let r = await w.send(w.request(w.hostA, { at_ms: w.st.now + 3_600_000 }).bytes, c());
+  assert.equal(errorOf(r), "clock_skew");
+  assert.equal(w.st.counts.get("lease-src:198.51.100.7"), SOURCE_FAIL_LIMIT, "the skewed request was charged");
+  r = await w.send(w.request(w.hostA, { at_ms: w.st.now + 3_600_000 }).bytes, c());
+  assert.deepEqual([r.status, errorOf(r)], [429, "rate"]);
+});
+
+test("the guards: a configured source limit out of range is a 500 and charges nothing; the agent count is capped, and an invalid one falls back to the cap", async () => {
+  const w = await world();
+  for (const v of [0, 59, 60_001, 1.5, "600"]) {
+    const r = await w.send(w.request().bytes, w.ctx({ peek: async () => true, sourceFailLimit: v }));
+    assert.equal(r.status, 500, `sourceFailLimit ${v}`);
+  }
+  assert.equal(w.st.counts.get("lease-src:198.51.100.7") ?? 0, 0, "nothing charged");
+  assert.notEqual((await w.send(w.request().bytes, w.ctx({ peek: async () => true, sourceFailLimit: 60 }))).status, 500, "60 is in range");
+  const withAgents = (n) => w.ctx({ grantedAgents: async () => n });
+  assert.equal(await leaseHostLimit(withAgents(99_999), w.fleet, w.hostA), 120 + HOST_MAX_AGENTS, "capped at the host bound");
+  for (const bad of [NaN, -1, 1.5, "10", null]) assert.equal(await leaseHostLimit(withAgents(bad), w.fleet, w.hostA), LEASE_RATE_HOST.limit, `invalid count ${bad}`);
+});
+
 test("the per-host lease budget scales with the host's granted agents; one agent's leases are bounded on their own", async () => {
   const w = await world();
   const withAgents = (n) => w.ctx({ grantedAgents: async () => n });

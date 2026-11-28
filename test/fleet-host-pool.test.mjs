@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
-import { MAX_CAPACITY, MAX_LABEL, MAX_SUBSCRIPTIONS, POOL_CAP, checkBindings, checkPool } from "../lib/fleet/host/pool.mjs";
+import { MAX_CAPACITY, MAX_LABEL, MAX_POOL_BYTES, MAX_SUBSCRIPTIONS, POOL_CAP, checkBindings, checkPool } from "../lib/fleet/host/pool.mjs";
+import { HOST_MAX_AGENTS } from "../lib/fleet/core/agent-bounds.mjs";
 
 const refused = (fn, code = "bad_form") => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-pool-")), "state");
@@ -139,6 +140,19 @@ test("the pool cap: an agent in POOL_CAP entries is accepted, in POOL_CAP + 1 re
   // Other agents don't count against A's cap.
   assert.equal(checkPool(doc(1, [...many(POOL_CAP, [A]), ...many(MAX_SUBSCRIPTIONS - POOL_CAP, [B])])), true);
   refused(() => checkPool(doc(1, many(MAX_SUBSCRIPTIONS + 1, []))));
+});
+
+test("hundreds of agents (Codex Y10 F3): 17 subscriptions and 9 per agent, refused before, are accepted; the document's size is the bound", () => {
+  const many = (n, use) => Array.from({ length: n }, () => entry(use));
+  assert.equal(checkPool(doc(1, many(17, [A]))), true, "17 subscriptions, all naming one agent");
+  assert.ok(MAX_SUBSCRIPTIONS >= 1024 && POOL_CAP === MAX_SUBSCRIPTIONS);
+  // an entry naming more agents than a host can have is refused, and so is a document past MAX_POOL_BYTES
+  const ids = (n) => Array.from({ length: n }, () => newId());
+  refused(() => checkPool(doc(1, [entry(ids(HOST_MAX_AGENTS + 1))])));
+  assert.equal(checkPool(doc(1, [entry(ids(HOST_MAX_AGENTS))])), true, "one subscription for every agent a host can have");
+  const big = many(MAX_SUBSCRIPTIONS, ids(160)); // 1,024 entries x 160 ids x ~29 bytes: past 4 MiB
+  assert.ok(Buffer.byteLength(JSON.stringify(doc(1, big)), "utf8") > MAX_POOL_BYTES);
+  refused(() => checkPool(doc(1, big)));
 });
 
 test("anything but the exact closed shape is refused", () => {

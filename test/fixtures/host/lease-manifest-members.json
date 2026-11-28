@@ -33,6 +33,7 @@
   "launcher/src/turn.rs",
   "launcher/src/turn_exec.rs",
   "lib/fleet/bytes.mjs",
+  "lib/fleet/core/agent-bounds.mjs",
   "lib/fleet/core/bytes.mjs",
   "lib/fleet/core/canon.mjs",
   "lib/fleet/core/canonical.mjs",

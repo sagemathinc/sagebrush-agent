@@ -1,6 +1,6 @@
 // Hundreds of agents on one host (William, Nov 28 2026: "hundreds of agents ... no tiny limits"): every per-agent bound
-// is the host's own agent bound, never a smaller private cap, and the pre-authentication source limits leave room for
-// many hosts behind one address.
+// is the host's own agent bound, never a smaller private cap. (The source and lease limits are tested in the services'
+// own files.)
 //   node --test test/fleet-host-scale.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -9,9 +9,6 @@ import { HOST_MAX_AGENTS } from "../lib/fleet/host/host-bounds.mjs";
 import { MAX_AGENTS as JOURNAL_MAX_AGENTS, newJournal } from "../lib/fleet/host/backup-journal.mjs";
 import { MAX_MEMBERS } from "../lib/fleet/host/restore-inputs.mjs";
 import { MAX_RESERVATIONS, parseReservations, reservedAmount } from "../lib/fleet/host/advisor.mjs";
-import { LEASE_RATE_HOST, LEASE_RATE_SOURCE } from "../lib/fleet/core/lease-service.mjs";
-import { CHAIN_RATE_HOST, CHAIN_RATE_SOURCE } from "../lib/fleet/core/chain-service.mjs";
-import { GRANT_RATE_HOST, GRANT_RATE_SOURCE } from "../lib/fleet/core/grant-service.mjs";
 
 const RUN = "20261128T200000Z-abcdefgh";
 const ids = (n) => Array.from({ length: n }, () => newId());
@@ -40,12 +37,4 @@ test("300 running turns on one profile: every reservation is kept and counted (n
   const full = {};
   for (let i = 0; i < HOST_MAX_AGENTS + 10; i++) full[i.toString(16).padStart(4, "0")] = { amount: 0.25, expires: now + 60_000 + i };
   assert.equal(Object.keys(parseReservations(full, now)).length, HOST_MAX_AGENTS);
-});
-
-test("source limits leave room for hundreds of hosts behind one address, far above each host's own limit", () => {
-  for (const [src, host] of [[LEASE_RATE_SOURCE, LEASE_RATE_HOST], [CHAIN_RATE_SOURCE, CHAIN_RATE_HOST], [GRANT_RATE_SOURCE, GRANT_RATE_HOST]]) {
-    assert.equal(src.windowMs, host.windowMs);
-    // 250 hosts at their own full per-host rate fit under one address's limit
-    assert.ok(src.limit >= 250 * host.limit, `source ${src.limit} >= 250 x host ${host.limit}`);
-  }
 });

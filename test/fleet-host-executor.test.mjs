@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, newId, sha256b64 } from "../lib/fleet/index.mjs";
-import { Supervisor } from "../lib/fleet/host/executor.mjs";
+import { EXECUTOR_LIMITS, Supervisor } from "../lib/fleet/host/executor.mjs";
 import { raiseFence } from "../lib/fleet/host/fence.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { planGrant, parseStep } from "../lib/fleet/host/plan.mjs";
@@ -2423,4 +2423,30 @@ test("backup-snapshot: the host's op only, with its seam; the real serveSnapshot
   const bad = await setup({ backupSnapshot: { serve: () => { throw new FleetError("limit", "too large"); } } });
   assert.deepEqual(await bad.sup.submit({ kind: "backup-snapshot", authority: "host" }), { status: "failed", reason: "limit" });
   await bad.close();
+});
+
+// ---- Codex Y10 F1: bounded admission (hundreds of agents)
+test("admission: the normal queue refuses past its bound with limit; an urgent job is never refused, and an identical one queued shares its result", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const s = await setup({ backupSnapshot: { serve: () => gate.then(() => ({ status: "idle" })) } });
+  try {
+    const first = s.sup.submit({ kind: "backup-snapshot", authority: "host" }); // (runs, and waits on the gate)
+    await new Promise((r) => setImmediate(r));
+    const queued = [];
+    for (let i = 0; i < EXECUTOR_LIMITS.normalMax; i++) queued.push(s.sup.submit({ kind: "backup-snapshot", authority: "host" }));
+    await rejects(s.sup.submit({ kind: "backup-snapshot", authority: "host" }), "limit");
+    assert.equal(s.sup.refusedFull, 1);
+    // urgent: two identical stop-alls while the queue is full: neither refused, the second shares the first's result
+    const u1 = s.sup.submit({ kind: "stop-all", authority: "local" });
+    const u2 = s.sup.submit({ kind: "stop-all", authority: "local" });
+    assert.equal(s.sup.coalesced, 1);
+    release();
+    const [r1, r2] = await Promise.all([u1, u2]);
+    assert.deepEqual(r1, r2);
+    await first; await Promise.all(queued);
+    // once it has run, an identical urgent job queues anew (it isn't coalesced with a finished one)
+    await s.sup.submit({ kind: "stop-all", authority: "local" });
+    assert.equal(s.sup.coalesced, 1);
+  } finally { s.close(); }
 });

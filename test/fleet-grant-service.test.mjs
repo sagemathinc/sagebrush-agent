@@ -401,3 +401,25 @@ test("row 13: missed generations: a pair applied at gen 2, a no-transfer gen 3: 
   assert.deepEqual(two.pairs.map((p) => [text(p.transfer), text(p.receipt)]), [[OK_PAIRS[0].transfer, OK_PAIRS[0].receipt]]);
   await verifyPair(two.pairs[0]);
 });
+
+test("the source bound counts only failed authentications: verified reads never charge it; forged ones do", async () => {
+  const w = world();
+  w.put(w.fleetA, w.hostA, 3, GRANT);
+  const peekCtx = () => w.ctx({ peek: async (k, limit) => (w.st.counts.get(k) ?? 0) < limit });
+  for (let i = 0; i < 200; i++) await w.send(w.sig(), peekCtx());
+  assert.equal(w.st.counts.get("grant-src:198.51.100.7") ?? 0, 0, "200 verified reads (refused later by the host's bucket or not) charged the source nothing");
+  await w.send(w.sig(w.hostA, { signer: w.keys?.[w.hostB] }), peekCtx());
+  if (w.keys) assert.equal(w.st.counts.get("grant-src:198.51.100.7"), 1, "a forged read charges the source");
+});
+
+test("a clock-skew refusal is charged to the source (before the signature is checked): the bound's N+1th skewed read is refused rate", async () => {
+  const w = world();
+  w.put(w.fleetA, w.hostA, 3, GRANT);
+  const c = () => w.ctx({ peek: async (k, limit) => (w.st.counts.get(k) ?? 0) < limit });
+  w.st.counts.set("grant-src:198.51.100.7", 599);
+  let r = await w.send(w.sig(w.hostA, { ts: w.st.now + 3_600_000 }), c());
+  assert.equal(JSON.parse(text(r.body)).error, "clock_skew");
+  assert.equal(w.st.counts.get("grant-src:198.51.100.7"), 600, "the skewed read was charged");
+  r = await w.send(w.sig(w.hostA, { ts: w.st.now + 3_600_000 }), c());
+  assert.equal(r.status, 429);
+});

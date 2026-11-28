@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  appendTurnCostSamples, appendUsageHistory, availableAt, clearLimited, memberOf, parseRateLimitSnapshot, parseReservations,
+  MAX_RESERVATIONS, appendTurnCostSamples, appendUsageHistory, availableAt, clearLimited, memberOf, parseRateLimitSnapshot, parseReservations,
   parseTurnCostSamples, parseUsageHistory, pick, pickForTurn, rateLimitSnapshot, reservedAmount, scoreOf, turnCostEstimate, windowsOf,
 } from "../lib/fleet/host/advisor.mjs";
 
@@ -159,16 +159,16 @@ test("the score: the five-hour factor, the 1-hour floor, an unknown weekly reset
   close(scoreOf(unknown, now), 1 / 168, 1e-12);
 });
 
-test("reservations: exactly 600000 ms; at most 100, the newest kept; one expiring at now is gone", () => {
+test("reservations: exactly 600000 ms; at most MAX_RESERVATIONS (the host's agent bound), the newest kept; one expiring at now is gone", () => {
   const { updates } = pickForTurn({ p: {} }, { turn: "ab" }, now);
   assert.deepEqual(updates.find((u) => u.key === "reservations").value, { ab: { amount: 0.02, expires: now + 600_000 } });
   const r = parseReservations({ aa: { amount: 0.02, expires: now + 600_000 } }, now + 599_999);
   assert.deepEqual(Object.keys(r), ["aa"]);
   assert.deepEqual(parseReservations({ aa: { amount: 0.02, expires: now + 600_000 } }, now + 600_000), {});
-  const many = Object.fromEntries(Array.from({ length: 101 }, (_, i) => [i.toString(16).padStart(2, "0"), { amount: 0.001, expires: now + 1000 + i }]));
+  const many = Object.fromEntries(Array.from({ length: MAX_RESERVATIONS + 1 }, (_, i) => [i.toString(16).padStart(4, "0"), { amount: 0.001, expires: now + 1000 + i }]));
   const kept = parseReservations(many, now);
-  assert.equal(Object.keys(kept).length, 100);
-  assert.ok(!Object.hasOwn(kept, "00") && Object.hasOwn(kept, (100).toString(16)), "the newest 100 kept");
+  assert.equal(Object.keys(kept).length, MAX_RESERVATIONS);
+  assert.ok(!Object.hasOwn(kept, "0000") && Object.hasOwn(kept, MAX_RESERVATIONS.toString(16).padStart(4, "0")), "the newest MAX_RESERVATIONS kept");
 });
 
 test("turn cost: exactly 0.02 and 0.1 at 4 samples, the mean at 5; the clamps 0.005 and 0.5; heavy never below typical", () => {

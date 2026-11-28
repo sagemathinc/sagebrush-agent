@@ -8,8 +8,10 @@ import { test } from "node:test";
 import { FleetError, b64, enc, newId, keyFromSeed, seal, sha256b64, signedBytes, hostFingerprint, applyChainEntry as apply } from "../lib/fleet/index.mjs";
 import { verifyExecutionLease } from "../lib/fleet/verify.mjs";
 import {
-  LEASE_BODY_MAX, LEASE_GATE_MARGIN_MS, LEASE_RATE_HOST, LEASE_RATE_SOURCE, LEASE_ROUTE, LEASE_SKEW_MS, LEASE_TTL_MS, firstLeaseGateOpen, handleLease, nextExpiry,
+  LEASE_BODY_MAX, LEASE_GATE_MARGIN_MS, LEASE_RATE_AGENT, LEASE_RATE_HOST, LEASE_RATE_SOURCE, leaseHostLimit, LEASE_ROUTE, LEASE_SKEW_MS, LEASE_TTL_MS, firstLeaseGateOpen, handleLease, nextExpiry,
 } from "../lib/fleet/core/lease-service.mjs";
+import { HOST_MAX_AGENTS } from "../lib/fleet/core/agent-bounds.mjs";
+import { SOURCE_FAIL_LIMIT } from "../lib/fleet/core/source-rate.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const NOW = 1_800_000_000_000;
@@ -114,6 +116,75 @@ test("transport: another route, method or scheme, and a body over 4 KiB, each re
   const big = await w.send(new Uint8Array(LEASE_BODY_MAX + 1), w.ctx());
   assert.deepEqual([big.status, errorOf(big)], [413, "limit"]);
   assert.equal(w.st.counts.size + w.st.nonces.size + w.st.records.size + w.st.issues, 0, "no bucket, nonce, record or decision");
+});
+
+test("the source bound counts only failed authentications: verified requests never charge it (many hosts behind one address)", async () => {
+  const w = await world();
+  // a Worker with peek: the source bucket is read before any work and charged only on a failure before or at authentication
+  const peekCtx = () => w.ctx({ peek: async (k, limit) => (w.st.counts.get(k) ?? 0) < limit, grantedAgents: async () => HOST_MAX_AGENTS });
+  for (let i = 0; i < 1000; i++) await w.send(w.request().bytes, peekCtx());
+  assert.equal(w.st.counts.get("lease-src:198.51.100.7") ?? 0, 0, "1,000 verified requests, refused later or not, charged the source nothing");
+  // (the agent's own bucket refused most of them after authentication: that's the host's budget, never the source's)
+  assert.ok((w.st.counts.get(`lease-agent:${w.hostA}/${w.agent}`) ?? 0) >= LEASE_RATE_AGENT.limit);
+});
+
+test("601 bad-signature requests from one source: the 601st is refused rate, and none past the bound reaches the host lookup", async () => {
+  const w = await world();
+  let lookups = 0;
+  const c = () => w.ctx({ peek: async (k, limit) => (w.st.counts.get(k) ?? 0) < limit, host: async (h) => { lookups++; return w.st.hosts.get(h) ?? null; } });
+  const FORGED = keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => (i * 37 + 11) & 255)); // a key no host holds
+  const forged = () => w.request(w.hostA, {}, FORGED).bytes;
+  let last = null;
+  for (let i = 0; i < SOURCE_FAIL_LIMIT; i++) { last = await w.send(forged(), c()); assert.notEqual(last.status, 429, `request ${i + 1} is within the bound`); }
+  assert.equal(w.st.counts.get("lease-src:198.51.100.7"), SOURCE_FAIL_LIMIT);
+  const before = lookups;
+  last = await w.send(forged(), c());
+  assert.deepEqual([last.status, errorOf(last)], [429, "rate"]);
+  assert.equal(lookups, before, "refused before the host lookup");
+});
+
+test("a clock-skew refusal is charged to the source (it comes before the signature is checked): the bound's N+1th skewed request is refused rate", async () => {
+  const w = await world();
+  const c = () => w.ctx({ peek: async (k, limit) => (w.st.counts.get(k) ?? 0) < limit });
+  w.st.counts.set("lease-src:198.51.100.7", SOURCE_FAIL_LIMIT - 1);
+  let r = await w.send(w.request(w.hostA, { at_ms: w.st.now + 3_600_000 }).bytes, c());
+  assert.equal(errorOf(r), "clock_skew");
+  assert.equal(w.st.counts.get("lease-src:198.51.100.7"), SOURCE_FAIL_LIMIT, "the skewed request was charged");
+  r = await w.send(w.request(w.hostA, { at_ms: w.st.now + 3_600_000 }).bytes, c());
+  assert.deepEqual([r.status, errorOf(r)], [429, "rate"]);
+});
+
+test("the guards: a configured source limit out of range is a 500 and charges nothing; the agent count is capped, and an invalid one falls back to the cap", async () => {
+  const w = await world();
+  for (const v of [0, 59, 60_001, 1.5, "600"]) {
+    const r = await w.send(w.request().bytes, w.ctx({ peek: async () => true, sourceFailLimit: v }));
+    assert.equal(r.status, 500, `sourceFailLimit ${v}`);
+  }
+  assert.equal(w.st.counts.get("lease-src:198.51.100.7") ?? 0, 0, "nothing charged");
+  assert.notEqual((await w.send(w.request().bytes, w.ctx({ peek: async () => true, sourceFailLimit: 60 }))).status, 500, "60 is in range");
+  const withAgents = (n) => w.ctx({ grantedAgents: async () => n });
+  assert.equal(await leaseHostLimit(withAgents(99_999), w.fleet, w.hostA), 120 + HOST_MAX_AGENTS, "capped at the host bound");
+  for (const bad of [NaN, -1, 1.5, "10", null]) assert.equal(await leaseHostLimit(withAgents(bad), w.fleet, w.hostA), LEASE_RATE_HOST.limit, `invalid count ${bad}`);
+});
+
+test("the per-host lease budget scales with the host's granted agents; one agent's leases are bounded on their own", async () => {
+  const w = await world();
+  const withAgents = (n) => w.ctx({ grantedAgents: async () => n });
+  assert.equal(await leaseHostLimit(withAgents(4096), w.fleet, w.hostA), 120 + 4096);
+  assert.equal(await leaseHostLimit(withAgents(10), w.fleet, w.hostA), 130);
+  assert.equal(await leaseHostLimit(w.ctx(), w.fleet, w.hostA), LEASE_RATE_HOST.limit, "no count from the Worker: the full host's bound");
+  // a host granted 4,096 agents renewing each once every 2 minutes (2,048 a minute) stays under its budget
+  w.st.counts.set(`lease-host:${w.hostA}`, 2048);
+  let r = await w.send(w.request().bytes, withAgents(4096));
+  assert.notEqual(r.status, 429, "2,049th lease in the minute accepted for a 4,096-agent host");
+  // past its formula it's refused: a 10-agent host at 130
+  w.st.counts.clear(); w.st.counts.set(`lease-host:${w.hostA}`, 130);
+  r = await w.send(w.request().bytes, withAgents(10));
+  assert.deepEqual([r.status, errorOf(r)], [429, "rate"]);
+  // one agent: 6 a minute
+  w.st.counts.clear(); w.st.counts.set(`lease-agent:${w.hostA}/${w.agent}`, LEASE_RATE_AGENT.limit);
+  r = await w.send(w.request().bytes, withAgents(4096));
+  assert.deepEqual([r.status, errorOf(r)], [429, "rate"]);
 });
 
 test("rate limits: per source before authentication, per host after it; over either is 429 and writes nothing else", async () => {

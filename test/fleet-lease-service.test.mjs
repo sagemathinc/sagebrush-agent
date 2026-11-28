@@ -116,6 +116,13 @@ test("transport: another route, method or scheme, and a body over 4 KiB, each re
   assert.equal(w.st.counts.size + w.st.nonces.size + w.st.records.size + w.st.issues, 0, "no bucket, nonce, record or decision");
 });
 
+test("one source at the old cap of 600 a minute is not refused: many hosts can share one address", async () => {
+  const w = await world();
+  w.st.counts.set("lease-src:198.51.100.7", 600);
+  const r = await w.send(w.request().bytes);
+  assert.notEqual(r.status, 429, "600 requests from one source are within its limit");
+});
+
 test("rate limits: per source before authentication, per host after it; over either is 429 and writes nothing else", async () => {
   const w = await world();
   w.st.counts.set("lease-src:198.51.100.7", LEASE_RATE_SOURCE.limit);

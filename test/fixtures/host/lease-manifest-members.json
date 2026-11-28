@@ -75,6 +75,7 @@
   "lib/fleet/host/executor.mjs",
   "lib/fleet/host/fence.mjs",
   "lib/fleet/host/grant.mjs",
+  "lib/fleet/host/host-bounds.mjs",
   "lib/fleet/host/host-main.mjs",
   "lib/fleet/host/host-preflight.mjs",
   "lib/fleet/host/host-records.mjs",

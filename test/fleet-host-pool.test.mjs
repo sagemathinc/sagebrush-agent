@@ -170,6 +170,20 @@ test("Codex's boundary: 1,025 subscriptions across 500 agents (about 139 KB, far
   assert.throws(() => checkBindings(tooBig), (e) => e instanceof FleetError && e.code === "bad_form", "past the bindings' byte budget");
 });
 
+test("bindings past their byte budget: a new subscription is refused limit before anything is written; the stored bindings still load", async () => {
+  const p = await open(fresh());
+  try {
+    const isAgent = () => true;
+    const many = (n) => Array.from({ length: n }, () => entry([]));
+    p.set(doc(1, many(40_000)), isAgent); // (about 3 MB of policy, 2.4 MB of bindings)
+    const before = p.bindingOf(p.get().subscriptions[0].sub);
+    assert.throws(() => p.set(doc(2, many(40_000)), isAgent), (e) => e instanceof FleetError && e.code === "limit", "the next 40,000 would pass 4 MiB of bindings");
+    assert.equal(p.get().gen, 1, "the policy didn't move");
+    p.reload();
+    assert.deepEqual(p.bindingOf(p.get().subscriptions[0].sub), before, "the bindings file still loads, unchanged");
+  } finally { p.close(); }
+});
+
 test("anything but the exact closed shape is refused", () => {
   const S = newId();
   const ok = () => doc(1, [entry([A, B], { sub: S }), entry([A], { harness: "pi", provider: "openai" })], { capacity: { [S]: { five_hour: 1000, seven_day: MAX_CAPACITY } } });

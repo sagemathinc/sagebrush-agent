@@ -11,7 +11,7 @@ import { FleetError, keyFromSeed, newId, seal, sha256b64 } from "../lib/fleet/in
 import { canonText, SIGNED_MAX } from "../lib/fleet/core/canonical.mjs";
 import { GRANT_AGENT_MIN_BYTES, GRANT_AGENTS_MAX, GRANT_SIGNED_EMPTY_MIN_BYTES, HOST_MAX_AGENTS } from "../lib/fleet/core/agent-bounds.mjs";
 import { REGISTRY_MAX_AGENTS } from "../lib/fleet/host/host-bounds.mjs";
-import { checkGrantState, MAX_CARRIED, MAX_PROOFS, MAX_STEPS, verifyGrant } from "../lib/fleet/host/grant.mjs";
+import { checkGrantState, MAX_CARRIED, MAX_CARRIED_UNREGISTERED, MAX_PROOFS, MAX_STEPS, verifyGrant } from "../lib/fleet/host/grant.mjs";
 import { planGrant } from "../lib/fleet/host/plan.mjs";
 import { checkRegistry, UID_RANGE } from "../lib/fleet/host/registry.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
@@ -108,17 +108,20 @@ test("MAX_STEPS: the planner's worst plan (every previous agent removed, every n
   const fresh = { agent: () => null };
   assert.equal(planGrant(null, next, fresh).steps.length, 3 * M + 3);
   assert.equal(planGrant(next, next, known, { all: true }).steps.length, 4 * M + 3);
+  assert.equal(MAX_CARRIED_UNREGISTERED, M, "a carry's unregistered ids: one grant's agents (the executor enforces it)");
+  assert.equal(MAX_CARRIED, REGISTRY_MAX_AGENTS + MAX_CARRIED_UNREGISTERED, "a carry: every registry agent, plus its unregistered ids");
   assert.equal(MAX_STEPS, MAX_CARRIED + 1 + 7 * M + 3, "the carried proofs and unexpire in front");
   const plan = (n) => ({ v: 2, gen: 1, digest: cert, hash: cert, phase: "applying", plan: Array.from({ length: n }, () => ({ step: "map", done: false })), ack: null, proof: {}, records: {} });
   assert.equal(checkGrantState(plan(MAX_STEPS)), true);
   assert.ok(refusedForm(() => checkGrantState(plan(MAX_STEPS + 1))));
 });
 
-test("pending proofs reach the registry's bound (past 4,096: a host-wide stop marks every registry agent); one more is refused", () => {
-  assert.equal(MAX_PROOFS, REGISTRY_MAX_AGENTS);
+test("pending proofs: every registry agent, plus the unregistered ids a plan can mark (its carried ones and the ones it adds); one more is refused", () => {
+  assert.equal(MAX_PROOFS, REGISTRY_MAX_AGENTS + MAX_CARRIED_UNREGISTERED + GRANT_AGENTS_MAX);
   const proofs = (n) => Object.fromEntries(Array.from({ length: n }, () => [newId(), "not_empty"]));
   const st = (n) => ({ ...applied([]), proof: proofs(n) });
   assert.equal(checkGrantState(st(4097)), true, "the old literal 4,096 refused this");
+  assert.equal(checkGrantState(st(REGISTRY_MAX_AGENTS + 1)), true, "a full registry's proofs plus a carried unregistered id's (Codex)");
   assert.equal(checkGrantState(st(MAX_PROOFS)), true);
   assert.ok(refusedForm(() => checkGrantState(st(MAX_PROOFS + 1))));
 });

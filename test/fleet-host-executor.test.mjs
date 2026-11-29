@@ -2521,6 +2521,7 @@ test("admission (SEC, #215): queued grants are bounded by their bytes, whatever 
     const first = s.sup.submit({ kind: "backup-snapshot", authority: "host" }); // (runs, and waits on the gate)
     await new Promise((r) => setImmediate(r));
     const big = (i) => Buffer.alloc(SIGNED_MAX, 97 + i); // (distinct buffers: nothing is shared between them)
+    assert.equal(EXECUTOR_LIMITS.normalBytes, 4 * SIGNED_MAX, "a few grants' worth: four at their most");
     const n = EXECUTOR_LIMITS.normalBytes / SIGNED_MAX;
     assert.ok(Number.isInteger(n) && n < EXECUTOR_LIMITS.normalMax, "the byte bound binds long before the count");
     const queued = Array.from({ length: n }, (_, i) => s.sup.submit({ kind: "grant", bytes: big(i) }).catch((e) => e));

@@ -885,6 +885,7 @@
     "b64_32": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
+      "maxLength": 43,
       "$comment": "32 bytes: 43 characters, zero pad bits. Keys and SHA-256 values."
     },
     "b64_64": {
@@ -1060,7 +1061,8 @@
             },
             "prev": {
               "type": "string",
-              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
             },
             "at_ms": {
               "$ref": "#/$defs/ms"
@@ -1104,7 +1106,8 @@
             },
             "prev": {
               "type": "string",
-              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
             },
             "at_ms": {
               "$ref": "#/$defs/ms"
@@ -1146,7 +1149,8 @@
             },
             "prev": {
               "type": "string",
-              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
             },
             "at_ms": {
               "$ref": "#/$defs/ms"
@@ -1195,7 +1199,8 @@
             },
             "prev": {
               "type": "string",
-              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
             },
             "at_ms": {
               "$ref": "#/$defs/ms"
@@ -1239,7 +1244,8 @@
             },
             "prev": {
               "type": "string",
-              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
             },
             "at_ms": {
               "$ref": "#/$defs/ms"
@@ -1280,7 +1286,8 @@
             },
             "prev": {
               "type": "string",
-              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
             },
             "at_ms": {
               "$ref": "#/$defs/ms"
@@ -1321,7 +1328,8 @@
             },
             "prev": {
               "type": "string",
-              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
             },
             "at_ms": {
               "$ref": "#/$defs/ms"
@@ -1362,7 +1370,8 @@
             },
             "prev": {
               "type": "string",
-              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$"
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
             },
             "at_ms": {
               "$ref": "#/$defs/ms"
@@ -1516,7 +1525,7 @@
           "items": {
             "$ref": "#/$defs/id"
           },
-          "maxItems": 135,
+          "maxItems": 2077,
           "uniqueItems": true
         }
       }
@@ -1713,7 +1722,7 @@
           "items": {
             "$ref": "#/$defs/grant_agent"
           },
-          "maxItems": 135
+          "maxItems": 2077
         },
         "tags": {
           "type": "array",

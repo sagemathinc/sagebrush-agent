@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { B64LEN, FleetError, bytesOfId, idOfBytes, isId, newId, unb64, utf8 } from "../lib/fleet/bytes.mjs";
-import { canonText, parseCanonical } from "../lib/fleet/index.mjs";
+import { SIGNED_MAX, canonText, parseCanonical } from "../lib/fleet/index.mjs";
 import { canonicalPoint, checkPublicKey, keyFromSeed, keyId, smallOrder, strictShape, verifyStrict } from "../lib/fleet/ed25519.mjs";
 import { open, seal, signedBytes, TYPES } from "../lib/fleet/envelope.mjs";
 import { nodeCrypto, nodeSync } from "../lib/fleet/node-crypto.mjs";
@@ -53,7 +53,7 @@ test("canonical bytes: canon's form; lone surrogates refused; received bytes mus
   assert.deepEqual(parseCanonical(ok), { a: 1, b: "x" });
   for (const t of ['{"b":"x","a":1}', '{"a":1, "b":"x"}', '{"a":1,"a":2}', '{"a":1,"\\u0061":2}', '{"a":1.0}', '{"a":1e0}', '{"a":-0}', '{"a":"\\u00e9"}', '{"a":"\\ud800"}'])
     assert.equal(code(() => parseCanonical(enc(t))), "bad_form", t);
-  assert.equal(code(() => parseCanonical(enc('{"a":"' + "x".repeat(70000) + '"}'))), "limit");
+  assert.equal(code(() => parseCanonical(enc('{"a":"' + "x".repeat(SIGNED_MAX) + '"}'))), "limit");
 });
 
 // ---- an independent oracle: Edwards25519 arithmetic in BigInt, used only by the tests

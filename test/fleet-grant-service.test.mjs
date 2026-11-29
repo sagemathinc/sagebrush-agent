@@ -301,7 +301,8 @@ function pairsOfSize(size, count = GRANT_PAIRS_MAX) {
 const ESCAPED_GRANT = canonText(['"'.repeat((SIGNED_MAX - 4) / 2)]);
 
 test("row 10: the bound, on synthetic transport rows: the formula, the maximal answer served, and the controls that would refuse it", async () => {
-  assert.equal(GRANT_READ_BYTES, 1_179_692);
+  assert.equal(GRANT_READ_BYTES, 26 + 16 + (2 * SIGNED_MAX + 2) + GRANT_RESULT_MAX);
+  assert.equal(GRANT_READ_BYTES, 3_048_620);
   assert.equal(enc(ESCAPED_GRANT).length, SIGNED_MAX);
   const maxPairs = pairsOfSize(GRANT_RESULT_MAX);
   assert.equal(enc(canonText(maxPairs, GRANT_RESULT_MAX * 2)).length, GRANT_RESULT_MAX);
@@ -314,12 +315,12 @@ test("row 10: the bound, on synthetic transport rows: the formula, the maximal a
   const r = await w.send(w.sig(w.hostA, { gen: G }));
   assert.equal(r.status, 200);
   assert.equal(r.body.length, formula(G, ESCAPED_GRANT, maxPairs));
-  assert.equal(r.body.length, 1_179_690);
+  assert.equal(r.body.length, GRANT_READ_BYTES - 2);
   assert.ok(r.body.length <= GRANT_READ_BYTES);
   const a = parseGrantRead(r.body, G);
   assert.equal(a.pairs.length, GRANT_PAIRS_MAX);
   // (the controls: a cap without the envelope, or without gen's digits, refuses this answer)
-  assert.ok(r.body.length > GRANT_RESULT_MAX + 2 * SIGNED_MAX, "the envelope-less cap (1,179,648) refuses it");
+  assert.ok(r.body.length > GRANT_RESULT_MAX + 2 * SIGNED_MAX, "the envelope-less cap (GRANT_RESULT_MAX + 2 * SIGNED_MAX) refuses it");
   assert.ok(r.body.length > GRANT_READ_BYTES - 16, "the cap without gen's digits refuses it");
   // (random rows: the formula, exactly)
   for (let i = 0; i < 40; i++) {

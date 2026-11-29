@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { test as hostTest } from "./host-linux-only.mjs";
 import { FleetError, keyFromSeed, newId, seal, sha256b64 } from "../lib/fleet/index.mjs";
 import { canonText, SIGNED_MAX } from "../lib/fleet/core/canonical.mjs";
+import { CHAIN_ENTRY_MAX } from "../lib/fleet/core/chain-service.mjs";
 import { GRANT_AGENT_MIN_BYTES, GRANT_AGENTS_MAX, GRANT_SIGNED_EMPTY_MIN_BYTES, HOST_MAX_AGENTS } from "../lib/fleet/core/agent-bounds.mjs";
 import { REGISTRY_MAX_AGENTS } from "../lib/fleet/host/host-bounds.mjs";
 import { checkGrantState, MAX_CARRIED, MAX_CARRIED_UNREGISTERED, MAX_PROOFS, MAX_STEPS, verifyGrant } from "../lib/fleet/host/grant.mjs";
@@ -68,7 +69,7 @@ test("the grant's minimum sizes are what the schemas allow, and the bound follow
   // n entries add n bytes each plus n - 1 commas
   assert.equal(sealed(many(2)).length, GRANT_SIGNED_EMPTY_MIN_BYTES + 2 * GRANT_AGENT_MIN_BYTES + 1);
   assert.equal(GRANT_AGENTS_MAX, Math.floor((SIGNED_MAX - GRANT_SIGNED_EMPTY_MIN_BYTES + 1) / (GRANT_AGENT_MIN_BYTES + 1)));
-  assert.equal(GRANT_AGENTS_MAX, 135);
+  assert.equal(GRANT_AGENTS_MAX, 2077);
   assert.equal(HOST_MAX_AGENTS, GRANT_AGENTS_MAX, "the host's bound is what one grant carries");
   // the schema's counts are the same bound: never tighter than the bytes
   assert.equal(F.$defs["host-grant"].properties.agents.maxItems, GRANT_AGENTS_MAX);
@@ -82,8 +83,9 @@ test("the bound is reached: a grant of exactly GRANT_AGENTS_MAX shortest agents 
   assert.throws(() => sealed(many(GRANT_AGENTS_MAX + 1)), (e) => e instanceof FleetError && e.code === "limit");
 });
 
-test("4,096 agents across hosts: 50 hosts of 81-82 each, and 31 hosts at the bound (30 full, one of 46), every grant verifies", () => {
-  for (const [label, sizes] of [["50 hosts", [...Array(46).fill(82), ...Array(4).fill(81)]], ["31 hosts", [...Array(30).fill(GRANT_AGENTS_MAX), 46]]]) {
+test("4,096 agents across hosts: 50 hosts of 81-82 each, 9 of about 500, and 2 at the bound (one full, one of the rest), every grant verifies", () => {
+  const atBound = [GRANT_AGENTS_MAX, 4096 - GRANT_AGENTS_MAX];
+  for (const [label, sizes] of [["50 hosts", [...Array(46).fill(82), ...Array(4).fill(81)]], ["9 hosts", [...Array(8).fill(500), 96]], ["2 hosts", atBound]]) {
     assert.equal(sizes.reduce((a, b) => a + b, 0), 4096, label);
     for (const n of new Set(sizes)) assert.equal(ok(sealed(many(n))), true, `${label}: a host of ${n}`);
   }
@@ -167,4 +169,39 @@ test("a tag's live members reach the registry's bound in restore-fill, the resto
   const o = ownersOf("tag", tag, reg);
   assert.equal(o.uids.length, REGISTRY_MAX_AGENTS, "every live member of a full registry");
   assert.deepEqual(o.uids, [...o.uids].sort((a, b) => a - b), "ascending, as the launcher requires");
+});
+
+// The most canonical bytes a value of schema `s` can have: every property of a closed object, arrays at maxItems,
+// strings at maxLength (1 byte a character when the whole pattern is ASCII literals, ASCII classes and quantifiers,
+// so it can match nothing else; otherwise 6, an escaped control character), integers at their widest. Infinity when
+// the schema leaves any of them unbounded.
+const asciiOnly = (pattern) => /^[\^$()|[\]A-Za-z0-9_{},?-]+$/.test(pattern) && !pattern.includes("[^");
+function maxBytes(s) {
+  if (s.$ref) return maxBytes(F.$defs[s.$ref.split("#/$defs/")[1]]);
+  if ("const" in s) return len(s.const);
+  if (s.enum) return Math.max(...s.enum.map(len));
+  if (s.oneOf) return Math.max(...s.oneOf.map(maxBytes));
+  switch (s.type) {
+    case "object": {
+      if (s.additionalProperties !== false) return Infinity;
+      const ks = Object.keys(s.properties ?? {});
+      return 2 + ks.reduce((n, k) => n + len(k) + 1 + maxBytes(s.properties[k]), 0) + Math.max(0, ks.length - 1);
+    }
+    case "array": return s.maxItems === undefined ? Infinity : 2 + s.maxItems * maxBytes(s.items) + Math.max(0, s.maxItems - 1);
+    case "string": return s.maxLength === undefined ? Infinity : 2 + s.maxLength * (s.pattern && asciiOnly(s.pattern) ? 1 : 6);
+    case "integer": return Math.max(String(s.maximum ?? 2 ** 53 - 1).length, s.minimum < 0 ? String(s.minimum).length : 0);
+    case "boolean": return 5;
+    case "null": return 4;
+  }
+  return Infinity;
+}
+
+test("CHAIN_ENTRY_MAX is the device-chain envelope's maximum from the schema (SEC C1): far under SIGNED_MAX", () => {
+  const body = maxBytes(F.$defs["device-chain"]);
+  assert.equal(body, 8656, "the body at its maximum");
+  // (the envelope: its longest signer kind for this type, a 26-character id, a 22-character key id, sig and sig2)
+  const envelope = len({ v: 1, type: "sb.device-chain.v1", signer: { kind: "recovery", id: "x".repeat(26), alg: "ed25519", key: "x".repeat(22) }, body: "", sig: "x".repeat(86), sig2: "x".repeat(86) }) - 2;
+  assert.equal(envelope, 344);
+  assert.equal(CHAIN_ENTRY_MAX, body + envelope);
+  assert.ok(CHAIN_ENTRY_MAX * 100 < SIGNED_MAX);
 });

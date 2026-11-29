@@ -11,7 +11,8 @@ import {
   CHAIN_NONCE_KEEP_MS, CHAIN_PAGE_BYTES, CHAIN_PAGE_ENTRIES, CHAIN_RATE_HOST, CHAIN_RATE_SOURCE, CHAIN_ROUTE, chainPageBody, chainTarget, handleChainRead, parseChainPage,
   parseChainTarget,
 } from "../lib/fleet/core/chain-service.mjs";
-import { SIGNED_MAX } from "../lib/fleet/core/canonical.mjs";
+import { CHAIN_ENTRY_MAX } from "../lib/fleet/core/chain-service.mjs";
+const M = CHAIN_ENTRY_MAX; // (a stored entry's most UTF-8 bytes: the device-chain envelope's maximum)
 import { LEASE_ROUTE, handleLease } from "../lib/fleet/core/lease-service.mjs";
 
 const AUD = "https://dev.sagebrush.space";
@@ -146,36 +147,39 @@ test("the encoded cap: escape-heavy and multibyte entries stop the page by UTF-8
   // (a control character is 6 bytes on the wire; é is 2 bytes and 1 UTF-16 unit; 𝄞 is 4 bytes and 2 units)
   const kinds = [["\u0001", 6], ["é", 2], ["𝄞", 4], ["a", 1]];
   for (const [ch, wire] of kinds) {
-    // (each entry at most SIGNED_MAX bytes and at most one page on the wire: a control character only for this
-    //  synthetic row, since a stored entry is canonical text with none, whose worst escape is 2 bytes a byte)
-    const one = ch.repeat(Math.floor(SIGNED_MAX / Math.max(enc(ch).length, wire)));
-    w.st.entries.set(w.fleetA, Array.from({ length: 8 }, () => one));
+    // (each entry at most M bytes, stored and on the wire: a control character only for this synthetic row, since a
+    //  stored entry is canonical text with none; 200 of them pass the page's bytes, so the page is cut)
+    const one = ch.repeat(Math.floor(M / Math.max(enc(ch).length, wire)));
+    w.st.entries.set(w.fleetA, Array.from({ length: 200 }, () => one));
     const r = await w.send(w.sig());
     assert.equal(r.status, 200, ch);
     assert.ok(r.body.length <= CHAIN_PAGE_BYTES, `${ch}: ${r.body.length} bytes`);
     const p = parseChainPage(r.body, -1);
     const per = one.length / ch.length * wire + 3; // (the entry's quotes and its comma)
-    assert.equal(p.entries.length, Math.min(8, Math.floor((CHAIN_PAGE_BYTES - 24) / per)), `${ch}: the page holds what fits`);
+    assert.equal(p.entries.length, Math.min(200, Math.floor((CHAIN_PAGE_BYTES - 24) / per)), `${ch}: the page holds what fits`);
+    assert.ok(p.entries.length < 200, `${ch}: the page was cut by its bytes`);
     // (one more entry would not have fitted)
-    if (p.entries.length < 8) assert.ok(r.body.length + per > CHAIN_PAGE_BYTES, ch);
+    assert.ok(r.body.length + per > CHAIN_PAGE_BYTES, ch);
   }
-  // (a page of exactly CHAIN_PAGE_BYTES is served whole; one byte more and its last entry waits for the next page)
-  const fixed = enc('{"entries":[],"head":16}').length;
-  // (16 entries of A bytes and a 17th taking the rest: 17 pairs of quotes and 16 commas; every entry under SIGNED_MAX)
-  const A = Math.floor((CHAIN_PAGE_BYTES - fixed - 50) / 20);
-  const sized = (extra) => {
-    const room = CHAIN_PAGE_BYTES - fixed - 17 * 2 - 16 - 16 * A + extra;
-    assert.ok(room >= 1 && room <= SIGNED_MAX && A <= SIGNED_MAX);
-    return [...Array.from({ length: 16 }, () => "a".repeat(A)), "b".repeat(room)];
-  };
+  // (a page of exactly CHAIN_PAGE_BYTES is served whole; one byte more and its last entry waits for the next page.
+  //  N entries of A bytes and an N+1th taking the rest: N+1 pairs of quotes and N commas, every entry at most M)
+  const A = M - 1000;
+  let N = 1, room = 0, fixed = 0;
+  for (;; N++) {
+    fixed = enc(`{"entries":[],"head":${N}}`).length;
+    room = CHAIN_PAGE_BYTES - fixed - (N + 1) * 2 - N - N * A;
+    if (room <= M - 1) break;
+  }
+  assert.ok(room >= 1 && N + 1 <= CHAIN_PAGE_ENTRIES);
+  const sized = (extra) => [...Array.from({ length: N }, () => "a".repeat(A)), "b".repeat(room + extra)];
   w.st.entries.set(w.fleetA, sized(0));
   let full = await w.send(w.sig());
-  assert.deepEqual([full.status, full.body.length, parseChainPage(full.body, -1).entries.length], [200, CHAIN_PAGE_BYTES, 17]);
+  assert.deepEqual([full.status, full.body.length, parseChainPage(full.body, -1).entries.length], [200, CHAIN_PAGE_BYTES, N + 1]);
   w.st.entries.set(w.fleetA, sized(1));
   full = await w.send(w.sig());
-  assert.deepEqual([full.status, parseChainPage(full.body, -1).entries.length, parseChainPage(full.body, -1).head], [200, 16, 16]);
+  assert.deepEqual([full.status, parseChainPage(full.body, -1).entries.length, parseChainPage(full.body, -1).head], [200, N, N]);
   // (a single maximal entry at canonical text's worst escape, a quote per byte, still makes a page)
-  w.st.entries.set(w.fleetA, ['"'.repeat(SIGNED_MAX)]);
+  w.st.entries.set(w.fleetA, ['"'.repeat(M)]);
   const r = await w.send(w.sig());
   assert.equal(r.status, 200);
   assert.equal(parseChainPage(r.body, -1).entries.length, 1);
@@ -183,20 +187,22 @@ test("the encoded cap: escape-heavy and multibyte entries stop the page by UTF-8
 
 test("the host's reader: exactly CHAIN_PAGE_BYTES accepted, one byte more refused; its form, head and entry bounds", () => {
   const page = (entries, head) => enc(JSON.stringify({ entries, head }));
-  // (15 ASCII entries of F bytes and a 16th making the page exactly the cap; every entry under SIGNED_MAX)
-  const F = Math.floor(CHAIN_PAGE_BYTES / 16) - 3;
-  const fill = Array.from({ length: 15 }, () => "a".repeat(F));
-  const used = page([...fill, ""], 15).length;
+  // (K ASCII entries of F bytes and a last one making the page exactly the cap; every entry at most M)
+  const F = M - 1000;
+  let K = 1;
+  while (CHAIN_PAGE_BYTES - page([...Array.from({ length: K }, () => "a".repeat(F)), ""], K).length > M - 1) K++;
+  const fill = Array.from({ length: K }, () => "a".repeat(F));
+  const used = page([...fill, ""], K).length;
   const exact = [...fill, "b".repeat(CHAIN_PAGE_BYTES - used)];
-  assert.equal(page(exact, 15).length, CHAIN_PAGE_BYTES);
-  assert.equal(parseChainPage(page(exact, 15), -1).entries.length, 16);
+  assert.equal(page(exact, K).length, CHAIN_PAGE_BYTES);
+  assert.equal(parseChainPage(page(exact, K), -1).entries.length, K + 1);
   const over = [...fill, "b".repeat(CHAIN_PAGE_BYTES - used + 1)];
-  assert.equal(page(over, 15).length, CHAIN_PAGE_BYTES + 1);
-  assert.throws(() => parseChainPage(page(over, 15), -1), { code: "limit" });
+  assert.equal(page(over, K).length, CHAIN_PAGE_BYTES + 1);
+  assert.throws(() => parseChainPage(page(over, K), -1), { code: "limit" });
   // (multibyte: the reader counts bytes, so a page of fewer characters than the cap can still be over it)
   const wide = [...fill, "é".repeat((CHAIN_PAGE_BYTES - used) / 2 + 1)];
-  assert.ok(JSON.stringify({ entries: wide, head: 15 }).length < CHAIN_PAGE_BYTES);
-  assert.throws(() => parseChainPage(page(wide, 15), -1), { code: "limit" });
+  assert.ok(JSON.stringify({ entries: wide, head: K }).length < CHAIN_PAGE_BYTES);
+  assert.throws(() => parseChainPage(page(wide, K), -1), { code: "limit" });
   const bad = [
     ["not canonical", enc('{"head":0, "entries":[]}')],
     ["another field", enc('{"entries":[],"head":-1,"x":1}')],
@@ -209,7 +215,7 @@ test("the host's reader: exactly CHAIN_PAGE_BYTES accepted, one byte more refuse
     ["empty below its head", page([], 5)],
   ];
   for (const [what, bytes] of bad) assert.throws(() => parseChainPage(bytes, -1), { code: "bad_form" }, what);
-  assert.throws(() => parseChainPage(page(["a".repeat(SIGNED_MAX + 1)], 0), -1), { code: "limit" }, "an entry over SIGNED_MAX");
+  assert.throws(() => parseChainPage(page(["a".repeat(M + 1)], 0), -1), { code: "limit" }, "an entry over CHAIN_ENTRY_MAX");
   // (a head at or below `after`, with no entries: caught up, or a shorter chain the host's pin judges)
   assert.deepEqual(parseChainPage(page([], 3), 3), { entries: [], head: 3, next: 3 });
   assert.deepEqual(parseChainPage(page([], 1), 3), { entries: [], head: 1, next: 3 });
@@ -421,18 +427,18 @@ test("the order: the audience and the window are checked on the one clock sample
   assert.equal(w.st.spends, spends, "a store fault spends no nonce");
 });
 
-test("a stored entry over SIGNED_MAX UTF-8 bytes is a store fault: 500 with nothing served, at the exact boundary", async () => {
+test("a stored entry over CHAIN_ENTRY_MAX UTF-8 bytes is a store fault: 500 with nothing served, at the exact boundary", async () => {
   const w = world();
   const cases = [
-    ["ASCII", "a".repeat(SIGNED_MAX), "a".repeat(SIGNED_MAX + 1)],
-    ["two-byte", "é".repeat(SIGNED_MAX / 2), "é".repeat(SIGNED_MAX / 2) + "a"],
-    ["four-byte", "𝄞".repeat(SIGNED_MAX / 4), "𝄞".repeat(SIGNED_MAX / 4) + "a"],
+    ["ASCII", "a".repeat(M), "a".repeat(M + 1)],
+    ["two-byte", "é".repeat((M - M % 2) / 2) + "a".repeat(M % 2), "é".repeat((M - M % 2) / 2) + "a".repeat(M % 2 + 1)],
+    ["four-byte", "𝄞".repeat((M - M % 4) / 4) + "a".repeat(M % 4), "𝄞".repeat((M - M % 4) / 4) + "a".repeat(M % 4 + 1)],
   ];
   for (const [what, fits, over] of cases) {
-    assert.deepEqual([enc(fits).length, enc(over).length], [SIGNED_MAX, SIGNED_MAX + 1], what);
+    assert.deepEqual([enc(fits).length, enc(over).length], [M, M + 1], what);
     w.st.entries.set(w.fleetA, [fits]);
     const r = await w.send(w.sig());
-    assert.equal(r.status, 200, `${what}: exactly SIGNED_MAX is served`);
+    assert.equal(r.status, 200, `${what}: exactly CHAIN_ENTRY_MAX is served`);
     assert.equal(text(parseChainPage(r.body, -1).entries[0]), fits);
     for (const entries of [[over], [fits, over]]) {
       w.st.entries.set(w.fleetA, entries);
@@ -505,7 +511,7 @@ test("chainPageBody is the route's own encoder: byte-identical to the handler's 
     assert.deepEqual(chainPageBody(page, after), r.body, `after ${after}`);
   }
   assert.throws(() => chainPageBody({ head: 5, entries: [{ seq: 0, bytes: "a" }, { seq: 2, bytes: "c" }] }, -1));
-  assert.throws(() => chainPageBody({ head: 0, entries: [{ seq: 0, bytes: "a".repeat(SIGNED_MAX + 1) }] }, -1));
+  assert.throws(() => chainPageBody({ head: 0, entries: [{ seq: 0, bytes: "a".repeat(M + 1) }] }, -1));
   assert.throws(() => chainPageBody({ head: 5, entries: [] }, -1));
 });
 

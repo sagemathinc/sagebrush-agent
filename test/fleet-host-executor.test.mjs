@@ -9,6 +9,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError, newId, sha256b64 } from "../lib/fleet/index.mjs";
 import { EXECUTOR_LIMITS, Supervisor } from "../lib/fleet/host/executor.mjs";
 import { MAX_CARRIED, MAX_CARRIED_UNREGISTERED } from "../lib/fleet/host/grant.mjs";
+import { SIGNED_MAX } from "../lib/fleet/core/canonical.mjs";
 import { raiseFence } from "../lib/fleet/host/fence.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { planGrant, parseStep } from "../lib/fleet/host/plan.mjs";
@@ -2509,5 +2510,32 @@ test("admission: the normal queue refuses past its bound with limit; an urgent j
     // once it has run, an identical urgent job queues anew (it isn't coalesced with a finished one)
     await s.sup.submit({ kind: "stop-all", authority: "local" });
     assert.equal(s.sup.coalesced, 1);
+  } finally { s.close(); }
+});
+
+test("admission (SEC, #215): queued grants are bounded by their bytes, whatever the count: distinct SIGNED_MAX grants fill normalBytes, the next is refused with limit, and a started one frees its share", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const s = await setup({ backupSnapshot: { serve: () => gate.then(() => ({ status: "idle" })) } });
+  try {
+    const first = s.sup.submit({ kind: "backup-snapshot", authority: "host" }); // (runs, and waits on the gate)
+    await new Promise((r) => setImmediate(r));
+    const big = (i) => Buffer.alloc(SIGNED_MAX, 97 + i); // (distinct buffers: nothing is shared between them)
+    const n = EXECUTOR_LIMITS.normalBytes / SIGNED_MAX;
+    assert.ok(Number.isInteger(n) && n < EXECUTOR_LIMITS.normalMax, "the byte bound binds long before the count");
+    const queued = Array.from({ length: n }, (_, i) => s.sup.submit({ kind: "grant", bytes: big(i) }).catch((e) => e));
+    // (refused at once, at admission: a deadline, so a missing bound fails here rather than waiting on the gate)
+    const over = await Promise.race([s.sup.submit({ kind: "grant", bytes: big(n) }).then(() => "admitted", (e) => e.code), new Promise((r) => setTimeout(() => r("admitted, still queued"), 2000))]);
+    assert.equal(over, "limit");
+    assert.equal(s.sup.refusedFull, 1);
+    // a small job still fits beside them (the count bound isn't reached), and an urgent one is never refused
+    const small = s.sup.submit({ kind: "backup-snapshot", authority: "host" });
+    const urgent = s.sup.submit({ kind: "stop-all", authority: "local" });
+    release();
+    await first; await urgent; await small; await Promise.all(queued);
+    // drained: the budget is whole again
+    const again = Array.from({ length: n }, (_, i) => s.sup.submit({ kind: "grant", bytes: big(i) }).catch((e) => e));
+    await Promise.all(again);
+    assert.equal(s.sup.refusedFull, 1, "nothing more was refused once the queue drained");
   } finally { s.close(); }
 });

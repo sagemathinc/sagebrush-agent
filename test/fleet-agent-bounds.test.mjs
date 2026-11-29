@@ -68,7 +68,7 @@ test("the grant's minimum sizes are what the schemas allow, and the bound follow
   // n entries add n bytes each plus n - 1 commas
   assert.equal(sealed(many(2)).length, GRANT_SIGNED_EMPTY_MIN_BYTES + 2 * GRANT_AGENT_MIN_BYTES + 1);
   assert.equal(GRANT_AGENTS_MAX, Math.floor((SIGNED_MAX - GRANT_SIGNED_EMPTY_MIN_BYTES + 1) / (GRANT_AGENT_MIN_BYTES + 1)));
-  assert.equal(GRANT_AGENTS_MAX, 135);
+  assert.equal(GRANT_AGENTS_MAX, 2077);
   assert.equal(HOST_MAX_AGENTS, GRANT_AGENTS_MAX, "the host's bound is what one grant carries");
   // the schema's counts are the same bound: never tighter than the bytes
   assert.equal(F.$defs["host-grant"].properties.agents.maxItems, GRANT_AGENTS_MAX);
@@ -82,8 +82,9 @@ test("the bound is reached: a grant of exactly GRANT_AGENTS_MAX shortest agents 
   assert.throws(() => sealed(many(GRANT_AGENTS_MAX + 1)), (e) => e instanceof FleetError && e.code === "limit");
 });
 
-test("4,096 agents across hosts: 50 hosts of 81-82 each, and 31 hosts at the bound (30 full, one of 46), every grant verifies", () => {
-  for (const [label, sizes] of [["50 hosts", [...Array(46).fill(82), ...Array(4).fill(81)]], ["31 hosts", [...Array(30).fill(GRANT_AGENTS_MAX), 46]]]) {
+test("4,096 agents across hosts: 50 hosts of 81-82 each, 9 of about 500, and 2 at the bound (one full, one of the rest), every grant verifies", () => {
+  const atBound = [GRANT_AGENTS_MAX, 4096 - GRANT_AGENTS_MAX];
+  for (const [label, sizes] of [["50 hosts", [...Array(46).fill(82), ...Array(4).fill(81)]], ["9 hosts", [...Array(8).fill(500), 96]], ["2 hosts", atBound]]) {
     assert.equal(sizes.reduce((a, b) => a + b, 0), 4096, label);
     for (const n of new Set(sizes)) assert.equal(ok(sealed(many(n))), true, `${label}: a host of ${n}`);
   }

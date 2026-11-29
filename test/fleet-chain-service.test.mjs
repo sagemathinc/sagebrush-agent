@@ -146,22 +146,27 @@ test("the encoded cap: escape-heavy and multibyte entries stop the page by UTF-8
   // (a control character is 6 bytes on the wire; é is 2 bytes and 1 UTF-16 unit; 𝄞 is 4 bytes and 2 units)
   const kinds = [["\u0001", 6], ["é", 2], ["𝄞", 4], ["a", 1]];
   for (const [ch, wire] of kinds) {
-    const one = ch.repeat(Math.floor(SIGNED_MAX / enc(ch).length));
-    w.st.entries.set(w.fleetA, Array.from({ length: 40 }, () => one));
+    // (each entry at most SIGNED_MAX bytes and at most one page on the wire: a control character only for this
+    //  synthetic row, since a stored entry is canonical text with none, whose worst escape is 2 bytes a byte)
+    const one = ch.repeat(Math.floor(SIGNED_MAX / Math.max(enc(ch).length, wire)));
+    w.st.entries.set(w.fleetA, Array.from({ length: 8 }, () => one));
     const r = await w.send(w.sig());
     assert.equal(r.status, 200, ch);
     assert.ok(r.body.length <= CHAIN_PAGE_BYTES, `${ch}: ${r.body.length} bytes`);
     const p = parseChainPage(r.body, -1);
     const per = one.length / ch.length * wire + 3; // (the entry's quotes and its comma)
-    assert.equal(p.entries.length, Math.min(40, Math.floor((CHAIN_PAGE_BYTES - 24) / per)), `${ch}: the page holds what fits`);
+    assert.equal(p.entries.length, Math.min(8, Math.floor((CHAIN_PAGE_BYTES - 24) / per)), `${ch}: the page holds what fits`);
     // (one more entry would not have fitted)
-    if (p.entries.length < 40) assert.ok(r.body.length + per > CHAIN_PAGE_BYTES, ch);
+    if (p.entries.length < 8) assert.ok(r.body.length + per > CHAIN_PAGE_BYTES, ch);
   }
   // (a page of exactly CHAIN_PAGE_BYTES is served whole; one byte more and its last entry waits for the next page)
   const fixed = enc('{"entries":[],"head":16}').length;
+  // (16 entries of A bytes and a 17th taking the rest: 17 pairs of quotes and 16 commas; every entry under SIGNED_MAX)
+  const A = Math.floor((CHAIN_PAGE_BYTES - fixed - 50) / 20);
   const sized = (extra) => {
-    const room = CHAIN_PAGE_BYTES - fixed - 17 * 2 - 16 - 16 * 61676 + extra;
-    return [...Array.from({ length: 16 }, () => "a".repeat(61676)), "b".repeat(room)];
+    const room = CHAIN_PAGE_BYTES - fixed - 17 * 2 - 16 - 16 * A + extra;
+    assert.ok(room >= 1 && room <= SIGNED_MAX && A <= SIGNED_MAX);
+    return [...Array.from({ length: 16 }, () => "a".repeat(A)), "b".repeat(room)];
   };
   w.st.entries.set(w.fleetA, sized(0));
   let full = await w.send(w.sig());
@@ -169,8 +174,8 @@ test("the encoded cap: escape-heavy and multibyte entries stop the page by UTF-8
   w.st.entries.set(w.fleetA, sized(1));
   full = await w.send(w.sig());
   assert.deepEqual([full.status, parseChainPage(full.body, -1).entries.length, parseChainPage(full.body, -1).head], [200, 16, 16]);
-  // (a single maximal, worst-escaped entry still makes a page)
-  w.st.entries.set(w.fleetA, ["\u0001".repeat(SIGNED_MAX)]);
+  // (a single maximal entry at canonical text's worst escape, a quote per byte, still makes a page)
+  w.st.entries.set(w.fleetA, ['"'.repeat(SIGNED_MAX)]);
   const r = await w.send(w.sig());
   assert.equal(r.status, 200);
   assert.equal(parseChainPage(r.body, -1).entries.length, 1);
@@ -178,8 +183,9 @@ test("the encoded cap: escape-heavy and multibyte entries stop the page by UTF-8
 
 test("the host's reader: exactly CHAIN_PAGE_BYTES accepted, one byte more refused; its form, head and entry bounds", () => {
   const page = (entries, head) => enc(JSON.stringify({ entries, head }));
-  // (16 entries of SIGNED_MAX - 3 ASCII bytes and a last one making the page exactly the cap)
-  const fill = Array.from({ length: 15 }, () => "a".repeat(SIGNED_MAX - 3));
+  // (15 ASCII entries of F bytes and a 16th making the page exactly the cap; every entry under SIGNED_MAX)
+  const F = Math.floor(CHAIN_PAGE_BYTES / 16) - 3;
+  const fill = Array.from({ length: 15 }, () => "a".repeat(F));
   const used = page([...fill, ""], 15).length;
   const exact = [...fill, "b".repeat(CHAIN_PAGE_BYTES - used)];
   assert.equal(page(exact, 15).length, CHAIN_PAGE_BYTES);

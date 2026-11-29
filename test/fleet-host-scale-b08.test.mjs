@@ -181,3 +181,50 @@ test("the grant state at the host's agent bound: record(agent), steps() and the 
     assert.equal(g.pending().remaining.length, GRANT_AGENTS_MAX);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a selector can't change the committed state: not in the call, not through a reference it keeps, not after the lock is lost or the store closes (#216 SEC hold)", () => {
+  for (const [name, end] of [["a lost lock", (l) => { l.held = () => false; }], ["a closed store", (l) => { l.closed = true; }]]) {
+    const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+    try {
+      const lock = { closed: false, held: () => true };
+      const s = DurableState.attach(dir, "x.json", { check: () => {}, initial: () => ({ n: 0, deep: { list: [1] } }), lock });
+      const disk = () => readFileSync(join(dir, "x.json"), "utf8");
+      let kept = null;
+      // (in the call: every write into the committed state throws, and nothing changed)
+      assert.throws(() => s.pick((st) => { st.n = 7; return st.n; }), TypeError, name);
+      assert.throws(() => s.pick((st) => { st.deep.list.push(2); return null; }), TypeError, name);
+      assert.throws(() => s.pick((st) => { delete st.deep; return null; }), TypeError, name);
+      assert.equal(s.pick((st) => { kept = st; return st.n; }), 0);
+      // (through the kept reference, later)
+      assert.throws(() => { kept.n = 9; }, TypeError);
+      assert.throws(() => { kept.deep.list[0] = 5; }, TypeError);
+      assert.deepEqual(s.get(), { n: 0, deep: { list: [1] } });
+      // (a commit still works: it edits a copy, and what it returns is a mutable copy)
+      const after = s.commit((st) => { st.n = 1; st.deep.list.push(2); });
+      after.n = 99; after.deep.list.length = 0;
+      assert.deepEqual(s.get(), { n: 1, deep: { list: [1, 2] } });
+      assert.deepEqual(JSON.parse(disk()), { n: 1, deep: { list: [1, 2] } });
+      assert.equal(kept.n, 0, "the kept reference is the old, still frozen, state");
+      s.pick((st) => { kept = st; return null; });
+      // (after the lock is lost or the store closes: the kept state is still frozen, and the store refuses)
+      end(lock);
+      assert.throws(() => { kept.n = 9; }, TypeError);
+      assert.throws(() => s.get(), (e) => e instanceof FleetError);
+      assert.throws(() => s.pick((st) => st.n), (e) => e instanceof FleetError);
+      assert.deepEqual(JSON.parse(disk()), { n: 1, deep: { list: [1, 2] } });
+      assert.deepEqual(kept, { n: 1, deep: { list: [1, 2] } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("a reloaded state is frozen too, and the registry's own lookups still return mutable copies", () => {
+  const { dir, registry } = registryOf(3, 5);
+  try {
+    registry.reload();
+    const a = registry.agent(id(1));
+    a.state = "deleted";
+    assert.equal(registry.agent(id(1)).state, "running");
+    const ids = registry.ids(); ids.push("x");
+    assert.equal(registry.ids().length, 5);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

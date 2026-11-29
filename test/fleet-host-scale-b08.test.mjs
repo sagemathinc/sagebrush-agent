@@ -228,3 +228,69 @@ test("a reloaded state is frozen too, and the registry's own lookups still retur
     assert.equal(registry.ids().length, 5);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("what a commit publishes is what it wrote: a grafted shallow-frozen object, a Date or a Map leaves no mutable reference into the committed state (#217 SEC)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+  try {
+    const lock = { closed: false, held: () => true };
+    const s = DurableState.attach(dir, "x.json", { check: () => {}, initial: () => ({ n: 0 }), lock });
+    const disk = () => JSON.parse(readFileSync(join(dir, "x.json"), "utf8"));
+    // (1) a mutator grafts a shallow-frozen object and keeps it: a write to its child afterwards changes nothing stored
+    const kept = Object.freeze({ inner: { n: 1 } });
+    s.commit((st) => { st.x = kept; });
+    kept.inner.n = 99;
+    assert.deepEqual(s.get(), { n: 0, x: { inner: { n: 1 } } });
+    assert.deepEqual(disk(), { n: 0, x: { inner: { n: 1 } } });
+    assert.throws(() => s.pick((st) => { st.x.inner.n = 5; return null; }), TypeError, "the grafted child is frozen in the committed state");
+    // (2) a Date and a Map: the committed state is their JSON form (a string, {}), the same as the disk, and frozen
+    const d = new Date(1_800_000_000_000), m = new Map([["k", 1]]);
+    s.commit((st) => { st.when = d; st.map = m; });
+    d.setTime(0); m.set("k", 2);
+    assert.deepEqual(s.get(), disk());
+    assert.equal(s.pick((st) => st.when), "2027-01-15T08:00:00.000Z");
+    assert.deepEqual(s.pick((st) => st.map), {});
+    assert.equal(s.pick((st) => st.when instanceof Date || st.map instanceof Map), false);
+    // (3) the shape check sees what will be stored, not the caller's object: a check that wants a string `when`
+    // accepts a Date (stored as its ISO string), and one that wants a number refuses it
+    const dir2 = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+    try {
+      const want = (type) => (st) => { if (Object.hasOwn(st, "when") && typeof st.when !== type) throw new FleetError("bad_form", "y: when"); };
+      const t = DurableState.attach(dir2, "y.json", { check: want("string"), initial: () => ({ n: 0 }), lock });
+      t.commit((st) => { st.when = new Date(5); });
+      assert.deepEqual(t.get(), { n: 0, when: "1970-01-01T00:00:00.005Z" });
+      const u = DurableState.attach(join(dir2, "u"), "z.json", { check: want("number"), initial: () => ({ n: 0 }), lock });
+      assert.throws(() => u.commit((st) => { st.when = new Date(5); }), (e) => e instanceof FleetError && e.code === "bad_form");
+      assert.deepEqual(u.get(), { n: 0 });
+      // (the first commit too: an initial state with a Date is checked and published as its stored form)
+      const v = DurableState.attach(join(dir2, "v"), "w.json", { check: want("string"), initial: () => ({ when: new Date(5) }), lock });
+      assert.deepEqual(v.get(), { when: "1970-01-01T00:00:00.005Z" });
+    } finally { rmSync(dir2, { recursive: true, force: true }); }
+    // (4) commit's return is a mutable copy of what was stored
+    const r = s.commit((st) => { st.n = 2; });
+    r.n = 7;
+    assert.equal(s.get().n, 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("an existing file's state is frozen when it's loaded: at attach (every restart) and at reload (#217 TESTS)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+  try {
+    const lock = { closed: false, held: () => true };
+    const opts = { check: () => {}, initial: () => ({ n: 0, deep: { list: [1] } }), lock };
+    DurableState.attach(dir, "x.json", opts).commit((st) => { st.n = 3; });
+    const disk = () => JSON.parse(readFileSync(join(dir, "x.json"), "utf8"));
+    for (const [name, open] of [["attach of an existing file", () => DurableState.attach(dir, "x.json", opts)], ["reload", () => { const s = DurableState.attach(dir, "x.json", opts); s.reload(); return s; }]]) {
+      const s = open();
+      assert.throws(() => s.pick((st) => { st.deep.list.push(2); return 0; }), TypeError, name);
+      assert.throws(() => s.pick((st) => { st.n = 9; return 0; }), TypeError, name);
+      const kept = s.pick((st) => { const k = st.deep; return k; });
+      kept.list.push(5); // (pick's answer is a copy)
+      let live = null;
+      s.pick((st) => { live = st.deep; return 0; });
+      assert.throws(() => { live.list.push(6); }, TypeError, `${name}: a kept reference can't be written`);
+      assert.deepEqual(s.get(), { n: 3, deep: { list: [1] } });
+      assert.deepEqual(disk(), { n: 3, deep: { list: [1] } });
+      s.commit((st) => { st.n = 3; });
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

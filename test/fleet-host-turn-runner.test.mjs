@@ -500,6 +500,27 @@ test("R4e: a message that fails verification mid-turn is neither written nor ack
   assert.ok(h.posts.some((p) => p.type === "refused" && p.seq === 2));
 });
 
+test("H1: a verified message with a bad seq or an unknown kind is refused, and the next one is still delivered", () => {
+  for (const bad of [{ seq: 1.5 }, { seq: -1 }, { seq: "2" }, { seq: 2 ** 53 }, { seq: 1, signerKind: "system" }, { seq: 1, signerKind: "toString" }]) {
+    const h = harness();
+    h.r.deliver(h.msg(0));
+    assert.equal(h.r.deliver({ ...h.msg(1), ...bad }), "refused", JSON.stringify(bad));
+    assert.ok(h.posts.some((p) => p.type === "refused"));
+    assert.ok(!h.posts.some((p) => p.type === "ack" && p.seq === bad.seq));
+    assert.equal(h.r.deliver(h.msg(3)), "delivered", JSON.stringify(bad));
+    assert.equal(h.r.turn.accepting, true);
+    assert.deepEqual(h.r.pending, []);
+  }
+});
+
+test("H1: a frame that can't be built throws, and is never taken for EPIPE", () => {
+  const h = harness();
+  h.r.deliver(h.msg(0));
+  h.r.pending.push({ seq: 1, kind: "system", name: "x", at: "t", thread: "t", body: "" }); // (past deliver()'s check)
+  assert.throws(() => h.r.flush(), /kind is human or agent/);
+  assert.equal(h.store.hasIntent("a1", 1), false, "no intent is written for it");
+});
+
 test("R4f: a reply names the last message delivered before it, or the waking one", () => {
   const h = harness();
   h.r.deliver(h.msg(1));

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   AgentRunner, TurnCost, frame, frameLine, frameLiteral, isProgress, withinBudget, utcDay,
-  STOP_WAIT_MS, WAKE_SPACING_MS, DEFAULT_STALL_MS, BUDGET_TEXT,
+  STOP_WAIT_MS, WAKE_SPACING_MS, DEFAULT_STALL_MS, BUDGET_TEXT, RESET_JITTER_S,
 } from "../lib/fleet/host/turn-runner.mjs";
 
 // (characters spelled by code, so no escape in this file is decoded on its way to disk)
@@ -67,9 +67,11 @@ function harness({ agent = "a1", policy = {}, reservation = 0, baseline = 0, sto
     ({ type: "rate_limit_event", rate_limit_info: { rateLimitType: "five_hour", utilization, resetsAt: Math.floor(clock.u / 1000) + resetsIn } });
   const rlAt = (utilization, resetsAt) =>
     ({ type: "rate_limit_event", rate_limit_info: { rateLimitType: "five_hour", utilization, resetsAt } });
+  const ev = (e) => r.event(e, handles.at(-1)); // (from the newest CLI, the running turn's)
+  const exit = () => r.exited(handles.at(-1));
   const failed = () => posts.filter((p) => p.type === "turn_failed");
   const ended = () => posts.filter((p) => p.type === "turn_ended");
-  return { r, clock, store, log, posts, handles, unit, at, msg, rl, rlAt, failed, ended };
+  return { r, clock, store, log, posts, handles, unit, at, msg, rl, rlAt, ev, exit, failed, ended };
 }
 
 // ---- S0, the clock --------------------------------------------------------------------------------------------------
@@ -80,11 +82,11 @@ test("S0: a wall-clock jump back across midnight moves no timer; its report coun
   h.r.deliver(h.msg(1));
   h.clock.m = 10_000;
   h.clock.u = Date.UTC(2026, 10, 29, 23, 59, 50); // (back 40 s, into the previous day)
-  h.r.event(h.rl(0.2)); // (the first report against baseline 0: 0.2, on Nov 29)
+  h.ev(h.rl(0.2)); // (the first report against baseline 0: 0.2, on Nov 29)
   h.at(10_000 + 59_999);
   assert.equal(h.failed().length, 0);
   h.at(10_000 + 60_000);
-  h.r.exited();
+  h.exit();
   await settle();
   assert.equal(h.failed()[0].reason, "stalled");
   assert.equal(h.store.spendOn("a1", "2026-11-29"), 0.2);
@@ -112,13 +114,13 @@ test("R1a: admission at the edge: budget - ε is admitted, the budget is refused
 test("R1b-c: a running turn stops at the first report that reaches the budget, and every report is checked", async () => {
   const h = harness({ policy: { budget: 0.3 } });
   h.r.deliver(h.msg(1));
-  h.r.event(h.rl(0.1));
-  h.r.event(h.rl(0.2));
+  h.ev(h.rl(0.1));
+  h.ev(h.rl(0.2));
   assert.equal(h.r.turn.stop, null, "0.2 is under 0.3");
-  h.r.event(h.rl(0.3)); // (exactly the budget: reaching it stops, as at admission)
+  h.ev(h.rl(0.3)); // (exactly the budget: reaching it stops, as at admission)
   assert.equal(h.r.turn.stop.reason, "budget");
   assert.equal(h.handles[0].interrupts, 1);
-  h.r.exited();
+  h.exit();
   await settle();
   assert.deepEqual(h.failed().map((p) => p.reason), ["budget"]);
   assert.equal(h.store.spendOn("a1", "2026-11-30"), 0.3);
@@ -140,16 +142,16 @@ test("S1f: a five-hour reset contributes the new segment's own utilization, neve
 test("d3 §2: one report costs against the admission baseline; with no history the whole utilization counts", async () => {
   const h = harness({ baseline: 0.4 });
   h.r.deliver(h.msg(1));
-  h.r.event(h.rl(0.45));
-  h.r.event({ type: "result" });
-  h.r.exited();
+  h.ev(h.rl(0.45));
+  h.ev({ type: "result" });
+  h.exit();
   await settle();
   assert.ok(Math.abs(h.store.spendOn("a1", "2026-11-30") - 0.05) < 1e-12);
   const z = harness();
   z.r.deliver(z.msg(1));
-  z.r.event(z.rl(0.45));
-  z.r.event({ type: "result" });
-  z.r.exited();
+  z.ev(z.rl(0.45));
+  z.ev({ type: "result" });
+  z.exit();
   await settle();
   assert.equal(z.store.spendOn("a1", "2026-11-30"), 0.45);
 });
@@ -159,11 +161,11 @@ test("S1g: increments count on their report's UTC day; refused at 23:59:59, admi
   h.clock.u = Date.UTC(2026, 10, 30, 23, 59, 0);
   const resets = Math.floor(h.clock.u / 1000) + 3600; // (one five-hour window across midnight: no reset)
   h.r.deliver(h.msg(1));
-  h.r.event(h.rlAt(0.25, resets));
+  h.ev(h.rlAt(0.25, resets));
   h.clock.u = Date.UTC(2026, 11, 1, 0, 0, 30);
-  h.r.event(h.rlAt(0.4, resets));
-  h.r.event({ type: "result" });
-  h.r.exited();
+  h.ev(h.rlAt(0.4, resets));
+  h.ev({ type: "result" });
+  h.exit();
   await settle();
   assert.equal(h.store.spendOn("a1", "2026-11-30"), 0.25);
   assert.ok(Math.abs(h.store.spendOn("a1", "2026-12-01") - 0.15) < 1e-12);
@@ -187,19 +189,21 @@ test("S1h/d3 §2: the reservation: kept with no report, replaced by the first, a
   h.r.policy = { budget: 0.4 };
   assert.equal(h.r.admission(), "budget", "a second admission sees the first's reservation");
   h.r.policy = { budget: 0.5 };
-  h.r.event({ type: "result" });
-  h.r.exited();
+  h.ev({ type: "result" });
+  h.exit();
   await settle();
   assert.ok(Math.abs(h.store.spendOn("a1", "2026-11-30") - 0.45) < 1e-12, "no report: the reservation is its cost");
 
   const m = harness({ policy: { budget: 5 }, reservation: 0.1 });
   m.r.deliver(m.msg(1));
-  m.r.event(m.rl(0.02));
-  assert.equal(m.r.spendOn("2026-11-30"), 0.02, "the measured cost replaces the reservation, not added to it");
-  m.r.event({ type: "result" });
-  m.r.exited();
+  m.ev(m.rl(0.02));
+  assert.equal(m.r.spendOn("2026-11-30"), 0.1, "live: max(reservation, measured), not their sum");
+  m.ev(m.rl(0.15));
+  assert.ok(Math.abs(m.r.spendOn("2026-11-30") - 0.15) < 1e-12, "measured past the reservation");
+  m.ev({ type: "result" });
+  m.exit();
   await settle();
-  assert.equal(m.store.spendOn("a1", "2026-11-30"), 0.02);
+  assert.ok(Math.abs(m.store.spendOn("a1", "2026-11-30") - 0.15) < 1e-12, "ended: the measured cost, the reservation gone");
 
   const u = harness({ reservation: 0.1 });
   u.r.deliver(u.msg(1));
@@ -212,12 +216,12 @@ test("S1i-j: a lowered budget stops the running turn at its next report; spend i
   const a = harness({ agent: "a1", policy: { budget: 1 }, store, log });
   const b = harness({ agent: "a2", policy: { budget: 1 }, store, log });
   a.r.deliver(a.msg(1));
-  a.r.event(a.rl(0.2));
+  a.ev(a.rl(0.2));
   a.r.policy = { budget: 0.1 };
   assert.equal(a.r.turn.stop, null, "nothing happens between reports");
-  a.r.event(a.rl(0.21));
+  a.ev(a.rl(0.21));
   assert.equal(a.r.turn.stop.reason, "budget");
-  a.r.exited();
+  a.exit();
   await settle();
   assert.equal(b.r.admission(), null, "a2's spend is its own");
   assert.equal(a.r.admission(), "budget");
@@ -234,7 +238,7 @@ test("R2a: an event every window - 1 s for over 3 windows never stalls (the time
   const W = 60_000;
   const h = harness({ policy: { stallMs: W } });
   h.r.deliver(h.msg(1));
-  for (let t = W - 1000; t <= 4 * W; t += W - 1000) { h.at(t); h.r.event({ type: "assistant", message: {} }); }
+  for (let t = W - 1000; t <= 4 * W; t += W - 1000) { h.at(t); h.ev({ type: "assistant", message: {} }); }
   h.at(4 * W + 1);
   assert.equal(h.r.turn.stop, null);
 });
@@ -242,7 +246,7 @@ test("R2a: an event every window - 1 s for over 3 windows never stalls (the time
 test("d1 §1: no turn time limit: a chatty turn runs 24 hours and is never stopped", () => {
   const h = harness();
   h.r.deliver(h.msg(1));
-  for (let t = 60_000; t <= 24 * 3600_000; t += 60_000) { h.at(t); h.r.event({ type: "stream_event" }); }
+  for (let t = 60_000; t <= 24 * 3600_000; t += 60_000) { h.at(t); h.ev({ type: "stream_event" }); }
   assert.equal(h.r.turn.stop, null);
 });
 
@@ -250,12 +254,12 @@ test("R2b/R2f: exactly the window stalls, window - 1 ms doesn't, and turn_failed
   const h = harness({ policy: { stallMs: 60_000 } });
   h.r.deliver(h.msg(1));
   h.at(5000);
-  h.r.event({ type: "assistant", message: {} });
+  h.ev({ type: "assistant", message: {} });
   h.at(5000 + 59_999);
   assert.equal(h.r.turn.stop, null);
   h.at(5000 + 60_000);
   assert.equal(h.r.turn.stop.reason, "stalled");
-  h.r.exited();
+  h.exit();
   await settle();
   assert.deepEqual(h.failed(), [{ type: "turn_failed", reason: "stalled", last_event: 5000 }]);
 });
@@ -280,8 +284,8 @@ test("R2d/d3 §3: each progress kind resets the timer; system and control_respon
   h.r.deliver(h.msg(1));
   for (let t = 10_000; t < 60_000; t += 10_000) {
     h.at(t);
-    h.r.event({ type: "system", subtype: "status" });
-    h.r.event({ type: "control_response", response: {} });
+    h.ev({ type: "system", subtype: "status" });
+    h.ev({ type: "control_response", response: {} });
   }
   h.at(60_000);
   assert.equal(h.r.turn.stop?.reason, "stalled", "only system and control lines: stalls at exactly the window");
@@ -306,7 +310,7 @@ test("R3c: a CLI that exits within 10 s of the interrupt gets no SIGKILL; the un
   h.r.stop();
   assert.equal(h.handles[0].interrupts, 1);
   h.at(1000 + STOP_WAIT_MS - 1);
-  h.r.exited();
+  h.exit();
   await settle();
   assert.equal(h.unit.kills, 0);
   assert.ok(h.log.some((e) => e[0] === "provenEmpty"));
@@ -330,7 +334,7 @@ test("R3d: a CLI that ignores the interrupt is killed at exactly 10 s; a child l
   c.r.deliver(c.msg(1));
   c.r.stop();
   c.unit.empty = false; // (the CLI exited, a double-forked child didn't)
-  c.r.exited();
+  c.exit();
   await settle();
   assert.equal(c.unit.kills, 1, "the fenced stop kills the whole cgroup");
 });
@@ -350,7 +354,7 @@ test("R3e: no input after step 1: a message during the stop waits, and is the ne
   assert.equal(h.r.deliver(h.msg(2)), "queued");
   const i = h.log.findIndex((e) => e[0] === "interrupt");
   assert.ok(!h.log.slice(i).some((e) => e[0] === "write"));
-  h.r.exited();
+  h.exit();
   await settle();
   h.at(WAKE_SPACING_MS);
   assert.equal(h.handles.length, 2);
@@ -386,10 +390,10 @@ test("R3g: exactly one turn_failed; the first cause wins, and at one instant sto
     h.clock.m = 60_000;
     for (const c of causes) {
       if (c === "stalled") h.r.tick();
-      if (c === "budget") h.r.event(h.rl(0.5));
+      if (c === "budget") h.ev(h.rl(0.5));
       if (c === "stopped") h.r.stop();
     }
-    h.r.exited();
+    h.exit();
     await settle();
     assert.deepEqual(h.failed().map((p) => p.reason), [want], causes.join("+"));
   }
@@ -398,7 +402,7 @@ test("R3g: exactly one turn_failed; the first cause wins, and at one instant sto
   e.at(60_000);
   e.clock.m = 60_001;
   e.r.stop(); // (later than the stall: the stall stands)
-  e.r.exited();
+  e.exit();
   await settle();
   assert.deepEqual(e.failed().map((p) => p.reason), ["stalled"]);
 });
@@ -409,13 +413,13 @@ test("R3h-i: stopping a turn leaves the agent running; a pause blocks wakes unti
   assert.equal(h.posts.length, 0);
   h.r.deliver(h.msg(1));
   h.r.stop();
-  h.r.exited();
+  h.exit();
   await settle();
   h.r.deliver(h.msg(2));
   h.at(WAKE_SPACING_MS);
   assert.equal(h.handles.length, 2, "the next message wakes it");
   h.r.pause();
-  h.r.exited();
+  h.exit();
   await settle();
   h.r.deliver(h.msg(3));
   h.at(10 * WAKE_SPACING_MS);
@@ -444,7 +448,7 @@ test("R4a: the intent, the write, the delivered mark, then the ack; on EPIPE not
   h.r.deliver(h.msg(2));
   assert.ok(!h.posts.some((p) => p.type === "ack" && p.seq === 2));
   assert.equal(h.store.isDelivered("a1", 2), false);
-  h.r.exited();
+  h.exit();
   await settle();
   h.at(WAKE_SPACING_MS);
   const first = JSON.parse(h.handles[1].lines[0]).message.content;
@@ -481,7 +485,7 @@ test("R4c: m1 goes into turn A; m2 during A's stop waits; B is woken by m2 at A'
   h.at(1000);
   h.r.stop();
   h.r.deliver(h.msg(2));
-  h.r.exited();
+  h.exit();
   await settle();
   h.at(100 + WAKE_SPACING_MS - 1);
   assert.equal(h.handles.length, 1, "the wake spacing holds B");
@@ -524,9 +528,9 @@ test("H1: a frame that can't be built throws, and is never taken for EPIPE", () 
 test("R4f: a reply names the last message delivered before it, or the waking one", () => {
   const h = harness();
   h.r.deliver(h.msg(1));
-  h.r.event({ type: "assistant", message: {} });
+  h.ev({ type: "assistant", message: {} });
   h.r.deliver(h.msg(2));
-  h.r.event({ type: "assistant", message: {} });
+  h.ev({ type: "assistant", message: {} });
   assert.deepEqual(h.posts.filter((p) => p.type === "reply").map((p) => p.seq_in_reply_to), [1, 2]);
 });
 
@@ -543,13 +547,134 @@ test("R4g: a hostile body is one quoted string on the wire: newlines and a fake 
 test("a result ends the input; a message after it waits for the next turn", async () => {
   const h = harness();
   h.r.deliver(h.msg(1));
-  h.r.event({ type: "result" });
+  h.ev({ type: "result" });
   assert.equal(h.handles[0].ended, true);
   assert.equal(h.r.deliver(h.msg(2)), "queued");
   assert.equal(h.handles[0].lines.length, 1);
-  h.r.exited();
+  h.exit();
   await settle();
   assert.deepEqual(h.ended(), [{ type: "turn_ended" }]);
+});
+
+test("H1 (TESTS): a live turn counts max(reservation, measured): one small report still stops at the budget", async () => {
+  const h = harness({ policy: { budget: 0.5 }, reservation: 0.3 });
+  h.store.addSpend("a1", "2026-11-30", 0.25);
+  h.r.deliver(h.msg(1));
+  assert.ok(Math.abs(h.r.spendOn("2026-11-30") - 0.55) < 1e-12);
+  h.ev(h.rl(0.01));
+  assert.ok(Math.abs(h.r.spendOn("2026-11-30") - 0.55) < 1e-12, "the reservation still stands over a 0.01 measured");
+  assert.equal(h.r.turn.stop?.reason, "budget", "stopped at that report");
+  h.exit();
+  await settle();
+  assert.ok(Math.abs(h.store.spendOn("a1", "2026-11-30") - 0.26) < 1e-12, "the turn's recorded cost is its measured 0.01");
+});
+
+test("S1f jitter: resets_at moving by up to RESET_JITTER_S within a window isn't a reset", () => {
+  const R = Math.floor(NOON / 1000) + 3600;
+  const c = new TurnCost();
+  c.report({ utilization: 0.3, resets_at: R }, NOON);
+  c.report({ utilization: 0.31, resets_at: R + 1 }, NOON);
+  c.report({ utilization: 0.32, resets_at: R }, NOON);
+  c.report({ utilization: 0.33, resets_at: R + RESET_JITTER_S }, NOON);
+  assert.ok(Math.abs(c.measured - 0.33) < 1e-12, String(c.measured));
+  c.report({ utilization: 0.4, resets_at: R + 2 * RESET_JITTER_S + 1 }, NOON); // (61 s from the last: a reset, its own 0.4)
+  assert.ok(Math.abs(c.measured - 0.73) < 1e-12, String(c.measured));
+});
+
+test("H2: a previous turn's late exit and late lines are dropped; they never end or charge the next turn", async () => {
+  const h = harness();
+  h.r.deliver(h.msg(1));
+  const a = h.handles[0];
+  h.r.stop();
+  h.r.deliver(h.msg(2));
+  h.at(WAKE_SPACING_MS); // (past Stop's wait: the fenced kill ends A, and m2 wakes B)
+  await settle();
+  assert.equal(h.handles.length, 2);
+  const b = h.handles[1];
+  h.r.exited(a); // (A's exit notice, after its kill)
+  h.r.event(h.rl(0.2), a); // (A's last buffered lines)
+  h.r.event({ type: "assistant", message: {} }, a);
+  await settle();
+  assert.equal(h.r.turn?.handle, b, "B still runs");
+  assert.equal(h.r.turn.cost.measured, 0, "nothing of A's is charged to B");
+  assert.deepEqual(h.posts.map((p) => p.type), ["ack", "turn_failed", "ack"]);
+  h.r.exited(undefined);
+  h.r.event({ type: "result" }, undefined);
+  assert.equal(h.r.turn?.handle, b, "and a call with no handle is dropped too");
+  h.r.exited(b);
+  await settle();
+  assert.deepEqual(h.ended(), [{ type: "turn_ended" }]);
+});
+
+test("T1: last progress at window - 1 s, then a result, then an exit inside the window: turn_ended, not stalled", async () => {
+  const h = harness({ policy: { stallMs: 60_000 } });
+  h.r.deliver(h.msg(1));
+  h.at(59_000);
+  h.ev({ type: "result" });
+  h.at(60_000);
+  h.at(118_999);
+  assert.equal(h.handles[0].interrupts + h.handles[0].sigints, 0, "the exiting CLI isn't interrupted as stalled");
+  h.exit();
+  await settle();
+  assert.equal(h.unit.kills, 0);
+  assert.deepEqual([h.failed().length, h.ended().length], [0, 1]);
+});
+
+test("T4: a Stop at the same instant as a result, after it, ends normally; a Stop later than the result ends normally too", async () => {
+  const h = harness();
+  h.r.deliver(h.msg(1));
+  h.at(1000);
+  h.ev({ type: "result" });
+  h.r.stop();
+  assert.equal(h.r.turn.stop, null, "the same instant: no stop at all");
+  h.exit();
+  await settle();
+  assert.deepEqual([h.failed().length, h.ended().length], [0, 1]);
+
+  const l = harness();
+  l.r.deliver(l.msg(1));
+  l.at(1000);
+  l.ev({ type: "result" });
+  l.at(2000);
+  l.r.stop(); // (the CLI still exiting a second after its result)
+  assert.equal(l.handles[0].interrupts + l.handles[0].sigints, 1, "the stop sequence still runs");
+  l.at(2000 + STOP_WAIT_MS);
+  await settle();
+  assert.equal(l.unit.kills, 1);
+  assert.deepEqual([l.failed().length, l.ended().length], [0, 1], "the work was done: it ends normally");
+});
+
+test("T9: a service redelivery of a seq still pending is queued once and written once", async () => {
+  const h = harness();
+  h.r.deliver(h.msg(1));
+  h.r.stop();
+  assert.equal(h.r.deliver(h.msg(2)), "queued");
+  assert.equal(h.r.deliver(h.msg(2)), "queued");
+  assert.equal(h.r.pending.length, 1);
+  h.exit();
+  await settle();
+  h.at(WAKE_SPACING_MS);
+  assert.equal(h.handles[1].lines.length, 1);
+  assert.equal(h.posts.filter((p) => p.type === "ack" && p.seq === 2).length, 1);
+});
+
+test("T10: messages that wait arrive out of seq order and are delivered in seq order", async () => {
+  const h = harness();
+  h.r.deliver(h.msg(1));
+  h.r.stop();
+  h.r.deliver(h.msg(4));
+  h.r.deliver(h.msg(2));
+  h.r.deliver(h.msg(3));
+  h.exit();
+  await settle();
+  h.at(WAKE_SPACING_MS);
+  assert.deepEqual(h.handles[1].lines.map((l) => JSON.parse(l).message.content.match(/\nseq: (\d+)\n/)[1]), ["2", "3", "4"]);
+});
+
+test("T14: the frame refuses a seq that isn't a non-negative safe integer", () => {
+  for (const seq of [1.5, -1, "2", 2 ** 53, NaN]) {
+    assert.throws(() => frame({ kind: "human", name: "x", at: "t", thread: "t", seq, body: "" }), /seq/, String(seq));
+  }
 });
 
 // ---- d3 §6, a natural end at the same instant ----------------------------------------------------------------------
@@ -560,8 +685,8 @@ test("d3 §6: a result at the instant of a stall or a Stop ends normally; a resu
     h.r.deliver(h.msg(1));
     h.clock.m = 60_000;
     if (cause === "stall") h.r.tick(); else h.r.stop();
-    h.r.event({ type: "result" });
-    h.r.exited();
+    h.ev({ type: "result" });
+    h.exit();
     await settle();
     assert.deepEqual([h.failed().length, h.ended().length], [0, 1], cause);
   }
@@ -570,8 +695,8 @@ test("d3 §6: a result at the instant of a stall or a Stop ends normally; a resu
   h.at(1000);
   h.r.stop();
   h.clock.m = 1001;
-  h.r.event({ type: "result" });
-  h.r.exited();
+  h.ev({ type: "result" });
+  h.exit();
   await settle();
   assert.deepEqual(h.failed().map((p) => p.reason), ["stopped"]);
 });

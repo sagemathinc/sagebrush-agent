@@ -296,7 +296,7 @@ test("the user mode's hub (startHostListener): accepted peer sessions go through
 test("a dialed session is rechecked like an accepted one once adopted: a revoked peer or stale heads close it (4001) at the recheck; a dial while stale is refused (stale_generation) before any socket; adopt takes only a dialed peer session", async (t) => {
   const F = await fleetOf();
   let fresh = true;
-  const freshness = { refresh: async () => fresh };
+  const freshness = { refresh: async () => fresh, fresh: () => fresh };
   const A = await hostOn(t, F, await F.mkHost(), { freshness }), B = await hostOn(t, F, await F.mkHost());
   // (revoked)
   const s1 = await A.L.adopt(await A.dial(B));
@@ -342,7 +342,7 @@ test("the accepting side publishes nothing a waiting handshake no longer may: th
   // (shutdown)
   let release, reached;
   const gate = new Promise((r) => { release = r; }), atRefresh = new Promise((r) => { reached = r; });
-  const A = await hostOn(t, F, await F.mkHost(), { freshness: { refresh: async () => { reached(); await gate; return true; } } });
+  const A = await hostOn(t, F, await F.mkHost(), { freshness: { refresh: async () => { reached(); await gate; return true; }, fresh: () => true } });
   const pending = B.dial(A);
   pending.catch(() => {});
   await atRefresh;
@@ -363,6 +363,48 @@ test("the accepting side publishes nothing a waiting handshake no longer may: th
   assert.equal(calls, 2, "checked again against the new chain");
   assert.equal(C.accepted.length, 0, "no session published");
   F.chain = chain0;
+});
+
+test("nothing is published once the heads have gone stale or the socket has gone: a dial adopted after the heads went stale is refused (stale_generation, closed 4001); a handshake whose heads went stale while it waited, or whose socket closed while its peer check waited, publishes nothing and never evicts the working session", async (t) => {
+  const F = await fleetOf();
+  // (outbound: dialed while fresh, adopted after a failed recheck)
+  let fresh = true;
+  const A = await hostOn(t, F, await F.mkHost(), { freshness: { refresh: async () => fresh, fresh: () => fresh } }), B = await hostOn(t, F, await F.mkHost());
+  const s1 = await A.dial(B);
+  fresh = false;
+  await A.L.recheck();
+  await assert.rejects(A.L.adopt(s1), (e) => e.code === "stale_generation");
+  assert.equal(s1.closed, true);
+  assert.equal(A.L.sessions().length, 0);
+  // (inbound: the heads go stale while the handshake waits in its re-read, which itself still answered fresh)
+  let release, reached, heads = true;
+  const gate = new Promise((r) => { release = r; }), atRefresh = new Promise((r) => { reached = r; });
+  const C = await hostOn(t, F, await F.mkHost(), { freshness: { refresh: async () => { reached(); await gate; return true; }, fresh: () => heads } });
+  const pending = B.dial(C);
+  pending.catch(() => {});
+  await atRefresh;
+  heads = false;
+  release();
+  await assert.rejects(pending, (e) => e instanceof PeerUnreachable);
+  assert.equal(C.accepted.length, 0, "nothing published");
+  // (inbound: a newer dial whose socket closes while its peer check waits never evicts the working session)
+  let hold = null, held;
+  const D = await hostOn(t, F, await F.mkHost(), { peerLive: async () => { if (hold) { const h = hold; hold = null; held(); await h; } } });
+  const working = await B.dial(D);
+  assert.ok(await until(() => D.accepted.length === 1 && D.peers.get(B.host)));
+  let free;
+  hold = new Promise((r) => { free = r; });
+  const atCheck = new Promise((r) => { held = r; });
+  const newer = B.dial(D, { handshakeMs: 300 });
+  newer.catch(() => {});
+  await atCheck;
+  await assert.rejects(newer, (e) => e instanceof PeerUnreachable); // (the dialer gave up and ended its socket)
+  await new Promise((r) => setTimeout(r, 100)); // (the listener has seen the close)
+  free();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(D.accepted.length, 1, "the disconnected handshake published nothing");
+  assert.equal(D.peers.get(B.host), D.accepted[0], "the working session is still held");
+  assert.equal(working.closed, false);
 });
 
 /** A responder holding B's key that answers message 1 only once `gate` resolves (a dial held pending at message 2). */

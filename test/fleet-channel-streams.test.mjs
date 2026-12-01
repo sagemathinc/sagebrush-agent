@@ -150,6 +150,8 @@ test("st ops are held to their sender: a client may not send open_ok, a server m
   assert.throws(() => encodeBody("st", { op: "open", stream: 0, type: "chat", meta: {} }), { code: "bad_form" });
   assert.throws(() => encodeBody("st", { op: "open", stream: 1, type: "shell", meta: {} }), { code: "bad_form" });
   assert.equal(Object.keys(ST_OPS).length, 6);
+  assert.equal(decodeSt(st({ op: "close", stream: 1, reason: "replaced" }), "server").reason, "replaced"); // (a newer kernel page)
+  assert.throws(() => encodeBody("st", { op: "close", stream: 1, reason: "gone" }), { code: "bad_form" });
 });
 
 test("modes don't mix: a drive reader refuses st, a streams reader refuses cmd", () => {

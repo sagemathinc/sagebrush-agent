@@ -22,7 +22,7 @@ from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export 
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 290, "hpke": 34}
+COUNTS = {"fleet": 298, "hpke": 34}
 
 
 def load(name):
@@ -161,6 +161,11 @@ class FleetFixtures(Cases):
         schema = json.loads((ROOT / "schema" / "fleet" / "fleet.schema.json").read_text(encoding="utf-8"))
         m = schema["$defs"]["grant_agent"]["properties"]["model"]
         self.assertEqual({k: m[k] for k in ("pattern", "minLength", "maxLength")}, self.F["model_bounds"])
+
+    def test_broker_rights(self):
+        schema = json.loads((ROOT / "schema" / "fleet" / "fleet.schema.json").read_text(encoding="utf-8"))
+        self.assertEqual(schema["$defs"]["right"]["enum"], self.F["broker_rights"])
+        self.assertIn("browser", self.F["broker_rights"])
 
     def test_grant_acks(self):
         O, _, cert = self.objects()

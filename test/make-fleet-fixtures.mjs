@@ -251,6 +251,20 @@ export async function build() {
   );
   // a component after a separator starts with a letter or digit too
   for (const model of ["provider/-x", "provider/--config", "a.-x", "a/-.-x"]) grants.push({ name: `the model ${JSON.stringify(model)}`, bytes: withAgent({ client: "opencode", model }), current: null, expect: "bad_form" });
+  // the browser right (the agent may be reached from the browser over the end-to-end channel): a right like the
+  // others, in any order, unique; adding it widens and removing it narrows
+  const withBroker = (k, kid, broker, extra = {}) => grant(k, kid, { ...extra, agents: [{ ...a0, broker }] });
+  const gb = withBroker(N, nId, ["messages", "browser"]);
+  grants.push(
+    { name: "the browser right alone", bytes: withBroker(N, nId, ["browser"]), current: null, expect: "ok" },
+    { name: "the browser right after messages", bytes: gb, current: null, expect: "ok" },
+    { name: "the browser right before messages", bytes: withBroker(N, nId, ["browser", "messages"]), current: null, expect: "ok" },
+    { name: "the browser right twice", bytes: withBroker(N, nId, ["browser", "browser"]), current: null, expect: "bad_form" },
+    { name: "an unknown right", bytes: withBroker(N, nId, ["browserx"]), current: null, expect: "bad_form" },
+    { name: "a browser grant adding the browser right", bytes: withBroker(B, bId, ["messages", "browser"], { gen: 2 }), current: { gen: 1, bytes: g1 }, expect: "device_tier" },
+    { name: "a browser grant removing the browser right", bytes: withBroker(B, bId, ["messages"], { gen: 2 }), current: { gen: 1, bytes: gb }, expect: "ok" },
+    { name: "a native grant adding the browser right", bytes: withBroker(N, nId, ["messages", "browser"], { gen: 2 }), current: { gen: 1, bytes: g1 }, expect: "ok" },
+  );
   const op = (k, kid, o, extra = {}) => txt(seal("sb.host-op.v1", signer(k, kid), { fleet, aud: AUD, chain_seq: headAt.seq, op_id: id(60 + Object.keys(extra).length), op: o, host, agent: "all", gen: 3, at_ms: NOW, not_after_ms: NOW + 600_000, ...extra }, k));
   const host_ops = [
     { name: "a pause", bytes: op(B, bId, "pause"), current_gen: 3, expect: "ok" },
@@ -688,6 +702,8 @@ export async function build() {
     bindings: { chains: { honest, bound: boundChain, removed: boundRemoved, renewed: boundRenewed }, records: bound_records },
     // the agent's model bound, pinned (the schema's grant_agent.model must match it exactly)
     model_bounds: { pattern: "^[A-Za-z0-9][A-Za-z0-9_:@-]*([./][A-Za-z0-9][A-Za-z0-9_:@-]*)*$", minLength: 1, maxLength: 128 },
+    // the broker rights, pinned (the schema's $defs/right must list exactly these, in this order)
+    broker_rights: ["codex-access-token", "messages", "memory", "workspace", "browser"],
   };
 }
 

@@ -2267,8 +2267,10 @@
         "codex-access-token",
         "messages",
         "memory",
-        "workspace"
-      ]
+        "workspace",
+        "browser"
+      ],
+      "$comment": "Amended Dec 1 2026: browser means the person allows this agent to be reached from the browser over the end-to-end channel; the host reads it in the channel's live check before admitting a session. Like every right, adding it is a widening and removing it a narrowing. A broker array without it has the same canonical bytes as before."
     },
     "scope": {
       "type": "object",

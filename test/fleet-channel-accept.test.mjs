@@ -397,3 +397,26 @@ test("§2: a bound record against the pinned chain: an unbound binding, a remove
   assert.deepEqual(s.store.get().agents, {}, "nothing committed");
   assert.equal((await suiteAttempt(s, dSess, { chain: c2 })).a.accepted.browser_gen, dSess.body.browser_gen, "the same record, before the removal");
 });
+
+test("§3 B1, review: the responder runs only the suite the relay-authenticated open names; a browser can't make the host run the other suite on its key's transcript", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const before = readFileSync(join(s.dir, STORE_NAME), "utf8");
+  // (each refusal throws from acceptMessage1: there is no result, so no reply() and no transport frames exist)
+  const refused = async (sess, initSuite, openSuite, chain = b.chain) => {
+    const p = s.prologue(sess);
+    const m1 = initiator({ s: sess.app, rs: s.encKey.raw, prologue: prologueBytes(p), suite: initSuite }).writeMessage1(sess.record);
+    let out = null;
+    const c = await code(async () => { out = await acceptMessage1(m1, s.ctx(p, { suite: openSuite, chain })); });
+    assert.equal(out, null, "no result, so no message 2 and no transport");
+    return c;
+  };
+  assert.equal(await refused(boundSession(s, b, { suite: "chachapoly" }), "chachapoly", "aesgcm"), "bad_signature", "an aesgcm open, a chachapoly message 1");
+  assert.equal(await refused(boundSession(s, b, { suite: "aesgcm" }), "aesgcm", "chachapoly"), "bad_signature", "a chachapoly open, an aesgcm message 1");
+  assert.equal(await refused(s.session({ suite: "aesgcm" }), "aesgcm", "chachapoly", s.chain), "bad_signature", "the same for a device-signed record");
+  assert.equal(await refused(boundSession(s, b, { suite: "chachapoly" }), "aesgcm", "aesgcm"), "bad_form", "an aesgcm open and message 1, a record naming chachapoly");
+  assert.equal(await refused(boundSession(s, b, { suite: null }), "aesgcm", "aesgcm"), "bad_form", "an aesgcm open and message 1, a record naming no suite");
+  assert.equal(await refused(s.session({ suite: "chachapoly" }), "aesgcm", "aesgcm", s.chain), "bad_form", "a device record naming chachapoly over aesgcm");
+  assert.equal(await refused(s.session(), "aesgcm", "aesgcm", s.chain), "bad_form", "a device record naming no suite over aesgcm");
+  assert.equal(readFileSync(join(s.dir, STORE_NAME), "utf8"), before, "nothing committed");
+});

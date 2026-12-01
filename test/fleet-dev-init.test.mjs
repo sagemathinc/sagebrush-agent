@@ -10,11 +10,12 @@ import { mkdtempSync, readFileSync, statSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { b64, canonText, enc, FleetError, seal, signedBytes, hostFingerprint, isId, keyFromSeed, newId, replayChain, unb64, verifyGrant, verifyHostCert, deviceKey } from "../lib/fleet/index.mjs";
 import { DEV_AUD, devAddDevice, devClientOnly, devComplete, devInit, main, verifyBundle } from "../lib/fleet/dev-init.mjs";
 import { verifyCertFor } from "../lib/fleet/host/identity.mjs";
 
-const BIN = new URL("../bin/sagebrush-agent.mjs", import.meta.url).pathname;
+const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 const dirs = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "sb-dev-init-")); dirs.push(d); return d; };
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });

@@ -13,7 +13,8 @@ import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprin
 import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore } from "../lib/fleet/channel/accept.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
-import { EARLY_FRAMES_MAX, PEER_RACE_MS, PeerUnreachable, SUPERSEDED, dialPeer, peerPrologue, peerSessions, startListener } from "../lib/fleet/host/listener.mjs";
+import { EventEmitter } from "node:events";
+import { EARLY_FRAMES_MAX, PEER_RACE_MS, PeerUnreachable, SUPERSEDED, dialPeer, liveSession, peerPrologue, peerSessions, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 let n = 60;
@@ -340,8 +341,11 @@ test("a session holds at most EARLY_FRAMES_MAX frames before its first subscribe
   const F = await fleetOf();
   const A = await hostOn(t, F, await F.mkHost()), B = await F.mkHost();
   const url = await eagerResponder(t, F, B, Array.from({ length: EARLY_FRAMES_MAX + 1 }, (_, i) => `f${i}`));
-  const s = await A.dial({ bytes: B.bytes, url });
-  assert.ok(await until(() => s.closed), "closed past the bound");
+  // (where the 65th frame lands depends on the reads: still in dialPeer's handoff (the dial refused, limit) or after
+  //  the session exists (closed 1008); never an open session holding 65)
+  let s = null;
+  try { s = await A.dial({ bytes: B.bytes, url }); } catch (e) { assert.equal(e.code, "limit", String(e)); }
+  if (s) assert.ok(await until(() => s.closed), "closed past the bound");
   const ok = await A.dial({ bytes: B.bytes, url: await eagerResponder(t, F, B, Array.from({ length: EARLY_FRAMES_MAX }, (_, i) => `g${i}`)) });
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(ok.closed, false, "exactly the bound is held");
@@ -350,4 +354,60 @@ test("a session holds at most EARLY_FRAMES_MAX frames before its first subscribe
   assert.equal(got.length, EARLY_FRAMES_MAX);
   assert.equal(got.at(-1), `g${EARLY_FRAMES_MAX - 1}`);
   ok.close();
+});
+
+/** A stand-in ws for liveSession: an EventEmitter with what liveSession and wsSink use; close/terminate record the code. */
+function fakeWs() {
+  const ws = new EventEmitter();
+  Object.assign(ws, { readyState: 1, bufferedAmount: 0, closedWith: null, resumed: false,
+    send(_d, _o, cb) { cb?.(null); }, close(code) { ws.closedWith = code; queueMicrotask(() => ws.emit("close")); }, terminate() { ws.close(1006); }, resume() { ws.resumed = true; } });
+  return ws;
+}
+const fakeReply = () => ({ send: { encrypt: (_a, p) => p }, receive: { decrypt: (_a, c) => c }, handshakeHash: new Uint8Array(32).fill(7) });
+const frames = (n) => Array.from({ length: n }, (_, i) => enc(`e${i}`));
+
+test("the handoff's backlog is bounded too (deterministic, no socket timing): a session that inherits more than EARLY_FRAMES_MAX early frames closes 1008 and delivers none; exactly the bound is delivered in order; one more arrival on a full backlog closes it; the socket resumes only once the session exists", async () => {
+  const over = fakeWs();
+  const s1 = liveSession(over, { kind: "peer", reply: fakeReply(), at: 0, early: frames(EARLY_FRAMES_MAX + 1) });
+  assert.equal(over.closedWith, 1008, "an oversized handoff closes 1008");
+  const got1 = [];
+  s1.deliver((b) => got1.push(b));
+  assert.equal(got1.length, 0, "and delivers nothing");
+  const full = fakeWs();
+  const s2 = liveSession(full, { kind: "peer", reply: fakeReply(), at: 0, early: frames(EARLY_FRAMES_MAX) });
+  assert.equal(full.resumed, true);
+  assert.equal(full.closedWith, null, "exactly the bound: open");
+  const got2 = [];
+  s2.deliver((b) => got2.push(dec(b)));
+  assert.equal(got2.length, EARLY_FRAMES_MAX);
+  assert.equal(got2[0], "e0"); assert.equal(got2.at(-1), `e${EARLY_FRAMES_MAX - 1}`);
+  const late = fakeWs();
+  liveSession(late, { kind: "peer", reply: fakeReply(), at: 0, early: frames(EARLY_FRAMES_MAX) });
+  late.emit("message", enc("one more"));
+  assert.equal(late.closedWith, 1008, "one more arrival on a full backlog closes it");
+});
+
+test("dialPeer's own collection is bounded (deterministic): message 2 and EARLY_FRAMES_MAX + 1 frames in one synchronous burst, before the handoff can run, refuse the dial (limit) and end the socket; exactly the bound is handed over", async (t) => {
+  const F = await fleetOf();
+  const A = await hostOn(t, F, await F.mkHost()), B = await F.mkHost();
+  const fakeClass = (n, ended) => class extends EventEmitter {
+    constructor() { super(); queueMicrotask(() => this.emit("open")); }
+    send(m1) {
+      const R = responder({ s: B.encKey, prologue: peerPrologue({ fleet: F.fleet, aud: AUD, to: B.host }) });
+      R.readMessage1(new Uint8Array(m1));
+      const r2 = R.writeMessage2(enc(canonText({ host: B.host })));
+      this.emit("message", Buffer.from(r2.message), true);
+      for (let i = 0; i < n; i++) this.emit("message", Buffer.from(r2.send.encrypt(AD, enc(`b${i}`))), true);
+    }
+    pause() {} resume() {} close() { ended.push("close"); } terminate() { ended.push("terminate"); }
+    get readyState() { return 1; } get bufferedAmount() { return 0; }
+  };
+  const ended = [];
+  await assert.rejects(A.dial({ bytes: B.bytes, url: "ws://127.0.0.1:1" }, { WebSocket: fakeClass(EARLY_FRAMES_MAX + 1, ended) }), (e) => e.code === "limit");
+  assert.ok(ended.includes("terminate"), "the socket is ended");
+  const ok = await A.dial({ bytes: B.bytes, url: "ws://127.0.0.1:1" }, { WebSocket: fakeClass(EARLY_FRAMES_MAX, []) });
+  const got = [];
+  ok.deliver((ct) => got.push(dec(ok.cipher.receive.decrypt(AD, ct))));
+  assert.equal(got.length, EARLY_FRAMES_MAX);
+  assert.equal(got.at(-1), `b${EARLY_FRAMES_MAX - 1}`);
 });

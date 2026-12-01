@@ -32,7 +32,7 @@ async function fixture(keysOut, { agent = newId(), certHost = keysOut.host } = {
   const certHash = (await (await import("../lib/fleet/index.mjs")).verifyHostCert(cert, { aud: AUD, fleet, chain }).catch(() => null))?.hash ?? b64(new Uint8Array(32));
   const now = Date.now();
   const grant = seal("sb.host-grant.v1", sN, {
-    agents: [{ agent, broker: ["messages"], client: "claude", config: CONFIG, config_schema: 1, name: "hello", root: false, spend_cap_cents: 0, tags: [], workspace: [{ access: "write", path: "/work" }] }],
+    agents: [{ agent, broker: ["browser", "messages"], client: "claude", config: CONFIG, config_schema: 1, name: "hello", root: false, spend_cap_cents: 0, tags: [], workspace: [{ access: "write", path: "/work" }] }],
     at_ms: now - 2000, aud: AUD, auth_time_ms: now - 1000, cert: certHash, chain_seq: chain.seq, fleet, gen: 1, host: certHost,
     not_after_ms: now + 30 * 86_400_000, not_before_ms: now - 2000, offline: { horizon_s: 3600, revocation_check_s: 900 }, subscriptions: [], tags: [],
   }, N);

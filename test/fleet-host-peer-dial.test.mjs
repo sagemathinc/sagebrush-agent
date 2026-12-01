@@ -38,12 +38,12 @@ async function fleetOf() {
 }
 
 /** One host's listener on an ephemeral loopback port, its accepted sessions, and its peerSessions registry. */
-async function hostOn(t, F, h, { revoked = new Set(), freshness = null } = {}) {
+async function hostOn(t, F, h, { revoked = new Set(), freshness = null, peerLive: live = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fleet-peer-"));
   const lock = await lockDir(dir);
   const accepted = [], events = [];
   const self = { host: h.host, aud: AUD, fleet: F.fleet };
-  const peerLive = (c) => { if (revoked.has(c.body.host)) throw new FleetError("host_revoked", "revoked"); };
+  const peerLive = live ?? ((c) => { if (revoked.has(c.body.host)) throw new FleetError("host_revoked", "revoked"); });
   const peers = peerSessions({ self });
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self, encKey: h.encKey, cert: h.cert, chain: () => F.chain, store: openChannelStore(dir, lock),
     live: () => {}, peerLive, onSession: (s) => { accepted.push(s); peers.add(s); }, log: (e) => events.push(e), freshness, intervalMs: 3_600_000 });
@@ -179,6 +179,22 @@ test("peerSessions: a newer dial (higher stamp) replaces the older (4009) in eit
   assert.throws(() => P.add(fakeSession(h, { dialed: true, stamp: undefined })), (e) => e.code === "bad_form", "a session without a stamp");
 });
 
+test("peerSessions: a session already closed never displaces the held one, and is never held", () => {
+  const me = { host: newId() }, h = newId();
+  const P = peerSessions({ self: me });
+  const dead = fakeSession(h, { dialed: true, stamp: 99 });
+  dead.close(1000);
+  assert.equal(P.add(dead), null, "nothing held: null");
+  assert.equal(P.get(h), null);
+  const live = fakeSession(h, { dialed: true, stamp: 100 });
+  assert.equal(P.add(live), live);
+  const closed = fakeSession(h, { dialed: true, stamp: 101 });
+  closed.close(1000);
+  assert.equal(P.add(closed), live, "the held one is answered");
+  assert.equal(live.closed, false, "and stays open");
+  assert.equal(P.get(h), live);
+});
+
 test("peerSessions: a simultaneous dial (different dialers, stamps within the race window) keeps the session dialed by the lower host id, on both hosts alike, whichever arrives first", () => {
   const [lo, hi] = [newId(), newId()].sort();
   for (const loFirst of [true, false]) {
@@ -283,7 +299,7 @@ test("a dialed session is rechecked like an accepted one once adopted: a revoked
   const freshness = { refresh: async () => fresh };
   const A = await hostOn(t, F, await F.mkHost(), { freshness }), B = await hostOn(t, F, await F.mkHost());
   // (revoked)
-  const s1 = A.L.adopt(await A.dial(B));
+  const s1 = await A.L.adopt(await A.dial(B));
   assert.ok(A.L.sessions().includes(s1));
   A.revoked.add(B.host);
   await A.L.recheck();
@@ -292,7 +308,7 @@ test("a dialed session is rechecked like an accepted one once adopted: a revoked
   assert.ok(await until(() => !A.L.sessions().includes(s1)), "and out of the live set once its socket has closed");
   A.revoked.clear();
   // (stale)
-  const s2 = A.L.adopt(await A.dial(B));
+  const s2 = await A.L.adopt(await A.dial(B));
   fresh = false;
   await A.L.recheck();
   assert.equal(s2.closed, true, "stale heads: closed");
@@ -304,8 +320,128 @@ test("a dialed session is rechecked like an accepted one once adopted: a revoked
   fresh = true;
   // (adopt: a dialed peer session only)
   assert.ok(await until(() => B.accepted.length > 0));
-  assert.throws(() => B.L.adopt(B.accepted[0]), (e) => e.code === "bad_form", "an accepted session");
-  assert.throws(() => A.L.adopt({ kind: "browser", dialed: true }), (e) => e.code === "bad_form", "not a peer session");
+  await assert.rejects(B.L.adopt(B.accepted[0]), (e) => e.code === "bad_form", "an accepted session");
+  await assert.rejects(A.L.adopt({ kind: "browser", dialed: true }), (e) => e.code === "bad_form", "not a peer session");
+  // (the publish point: a peer revoked while its dial was pending is refused at adopt, closed 4001, never live)
+  const s3 = await A.dial(B);
+  A.revoked.add(B.host);
+  await assert.rejects(A.L.adopt(s3), (e) => e.code === "host_revoked");
+  assert.equal(s3.closed, true);
+  assert.ok(!A.L.sessions().includes(s3));
+  A.revoked.clear();
+  // (a session that closed before adopt isn't taken)
+  const s4 = await A.dial(B);
+  s4.close();
+  await assert.rejects(A.L.adopt(s4), (e) => e instanceof PeerUnreachable);
+  assert.ok(!A.L.sessions().includes(s4));
+});
+
+test("the accepting side publishes nothing a waiting handshake no longer may: the listener closed during its freshness read (refused, no session), and a peer revoked by a re-read that landed during its check (checked again against the new chain: refused)", async (t) => {
+  const F = await fleetOf();
+  const B = await hostOn(t, F, await F.mkHost());
+  // (shutdown)
+  let release, reached;
+  const gate = new Promise((r) => { release = r; }), atRefresh = new Promise((r) => { reached = r; });
+  const A = await hostOn(t, F, await F.mkHost(), { freshness: { refresh: async () => { reached(); await gate; return true; } } });
+  const pending = B.dial(A);
+  pending.catch(() => {});
+  await atRefresh;
+  // (close doesn't wait for the handshake: that socket is ended with the rest, well inside the dial's 2 s)
+  assert.equal(await Promise.race([A.L.close().then(() => "closed"), new Promise((r) => setTimeout(() => r("hung"), 1000))]), "closed");
+  release();
+  await assert.rejects(pending, (e) => e instanceof PeerUnreachable);
+  assert.equal(A.accepted.length, 0, "no session published");
+  // (a re-read during the check: the first check passes against the chain it began with, the new chain revokes)
+  const chain0 = F.chain;
+  t.after(() => { F.chain = chain0; });
+  let calls = 0;
+  const C = await hostOn(t, F, await F.mkHost(), { peerLive: () => {
+    if (calls++ === 0) { F.chain = { ...F.chain }; return; } // (a recheck's re-read replaced the chain meanwhile)
+    throw new FleetError("host_revoked", "revoked in the new chain");
+  } });
+  await assert.rejects(B.dial(C), (e) => e instanceof PeerUnreachable);
+  assert.equal(calls, 2, "checked again against the new chain");
+  assert.equal(C.accepted.length, 0, "no session published");
+  F.chain = chain0;
+});
+
+/** A responder holding B's key that answers message 1 only once `gate` resolves (a dial held pending at message 2). */
+async function heldResponder(t, F, B, gate, got) {
+  const srv = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  t.after(() => srv.close());
+  await new Promise((r) => srv.once("listening", r));
+  srv.on("connection", (ws) => ws.once("message", async (d) => {
+    const R = responder({ s: B.encKey, prologue: peerPrologue({ fleet: F.fleet, aud: AUD, to: B.host }) });
+    R.readMessage1(new Uint8Array(d));
+    got();
+    await gate;
+    ws.send(R.writeMessage2(enc(canonText({ host: B.host }))).message, { binary: true });
+  }));
+  return `ws://127.0.0.1:${srv.address().port}`;
+}
+
+test("hub.dial publishes nothing a pending dial no longer may: the peer removed from the chain while message 2 was held (refused, no session, no handler); the listener closed during the dial's freshness read (no session, no handler); and the chain is read after that re-read, so a peer it enrolls connects on the first dial", async (t) => {
+  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const F = await fleetOf(), G = await fleetOf();
+  const me = await F.mkHost(), other = await F.mkHost();
+  let chainNow = F.chain, onSync = async () => {};
+  const mkL = async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fleet-peer-pub-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store: { grants: { currentBytes: () => null, highwater: { gen: 0 } } },
+      sync: { snapshot: () => chainNow, sync: async () => { await onSync(); return { status: "current" }; } } };
+    const seen = [];
+    const hub = { handlers: new Set([(s) => seen.push(s)]), sessions: new Set() };
+    const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+    return { L, hub, seen };
+  };
+  // (revocation while message 2 is held: the existing session is closed by the recheck, the pending one never opens)
+  {
+    const { L, hub, seen } = await mkL();
+    t.after(() => L.close());
+    let release, reached;
+    const gate = new Promise((r) => { release = r; }), atM1 = new Promise((r) => { reached = r; });
+    const url = await heldResponder(t, F, other, gate, reached);
+    const pending = hub.dial({ certBytes: other.bytes, url });
+    await atM1;
+    chainNow = G.chain; // (the peer's signer is no longer in this host's chain)
+    release();
+    await assert.rejects(pending, (e) => e instanceof FleetError);
+    assert.equal(L.sessions().length, 0, "no live session");
+    assert.equal(seen.length, 0, "no handler ran");
+    assert.equal(hub.peers.get(other.host), null);
+    chainNow = F.chain;
+  }
+  // (shutdown during the dial's freshness read)
+  {
+    const O = await hostOn(t, F, other);
+    const { L, hub, seen } = await mkL();
+    let release, reached;
+    const gate = new Promise((r) => { release = r; }), atSync = new Promise((r) => { reached = r; });
+    onSync = async () => { reached(); await gate; };
+    const pending = hub.dial({ certBytes: other.bytes, url: O.url });
+    await atSync;
+    await L.close();
+    release();
+    await assert.rejects(pending, (e) => e instanceof PeerUnreachable);
+    assert.equal(L.sessions().length, 0, "no live session");
+    assert.equal(seen.length, 0, "no handler ran");
+    assert.ok(await until(() => O.accepted.every((s) => s.closed)), "the peer's end is closed too");
+    onSync = async () => {};
+  }
+  // (the chain the dial verifies against is the one after its own re-read)
+  {
+    const O = await hostOn(t, F, other);
+    const { L, hub, seen } = await mkL();
+    t.after(() => L.close());
+    chainNow = G.chain;
+    onSync = async () => { chainNow = F.chain; };
+    const s = await hub.dial({ certBytes: other.bytes, url: O.url });
+    assert.equal(s.closed, false, "connected on the first attempt");
+    assert.equal(seen.length, 1);
+    s.close();
+    onSync = async () => {};
+  }
 });
 
 /** A responder holding B's key that answers message 1 and then sends `frames` (encrypted) in the same turn as message 2. */

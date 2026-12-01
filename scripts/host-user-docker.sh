@@ -37,7 +37,10 @@ if [ "${1:-}" = "--real-turn" ]; then
   fi
   # (the real-turn args, each quoted for the inner shell)
   q=""; for a in "$@"; do q="$q '$(printf %s "$a" | sed "s/'/'\\\\''/g")'"; done
-  docker run "${common[@]}" --network host "${cred[@]}" -e NPM_CONFIG_PREFIX=/tmp/npm "$IMAGE" sh -euc "$prelude
+  # (the slim image has no CA certificates: a CLI that uses the system's roots, as codex does, gets this machine's,
+  #  read-only; claude and opencode carry their own)
+  certs=(); [ -d /etc/ssl/certs ] && certs=(-v /etc/ssl/certs:/etc/ssl/certs:ro)
+  docker run "${common[@]}" --network host "${certs[@]}" "${cred[@]}" -e NPM_CONFIG_PREFIX=/tmp/npm "$IMAGE" sh -euc "$prelude
     npm install -g --silent $pkg >/dev/null || { echo 'installing the $cli CLI failed' >&2; exit 1; }
     PATH=/tmp/npm/bin:\$PATH node scripts/host-user-real-turn.mjs $q"
 else

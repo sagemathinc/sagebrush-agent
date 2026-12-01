@@ -25,7 +25,10 @@ if (ollama) {
   // (opencode's config, by OPENCODE_CONFIG, inherited by the agent's CLI: Ollama's OpenAI-compatible endpoint)
   const cfg = join(s, "opencode-ollama.json");
   writeFileSync(cfg, JSON.stringify({ $schema: "https://opencode.ai/config.json", provider: { ollama: { npm: "@ai-sdk/openai-compatible", name: "Ollama",
-    options: { baseURL: "http://127.0.0.1:11434/v1" }, models: { [ollama]: { name: ollama } } } } }), { mode: 0o600 });
+    options: { baseURL: "http://127.0.0.1:11434/v1" }, models: { [ollama]: { name: ollama } } } },
+    // (a reply-only check: a small local model otherwise tries to write the answer to a file, which opencode's
+    //  non-interactive run rejects, ending the turn with no text)
+    tools: { write: false, edit: false, bash: false, patch: false } }), { mode: 0o600 });
   process.env.OPENCODE_CONFIG = cfg;
   model ??= `ollama/${ollama}`;
 }

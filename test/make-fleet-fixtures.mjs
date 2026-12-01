@@ -7,7 +7,8 @@
 // Each case gives its inputs as exact bytes or JSON, and its expected result: "ok" or a reason code from
 // schema/fleet/reasons.json. Stateful cases carry everything a verifier needs (the chain entries, the context).
 
-import { b64, enc, idOfBytes, canonText, keyFromSeed, seal, sealAdd, signedBytes, FREEZE, hostFingerprint, fleetFingerprint, showFingerprint, preimageHash, sha256b64 } from "../lib/fleet/index.mjs";
+import { b64, enc, idOfBytes, canonText, keyFromSeed, seal, sealAdd, signedBytes, FREEZE, hostFingerprint, fleetFingerprint, showFingerprint, preimageHash, sha256b64,
+  deriveKeyPair, hpkeSeal, sealHostCandidates } from "../lib/fleet/index.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const NOW = 1_800_000_000_000;
@@ -733,6 +734,34 @@ export async function build() {
     await fp("one byte more after the genesis's text: other bytes, another fingerprint", fleet, honest[0] + " "),
   ];
 
+  // ---- 11. a host's candidate list (sb.host-candidates.v1, fleet reachability r2 §4): signed by the objects' host
+  // under its certificate above; browser entries in plaintext, host entries sealed per peer to an X25519 key from
+  // deriveKeyPair(enc_ikm). Each case opens as its ctx says: `self` names the reading peer ("p2-as-p1": peer 2's key
+  // reading peer 1's section), `current` the list held before, `revoked` the certificate's state.
+  const HC = await buildHostCandidates({ fleet, host, H, H2, N, nId, signer, certHash, keyFromSeed, seed, id });
+  // ---- 12. an agent's message to an agent on another host (sb.host-message.v1, fleet reachability r2 §3): signed by
+  // the objects' host under its certificate, checked by the receiving host (to_host) under the grants it holds
+  const HM = buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, honest, id });
+  // ---- 13. the Worker's freshness receipt (sb.fleet-head.v1, the freshness rule) against the honest chain's service keys, and
+  // the host's freshness timer as event sequences on a monotonic clock
+  // (two fetched chains past the honest head, for the second phase of an ahead receipt: two policy entries, or a
+  // service-key rotation to S3 and a policy entry)
+  const policyOn = () => enc(next(N, nId, "policy", { policy: { require_native_for_widening: true } }));
+  restore();
+  push(policyOn()); push(policyOn());
+  const fetchedPlain = [...entries];
+  restore();
+  const S3 = keyFromSeed(seed(80));
+  push(enc(next(N, nId, "service-key", { service_key: { id: id(170), alg: "ed25519", key: b64(S3.raw) } }))); push(policyOn());
+  const fetchedRotated = [...entries];
+  restore();
+  // (and a rotation AFTER the first new entry: a policy entry, the rotation to S3, a policy entry)
+  push(policyOn());
+  push(enc(next(N, nId, "service-key", { service_key: { id: id(170), alg: "ed25519", key: b64(S3.raw) } }))); push(policyOn());
+  const fetchedRotatedLater = [...entries];
+  restore();
+  const FH = buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed, fetchedPlain, fetchedRotated, fetchedRotatedLater, S3 });
+
   return {
     $comment: "Shared fleet-protocol vectors (agent-autonomous-schemas.md r2.5 §9, §3.7.5, §3.8.3). Built by test/make-fleet-fixtures.mjs; every implementation must agree with every case. Mock data only: no real key, device or host.",
     freeze: FREEZE.sha256,
@@ -753,7 +782,421 @@ export async function build() {
     model_bounds: { pattern: "^[A-Za-z0-9][A-Za-z0-9_:@-]*([./][A-Za-z0-9][A-Za-z0-9_:@-]*)*$", minLength: 1, maxLength: 128 },
     // the broker rights, pinned (the schema's $defs/right must list exactly these, in this order)
     broker_rights: ["codex-access-token", "messages", "memory", "workspace", "browser"],
+    host_candidates: { chain: honest, host_cert: cert, ...HC },
+    host_messages: { chain: honest, host_cert: cert, ...HM },
+    fleet_heads: { chain: honest, ...FH },
   };
+}
+
+// (section 13, the freshness receipts and the timer)
+function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed, fetchedPlain, fetchedRotated, fetchedRotatedLater, S3 }) {
+  const sv = (sid, k) => ({ kind: "service", id: sid, alg: "ed25519", key: k.key });
+  const d = (n) => b64(new Uint8Array(32).fill(n));
+  const nonce = d(41), other = d(42);
+  const known = { chain_seq: headAt.seq, head_hash: headAt.hash, grant_gen: 3, grant_digest: d(43) };
+  const body = (extra = {}) => ({ fleet, aud: AUD, host, nonce, ...known, issued_at_ms: NOW - 1000, expires_at_ms: NOW + 29_000, ...extra });
+  const head = (extra, k = S2, sg = sv(s2Id, S2)) => txt(seal("sb.fleet-head.v1", sg, body(extra), k));
+  const h0 = head();
+  const cases = [];
+  // (expect is "ok" or a reason code; an accepted receipt's status is "equal" or "ahead")
+  const add = (name, bytes, expect, ctx = {}) => cases.push(expect === "equal" || expect === "ahead" ? { name, bytes, ctx, expect: "ok", status: expect } : { name, bytes, ctx, expect });
+  add("an equal receipt", h0, "equal");
+  add("a receipt with the chain ahead", head({ chain_seq: headAt.seq + 2, head_hash: d(44) }), "ahead");
+  add("a receipt with the grant ahead", head({ grant_gen: 4, grant_digest: d(45) }), "ahead");
+  add("a receipt before the host's first grant (both null, known null)", head({ grant_gen: null, grant_digest: null }), "equal", { known: { ...known, grant_gen: null, grant_digest: null } });
+  add("a first grant against a known null", h0, "ahead", { known: { ...known, grant_gen: null, grant_digest: null } });
+  add("a replayed receipt (another nonce than the one just sent)", h0, "replay", { nonce: other });
+  add("a reused nonce", h0, "replay", { seen: [nonce] });
+  add("the right nonce with a lower seq", head({ chain_seq: s1Seq, head_hash: d(46) }, S1, sv(s1Id, S1)), "chain_fork");
+  add("an equal seq with another hash (a fork)", head({ head_hash: d(47) }), "chain_fork");
+  add("an equal gen with another digest (a substitution)", head({ grant_digest: d(48) }), "stale_generation");
+  add("a lower grant gen", head({ grant_gen: 2, grant_digest: d(49) }), "stale_generation");
+  add("no grant against a known one", head({ grant_gen: null, grant_digest: null }), "stale_generation");
+  add("grant_gen without a digest", head({ grant_digest: null }), "bad_form");
+  add("a wrong service key (another key under the service key's id)", head({}, keyFromSeed(seed(51)), sv(s2Id, keyFromSeed(seed(51)))), "bad_signature");
+  add("the service key's id, another key's signature", head({}, keyFromSeed(seed(51))), "bad_signature");
+  add("a key replaced before the receipt's seq", head({}, S1, sv(s1Id, S1)), "bad_signature");
+  add("a device's signature", txt(enc(canonText({ v: 1, type: "sb.fleet-head.v1", signer: signer(N, nId), body: body(), sig: b64(N.sign(signedBytes("sb.fleet-head.v1", signer(N, nId), body()))) }))), "bad_signature");
+  add("a receipt for another host", head({ host: id(160) }), "not_granted");
+  add("another fleet", head({ fleet: id(161) }), "bad_form");
+  add("another audience", head({ aud: "https://sagebrush.space" }), "bad_audience");
+  add("an extra field", head({ version: 1 }), "bad_form");
+  add("a lifetime of exactly 60 s", head({ issued_at_ms: NOW - 1000, expires_at_ms: NOW + 59_000 }), "equal");
+  add("a lifetime of 61 s", head({ issued_at_ms: NOW - 1000, expires_at_ms: NOW + 60_000 }), "bad_form");
+  add("a lifetime of 0", head({ issued_at_ms: NOW, expires_at_ms: NOW }), "bad_form");
+  add("issued_at at now + 30 s", head({ issued_at_ms: NOW + 30_000, expires_at_ms: NOW + 60_000 }), "equal");
+  add("issued_at at now + 31 s", head({ issued_at_ms: NOW + 31_000, expires_at_ms: NOW + 61_000 }), "clock_skew");
+  add("far in the future, though not expired", head({ issued_at_ms: NOW + 3_600_000, expires_at_ms: NOW + 3_660_000 }), "clock_skew");
+  add("now at expires_at + 30 s", head({ issued_at_ms: NOW - 50_000, expires_at_ms: NOW - 30_000 }), "equal");
+  add("now at expires_at + 31 s", head({ issued_at_ms: NOW - 51_000, expires_at_ms: NOW - 31_000 }), "clock_skew");
+  add("an arrival age of 90 s", head({ issued_at_ms: NOW - 90_000, expires_at_ms: NOW - 30_000 }), "equal");
+  add("an arrival age of 91 s", head({ issued_at_ms: NOW - 91_000, expires_at_ms: NOW - 31_000 }), "clock_skew");
+  // (the same boundaries to the millisecond)
+  add("a lifetime of 60 000 ms", head({ issued_at_ms: NOW - 1000, expires_at_ms: NOW + 59_000 }), "equal");
+  add("a lifetime of 60 001 ms", head({ issued_at_ms: NOW - 1000, expires_at_ms: NOW + 59_001 }), "bad_form");
+  add("issued_at at now + 30 000 ms", head({ issued_at_ms: NOW + 30_000, expires_at_ms: NOW + 30_001 }), "equal");
+  add("issued_at at now + 30 001 ms", head({ issued_at_ms: NOW + 30_001, expires_at_ms: NOW + 30_002 }), "clock_skew");
+  add("now at expires_at + 30 000 ms", head({ issued_at_ms: NOW - 30_001, expires_at_ms: NOW - 30_000 }), "equal");
+  add("now at expires_at + 30 001 ms", head({ issued_at_ms: NOW - 30_002, expires_at_ms: NOW - 30_001 }), "clock_skew");
+  add("an arrival age of 90 000 ms", head({ issued_at_ms: NOW - 90_000, expires_at_ms: NOW - 30_000 }), "equal");
+  add("an arrival age of 90 001 ms (with a 60 s life, also 30 001 ms past expiry: the age bound follows from the others)", head({ issued_at_ms: NOW - 90_001, expires_at_ms: NOW - 30_001 }), "clock_skew");
+
+  // the timer: each sequence starts from freshInit(pins) and checks { admit, live } (and fetch, pins) after each step.
+  // A receipt is verifyFleetHead's result; `wall` is the wall clock, which the timer never reads.
+  const r = (n, status = "equal", p = known) => ({ status, ahead: { chain: status === "ahead", grant: false }, nonce: n, ...p });
+  const higher = { ...known, chain_seq: known.chain_seq + 1, head_hash: d(52) };
+  const RUN = { admit: true, live: "run" }, SUSPEND = { admit: false, live: "suspend" };
+  const step = (mono, event, expect) => ({ mono, event, expect });
+  const freshness = [
+    { name: "at boot: suspended until the first verified success, through invalid answers", steps: [
+      step(0, { kind: "poll-invalid" }, SUSPEND), step(1000, { kind: "poll-sent", nonce: d(60) }, SUSPEND), step(2000, { kind: "poll-invalid" }, SUSPEND),
+      step(3000, { kind: "poll-ok-equal", receipt: r(d(60)) }, RUN)] },
+    { name: "5 minutes of only invalid answers suspend; the next valid one resumes", steps: [
+      step(0, { kind: "poll-sent", nonce: d(61) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(61)) }, RUN),
+      step(60_000, { kind: "poll-sent", nonce: d(62) }, RUN), step(61_000, { kind: "poll-invalid" }, RUN), step(300_999, { kind: "poll-invalid" }, RUN),
+      step(301_000, { kind: "poll-invalid" }, SUSPEND), step(302_000, { kind: "poll-sent", nonce: d(63) }, SUSPEND),
+      step(303_000, { kind: "poll-ok-equal", receipt: r(d(63)) }, RUN)] },
+    { name: "a receipt relayed by a peer (another nonce) never resumes", steps: [
+      step(0, { kind: "poll-sent", nonce: d(64) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(65)) }, SUSPEND),
+      step(2000, { kind: "poll-ok-equal", receipt: r(d(64)) }, RUN)] },
+    { name: "a nonce counts once: the same receipt again doesn't reset the deadline", steps: [
+      step(0, { kind: "poll-sent", nonce: d(66) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(66)) }, RUN),
+      step(200_000, { kind: "poll-ok-equal", receipt: r(d(66)) }, RUN), step(301_000, { kind: "poll-invalid" }, SUSPEND)] },
+    { name: "suspended, then a pushed newer head verifies: run, and the pins move", steps: [
+      step(0, { kind: "poll-sent", nonce: d(67) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(67)) }, RUN),
+      step(301_000, { kind: "poll-invalid" }, SUSPEND), step(302_000, { kind: "push", pins: higher }, { ...RUN, pins: higher })] },
+    { name: "an equal or older push is ignored, and doesn't reset the deadline", steps: [
+      step(0, { kind: "poll-sent", nonce: d(68) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(68)) }, RUN),
+      step(100_000, { kind: "push", pins: known }, { ...RUN, pins: known }),
+      step(200_000, { kind: "push", pins: { ...known, chain_seq: known.chain_seq - 1, head_hash: d(53) } }, { ...RUN, pins: known }),
+      step(250_000, { kind: "push", pins: { ...known, head_hash: d(54) } }, { ...RUN, pins: known }),
+      step(301_000, { kind: "poll-invalid" }, SUSPEND)] },
+    { name: "a peer's claim above the pins: fetch, never persisted", steps: [
+      step(0, { kind: "poll-sent", nonce: d(69) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(69)) }, RUN),
+      step(2000, { kind: "peer-claim", claim: { ...known, chain_seq: known.chain_seq + 7, head_hash: d(55) } }, { ...RUN, fetch: true, pins: known }),
+      step(3000, { kind: "peer-claim", claim: { ...known, grant_gen: 9, grant_digest: d(56) } }, { ...RUN, fetch: true, pins: known }),
+      step(4000, { kind: "peer-claim", claim: { ...known, head_hash: d(57) } }, { ...RUN, fetch: true, pins: known }),
+      step(5000, { kind: "peer-claim", claim: known }, { ...RUN, fetch: false, pins: known }),
+      step(6000, { kind: "peer-claim", claim: { ...known, chain_seq: known.chain_seq - 1, head_hash: d(58) } }, { ...RUN, fetch: false, pins: known })] },
+    { name: "an ahead receipt counts only once the fetch verifies", steps: [
+      step(0, { kind: "poll-sent", nonce: d(70) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(70), "ahead", higher) }, SUSPEND),
+      step(2000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(70), "ahead", higher), pins: higher } }, SUSPEND),
+      step(3000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(70), "ahead", higher), finalized: true, finalized_at_ms: NOW, pins: higher } }, { ...RUN, pins: higher })] },
+    { name: "a fetch that didn't reach the receipt's head counts for nothing", steps: [
+      step(0, { kind: "poll-sent", nonce: d(71) }, SUSPEND),
+      step(1000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(71), "ahead", { ...higher, chain_seq: higher.chain_seq + 1, head_hash: d(59) }), finalized: true, finalized_at_ms: NOW, pins: higher } }, { ...SUSPEND, pins: known })] },
+    { name: "the deadline tracks the monotonic clock, not wall time", steps: [
+      { ...step(0, { kind: "poll-sent", nonce: d(72) }, SUSPEND), wall: NOW },
+      { ...step(1000, { kind: "poll-ok-equal", receipt: r(d(72)) }, RUN), wall: NOW + 1000 },
+      { ...step(299_999, { kind: "poll-invalid" }, RUN), wall: NOW - 3_600_000 },
+      { ...step(301_000, { kind: "poll-invalid" }, SUSPEND), wall: NOW - 3_500_000 }] },
+    { name: "a push between a poll and its receipt: the push resumes; the receipt, now below the pins, doesn't reset", steps: [
+      step(0, { kind: "poll-sent", nonce: d(75) }, SUSPEND), step(1000, { kind: "push", pins: higher }, { ...RUN, pins: higher }),
+      step(2000, { kind: "poll-ok-equal", receipt: r(d(75)) }, { ...RUN, pins: higher }), step(301_000, { kind: "poll-invalid" }, SUSPEND)] },
+    { name: "a finalized result without its finalize instant, or for another nonce, never resumes", steps: [
+      step(0, { kind: "poll-sent", nonce: d(77) }, SUSPEND),
+      step(1000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(77), "ahead", higher), finalized: true, pins: higher } }, { ...SUSPEND, pins: known }),
+      step(2000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(78), "ahead", higher), finalized: true, finalized_at_ms: NOW, pins: higher } }, { ...SUSPEND, pins: known }),
+      step(3000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(77), "ahead", higher), finalized: true, finalized_at_ms: NOW, pins: higher } }, { ...RUN, pins: higher })] },
+  ];
+  // the second phase: each receipt is ahead at the honest pin (verifyFleetHead), then finalized against a fetched chain
+  // (finalizeFleetHead) and, when it is, fed to the timer as poll-ok-ahead-verified; `resumes` is the timer's answer
+  const chainHash = (entries, n) => { const x = JSON.parse(entries[n]); return sha256b64(signedBytes(x.type, x.signer, x.body)); };
+  const top = fetchedPlain.length - 1;
+  const fin = [];
+  const addFin = (name, bytes, fetched, expect, resumes) => fin.push({ name, bytes, fetched, expect, resumes });
+  addFin("the same key still in force at the claimed seq: finalized, and it resumes", head({ chain_seq: top, head_hash: chainHash(fetchedPlain, top) }), "plain", "ok", true);
+  addFin("a seq inside the fetched chain, below its head: finalized, and it resumes", head({ chain_seq: top - 1, head_hash: chainHash(fetchedPlain, top - 1) }), "plain", "ok", true);
+  addFin("an old key, replaced before the claimed seq on the fetched chain: refused, and it doesn't resume", head({ chain_seq: top, head_hash: chainHash(fetchedRotated, top) }), "rotated", "bad_signature", false);
+  addFin("the new key at the claimed seq: finalized, and it resumes", head({ chain_seq: top, head_hash: chainHash(fetchedRotated, top) }, S3, sv(id(170), S3)), "rotated", "ok", true);
+  addFin("a head the fetched chain doesn't have at that seq: refused", head({ chain_seq: top, head_hash: d(73) }), "plain", "chain_fork", false);
+  addFin("a seq past the fetched head: refused", head({ chain_seq: top + 1, head_hash: d(74) }), "plain", "device_unknown", false);
+  // (the freshness and grant checks at finalize: `now_ms` is the wall clock when the fetch completes, `nonce_seen`
+  // whether another success consumed the nonce meanwhile, `grant` the fetched grant when it isn't the pinned one)
+  const ok7 = head({ chain_seq: top, head_hash: chainHash(fetchedPlain, top) });
+  fin.push(
+    { name: "finalized 20 s after verify, inside the receipt's window: it resumes", bytes: ok7, fetched: "plain", now_ms: NOW + 20_000, expect: "ok", resumes: true },
+    { name: "fresh at verify, expired by finalize (an hour later): refused, the timer stays suspended", bytes: ok7, fetched: "plain", now_ms: NOW + 3_600_000, expect: "clock_skew", resumes: false },
+    { name: "the nonce consumed during the fetch (another success first): refused", bytes: ok7, fetched: "plain", nonce_seen: true, expect: "replay", resumes: false },
+    { name: "the fetched chain matches, the fetched grant has another digest: refused", bytes: ok7, fetched: "plain", grant: { gen: known.grant_gen, digest: d(76) }, expect: "stale_generation", resumes: false },
+    { name: "the fetched chain matches, the fetched grant has another gen: refused", bytes: ok7, fetched: "plain", grant: { gen: known.grant_gen + 1, digest: known.grant_digest }, expect: "stale_generation", resumes: false },
+    { name: "a key rotated after the receipt's seq, before the fetched head: the old key holds at the receipt's seq, and it resumes",
+      bytes: head({ chain_seq: headAt.seq + 1, head_hash: chainHash(fetchedRotatedLater, headAt.seq + 1) }), fetched: "rotatedLater", expect: "ok", resumes: true },
+  );
+  const finalize = { chains: { plain: fetchedPlain, rotated: fetchedRotated, rotatedLater: fetchedRotatedLater }, cases: fin };
+  return { host, nonce, known, now_ms: NOW, cases, freshness, finalize, deadline_ms: 300_000, control_events: ["poll-ok-equal", "poll-ok-ahead-verified", "push"] };
+}
+
+// (section 12, the host messages)
+function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, honest, id }) {
+  const hs = { kind: "host", id: host, alg: "ed25519", key: H.key };
+  const hashes = honest.map((e) => { const x = JSON.parse(e); return sha256b64(signedBytes(x.type, x.signer, x.body)); });
+  const head = hashes.length - 1;
+  const to = id(150), toAgent = id(151), tag2 = id(152);
+  const channel = b64(new Uint8Array(32).fill(21));
+  const digest = (n) => b64(new Uint8Array(32).fill(n));
+  const window = { not_before_ms: NOW - 1000, not_after_ms: NOW + 3_600_000 };
+  const g = (h, agents, extra = {}) => ({ host: h, ...window, agents, ...extra });
+  const grants = {
+    sender: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }]) },
+    recipient: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }]) },
+    sender_no_messages: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: [], tags: [tag] }]) },
+    sender_every_other_right: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["codex-access-token", "memory", "workspace", "browser"], tags: [tag] }]) },
+    recipient_no_messages: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["browser"], tags: [tag] }]) },
+    recipient_other_tags: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages"], tags: [tag2] }]) },
+    sender_expired: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], { not_after_ms: NOW }) },
+    sender_other_host: { gen: 3, digest: digest(31), body: g(id(153), [{ agent, broker: ["messages"], tags: [tag] }]) },
+  };
+  const body = (extra = {}) => ({ fleet, aud: AUD, from_host: host, from_agent: agent, to_host: to, to_agent: toAgent, id: id(154), at_ms: NOW - 1000,
+    not_after_ms: NOW + 600_000, channel, chain_seq: head, head_hash: hashes[head], grant_gen: 3, grant_digest: digest(31), text: "the lattice run finished: 42 reduced bases", ...extra });
+  const msg = (extra, k = H, sg = hs) => txt(seal("sb.host-message.v1", sg, body(extra), k));
+  const m0 = msg();
+  const cases = [];
+  // (expect is "ok" or a reason code; an accepted message's outcome is "deliver", or "fetch" and what to fetch first)
+  const OUTCOMES = /^(deliver|fetch( chain)?( grant)?)$/;
+  const add = (name, bytes, expect, ctx = {}) => cases.push(OUTCOMES.test(expect) ? { name, bytes, ctx, expect: "ok", outcome: expect } : { name, bytes, ctx, expect });
+  add("a message", m0, "deliver");
+  add("a message from an agent at the rate's last slot", m0, "deliver", { sent: 59 });
+  add("a message over the rate", m0, "rate", { sent: 60 });
+  add("signed by a device", txt(enc(canonText({ v: 1, type: "sb.host-message.v1", signer: signer(N, nId), body: body(), sig: b64(N.sign(signedBytes("sb.host-message.v1", signer(N, nId), body()))) }))), "bad_signature");
+  add("another host's key under the sender's id", msg({}, H2, { ...hs, key: H2.key }), "bad_signature");
+  add("the sender's key id, another key's signature", msg({}, H2), "bad_signature");
+  add("a body naming another sending host", msg({ from_host: id(155) }), "bad_signature");
+  add("the sending host's certificate revoked", m0, "host_revoked", { revoked: true });
+  add("another fleet", msg({ fleet: id(156) }), "bad_form");
+  add("another audience", msg({ aud: "https://sagebrush.space" }), "bad_audience");
+  add("an extra field (a right)", msg({ rights: ["memory"] }), "bad_form");
+  add("a message for another host", msg({ to_host: id(157) }), "not_granted");
+  add("a message to the sending host itself", msg({ to_host: host }), "bad_form", { host });
+  add("a message bound to another channel", m0, "not_granted", { channel: b64(new Uint8Array(32).fill(22)) });
+  add("a lifetime of exactly 1 hour", msg({ not_after_ms: NOW - 1000 + 3_600_000 }), "deliver");
+  add("a lifetime over 1 hour", msg({ not_after_ms: NOW - 1000 + 3_600_001 }), "bad_form");
+  add("an expired message", msg({ at_ms: NOW - 600_000, not_after_ms: NOW }), "grant_expired");
+  add("a message from the future", msg({ at_ms: NOW + 300_001, not_after_ms: NOW + 600_000 }), "grant_expired");
+  add("a text of exactly 64 KiB", msg({ text: "\u00e9".repeat(32768) }), "deliver");
+  add("a text one byte over 64 KiB", msg({ text: "\u00e9".repeat(32768) + "x" }), "limit");
+  add("a message id already delivered (a replay)", m0, "replay", { seen: [id(154)] });
+  add("a chain ahead of this host's: fetch first, never delivered on the claim", msg({ chain_seq: head + 1, head_hash: digest(33) }), "fetch chain");
+  add("the same chain seq, another head (a fork)", msg({ head_hash: digest(33) }), "chain_fork");
+  add("an older chain seq on this host's chain", msg({ chain_seq: head - 2, head_hash: hashes[head - 2] }), "deliver");
+  add("an older chain seq with another hash (a fork)", msg({ chain_seq: head - 2, head_hash: hashes[head - 1] }), "chain_fork");
+  add("a sender grant ahead of the one held: fetch first", msg({ grant_gen: 4, grant_digest: digest(34) }), "fetch grant");
+  add("both ahead: fetch both", msg({ chain_seq: head + 3, head_hash: digest(33), grant_gen: 9, grant_digest: digest(34) }), "fetch chain grant");
+  add("the same grant gen, another digest (a substitution)", msg({ grant_digest: digest(34) }), "stale_generation");
+  add("an older sender grant than the one held", msg({ grant_gen: 2, grant_digest: digest(35) }), "deliver");
+  add("a sender without the messages right", m0, "not_granted", { sender: "sender_no_messages" });
+  add("a sender with every other right but messages (none implies it)", m0, "not_granted", { sender: "sender_every_other_right" });
+  add("a recipient that hasn't opted in", m0, "not_granted", { recipient: "recipient_no_messages" });
+  add("agents sharing no tag", m0, "not_granted", { recipient: "recipient_other_tags" });
+  add("a recipient that isn't active", m0, "not_granted", { active: false });
+  add("a recipient not in this host's grant", msg({ to_agent: id(158) }), "not_granted");
+  add("the sender's grant expired", m0, "grant_expired", { sender: "sender_expired" });
+  add("a sender grant of another host", m0, "not_granted", { sender: "sender_other_host" });
+  add("the same id delivered before from another host: not a replay (seen is keyed by the sending host)", m0, "deliver", { seen: [id(154)], seen_host: id(159) });
+  return { host: to, channel, grants, cases };
+}
+
+// (section 11, the candidate lists: its own function, so the sections above keep their bytes)
+async function buildHostCandidates({ fleet, host, H, H2, N, nId, signer, certHash, keyFromSeed, seed, id }) {
+  const hs = { kind: "host", id: host, alg: "ed25519", key: H.key };
+  const hex = (b) => Buffer.from(b).toString("hex");
+  const ikm = (n) => Uint8Array.from({ length: 32 }, (_, i) => (n * 17 + i * 3) & 255);
+  const peers = {};
+  const peerKeys = {};
+  for (const [name, n] of [["p1", 1], ["p2", 2], ["p3", 3]]) {
+    const k = await deriveKeyPair(ikm(n));
+    peers[name] = { host: id(130 + n), enc_ikm: hex(ikm(n)) };
+    peerKeys[name] = k;
+  }
+  const P1 = peers.p1.host, P2 = peers.p2.host;
+  const ephemeral = (to) => deriveKeyPair(Uint8Array.from({ length: 32 }, (_, i) => (to.charCodeAt(i % 26) * 7 + i) & 255));
+  const header = (extra = {}) => ({ fleet, aud: AUD, host, cert: certHash, rev: 5, at_ms: NOW - 60_000, not_after_ms: NOW + 3_600_000, ...extra });
+  const tunnel = { audience: "browser", kind: "tunnel", addr: "wss://h1.agents.sagebrush.dev", proto: "wss" };
+  const url = { audience: "browser", kind: "url", addr: "wss://agents.example.org/fleet", proto: "wss" };
+  const NET_N = "gcp:projects/lab/networks/default", NET_M = "lan:3f9a0c27d1b4";
+  const hostList = [
+    { audience: "host", kind: "private", addr: "ws://10.128.0.5:7780", net: NET_N, proto: "wss+noise" },
+    { audience: "host", kind: "private", addr: "ws://192.168.1.20:7780", net: NET_M, proto: "wss+noise" },
+    { audience: "host", kind: "private", addr: "ws://[fd00:12::5]:7780", net: NET_N, proto: "wss+noise" },
+    { audience: "host", kind: "tailnet", addr: "wss://box.tail1234.ts.net", proto: "wss+noise" },
+    { audience: "host", kind: "tailnet", addr: "tcp://100.101.102.103:7780", proto: "tcp+noise" },
+    { audience: "host", kind: "tunnel", addr: "wss://h1.agents.sagebrush.dev", proto: "wss" },
+  ];
+  // (sealed by hand, so a refused section can be signed as an attacker would)
+  const section = async (b, to, list, encRaw = peerKeys[to === P1 ? "p1" : to === P2 ? "p2" : "p3"].raw) => {
+    const info = enc("sagebrush.host-candidates.v1\n" + canonText({ fleet: b.fleet, aud: b.aud, host: b.host, cert: b.cert, rev: b.rev, to }));
+    const { enc: e, ct } = await hpkeSeal(encRaw, info, new Uint8Array(0), enc(canonText(list)), await ephemeral(to));
+    return { to, enc: b64(e), ct: b64(ct) };
+  };
+  const signed = (b, k = H, sg = hs) => txt(seal("sb.host-candidates.v1", sg, b, k));
+  const list = async (browser, toP1 = null, extra = {}, more = []) => {
+    const b = { ...header(extra), candidates: browser, sealed: [] };
+    if (toP1) b.sealed.push(await section(b, P1, toP1));
+    for (const [to, l] of more) b.sealed.push(await section(b, to, l));
+    return b;
+  };
+  const full = txt(await sealHostCandidates(header(), [tunnel, url], [{ to: P1, encRaw: peerKeys.p1.raw, candidates: hostList }, { to: P2, encRaw: peerKeys.p2.raw, candidates: hostList.slice(3) }], hs, H, { ephemeral }));
+  const tunnelOnly = txt(await sealHostCandidates(header(), [tunnel], [], hs, H));
+  const addrs = (l) => l.map((c) => c.addr);
+  const one = (c) => list([c]);
+  const inP1 = async (c, extra) => signed(await list([tunnel], [c], extra));
+  const cases = [];
+  const add = (name, bytes, expect, ctx = {}, out = {}) => cases.push({ name, bytes, ctx: { self: "p1", ...ctx }, expect, ...out });
+  // valid
+  add("a tunnel-only list", tunnelOnly, "ok", {}, { browser: [tunnel.addr], host: [] });
+  add("a full list, opened by a peer it is sealed to", full, "ok", {}, { browser: addrs([tunnel, url]), host: addrs(hostList) });
+  add("a full list, opened by the second peer (its own section)", full, "ok", { self: "p2" }, { browser: addrs([tunnel, url]), host: addrs(hostList.slice(3)) });
+  add("a full list, opened by a peer outside the recipient list: no host candidates", full, "ok", { self: "p3" }, { browser: addrs([tunnel, url]), host: [] });
+  add("a full list, opened by a browser (no self)", full, "ok", { self: null }, { browser: addrs([tunnel, url]), host: [] });
+  add("a host can't open another host's section (peer 2's key on peer 1's section)", full, "bad_form", { self: "p2-as-p1" });
+  add("the same bytes again", full, "ok", { current: { rev: 5, bytes: full } });
+  add("a newer list than the one held", full, "ok", { current: { rev: 4, bytes: tunnelOnly } });
+  add("an older list than the one held (a replay)", full, "stale_generation", { current: { rev: 6, bytes: tunnelOnly } });
+  add("the same rev, other bytes", full, "stale_generation", { current: { rev: 5, bytes: tunnelOnly } });
+  // an organization's VPN: a url may be an internal name or a private address under the organization's own CA
+  add("a url on an internal name and port (wss://agents.corp.internal:8443)", signed(await one({ ...url, addr: "wss://agents.corp.internal:8443" })), "ok");
+  add("a url on a private address (wss://10.1.2.3)", signed(await one({ ...url, addr: "wss://10.1.2.3" })), "ok");
+  add("a url on a loopback address (wss://127.0.0.1)", signed(await one({ ...url, addr: "wss://127.0.0.1" })), "bad_form");
+  // loopback is never a signed candidate, in any kind
+  add("loopback in a tunnel (wss://localhost)", signed(await one({ ...tunnel, addr: "wss://localhost" })), "bad_form");
+  add("loopback in a sealed private candidate (ws://127.0.0.1:7780)", await inP1({ ...hostList[0], addr: "ws://127.0.0.1:7780" }), "bad_form");
+  add("loopback in a sealed tailnet candidate (wss://[::1])", await inP1({ ...hostList[3], addr: "wss://[::1]" }), "bad_form");
+  add("loopback in a sealed tunnel candidate (wss://agents.localhost)", await inP1({ ...hostList[5], addr: "wss://agents.localhost" }), "bad_form");
+  // each candidate rule
+  add("a private address without a net", await inP1((({ net, ...c }) => c)(hostList[0])), "bad_form");
+  add("a net on a tailnet candidate", await inP1({ ...hostList[3], net: NET_N }), "bad_form");
+  add("a private candidate on a public address", await inP1({ ...hostList[0], addr: "ws://8.8.8.8:7780" }), "bad_form");
+  add("a private candidate on a link-local address", await inP1({ ...hostList[0], addr: "ws://169.254.1.1:7780" }), "bad_form");
+  add("a private candidate on an IPv4-mapped address", await inP1({ ...hostList[0], addr: "ws://[::ffff:a00:5]:7780" }), "bad_form");
+  add("a private IPv6 literal not in RFC 5952 form", await inP1({ ...hostList[2], addr: "ws://[fd00:12:0::5]:7780" }), "bad_form");
+  add("a ws tunnel", signed(await one({ ...tunnel, addr: "ws://h1.agents.sagebrush.dev" })), "bad_form");
+  add("a ws tunnel for hosts", await inP1({ ...hostList[5], addr: "ws://h1.agents.sagebrush.dev", proto: "wss+noise" }), "bad_form");
+  add("a userinfo URL", signed(await one({ ...tunnel, addr: "wss://user@h1.agents.sagebrush.dev" })), "bad_form");
+  add("a query URL", signed(await one({ ...url, addr: "wss://agents.example.org/fleet?x=1" })), "bad_form");
+  add("a fragment URL", signed(await one({ ...url, addr: "wss://agents.example.org/fleet#x" })), "bad_form");
+  add("the default port written out", signed(await one({ ...tunnel, addr: "wss://h1.agents.sagebrush.dev:443" })), "bad_form");
+  add("an uppercase host", signed(await one({ ...tunnel, addr: "wss://H1.agents.sagebrush.dev" })), "bad_form");
+  add("a numeric last label", signed(await one({ ...tunnel, addr: "wss://h1.2.3" })), "bad_form");
+  add("a dot-dot path segment", signed(await one({ ...url, addr: "wss://agents.example.org/../x" })), "bad_form");
+  const long = (n) => "wss://agents.example.org/" + "a".repeat(n - "wss://agents.example.org/".length);
+  add("an addr of exactly 256 bytes", signed(await one({ ...url, addr: long(256) })), "ok");
+  add("an addr of 257 bytes", signed(await one({ ...url, addr: long(257) })), "bad_form");
+  const many = (n) => Array.from({ length: n }, (_, i) => ({ ...url, addr: `wss://agents.example.org/${i}` }));
+  add("16 candidates", signed(await list(many(16))), "ok");
+  add("17 candidates", signed(await list(many(17))), "bad_form");
+  add("a duplicate addr", signed(await list([tunnel, url, tunnel])), "bad_form");
+  add("a duplicate addr in a sealed section", signed(await list([tunnel], [hostList[3], hostList[3]])), "bad_form");
+  add("a host candidate in the plaintext section", signed(await one(hostList[3])), "bad_form");
+  add("a browser candidate in a sealed section", await inP1(tunnel), "bad_form");
+  add("a tcp+noise candidate for browsers", signed(await one({ ...tunnel, addr: "tcp://h1.agents.sagebrush.dev:7000", proto: "tcp+noise" })), "bad_form");
+  add("a tcp+noise url for hosts", await inP1({ audience: "host", kind: "url", addr: "tcp://agents.example.org:7000", proto: "tcp+noise" }), "bad_form");
+  add("a tailnet candidate for browsers", signed(await one({ ...hostList[3], audience: "browser", proto: "wss" })), "bad_form");
+  add("no audience (the old `for` left empty)", signed(await one((({ audience, ...c }) => c)(tunnel))), "bad_form");
+  add("an audience list instead of one value", signed(await one({ ...tunnel, audience: ["browser"] })), "bad_form");
+  add("an unknown kind (forward)", signed(await one({ ...tunnel, kind: "forward" })), "bad_form");
+  add("an unknown kind (relay)", signed(await one({ ...tunnel, kind: "relay" })), "bad_form");
+  add("a device scope (dropped: forwards live in the browser only)", signed(await one({ ...tunnel, device: nId })), "bad_form");
+  add("an unknown proto", signed(await one({ ...tunnel, proto: "https" })), "bad_form");
+  // the window, the peers, the signer and the certificate
+  add("not_after exactly 24 h after at_ms", signed(await list([tunnel], null, { not_after_ms: NOW - 60_000 + 24 * 3600_000 })), "ok");
+  add("not_after over 24 h after at_ms", signed(await list([tunnel], null, { not_after_ms: NOW - 60_000 + 24 * 3600_000 + 1 })), "bad_form");
+  add("an expired list", signed(await list([tunnel], null, { at_ms: NOW - 7_200_000, not_after_ms: NOW })), "grant_expired");
+  add("a list from the future", signed(await list([tunnel], null, { at_ms: NOW + 300_001, not_after_ms: NOW + 3_600_000 })), "grant_expired");
+  {
+    const b = await list([tunnel], hostList);
+    b.sealed.push(await section(b, P1, hostList));
+    add("a peer twice", signed(b), "bad_form");
+    add("a section sealed to the host itself", signed({ ...b, sealed: [await section(b, host, hostList, peerKeys.p3.raw)] }), "bad_form");
+    const thirtyThree = Array.from({ length: 33 }, (_, i) => ({ to: id(140 + i), enc: b.sealed[0].enc, ct: b.sealed[0].ct }));
+    add("33 sealed sections", signed({ ...b, sealed: thirtyThree }), "bad_form");
+  }
+  {
+    const e = JSON.parse(full);
+    const ct = e.body.sealed[0].ct;
+    const flipped = (ct[5] === "A" ? "B" : "A");
+    e.body.sealed[0].ct = ct.slice(0, 5) + flipped + ct.slice(6);
+    add("a tampered sealed ct (the signature no longer verifies)", txt(enc(canonText(e))), "bad_signature");
+  }
+  add("signed by another host's key under this host's id", signed(await list([tunnel]), H2, { ...hs, key: H2.key }), "bad_signature");
+  add("this host's id and key id, another key's signature", signed(await list([tunnel]), H2), "bad_signature");
+  add("a list naming another host, signed by this one", signed({ ...(await list([tunnel])), host: P1 }), "bad_signature");
+  add("signed by a device", txt(enc(canonText({ v: 1, type: "sb.host-candidates.v1", signer: signer(N, nId), body: await list([tunnel]), sig: b64(N.sign(signedBytes("sb.host-candidates.v1", signer(N, nId), await list([tunnel])))) }))), "bad_signature");
+  add("under another certificate", signed(await list([tunnel], null, { cert: b64(new Uint8Array(32).fill(3)) })), "not_granted");
+  add("the host's certificate revoked", full, "host_revoked", { revoked: true });
+  add("another fleet", signed(await list([tunnel], null, { fleet: id(139) })), "bad_form");
+  add("another audience", signed(await list([tunnel], null, { aud: "https://sagebrush.space" })), "bad_audience");
+  add("an extra field", signed({ ...(await list([tunnel])), host_gen: 1 }), "bad_form");
+  add("rev 0", signed(await list([tunnel], null, { rev: 0 })), "bad_form");
+  add("a sealed host url on a private address (wss://10.1.2.3:8443): a host literal is kind private", await inP1({ audience: "host", kind: "url", addr: "wss://10.1.2.3:8443", proto: "wss+noise" }), "bad_form");
+  // (an address class in the wrong kind: a browser url may carry a private address, a tunnel never)
+  add("a tunnel on a private address (wss://10.1.2.3)", signed(await one({ ...tunnel, addr: "wss://10.1.2.3" })), "bad_form");
+  add("a tailnet on a public address", await inP1({ ...hostList[4], addr: "tcp://8.8.8.8:7780" }), "bad_form");
+  add("a private candidate on a DNS name", await inP1({ ...hostList[0], addr: "ws://box.example.org:7780" }), "bad_form");
+  add("a private candidate on fc00::/8 (RFC 4193 is the whole /7)", await inP1({ ...hostList[0], addr: "ws://[fc00::5]:7780" }), "ok", {}, { host: ["ws://[fc00::5]:7780"] });
+  add("a sealed host url on a CGNAT address", await inP1({ audience: "host", kind: "url", addr: "tcp://100.100.100.100:7780", proto: "tcp+noise" }), "bad_form");
+
+  // which candidates one dialer tries, from the full list as peer 1 opened it (and as a browser sees it)
+  const opened = { browser: [tunnel, url], host: hostList };
+  const reordered = { browser: [url, tunnel], host: [hostList[5], hostList[3], hostList[0], hostList[4]] };
+  const extraPrivate = { browser: [], host: [
+    { ...hostList[0], addr: "ws://10.128.0.7:7781" }, { ...hostList[0], addr: "ws://10.200.0.5:7780" }, hostList[0], { ...hostList[0], addr: "wss://10.128.0.9:7780" },
+  ] };
+  const usable = [
+    { name: "a browser sees only the wss entries, never a private or tailnet address", list: opened, opts: { role: "browser" }, expect: addrs([tunnel, url]) },
+    { name: "a host on net N sees N's private candidates (inside its CIDRs), not net M's", list: opened, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0/20", "fd00:12::/64"] },
+      expect: addrs([hostList[0], hostList[2], hostList[3], hostList[4], hostList[5]]) },
+    { name: "a host on net M sees M's private candidate, not net N's", list: opened, opts: { role: "host", net: NET_M, cidrs: ["192.168.1.0/24"] },
+      expect: addrs([hostList[1], hostList[3], hostList[4], hostList[5]]) },
+    { name: "a host without a network identity sees no private candidate", list: opened, opts: { role: "host" }, expect: addrs(hostList.slice(3)) },
+    { name: "a host on net N without that CIDR sees none of N's private candidates", list: opened, opts: { role: "host", net: NET_N, cidrs: ["10.129.0.0/16"] }, expect: addrs(hostList.slice(3)) },
+    { name: "a private candidate off the fleet port, or outside the CIDR, is skipped", list: extraPrivate, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0/16"] },
+      expect: ["ws://10.128.0.5:7780", "wss://10.128.0.9:7780"] },
+    { name: "the browser order is kept", list: reordered, opts: { role: "browser" }, expect: addrs([url, tunnel]) },
+    { name: "the host order is kept", list: reordered, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0/20"] }, expect: addrs([hostList[5], hostList[3], hostList[0], hostList[4]]) },
+    { name: "an unknown role", list: opened, opts: { role: "relay" }, expect: "bad_form" },
+    { name: "a CIDR that isn't one", list: opened, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0"] }, expect: "bad_form" },
+  ];
+  // the SSRF rule follows the address class, not the kind: a tailnet literal only inside the tailnet's ranges and on
+  // the fleet port; a private-class literal under any other kind only on the dialer's net and CIDRs
+  const tn = (addr) => ({ audience: "host", kind: "tailnet", addr, proto: addr.startsWith("tcp") ? "tcp+noise" : "wss+noise" });
+  usable.push(
+    { name: "tailnet literals: off the fleet port, or outside the tailnet's ranges, are skipped", list: { browser: [], host: [
+      tn("tcp://[fd00::1]:22"), tn("tcp://100.100.100.100:6379"), tn("tcp://[fd00::1]:7780"), tn("tcp://100.100.100.100:7780"), tn("tcp://[fd7a:115c:a1e0::5]:7780"), tn("wss://box.tail1234.ts.net"),
+    ] }, opts: { role: "host", net: NET_N, cidrs: ["10.0.0.0/8", "fd00::/8"] }, expect: ["tcp://100.100.100.100:7780", "tcp://[fd7a:115c:a1e0::5]:7780", "wss://box.tail1234.ts.net"] },
+    { name: "two nets sharing one CIDR: a host on N gets only N's candidate", list: { browser: [], host: [
+      { ...hostList[1], net: NET_N, addr: "ws://192.168.1.20:7780" }, { ...hostList[1], addr: "ws://192.168.1.21:7780" },
+    ] }, opts: { role: "host", net: NET_N, cidrs: ["192.168.1.0/24"] }, expect: ["ws://192.168.1.20:7780"] },
+    { name: "a private candidate on fc00::/8, inside the dialer's CIDR", list: { browser: [], host: [{ ...hostList[0], addr: "ws://[fc00::5]:7780" }] },
+      opts: { role: "host", net: NET_N, cidrs: ["fc00::/8"] }, expect: ["ws://[fc00::5]:7780"] },
+    { name: "a host url on a private address, handed in raw: held to the net and CIDRs", list: { browser: [], host: [{ audience: "host", kind: "url", addr: "wss://10.1.2.3:8443", proto: "wss+noise" }] },
+      opts: { role: "host", net: "other", cidrs: [] }, expect: [] },
+  );
+  // dialAllowed on the address a host actually connects to, after resolution (allowed: the answer)
+  const tun = (addr) => ({ audience: "host", kind: "tunnel", addr, proto: addr.startsWith("tcp") ? "tcp+noise" : "wss" });
+  const dial = [];
+  const addDial = (name, candidate, ip, allowed, opts = {}) => dial.push({ name, candidate, ip, opts, expect: "ok", allowed });
+  addDial("a tunnel name resolving to a public address", tun("wss://h1.agents.sagebrush.dev"), "151.101.1.1", true);
+  addDial("a tunnel name resolving to a public IPv6 address", tun("wss://h1.agents.sagebrush.dev"), "2606:4700::1", true);
+  addDial("a tunnel name resolving to 127.0.0.1", tun("wss://h1.agents.sagebrush.dev"), "127.0.0.1", false);
+  addDial("a name resolving to the metadata address (wss://metadata.google.internal)", tun("wss://metadata.google.internal"), "169.254.169.254", false);
+  addDial("a name resolving to 10.0.0.5 on port 22 (tcp://evil.example:22)", tun("tcp://evil.example:22"), "10.0.0.5", false, { net: NET_N, cidrs: ["10.0.0.0/8"] });
+  addDial("a name resolving to NAT64 loopback [64:ff9b::7f00:1]", tun("wss://h1.agents.sagebrush.dev"), "64:ff9b::7f00:1", false);
+  addDial("a name resolving to 6to4 loopback [2002:7f00:1::]", tun("wss://h1.agents.sagebrush.dev"), "2002:7f00:1::", false);
+  addDial("a name resolving to an IPv4-mapped address", tun("wss://h1.agents.sagebrush.dev"), "::ffff:a00:5", false);
+  addDial("a name resolving to link-local IPv6", tun("wss://h1.agents.sagebrush.dev"), "fe80::1", false);
+  addDial("a name resolving to multicast", tun("wss://h1.agents.sagebrush.dev"), "224.0.0.1", false);
+  addDial("a name resolving to the unspecified address", tun("wss://h1.agents.sagebrush.dev"), "0.0.0.0", false);
+  addDial("a tunnel name on the fleet port resolving to a private address (no net to match)", tun("wss://agents.example.org:7780"), "10.128.0.5", false, { net: NET_N, cidrs: ["10.128.0.0/20"] });
+  addDial("a tailnet name on the default port resolving into the tailnet", tn("wss://box.tail1234.ts.net"), "100.101.102.103", false);
+  addDial("a tailnet name on the fleet port resolving into the tailnet", tn("tcp://box.tail1234.ts.net:7780"), "100.101.102.103", true);
+  addDial("a tailnet name on the fleet port resolving to the tailnet's IPv6 range", tn("tcp://box.tail1234.ts.net:7780"), "fd7a:115c:a1e0::5", true);
+  addDial("a tailnet name on the fleet port resolving to other RFC 4193 space", tn("tcp://box.tail1234.ts.net:7780"), "fd00::1", false);
+  addDial("a tailnet literal tcp://[fd00::1]:22, at itself", tn("tcp://[fd00::1]:22"), "fd00::1", false);
+  addDial("a tailnet literal tcp://100.100.100.100:6379, at itself", tn("tcp://100.100.100.100:6379"), "100.100.100.100", false);
+  addDial("a literal resolved to another address than itself", tn("tcp://100.101.102.103:7780"), "100.101.102.104", false);
+  addDial("a private literal on the dialer's net and CIDR, at itself", hostList[0], "10.128.0.5", true, { net: NET_N, cidrs: ["10.128.0.0/20"] });
+  addDial("the same private literal from another net", hostList[0], "10.128.0.5", false, { net: NET_M, cidrs: ["10.128.0.0/20"] });
+  return { peers, listen_port: 7780, cases, usable, dial };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) process.stdout.write(canonText(await build(), 4 << 20) + "\n");

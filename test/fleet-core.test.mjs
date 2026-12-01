@@ -181,9 +181,30 @@ test("envelope: the type and signer are in the signed bytes; signer kinds per ty
   const withSig2 = swap({ ...JSON.parse(new TextDecoder().decode(addish)), sig2: env.sig });
   assert.equal(code(() => open(addish, ctx)), "ok");
   assert.equal(code(() => open(withSig2, ctx)), "bad_form");
-  assert.equal(Object.keys(TYPES).length, 20);
+  assert.equal(Object.keys(TYPES).length, 23);
+  // (device-binding-and-browser-channel-d1.md §2: a bound key signs browser-session records only; bind entries are
+  // device-chain entries, which a bound key never signs, so a binding is one level only)
+  assert.equal(code(() => seal("sb.browser-session.v1", { ...signer, kind: "bound" }, body, dev)), "ok");
+  assert.equal(code(() => seal("sb.browser-session.v1", signer, body, dev)), "ok");
+  assert.deepEqual(Object.keys(TYPES).filter((t) => TYPES[t].includes("bound")), ["sb.browser-session.v1"]);
+  assert.equal(code(() => seal("sb.device-chain.v1", { ...signer, kind: "bound" }, body, dev)), "bad_signature");
+  assert.equal(code(() => seal("sb.host-op.v1", { ...signer, kind: "bound" }, body, dev)), "bad_signature");
+  assert.equal(code(() => seal("sb.approval.v1", { ...signer, kind: "bound" }, body, dev)), "bad_signature");
+  assert.equal(code(() => seal("sb.device-binding.v1", signer, body, dev)), "bad_form", "no binding envelope type (d1.2 §2e)");
   // (agent messages, agent-messages r6 §2: a person's message is signed by a device only, a host's record by a host only)
   assert.equal(code(() => seal("sb.agent-message.v1", { ...signer, kind: "host" }, body, host)), "bad_signature");
   assert.equal(code(() => seal("sb.agent-reply.v1", signer, body, dev)), "bad_signature");
   assert.equal(code(() => seal("sb.agent-reply.v1", { ...signer, kind: "service" }, body, dev)), "bad_signature");
+  // (a host's candidate list, fleet reachability r2 §4: signed by the host only)
+  assert.equal(code(() => seal("sb.host-candidates.v1", { ...signer, kind: "host" }, body, host)), "ok");
+  assert.equal(code(() => seal("sb.host-candidates.v1", signer, body, dev)), "bad_signature");
+  assert.equal(code(() => seal("sb.host-candidates.v1", { ...signer, kind: "service" }, body, dev)), "bad_signature");
+  // (an agent's message to another host's agent, r2 §3: signed by the sending host only)
+  assert.equal(code(() => seal("sb.host-message.v1", { ...signer, kind: "host" }, body, host)), "ok");
+  assert.equal(code(() => seal("sb.host-message.v1", signer, body, dev)), "bad_signature");
+  // (the Worker's freshness receipt: a chain service key only, never a lease key, a host or a device)
+  assert.equal(code(() => seal("sb.fleet-head.v1", { ...signer, kind: "service" }, body, dev)), "ok");
+  assert.equal(code(() => seal("sb.fleet-head.v1", { ...signer, kind: "lease" }, body, dev)), "bad_signature");
+  assert.equal(code(() => seal("sb.fleet-head.v1", { ...signer, kind: "host" }, body, host)), "bad_signature");
+  assert.equal(code(() => seal("sb.fleet-head.v1", signer, body, dev)), "bad_signature");
 });

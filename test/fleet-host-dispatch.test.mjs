@@ -3,9 +3,9 @@
 // live owner at every engine open, metadata-only audit, and engine-off closing the open engine streams.
 import assert from "node:assert/strict";
 import { test } from "./host-linux-only.mjs";
-import { ENGINE_TYPES, MATRIX, OPS, auditLine, closeOnEngineOff, decideOp, decideOpen } from "../lib/fleet/host/dispatch.mjs";
+import { ENGINE_TYPES, MATRIX, OPS, auditLine, closeOnEngineOff, decideOp, decideOpen, opAudited, openAudited } from "../lib/fleet/host/dispatch.mjs";
 
-const on = { hostEngine: () => true, ownerLive: () => true };
+const on = { hostEngine: () => true, ownerLive: () => true, agentExists: (a) => ["a", "z"].includes(a) };
 
 test("kernel and terminal: never in agent scope (whatever else holds); in host scope only with host_engine true and a live owner", () => {
   for (const type of ENGINE_TYPES) {
@@ -22,27 +22,35 @@ test("five stream types, closed: unknown types refused; agent scope gets chat an
   for (const t of ["", "Kernel", "agents", "shell", "x".repeat(17), 7, null, "__proto__", "constructor"]) assert.equal(decideOpen(t, { scope: "host" }, on).reason, "unknown-type", String(t));
   for (const scope of [undefined, "both", "HOST"]) assert.equal(decideOpen("chat", { scope }, on, { agent: "a" }).reason, "scope", String(scope));
   const ag = { scope: "agent", agent: "a" };
-  assert.equal(decideOpen("chat", ag, on, { agent: "a" }).ok, true);
-  assert.equal(decideOpen("chat", ag, on, { agent: "b" }).reason, "not-own");
+  assert.deepEqual(decideOpen("chat", ag, on, { agent: "a" }), { ok: true, agent: "a" });
+  assert.deepEqual(decideOpen("chat", ag, on, {}), { ok: true, agent: "a" }, "agent scope, none named: the record's agent");
+  assert.equal(decideOpen("chat", ag, on, { agent: "b" }).reason, "not-own", "agent scope naming ANOTHER agent: refused");
   assert.equal(decideOpen("files", ag, on, { agent: "b" }).reason, "not-own");
-  assert.equal(decideOpen("files", ag, on, {}).reason, "not-own");
+  assert.deepEqual(decideOpen("files", ag, on, {}), { ok: true, agent: "a" });
+  // host scope: chat must name an agent that exists here; files may name a path root instead
+  assert.equal(decideOpen("chat", { scope: "host" }, on, {}).reason, "no-agent");
+  assert.equal(decideOpen("chat", { scope: "host" }, on, { agent: "nope" }).reason, "no-agent");
+  assert.deepEqual(decideOpen("files", { scope: "host" }, on, {}), { ok: true, agent: null });
   assert.equal(decideOpen("fleet", ag, on).ok, true);
   for (const t of Object.keys(MATRIX)) assert.equal(decideOpen(t, { scope: "host" }, on, { agent: "z" }).ok, true, t);
 });
 
 test("fleet ops, per request: unknown ops refused; host-wide ops host scope only; per-agent ops in agent scope for its own agent only; the request can't name the scope", () => {
   const ag = { scope: "agent", agent: "a" }, host = { scope: "host" };
-  for (const op of ["", "agents.nuke", "__proto__", undefined, 7]) assert.equal(decideOp({ op }, host).reason, "unknown-op", String(op));
+  for (const op of ["", "agents.nuke", "__proto__", undefined, 7]) assert.equal(decideOp({ op }, host, on).reason, "unknown-op", String(op));
   for (const op of ["agents.start", "agents.list", "pools.set", "host.status", "audit.query", "team.post"]) {
-    assert.equal(decideOp({ op, args: { agent: "a" } }, ag).reason, "scope", op);
-    assert.equal(decideOp({ op }, host).ok, true, op);
+    assert.equal(decideOp({ op, args: { agent: "a" } }, ag, on).reason, "scope", op);
+    assert.equal(decideOp({ op }, host, on).ok, true, op);
   }
   for (const [op, rule] of Object.entries(OPS)) if (rule.own) {
-    assert.equal(decideOp({ op, args: { agent: "a" } }, ag).ok, true, op);
-    assert.equal(decideOp({ op, args: { agent: "b" } }, ag).reason, "not-own", op);
-    assert.equal(decideOp({ op, args: { agent: "b" } }, host).ok, true, `${op} in host scope`);
+    assert.deepEqual(decideOp({ op, args: { agent: "a" } }, ag, on), { ok: true, agent: "a" }, op);
+    assert.deepEqual(decideOp({ op, args: {} }, ag, on), { ok: true, agent: "a" }, `${op}: none named, the record's`);
+    assert.equal(decideOp({ op, args: { agent: "b" } }, ag, on).reason, "not-own", `${op}: another agent refused`);
+    assert.deepEqual(decideOp({ op, args: { agent: "z" } }, host, on), { ok: true, agent: "z" }, `${op} in host scope`);
+    assert.equal(decideOp({ op, args: {} }, host, on).reason, "no-agent", `${op}: host scope must name one`);
+    assert.equal(decideOp({ op, args: { agent: "nope" } }, host, on).reason, "no-agent", `${op}: one that exists here`);
   }
-  assert.equal(decideOp({ op: "agents.start", scope: "host" }, ag).reason, "scope", "a scope in the request is ignored");
+  assert.equal(decideOp({ op: "agents.start", scope: "host" }, ag, on).reason, "scope", "a scope in the request is ignored");
 });
 
 test("the audit line carries metadata only; engine-off closes exactly the open kernel and terminal streams", () => {
@@ -91,4 +99,19 @@ test("paired 2: the same agent's identity (an agent-scope session) is refused op
   const { join } = await import("node:path");
   const d = await userDeps(mkdtempSync(join(tmpdir(), "sb-dispatch-hub-")), { terminated: new Promise(() => {}), out: () => {}, listen: [] });
   assert.deepEqual(Object.keys(d.hub).sort(), ["handlers", "on", "sessions"]);
+});
+
+test("every decision is audited, a not-own refusal included: an agent-scope open or op naming ANOTHER agent writes a refuse line (metadata only)", () => {
+  const lines = [];
+  const who = { audit: (l) => lines.push(l), device: "dev1", host: "h1" };
+  const ag = { scope: "agent", agent: "a" };
+  assert.equal(openAudited("chat", ag, on, { agent: "b" }, who).reason, "not-own");
+  assert.equal(opAudited({ op: "memory.read", args: { agent: "b", q: "secret query" } }, ag, on, who).reason, "not-own");
+  assert.equal(openAudited("chat", ag, on, {}, who).ok, true);
+  assert.deepEqual(lines, [
+    { op: "stream", device: "dev1", host: "h1", scope: "agent", type: "chat", outcome: "refuse", reason: "not-own" },
+    { op: "stream", device: "dev1", host: "h1", scope: "agent", type: "fleet:memory.read", outcome: "refuse", reason: "not-own" },
+    { op: "stream", device: "dev1", host: "h1", scope: "agent", type: "chat", outcome: "open" },
+  ]);
+  assert.ok(!JSON.stringify(lines).includes("secret query"), "never the request's contents");
 });

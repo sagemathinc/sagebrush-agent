@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
-import { MAX_CAPACITY, MAX_LABEL, MAX_SUBSCRIPTIONS, POOL_CAP, checkBindings, checkPool } from "../lib/fleet/host/pool.mjs";
+import { MAX_BINDINGS, MAX_CAPACITY, MAX_LABEL, MAX_POOL_BYTES, MAX_SUBSCRIPTIONS, POOL_CAP, checkBindings, checkPool } from "../lib/fleet/host/pool.mjs";
+import { HOST_MAX_AGENTS } from "../lib/fleet/core/agent-bounds.mjs";
 
 const refused = (fn, code = "bad_form") => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-pool-")), "state");
@@ -132,13 +133,55 @@ test("bindings: anything but the exact closed shape is refused", () => {
   for (const [name, f] of Object.entries(cases)) { const b = ok(); f(b); assert.throws(() => checkBindings(b), (e) => e instanceof FleetError && e.code === "bad_form", name); }
 });
 
-test("the pool cap: an agent in POOL_CAP entries is accepted, in POOL_CAP + 1 refused; MAX_SUBSCRIPTIONS entries", () => {
+test("the pool's bounds are its bytes: counts derived from them never refuse a document within its budget", () => {
   const many = (n, use) => Array.from({ length: n }, () => entry(use));
-  assert.equal(checkPool(doc(1, many(POOL_CAP, [A]))), true);
-  refused(() => checkPool(doc(1, many(POOL_CAP + 1, [A]))));
-  // Other agents don't count against A's cap.
-  assert.equal(checkPool(doc(1, [...many(POOL_CAP, [A]), ...many(MAX_SUBSCRIPTIONS - POOL_CAP, [B])])), true);
-  refused(() => checkPool(doc(1, many(MAX_SUBSCRIPTIONS + 1, []))));
+  // the derived ceilings are far above any count the budget can be filled with at a realistic entry size
+  assert.ok(MAX_SUBSCRIPTIONS > 40_000 && POOL_CAP === MAX_SUBSCRIPTIONS && MAX_BINDINGS > 60_000);
+  // an agent in 2,000 subscriptions, and other agents beside it: accepted (the old caps were 16 and 8)
+  assert.equal(checkPool(doc(1, [...many(2000, [A]), ...many(500, [B])])), true);
+  // the document past its byte budget is refused, whatever its counts
+  const ids = (n) => Array.from({ length: n }, () => newId());
+  const big = many(1024, ids(160));
+  assert.ok(Buffer.byteLength(JSON.stringify(doc(1, big)), "utf8") > MAX_POOL_BYTES);
+  refused(() => checkPool(doc(1, big)));
+});
+
+test("hundreds of agents (Codex Y10 F3): 17 subscriptions and 9 per agent, refused before, are accepted; the document's size is the bound", () => {
+  const many = (n, use) => Array.from({ length: n }, () => entry(use));
+  assert.equal(checkPool(doc(1, many(17, [A]))), true, "17 subscriptions, all naming one agent");
+  // an entry naming more agents than a host can have is refused, and so is a document past MAX_POOL_BYTES
+  const ids = (n) => Array.from({ length: n }, () => newId());
+  refused(() => checkPool(doc(1, [entry(ids(HOST_MAX_AGENTS + 1))])));
+  assert.equal(checkPool(doc(1, [entry(ids(HOST_MAX_AGENTS))])), true, "one subscription for every agent a host can have");
+  const big = many(MAX_SUBSCRIPTIONS, ids(160)); // 1,024 entries x 160 ids x ~29 bytes: past 4 MiB
+  assert.ok(Buffer.byteLength(JSON.stringify(doc(1, big)), "utf8") > MAX_POOL_BYTES);
+  refused(() => checkPool(doc(1, big)));
+});
+
+test("Codex's boundary: 1,025 subscriptions across 500 agents (about 139 KB, far below 4 MiB) is accepted; 5,000 lifetime bindings too", () => {
+  const agents = Array.from({ length: 500 }, () => newId());
+  const subs = Array.from({ length: 1025 }, (_, i) => entry([agents[i % 500]]));
+  const d = doc(1, subs);
+  assert.ok(Buffer.byteLength(JSON.stringify(d), "utf8") < 200_000);
+  assert.equal(checkPool(d), true);
+  const bindings = { v: 1, subs: Object.fromEntries(Array.from({ length: 5000 }, () => [newId(), { harness: "claude", provider: null }])) };
+  assert.equal(checkBindings(bindings), true, "past the old 4,096 lifetime ceiling");
+  const tooBig = { v: 1, subs: Object.fromEntries(Array.from({ length: 80_000 }, () => [newId(), { harness: "claude", provider: null }])) };
+  assert.throws(() => checkBindings(tooBig), (e) => e instanceof FleetError && e.code === "bad_form", "past the bindings' byte budget");
+});
+
+test("bindings past their byte budget: a new subscription is refused limit before anything is written; the stored bindings still load", async () => {
+  const p = await open(fresh());
+  try {
+    const isAgent = () => true;
+    const many = (n) => Array.from({ length: n }, () => entry([]));
+    p.set(doc(1, many(40_000)), isAgent); // (about 3 MB of policy, 2.4 MB of bindings)
+    const before = p.bindingOf(p.get().subscriptions[0].sub);
+    assert.throws(() => p.set(doc(2, many(40_000)), isAgent), (e) => e instanceof FleetError && e.code === "limit", "the next 40,000 would pass 4 MiB of bindings");
+    assert.equal(p.get().gen, 1, "the policy didn't move");
+    p.reload();
+    assert.deepEqual(p.bindingOf(p.get().subscriptions[0].sub), before, "the bindings file still loads, unchanged");
+  } finally { p.close(); }
 });
 
 test("anything but the exact closed shape is refused", () => {

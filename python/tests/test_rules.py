@@ -107,6 +107,18 @@ class Canon(unittest.TestCase):
         self.assertEqual(code(lambda: parse_canonical(b"[" * 32 + b"]" * 32)), "ok", "32 deep")
         self.assertEqual(code(lambda: parse_canonical(b"[" * 33 + b"]" * 33)), "bad_form", "33 deep")
 
+    def test_signed_max(self):
+        # (the reference verifier's bound is the JS side's: canonical.mjs SIGNED_MAX = STORE_VALUE_MAX / 2, every type)
+        from sagebrush_fleet.core import SIGNED_MAX, STORE_VALUE_MAX
+        self.assertEqual((SIGNED_MAX, STORE_VALUE_MAX), (1_000_000, 2_000_000))
+        at = b'{"a":"' + b"x" * (SIGNED_MAX - 8) + b'"}'
+        self.assertEqual(len(at), SIGNED_MAX)
+        self.assertEqual(code(lambda: parse_canonical(at)), "ok", "exactly SIGNED_MAX")
+        over = b'{"a":"' + b"x" * (SIGNED_MAX - 7) + b'"}'
+        self.assertEqual(code(lambda: parse_canonical(over)), "limit", "one byte more")
+        # (and well past the old 64 KiB, which the JS side now signs and serves)
+        self.assertEqual(code(lambda: parse_canonical(b'{"a":"' + b"x" * (64 * 1024) + b'"}')), "ok", "past 64 KiB")
+
     def test_size(self):
         v = {"a": "x" * 40}
         n = len(canon_text(v).encode())

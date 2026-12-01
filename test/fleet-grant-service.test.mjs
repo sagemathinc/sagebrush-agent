@@ -301,7 +301,8 @@ function pairsOfSize(size, count = GRANT_PAIRS_MAX) {
 const ESCAPED_GRANT = canonText(['"'.repeat((SIGNED_MAX - 4) / 2)]);
 
 test("row 10: the bound, on synthetic transport rows: the formula, the maximal answer served, and the controls that would refuse it", async () => {
-  assert.equal(GRANT_READ_BYTES, 1_179_692);
+  assert.equal(GRANT_READ_BYTES, 26 + 16 + (2 * SIGNED_MAX + 2) + GRANT_RESULT_MAX);
+  assert.equal(GRANT_READ_BYTES, 3_048_620);
   assert.equal(enc(ESCAPED_GRANT).length, SIGNED_MAX);
   const maxPairs = pairsOfSize(GRANT_RESULT_MAX);
   assert.equal(enc(canonText(maxPairs, GRANT_RESULT_MAX * 2)).length, GRANT_RESULT_MAX);
@@ -314,12 +315,12 @@ test("row 10: the bound, on synthetic transport rows: the formula, the maximal a
   const r = await w.send(w.sig(w.hostA, { gen: G }));
   assert.equal(r.status, 200);
   assert.equal(r.body.length, formula(G, ESCAPED_GRANT, maxPairs));
-  assert.equal(r.body.length, 1_179_690);
+  assert.equal(r.body.length, GRANT_READ_BYTES - 2);
   assert.ok(r.body.length <= GRANT_READ_BYTES);
   const a = parseGrantRead(r.body, G);
   assert.equal(a.pairs.length, GRANT_PAIRS_MAX);
   // (the controls: a cap without the envelope, or without gen's digits, refuses this answer)
-  assert.ok(r.body.length > GRANT_RESULT_MAX + 2 * SIGNED_MAX, "the envelope-less cap (1,179,648) refuses it");
+  assert.ok(r.body.length > GRANT_RESULT_MAX + 2 * SIGNED_MAX, "the envelope-less cap (GRANT_RESULT_MAX + 2 * SIGNED_MAX) refuses it");
   assert.ok(r.body.length > GRANT_READ_BYTES - 16, "the cap without gen's digits refuses it");
   // (random rows: the formula, exactly)
   for (let i = 0; i < 40; i++) {
@@ -400,4 +401,26 @@ test("row 13: missed generations: a pair applied at gen 2, a no-transfer gen 3: 
   const two = parseGrantRead((await w.send(w.sig(w.hostA, { gen: 2 }))).body, 2);
   assert.deepEqual(two.pairs.map((p) => [text(p.transfer), text(p.receipt)]), [[OK_PAIRS[0].transfer, OK_PAIRS[0].receipt]]);
   await verifyPair(two.pairs[0]);
+});
+
+test("the source bound counts only failed authentications: verified reads never charge it; forged ones do", async () => {
+  const w = world();
+  w.put(w.fleetA, w.hostA, 3, GRANT);
+  const peekCtx = () => w.ctx({ peek: async (k, limit) => (w.st.counts.get(k) ?? 0) < limit });
+  for (let i = 0; i < 200; i++) await w.send(w.sig(), peekCtx());
+  assert.equal(w.st.counts.get("grant-src:198.51.100.7") ?? 0, 0, "200 verified reads (refused later by the host's bucket or not) charged the source nothing");
+  await w.send(w.sig(w.hostA, { signer: w.keys?.[w.hostB] }), peekCtx());
+  if (w.keys) assert.equal(w.st.counts.get("grant-src:198.51.100.7"), 1, "a forged read charges the source");
+});
+
+test("a clock-skew refusal is charged to the source (before the signature is checked): the bound's N+1th skewed read is refused rate", async () => {
+  const w = world();
+  w.put(w.fleetA, w.hostA, 3, GRANT);
+  const c = () => w.ctx({ peek: async (k, limit) => (w.st.counts.get(k) ?? 0) < limit });
+  w.st.counts.set("grant-src:198.51.100.7", 599);
+  let r = await w.send(w.sig(w.hostA, { ts: w.st.now + 3_600_000 }), c());
+  assert.equal(JSON.parse(text(r.body)).error, "clock_skew");
+  assert.equal(w.st.counts.get("grant-src:198.51.100.7"), 600, "the skewed read was charged");
+  r = await w.send(w.sig(w.hostA, { ts: w.st.now + 3_600_000 }), c());
+  assert.equal(r.status, 429);
 });

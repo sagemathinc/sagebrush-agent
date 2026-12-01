@@ -40,7 +40,10 @@ pub const MAX_REQUEST: usize = 4096;
 pub const MAX_OUT: usize = 64 * 1024;
 const MAX_LIST: usize = 1000;
 const MAX_MARKER: usize = 64;
-const MAX_UIDS: usize = 64;
+/// A class's owners: one uid, or a tag's live members, up to the registry's agents (lib/fleet/host/host-bounds.mjs
+/// REGISTRY_MAX_AGENTS: one per uid in 70000-79999; test/fleet-agent-bounds.test.mjs pins the two equal). Listed in
+/// strictly ascending order, as restore-fill writes them, so the per-object owner check is a binary search.
+pub const MAX_UIDS: usize = 10_000;
 const MARKER: &str = ".complete";
 /// The digest list's fixed name beside the class (A2 r3.6 §4b), in the attempt's `data/`. A class leaf can't take it.
 pub const DIGESTS: &str = "digests.json";
@@ -669,6 +672,15 @@ pub(crate) fn dest_anchor(c: Class) -> &'static str {
 
 /// The expect's owners for the class (A2 r3.13 §2): a root-owned class's are exactly root ([0] and gid 0); every
 /// other class's never include root (uid 0 or gid 0), so no other class ever places a root-owned entry.
+/// An expectation's `uids`: 1 to MAX_UIDS u32 values, strictly ascending (so none repeats).
+pub(crate) fn uids_of(v: &Value) -> Result<Vec<u32>> {
+    let uids = v.arr().filter(|u| !u.is_empty() && u.len() <= MAX_UIDS).ok_or(tree::bad_expect())?.iter().map(tree::u32_of).collect::<Result<Vec<u32>>>()?;
+    if !uids.windows(2).all(|w| w[0] < w[1]) {
+        return Err(tree::bad_expect());
+    }
+    Ok(uids)
+}
+
 pub(crate) fn owners_ok(c: Class, uids: &[u32], gid: u32) -> bool {
     if c.root_owned() { uids == [0] && gid == 0 } else { !uids.contains(&0) && gid != 0 }
 }
@@ -840,7 +852,7 @@ fn walk_round<O: RestoreOps>(o: &mut O, w: &mut Fill, src: &O::H, dst: &O::H, re
                 Kind::File => id.mode & 0o7777 == 0o600,
                 Kind::Symlink => false,
             };
-            if !(w.uids.contains(&id.uid) && id.gid == w.gid) || !exact {
+            if !(w.uids.binary_search(&id.uid).is_ok() && id.gid == w.gid) || !exact {
                 // Not placed; a refused directory's whole subtree is neither walked nor placed, reported once. Its
                 // `entries` counts the refused object itself plus, for a directory, everything beneath it (A2 r3.9):
                 // exactly the listing entries validation removes for it.
@@ -946,7 +958,7 @@ fn fill_limited<O: RestoreOps>(o: &mut O, a: &FillArgs, limit: usize) -> Result<
     let v = tree::read_expect(o, &root, a.expect)?;
     let f = v.exact(&["epoch", "fsid", "dest", "uids", "gid", "projid"]).ok_or(tree::bad_expect())?;
     let (e_epoch, e_fsid, e_dest) = (tree::epoch_of(f[0])?, tree::fsid_of(f[1])?, obj_of(f[2])?);
-    let uids = f[3].arr().filter(|u| !u.is_empty() && u.len() <= MAX_UIDS).ok_or(tree::bad_expect())?.iter().map(tree::u32_of).collect::<Result<Vec<u32>>>()?;
+    let uids = uids_of(f[3])?;
     let (gid, projid) = (tree::u32_of(f[4])?, tree::u32_of(f[5])?);
     if (n.class != Class::Tag && uids.len() != 1) || !n.projid_ok(projid) || !owners_ok(n.class, &uids, gid) {
         return Err(tree::bad_expect());
@@ -2222,8 +2234,9 @@ mod tests {
         assert!(!f.log.iter().any(|l| l.starts_with("rename")));
     }
 
-    #[test]
-    fn a_tag_class_places_members_and_the_tag_gid_only() {
+    /// A tag class staged with four objects (members 70001 and 70002, a stranger 70003, one in its own group) and
+    /// filled with an expectation whose `uids` is the JSON text `uids`. Returns the fake and fill-home's result.
+    fn tag_fill(uids: &str) -> (Fake, String, Result<String>) {
         let mut f = host();
         let t = format!("t-{TAG}");
         let tn = Name::parse(RUN, &t, "tag", "1").unwrap();
@@ -2245,11 +2258,39 @@ mod tests {
         let root = f.root().unwrap();
         let tags = f.dir_from_root(&root, "srv/sagebrush/tags").unwrap();
         let (dx, _) = crate::tree::child(&mut f, &tags, TAG, MNT).unwrap().unwrap();
-        let x = expect_file(&mut f, "tag.json", format!("{{\"epoch\":{{\"boot_id\":\"{BOOT}\",\"mnt_id\":{MNT}}},\"fsid\":\"0000abcd00001234\",\"dest\":{},\"uids\":[70001,70002],\"gid\":80001,\"projid\":80001}}", obj_json(&dx)));
-        let out = fill_home(&mut f, &FillArgs { mount: "/srv/sagebrush", name: tn, source: "data/x", expect: Box::leak(x.into_boxed_str()) }).unwrap();
+        let x = expect_file(&mut f, "tag.json", format!("{{\"epoch\":{{\"boot_id\":\"{BOOT}\",\"mnt_id\":{MNT}}},\"fsid\":\"0000abcd00001234\",\"dest\":{},\"uids\":{uids},\"gid\":80001,\"projid\":80001}}", obj_json(&dx)));
+        let r = fill_home(&mut f, &FillArgs { mount: "/srv/sagebrush", name: tn, source: "data/x", expect: Box::leak(x.into_boxed_str()) });
+        (f, dest, r)
+    }
+
+    #[test]
+    fn a_tag_class_places_members_and_the_tag_gid_only() {
+        let (f, dest, r) = tag_fill("[70001,70002]");
+        let out = r.unwrap();
         assert!(out.contains("\"files\":2") && out.contains("\"path\":\"stranger\"") && out.contains("\"path\":\"own-group\""), "{out}");
         assert!(f.nodes.contains_key(&format!("{dest}/m1")) && f.nodes.contains_key(&format!("{dest}/m2")));
         assert!(!f.nodes.contains_key(&format!("{dest}/stranger")));
+    }
+
+    /// Z02: a tag's owners reach MAX_UIDS (the registry's agents) through the expectation reader and fill-home; one
+    /// more, a repeat or an unsorted list is a contract failure and places nothing.
+    #[test]
+    fn a_tag_class_takes_up_to_max_uids_owners_in_ascending_order() {
+        let list = |v: Vec<u64>| format!("[{}]", v.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(","));
+        let all: Vec<u64> = (70000..70000 + MAX_UIDS as u64).collect(); // (70001 and 70002 among them)
+        let (f, dest, r) = tag_fill(&list(all.clone()));
+        let out = r.unwrap();
+        assert!(out.contains("\"files\":3") && f.nodes.contains_key(&format!("{dest}/m1")), "{out}");
+        assert!(f.nodes.contains_key(&format!("{dest}/stranger")), "70003 is an owner here");
+        let mut over = all.clone();
+        over.push(80000);
+        let mut repeat = all[..10].to_vec();
+        repeat.push(70009);
+        for (why, uids) in [("one past MAX_UIDS", over), ("a repeat", repeat), ("unsorted", vec![70002, 70001])] {
+            let (f, dest, r) = tag_fill(&list(uids));
+            assert_eq!(r.map(|_| 0).unwrap_or_else(|e| e.fail.code()), Fail::Contract.code(), "{why}");
+            assert!(!f.nodes.contains_key(&format!("{dest}/m1")), "{why}: nothing placed");
+        }
     }
 
     // ---- names that aren't UTF-8 (A2 r3.9, A1 r2.5)

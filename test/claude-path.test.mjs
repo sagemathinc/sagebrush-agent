@@ -465,6 +465,64 @@ test("claude-path: a holder that can't start (its cwd is gone) is terminal at on
   rmSync(b, { recursive: true });
 });
 
+// (a swap between this side's last re-check and the holder's exec: the holder looks again just before its exec)
+const swapTo = (f, body) => { const t = f + ".new"; writeFileSync(t, body); chmodSync(t, 0o755); renameSync(t, f); };
+
+test("claude-path: a swap after the re-check is caught by the holder: the version check refuses identity_changed and runs nothing", { skip, timeout: 30_000 }, async () => {
+  const b = base(), f = exe(b, "claude"), ran = join(b, "ran");
+  const bound = bind(f);
+  // (run: swap the file in the window after claudeVersionOf's recheck, then the real bounded run)
+  const swapThenRun = (file, args, opts) => { swapTo(f, `#!/bin/sh\ntouch ${JSON.stringify(ran)}\necho '2.1.330 (Claude Code)'\n`); return boundedRun(file, args, opts); };
+  await assert.rejects(claudeVersionOf(bound, ["2.1.330"], { run: swapThenRun, env: {}, lstat: hostLstat }), (e) => e.reason === "identity_changed");
+  assert.equal(existsSync(ran), false, "the replacement never ran");
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: a swap after the re-check is caught by the holder of a long run: identity_changed, nothing run", { skip, timeout: 30_000 }, async () => {
+  const b = base(), f = exe(b, "claude", "#!/bin/sh\nexit 0\n"), ran = join(b, "ran");
+  const bound = bind(f);
+  recheck(bound, { lstat: hostLstat }); // (this side's last re-check passes)
+  swapTo(f, `#!/bin/sh\ntouch ${JSON.stringify(ran)}\nexit 1\n`); // (then the swap, before the exec)
+  const h = heldSpawn(f, [], { env: {}, cwd: "/", expect: bound.identity });
+  const e = await new Promise((r) => { h.once("error", r); h.once("exit", () => r(null)); });
+  assert.ok(e instanceof ClaudePathError && e.reason === "identity_changed", `refused: ${e?.message}`);
+  assert.equal(existsSync(ran), false, "the replacement never ran");
+  assert.equal(await h.end({ graceMs: 100, boundMs: 5000 }), null);
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: with the identity unchanged, the holder runs the bound file (the check doesn't refuse what was bound)", { skip, timeout: 30_000 }, async () => {
+  const b = base(), f = exe(b, "claude");
+  const bound = bind(f);
+  const r = await boundedRun(f, ["--version"], { env: {}, cwd: "/", expect: bound.identity });
+  assert.equal(r.identityChanged, false);
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, "2.1.330 (Claude Code)\n");
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: when this process dies during a bounded run (the version check), its holder ends its own group too", { skip, timeout: 30_000 }, async () => {
+  const b = base();
+  const pf = join(b, "pid");
+  // (a version check that hangs: the helper records its pid and its holder's, then waits, ignoring TERM)
+  const f = exe(b, "helper", `#!/bin/sh\ntrap '' TERM\necho "$$ $PPID" > ${JSON.stringify(pf)}\nexec sleep 600\n`);
+  const lib = new URL("../lib/claude-path.mjs", import.meta.url).href;
+  const parent = spawn(process.execPath, ["--input-type=module", "-e",
+    `import { boundedRun } from ${JSON.stringify(lib)}; boundedRun(${JSON.stringify(f)}, ["--version"], { env: {}, cwd: "/", timeoutMs: 600000 }); setInterval(() => {}, 1 << 30);`],
+  { stdio: ["ignore", "ignore", "inherit"] });
+  let helper, holderPid;
+  for (let i = 0; i < 200 && !helper; i++) {
+    try { [helper, holderPid] = readFileSync(pf, "utf8").trim().split(" ").map(Number); } catch { await new Promise((r) => setTimeout(r, 50)); }
+  }
+  assert.ok(helper > 0 && holderPid > 0, "the helper started under its holder");
+  parent.kill("SIGKILL");
+  try {
+    assert.ok(await gone(holderPid), "the holder is gone");
+    assert.ok(await gone(helper), "the helper, which ignores TERM, is gone");
+  } finally { try { process.kill(helper, "SIGKILL"); } catch {} try { process.kill(-holderPid, "SIGKILL"); } catch {} }
+  rmSync(b, { recursive: true });
+});
+
 test("claude-path: when this process dies, the holder ends its own group (nothing is left running)", { skip, timeout: 30_000 }, async () => {
   const b = base();
   const pf = join(b, "pid");

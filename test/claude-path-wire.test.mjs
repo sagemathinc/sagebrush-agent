@@ -1,4 +1,4 @@
-// --claude-path wired in (bin/sagebrush-agent.mjs and cliQuery's re-check): rows named "claude-path wire: …". POSIX only.
+// --claude-path wired in (bin/sagebrush-agent-chat.mjs, run through bin/sagebrush-agent.mjs, and cliQuery's re-check): rows named "claude-path wire: …". POSIX only.
 // The rows that bind a real path need a host whose "/" others can't write (a real computer; GitHub's runners); on one
 // where they can (some containers), every path is refused parent_writable, so those rows say so and skip.
 import assert from "node:assert/strict";
@@ -12,6 +12,8 @@ import { cliQuery } from "../lib/claude-cli.mjs";
 import { CLAUDE_PATH_REASONS, ClaudePathError, minimalEnv } from "../lib/claude-path.mjs";
 
 const AGENT = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
+// (the chat CLI, where --claude-path is parsed: the entry above only dispatches to it)
+const CHAT = fileURLToPath(new URL("../bin/sagebrush-agent-chat.mjs", import.meta.url));
 const skip = process.platform === "win32" ? "POSIX only" : false;
 const rootWritable = (Number(lstatSync("/").mode) & 0o022) !== 0;
 const skipBind = skip || (rootWritable ? "this host's \"/\" is writable by others, so every real path is refused parent_writable here" : false);
@@ -125,7 +127,7 @@ test("claude-path wire: a turn's spawn runs the re-checked path with the built e
 });
 
 test("claude-path wire: the reason words the bin can print are exactly the list's", { skip }, () => {
-  const src = readFileSync(AGENT, "utf8");
+  const src = readFileSync(CHAT, "utf8");
   assert.match(src, /console\.error\(e\.reason\); process\.exit\(3\)/);
   assert.ok(!/console\.error\("[a-z_]+"\); process\.exit\(3\)/.test(src), "no reason word outside the list's errors");
 });

@@ -153,7 +153,7 @@ if (process.env.SAGEBRUSH_AGENT_FAKE === "1") {
     const recheck = () => {
       try { return cp.recheck(bound); } catch (e) { if (e instanceof cp.ClaudePathError) console.error(e.reason); throw e; }
     };
-    query = (params) => cliQuery(params, { bin: bound.path, env, recheck });
+    query = (params) => cliQuery(params, { bin: bound.path, env, recheck, boundIdentity: bound.identity });
   }
   createServer = cliCreateServer;
   deleteSession = (id) => cliDeleteSession(id);

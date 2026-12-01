@@ -1,0 +1,24 @@
+#!/usr/bin/env node
+// A stand-in for `claude -p --input-format stream-json --output-format stream-json`, for the user-mode host's rows and
+// its container check: it prints system/init with a session id (the one --resume names, else a new one), then for each
+// user line an assistant line "echo: <the frame's body>" and a result, and exits when its input ends. FAKE_CLAUDE_MODE:
+// "hang" (never answers; an interrupt control request is ignored), "exit" (exits at once, before any output).
+import { createInterface } from "node:readline";
+import { randomUUID } from "node:crypto";
+
+const mode = process.env.FAKE_CLAUDE_MODE ?? "";
+if (mode === "exit") process.exit(3);
+const i = process.argv.indexOf("--resume");
+const session = i > 0 ? process.argv[i + 1] : randomUUID();
+const say = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
+say({ type: "system", subtype: "init", session_id: session, cwd: process.cwd() });
+createInterface({ input: process.stdin }).on("line", (l) => {
+  let m;
+  try { m = JSON.parse(l); } catch { return; }
+  if (m.type === "control_request") { if (mode !== "hang") { say({ type: "result", subtype: "error_during_execution", session_id: session }); } return; }
+  if (m.type !== "user" || mode === "hang") return;
+  const body = /\nbody: (.*)\n/.exec(String(m.message?.content ?? ""))?.[1];
+  const text = body ? JSON.parse(body) : "";
+  say({ type: "assistant", session_id: session, message: { role: "assistant", content: [{ type: "text", text: `echo: ${text} (session ${session}, resumed ${i > 0})` }] } });
+  say({ type: "result", subtype: "success", session_id: session });
+}).on("close", () => process.exit(0));

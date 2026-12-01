@@ -1,0 +1,109 @@
+// The user-mode host's turns (user-turns.mjs), against test/fixtures/host-user/fake-claude.mjs as the CLI: a message
+// from the inbox wakes a turn in the agent's home, the reply is recorded and the message acked (its file removed), the
+// turn's process group is proven empty and forgotten; the next turn resumes the session; a turn that hangs is stopped
+// (Stop's interrupt, then the fenced kill) and its group proven gone; groups left by an earlier host are killed; a
+// message for another agent or a file that isn't one is never delivered.
+import assert from "node:assert/strict";
+import fs, { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { test } from "./host-linux-only.mjs";
+import { newId } from "../lib/fleet/index.mjs";
+import { Procs, TurnHost, TurnMarks, groupCounts, readInbox, sendLocal } from "../lib/fleet/host/user-turns.mjs";
+
+const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
+const until = async (f, ms = 10_000) => { const end = Date.now() + ms; while (!(await f())) { if (Date.now() > end) throw new Error("timed out"); await new Promise((r) => { setTimeout(r, 20); }); } };
+
+function setup({ env = {}, clock } = {}) {
+  const s = mkdtempSync(join(tmpdir(), "sb-user-turns-"));
+  const procs = new Procs(join(s, "run"));
+  const marks = new TurnMarks(join(s, "turns"));
+  const homeOf = (a) => { const h = join(s, "agents", a, "home"); fs.mkdirSync(h, { recursive: true }); return h; };
+  // (the fake runs under node; spawnFn keeps the adapter's argv after the binary)
+  const spawnFn = (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], { ...o, env: { ...process.env, ...env } });
+  const turns = new TurnHost({ stateDir: s, procs, marks, homeOf, spawnFn, ...(clock ? { clock } : {}) });
+  const replies = (a) => { try { return readFileSync(join(s, "agents", a, "replies.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+  return { s, procs, marks, turns, replies };
+}
+
+test("a message wakes a turn: the reply recorded, the message acked, the group proven empty and forgotten; the next turn resumes the session", async () => {
+  const h = setup();
+  const A = newId();
+  h.turns.activate(A);
+  const seq = sendLocal(h.s, A, "hello");
+  h.turns.poll();
+  await until(() => h.replies(A).some((r) => r.type === "turn_ended"));
+  const r = h.replies(A);
+  const reply = r.find((x) => x.type === "reply");
+  assert.match(reply.text, /^echo: hello \(session [0-9a-f-]+, resumed false\)$/);
+  assert.equal(reply.seq_in_reply_to, seq);
+  assert.deepEqual(readInbox(h.s, A), [], "acked: the message's file removed");
+  assert.equal(h.procs.of(A).length, 0, "the turn's group proven empty and forgotten");
+  const sid = h.marks.session(A);
+  assert.ok(sid);
+  // the next turn (past the wake spacing) resumes that session
+  const clock = { t: performance.now() + 60_000, mono() { return this.t; }, utcMs: () => Date.now() };
+  const h2 = new TurnHost({ stateDir: h.s, procs: h.procs, marks: new TurnMarks(join(h.s, "turns")), homeOf: (a) => join(h.s, "agents", a, "home"),
+    spawnFn: (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], o), clock });
+  h2.activate(A);
+  sendLocal(h.s, A, "again");
+  h2.poll();
+  await until(() => h.replies(A).filter((x) => x.type === "turn_ended").length === 2);
+  assert.match(h.replies(A).filter((x) => x.type === "reply")[1].text, new RegExp(`^echo: again \\(session ${sid}, resumed true\\)$`));
+});
+
+test("a turn that hangs is stopped: Stop's interrupt, then past its wait the fenced kill; turn_failed (stopped); its group proven gone", async () => {
+  let t = 0;
+  const clock = { mono: () => t, utcMs: () => Date.now() };
+  const h = setup({ env: { FAKE_CLAUDE_MODE: "hang" }, clock });
+  const A = newId();
+  h.turns.activate(A);
+  sendLocal(h.s, A, "work");
+  h.turns.poll();
+  await until(() => h.procs.of(A).length === 1);
+  const [g] = h.procs.of(A);
+  assert.equal(groupCounts([g.pgid]).get(g.pgid), 1, "running");
+  // the person's stop (pause stops the running turn), then Stop's 10 s wait passes
+  h.turns.pause(A);
+  t += 11_000;
+  h.turns.poll();
+  await until(() => h.replies(A).some((r) => r.type === "turn_failed"));
+  assert.deepEqual(h.replies(A).filter((r) => r.type === "turn_failed").map((r) => r.reason), ["stopped"]);
+  assert.equal(groupCounts([g.pgid]).get(g.pgid), 0, "the group is gone");
+  assert.equal(h.procs.of(A).length, 0);
+});
+
+test("groups an earlier host left are killed and proven empty (stopSync); a recorded pid now another process's is never killed", async () => {
+  const s = mkdtempSync(join(tmpdir(), "sb-user-procs-"));
+  const A = newId();
+  const p = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  const procs = new Procs(join(s, "run"));
+  procs.add(A, p.pid);
+  // a second record whose leader's start time doesn't match: some other process now
+  const other = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  const list = JSON.parse(readFileSync(join(s, "run", "groups.json"), "utf8"));
+  list.push({ agent: A, pgid: other.pid, start: "1" });
+  writeFileSync(join(s, "run", "groups.json"), JSON.stringify(list));
+  const again = new Procs(join(s, "run")); // (the next host's view)
+  assert.equal(again.count(A), 2);
+  assert.equal(again.stopSync(A, 2000), false, "the other process's group isn't killed, so it can't be proven empty");
+  assert.equal(groupCounts([p.pid]).get(p.pid), 0, "ours is gone");
+  assert.equal(groupCounts([other.pid]).get(other.pid), 1, "the other is untouched");
+  other.kill("SIGKILL");
+  await until(() => again.settle(A));
+});
+
+test("the inbox: a message for another agent isn't this one's; a file that isn't a message is never delivered; send refuses a bad id or an empty body", async () => {
+  const h = setup();
+  const A = newId(), B = newId();
+  sendLocal(h.s, B, "for B");
+  fs.mkdirSync(join(h.s, "inbox", A), { recursive: true });
+  writeFileSync(join(h.s, "inbox", A, "5.json"), JSON.stringify({ seq: 6, at: "x", thread: "t", body: "mismatched seq" }));
+  writeFileSync(join(h.s, "inbox", A, "x.json"), "{}");
+  assert.deepEqual(readInbox(h.s, A), []);
+  assert.equal(readInbox(h.s, B).length, 1);
+  assert.throws(() => sendLocal(h.s, "nope", "x"), (e) => e.code === "bad_form");
+  assert.throws(() => sendLocal(h.s, A, ""), (e) => e.code === "bad_form");
+});

@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeSt, encodeBody, fragment, reader, ST_OPS } from "../lib/fleet/channel/frames.mjs";
-import { CAPS, INITIAL, RESUME_MS, STREAMS, streams } from "../lib/fleet/channel/streams.mjs";
+import { CAPS, CHUNK, INBOX, INITIAL, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
 import { handshake, manualClock, settle, sink, code } from "./fleet-channel-harness.mjs";
 
 /** A client and a server session over one transport; run() moves both directions and the clock until quiet. */
@@ -150,8 +150,12 @@ test("st ops are held to their sender: a client may not send open_ok, a server m
   assert.throws(() => encodeBody("st", { op: "open", stream: 0, type: "chat", meta: {} }), { code: "bad_form" });
   assert.throws(() => encodeBody("st", { op: "open", stream: 1, type: "shell", meta: {} }), { code: "bad_form" });
   assert.equal(Object.keys(ST_OPS).length, 6);
-  assert.equal(decodeSt(st({ op: "close", stream: 1, reason: "replaced" }), "server").reason, "replaced"); // (a newer kernel page)
+  assert.equal(decodeSt(st({ op: "close", stream: 1, reason: "superseded" }), "server").reason, "superseded"); // (a newer kernel page)
   assert.throws(() => encodeBody("st", { op: "close", stream: 1, reason: "gone" }), { code: "bad_form" });
+  assert.throws(() => decodeSt(st({ op: "close", stream: 1, reason: "superseded" }), "client"), { code: "bad_form" });
+  assert.throws(() => encodeBody("st", { op: "window", stream: 1, credit: 0 }), { code: "bad_form" });
+  assert.throws(() => encodeBody("st", { op: "window", stream: 1, credit: 2 ** 32 }), { code: "bad_form" });
+  assert.throws(() => decodeSt(st({ op: "open", stream: 1, type: "chat", meta: { x: "y".repeat(5000) } }), "client"), { code: "limit" });
 });
 
 test("modes don't mix: a drive reader refuses st, a streams reader refuses cmd", () => {
@@ -174,9 +178,9 @@ test("a protocol error ends the session: data beyond credit, a reused stream id"
   let seq = 0;
   const send = (v) => { for (const f of fragment("st", ++seq, st(v), { recv: 0, rack: 0 })) sl.deliver(c.app.send.encrypt(new Uint8Array(0), f)); };
   send({ op: "open", stream: 1, type: "chat", meta: {} });
-  const over = new Uint8Array(INITIAL + 2);
-  over[0] = 1;
-  send({ op: "data", stream: 1, bytes: over });
+  const chunk = new Uint8Array(CHUNK + 1);
+  chunk[0] = 1; // (each a whole message: the handler never reads, so none is granted back)
+  for (let i = 0; i < 5; i++) send({ op: "data", stream: 1, bytes: chunk }); // (5 x 59995 > 256 KiB)
   assert.deepEqual(await server.closed, { reason: "credits", resumable: false });
 
   const s2 = streams({ role: "server", clock });
@@ -216,8 +220,8 @@ test("the server refuses a 17th open with limit, even from a client that doesn't
 test("a message over its type's cap ends the session (limit), even within credit", async () => {
   const r = rawClient();
   r.send({ op: "open", stream: 1, type: "chat", meta: {} });
-  const chunk = new Uint8Array(100_001); // (flags 0: never the last chunk)
-  for (let i = 0; i < 11; i++) r.send({ op: "data", stream: 1, bytes: chunk });
+  const chunk = new Uint8Array(CHUNK + 1); // (flags 0: never the last chunk)
+  for (let i = 0; i < 20; i++) r.send({ op: "data", stream: 1, bytes: chunk });
   assert.deepEqual(await r.server.closed, { reason: "limit", resumable: false });
 });
 
@@ -256,4 +260,123 @@ test("a close crossing the peer's data in flight is not an error: the late frame
   assert.equal(w.client.state, "open");
   assert.equal(w.server.state, "open");
   assert.deepEqual(await s.closed, { reason: "cancel" });
+});
+
+// ---- bounds (SEC and owner reviews)
+
+test("empty chunks: a non-last empty chunk ends the session; empty messages pay credit and fill at most INBOX", async () => {
+  const r = rawClient();
+  r.send({ op: "open", stream: 1, type: "chat", meta: {} });
+  r.send({ op: "data", stream: 1, bytes: new Uint8Array([0]) });
+  assert.deepEqual(await r.server.closed, { reason: "bad_form", resumable: false });
+  const r2 = rawClient();
+  r2.send({ op: "open", stream: 1, type: "chat", meta: {} });
+  for (let i = 0; i < INBOX + 1; i++) r2.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
+  assert.deepEqual(await r2.server.closed, { reason: "limit", resumable: false });
+});
+
+test("a window beyond what was spent ends the session; so does one before open_ok", async () => {
+  const mk = () => {
+    const clock = manualClock();
+    const client = streams({ role: "client", clock });
+    const c = handshake();
+    const cl = client.attach({ cipher: c.app, sink: sink([]) });
+    const p = client.open("chat", {}).catch((e) => e);
+    let seq = 0;
+    const send = (v) => { for (const f of fragment("st", ++seq, st(v), { recv: 0, rack: 1 })) cl.deliver(c.broker.send.encrypt(new Uint8Array(0), f)); };
+    return { client, send, p };
+  };
+  const a = mk();
+  a.send({ op: "open_ok", stream: 1 });
+  a.send({ op: "window", stream: 1, credit: 1 }); // (nothing was spent: the stream already holds INITIAL)
+  assert.deepEqual(await a.client.closed, { reason: "credits", resumable: false });
+  const b = mk();
+  b.send({ op: "window", stream: 1, credit: 1 });
+  assert.deepEqual(await b.client.closed, { reason: "bad_form", resumable: false });
+});
+
+test("a peer that withholds its acknowledgement can't grow what is kept: unique refused opens end the session", async () => {
+  const r = rawClient();
+  for (let i = 1; i <= SENT_COUNT + 1; i++) r.send({ op: "open", stream: i, type: "terminal", meta: {} }); // (no handler: each is refused)
+  assert.deepEqual(await r.server.closed, { reason: "limit", resumable: false });
+});
+
+test("the accept hook decides before any data: refused forbidden, or accepted later (async)", async () => {
+  const w = pair();
+  let ran = 0;
+  w.server.handle("files", async () => { ran++; }, { accept: (meta) => meta.agent === "mine" });
+  w.server.handle("kernel", async () => { ran++; }, { accept: () => "no-engine-right" });
+  w.server.handle("terminal", async () => { ran++; }, { accept: () => "limit" }); // (not the hook's to give: forbidden)
+  w.server.handle("chat", async () => { ran++; }, { accept: async (meta) => meta.ok === true });
+  const no = w.client.open("files", { agent: "other" }).catch((e) => e);
+  const no2 = w.client.open("chat", { ok: false }).catch((e) => e);
+  const yes = w.client.open("chat", { ok: true });
+  const k = w.client.open("kernel", {}).catch((e) => e);
+  const t = w.client.open("terminal", {}).catch((e) => e);
+  await w.run();
+  assert.equal((await no).code, "forbidden");
+  assert.equal((await no2).code, "forbidden");
+  assert.equal((await yes).type, "chat");
+  assert.equal((await k).code, "no-engine-right");
+  assert.equal((await t).code, "forbidden");
+  assert.equal(ran, 1);
+});
+
+test("closing the session tells the peer, which ends at once (not after the resume window)", async () => {
+  const w = pair();
+  w.server.handle("chat", async () => {});
+  const p = w.client.open("chat", {});
+  await w.run();
+  const s = await p;
+  w.server.close("access-removed");
+  await w.run();
+  assert.deepEqual(await w.client.closed, { reason: "peer-closed", resumable: false });
+  assert.deepEqual(await s.closed, { reason: "peer-closed" });
+});
+
+test("a bad open is refused locally and the session stays usable; a close detail is cut on a code point", async () => {
+  const w = pair();
+  let got = null;
+  w.server.handle("chat", async (s) => { for await (const m of s) got = read(m); });
+  const bad = w.client.open("chat", { big: "x".repeat(5000) }).catch((e) => e);
+  assert.equal((await bad).code, "limit");
+  const p = w.client.open("chat", {});
+  await w.run();
+  const s = await p;
+  s.send(text("still fine"));
+  await w.run();
+  assert.equal(got, "still fine");
+  s.close("done", "a".repeat(511) + "\u{1F600}"); // (the emoji would straddle 512: it's dropped, not split)
+  await w.run();
+  assert.equal(w.client.state, "open");
+});
+
+test("sends wait for room uncopied, and at most WAITING wait per stream", async () => {
+  const w = pair();
+  w.server.handle("kernel", async () => {}); // (reads nothing)
+  const p = w.client.open("kernel", {});
+  await w.run();
+  const s = await p;
+  const big = new Uint8Array(CAPS.kernel);
+  const pending = [];
+  for (let i = 0; i < WAITING + 3; i++) pending.push(s.send(big).catch((e) => e.code));
+  await w.run();
+  const codes = await Promise.race([Promise.all(pending.slice(-1)), new Promise((r) => setTimeout(() => r(["pending"]), 50))]);
+  assert.deepEqual(codes, ["limit"]);
+});
+
+test("resume after a large backlog: the replay is paced under the link's queue and arrives whole", async () => {
+  const w = pair();
+  const got = [];
+  w.server.handle("kernel", async (s) => { for await (const m of s) got.push(m.length); });
+  const p = w.client.open("kernel", {});
+  await w.run();
+  const s = await p;
+  w.cut = true;
+  s.send(new Uint8Array(3 * 1024 * 1024));
+  await w.run(20);
+  w.cl.lost(); w.sl.lost();
+  w.connect();
+  await w.run(400);
+  assert.deepEqual(got, [3 * 1024 * 1024]);
 });

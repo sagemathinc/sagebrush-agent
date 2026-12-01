@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { WebSocket, WebSocketServer } from "ws";
-import { openTarget, COMMIT_ROUTE, RECORD_HEADER_MAX } from "../lib/fleet/core/relay.mjs";
+import { openTarget, COMMIT_ROUTE, RECORD_HEADER_MAX, suiteNotice } from "../lib/fleet/core/relay.mjs";
 import { controlKey } from "../lib/fleet/core/control.mjs";
 import { openStore } from "../lib/fleet/relay/store.mjs";
 import { controlClient } from "../lib/fleet/relay/control.mjs";
@@ -82,6 +82,50 @@ test("a full flow: host and app open, the handshake passes, the commit switches,
     assert.equal(String(await nextMessage(a.ws)), "res");
     a.ws.send("text");
     assert.equal(await closed(h.ws), CODES.binaryOnly);
+  } finally { await r.close(); }
+});
+
+test("the suite: the browser's sagebrush-browser-suite goes to the Worker as received; an aesgcm open's host is told before message 1, a chachapoly one isn't; out of form is 400 with no call; an answer naming another suite is 403", async () => {
+  const r = await relay();
+  const frames = (ws) => { const got = []; ws.on("message", (d, isBinary) => got.push(isBinary ? Buffer.from(d) : String(d))); return got; };
+  const until = async (got, n) => { for (let i = 0; i < 200 && got.length < n; i++) await new Promise((res) => setTimeout(res, 2)); return got; };
+  try {
+    const seen = [], real = r.worker.decide;
+    r.worker.decide = (p) => { if (p.kind === "app") seen.push(p); return real(p); };
+    // (aesgcm: forwarded, admitted, and the host's stream is the notice, then message 1; the app's is message 2)
+    const t = ids(), h = await open(r, "host", t), hostGot = frames(h.ws);
+    const a = await open(r, "app", t, { headers: { "sagebrush-browser-suite": "aesgcm" } }), appGot = frames(a.ws);
+    assert.ok(h.ws && a.ws, "both open");
+    assert.equal(seen.at(-1).suite, "aesgcm", "the admit request carries the browser's suite");
+    a.ws.send(Buffer.from("noise-1"));
+    assert.deepEqual((await until(hostGot, 2)).map(String), [suiteNotice("aesgcm"), "noise-1"]);
+    assert.equal(typeof hostGot[0], "string", "the notice is a text message");
+    h.ws.send(Buffer.from("noise-2"));
+    assert.deepEqual((await until(appGot, 1)).map(String), ["noise-2"], "the app gets no notice");
+    assert.equal((await commit(r, t, h, a)).status, 200);
+    // (chachapoly, named or not: forwarded as received, and message 1 alone)
+    for (const [why, headers, want] of [["chachapoly named", { "sagebrush-browser-suite": "chachapoly" }, "chachapoly"], ["no header", {}, undefined]]) {
+      const u = ids(), hu = await open(r, "host", u), got = frames(hu.ws), au = await open(r, "app", u, { headers });
+      assert.ok(au.ws, why);
+      assert.equal(seen.at(-1).suite, want, `${why}: the request's suite`);
+      assert.equal(Object.hasOwn(seen.at(-1), "suite"), want !== undefined, `${why}: present only when the browser named one`);
+      au.ws.send(Buffer.from("noise-1"));
+      await until(got, 1); await settle(20);
+      assert.deepEqual(got.map(String), ["noise-1"], `${why}: message 1 alone`);
+    }
+    // (out of form: 400 before any control-plane call)
+    const calls = r.worker.calls.admit;
+    for (const bad of ["aes", "AESGCM", "", "aesgcm, aesgcm"])
+      assert.equal((await open(r, "app", ids(), { headers: { "sagebrush-browser-suite": bad } })).status, 400, `the suite ${JSON.stringify(bad)}`);
+    assert.equal(r.worker.calls.admit, calls, "no control-plane call for any of them");
+    // (an answer naming a suite other than the one the browser named: refused, nothing opens)
+    const slotsBefore = r.slots.sockets;
+    r.worker.app = { suite: "aesgcm" };
+    assert.equal((await open(r, "app", ids())).status, 403, "named none, admitted aesgcm");
+    r.worker.app = { suite: "chachapoly" };
+    assert.equal((await open(r, "app", ids(), { headers: { "sagebrush-browser-suite": "aesgcm" } })).status, 403, "named aesgcm, admitted chachapoly");
+    r.worker.app = undefined;
+    assert.equal(r.slots.sockets, slotsBefore, "nothing opened");
   } finally { await r.close(); }
 });
 

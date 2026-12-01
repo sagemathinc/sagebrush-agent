@@ -20,11 +20,22 @@ pub fn parse(src: &[u8]) -> Option<Value> {
     parse_with(src, MAX_STR)
 }
 
+/// `parse` with another bound on an array's items and an object's fields (Z02: an expectation's `uids` lists a tag's
+/// live members, up to the registry's agents; every other input keeps MAX_ITEMS). The input's bytes are bounded by
+/// the caller.
+pub fn parse_items(src: &[u8], max_items: usize) -> Option<Value> {
+    parse_bounded(src, MAX_STR, max_items)
+}
+
 /// `parse` with another string bound (A2: the backup binary's result, whose error message may be longer than a
 /// contract string; the whole result is already bounded at 64 KiB by the caller).
 pub fn parse_with(src: &[u8], max_str: usize) -> Option<Value> {
+    parse_bounded(src, max_str, MAX_ITEMS)
+}
+
+fn parse_bounded(src: &[u8], max_str: usize, max_items: usize) -> Option<Value> {
     let text = core::str::from_utf8(src).ok()?;
-    let mut p = Parser { s: text.as_bytes(), i: 0, max_str };
+    let mut p = Parser { s: text.as_bytes(), i: 0, max_str, max_items };
     let v = p.value(0)?;
     p.ws();
     if p.i != p.s.len() {
@@ -37,6 +48,7 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     max_str: usize,
+    max_items: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -150,7 +162,7 @@ impl<'a> Parser<'a> {
         }
         loop {
             items.push(self.value(depth + 1)?);
-            if items.len() > MAX_ITEMS {
+            if items.len() > self.max_items {
                 return None;
             }
             self.ws();
@@ -185,7 +197,7 @@ impl<'a> Parser<'a> {
             }
             let v = self.value(depth + 1)?;
             fields.push((k, v));
-            if fields.len() > MAX_ITEMS {
+            if fields.len() > self.max_items {
                 return None;
             }
             self.ws();
@@ -250,6 +262,18 @@ mod tests {
     }
 
     #[test]
+    fn parse_items_moves_only_the_item_bound() {
+        let list = |n: usize| format!("[{}0]", "0,".repeat(n - 1));
+        let n = crate::restore::MAX_UIDS;
+        assert_eq!(parse_items(list(n).as_bytes(), n).unwrap().arr().unwrap().len(), n);
+        assert!(parse_items(list(n + 1).as_bytes(), n).is_none(), "one item past the bound");
+        // the default reader still stops at MAX_ITEMS, and the string and depth bounds are unchanged
+        assert!(parse(list(MAX_ITEMS + 1).as_bytes()).is_none());
+        assert!(parse_items(format!("\"{}\"", "a".repeat(MAX_STR + 1)).as_bytes(), n).is_none());
+        assert!(parse_items(b"[[[[[[[[[[1]]]]]]]]]]", n).is_none());
+    }
+
+    #[test]
     fn refuses_everything_else() {
         for bad in [
             &b"{\"a\":1,\"a\":2}"[..], b"[1,]", b"{,}", b"01", b"-1", b"1.5", b"1e3", b"\"\x01\"", b"\"\\u0000\"",
@@ -259,6 +283,7 @@ mod tests {
         }
         let big = format!("[{}0]", "0,".repeat(MAX_ITEMS));
         assert!(parse(big.as_bytes()).is_none());
+        assert_eq!(parse(format!("[{}0]", "0,".repeat(MAX_ITEMS - 1)).as_bytes()).unwrap().arr().unwrap().len(), MAX_ITEMS);
         assert!(parse(format!("\"{}\"", "a".repeat(MAX_STR + 1)).as_bytes()).is_none());
     }
 

@@ -71,7 +71,7 @@ const ANSWERS = {
   refused: { result: "refused", code: "not_granted" },
   host: { result: "ok", role: "host", ...TUPLE, nonce: id22(), account: "acct-1", not_after_ms: NOW + 1000, epochs: EPOCHS },
   app: { result: "ok", role: "app", ...TUPLE, request: id22(), account: "acct-1", account_session: "s-1", account_session_expires_ms: NOW + 5000, signer: newId(),
-    chain_seq: 0, not_after_ms: NOW + 1000, epochs: EPOCHS },
+    chain_seq: 0, not_after_ms: NOW + 1000, suite: "aesgcm", epochs: EPOCHS },
   commit: { result: "ok", role: "commit", ...TUPLE, nonce: id22(), host_nonce: id22(), app_request: id22(), account: "acct-1", epochs: EPOCHS },
 };
 const FEED = { result: "ok", since: 7, cursor: 8, at_ms: NOW, more: false, agents: [{ id: agent, epoch: 5 }], accounts: [{ id: "acct-1", epoch: 4 }], hosts: [] };
@@ -110,6 +110,11 @@ test("answers: the MAC over status and body (an independent computation), bound 
     assert.equal(await code(() => signControlAnswer({ key: KEY, call, answer: "admit", fields: { result: "refused", code: c } })), "bad_form", `the refusal ${c}`);
   assert.equal(await code(() => signControlAnswer({ key: KEY, call, answer: "admit", fields: { ...ANSWERS.host, not_after_ms: null } })), "ok", "a host's grant without an end");
   assert.equal(await code(() => signControlAnswer({ key: KEY, call, answer: "admit", fields: { ...ANSWERS.app, not_after_ms: null } })), "bad_form", "an app's record always ends");
+  // (an app's answer always names its Noise suite, one of the two; no other role's names one)
+  assert.equal(await code(() => signControlAnswer({ key: KEY, call, answer: "admit", fields: { ...ANSWERS.app, suite: "chachapoly" } })), "ok", "an app answer in chachapoly");
+  for (const [why, fields] of [["an app answer without its suite", { ...ANSWERS.app, suite: undefined }], ["an app answer naming an unknown suite", { ...ANSWERS.app, suite: "aes" }],
+    ["a host answer naming a suite", { ...ANSWERS.host, suite: "aesgcm" }], ["a commit answer naming a suite", { ...ANSWERS.commit, suite: "aesgcm" }]])
+    assert.equal(await code(() => signControlAnswer({ key: KEY, call, answer: "admit", fields: JSON.parse(JSON.stringify(fields)) })), "bad_form", why);
   const big = { status: 200, body: new Uint8Array(ANSWER_MAX + 1), header: "v1 mac=" + "A".repeat(43) };
   assert.equal(await code(() => verifyControlAnswer(big, { key: KEY, call, answer: "admit" })), "limit", "over 16 KiB, before the MAC");
   assert.equal(await code(() => verifyControlAnswer({ ...big, body: enc("{}"), header: "v2 mac=x" }, { key: KEY, call, answer: "admit" })), "bad_form", "the answer header's form");
@@ -154,16 +159,22 @@ test("the feed's answer: a cursor ahead of since, each identity once per list, a
 test("the admit request: closed per kind, canonical, at most 128 KiB; the epochs target exact", async () => {
   const req = (v) => code(() => parseAdmitRequest(enc(canonText(v, REQUEST_MAX))));
   const host = { v: 1, kind: "host", target: "/t", sig: "v1 x" };
-  const app = { v: 1, kind: "app", target: "/t", record: "AAAA", request: id22(), cookie: "abc" };
+  const app = { v: 1, kind: "app", target: "/t", record: "AAAA", request: id22(), token: `rt1.${"A".repeat(43)}` };
   const commit = { v: 1, kind: "commit", target: COMMIT_ROUTE, sig: "v1 x", body: "e30" };
   for (const v of [host, app, commit]) assert.equal(await req(v), "ok", v.kind);
-  for (const [why, v] of [["a host request with a record", { ...host, record: "AAAA" }], ["an app request without its cookie", { ...app, cookie: undefined }],
-    ["a commit at another target", { ...commit, target: "/other" }], ["a cookie with a space", { ...app, cookie: "a b" }], ["a cookie over 4,096", { ...app, cookie: "a".repeat(4097) }],
+  for (const [why, v] of [["a host request with a record", { ...host, record: "AAAA" }], ["an app request without its relay token", { ...app, token: undefined }],
+    ["a commit at another target", { ...commit, target: "/other" }], ["a token of another version", { ...app, token: `rt2.${"A".repeat(43)}` }],
+    ["a token with a non-zero pad bit", { ...app, token: `rt1.${"A".repeat(42)}B` }], ["a token one character too long", { ...app, token: `rt1.${"A".repeat(44)}` }],
+    ["a cookie in place of the token", { ...app, token: undefined, cookie: "abc" }],
     ["a record over 87,252", { ...app, record: "A".repeat(RECORD_HEADER_MAX + 1) }], ["a record that isn't base64url", { ...app, record: "a+b" }],
     ["another kind", { ...host, kind: "other" }], ["another version", { ...host, v: 2 }], ["a commit body over 1,024 bytes", { ...commit, body: "A".repeat(1367) }],
     ["a target over 512", { ...host, target: "/".repeat(513) }], ["an app request id out of form", { ...app, request: "x" }]])
     assert.equal(await req(JSON.parse(JSON.stringify(v))), "bad_form", why);
   assert.equal(await req({ ...app, record: "A".repeat(RECORD_HEADER_MAX) }), "ok", "a record of exactly 87,252");
+  // (an app open's Noise suite: optional, absent meaning chachapoly, else exactly one of the two; never a host's or a commit's)
+  for (const suite of ["aesgcm", "chachapoly"]) assert.equal(await req({ ...app, suite }), "ok", `an app open naming ${suite}`);
+  for (const suite of ["aes", "AESGCM", "", null, 1, ["aesgcm"]]) assert.equal(await req({ ...app, suite }), "bad_form", `an app open naming ${JSON.stringify(suite)}`);
+  for (const v of [host, commit]) assert.equal(await req({ ...v, suite: "aesgcm" }), "bad_form", `a ${v.kind} naming a suite`);
   assert.equal(await code(() => parseAdmitRequest(enc(JSON.stringify(host, null, 1)))), "bad_form", "not canonical");
   assert.equal(await code(() => parseAdmitRequest(enc('{"v":1,"v":1,"kind":"host","target":"/t","sig":"v1 x"}'))), "bad_form", "a duplicate key");
   assert.equal(await code(() => parseAdmitRequest(new Uint8Array(REQUEST_MAX + 1))), "limit", "over 128 KiB");

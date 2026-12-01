@@ -1,4 +1,4 @@
-"""The reference verifiers for objects outside the device chain (lib/fleet/core/verify.mjs; r2.3 §3, §4).
+"""The reference verifiers for objects outside the device chain (lib/fleet/core/verify.mjs; r2.4 §3, §3.7, §4).
 
 Each takes the envelope's bytes and the verifier's own state and returns the verified body, or raises a FleetError
 whose code is in schema/fleet/reasons.json. Recording a use (an op_id, an approval) is the caller's.
@@ -9,9 +9,9 @@ from __future__ import annotations
 import math
 import re
 
-from .chain import device_key, require_tier
-from .core import b64, canon_text, check_public_key, concat, enc, refuse, sha256, sha256b64, unb64
-from .envelope import body_validator, open_envelope
+from .chain import device_key, lease_key_at, require_tier, service_key_at
+from .core import b64, canon_text, check_public_key, concat, enc, key_id, refuse, sha256, sha256b64, unb64, verify_strict
+from .envelope import body_validator, open_envelope, opened, parse_envelope
 
 B32 = "abcdefghijklmnopqrstuvwxyz234567"
 TEN_MIN = 10 * 60_000
@@ -69,6 +69,115 @@ def fresh_auth(ctx, body):
         refuse("stale_auth")
 
 
+# ---- bound keys and browser-session records (lib/fleet/core/verify.mjs openByBound, openBrowserSession;
+# device-binding-and-browser-channel-d1.md §2, §3)
+
+def _safe(v) -> bool:
+    return type(v) is int and abs(v) <= 2**53 - 1
+
+
+def open_by_bound(data: bytes, ctx, type_: str, schema: str):
+    """A record signed by the channel-sign key of a live bind entry in the pinned chain, in openByBound's order."""
+    p = parse_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"]})
+    signer, body = p.env["signer"], p.env["body"]
+    if p.env["type"] != type_:
+        refuse("bad_form", "another type")
+    if signer["kind"] != "bound":
+        refuse("bad_signature", "not a bound signer")
+    chain = ctx["chain"]
+    b = chain.bindings.get(signer["id"])
+    if b is None:
+        refuse("device_unknown", "no such binding in the pinned chain")
+    root = chain.devices.get(b.device)
+    if b.seq_ended is not None or root is None or root.removed is not None:
+        refuse("device_removed", "the binding has ended, or its root device was removed")
+    k = next((x for x in b.bound if x.purpose == "channel-sign"), None)
+    if k is None:
+        refuse("bad_signature", "the binding has no channel-sign key")
+    if signer["key"] != k.key_id:
+        refuse("bad_signature", "not the binding's channel-sign key")
+    if not verify_strict(k.raw, p.signed, p.sig):
+        refuse("bad_signature")
+    body_validator(schema)(body)
+    if "account" in body and b.account is not None and body["account"] != b.account:
+        refuse("bad_form", "another account than the binding's")
+    if not _safe(body.get("not_before_ms")) or not _safe(body.get("not_after_ms")):
+        refuse("bad_form", "a bound record has a time window")
+    if body["not_before_ms"] < b.at_ms or body["not_after_ms"] > b.not_after_ms:
+        refuse("grant_expired", "the record's window isn't inside its binding's")
+    now = ctx["now"]
+    if now < b.at_ms or now >= b.not_after_ms:
+        refuse("grant_expired", "outside the binding's window")
+    if now < body["not_before_ms"] or now >= body["not_after_ms"]:
+        refuse("grant_expired", "outside the record's window")
+    r = opened(p)
+    r["binding"] = {"id": signer["id"], "binding": b}
+    return r
+
+
+SESSION_SUITES = ("chachapoly", "aesgcm")
+SESSION_MODES = ("drive", "streams")
+SESSION_SCOPES = ("agent", "host")
+# (a host-scope session's key where an agent's takes its agent id: an id is 26 lowercase base32 characters, never "@")
+HOST_SCOPE_KEY = "@host"
+# (an agent's streams session's store slot, beside its drive session's bare id: "#" is never in an id either)
+STREAMS_SLOT_SUFFIX = "#streams"
+
+
+def session_slot(mode: str, scope: str, key: str) -> str:
+    """The channel store slot (sessionSlot): "@host", "<agent>#streams" or "<agent>"."""
+    return key + STREAMS_SLOT_SUFFIX if scope == "agent" and mode == "streams" else key
+
+
+def session_scope(body):
+    """The record's mode, scope and session key; the conditional rule the schema can't say (sessionScope). A host-scope
+    record is the person's own host-level streams (kernel, terminal, files): they belong to the person, never to an
+    agent grant (the remote-engine design)."""
+    mode = body.get("mode", "drive")
+    # (scope may be absent only in a drive record, meaning agent; an absent scope never upgrades)
+    if mode == "streams" and "scope" not in body:
+        refuse("bad_form", "a streams session names its scope")
+    scope = body.get("scope", "agent")
+    if not isinstance(mode, str) or mode not in SESSION_MODES or not isinstance(scope, str) or scope not in SESSION_SCOPES:
+        refuse("bad_form", "a session's mode or scope")
+    if scope == "agent":
+        if "agent" not in body:
+            refuse("bad_form", "an agent-scope session names its agent")
+        return {"mode": mode, "scope": scope, "key": body["agent"], "slot": session_slot(mode, scope, body["agent"])}
+    if "agent" in body:
+        refuse("bad_form", "a host-scope session names no agent")
+    if mode != "streams":
+        refuse("bad_form", "a host-scope session is a streams session")
+    return {"mode": mode, "scope": scope, "key": HOST_SCOPE_KEY, "slot": HOST_SCOPE_KEY}
+
+
+def allows_streams(result) -> bool:
+    """Whether a verified session may open streams (allowsStreams): its mode and its signed body's (`body` from
+    open_browser_session, or `record` from the channel's accept) both say streams; nothing unsigned decides it."""
+    if not isinstance(result, dict):
+        return False
+    signed = result["body"] if "body" in result else result.get("record")
+    return result.get("mode") == "streams" and isinstance(signed, dict) and signed.get("mode") == "streams"
+
+
+def open_browser_session(data: bytes, suite: str, ctx):
+    """An sb.browser-session.v1 record by its device or its binding, in `suite`; then its mode and scope. Returns the
+    opened record with binding, device, mode, scope and key."""
+    if suite not in SESSION_SUITES:
+        refuse("bad_form", "a Noise suite is chachapoly or aesgcm")
+    kind = parse_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"]}).env["signer"]["kind"]
+    if kind == "bound":
+        env = open_by_bound(data, ctx, "sb.browser-session.v1", "browser-session")
+        env["device"] = ctx["chain"].devices.get(env["binding"]["binding"].device)
+    else:
+        env = open_by_device(data, ctx, "sb.browser-session.v1", "browser-session")
+        env["binding"] = None
+    if env["body"].get("suite", "chachapoly") != suite:
+        refuse("bad_form", "the record's suite isn't the one used")
+    env.update(session_scope(env["body"]))
+    return env
+
+
 # ---- host certificates (§3.1)
 
 def verify_host_cert(data: bytes, ctx):
@@ -122,7 +231,7 @@ def narrows_only(prev, nxt) -> bool:
     pa = {a["agent"]: a for a in prev["agents"]}
     for a in nxt["agents"]:
         p = pa.get(a["agent"])
-        if p is None or a["client"] != p["client"] or (a.get("root") and not p.get("root")) or not sub(a["tags"], p["tags"]) or not sub(a["broker"], p["broker"]):
+        if p is None or a["client"] != p["client"] or a.get("model") != p.get("model") or (a.get("root") and not p.get("root")) or not sub(a["tags"], p["tags"]) or not sub(a["broker"], p["broker"]):
             return False
         if a["spend_cap_cents"] > p["spend_cap_cents"] or canon_text(a.get("config")) != canon_text(p.get("config")):
             return False
@@ -143,6 +252,9 @@ def narrows_only(prev, nxt) -> bool:
     if end(nxt) > end(prev) or nxt["not_before_ms"] < prev["not_before_ms"]:
         return False
     if nxt["offline"]["horizon_s"] > prev["offline"]["horizon_s"] or nxt["offline"]["revocation_check_s"] > prev["offline"]["revocation_check_s"]:
+        return False
+    # (host_engine, absent meaning false: turning it on widens, turning it off narrows)
+    if nxt.get("host_engine") is True and prev.get("host_engine") is not True:
         return False
     return True
 
@@ -283,3 +395,122 @@ def verify_approval(data: bytes, ctx):
 def preimage_hash(preimage) -> str:
     """The hash a question's preimage must produce for its subject (§4)."""
     return sha256b64(enc(canon_text(preimage, 640 * 1024)))
+
+
+# ---- moving an agent to another host (r2.4 §3.7)
+
+def verify_agent_transfer(data: bytes, ctx):
+    """§3.7.3 check 2 on the new host: form, signer at chain_seq and the head, tier. No window or freshness check."""
+    env = open_by_device(data, ctx, "sb.agent-transfer.v1", "agent-transfer")
+    require_tier(ctx["chain"], env["device"], True)
+    return {"body": env["body"], "hash": sha256b64(env["signed"])}
+
+
+REPEATED = ("fleet", "aud", "agent", "from_host", "to_host", "to_host_key", "gen", "nonce")
+
+
+def verify_transfer_receipt(pair, ctx):
+    """§3.7.3 checks 1-3: the receipt under the service key in force at its chain_seq, the transfer, and their match."""
+    def resolve_key(signer, t, body):
+        if t != "sb.agent-transfer-receipt.v1":
+            refuse("bad_form", "another type")
+        body_validator("agent-transfer-receipt")(body)
+        return service_key_at(ctx["chain"], signer, body.get("chain_seq"))
+
+    receipt = open_envelope(pair["receipt"], {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})
+    transfer = verify_agent_transfer(pair["transfer"], ctx)
+    r, t = receipt["body"], transfer["body"]
+    if r["transfer"] != transfer["hash"]:
+        refuse("bad_form", "the receipt names another transfer")
+    for k in REPEATED:
+        if r[k] != t[k]:
+            refuse("bad_form", f"the receipt's {k} isn't the transfer's")
+    return {"transfer": t, "receipt": r, "transfer_hash": transfer["hash"]}
+
+
+def check_transfer_for_host(pair, host):
+    """§3.7.3 checks 4-6 over the host's records (see lib/fleet/core/verify.mjs). Returns {"first": bool}."""
+    t = pair["transfer"]
+    if t["to_host"] != host["id"] or t["to_host_key"] != host["fingerprint"]:
+        refuse("not_granted", "a transfer to another host")
+    g = host["grant_hash_at"](t["gen"])
+    if g is None or g != t["grant"]:
+        refuse("not_granted", "a grant this host didn't accept at that generation")
+    if not host["grant_lists_agent"](t["gen"], t["agent"]):
+        refuse("not_granted", "that grant doesn't list the agent")
+    since, cur = host["listed_since"](t["agent"]), host["entry_gen"](t["agent"])
+    if since is None or cur is None:
+        refuse("not_granted", "the agent isn't in this host's current grant")
+    if since > t["gen"] or cur < t["gen"]:
+        refuse("stale_generation", "the agent hasn't been listed since that generation")
+    accepted = host["accepted_transfer"](t["agent"])
+    if accepted is not None:
+        if accepted["transfer"] == pair["transfer_hash"] and accepted["gen"] == t["gen"] and accepted["nonce"] == t["nonce"]:
+            return {"first": False}
+        if t["gen"] <= accepted["gen"]:
+            refuse("stale_generation", "not above the transfer this host accepted")
+    seen = host["nonce_seen"](t["nonce"])
+    if seen is not None and seen != pair["transfer_hash"]:
+        refuse("replay", "this nonce named another transfer here")
+    return {"first": True}
+
+
+# ---- the old host's fence acknowledgement (r2.4 §3.7.4)
+
+def verify_fence_ack(data: bytes, ctx):
+    """§3.7.4, the envelope's check (see lib/fleet/core/verify.mjs). ctx: { aud, fleet, cert }."""
+    def resolve_key(signer, t, body):
+        if t != "sb.agent-fence-ack.v1":
+            refuse("bad_form", "another type")
+        body_validator("agent-fence-ack")(body)
+        cert = ctx["cert"]
+        if signer["kind"] != "host" or signer["id"] != cert["body"]["host"] or body["host"] != signer["id"]:
+            refuse("bad_signature")
+        if signer["key"] != key_id("ed25519", cert["sign_raw"]):
+            refuse("bad_signature", "not the certified host key")
+        return cert["sign_raw"]
+
+    env = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})
+    return {"body": env["body"], "hash": sha256b64(env["signed"])}
+
+
+# ---- execution-lease renewal (r2.5 §3.8)
+
+def verify_lease_request(data: bytes, ctx):
+    """§3.8.1, the service's check: form, fleet, aud and the certified host key's signature. ctx: { aud, fleet, cert }."""
+    def resolve_key(signer, t, body):
+        if t != "sb.lease-request.v1":
+            refuse("bad_form", "another type")
+        body_validator("lease-request")(body)
+        cert = ctx["cert"]
+        if signer["kind"] != "host" or signer["id"] != cert["body"]["host"] or body["host"] != signer["id"]:
+            refuse("bad_signature")
+        if signer["key"] != key_id("ed25519", cert["sign_raw"]):
+            refuse("bad_signature", "not the certified host key")
+        return cert["sign_raw"]
+
+    env = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})
+    return {"body": env["body"], "hash": sha256b64(env["signed"])}
+
+
+ECHOED = ("request", "agent", "gen", "nonce", "boot_id")
+
+
+def verify_execution_lease(data: bytes, ctx):
+    """§3.8.2, the host's check (see lib/fleet/core/verify.mjs). ctx: { aud, fleet, chain, host, host_key, outstanding }."""
+    def resolve_key(signer, t, body):
+        if t != "sb.execution-lease.v1":
+            refuse("bad_form", "another type")
+        body_validator("execution-lease")(body)
+        return lease_key_at(ctx["chain"], signer, body.get("chain_seq"))
+
+    env = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})
+    lease, o = env["body"], ctx.get("outstanding")
+    if lease["host"] != ctx["host"] or lease["host_key"] != ctx["host_key"]:
+        refuse("not_granted", "a lease for another host")
+    if not o:
+        refuse("not_granted", "no request outstanding")
+    for k in ECHOED:
+        if lease[k] != o[k]:
+            refuse("not_granted", f"the lease's {k} isn't the outstanding request's")
+    return {"body": lease, "hash": sha256b64(env["signed"])}

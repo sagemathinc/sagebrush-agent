@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { WebSocket, WebSocketServer } from "ws";
-import { openTarget, COMMIT_ROUTE, RECORD_HEADER_MAX } from "../lib/fleet/core/relay.mjs";
+import { openTarget, COMMIT_ROUTE, RECORD_HEADER_MAX, suiteNotice } from "../lib/fleet/core/relay.mjs";
 import { controlKey } from "../lib/fleet/core/control.mjs";
 import { openStore } from "../lib/fleet/relay/store.mjs";
 import { controlClient } from "../lib/fleet/relay/control.mjs";
@@ -46,12 +46,12 @@ const fields = (role, t, over = {}) => ({ role, fleet: t.fleet, session: t.sessi
 /** Open a WebSocket as `role`; resolves { ws } or { status }. */
 function open(r, role, t, { over = {}, headers = {}, nonce = rid(), request = rid() } = {}) {
   const roleHeaders = role === "host" ? { "sagebrush-sig": `host=${t.host};gen=${over.host_gen ?? 1};nonce=${nonce}` }
-    : { "sagebrush-browser-record": t.host, "sagebrush-request": request, cookie: `theme=dark; __Host-sb_session=${t.account}; other=1` };
-  const ws = new WebSocket(`ws://127.0.0.1:${r.port}${openTarget(fields(role, t, over))}`, { headers: { ...roleHeaders, ...headers }, perMessageDeflate: false });
+    : { "sagebrush-browser-record": t.host, "sagebrush-request": request, "sagebrush-relay-token": r.worker.issueToken(t.account) };
+  const ws = new WebSocket(`ws://127.0.0.1:${r.port}${openTarget(fields(role, t, over))}`, { headers: Object.fromEntries(Object.entries({ ...roleHeaders, ...headers }).filter(([, v]) => v !== undefined)), perMessageDeflate: false });
   r.live.add(ws);
   return new Promise((resolve) => {
     ws.on("open", () => resolve({ ws, nonce, request }));
-    ws.on("unexpected-response", (_req, res) => { resolve({ status: res.statusCode }); res.resume(); });
+    ws.on("unexpected-response", (_req, res) => { resolve({ status: res.statusCode, text: res.statusMessage }); res.resume(); });
     ws.on("error", () => resolve({ status: "error" }));
   });
 }
@@ -85,6 +85,50 @@ test("a full flow: host and app open, the handshake passes, the commit switches,
   } finally { await r.close(); }
 });
 
+test("the suite: the browser's sagebrush-browser-suite goes to the Worker as received; an aesgcm open's host is told before message 1, a chachapoly one isn't; out of form is 400 with no call; an answer naming another suite is 403", async () => {
+  const r = await relay();
+  const frames = (ws) => { const got = []; ws.on("message", (d, isBinary) => got.push(isBinary ? Buffer.from(d) : String(d))); return got; };
+  const until = async (got, n) => { for (let i = 0; i < 200 && got.length < n; i++) await new Promise((res) => setTimeout(res, 2)); return got; };
+  try {
+    const seen = [], real = r.worker.decide;
+    r.worker.decide = (p) => { if (p.kind === "app") seen.push(p); return real(p); };
+    // (aesgcm: forwarded, admitted, and the host's stream is the notice, then message 1; the app's is message 2)
+    const t = ids(), h = await open(r, "host", t), hostGot = frames(h.ws);
+    const a = await open(r, "app", t, { headers: { "sagebrush-browser-suite": "aesgcm" } }), appGot = frames(a.ws);
+    assert.ok(h.ws && a.ws, "both open");
+    assert.equal(seen.at(-1).suite, "aesgcm", "the admit request carries the browser's suite");
+    a.ws.send(Buffer.from("noise-1"));
+    assert.deepEqual((await until(hostGot, 2)).map(String), [suiteNotice("aesgcm"), "noise-1"]);
+    assert.equal(typeof hostGot[0], "string", "the notice is a text message");
+    h.ws.send(Buffer.from("noise-2"));
+    assert.deepEqual((await until(appGot, 1)).map(String), ["noise-2"], "the app gets no notice");
+    assert.equal((await commit(r, t, h, a)).status, 200);
+    // (chachapoly, named or not: forwarded as received, and message 1 alone)
+    for (const [why, headers, want] of [["chachapoly named", { "sagebrush-browser-suite": "chachapoly" }, "chachapoly"], ["no header", {}, undefined]]) {
+      const u = ids(), hu = await open(r, "host", u), got = frames(hu.ws), au = await open(r, "app", u, { headers });
+      assert.ok(au.ws, why);
+      assert.equal(seen.at(-1).suite, want, `${why}: the request's suite`);
+      assert.equal(Object.hasOwn(seen.at(-1), "suite"), want !== undefined, `${why}: present only when the browser named one`);
+      au.ws.send(Buffer.from("noise-1"));
+      await until(got, 1); await settle(20);
+      assert.deepEqual(got.map(String), ["noise-1"], `${why}: message 1 alone`);
+    }
+    // (out of form: 400 before any control-plane call)
+    const calls = r.worker.calls.admit;
+    for (const bad of ["aes", "AESGCM", "", "aesgcm, aesgcm"])
+      assert.equal((await open(r, "app", ids(), { headers: { "sagebrush-browser-suite": bad } })).status, 400, `the suite ${JSON.stringify(bad)}`);
+    assert.equal(r.worker.calls.admit, calls, "no control-plane call for any of them");
+    // (an answer naming a suite other than the one the browser named: refused, nothing opens)
+    const slotsBefore = r.slots.sockets;
+    r.worker.app = { suite: "aesgcm" };
+    assert.equal((await open(r, "app", ids())).status, 403, "named none, admitted aesgcm");
+    r.worker.app = { suite: "chachapoly" };
+    assert.equal((await open(r, "app", ids(), { headers: { "sagebrush-browser-suite": "aesgcm" } })).status, 403, "named aesgcm, admitted chachapoly");
+    r.worker.app = undefined;
+    assert.equal(r.slots.sockets, slotsBefore, "nothing opened");
+  } finally { await r.close(); }
+});
+
 test("ingress refusals happen before any control-plane call: the query, the role's headers and their sizes, the header block", async () => {
   const r = await relay(), t = ids();
   try {
@@ -97,19 +141,27 @@ test("ingress refusals happen before any control-plane call: the query, the role
       ["a bad request id", { headers: { "sagebrush-request": "short" } }],
     ];
     for (const [what, o] of bad) {
-      const ws = new WebSocket(`ws://127.0.0.1:${r.port}${o.url ?? target}`, { headers: { "sagebrush-browser-record": t.host, "sagebrush-request": rid(), cookie: "__Host-sb_session=x", ...o.headers } });
+      const ws = new WebSocket(`ws://127.0.0.1:${r.port}${o.url ?? target}`, { headers: { "sagebrush-browser-record": t.host, "sagebrush-request": rid(), "sagebrush-relay-token": r.worker.issueToken("x"), ...o.headers } });
       r.live.add(ws);
       const status = await new Promise((res) => { ws.on("unexpected-response", (_q, s) => { res(s.statusCode); s.resume(); }); ws.on("error", () => res("error")); });
       assert.equal(status, 400, what);
     }
     const big = await open(r, "app", t, { headers: { "x-pad": "a".repeat(98_304) } });
     assert.equal(big.status, 431, "the header block over 98,304 bytes");
-    assert.equal((await open(r, "app", t, { headers: { cookie: "theme=dark" } })).status, 403, "no session cookie");
-    assert.equal((await open(r, "app", t, { headers: { cookie: "__Host-sb_session=a; __Host-sb_session=b" } })).status, 403, "the session cookie twice");
+    // (the relay token, A1 §3: no token, or one out of its exact form, is 401 before any control-plane call; a session
+    //  cookie is never read on this route, so one without a token is refused the same)
+    assert.deepEqual(await open(r, "app", t, { headers: { "sagebrush-relay-token": undefined } }), { status: 401, text: "Unauthorized" }, "no relay token");
+    assert.equal((await open(r, "app", t, { headers: { "sagebrush-relay-token": undefined, cookie: `__Host-sb_session=${t.account}` } })).status, 401, "a session cookie, no token");
+    for (const bad of [`rt2.${"A".repeat(43)}`, `rt1.${"A".repeat(42)}B`, `rt1.${"A".repeat(44)}`, "rt1."])
+      assert.equal((await open(r, "app", t, { headers: { "sagebrush-relay-token": bad } })).status, 401, `a token out of form: ${bad.slice(0, 6)}`);
     assert.equal(r.worker.calls.admit, 0, "no control-plane call for any of them");
     const atCap = await open(r, "app", t, { headers: { "sagebrush-browser-record": t.host + "A".repeat(RECORD_HEADER_MAX - t.host.length) } });
     assert.ok(atCap.ws, `a record of exactly 87,252 characters passes ingress (${atCap.status})`);
     assert.equal(r.worker.calls.admit, 1);
+    // (a token in form that the service never issued, or already took: the Worker's unauthenticated, 401)
+    const unknown = `rt1.${randomBytes(32).toString("base64url")}`;
+    assert.equal((await open(r, "app", t, { headers: { "sagebrush-relay-token": unknown } })).status, 401, "a token never issued");
+    assert.equal(r.worker.calls.admit, 2, "asked the Worker");
   } finally { await r.close(); }
 });
 
@@ -249,13 +301,14 @@ test("raw-frame ingress: sizes from the frame header before buffering, fragments
   } finally { await r3.close(); }
 });
 
-test("logs carry metadata only: no record, cookie, signature, nonce, request id or message bytes", async () => {
+test("logs carry metadata only: no record, relay token, signature, nonce, request id or message bytes", async () => {
   const r = await relay(), t = ids();
   try {
     const nonce = rid(), request = rid(), payload = "CANARY" + randomBytes(6).toString("hex");
     const record = t.host + "CANARYREC" + randomBytes(4).toString("hex");
     const h = await open(r, "host", t, { nonce });
-    const a = await open(r, "app", t, { request, headers: { "sagebrush-browser-record": record, cookie: `__Host-sb_session=${t.account}; s=CANARYCOOKIE` } });
+    const token = r.worker.issueToken(t.account);
+    const a = await open(r, "app", t, { request, headers: { "sagebrush-browser-record": record, "sagebrush-relay-token": token } });
     a.ws.send(Buffer.from(payload));
     await nextMessage(h.ws);
     assert.equal((await open(r, "host", t, { nonce })).status, 409);
@@ -263,7 +316,7 @@ test("logs carry metadata only: no record, cookie, signature, nonce, request id 
     await settle(20);
     assert.ok(r.log.length > 3);
     const logs = JSON.stringify(r.log);
-    for (const secret of [nonce, request, "CANARY", "sagebrush-sig", "host=", "__Host"]) assert.ok(!logs.includes(secret), secret.slice(0, 8));
+    for (const secret of [nonce, request, "CANARY", "sagebrush-sig", "host=", token, token.slice(4), "rt1."]) assert.ok(!logs.includes(secret), secret.slice(0, 8));
   } finally { await r.close(); }
 });
 

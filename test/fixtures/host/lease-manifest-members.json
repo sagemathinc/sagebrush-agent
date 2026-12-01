@@ -134,6 +134,7 @@
   "lib/fleet/host/unit.mjs",
   "lib/fleet/host/units/sagebrush-lease-sleep",
   "lib/fleet/host/units/sagebrush-supervisor.service",
+  "lib/fleet/host/user-clis.mjs",
   "lib/fleet/host/user-mode.mjs",
   "lib/fleet/host/user-turns.mjs",
   "lib/fleet/host/wiring.mjs",

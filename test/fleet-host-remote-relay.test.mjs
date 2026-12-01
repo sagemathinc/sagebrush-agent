@@ -135,6 +135,160 @@ test("generations: monotonic, persisted before use, never reused across a restar
   assert.throws(() => x.make());
 });
 
+// ---- H1 (SEC B): the persisted generations fail closed on any damage, and refuse to advance at the maximum -------------
+
+test("H1: sgen.json checked whole at load: corrupt JSON, a string, a negative, zero, a fraction, an unsafe number, a bad key refuse to load", (t) => {
+  const x = setup(t);
+  assert.equal(x.page("engine", { nb: "nb" }).page.sgen, 1);
+  assert.equal(x.page("engine", { nb: "nb" }).page.sgen, 2);
+  const path = join(x.dir, "sgen.json");
+  assert.deepEqual(JSON.parse(fs.readFileSync(path, "utf8")), { nb: 2 });
+  // (SEC B's reproducer: a damaged value no longer reads as 0, so sgen 1 is never handed out again)
+  for (const bad of ['{"nb":"damaged"}', "{", "", "null", "[]", '"x"', '{"nb":-1}', '{"nb":0}', '{"nb":1.5}', '{"nb":9007199254740992}',
+    '{"nb":1e400}', '{"nb":null}', '{"nb":true}', '{"a/b":1}', '{"":1}', `{"${"n".repeat(44)}":1}`, '{"nb":2,"x y":3}', '{"nb":{"n":1}}']) {
+    fs.writeFileSync(path, bad);
+    assert.throws(() => x.make(), undefined, bad);
+  }
+  fs.writeFileSync(path, '{"nb":2}');
+  const again = x.make();
+  again.attachRunner(sink());
+  assert.equal(again.openPage({ chan: "engine", nb: "nb", entry: "python", sink: sink() }).page.sgen, 3);
+  // (a notebook id that is also an Object.prototype name is just a key)
+  assert.equal(again.openPage({ chan: "engine", nb: "__proto__", entry: "python", sink: sink() }).page.sgen, 1);
+  assert.equal(x.make().sgens.__proto__, 1);
+});
+
+test("H1: at the maximum, sgen and gen refuse to advance; nothing is written and no generation is reused", (t) => {
+  const x = setup(t);
+  const sg = join(x.dir, "sgen.json"), gp = join(x.dir, "gen");
+  fs.writeFileSync(sg, `{"nb":${Number.MAX_SAFE_INTEGER}}`);
+  const r = x.make();
+  r.attachRunner(sink());
+  assert.equal(r.openPage({ chan: "engine", nb: "nb", entry: "python", sink: sink() }).error.code, 1011);
+  assert.equal(fs.readFileSync(sg, "utf8"), `{"nb":${Number.MAX_SAFE_INTEGER}}`);
+  assert.equal(r.openPage({ chan: "engine", nb: "other", entry: "python", sink: sink() }).page.sgen, 1);
+  fs.writeFileSync(gp, `${Number.MAX_SAFE_INTEGER}\n`);
+  const g = x.make();
+  const rs = sink();
+  g.attachRunner(rs);
+  assert.equal(g.openPage({ chan: "terminal", sink: sink() }).error.code, 1011);
+  assert.equal(fs.readFileSync(gp, "utf8"), `${Number.MAX_SAFE_INTEGER}\n`);
+  assert.equal(rs.sent.length, 0);
+  for (const bad of ["9999999999999999\n", "9007199254740992\n", "-1\n", "x\n", "01\n"]) {
+    fs.writeFileSync(gp, bad);
+    assert.throws(() => x.make(), undefined, bad);
+  }
+});
+
+// ---- H2 (SEC B): asynchronous sends, serialized per leg; a lost send fails its leg, and nothing after it crosses -------
+
+/** A sink whose sends are promises the test settles: each send waits in `calls` until ok(i) or fail(i). */
+const asyncSink = () => {
+  const s = { sent: [], calls: [], closed: null };
+  s.send = (m) => new Promise((resolve, reject) => { s.calls.push({ m, resolve, reject }); });
+  s.close = (code, reason) => { s.closed = { code, reason }; };
+  s.ok = () => { const c = s.calls.shift(); s.sent.push(c.m); c.resolve(); };
+  s.fail = () => { const c = s.calls.shift(); c.reject(Object.assign(new Error("the stream's queue is full"), { code: "limit" })); };
+  return s;
+};
+const noUnhandled = (t) => {
+  const seen = [];
+  const on = (e) => seen.push(e);
+  process.on("unhandledRejection", on);
+  t.after(() => process.off("unhandledRejection", on));
+  return seen;
+};
+
+test("H2: a page sink that rejects: its page ends 1013 with page-close, and no later message is delivered", async (t) => {
+  const seen = noUnhandled(t);
+  const x = setup(t);
+  const s = asyncSink();
+  const { page } = x.relay.openPage({ chan: "terminal", sink: s });
+  for (const i of [1, 2, 3, 4, 5]) x.leg.receive(`${page.gen}\nm${i}`);
+  assert.equal(s.calls.length, 1); // (one send at a time: the next waits for this one)
+  s.ok(); await settle();
+  s.ok(); await settle();
+  s.fail(); await settle(); // (m3 lost)
+  assert.deepEqual(s.sent, ["m1", "m2"]);
+  assert.equal(s.calls.length, 0); // (m4 and m5 were never handed to the sink)
+  assert.deepEqual(s.closed, { code: 1013, reason: "the page isn't reading" });
+  assert.deepEqual(controls(x.runner).at(-1), { relay: "page-close", conn: controls(x.runner)[0].conn, gen: page.gen });
+  x.leg.receive(`${page.gen}\nm6`);
+  assert.deepEqual(controls(x.runner).at(-1), { relay: "dropped", gen: page.gen, bytes: 2 });
+  assert.equal(s.calls.length, 0);
+  await settle();
+  assert.deepEqual(seen, []);
+});
+
+test("H2: a full queue (a send that never completes) holds what follows within the window, then the sender closes 1013; a late rejection crosses nothing", async (t) => {
+  const seen = noUnhandled(t);
+  const x = setup(t);
+  const s = asyncSink();
+  const { page } = x.relay.openPage({ chan: "terminal", sink: s });
+  const chunk = "f".repeat(60000);
+  let n = 0;
+  while (!x.runner.closed && n++ < 100) x.leg.receive(`${page.gen}\n${chunk}`);
+  assert.equal(x.runner.closed.code, 1013); // (relay.ts: the receiver isn't reading, its sender closed)
+  assert.equal(s.closed.code, CLOSE.runnerGone);
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.sent.length, 0);
+  s.fail();
+  await settle();
+  assert.equal(s.calls.length, 0);
+  assert.equal(s.sent.length, 0);
+  assert.deepEqual(seen, []);
+});
+
+test("H2: a sink that throws, and a runner sink that rejects: each fails its own leg 1013, no unhandled rejection", async (t) => {
+  const seen = noUnhandled(t);
+  const x = setup(t);
+  const s = { closed: null, send() { throw new Error("gone"); }, close(code) { this.closed = { code }; } };
+  const { page } = x.relay.openPage({ chan: "terminal", sink: s });
+  x.leg.receive(`${page.gen}\nx`);
+  assert.equal(s.closed.code, 1013);
+  // (the runner leg: a rejected send ends it, and with it the pages)
+  const y = setup(t);
+  const r = asyncSink();
+  y.relay.endRunner(y.relay.runner, 4001, "test");
+  const leg = y.relay.attachRunner(r);
+  const p = sink();
+  y.relay.openPage({ chan: "terminal", sink: p }); // (page-open: the runner's first send, pending)
+  y.relay.openPage({ chan: "terminal", sink: sink() });
+  assert.equal(r.calls.length, 1);
+  r.fail();
+  await settle();
+  assert.equal(r.closed.code, 1013);
+  assert.equal(p.closed.code, CLOSE.runnerGone);
+  assert.equal(r.calls.length, 0);
+  leg.receive('{"relay":"ping"}');
+  assert.equal(r.calls.length, 0);
+  assert.deepEqual(seen, []);
+});
+
+test("H2: the runner's close {gen} is graceful: what it sent first is delivered, then the close", async (t) => {
+  const x = setup(t);
+  const s = asyncSink();
+  const { page } = x.relay.openPage({ chan: "terminal", sink: s });
+  x.leg.receive(`${page.gen}\na`);
+  x.leg.receive(`${page.gen}\nb`);
+  x.leg.receive(`{"relay":"close","gen":${page.gen}}`);
+  assert.equal(s.closed, null);
+  s.ok(); await settle();
+  s.ok(); await settle();
+  assert.deepEqual(s.sent, ["a", "b"]);
+  assert.deepEqual(s.closed, { code: CLOSE.closedByPeer, reason: "closed by the remote" });
+  // (any other end is at once: what waits is dropped)
+  const t2 = asyncSink();
+  const q = x.relay.openPage({ chan: "terminal", sink: t2 }).page;
+  x.leg.receive(`${q.gen}\na`);
+  x.leg.receive(`${q.gen}\nb`);
+  x.relay.setLocalEngine(false);
+  assert.equal(t2.closed.code, CLOSE.engineOff);
+  t2.ok(); await settle();
+  assert.deepEqual(t2.sent, ["a"]);
+  assert.equal(t2.calls.length, 0);
+});
+
 test("the newer page for a notebook replaces the older: its page-close first, 4009", (t) => {
   const x = setup(t);
   const a = x.page("engine");
@@ -252,7 +406,7 @@ test("the kernel channel (M1's kernel stream): one page; a newer one replaces th
   assert.deepEqual({ ...open, conn: 0 }, { relay: "page-open", conn: 0, kind: "runner", chan: "kernel", gen: 1 });
   const b = x.page("kernel");
   assert.deepEqual(a.s.closed, { code: CLOSE.replaced, reason: "opened in another page" });
-  assert.equal(streamClose(CLOSE.replaced, "x").reason, "replaced");
+  assert.equal(streamClose(CLOSE.replaced, "x").reason, "superseded");
   assert.deepEqual(controls(x.runner).map((c) => `${c.relay}:${c.gen}`), ["page-open:1", "page-close:1", "page-open:2"]);
   assert.equal(b.s.closed, null);
   assert.deepEqual(x.relay.livePages().map((p) => p.gen), [2]);
@@ -414,7 +568,7 @@ test("the engine right: the grant's host_engine AND the local switch; losing eit
   x.relay.tick();
   assert.deepEqual(a.s.closed, { code: CLOSE.engineOff, reason: "engine-off" });
   assert.deepEqual(b.s.closed, { code: CLOSE.engineOff, reason: "engine-off" });
-  assert.equal(streamClose(CLOSE.engineOff, "engine-off").reason, "engine-off");
+  assert.deepEqual(streamClose(CLOSE.engineOff, "engine-off"), { reason: "cancel", detail: "4403 engine-off" });
   assert.equal(x.page("terminal").error.code, CLOSE.engineOff);
   x.grant = { host_engine: true };
   const c = x.page("terminal");
@@ -428,7 +582,7 @@ test("the engine right: the grant's host_engine AND the local switch; losing eit
 // ---- the stream handlers ---------------------------------------------------------------------------------------------
 
 const FLEET = "f".repeat(26), HOST = "h".repeat(26);
-const hostRecord = (more = {}) => ({ mode: "streams", scope: "host", fleet: FLEET, host: HOST, session: "s".repeat(26), ...more });
+const hostRecord = (more = {}) => ({ mode: "streams", scope: "host", fleet: FLEET, host: HOST, session: "s".repeat(26), browser_gen: 42, not_after_ms: 10_000, ...more });
 const WHO = { device: "d".repeat(26), label: "laptop", binding: null };
 
 function session(t, o = {}) {
@@ -437,8 +591,9 @@ function session(t, o = {}) {
   const sess = { record: o.record ?? hostRecord(), signer: WHO, suspended: false };
   const events = [];
   x.ownerLive = true;
-  const ctl = registerRemote(streams, x.relay, { session: sess, isOwnerLive: () => x.ownerLive, audit: (e) => events.push(e), now: () => 5, ...(o.isSuspended ? { isSuspended: o.isSuspended } : {}) });
-  return { x, streams, sess, events, ctl };
+  const clock = { t: 5 };
+  const ctl = registerRemote(streams, x.relay, { session: sess, isOwnerLive: () => x.ownerLive, audit: (e) => events.push(e), now: () => clock.t, ...(o.isSuspended ? { isSuspended: o.isSuspended } : {}) });
+  return { x, streams, sess, events, ctl, clock };
 }
 
 test("#7b's dispatch matrix: kernel and terminal only, both host scope; nothing else is this module's to admit", () => {
@@ -487,22 +642,22 @@ test("an agent-scope session's kernel and terminal opens are refused no-engine-r
   // (kernel meta: {} too; nb and entry select nothing in M1)
   const k2 = await ok.streams.open("kernel", {}, WHO);
   assert.equal(k2.refused, null);
-  assert.equal(k.closedWith.reason, "replaced");
+  assert.equal(k.closedWith.reason, "superseded");
 });
 
-test("authority never comes from the open's meta: extra keys close the stream, unopened", async (t) => {
+test("authority never comes from the open's meta: extra or bad keys are refused at accept, unopened", async (t) => {
   const s = session(t, { record: { mode: "streams", scope: "agent", agent: "a".repeat(26) } });
   assert.equal((await s.streams.open("kernel", { nb: "nb1", entry: "python", scope: "host" }, WHO)).refused, "no-engine-right");
   const h = session(t);
   for (const [type, meta] of [["kernel", { nb: "nb1", entry: "python", scope: "host" }], ["terminal", { scope: "host" }], ["kernel", { scope: "host" }], ["kernel", { nb: "nb1" }], ["kernel", { entry: "python" }], ["terminal", null], ["kernel", ["nb1", "python"]], ["kernel", { nb: "../x", entry: "python" }], ["kernel", { nb: "nb1", entry: "bash" }], ["terminal", { nb: "nb1", entry: "python" }]]) {
     const st = await h.streams.open(type, meta, WHO);
-    assert.equal(st.closedWith?.reason, "error", JSON.stringify(meta));
+    assert.equal(st.refused, "forbidden", JSON.stringify(meta));
   }
   assert.equal(h.x.relay.genHigh, 0);
 });
 
 test("the grant's host_engine: absent or false refused, true accepted; local off refuses with the grant on, local on can't enable", async (t) => {
-  for (const [grant, local, want] of [[{}, true, "no-engine-right"], [{ host_engine: false }, true, "no-engine-right"], [{ host_engine: true }, true, null], [{ host_engine: true }, false, "no-engine-right"], [{ host_engine: false }, true, "no-engine-right"]]) {
+  for (const [grant, local, want] of [[{}, true, "engine-off"], [{ host_engine: false }, true, "engine-off"], [{ host_engine: true }, true, null], [{ host_engine: true }, false, "engine-off"], [{ host_engine: false }, true, "engine-off"]]) {
     const s = session(t, { grant, localEngine: local });
     if (!Object.hasOwn(grant, "host_engine")) s.x.grant = {};
     for (const type of ["kernel", "terminal"]) {
@@ -518,11 +673,12 @@ test("a grant update to host_engine false closes the open kernel and terminal st
   const term = await s.streams.open("terminal", {}, WHO);
   s.x.grant = { host_engine: false };
   s.x.relay.tick(); // (TODO(fleet2): a grant-change event; until then the tick)
-  assert.equal(k.closedWith.reason, "engine-off");
-  assert.equal(term.closedWith.reason, "engine-off");
+  // (#233's close reasons have no "engine-off": "cancel", the relay's code and reason in the detail; the session goes on)
+  assert.deepEqual([k.closedWith.reason, k.closedWith.detail], ["cancel", "4403 engine-off"]);
+  assert.deepEqual([term.closedWith.reason, term.closedWith.detail], ["cancel", "4403 engine-off"]);
   assert.deepEqual(controls(s.x.runner).filter((c) => c.relay === "page-close").map((c) => c.gen), [1, 2]);
   assert.equal(s.ctl.recheck(), false);
-  assert.equal((await s.streams.open("terminal", {}, WHO)).refused, "no-engine-right");
+  assert.equal((await s.streams.open("terminal", {}, WHO)).refused, "engine-off");
 });
 
 test("the owner re-checked at every open; recheck ends the pages when the owner is gone", async (t) => {
@@ -535,7 +691,7 @@ test("the owner re-checked at every open; recheck ends the pages when the owner 
   assert.match(term.closedWith.detail, /^4401 /);
   // (no isOwnerLive given: fail closed)
   const streams = fakeStreams();
-  registerRemote(streams, s.x.relay, { session: { record: hostRecord(), signer: WHO } });
+  registerRemote(streams, s.x.relay, { session: { record: hostRecord({ not_after_ms: Date.now() + 3_600_000 }), signer: WHO } });
   assert.equal((await streams.open("terminal", {}, WHO)).refused, "no-engine-right");
 });
 
@@ -561,6 +717,22 @@ test("a stream is one page: its messages are the page's, the runner's answer com
   assert.match(t3.closedWith.detail, /^1007 /);
 });
 
+test("H2 over a stream: a send the stream rejects closes it error 1013, page-close to the runner, nothing later crosses", async (t) => {
+  const seen = noUnhandled(t);
+  const s = session(t);
+  const term = await s.streams.open("terminal", {});
+  let n = 0;
+  term.sendImpl = (bytes) => (++n === 2 ? Promise.reject(Object.assign(new Error("too many sends waiting"), { code: "limit" })) : (term.sent.push(new TextDecoder().decode(bytes)), Promise.resolve()));
+  for (const i of [1, 2, 3, 4]) s.x.leg.receive(`1\nout${i}`);
+  await settle();
+  await settle();
+  assert.deepEqual(term.sent, ["out1"]);
+  assert.deepEqual(term.closedWith, { reason: "error", detail: "1013 the page isn't reading", by: "host" });
+  assert.equal(controls(s.x.runner).at(-1).relay, "page-close");
+  assert.deepEqual(s.events.map((e) => `${e.remote}:${e.reason ?? ""}`), ["open:", "close:1013 the page isn't reading"]);
+  assert.deepEqual(seen, []);
+});
+
 test("suspend over a stream: terminal input and kernel execute not delivered, nothing sent back, counted", async (t) => {
   let sus = false;
   const s = session(t, { isSuspended: () => sus });
@@ -584,7 +756,47 @@ test("suspend over a stream: terminal input and kernel execute not delivered, no
   assert.equal(apps(s2.x.runner).length, 0);
 });
 
-test("revocation (the session's 4001 close) closes every page; the runner leg and its kernels stay", async (t) => {
+test("R3 expiry: an open at or past the record's not_after_ms is refused; recheck() and tick() past it close the live pages", async (t) => {
+  const s = session(t);
+  const term = await s.streams.open("terminal", {});
+  const k = await s.streams.open("kernel", {});
+  s.clock.t = 9_999;
+  assert.equal(s.ctl.recheck(), true);
+  assert.equal(term.closedWith, null);
+  s.clock.t = 10_000;
+  assert.equal((await s.streams.open("terminal", {})).refused, "forbidden");
+  assert.equal(s.ctl.recheck(), false);
+  assert.deepEqual([term.closedWith.reason, term.closedWith.detail], ["error", "4401 the session's record or binding expired"]);
+  assert.ok(k.closedWith);
+  assert.deepEqual(controls(s.x.runner).filter((c) => c.relay === "page-close").map((c) => c.gen), [1, 2]);
+  assert.equal(s.ctl.resume(hostRecord()), false);
+  // (tick() runs every session's recheck)
+  const y = session(t);
+  const yt = await y.streams.open("terminal", {});
+  y.clock.t = 20_000;
+  y.x.relay.tick();
+  assert.match(yt.closedWith.detail, /expired/);
+  // (a bound signer: the binding's own not_after_ms too, the earlier of the two)
+  const b = session(t);
+  b.sess.signer = { device: "d".repeat(26), binding: { id: "b".repeat(26), not_after_ms: 50 } };
+  b.clock.t = 49;
+  const bt = await b.streams.open("terminal", {});
+  assert.equal(bt.refused, null);
+  b.clock.t = 50;
+  assert.equal((await b.streams.open("terminal", {})).refused, "forbidden");
+  b.x.relay.tick();
+  assert.match(bt.closedWith.detail, /expired/);
+  // (a record without not_after_ms is expired: fail closed)
+  const n = session(t, { record: (() => { const r = hostRecord(); delete r.not_after_ms; return r; })() });
+  assert.equal((await n.streams.open("terminal", {})).refused, "forbidden");
+  // (a closed session's recheck leaves tick())
+  const c = session(t);
+  c.streams.close("revoked");
+  await settle();
+  assert.ok(![...c.x.relay.checks].includes(c.ctl.recheck));
+});
+
+test("session.close(\"revoked\") closes all of that session's pages, page-close for each; the kernels aren't killed", async (t) => {
   const s = session(t);
   const k = await s.streams.open("kernel", { nb: "nb1", entry: "python" }, WHO);
   const term = await s.streams.open("terminal", {}, WHO);
@@ -593,12 +805,15 @@ test("revocation (the session's 4001 close) closes every page; the runner leg an
   s.streams.close("revoked");
   await settle();
   await settle();
-  assert.ok(k.closedWith && term.closedWith);
+  assert.deepEqual([k.closedWith.reason, term.closedWith.reason], ["revoked", "revoked"]);
   assert.deepEqual(controls(s.x.runner).filter((c) => c.relay === "page-close").map((c) => c.gen).sort(), [1, 2]);
   assert.equal(s.x.runner.closed, null);
   assert.equal(ot.closedWith, null);
   assert.deepEqual(other.ctl.pages(), [3]);
-  assert.equal((await s.streams.open("terminal", {}, WHO)).refused, "no-engine-right");
+  assert.deepEqual(s.ctl.pages(), []);
+  assert.equal((await s.streams.open("terminal", {}, WHO)).refused, "closed");
+  // (the runner was told page-close only: no close {gen} of its own, nothing that stops a kernel)
+  assert.equal(controls(s.x.runner).filter((c) => !["page-open", "page-close"].includes(c.relay)).length, 0);
 });
 
 test("resume: the same scope, fleet and host only; any change, or the right gone, fails closed for good", async (t) => {
@@ -610,7 +825,7 @@ test("resume: the same scope, fleet and host only; any change, or the right gone
     const st = await y.streams.open("terminal", {}, WHO);
     assert.equal(y.ctl.resume(r), false, JSON.stringify(r));
     assert.ok(st.closedWith);
-    assert.equal((await y.streams.open("terminal", {}, WHO)).refused, "no-engine-right");
+    assert.equal((await y.streams.open("terminal", {}, WHO)).refused, "forbidden");
     assert.equal(y.ctl.resume(hostRecord()), false);
   }
   // (an agent-scope session's resume carrying a host-scope record: refused)
@@ -621,7 +836,7 @@ test("resume: the same scope, fleet and host only; any change, or the right gone
   const zt = await z.streams.open("terminal", {}, WHO);
   z.x.grant = {};
   assert.equal(z.ctl.resume(hostRecord()), false);
-  assert.equal(zt.closedWith.reason, "engine-off");
+  assert.deepEqual([zt.closedWith.reason, zt.closedWith.detail], ["cancel", "4403 engine-off"]);
 });
 
 test("audit (R4): open, refuse and close with their reasons; owner, host, scope, type, outcome and time only", async (t) => {
@@ -633,7 +848,9 @@ test("audit (R4): open, refuse and close with their reasons; owner, host, scope,
   term.pageClose();
   await settle();
   s.x.ownerLive = false;
-  await s.streams.open("kernel", { nb: "nb1", entry: "python" }, { binding: "b".repeat(26), device: "d".repeat(26) });
+  s.sess.signer = { binding: "b".repeat(26), device: "d".repeat(26) };
+  await s.streams.open("kernel", { nb: "nb1", entry: "python" });
+  s.sess.signer = WHO;
   s.x.ownerLive = true;
   const k = await s.streams.open("kernel", { nb: "nb1", entry: "python" }, WHO);
   s.x.leg.receive('{"relay":"close","gen":2}');
@@ -646,7 +863,9 @@ test("audit (R4): open, refuse and close with their reasons; owner, host, scope,
     ["close", "kernel", "4000 closed by the remote", `device:${WHO.device}`],
   ]);
   for (const e of s.events) {
-    assert.deepEqual(Object.keys(e).filter((k) => k !== "reason"), ["remote", "owner", "host", "scope", "type", "at"]);
+    assert.deepEqual(Object.keys(e).filter((k) => k !== "reason"), ["remote", "session", "browser_gen", "owner", "host", "scope", "type", "at"]);
+    assert.equal(e.session, "s".repeat(26));
+    assert.equal(e.browser_gen, 42);
     assert.equal(e.host, HOST);
     assert.equal(e.scope, "host");
     assert.equal(e.at, 5);
@@ -685,7 +904,7 @@ test("the same agent identity can't reach the person's kernel or terminal: open,
 test("no rebinding: only a host-scope channel stream makes a page; no API takes a pid, socket or fd", async () => {
   const mod = await import("../lib/fleet/host/remote-relay.mjs");
   assert.deepEqual(Object.getOwnPropertyNames(mod.HostRelay.prototype).sort(), [
-    "ack", "attachRunner", "bucketOk", "constructor", "end", "endPage", "endRunner", "engineAllowed", "forward", "fromPage", "fromRunner",
+    "ack", "attachRunner", "bucketOk", "constructor", "deliver", "drainOut", "end", "endPage", "finalClose", "sendFailed", "sendNow", "endRunner", "engineAllowed", "forward", "fromPage", "fromRunner",
     "livePages", "nextGen", "nextSgen", "openPage", "pageClose", "pageGone", "push", "recheckEngine", "runnerGone", "sendControl",
     "setLocalEngine", "closePagesOf", "tick",
   ].sort());

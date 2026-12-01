@@ -64,7 +64,10 @@ test("restarts after each exit with the backoff; a stable run resets it; stop en
     relay: new HostRelay({ dir: join(top, "remote") }), spawnFn: sp.fn, pdeathsig: false, env: { PATH: "/bin", FOO_TOKEN: "x" },
     now: () => clock, setTimer: (fn, ms) => { timers.push(ms); return { fn }; }, clearTimer: () => {},
   });
+  const hooks = process.listenerCount("exit");
   sup.start();
+  sup.start(); // (N3: a second start adds no exit hook and no second child)
+  assert.equal(process.listenerCount("exit"), hooks + 1);
   t.after(() => sup.stop());
   const run = () => { const tm = sup.timer; tm.fn(); };
   assert.equal(sp.calls.length, 1);
@@ -85,6 +88,7 @@ test("restarts after each exit with the backoff; a stable run resets it; stop en
   assert.deepEqual(last.kills, ["SIGTERM"]);
   last.exit(0);
   await stopping;
+  assert.equal(process.listenerCount("exit"), hooks);
   assert.equal(timers.length, 9);
   assert.equal(sp.calls.length, 10);
 });
@@ -117,7 +121,7 @@ test("end to end over a real socketpair: a kernel stream runs 2+3 and gets 5; a 
   assert.equal(fs.readFileSync(`${x.report}.pong`, "utf8"), "pong\n");
 
   const streams = fakeStreams();
-  const session = { record: { mode: "streams", scope: "host", fleet: "f".repeat(26), host: "h".repeat(26) }, signer: { device: "d".repeat(26) } };
+  const session = { record: { mode: "streams", scope: "host", fleet: "f".repeat(26), host: "h".repeat(26), not_after_ms: Date.now() + 3_600_000 }, signer: { device: "d".repeat(26) } };
   const audit = [];
   registerRemote(streams, x.relay, { session, isOwnerLive: () => true, audit: (e) => audit.push(e) });
   const k = await streams.open("kernel", {}, session.signer);

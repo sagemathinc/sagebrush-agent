@@ -244,7 +244,7 @@ test("the user mode's listener (startHostListener): a browser is admitted only f
   const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: grantBody() })), highwater: { gen: 3 } } };
   const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store,
     sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
-  const hub = { handlers: new Set(), sessions: new Set() };
+  const hub = { handlers: new Set(), sessions: new Set(), providers: new Map(), on(fn) { this.handlers.add(fn); return () => this.handlers.delete(fn); } };
   const events = [];
   assert.equal(await startHostListener(x, { s: dir, agents, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: [] }), null, "listen []: none");
   const L = await startHostListener(x, { s: dir, agents, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: ["127.0.0.1:0"], ephemeral: true });

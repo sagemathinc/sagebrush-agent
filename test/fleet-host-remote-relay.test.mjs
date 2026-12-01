@@ -755,6 +755,20 @@ test("relay limits known at open are refused in accept, before open_ok: the fift
   assert.equal((await o.streams.open("terminal", {})).refused, null);
 });
 
+test("suspend (R3 ruling): a suspended session's kernel and terminal opens are refused, and allowed again once fresh", async (t) => {
+  let sus = true;
+  const s = session(t, { isSuspended: () => sus });
+  for (const type of ["kernel", "terminal"]) {
+    const st = await s.streams.open(type, type === "kernel" ? { nb: "nb1", entry: "python" } : {}, WHO);
+    assert.equal(st.refused, "forbidden", `${type} opened while suspended`);
+  }
+  assert.equal(s.x.relay.genHigh, 0, "no page-open while suspended");
+  assert.ok(s.events.some((e) => e.outcome === "refuse" || e.remote === "refuse"), "the refusals are audited");
+  sus = false;
+  const st = await s.streams.open("terminal", {}, WHO);
+  assert.equal(st.refused, null, "a fresh session opens again");
+});
+
 test("suspend over a stream: terminal input and kernel execute not delivered, nothing sent back, counted", async (t) => {
   let sus = false;
   const s = session(t, { isSuspended: () => sus });

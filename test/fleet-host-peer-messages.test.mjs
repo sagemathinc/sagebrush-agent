@@ -336,6 +336,9 @@ test("bounds follow the worst case, not a typical one: a grant frame up to FRAME
   for (const p of parts) got = r.push(p) ?? got;
   assert.deepEqual(got, big);
   assert.throws(() => frameReader().push(new Uint8Array([1, 1, 2, 3])), (e) => e.code === "bad_form", "a part before the last must be a full CHUNK");
+  // (an empty continuation part, over and over, would grow a frame's parts without ever reaching FRAME_MAX: refused at once)
+  const rz = frameReader();
+  assert.throws(() => rz.push(new Uint8Array([1])), (e) => e.code === "bad_form", "an empty part before the last");
   // (live)
   const P = await pair(t);
   await P.sendGrant();

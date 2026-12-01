@@ -354,6 +354,37 @@ test("--client-only with --signer naming a removed device is refused", async () 
   assert.throws(() => statSync(path), /ENOENT/);
 });
 
+test("H3: dev-add-device refuses a production-audience bundle (otherwise valid, with its client file) before signing; bundle.json byte-identical", async () => {
+  // a bundle built as the fixtures build one, signed for the production audience (dev-init itself refuses to make it)
+  const AUD = "https://sagebrush.space", h = await hostKeys(), out = tmp(), now = Date.now();
+  const fleet = newId(), nId = newId(), N = keyFromSeed(new Uint8Array(randomBytes(32))), R = keyFromSeed(new Uint8Array(randomBytes(32)));
+  const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
+  const genesis = seal("sb.device-chain.v1", sN, { fleet, aud: AUD, seq: 0, prev: "", at_ms: now, auth_time_ms: now, op: "genesis",
+    device: { id: nId, alg: "ed25519", key: b64(N.raw), name: "project", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(R.raw) } }, N);
+  const certBody = { fleet, aud: AUD, chain_seq: 0, host: h.out.host, sign_key: h.out.sign_key, enc_key: h.out.enc_key, fingerprint: h.out.fingerprint, name: "vm", at_ms: now };
+  const cert = seal("sb.host-cert.v1", sN, certBody, N);
+  const grant = seal("sb.host-grant.v1", sN, { fleet, aud: AUD, chain_seq: 0, host: h.out.host, gen: 1, cert: b64(new Uint8Array(32)), at_ms: now, not_before_ms: now,
+    not_after_ms: now + 3_600_000, auth_time_ms: now, agents: [], tags: [], subscriptions: [], offline: { revocation_check_s: 900, horizon_s: 3600 } }, N);
+  const bundle = { v: 1, aud: AUD, fleet, entries: [new TextDecoder().decode(genesis)], cert: b64(cert), grant: new TextDecoder().decode(grant) };
+  const chain = await chainOf(bundle);
+  await verifyHostCert(cert, { aud: AUD, fleet, chain }); // (valid, for its audience)
+  writeFileSync(join(out, "bundle.json"), JSON.stringify(bundle, null, 2) + "\n");
+  writeFileSync(join(out, "client.json"), JSON.stringify({ aud: AUD, fleet, agent: newId(), host: h.out.host, host_enc_key: h.out.enc_key, host_gen: 1, device: { id: nId, seed: "x" }, chain_seq: 0 }), { mode: 0o600 });
+  // (a matching line: the new key's countersignature over the next entry)
+  const K = keyFromSeed(new Uint8Array(randomBytes(32))), kId = newId();
+  const body = { fleet, aud: AUD, seq: 1, prev: chain.head, at_ms: now, auth_time_ms: now, op: "add", device: { id: kId, alg: "ed25519", key: b64(K.raw), name: "laptop", tier: "native" } };
+  const line = canonText({ v: 1, dev_add: { signer: sN, body, sig2: b64(K.sign(signedBytes("sb.device-chain.v1", sN, body))) } });
+  const before = readFileSync(join(out, "bundle.json"));
+  // (the client file's seed is deliberately unusable: the refusal comes before the device key is loaded)
+  const e = await devAddDevice({ out, line }).then(() => null, (x) => x);
+  assert.equal(e?.code, "bad_form");
+  assert.match(e.message, /dev audience/);
+  assert.deepEqual(readFileSync(join(out, "bundle.json")), before);
+  const sink = { text: "", write(s) { this.text += s; } };
+  assert.equal(await main(["dev-add-device", "--out", out, `--device=${line}`], { stdout: sink, stderr: sink }), 2);
+  assert.deepEqual(readFileSync(join(out, "bundle.json")), before);
+});
+
 test("main: an unknown fleet command is a usage error", async () => {
   const sink = { text: "", write(s) { this.text += s; } };
   assert.equal(await main(["nope"], { stdout: sink, stderr: sink }), 2);

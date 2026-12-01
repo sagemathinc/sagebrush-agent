@@ -228,7 +228,7 @@ test("the CLI: dev-init --host-keys, --client-only, dev-add-device and --complet
   const project = tmp(), h = await hostKeys(), home = tmp();
   const keysFile = join(tmp(), "host-keys.json");
   writeFileSync(keysFile, JSON.stringify(h.out));
-  const run = (args, input) => spawnSync(process.execPath, [BIN, "fleet", ...args], { encoding: "utf8", input, env: { ...process.env, HOME: home } });
+  const run = (args, input) => spawnSync(process.execPath, [BIN, "fleet", ...args], { encoding: "utf8", input, env: { ...process.env, HOME: home, USERPROFILE: home } });
   const projectCfg = join(project, "cfg", "client.json");
   const r = run(["dev-init", "--out", project, "--host-keys", "-", "--agent", "hello", "--client", "claude", "--aud", DEV_AUD, "--client-config", projectCfg], JSON.stringify(h.out));
   assert.equal(r.status, 0, r.stderr);

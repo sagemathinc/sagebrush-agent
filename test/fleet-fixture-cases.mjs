@@ -136,6 +136,12 @@ export async function checkFixtures(core, F) {
       const got = await result(() => core.openByBound(enc(c.bytes), { ...ctx, chain: bc[c.chain ?? "bound"], now: F.now_ms }, c.type ?? "sb.browser-session.v1", c.schema ?? "browser-session"));
       check("bound_records", c.name, got, c.expect);
     }
+    // browser-session records by device or binding: the result's mode, scope and session key when ok
+    for (const c of F.browser_sessions ?? []) {
+      let o = null;
+      const got = await result(async () => { o = await core.openBrowserSession(enc(c.bytes), c.suite ?? "aesgcm", { ...ctx, chain: bc.bound, now: F.now_ms }); });
+      check("browser_sessions", c.name, got === "ok" ? `ok ${o.mode} ${o.scope} ${o.key}` : got, c.expect === "ok" ? `ok ${c.opened}` : c.expect);
+    }
   }
   // a host's candidate list (fleet reachability r2 §4): each case opened as its ctx says, then the dialers' views
   const C = F.host_candidates;

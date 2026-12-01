@@ -266,6 +266,20 @@ export async function build() {
     { name: "a browser grant removing the browser right", bytes: withBroker(B, bId, ["messages"], { gen: 2 }), current: { gen: 1, bytes: gb }, expect: "ok" },
     { name: "a native grant adding the browser right", bytes: withBroker(N, nId, ["messages", "browser"], { gen: 2 }), current: { gen: 1, bytes: g1 }, expect: "ok" },
   );
+  // host_engine (the person's host-scope streams: kernel, terminal, files), absent meaning false: turning it on widens,
+  // turning it off (false or absent) narrows
+  const ge = grant(N, nId, { host_engine: true });
+  grants.push(
+    { name: "host_engine true", bytes: ge, current: null, expect: "ok" },
+    { name: "host_engine false", bytes: grant(N, nId, { host_engine: false }), current: null, expect: "ok" },
+    { name: "host_engine not a boolean", bytes: grant(N, nId, { host_engine: 1 }), current: null, expect: "bad_form" },
+    { name: "a browser grant turning host_engine on, under the native policy", bytes: grant(B, bId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: g1 }, expect: "device_tier" },
+    { name: "a browser grant turning host_engine from false to true", bytes: grant(B, bId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: grant(N, nId, { host_engine: false }) }, expect: "device_tier" },
+    { name: "a browser grant turning host_engine off (false)", bytes: grant(B, bId, { gen: 2, host_engine: false }), current: { gen: 1, bytes: ge }, expect: "ok" },
+    { name: "a browser grant turning host_engine off (absent)", bytes: grant(B, bId, { gen: 2 }), current: { gen: 1, bytes: ge }, expect: "ok" },
+    { name: "a browser grant keeping host_engine on", bytes: grant(B, bId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: ge }, expect: "ok" },
+    { name: "a native grant turning host_engine on", bytes: grant(N, nId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: g1 }, expect: "ok" },
+  );
   const op = (k, kid, o, extra = {}) => txt(seal("sb.host-op.v1", signer(k, kid), { fleet, aud: AUD, chain_seq: headAt.seq, op_id: id(60 + Object.keys(extra).length), op: o, host, agent: "all", gen: 3, at_ms: NOW, not_after_ms: NOW + 600_000, ...extra }, k));
   const host_ops = [
     { name: "a pause", bytes: op(B, bId, "pause"), current_gen: 3, expect: "ok" },
@@ -679,6 +693,39 @@ export async function build() {
     { name: "a bound signer on a chain entry", bytes: await forge("sb.device-chain.v1", boundSigner(b1, C), JSON.parse(boundChain[boundChain.length - 1]).body, C), type: "sb.device-chain.v1", schema: "device-chain", expect: "bad_signature" },
   ];
 
+  // (browser-session records through openBrowserSession, by a device or a binding on the bound chain: the record's mode
+  // and scope. Absent mode is drive; absent scope is agent, and only in a drive record; agent is present iff scope is
+  // agent; scope host only with mode streams. `opened` is the result's mode, scope and session key when ok)
+  const drec = (extra) => txt(seal("sb.browser-session.v1", signer(N, nId), bsBody(extra), N));
+  const HOSTS = { scope: "host", mode: "streams", agent: undefined };
+  // (a legacy record's text reserialized as a host-scope streams record under its old signature: the signature covers
+  // the canonical body, so the new bytes don't verify)
+  const reserialize = (text) => { const e = JSON.parse(text); return canonText({ ...e, body: DROP({ ...e.body, ...HOSTS }) }); };
+  const browser_sessions = [
+    { name: "a device record without mode or scope (as before): drive, agent", bytes: drec(), expect: "ok", opened: `drive agent ${agent}` },
+    { name: "a bound record without mode or scope (as before): drive, agent", bytes: brec(b1, C), expect: "ok", opened: `drive agent ${agent}` },
+    { name: "mode drive named, no scope: agent", bytes: drec({ mode: "drive" }), expect: "ok", opened: `drive agent ${agent}` },
+    { name: "mode drive, scope agent, both named", bytes: drec({ mode: "drive", scope: "agent" }), expect: "ok", opened: `drive agent ${agent}` },
+    { name: "mode streams, scope agent", bytes: drec({ mode: "streams", scope: "agent" }), expect: "ok", opened: `streams agent ${agent}` },
+    { name: "a bound record: mode streams, scope agent", bytes: brec(b1, C, { mode: "streams", scope: "agent" }), expect: "ok", opened: `streams agent ${agent}` },
+    { name: "scope host, mode streams, no agent (the key is @host)", bytes: drec(HOSTS), expect: "ok", opened: "streams host @host" },
+    { name: "a bound record: scope host, mode streams, no agent", bytes: brec(b1, C, HOSTS), expect: "ok", opened: "streams host @host" },
+    { name: "scope host naming an agent", bytes: drec({ ...HOSTS, agent }), expect: "bad_form" },
+    { name: "scope agent without an agent", bytes: drec({ scope: "agent", agent: undefined }), expect: "bad_form" },
+    { name: "no scope (agent) without an agent", bytes: drec({ agent: undefined }), expect: "bad_form" },
+    { name: "scope host, mode drive", bytes: drec({ ...HOSTS, mode: "drive" }), expect: "bad_form" },
+    { name: "scope host, no mode (drive)", bytes: drec({ ...HOSTS, mode: undefined }), expect: "bad_form" },
+    { name: "a bound record: scope host, mode drive", bytes: brec(b1, C, { ...HOSTS, mode: "drive" }), expect: "bad_form" },
+    { name: "mode streams without a scope, with an agent (an absent scope never upgrades)", bytes: drec({ mode: "streams" }), expect: "bad_form" },
+    { name: "mode streams without a scope or an agent", bytes: drec({ mode: "streams", agent: undefined }), expect: "bad_form" },
+    { name: "an unknown mode", bytes: drec({ mode: "watch", scope: "agent" }), expect: "bad_form" },
+    { name: "an unknown scope", bytes: drec({ mode: "streams", scope: "fleet" }), expect: "bad_form" },
+    { name: "a mode that isn't a string", bytes: drec({ mode: 1 }), expect: "bad_form" },
+    { name: "a legacy device record reserialized as scope host, mode streams, under its old signature", bytes: reserialize(drec()), expect: "bad_signature" },
+    { name: "a legacy bound record reserialized as scope host, mode streams, under its old signature", bytes: reserialize(brec(b1, C)), expect: "bad_signature" },
+    { name: "a record whose suite isn't the one used (chachapoly)", bytes: drec(HOSTS), suite: "chachapoly", expect: "bad_form" },
+  ];
+
   // ---- the fleet fingerprint (host pairing's trust anchor): over the fleet id and the genesis entry's exact bytes
   const fp = async (name, f, genesis) => { const full = await fleetFingerprint(f, enc(genesis)); return { name, fleet: f, genesis, full: b64(full), shown: showFingerprint(full) }; };
   const fingerprints = [
@@ -729,6 +776,8 @@ export async function build() {
     transfers: { chain: honest, chain_removed: removedChain, receipts: transfer_receipts, hosts: transfer_hosts },
     fleet_fingerprints: fingerprints,
     bindings: { chains: { honest, bound: boundChain, removed: boundRemoved, renewed: boundRenewed }, records: bound_records },
+    // (each through openBrowserSession on the bindings' bound chain, in the suite named, aesgcm when absent)
+    browser_sessions,
     // the agent's model bound, pinned (the schema's grant_agent.model must match it exactly)
     model_bounds: { pattern: "^[A-Za-z0-9][A-Za-z0-9_:@-]*([./][A-Za-z0-9][A-Za-z0-9_:@-]*)*$", minLength: 1, maxLength: 128 },
     // the broker rights, pinned (the schema's $defs/right must list exactly these, in this order)

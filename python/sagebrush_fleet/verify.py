@@ -10,8 +10,8 @@ import math
 import re
 
 from .chain import device_key, lease_key_at, require_tier, service_key_at
-from .core import b64, canon_text, check_public_key, concat, enc, key_id, refuse, sha256, sha256b64, unb64
-from .envelope import body_validator, open_envelope
+from .core import b64, canon_text, check_public_key, concat, enc, key_id, refuse, sha256, sha256b64, unb64, verify_strict
+from .envelope import body_validator, open_envelope, opened, parse_envelope
 
 B32 = "abcdefghijklmnopqrstuvwxyz234567"
 TEN_MIN = 10 * 60_000
@@ -67,6 +67,115 @@ def in_force(body, now):
 def fresh_auth(ctx, body):
     if ctx.get("check_auth_time") and not (ctx["now"] - body["auth_time_ms"] <= AUTH_MS and body["auth_time_ms"] <= ctx["now"] + AUTH_MS):
         refuse("stale_auth")
+
+
+# ---- bound keys and browser-session records (lib/fleet/core/verify.mjs openByBound, openBrowserSession;
+# device-binding-and-browser-channel-d1.md §2, §3)
+
+def _safe(v) -> bool:
+    return type(v) is int and abs(v) <= 2**53 - 1
+
+
+def open_by_bound(data: bytes, ctx, type_: str, schema: str):
+    """A record signed by the channel-sign key of a live bind entry in the pinned chain, in openByBound's order."""
+    p = parse_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"]})
+    signer, body = p.env["signer"], p.env["body"]
+    if p.env["type"] != type_:
+        refuse("bad_form", "another type")
+    if signer["kind"] != "bound":
+        refuse("bad_signature", "not a bound signer")
+    chain = ctx["chain"]
+    b = chain.bindings.get(signer["id"])
+    if b is None:
+        refuse("device_unknown", "no such binding in the pinned chain")
+    root = chain.devices.get(b.device)
+    if b.seq_ended is not None or root is None or root.removed is not None:
+        refuse("device_removed", "the binding has ended, or its root device was removed")
+    k = next((x for x in b.bound if x.purpose == "channel-sign"), None)
+    if k is None:
+        refuse("bad_signature", "the binding has no channel-sign key")
+    if signer["key"] != k.key_id:
+        refuse("bad_signature", "not the binding's channel-sign key")
+    if not verify_strict(k.raw, p.signed, p.sig):
+        refuse("bad_signature")
+    body_validator(schema)(body)
+    if "account" in body and b.account is not None and body["account"] != b.account:
+        refuse("bad_form", "another account than the binding's")
+    if not _safe(body.get("not_before_ms")) or not _safe(body.get("not_after_ms")):
+        refuse("bad_form", "a bound record has a time window")
+    if body["not_before_ms"] < b.at_ms or body["not_after_ms"] > b.not_after_ms:
+        refuse("grant_expired", "the record's window isn't inside its binding's")
+    now = ctx["now"]
+    if now < b.at_ms or now >= b.not_after_ms:
+        refuse("grant_expired", "outside the binding's window")
+    if now < body["not_before_ms"] or now >= body["not_after_ms"]:
+        refuse("grant_expired", "outside the record's window")
+    r = opened(p)
+    r["binding"] = {"id": signer["id"], "binding": b}
+    return r
+
+
+SESSION_SUITES = ("chachapoly", "aesgcm")
+SESSION_MODES = ("drive", "streams")
+SESSION_SCOPES = ("agent", "host")
+# (a host-scope session's key where an agent's takes its agent id: an id is 26 lowercase base32 characters, never "@")
+HOST_SCOPE_KEY = "@host"
+# (an agent's streams session's store slot, beside its drive session's bare id: "#" is never in an id either)
+STREAMS_SLOT_SUFFIX = "#streams"
+
+
+def session_slot(mode: str, scope: str, key: str) -> str:
+    """The channel store slot (sessionSlot): "@host", "<agent>#streams" or "<agent>"."""
+    return key + STREAMS_SLOT_SUFFIX if scope == "agent" and mode == "streams" else key
+
+
+def session_scope(body):
+    """The record's mode, scope and session key; the conditional rule the schema can't say (sessionScope). A host-scope
+    record is the person's own host-level streams (kernel, terminal, files): they belong to the person, never to an
+    agent grant (the remote-engine design)."""
+    mode = body.get("mode", "drive")
+    # (scope may be absent only in a drive record, meaning agent; an absent scope never upgrades)
+    if mode == "streams" and "scope" not in body:
+        refuse("bad_form", "a streams session names its scope")
+    scope = body.get("scope", "agent")
+    if not isinstance(mode, str) or mode not in SESSION_MODES or not isinstance(scope, str) or scope not in SESSION_SCOPES:
+        refuse("bad_form", "a session's mode or scope")
+    if scope == "agent":
+        if "agent" not in body:
+            refuse("bad_form", "an agent-scope session names its agent")
+        return {"mode": mode, "scope": scope, "key": body["agent"], "slot": session_slot(mode, scope, body["agent"])}
+    if "agent" in body:
+        refuse("bad_form", "a host-scope session names no agent")
+    if mode != "streams":
+        refuse("bad_form", "a host-scope session is a streams session")
+    return {"mode": mode, "scope": scope, "key": HOST_SCOPE_KEY, "slot": HOST_SCOPE_KEY}
+
+
+def allows_streams(result) -> bool:
+    """Whether a verified session may open streams (allowsStreams): its mode and its signed body's (`body` from
+    open_browser_session, or `record` from the channel's accept) both say streams; nothing unsigned decides it."""
+    if not isinstance(result, dict):
+        return False
+    signed = result["body"] if "body" in result else result.get("record")
+    return result.get("mode") == "streams" and isinstance(signed, dict) and signed.get("mode") == "streams"
+
+
+def open_browser_session(data: bytes, suite: str, ctx):
+    """An sb.browser-session.v1 record by its device or its binding, in `suite`; then its mode and scope. Returns the
+    opened record with binding, device, mode, scope and key."""
+    if suite not in SESSION_SUITES:
+        refuse("bad_form", "a Noise suite is chachapoly or aesgcm")
+    kind = parse_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"]}).env["signer"]["kind"]
+    if kind == "bound":
+        env = open_by_bound(data, ctx, "sb.browser-session.v1", "browser-session")
+        env["device"] = ctx["chain"].devices.get(env["binding"]["binding"].device)
+    else:
+        env = open_by_device(data, ctx, "sb.browser-session.v1", "browser-session")
+        env["binding"] = None
+    if env["body"].get("suite", "chachapoly") != suite:
+        refuse("bad_form", "the record's suite isn't the one used")
+    env.update(session_scope(env["body"]))
+    return env
 
 
 # ---- host certificates (§3.1)
@@ -143,6 +252,9 @@ def narrows_only(prev, nxt) -> bool:
     if end(nxt) > end(prev) or nxt["not_before_ms"] < prev["not_before_ms"]:
         return False
     if nxt["offline"]["horizon_s"] > prev["offline"]["horizon_s"] or nxt["offline"]["revocation_check_s"] > prev["offline"]["revocation_check_s"]:
+        return False
+    # (host_engine, absent meaning false: turning it on widens, turning it off narrows)
+    if nxt.get("host_engine") is True and prev.get("host_engine") is not True:
         return False
     return True
 

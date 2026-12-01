@@ -10,7 +10,7 @@ from .core import key_id, refuse, sha256b64
 from .envelope import body_validator, open_envelope
 
 HOST_MESSAGE_TYPE = "sb.host-message.v1"
-MESSAGE_TEXT_MAX = 64 * 1024
+MESSAGE_TEXT_MAX = 32 * 1024
 MESSAGE_LIFE_MS = 3600_000
 MESSAGE_RATE_PER_MIN = 60
 SKEW = 5 * 60_000
@@ -54,7 +54,7 @@ def check_agent_message(m, ctx):
     if ctx["now"] < m["at_ms"] - SKEW or ctx["now"] >= m["not_after_ms"]:
         refuse("grant_expired", "outside the message's window")
     if len(m["text"].encode("utf-8")) > MESSAGE_TEXT_MAX:
-        refuse("limit", "a message over 64 KiB")
+        refuse("limit", "a message over 32 KiB")
     if ctx["seen"](m["from_host"], m["id"]):
         refuse("replay", "this sending host's message id was delivered")
     chain = ctx["chain"]

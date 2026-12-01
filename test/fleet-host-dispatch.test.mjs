@@ -34,3 +34,41 @@ test("the audit line carries metadata only; engine-off closes exactly the open k
   assert.equal(closeOnEngineOff(streams, false), 2);
   assert.deepEqual(closed, [["kernel", "engine-off"], ["terminal", "engine-off"]]);
 });
+
+// ---- SEC's paired rows (Dec 1 2026): the person-only rule is a channel-admission rule, nothing more
+
+test("paired 1: an agent computes on its host as its own process (its turn runs the engine-like child and answers with the result), under its normal permissions", async () => {
+  const { mkdtempSync, readFileSync, mkdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const { newId } = await import("../lib/fleet/index.mjs");
+  const { Procs, TurnHost, TurnMarks, sendLocal } = await import("../lib/fleet/host/user-turns.mjs");
+  const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
+  const s = mkdtempSync(join(tmpdir(), "sb-dispatch-compute-"));
+  const A = newId();
+  const turns = new TurnHost({ stateDir: s, procs: new Procs(join(s, "run")), marks: new TurnMarks(join(s, "turns")),
+    homeOf: (a) => { const h = join(s, "agents", a, "home"); mkdirSync(h, { recursive: true }); return h; },
+    spawnFn: (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], { ...o, env: { ...process.env, FAKE_CLAUDE_MODE: "compute" } }) });
+  turns.activate(A);
+  sendLocal(s, A, "check 2+3");
+  turns.poll();
+  const replies = () => { try { return readFileSync(join(s, "agents", A, "replies.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); } catch { return []; } };
+  for (let i = 0; i < 400 && !replies().some((r) => r.type === "turn_ended"); i++) await new Promise((r) => { setTimeout(r, 25); });
+  assert.equal(replies().find((r) => r.type === "reply")?.text, "computed 5");
+});
+
+test("paired 2: the same agent's identity (an agent-scope session) is refused opening, and on every re-open after a resume, the person's kernel or terminal; nothing in the hub can attach a local process to a person session", async () => {
+  const agentSession = { scope: "agent", agent: "a" };
+  for (const type of ENGINE_TYPES) {
+    for (let open = 0; open < 3; open++) assert.deepEqual(decideOpen(type, agentSession, on), { ok: false, reason: "scope" }, `${type} open ${open}`);
+  }
+  // (the hub's only entry is the listener's admission; it has no way to adopt a process or socket as a session)
+  const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const d = await userDeps(mkdtempSync(join(tmpdir(), "sb-dispatch-hub-")), { terminated: new Promise(() => {}), out: () => {}, listen: [] });
+  assert.deepEqual(Object.keys(d.hub).sort(), ["handlers", "on", "sessions"]);
+});

@@ -6,6 +6,7 @@
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 
 const mode = process.env.FAKE_CLAUDE_MODE ?? "";
 if (mode === "exit") process.exit(3);
@@ -20,7 +21,9 @@ createInterface({ input: process.stdin }).on("line", (l) => {
   if (m.type !== "user" || mode === "hang") return;
   appendFileSync(".frames", `${m.message?.content}\n`); // (the frames it was given, for the rows to read)
   const body = /\nbody: (.*)\n/.exec(String(m.message?.content ?? ""))?.[1];
-  const text = body ? JSON.parse(body) : "";
-  say({ type: "assistant", session_id: session, message: { role: "assistant", content: [{ type: "text", text: `echo: ${text} (session ${session}, resumed ${i > 0})` }] } });
+  let text = body ? JSON.parse(body) : "";
+  // (FAKE_CLAUDE_MODE=compute: the agent computes on its host as its own process, the way an agent checks an answer)
+  if (mode === "compute") text = `computed ${execFileSync(process.execPath, ["-e", "console.log(2 + 3)"], { encoding: "utf8" }).trim()}`;
+  say({ type: "assistant", session_id: session, message: { role: "assistant", content: [{ type: "text", text: mode === "compute" ? text : `echo: ${text} (session ${session}, resumed ${i > 0})` }] } });
   say({ type: "result", subtype: "success", session_id: session });
 }).on("close", () => process.exit(0));

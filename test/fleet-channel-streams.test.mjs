@@ -504,3 +504,35 @@ test("a close made while resuming, replayed after more than CLOSE_MS, doesn't en
   await w.run();
   assert.equal((await again).type, "chat");
 });
+
+test("frames for a retired close are still checked: data past its credit, or a window past what was spent, end the session", async () => {
+  const mk = () => {
+    const clock = manualClock();
+    const client = streams({ role: "client", clock });
+    const c = handshake();
+    const cl = client.attach({ cipher: c.app, sink: sink([]) });
+    const p = client.open("chat", {});
+    let seq = 0;
+    const send = (v) => { for (const f of fragment("st", ++seq, st(v), { recv: 0, rack: 1 })) cl.deliver(c.broker.send.encrypt(new Uint8Array(0), f)); };
+    return { client, send, p, clock };
+  };
+  const a = mk();
+  a.send({ op: "open_ok", stream: 1 });
+  (await a.p).close("done");
+  a.clock.advance(31_000); // (unanswered: retired)
+  const chunk = new Uint8Array(CHUNK + 1);
+  for (let i = 0; i < 5; i++) a.send({ op: "data", stream: 1, bytes: chunk }); // (5 x 59995 > 256 KiB)
+  assert.deepEqual(await a.client.closed, { reason: "credits", resumable: false });
+  const b = mk();
+  b.send({ op: "open_ok", stream: 1 });
+  (await b.p).close("done");
+  b.clock.advance(31_000);
+  b.send({ op: "window", stream: 1, credit: 1 }); // (nothing was spent)
+  assert.deepEqual(await b.client.closed, { reason: "credits", resumable: false });
+  const c = mk();
+  c.send({ op: "open_ok", stream: 1 });
+  (await c.p).close("done");
+  c.clock.advance(31_000);
+  c.send({ op: "open_ok", stream: 1 }); // (no open answer was owed)
+  assert.deepEqual(await c.client.closed, { reason: "bad_form", resumable: false });
+});

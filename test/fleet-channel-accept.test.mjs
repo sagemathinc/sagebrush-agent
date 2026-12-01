@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
-import { FleetError, b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, sha256b64 } from "../lib/fleet/index.mjs";
+import { FleetError, b64, newId, keyFromSeed, seal, sealAdd, applyChainEntry as apply, hostFingerprint, verifyHostCert, sha256b64 } from "../lib/fleet/index.mjs";
 import { lockDir, realIo } from "../lib/fleet/host/store.mjs";
 import { acceptMessage1, openChannelStore, prologueBytes, STORE_NAME } from "../lib/fleet/channel/accept.mjs";
 import { message2Outcome } from "../lib/fleet/channel/message2.mjs";
@@ -313,4 +313,110 @@ test("A2: the app's reading of message 2: two closed shapes, exactly this attemp
   bad('{"host_gen":3,"browser_gen":5,"resume_n":2}', "not canonical");
   const top = { host_gen: 3, browser_gen: 5, resume_n: Number.MAX_SAFE_INTEGER };
   assert.throws(() => message2Outcome(p({ browser_gen: 5, host_gen: 3, refused: "resume_n", resume_n: Number.MAX_SAFE_INTEGER }), top), (e) => e.code === "bad_form", "no next past the safe integers");
+});
+
+// ---- a record signed by a bound key, and the suite (device-binding-and-browser-channel-d1.md §2, §3 B1)
+
+const DAY = 24 * 3600_000;
+/** The fleet's chain plus a "bind" entry by its device of a fresh channel-sign key: { chain, bindingId, C }. */
+async function bindOn(s, chain = s.chain, extra = {}) {
+  const C = key(), bindingId = newId();
+  const entry = seal("sb.device-chain.v1", s.sN, { fleet: s.fleet, aud: AUD, seq: chain.seq + 1, prev: chain.head, op: "bind", at_ms: NOW - DAY, auth_time_ms: NOW - DAY,
+    binding: bindingId, device: s.sN.id, bound: [{ purpose: "channel-sign", alg: "ed25519", key: b64(C.raw) }], not_after_ms: NOW + 7 * DAY, request: b64(new Uint8Array(32).fill(n++)), ...extra }, s.N);
+  return { chain: (await apply(chain, entry, { aud: AUD, fleet: s.fleet })).state, bindingId, C };
+}
+/** A session record signed by binding b's channel-sign key, with its suite (none for null). */
+function boundSession(s, b, { suite = "aesgcm", ...extra } = {}) {
+  const sess = s.session(suite === null ? extra : { suite, ...extra });
+  return { ...sess, record: seal("sb.browser-session.v1", { kind: "bound", id: b.bindingId, alg: "ed25519", key: b.C.key }, sess.body, b.C) };
+}
+/** One attempt with both ends in `suite` (or the host in hostSuite), against `chain`. */
+async function suiteAttempt(s, sess, { suite = "aesgcm", hostSuite = suite, chain = s.chain, resume_n = 0 } = {}) {
+  const p = s.prologue(sess, resume_n);
+  const I = initiator({ s: sess.app, rs: s.encKey.raw, prologue: prologueBytes(p), suite });
+  const a = await acceptMessage1(I.writeMessage1(sess.record), s.ctx(p, { suite: hostSuite, chain }));
+  const r2 = a.reply();
+  return { a, r2, i2: I.readMessage2(r2.message) };
+}
+
+test("§2, §3: a record signed by a bound channel-sign key, over the aesgcm suite, is admitted end to end", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const sess = boundSession(s, b, { browser_gen: 4 });
+  const { a, r2, i2 } = await suiteAttempt(s, sess, { chain: b.chain });
+  assert.deepEqual(a.accepted, { host_gen: 3, browser_gen: 4, resume_n: 0 });
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(i2.payload)), { browser_gen: 4, host_gen: 3, resume_n: 0 });
+  const live = s.store.get().agents[s.agent].live;
+  assert.deepEqual([live.session, live.app_static, live.record_sha256], [sess.body.session, sess.body.app_session_pub, await sha256b64(sess.record)]);
+  assert.deepEqual(r2.receive.decrypt(new Uint8Array(0), i2.send.encrypt(new Uint8Array(0), Uint8Array.of(9))), Uint8Array.of(9), "the aesgcm transport");
+  assert.equal((await suiteAttempt(s, sess, { chain: b.chain, resume_n: 1 })).a.accepted.resume_n, 1, "and its resume");
+  // (a device-signed record naming aesgcm, over aesgcm)
+  assert.equal((await suiteAttempt(s, s.session({ browser_gen: 5, suite: "aesgcm" }))).a.accepted.browser_gen, 5);
+});
+
+test("§3 B1: the record's suite is the one used; absent means chachapoly; a lie in the open fails message 1", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const on = { chain: b.chain };
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b, { suite: "chachapoly" }), on)), "bad_form", "a record naming chachapoly, run over aesgcm");
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b), { ...on, suite: "chachapoly" })), "bad_form", "a record naming aesgcm, run over chachapoly");
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b, { suite: null }), on)), "bad_form", "no suite in the record, run over aesgcm");
+  assert.equal(await code(() => suiteAttempt(s, s.session({ suite: "chachapoly" }))), "bad_form", "a device record naming chachapoly, run over aesgcm");
+  assert.equal(await code(() => suiteAttempt(s, s.session())), "bad_form", "a device record naming no suite, run over aesgcm");
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b), { ...on, hostSuite: "chachapoly" })), "bad_signature", "the open names another suite than the initiator ran: message 1 fails");
+  const p = s.prologue(s.session());
+  assert.equal(await code(() => acceptMessage1(new Uint8Array(200), s.ctx(p, { suite: "aes" }))), "bad_form", "an unknown suite");
+  assert.deepEqual(s.store.get().agents, {}, "nothing committed");
+  assert.equal((await suiteAttempt(s, boundSession(s, b, { suite: null, browser_gen: 7 }), { ...on, suite: "chachapoly" })).a.accepted.browser_gen, 7, "a bound record with no suite, over chachapoly");
+});
+
+test("§2: a bound record against the pinned chain: an unbound binding, a removed root, an unknown or expired binding, another key, refused", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const sess = boundSession(s, b);
+  const at = (c, extra = {}) => seal("sb.device-chain.v1", s.sN, { fleet: s.fleet, aud: AUD, seq: c.seq + 1, prev: c.head, at_ms: NOW, auth_time_ms: NOW, ...extra }, s.N);
+  const unbound = (await apply(b.chain, at(b.chain, { op: "unbind", binding: b.bindingId }), { aud: AUD, fleet: s.fleet })).state;
+  assert.equal(await code(() => suiteAttempt(s, sess, { chain: unbound })), "device_removed", "a fresh handshake after the binding is unbound");
+  assert.equal(await code(() => suiteAttempt(s, sess)), "device_unknown", "a chain without the binding (pinned before it)");
+  const expired = await bindOn(s, s.chain, { at_ms: NOW - 10 * DAY, not_after_ms: NOW - DAY });
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, expired, { at_ms: NOW - 2 * DAY, not_before_ms: NOW - 2 * DAY, not_after_ms: NOW - DAY }), { chain: expired.chain })), "grant_expired", "an expired binding");
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b, { not_after_ms: NOW + 7 * DAY + 1 }), { chain: b.chain })), "grant_expired", "a record outliving its binding (B7)");
+  const other = await bindOn(s, b.chain);
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, { ...b, C: other.C }), { chain: other.chain })), "bad_signature", "another binding's key under this binding's id");
+  // (the root device removed: a second native device, bound, then removed by the first)
+  const D = key(), dId = newId();
+  const add = sealAdd({ kind: "device", id: s.sN.id, alg: "ed25519", key: s.N.key }, { fleet: s.fleet, aud: AUD, seq: b.chain.seq + 1, prev: b.chain.head, op: "add", at_ms: NOW, auth_time_ms: NOW,
+    device: { id: dId, alg: "ed25519", key: b64(D.raw), name: "pc", tier: "native" } }, s.N, D);
+  let c2 = (await apply(b.chain, add, { aud: AUD, fleet: s.fleet })).state;
+  const sD = { kind: "device", id: dId, alg: "ed25519", key: D.key }, CD = key(), bD = newId();
+  c2 = (await apply(c2, seal("sb.device-chain.v1", sD, { fleet: s.fleet, aud: AUD, seq: c2.seq + 1, prev: c2.head, op: "bind", at_ms: NOW - DAY, auth_time_ms: NOW - DAY, binding: bD, device: dId,
+    bound: [{ purpose: "channel-sign", alg: "ed25519", key: b64(CD.raw) }], not_after_ms: NOW + 7 * DAY, request: b64(new Uint8Array(32).fill(n++)) }, D), { aud: AUD, fleet: s.fleet })).state;
+  const dSess = boundSession(s, { bindingId: bD, C: CD });
+  const removed = (await apply(c2, at(c2, { op: "remove", remove: dId, regrants: [] }), { aud: AUD, fleet: s.fleet })).state;
+  assert.equal(await code(() => suiteAttempt(s, dSess, { chain: removed })), "device_removed", "the binding's root device removed");
+  assert.deepEqual(s.store.get().agents, {}, "nothing committed");
+  assert.equal((await suiteAttempt(s, dSess, { chain: c2 })).a.accepted.browser_gen, dSess.body.browser_gen, "the same record, before the removal");
+});
+
+test("§3 B1, review: the responder runs only the suite the relay-authenticated open names; a browser can't make the host run the other suite on its key's transcript", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const before = readFileSync(join(s.dir, STORE_NAME), "utf8");
+  // (each refusal throws from acceptMessage1: there is no result, so no reply() and no transport frames exist)
+  const refused = async (sess, initSuite, openSuite, chain = b.chain) => {
+    const p = s.prologue(sess);
+    const m1 = initiator({ s: sess.app, rs: s.encKey.raw, prologue: prologueBytes(p), suite: initSuite }).writeMessage1(sess.record);
+    let out = null;
+    const c = await code(async () => { out = await acceptMessage1(m1, s.ctx(p, { suite: openSuite, chain })); });
+    assert.equal(out, null, "no result, so no message 2 and no transport");
+    return c;
+  };
+  assert.equal(await refused(boundSession(s, b, { suite: "chachapoly" }), "chachapoly", "aesgcm"), "bad_signature", "an aesgcm open, a chachapoly message 1");
+  assert.equal(await refused(boundSession(s, b, { suite: "aesgcm" }), "aesgcm", "chachapoly"), "bad_signature", "a chachapoly open, an aesgcm message 1");
+  assert.equal(await refused(s.session({ suite: "aesgcm" }), "aesgcm", "chachapoly", s.chain), "bad_signature", "the same for a device-signed record");
+  assert.equal(await refused(boundSession(s, b, { suite: "chachapoly" }), "aesgcm", "aesgcm"), "bad_form", "an aesgcm open and message 1, a record naming chachapoly");
+  assert.equal(await refused(boundSession(s, b, { suite: null }), "aesgcm", "aesgcm"), "bad_form", "an aesgcm open and message 1, a record naming no suite");
+  assert.equal(await refused(s.session({ suite: "chachapoly" }), "aesgcm", "aesgcm", s.chain), "bad_form", "a device record naming chachapoly over aesgcm");
+  assert.equal(await refused(s.session(), "aesgcm", "aesgcm", s.chain), "bad_form", "a device record naming no suite over aesgcm");
+  assert.equal(readFileSync(join(s.dir, STORE_NAME), "utf8"), before, "nothing committed");
 });

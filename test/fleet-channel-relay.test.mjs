@@ -12,11 +12,11 @@ import { FleetError, b64, enc, newId, keyFromSeed, seal, applyChainEntry as appl
 import { parseSig, signRequest, verifyRequest } from "../lib/fleet/request.mjs";
 import { canon } from "../lib/canon.mjs";
 import { lockDir } from "../lib/fleet/host/store.mjs";
-import { acceptMessage1, openChannelStore, prologueBytes } from "../lib/fleet/channel/accept.mjs";
+import { acceptMessage1, handshakeIntake, openChannelStore, prologueBytes } from "../lib/fleet/channel/accept.mjs";
 import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import {
-  APP_TOKEN, APP_TOKEN_MS, AppTokens, FakeRelay, appTokenKey, appTokenRequest, HEADERS_MAX, RECORD_HEADER_MAX, ROUTE, openTarget, parseOpenTarget, signCommit, verifyAppOpen, verifyCommit,
-  verifyHostOpen,
+  APP_TOKEN, APP_TOKEN_MS, AppTokens, FakeRelay, appTokenKey, appTokenRequest, HEADERS_MAX, RECORD_HEADER_MAX, ROUTE, openTarget, parseOpenTarget, signCommit, suiteNotice, verifyAppOpen,
+  verifyCommit, verifyHostOpen,
 } from "../lib/fleet/channel/relay.mjs";
 
 const AUD = "https://dev.sagebrush.space";
@@ -75,7 +75,7 @@ async function world(t) {
   const account = newId(), accountSession = newId(), tokens = new AppTokens({ now: () => clock });
   let sessionLive = true;
   const w = {
-    fleet, host, agent, chain, cert, encKey, store, H, relay: new FakeRelay({ now: () => clock }),
+    fleet, host, agent, chain, cert, encKey, store, H, N, sN, relay: new FakeRelay({ now: () => clock }),
     advance(ms) { clock += ms; },
     sig: { aud: AUD, get now() { return clock; }, hostKey: (h) => { if (h !== host) refuse(); return H.raw; }, currentGen: () => 3, consumeNonce: (h, x) => (nonces.has(x) ? false : (nonces.add(x), true)), agentHasBrowser: (h, a) => a === agent },
     tokens, account, accountSession, logout() { sessionLive = false; tokens.logout(accountSession); },
@@ -151,6 +151,38 @@ test("the app's open (§5.3, A1): its token taken once, the record verified and 
   const fill = HEADERS_MAX - 200;
   assert.equal(await code(() => verifyAppOpen(w.appOpen(sess, 0, { "x-filler": "a".repeat(fill) }), w.app)), "limit", "a header block filled by other headers");
   assert.equal(await code(() => verifyAppOpen(w.appOpen(sess, 0, { "sagebrush-request": "short" }), w.app)), "bad_form", "the request id's form");
+});
+
+test("the app's open with a bound record (device-binding-and-browser-channel-d1.md §2, §3): the record only, its binding in the chain, the suite header", async (t) => {
+  const w = await world(t);
+  const C = key(), bindingId = newId(), DAY = 24 * 3600_000;
+  const bind = seal("sb.device-chain.v1", w.sN, { fleet: w.fleet, aud: AUD, seq: 1, prev: w.chain.head, op: "bind", at_ms: NOW - DAY, auth_time_ms: NOW - DAY, binding: bindingId,
+    device: w.sN.id, bound: [{ purpose: "channel-sign", alg: "ed25519", key: b64(C.raw) }], not_after_ms: NOW + 7 * DAY, request: b64(new Uint8Array(32).fill(3)) }, w.N);
+  const bound = (await apply(w.chain, bind, { aud: AUD, fleet: w.fleet })).state;
+  const unbind = seal("sb.device-chain.v1", w.sN, { fleet: w.fleet, aud: AUD, seq: 2, prev: bound.head, op: "unbind", at_ms: NOW, auth_time_ms: NOW, binding: bindingId }, w.N);
+  const unbound = (await apply(bound, unbind, { aud: AUD, fleet: w.fleet })).state;
+  // (apply copies: the state before the unbind still has the binding live, and a published state's maps are read-only)
+  assert.deepEqual([bound.bindings.get(bindingId).seq_ended, unbound.bindings.get(bindingId).seq_ended], [null, 2]);
+  assert.throws(() => bound.bindings.delete(bindingId), TypeError);
+  assert.throws(() => bound.boundKeys.set("x", {}), TypeError);
+  assert.equal(w.chain.bindings.size, 0);
+  const app = { ...w.app, chainOf: () => bound };
+  const boundSess = (extra = {}) => {
+    const sess = w.session({ suite: "aesgcm", ...extra });
+    return { ...sess, record: seal("sb.browser-session.v1", { kind: "bound", id: bindingId, alg: "ed25519", key: C.key }, sess.body, C) };
+  };
+  const aes = { "sagebrush-browser-suite": "aesgcm" };
+  const v = await verifyAppOpen(w.appOpen(boundSess(), 0, aes), app);
+  assert.deepEqual([v.role, v.signer, v.binding, v.suite], ["app", w.sN.id, bindingId, "aesgcm"], "admitted: the root device, the binding, the suite");
+  const d = await verifyAppOpen(w.appOpen(w.session()), app);
+  assert.deepEqual([d.signer, d.binding, d.suite], [w.sN.id, null, "chachapoly"], "a device record, as before");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess(), 0, aes), { ...app, chainOf: () => unbound })), "device_removed", "an unbound binding");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess(), 0, aes), w.app)), "device_unknown", "a chain without the binding");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess()), app)), "bad_form", "a record naming aesgcm, the open none (chachapoly)");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess({ suite: "chachapoly" }), 0, aes), app)), "bad_form", "a record naming chachapoly, the open aesgcm");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(w.session(), 0, aes), app)), "bad_form", "a device record naming no suite, the open aesgcm");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess(), 0, { "sagebrush-browser-suite": "aes" }), app)), "bad_form", "an unknown suite");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess({ not_after_ms: NOW + 7 * DAY + 1 }), 0, aes), app)), "grant_expired", "a record outliving its binding");
 });
 
 test("the relay token (A1): issued for one open, taken once whatever the outcome, its expiry exact, the session read at use, never in a message", async (t) => {
@@ -233,24 +265,30 @@ test("the relay token (A1): issued for one open, taken once whatever the outcome
   for (const tk of tokensUsed) assert.ok(seen.every((m) => !m.includes(tk) && !m.includes(tk.slice(4))), "a token in a refusal's text");
 });
 
-/** One whole handshake through the relay: opens, message 1, the compare-and-set, the authorization, message 2. */
-async function connect(w, sess, resume_n = 0, { authorize = true } = {}) {
+/**
+ * One whole handshake through the relay: opens, message 1, the compare-and-set, the authorization, message 2. `suite`:
+ * the browser's sagebrush-browser-suite header (none when null); `appSuite`: the suite its Noise runs (the header's, or
+ * chachapoly). The host takes its suite from what the relay's stream gave it (handshakeIntake), and nothing else.
+ */
+async function connect(w, sess, resume_n = 0, { authorize = true, suite = null, appSuite = suite ?? "chachapoly" } = {}) {
   const hv = verifyHostOpen(w.hostOpen(sess, resume_n), w.sig);
-  const av = await verifyAppOpen(w.appOpen(sess, resume_n), w.app);
+  const av = await verifyAppOpen(w.appOpen(sess, resume_n, suite === null ? {} : { "sagebrush-browser-suite": suite }), w.app);
   const appSock = w.relay.open(av), hostSock = w.relay.open(hv);
   const p = { fleet: w.fleet, aud: AUD, session: sess.body.session, host: w.host, agent: w.agent, browser_gen: sess.body.browser_gen, host_gen: 3, resume_n };
-  const I = initiator({ s: sess.app, rs: w.encKey.raw, prologue: prologueBytes(p) });
-  const got = new Promise((ok) => { hostSock.onmessage = ok; });
+  const I = initiator({ s: sess.app, rs: w.encKey.raw, prologue: prologueBytes(p), suite: appSuite });
+  const intake = handshakeIntake(), hostGot = [];
+  const got = new Promise((ok) => { hostSock.onmessage = (m) => { hostGot.push(m); const r = intake(m); if (r) ok(r); }; });
   appSock.send(I.writeMessage1(sess.record));
-  const m1 = await got;
+  const { suite: hostSuite, message1: m1 } = await got;
   let a;
   try {
-    a = await acceptMessage1(m1, { self: { host: w.host, aud: AUD, fleet: w.fleet }, prologue: p, encKey: w.encKey, cert: w.cert, chain: w.chain, store: w.store, now: NOW, live: () => {} });
+    a = await acceptMessage1(m1, { self: { host: w.host, aud: AUD, fleet: w.fleet }, prologue: p, encKey: w.encKey, cert: w.cert, chain: w.chain, store: w.store, now: NOW, live: () => {},
+      suite: hostSuite });
   } catch (e) {
     hostSock.close(); // (as the host end does: a refused candidate is closed, which removes it and nothing else)
     throw e;
   }
-  if (!authorize) return { appSock, hostSock, a, I, hv, av };
+  if (!authorize) return { appSock, hostSock, a, I, hv, av, hostSuite, hostGot };
   const auth = signCommit({ fleet: w.fleet, session: sess.body.session, agent: w.agent, browser_gen: sess.body.browser_gen, resume_n, host_nonce: hv.nonce, app_request: av.request },
     { aud: AUD, host: w.host, key: w.H, gen: 3, ts: NOW, nonce: nonce() });
   w.relay.commit(verifyCommit(auth, w.sig));
@@ -258,7 +296,7 @@ async function connect(w, sess, resume_n = 0, { authorize = true } = {}) {
   const back = new Promise((ok) => { appSock.onmessage = ok; });
   hostSock.send(r2.message);
   const i2 = I.readMessage2(await back);
-  return { appSock, hostSock, a, I, i2, r2, auth };
+  return { appSock, hostSock, a, I, i2, r2, auth, av, hostSuite, hostGot };
 }
 
 test("through the fake relay: opens, message 1, the durable compare-and-set, the replacement authorization, then message 2", async (t) => {
@@ -272,6 +310,70 @@ test("through the fake relay: opens, message 1, the durable compare-and-set, the
   c.appSock.send(c.i2.send.encrypt(new Uint8Array(0), Uint8Array.of(5)));
   assert.deepEqual(c.r2.receive.decrypt(new Uint8Array(0), await got), Uint8Array.of(5));
   assert.equal(await code(() => w.relay.commit(verifyCommit(c.auth, { ...w.sig, consumeNonce: () => true }))), "replay", "the authorization again: no effect");
+});
+
+test("the suite through the fake relay: a browser's aesgcm open reaches the host's accept in aesgcm and completes; a mismatch gives no frames", async (t) => {
+  const w = await world(t);
+  // aesgcm: admitted in aesgcm, the host told so by the relay before message 1, the handshake and transport in aesgcm
+  const aes = w.session({ browser_gen: 4, suite: "aesgcm" });
+  const c = await connect(w, aes, 0, { suite: "aesgcm" });
+  assert.deepEqual([c.av.suite, c.hostSuite], ["aesgcm", "aesgcm"], "the open's identity and the host's responder");
+  assert.deepEqual([c.hostGot.length, c.hostGot[0]], [2, suiteNotice("aesgcm")], "the notice, then message 1");
+  assert.ok(w.relay.active(w.tuple(aes)));
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(c.i2.payload)), { browser_gen: 4, host_gen: 3, resume_n: 0 });
+  const got = new Promise((ok) => { c.hostSock.onmessage = ok; });
+  c.appSock.send(c.i2.send.encrypt(new Uint8Array(0), Uint8Array.of(7)));
+  assert.deepEqual(c.r2.receive.decrypt(new Uint8Array(0), await got), Uint8Array.of(7), "a transport message in aesgcm");
+  // no suite: chachapoly, and no notice
+  const plain = w.session({ browser_gen: 5 });
+  const d = await connect(w, plain);
+  assert.deepEqual([d.av.suite, d.hostSuite, d.hostGot.length], ["chachapoly", "chachapoly", 1]);
+  // a mismatch at admission (the open aesgcm, the record chachapoly or naming none; the record aesgcm, the open none):
+  // refused before any socket, so the host's candidate gets no frames
+  for (const [why, sess, headers] of [["a record naming chachapoly", w.session({ browser_gen: 6, suite: "chachapoly" }), { "sagebrush-browser-suite": "aesgcm" }],
+    ["a record naming none", w.session({ browser_gen: 6 }), { "sagebrush-browser-suite": "aesgcm" }], ["the open naming none", w.session({ browser_gen: 6, suite: "aesgcm" }), {}]]) {
+    const hostSock = w.relay.open(verifyHostOpen(w.hostOpen(sess), w.sig)), frames = [];
+    hostSock.onmessage = (m) => frames.push(m);
+    assert.equal(await code(() => verifyAppOpen(w.appOpen(sess, 0, headers), w.app)), "bad_form", why);
+    await tick();
+    assert.deepEqual(frames, [], `${why}: no frames`);
+    hostSock.close();
+  }
+  // admitted in aesgcm, but the browser's Noise runs chachapoly: the host's aesgcm responder refuses message 1, and the
+  // app gets no frames (no message 2); a host that ignored the notice would build the wrong responder
+  const liar = w.session({ browser_gen: 7, suite: "aesgcm" });
+  const appFrames = [];
+  const refusedCode = await code(async () => {
+    const hv = verifyHostOpen(w.hostOpen(liar), w.sig), av = await verifyAppOpen(w.appOpen(liar, 0, { "sagebrush-browser-suite": "aesgcm" }), w.app);
+    const appSock = w.relay.open(av), hostSock = w.relay.open(hv);
+    appSock.onmessage = (m) => appFrames.push(m);
+    const p = { fleet: w.fleet, aud: AUD, session: liar.body.session, host: w.host, agent: w.agent, browser_gen: 7, host_gen: 3, resume_n: 0 };
+    const intake = handshakeIntake();
+    const got = new Promise((ok) => { hostSock.onmessage = (m) => { const r = intake(m); if (r) ok(r); }; });
+    appSock.send(initiator({ s: liar.app, rs: w.encKey.raw, prologue: prologueBytes(p), suite: "chachapoly" }).writeMessage1(liar.record));
+    const { suite, message1 } = await got;
+    assert.equal(suite, "aesgcm");
+    try {
+      await acceptMessage1(message1, { self: { host: w.host, aud: AUD, fleet: w.fleet }, prologue: p, encKey: w.encKey, cert: w.cert, chain: w.chain, store: w.store, now: NOW, live: () => {}, suite });
+    } finally { hostSock.close(); }
+  });
+  assert.notEqual(refusedCode, "ok", "message 1 in the wrong suite");
+  await tick();
+  assert.deepEqual(appFrames, [], "no message 2");
+});
+
+test("the host's handshake intake: the relay's notice at most once and first, then message 1; the suite from the notice alone", () => {
+  const m1 = Uint8Array.of(1, 2, 3);
+  assert.deepEqual(handshakeIntake()(m1), { suite: "chachapoly", message1: m1 }, "no notice: chachapoly");
+  const i = handshakeIntake();
+  assert.equal(i(suiteNotice("aesgcm")), null);
+  assert.deepEqual(i(m1), { suite: "aesgcm", message1: m1 });
+  assert.throws(() => i(m1), (e) => e.code === "bad_form", "past message 1");
+  const two = handshakeIntake();
+  two(suiteNotice("aesgcm"));
+  assert.throws(() => two(suiteNotice("aesgcm")), (e) => e.code === "bad_form", "a second notice");
+  for (const bad of ['{"suite":"aes"}', '{"suite": "aesgcm"}', '{"suite":"aesgcm","x":1}', "aesgcm", ""])
+    assert.throws(() => handshakeIntake()(bad), (e) => e.code === "bad_form", `the notice ${bad}`);
 });
 
 test("H4: a candidate that fails Noise or loses the compare-and-set never closes or blocks the active pair; the winner switches once", async (t) => {

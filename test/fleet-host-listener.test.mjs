@@ -1,0 +1,268 @@
+// The host listener (lib/fleet/host/listener.mjs; fleet reachability r2.2 #3) over real WebSockets on loopback: a
+// browser admitted by its signed session record through the channel origin only, its replay refused, its resume
+// accepted; a peer host admitted by its certificate in the same fleet, with no Origin; everything else refused before
+// any session exists, looking the same (404 before the upgrade, 1008 after it); the pre-auth bounds.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import WebSocket from "ws";
+import { test } from "./host-linux-only.mjs";
+import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, canonText, enc } from "../lib/fleet/index.mjs";
+import { lockDir } from "../lib/fleet/host/store.mjs";
+import { openChannelStore, prologueBytes } from "../lib/fleet/channel/accept.mjs";
+import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
+import { BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
+
+const AUD = "https://dev.sagebrush.space";
+const ORIGIN = CHANNEL_ORIGINS[AUD];
+let n = 140;
+const key = () => keyFromSeed(new Uint8Array(32).fill(n++));
+
+/** A fleet with a native device, two hosts (each a certificate and an X25519 key), an agent, the host's store. */
+async function setup(t, { bounds } = {}) {
+  const fleet = newId(), agent = newId(), ctx = { aud: AUD, fleet };
+  const N = key(), nId = newId(), rec = key();
+  const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
+  const chain = (await apply(null, seal("sb.device-chain.v1", sN, { fleet, aud: AUD, seq: 0, prev: "", op: "genesis", at_ms: 1, auth_time_ms: 1,
+    device: { id: nId, alg: "ed25519", key: b64(N.raw), name: "mac", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(rec.raw) } }, N), ctx)).state;
+  const mkHost = async (aud = AUD, fl = fleet, ch = chain) => {
+    const host = newId(), H = key(), encKey = x25519Generate();
+    const fp = await hostFingerprint(host, H.raw, encKey.raw);
+    const bytes = seal("sb.host-cert.v1", sN, { fleet: fl, aud, chain_seq: 0, host, sign_key: b64(H.raw), enc_key: b64(encKey.raw), fingerprint: b64(fp), name: "box", at_ms: 1 }, N);
+    return { host, encKey, bytes, cert: await verifyHostCert(bytes, { aud, fleet: fl, chain: ch }) };
+  };
+  const me = await mkHost(), other = await mkHost();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-"));
+  const lock = await lockDir(dir);
+  const store = openChannelStore(dir, lock);
+  const sessions = [], events = [];
+  const revoked = new Set();
+  const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: me.host, aud: AUD, fleet }, encKey: me.encKey, cert: me.cert, chain: () => chain, store,
+    live: () => {}, peerLive: (c) => { if (revoked.has(c.body.host)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
+    onSession: (s) => sessions.push(s), log: (e) => events.push(e), ...(bounds ? { bounds } : {}) });
+  t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
+  const port = L.addresses()[0].port;
+  let gen = 1;
+  return {
+    fleet, agent, chain, me, other, store, sessions, events, revoked, L, port, sN, N, mkHost,
+    session(extra = {}) {
+      const app = x25519Generate();
+      const now = Date.now();
+      const body = { fleet, aud: AUD, at_ms: now - 1000, not_before_ms: now - 1000, not_after_ms: now + 3_600_000, session: newId(), host: me.host, agent,
+        browser_gen: gen++, host_gen: 3, chain_seq: 0, app_session_pub: b64(app.raw), account_origins_manifest_sha256: b64(new Uint8Array(32).fill(1)),
+        exceptions_sha256: b64(new Uint8Array(32).fill(2)), ...extra };
+      return { app, body, record: seal("sb.browser-session.v1", sN, body, N) };
+    },
+  };
+}
+
+const query = (s, sess, resume_n = 0, suite = "chachapoly") => new URLSearchParams({ fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: s.agent,
+  browser_gen: String(sess.body.browser_gen), host_gen: String(sess.body.host_gen), resume_n: String(resume_n), suite }).toString();
+
+/** Open a ws; resolves { ws, status } once open, or { status } on an HTTP refusal. */
+function open(port, path, headers = {}) {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers, perMessageDeflate: false });
+    ws.once("open", () => resolve({ ws, status: 101 }));
+    ws.once("unexpected-response", (_req, res) => resolve({ status: res.statusCode }));
+    ws.once("error", () => resolve({ status: 0 }));
+  });
+}
+const next = (ws) => new Promise((resolve) => { ws.once("message", (d) => resolve(new Uint8Array(d))); ws.once("close", (code) => resolve({ closed: code })); });
+
+/** A browser's whole open: message 1 with the record, message 2 read. Resolves { ws, i2 } or { closed }. */
+async function browserOpen(s, sess, { resume_n = 0, origin = ORIGIN, suite = "chachapoly" } = {}) {
+  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n };
+  const o = await open(s.port, `${BROWSER_PATH}?${query(s, sess, resume_n, suite)}`, origin ? { origin } : {});
+  if (o.status !== 101) return { status: o.status };
+  const I = initiator({ s: sess.app, rs: s.me.encKey.raw, prologue: prologueBytes(p), suite });
+  o.ws.send(I.writeMessage1(sess.record));
+  const m2 = await next(o.ws);
+  if (m2.closed) return { closed: m2.closed };
+  return { ws: o.ws, i2: I.readMessage2(m2) };
+}
+
+test("a browser through the channel origin: admitted by its signed record, message 2 carries the committed values, and the transport carries frames both ways", async (t) => {
+  const s = await setup(t);
+  const sess = s.session();
+  const r = await browserOpen(s, sess);
+  assert.ok(r.ws, JSON.stringify(r));
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(r.i2.payload)), { browser_gen: sess.body.browser_gen, host_gen: 3, resume_n: 0 });
+  assert.equal(s.sessions.length, 1);
+  const hs = s.sessions[0];
+  assert.deepEqual([hs.kind, hs.record.agent], ["browser", s.agent]);
+  // a frame from the browser, decrypted by the host's session; one back
+  const got = new Promise((resolve) => hs.deliver((ct) => resolve(hs.cipher.receive.decrypt(new Uint8Array(0), ct))));
+  r.ws.send(r.i2.send.encrypt(new Uint8Array(0), enc("hello host")));
+  assert.equal(new TextDecoder().decode(await got), "hello host");
+  hs.sink.write(hs.cipher.send.encrypt(new Uint8Array(0), enc("hello browser")), () => {});
+  assert.equal(new TextDecoder().decode(r.i2.receive.decrypt(new Uint8Array(0), await next(r.ws))), "hello browser");
+  r.ws.close();
+});
+
+test("the same session opened again gets the one authenticated resume_n answer and no session; an older session is refused (browser_gen stale); its resume at resume_n 1 is admitted", async (t) => {
+  const s = await setup(t);
+  const sess = s.session();
+  const a = await browserOpen(s, sess);
+  assert.ok(a.ws);
+  // (the same live record at resume_n 0 again: accept.mjs (7)'s one authenticated answer, naming the stored counter,
+  //  then the close; no session, nothing committed. An attacker replaying message 1 can't read it: it has no app key)
+  const b = await browserOpen(s, sess);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(b.i2.payload)), { refused: "resume_n", host_gen: 3, browser_gen: sess.body.browser_gen, resume_n: 0 });
+  assert.deepEqual(await next(b.ws), { closed: 1008 });
+  assert.equal(s.sessions.length, 1);
+  // a fresh open of an OLDER session (a lower browser_gen) is refused silently: browser_gen stale
+  const older = s.session({ browser_gen: 0 });
+  assert.deepEqual(await browserOpen(s, older), { closed: 1008 });
+  const c = await browserOpen(s, sess, { resume_n: 1 });
+  assert.ok(c.ws, "the resume");
+  assert.equal(s.sessions.length, 2);
+  a.ws.close(); c.ws.close();
+});
+
+test("refused before the upgrade, all alike (404): another or no Origin on the browser path, an Origin on the peer path, another path, a query that isn't the nine fields, a plain request", async (t) => {
+  const s = await setup(t);
+  const sess = s.session();
+  const q = query(s, sess);
+  for (const [what, path, headers] of [
+    ["no Origin", `${BROWSER_PATH}?${q}`, {}],
+    ["the app origin", `${BROWSER_PATH}?${q}`, { origin: "https://dev.sagebrush.space" }],
+    ["the PROD channel origin on DEV", `${BROWSER_PATH}?${q}`, { origin: CHANNEL_ORIGINS["https://sagebrush.space"] }],
+    ["an Origin on the peer path", PEER_PATH, { origin: ORIGIN }],
+    ["another path", "/fleet/v1/other", { origin: ORIGIN }],
+    ["an extra field", `${BROWSER_PATH}?${q}&x=1`, { origin: ORIGIN }],
+    ["a bad suite", `${BROWSER_PATH}?${q.replace("suite=chachapoly", "suite=none")}`, { origin: ORIGIN }],
+    ["a query on the peer path", `${PEER_PATH}?a=1`, {}],
+  ]) assert.equal((await open(s.port, path, headers)).status, 404, what);
+  const res = await fetch(`http://127.0.0.1:${s.port}${BROWSER_PATH}`);
+  assert.equal(res.status, 404, "a plain request");
+  assert.equal(s.sessions.length, 0);
+});
+
+test("a peer host of the same fleet: admitted by its certificate (no Origin); one of another fleet, one claiming this host, one whose Noise key isn't its certificate's, a revoked one, or a stale clock: refused, 1008", async (t) => {
+  const s = await setup(t);
+  const dial = async (from, { encKey = from.encKey, certBytes = from.bytes, at = Date.now(), to = s.me.host } = {}) => {
+    const o = await open(s.port, PEER_PATH);
+    assert.equal(o.status, 101);
+    const I = initiator({ s: encKey, rs: s.me.encKey.raw, prologue: peerPrologue({ fleet: s.fleet, aud: AUD, to }) });
+    o.ws.send(I.writeMessage1(enc(canonText({ cert: b64(certBytes), at_ms: at }))));
+    const m2 = await next(o.ws);
+    if (m2.closed) return { closed: m2.closed };
+    const i2 = I.readMessage2(m2);
+    o.ws.close();
+    return { payload: JSON.parse(new TextDecoder().decode(i2.payload)) };
+  };
+  assert.deepEqual(await dial(s.other), { payload: { host: s.me.host } });
+  assert.equal(s.sessions.at(-1).kind, "peer");
+  assert.equal(s.sessions.at(-1).peer.body.host, s.other.host);
+  const n0 = s.sessions.length;
+  const otherFleetChain = s.chain; // (a cert sealed for another fleet id doesn't verify against this chain)
+  const foreign = await s.mkHost(AUD, newId(), otherFleetChain).catch(() => null);
+  if (foreign) assert.deepEqual(await dial(foreign), { closed: 1008 }, "another fleet");
+  assert.deepEqual(await dial(s.me), { closed: 1008 }, "claiming this host");
+  assert.deepEqual(await dial(s.other, { encKey: x25519Generate() }), { closed: 1008 }, "a Noise key that isn't the certificate's");
+  assert.deepEqual(await dial(s.other, { at: Date.now() - 10 * 60_000 }), { closed: 1008 }, "a stale clock");
+  assert.deepEqual(await dial(s.other, { to: s.other.host }), { closed: 1008 }, "a prologue for another host");
+  s.revoked.add(s.other.host);
+  assert.deepEqual(await dial(s.other), { closed: 1008 }, "revoked");
+  assert.equal(s.sessions.length, n0, "no session from any refusal");
+});
+
+test("the pre-auth bounds: past `pending` handshakes in flight the next open is refused; a handshake without message 1 within handshakeMs is closed (1008); a text message 1 is refused", async (t) => {
+  const s = await setup(t, { bounds: { pending: 2, handshakeMs: 300 } });
+  const sess = s.session();
+  const path = `${BROWSER_PATH}?${query(s, sess)}`;
+  const a = await open(s.port, path, { origin: ORIGIN });
+  const b = await open(s.port, path, { origin: ORIGIN });
+  assert.deepEqual([a.status, b.status], [101, 101]);
+  const [ea, eb] = [next(a.ws), next(b.ws)]; // (both listened for now: they time out together)
+  assert.equal((await open(s.port, path, { origin: ORIGIN })).status, 404, "the third, past the bound");
+  assert.deepEqual(await ea, { closed: 1008 }, "the handshake deadline");
+  await eb;
+  const c = await open(s.port, path, { origin: ORIGIN });
+  assert.equal(c.status, 101, "room again once they're gone");
+  c.ws.send("text");
+  assert.deepEqual(await next(c.ws), { closed: 1008 });
+});
+
+test("listen: address:port literals only (IPv4, bracketed IPv6), at most 8; the default is loopback 7780; the open's query parser", () => {
+  assert.deepEqual(parseListen(), [{ host: "127.0.0.1", port: 7780 }]);
+  assert.deepEqual(parseListen(["10.1.2.3:7780", "[::1]:9"]), [{ host: "10.1.2.3", port: 7780 }, { host: "::1", port: 9 }]);
+  for (const bad of [["localhost:7780"], ["10.1.2.3"], ["10.1.2.3:0"], ["10.1.2.3:70000"], ["[zz]:1"], new Array(9).fill("127.0.0.1:1"), "127.0.0.1:1"]) {
+    assert.throws(() => parseListen(bad), (e) => e.code === "bad_form", JSON.stringify(bad));
+  }
+  assert.throws(() => parseOpenQuery("a=1"), (e) => e.code === "bad_form");
+});
+
+test("freshness: a handshake re-reads first and is refused when the heads aren't fresh; a live session is closed (4001) on revocation or when the heads go stale", async (t) => {
+  const { Freshness } = await import("../lib/fleet/host/freshness.mjs");
+  let chainStatus = "current", clock = Date.now();
+  const fr = new Freshness({ readChain: async () => ({ status: chainStatus }), now: () => clock });
+  // (a setup with this freshness: the same fixture, its listener restarted with it)
+  const s = await setup(t);
+  await s.L.close();
+  const revokedAgents = new Set();
+  const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
+    chain: () => s.chain, store: s.store, live: (r) => { if (revokedAgents.has(r.agent)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
+    peerLive: () => {}, onSession: (x) => s.sessions.push(x), freshness: fr, intervalMs: 3_600_000 });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  chainStatus = "failed";
+  assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "not fresh: refused");
+  chainStatus = "current";
+  const a = await browserOpen(s, s.session());
+  assert.ok(a.ws, "fresh: admitted");
+  const closedA = next(a.ws);
+  revokedAgents.add(s.agent);
+  await L.recheck();
+  assert.deepEqual(await closedA, { closed: 4001 }, "revoked: closed");
+  revokedAgents.clear();
+  const b = await browserOpen(s, s.session());
+  assert.ok(b.ws);
+  const closedB = next(b.ws);
+  chainStatus = "failed";
+  clock += 6 * 60_000; // (the last good read is now older than 5 minutes, and the re-read fails)
+  await L.recheck();
+  assert.deepEqual(await closedB, { closed: 4001 }, "stale: closed");
+});
+
+test("the user mode's listener (startHostListener): a browser is admitted only for an agent whose grant entry carries the browser right, at the grant's generation, active on this host; listen [] starts none", async (t) => {
+  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-um-"));
+  const agents = new UserAgents(join(dir, "run"));
+  let broker = [];
+  const grantBody = () => ({ gen: 3, agents: [{ agent: s.agent, broker }] });
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: grantBody() })), highwater: { gen: 3 } } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store,
+    sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  const hub = { handlers: new Set(), sessions: new Set() };
+  const events = [];
+  assert.equal(await startHostListener(x, { s: dir, agents, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: [] }), null, "listen []: none");
+  const L = await startHostListener(x, { s: dir, agents, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  agents.set(s.agent, { active: true });
+  assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "no browser right");
+  broker = ["browser"];
+  agents.set(s.agent, { active: false });
+  assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "not active");
+  agents.set(s.agent, { active: true });
+  assert.deepEqual(await browserOpen(s, s.session({ host_gen: 2 })), { closed: 1008 }, "another host_gen");
+  const ok = await browserOpen(s, s.session());
+  assert.ok(ok.ws, "the browser right, the grant's gen, active: admitted");
+  assert.equal(hub.sessions.size, 1);
+  ok.ws.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a plain browser's suite (aesgcm, WebCrypto has no ChaCha20-Poly1305): admitted with its record naming aesgcm; a suite the record doesn't name fails message 1", async (t) => {
+  const s = await setup(t);
+  const sess = s.session({ suite: "aesgcm" });
+  const r = await browserOpen(s, sess, { suite: "aesgcm" });
+  assert.ok(r.ws, JSON.stringify(r));
+  r.ws.close();
+  assert.deepEqual(await browserOpen(s, s.session({ suite: "aesgcm" }), { suite: "chachapoly" }), { closed: 1008 });
+});

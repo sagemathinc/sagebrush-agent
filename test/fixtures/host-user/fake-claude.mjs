@@ -5,6 +5,7 @@
 // "hang" (never answers; an interrupt control request is ignored), "exit" (exits at once, before any output).
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
 
 const mode = process.env.FAKE_CLAUDE_MODE ?? "";
 if (mode === "exit") process.exit(3);
@@ -17,6 +18,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
   try { m = JSON.parse(l); } catch { return; }
   if (m.type === "control_request") { if (mode !== "hang") { say({ type: "result", subtype: "error_during_execution", session_id: session }); } return; }
   if (m.type !== "user" || mode === "hang") return;
+  appendFileSync(".frames", `${m.message?.content}\n`); // (the frames it was given, for the rows to read)
   const body = /\nbody: (.*)\n/.exec(String(m.message?.content ?? ""))?.[1];
   const text = body ? JSON.parse(body) : "";
   say({ type: "assistant", session_id: session, message: { role: "assistant", content: [{ type: "text", text: `echo: ${text} (session ${session}, resumed ${i > 0})` }] } });

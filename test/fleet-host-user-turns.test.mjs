@@ -106,4 +106,21 @@ test("the inbox: a message for another agent isn't this one's; a file that isn't
   assert.equal(readInbox(h.s, B).length, 1);
   assert.throws(() => sendLocal(h.s, "nope", "x"), (e) => e.code === "bad_form");
   assert.throws(() => sendLocal(h.s, A, ""), (e) => e.code === "bad_form");
+  assert.throws(() => sendLocal(h.s, A, "x", { from: { kind: "system", name: "x" } }), (e) => e.code === "bad_form");
+  assert.deepEqual(readInbox(h.s, A), [], "a refused send leaves no file");
+  // a sender other than "human"/"agent", or extra keys, makes the file no message at all
+  writeFileSync(join(h.s, "inbox", A, "7.json"), JSON.stringify({ seq: 7, at: "x", thread: "t", body: "b", from: { kind: "human", name: "p", extra: 1 } }));
+  assert.deepEqual(readInbox(h.s, A), []);
+});
+
+test("inbox v1's verified sender: an agent's message is framed kind agent with its name; without from, the person", async () => {
+  const h = setup();
+  const A = newId();
+  h.turns.activate(A);
+  sendLocal(h.s, A, "from a peer", { from: { kind: "agent", name: "helper" } });
+  h.turns.poll();
+  await until(() => h.replies(A).some((r) => r.type === "turn_ended"));
+  assert.match(h.replies(A).find((r) => r.type === "reply").text, /^echo: from a peer /);
+  const frames = readFileSync(join(h.s, "agents", A, "home", ".frames"), "utf8");
+  assert.match(frames, /kind: "agent"\nfrom: "helper"/);
 });

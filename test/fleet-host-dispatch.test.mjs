@@ -105,7 +105,7 @@ test("paired 2: the same agent's identity (an agent-scope session) is refused op
   const { join } = await import("node:path");
   const d = await userDeps(mkdtempSync(join(tmpdir(), "sb-dispatch-hub-")), { terminated: new Promise(() => {}), out: () => {}, listen: [] });
   // (its hooks read state or subscribe; none takes a pid, socket, fd or session object to adopt)
-  assert.deepEqual(Object.keys(d.hub).sort(), ["engineOn", "grantChanged", "grantHandlers", "handlers", "isOwnerLive", "on", "onGrant", "providers", "recheck", "sessions"]);
+  assert.deepEqual(Object.keys(d.hub).sort(), ["engineOn", "grantChanged", "grantHandlers", "handlers", "isOwnerLive", "on", "onGrant", "providers", "recheck", "retire", "sessions", "sweep"]);
   assert.equal(d.hub.isOwnerLive({ closed: false }), false, "a session the listener didn't admit is no owner");
 });
 

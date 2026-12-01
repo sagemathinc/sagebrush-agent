@@ -401,3 +401,47 @@ test("the recheck ends a session past its record's not_after_ms too (4001), what
   assert.deepEqual(await closed, { closed: 4001 });
   assert.equal(s.sessions.at(-1).closeCode, 4001, "the code this end closed it with");
 });
+
+test("SEC A's carry (#235 slots): every retire path (revocation, deprovision, removal from the grant, transfer away) clears BOTH <agent> and <agent>#streams and closes the live session in each; another agent's slots stay", async (t) => {
+  const { startHostListener, UserAgents, makeHub, userEffects } = await import("../lib/fleet/host/user-mode.mjs");
+  const { raiseFence } = await import("../lib/fleet/host/fence.mjs");
+  const { readFileSync } = await import("node:fs");
+  const s = await setup(t);
+  await s.L.close();
+  const other = newId();
+  for (const path of ["revocation", "deprovision", "removed from the grant", "transferred"]) {
+    const dir = mkdtempSync(join(tmpdir(), "fleet-listener-retire-"));
+    const agents = new UserAgents(join(dir, "run"));
+    let granted = [s.agent, other];
+    const grantBody = () => ({ gen: 3, agents: granted.map((agent) => ({ agent, broker: ["browser"] })) });
+    const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: grantBody() })), highwater: { gen: 3 } },
+      deprovision: { ensure: () => ({ steps_done: [] }), markStep: () => {} }, registry: { agent: () => ({}) } };
+    const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store,
+      sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+    const hub = makeHub();
+    const L = await startHostListener(x, { s: dir, agents, hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+    t.after(() => L.close().catch(() => {}));
+    s.port = L.addresses()[0].port;
+    agents.set(s.agent, { active: true });
+    agents.set(other, { active: true });
+    const drive = await browserOpen(s, s.session());
+    const streams = await browserOpen(s, s.session({ mode: "streams", scope: "agent" }));
+    const otherSess = { ...s.session({ agent: other }), key: other };
+    const kept = await browserOpen(s, otherSess);
+    assert.ok(drive.ws && streams.ws && kept.ws, path);
+    const file = join(dir, "channels", "browser-channels.json");
+    const slots = () => Object.keys(JSON.parse(readFileSync(file, "utf8")).agents ?? {});
+    assert.deepEqual(slots().sort(), [s.agent, `${s.agent}#streams`, other].sort(), `${path}: both slots before`);
+    const closed = [next(drive.ws), next(streams.ws)];
+    const fx = userEffects({ store, agents, procs: null, turns: null, fenceDir: join(dir, "fence"), s: dir, hub });
+    if (path === "revocation") await fx.brokerRevoke(s.agent);
+    else if (path === "deprovision") await fx.deprovision(s.agent);
+    else if (path === "removed from the grant") { granted = [other]; await hub.grantChanged(); }
+    else { raiseFence("transferred", s.agent, { dir: join(dir, "fence") }); await hub.grantChanged(); }
+    assert.deepEqual(await Promise.all(closed), [{ closed: 4001 }, { closed: 4001 }], `${path}: no session survives`);
+    assert.deepEqual(slots(), [other], `${path}: neither slot remains; the other agent's stays`);
+    assert.equal(kept.ws.readyState, 1, `${path}: the other agent's session stays open`);
+    await L.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

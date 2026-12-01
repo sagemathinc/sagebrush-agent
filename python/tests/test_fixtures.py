@@ -16,13 +16,13 @@ sys.path.insert(0, str(ROOT / "python"))
 from sagebrush_fleet import (  # noqa: E402
     FleetError, apply_chain_entry, canon_text, derive_key_pair, device_key, is_id, key_id, open_cap, open_envelope,
     parse_canonical, replay, service_key_at, lease_key_at, verify_lease_request, verify_execution_lease, verify_fence_ack, unb64, verify_approval, verify_grant, verify_grant_ack, verify_host_cert, verify_host_op,
-    verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host,
+    verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host, open_browser_session, open_by_bound,
 )
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 298, "hpke": 34}
+COUNTS = {"fleet": 357, "hpke": 34}
 
 
 def load(name):
@@ -206,10 +206,29 @@ class FleetFixtures(Cases):
 
         self.each("transfer_hosts", ((c["name"], run(c), f"ok first={str(c['first']).lower()}" if c["expect"] == "ok" else c["expect"]) for c in self.F["transfers"]["hosts"]))
 
+    def bound_chains(self):
+        W = self.F["bindings"]
+        return W, {k: replay([enc(x) for x in v], self.ctx) for k, v in W["chains"].items()}
+
+    def test_bound_records(self):
+        W, bc = self.bound_chains()
+        self.each("bound_records", ((c["name"], result(lambda: open_by_bound(enc(c["bytes"]), {**self.ctx, "chain": bc[c.get("chain", "bound")], "now": self.F["now_ms"]},
+                                                                             c.get("type", "sb.browser-session.v1"), c.get("schema", "browser-session"))), c["expect"]) for c in W["records"]))
+
+    def test_browser_sessions(self):
+        _, bc = self.bound_chains()
+
+        def run(c):
+            out = {}
+            got = result(lambda: out.update(open_browser_session(enc(c["bytes"]), c.get("suite", "aesgcm"), {**self.ctx, "chain": bc["bound"], "now": self.F["now_ms"]})))
+            return f"ok {out['mode']} {out['scope']} {out['key']}" if got == "ok" else got
+
+        self.each("browser_sessions", ((c["name"], run(c), f"ok {c['opened']}" if c["expect"] == "ok" else c["expect"]) for c in self.F["browser_sessions"]))
+
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts"]
+                  "transfer_receipts", "transfer_hosts", "bound_records", "browser_sessions"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

@@ -283,6 +283,7 @@ test("the session as the frame layer sees it: the verified signer (device, bindi
   const hs = s.sessions.at(-1);
   assert.deepEqual([hs.signer.binding, typeof hs.signer.device, hs.suite, hs.resume_n], [null, "string", "chachapoly", 0]);
   assert.equal(hs.signer.device, s.sN.id, "the device that signed the record");
+  assert.equal(hs.signer.label, "mac", "its name in the chain, for display");
   assert.deepEqual([...hs.recordBytes], [...sess.record]);
   const closed = next(r.ws);
   await L.recheck();

@@ -898,7 +898,6 @@
       "additionalProperties": false,
       "required": [
         "account_origins_manifest_sha256",
-        "agent",
         "app_session_pub",
         "at_ms",
         "aud",
@@ -960,9 +959,21 @@
             "chachapoly",
             "aesgcm"
           ]
+        },
+        "mode": {
+          "enum": [
+            "drive",
+            "streams"
+          ]
+        },
+        "scope": {
+          "enum": [
+            "agent",
+            "host"
+          ]
         }
       },
-      "$comment": "§3.6, O11 draft 5.1 §3 (agent-autonomous-browser-o11.md, sha256 66755f3a1a97d060…). app_session_pub is the session's X25519 key. not_before_ms <= not_after_ms <= at_ms + 12 h is checked by the channel's verifier (lib/fleet/channel). suite (device-binding-and-browser-channel-d1.md §3) names the Noise suite the record's session runs; absent means chachapoly, and the channel's verifier checks it equals the suite actually used. The record is signed by a device, or by the channel-sign key of a live bind entry in the device chain (signer kind bound, §2)."
+      "$comment": "§3.6, O11 draft 5.1 §3 (agent-autonomous-browser-o11.md, sha256 66755f3a1a97d060…). app_session_pub is the session's X25519 key. not_before_ms <= not_after_ms <= at_ms + 12 h is checked by the channel's verifier (lib/fleet/channel). suite (device-binding-and-browser-channel-d1.md §3) names the Noise suite the record's session runs; absent means chachapoly, and the channel's verifier checks it equals the suite actually used. The record is signed by a device, or by the channel-sign key of a live bind entry in the device chain (signer kind bound, §2). mode is the session's kind: drive (absent means drive), the agent driving the browser; or streams, the browser opening kernel, terminal, chat or agent streams on the host. scope is whose session it is: agent, one agent's, or host, the person's own host-level streams (kernel, terminal, files), which belong to the person and never to an agent grant (the remote-engine design). agent is not in required because the rule is conditional, and this closed subset has no if/then: agent is present if and only if scope is agent, and scope host implies mode streams. scope may be absent only in a drive record (mode absent or drive), where it means agent, as in every record before these fields; a streams record names its scope, and an absent scope never upgrades. The core's verifier (openBrowserSession, sessionScope) and the Python mirror enforce it."
     },
     "cap_plaintext": {
       "type": "object",
@@ -1889,9 +1900,12 @@
         },
         "offline": {
           "$ref": "#/$defs/offline"
+        },
+        "host_engine": {
+          "type": "boolean"
         }
       },
-      "$comment": "§3.2. Cross-field rules (no_expiry_ack exactly when not_after_ms is null, tags and use consistent, uniqueness) are the verifier's."
+      "$comment": "§3.2. Cross-field rules (no_expiry_ack exactly when not_after_ms is null, tags and use consistent, uniqueness) are the verifier's. host_engine (optional; absent means false, fail closed) lets the person open host-scope streams (browser-session scope host: kernel, terminal, files) on this host; turning it on widens, subject to require_native_for_widening, and turning it off (false or absent) narrows."
     },
     "host-op": {
       "type": "object",
@@ -2889,6 +2903,270 @@
               }
             }
           ]
+        }
+      }
+    },
+    "host-candidates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at_ms",
+        "aud",
+        "candidates",
+        "cert",
+        "fleet",
+        "host",
+        "not_after_ms",
+        "rev",
+        "sealed"
+      ],
+      "$comment": "Amended Dec 1 2026 (fleet reachability r2 §4): a host's signed list of the ways to reach it, signed by the host's certified sign key (signer kind host). cert is the SHA-256 of the host certificate's signed bytes; rev rises strictly per host; not_after_ms - at_ms is at most 24 hours. candidates holds the browser-audience entries in plaintext; sealed holds the host-audience entries, per peer host, HPKE-sealed to that peer certificate's enc_key (lib/fleet/core/candidates.mjs). A candidate only says where to dial: the responder's Noise key always comes from the certificate. Cross-field rules (each kind's address classes and schemes, net exactly on private, no addr or peer twice, loopback never) are the verifier's.",
+      "properties": {
+        "fleet": {
+          "$ref": "#/$defs/id"
+        },
+        "aud": {
+          "$ref": "#/$defs/aud"
+        },
+        "host": {
+          "$ref": "#/$defs/id"
+        },
+        "cert": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "rev": {
+          "$ref": "#/$defs/gen"
+        },
+        "at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "not_after_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/candidate"
+          },
+          "maxItems": 16
+        },
+        "sealed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/candidate_sealed"
+          },
+          "maxItems": 32
+        }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "addr",
+        "audience",
+        "kind",
+        "proto"
+      ],
+      "$comment": "One way to reach a host. addr is scheme://host[:port][/path] in printable ASCII, at most 256 bytes; the pattern bounds its characters, and the verifier parses it and re-checks its scheme and host per kind and proto. net is a network id (e.g. gcp:projects/p/networks/n, lan:<hash>), exactly on a private candidate.",
+      "properties": {
+        "audience": {
+          "enum": [
+            "browser",
+            "host"
+          ]
+        },
+        "kind": {
+          "enum": [
+            "tunnel",
+            "private",
+            "tailnet",
+            "url"
+          ]
+        },
+        "addr": {
+          "type": "string",
+          "pattern": "^(wss|ws|tcp)://[-.0-9:A-_a-z]+(/[-.0-9A-Z_a-z~]+)*$",
+          "minLength": 8,
+          "maxLength": 256
+        },
+        "net": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,15}:[A-Za-z0-9][-.0-9:/A-Z_a-z]*$",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "proto": {
+          "enum": [
+            "wss",
+            "wss+noise",
+            "tcp+noise"
+          ]
+        }
+      }
+    },
+    "candidate_sealed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ct",
+        "enc",
+        "to"
+      ],
+      "$comment": "One peer host's sealed section: to is the peer's host id, enc the HPKE encapsulated key, ct the sealed canonical candidate array (at most 8 KiB of plaintext, so 8208 bytes of ciphertext).",
+      "properties": {
+        "to": {
+          "$ref": "#/$defs/id"
+        },
+        "enc": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "ct": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]*$",
+          "minLength": 22,
+          "maxLength": 10944
+        }
+      }
+    },
+    "host_candidate_list": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/candidate"
+      },
+      "maxItems": 16,
+      "$comment": "The plaintext of one sealed section: host-audience candidates only."
+    },
+    "host-message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at_ms",
+        "aud",
+        "chain_seq",
+        "channel",
+        "fleet",
+        "from_agent",
+        "from_host",
+        "grant_digest",
+        "grant_gen",
+        "head_hash",
+        "id",
+        "not_after_ms",
+        "text",
+        "to_agent",
+        "to_host"
+      ],
+      "$comment": "Amended Dec 1 2026 (fleet reachability r2 §3): an agent's message to an agent on another host, signed by the sending host's certified key and checked by the receiving host under the grants it holds (lib/fleet/core/host-message.mjs). Bound to both hosts, the Noise channel (channel: its handshake hash), a unique id and an expiry (at most 1 hour). chain_seq and head_hash are the sender's chain; grant_gen and grant_digest its own grant (the SHA-256 of the grant's signed bytes). text is at most 64 KiB of UTF-8 (the byte bound is the verifier's). Not sb.agent-message.v1, which is a person's message to an agent, signed by a device.",
+      "properties": {
+        "fleet": {
+          "$ref": "#/$defs/id"
+        },
+        "aud": {
+          "$ref": "#/$defs/aud"
+        },
+        "from_host": {
+          "$ref": "#/$defs/id"
+        },
+        "from_agent": {
+          "$ref": "#/$defs/id"
+        },
+        "to_host": {
+          "$ref": "#/$defs/id"
+        },
+        "to_agent": {
+          "$ref": "#/$defs/id"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "not_after_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "channel": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "chain_seq": {
+          "$ref": "#/$defs/count"
+        },
+        "head_hash": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "grant_gen": {
+          "$ref": "#/$defs/gen"
+        },
+        "grant_digest": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        }
+      }
+    },
+    "fleet-head": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aud",
+        "chain_seq",
+        "expires_at_ms",
+        "fleet",
+        "grant_digest",
+        "grant_gen",
+        "head_hash",
+        "host",
+        "issued_at_ms",
+        "nonce"
+      ],
+      "$comment": "Amended Dec 1 2026 (fleet reachability r2, the freshness rule): the Worker's freshness receipt for one host's poll, signed by a chain service key (serviceKeyAt). nonce is the 32 random bytes of that poll, accepted once; chain_seq and head_hash the chain's head; grant_gen and grant_digest the host's current grant (the SHA-256 of its signed bytes), both null before its first. 0 < expires_at_ms - issued_at_ms <= 60 s; the clock and pin rules are the verifier's (lib/fleet/core/fleet-head.mjs). It proves the poll was answered live, not that the head is the latest.",
+      "properties": {
+        "fleet": {
+          "$ref": "#/$defs/id"
+        },
+        "aud": {
+          "$ref": "#/$defs/aud"
+        },
+        "host": {
+          "$ref": "#/$defs/id"
+        },
+        "nonce": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "chain_seq": {
+          "$ref": "#/$defs/count"
+        },
+        "head_hash": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "grant_gen": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/gen"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grant_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/b64_32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/ms"
         }
       }
     }

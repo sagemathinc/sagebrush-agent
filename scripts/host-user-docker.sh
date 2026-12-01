@@ -13,7 +13,9 @@ set -euo pipefail
 IMAGE="node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20"
 CLAUDE_PKG="@anthropic-ai/claude-code"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-common=(--rm --init --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges -e HOME=/tmp/home -v "$root:/src:ro")
+# (HOME is a tmpfs the container's user owns: a login mounted under it would otherwise leave it root's, unwritable)
+common=(--rm --init --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges -e HOME=/tmp/home
+  --tmpfs "/tmp/home:uid=$(id -u),gid=$(id -g),mode=0700" -v "$root:/src:ro")
 prelude='test "$(id -u)" != 0
   if command -v systemctl >/dev/null 2>&1; then echo "systemctl is present: not a plain container" >&2; exit 1; fi
   mkdir -p /tmp/home /tmp/w && cp -r /src/. /tmp/w && cd /tmp/w'
@@ -27,7 +29,7 @@ if [ "${1:-}" = "--real-turn" ]; then
     [ -f "$HOME/.claude.json" ] && cred+=(-v "$HOME/.claude.json:/tmp/home/.claude.json")
   fi
   docker run "${common[@]}" "${cred[@]}" -e NPM_CONFIG_PREFIX=/tmp/npm "$IMAGE" sh -euc "$prelude
-    npm install -g --silent $CLAUDE_PKG >/dev/null
+    npm install -g --silent $CLAUDE_PKG >/dev/null || { echo 'installing the claude CLI failed' >&2; exit 1; }
     PATH=/tmp/npm/bin:\$PATH node scripts/host-user-real-turn.mjs"
 else
   docker run "${common[@]}" --network none "$IMAGE" sh -euc "$prelude

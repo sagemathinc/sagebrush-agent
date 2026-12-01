@@ -153,6 +153,8 @@ test("st ops are held to their sender: a client may not send open_ok, a server m
   assert.equal(decodeSt(st({ op: "close", stream: 1, reason: "superseded" }), "server").reason, "superseded"); // (a newer kernel page)
   assert.throws(() => encodeBody("st", { op: "close", stream: 1, reason: "gone" }), { code: "bad_form" });
   assert.throws(() => decodeSt(st({ op: "close", stream: 1, reason: "superseded" }), "client"), { code: "bad_form" });
+  assert.throws(() => decodeSt(st({ op: "close", stream: 1, reason: "engine-off" }), "client"), { code: "bad_form" });
+  assert.equal(decodeSt(st({ op: "close", stream: 1, reason: "engine-off" }), "server").reason, "engine-off");
   assert.throws(() => encodeBody("st", { op: "window", stream: 1, credit: 0 }), { code: "bad_form" });
   assert.throws(() => encodeBody("st", { op: "window", stream: 1, credit: 2 ** 32 }), { code: "bad_form" });
   assert.throws(() => decodeSt(st({ op: "open", stream: 1, type: "chat", meta: { x: "y".repeat(5000) } }), "client"), { code: "limit" });
@@ -306,19 +308,22 @@ test("the accept hook decides before any data: refused forbidden, or accepted la
   let ran = 0;
   w.server.handle("files", async () => { ran++; }, { accept: (meta) => meta.agent === "mine" });
   w.server.handle("kernel", async () => { ran++; }, { accept: () => "no-engine-right" });
-  w.server.handle("terminal", async () => { ran++; }, { accept: () => "limit" }); // (not the hook's to give: forbidden)
+  w.server.handle("terminal", async () => { ran++; }, { accept: () => "limit" }); // (a handler's own limit, before open_ok)
+  w.server.handle("fleet", async () => { ran++; }, { accept: () => "unknown-type" }); // (not the hook's to give: forbidden)
   w.server.handle("chat", async () => { ran++; }, { accept: async (meta) => meta.ok === true });
   const no = w.client.open("files", { agent: "other" }).catch((e) => e);
   const no2 = w.client.open("chat", { ok: false }).catch((e) => e);
   const yes = w.client.open("chat", { ok: true });
   const k = w.client.open("kernel", {}).catch((e) => e);
   const t = w.client.open("terminal", {}).catch((e) => e);
+  const f = w.client.open("fleet", {}).catch((e) => e);
   await w.run();
   assert.equal((await no).code, "forbidden");
   assert.equal((await no2).code, "forbidden");
   assert.equal((await yes).type, "chat");
   assert.equal((await k).code, "no-engine-right");
-  assert.equal((await t).code, "forbidden");
+  assert.equal((await t).code, "limit");
+  assert.equal((await f).code, "forbidden");
   assert.equal(ran, 1);
 });
 

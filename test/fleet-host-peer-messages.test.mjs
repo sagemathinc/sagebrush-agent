@@ -8,12 +8,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
-import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, enc, canonText, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs";
+import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, enc, canonText, FleetError, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs";
 import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore } from "../lib/fleet/channel/accept.mjs";
 import { x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { dialPeer, startListener } from "../lib/fleet/host/listener.mjs";
-import { CHUNK, DeliveryLedger, FRAMES_PER_MIN, FRAME_MAX, checkFrame, frameReader, peerMessages, writeFrame } from "../lib/fleet/host/peer-messages.mjs";
+import { BACKLOG_MAX, CHUNK, DeliveryLedger, PeerGrants, FRAMES_PER_MIN, FRAME_MAX, checkFrame, frameReader, peerMessages, writeFrame } from "../lib/fleet/host/peer-messages.mjs";
 import { BODY_MAX } from "../lib/fleet/host/user-turns.mjs";
 
 const AUD = "https://dev.sagebrush.space";
@@ -34,8 +34,9 @@ async function fleetOf() {
   const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
   const chain = (await apply(null, seal("sb.device-chain.v1", sN, { fleet, aud: AUD, seq: 0, prev: "", op: "genesis", at_ms: 1, auth_time_ms: 1,
     device: { id: nId, alg: "ed25519", key: b64(N.raw), name: "mac", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(rec.raw) } }, N), ctx)).state;
-  const mkHost = async () => {
-    const host = newId(), H = key(), encKey = x25519Generate();
+  /** A host (a new id, or another certificate for `host`: its own sign and X25519 keys). */
+  const mkHost = async (host = newId()) => {
+    const H = key(), encKey = x25519Generate();
     const fp = await hostFingerprint(host, H.raw, encKey.raw);
     const bytes = seal("sb.host-cert.v1", sN, { fleet, aud: AUD, chain_seq: 0, host, sign_key: b64(H.raw), enc_key: b64(encKey.raw), fingerprint: b64(fp), name: "box", at_ms: 1 }, N);
     return { host, H, encKey, bytes, cert: await verifyHostCert(bytes, { aud: AUD, fleet, chain }) };
@@ -69,39 +70,45 @@ async function pair(t, { aGen = 1 } = {}) {
   const audits = [];
   let chainState = F.chain;
   const syncs = [];
-  const PM = peerMessages({ self: { host: B.host, aud: AUD, fleet: F.fleet }, stateDir, chain: () => chainState, ownGrant: () => ({ gen: gB.body.gen, body: gB.body }),
+  // (B's revocation check, as the listener's peerLive: a certificate hash in `revoked` fails; `gate.wait`, when set, stalls it)
+  const revoked = new Set(), gate = { wait: null };
+  const peerLive = async (c) => { if (gate.wait) await gate.wait; if (revoked.has(c.hash)) throw new FleetError("host_revoked", "revoked"); };
+  const PM = peerMessages({ self: { host: B.host, aud: AUD, fleet: F.fleet }, stateDir, chain: () => chainState, peerLive, ownGrant: () => ({ gen: gB.body.gen, body: gB.body }),
     ownGrantBytes: () => gB.bytes, active: (a) => active.has(a), marks: { isDelivered: () => false }, syncChain: () => syncs.push(1), audit: (l) => audits.push(l) });
   const ldir = mkdtempSync(join(tmpdir(), "fleet-peermsg-l-"));
   const lock = await lockDir(ldir);
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: B.host, aud: AUD, fleet: F.fleet }, encKey: B.encKey, cert: B.cert, chain: () => F.chain,
     store: openChannelStore(ldir, lock), live: () => {}, peerLive: () => {}, onSession: (s) => PM.handler(s), intervalMs: 3_600_000 });
   t.after(async () => { await L.close(); await lock.release(); rmSync(ldir, { recursive: true, force: true }); });
-  const sa = await dialPeer({ self: { host: A.host, aud: AUD, fleet: F.fleet }, encKey: A.encKey, certBytes: A.bytes, target: { certBytes: B.bytes, url: `ws://127.0.0.1:${L.addresses()[0].port}` }, chain: F.chain, peerLive: () => {} });
-  const got = [];
-  const reader = frameReader();
-  sa.deliver((ct) => { const f = reader.push(sa.cipher.receive.decrypt(AD, ct)); if (f) got.push(f); });
-  const hs = { kind: "host", id: A.host, alg: "ed25519", key: A.H.key };
-  const msg = (extra = {}, { channel = sa.hash } = {}) => {
-    const now = Date.now();
-    const body = { fleet: F.fleet, aud: AUD, from_host: A.host, from_agent: aAgent, to_host: B.host, to_agent: bAgent, id: newId(), at_ms: now - 1000, not_after_ms: now + 600_000,
-      channel, chain_seq: F.chain.seq, head_hash: F.chain.hashes[F.chain.seq], grant_gen: gA.body.gen, grant_digest: null, text: "the lattice run finished", ...extra };
-    return body;
+  const url = `ws://127.0.0.1:${L.addresses()[0].port}`;
+  /** A session dialed to B as host certificate h (A's, or another of A's), signing as h, and its helpers. */
+  const connect = async (h, g0) => {
+    const sa = await dialPeer({ self: { host: h.host, aud: AUD, fleet: F.fleet }, encKey: h.encKey, certBytes: h.bytes, target: { certBytes: B.bytes, url }, chain: F.chain, peerLive: () => {} });
+    const got = [];
+    const reader = frameReader();
+    sa.deliver((ct) => { const f = reader.push(sa.cipher.receive.decrypt(AD, ct)); if (f) got.push(f); });
+    const hs = { kind: "host", id: h.host, alg: "ed25519", key: h.H.key };
+    const msg = (extra = {}, { channel = sa.hash } = {}) => {
+      const now = Date.now();
+      return { fleet: F.fleet, aud: AUD, from_host: h.host, from_agent: aAgent, to_host: B.host, to_agent: bAgent, id: newId(), at_ms: now - 1000, not_after_ms: now + 600_000,
+        channel, chain_seq: F.chain.seq, head_hash: F.chain.hashes[F.chain.seq], grant_gen: g0.body.gen, grant_digest: null, text: "the lattice run finished", ...extra };
+    };
+    // (grant_digest: the SHA-256 of the grant's signed bytes, as B's PeerGrants records it from the same bytes)
+    const sealMsg = async (body) => seal("sb.host-message.v1", hs, body, h.H);
+    const receipts = () => got.filter((f) => f.op === "receipt");
+    const sendMsg = async (body) => {
+      const before = receipts().length;
+      writeFrame(sa, { v: 1, op: "msg", id: body.id, env: b64(await sealMsg(body)) });
+      assert.ok(await until(() => receipts().length > before), "a receipt arrives");
+      return receipts().at(-1);
+    };
+    const sendGrant = async (g = g0) => { writeFrame(sa, { v: 1, op: "grant", grant: b64(g.bytes) }); await until(() => PM.grants.held(h.host, h.cert.hash)?.gen === g.body.gen, 2000); };
+    return { sa, got, msg, sendMsg, sendGrant, digestOf: () => PM.grants.held(h.host, h.cert.hash)?.digest ?? null };
   };
-  const sealMsg = async (body) => {
-    // (grant_digest: the SHA-256 of A's grant's signed bytes, as B's PeerGrants records it from the same bytes)
-    return seal("sb.host-message.v1", hs, body, A.H);
-  };
-  const receipts = () => got.filter((f) => f.op === "receipt");
-  const sendMsg = async (body) => {
-    const before = receipts().length;
-    writeFrame(sa, { v: 1, op: "msg", id: body.id, env: b64(await sealMsg(body)) });
-    assert.ok(await until(() => receipts().length > before), "a receipt arrives");
-    return receipts().at(-1);
-  };
-  const sendGrant = async (g = gA) => { writeFrame(sa, { v: 1, op: "grant", grant: b64(g.bytes) }); await until(() => PM.grants.held(A.host)?.gen === g.body.gen, 2000); };
   const inbox = (agent = bAgent) => { const d = join(stateDir, "inbox", agent); return existsSync(d) ? readdirSync(d).filter((x) => x.endsWith(".json")).map((x) => JSON.parse(readFileSync(join(d, x), "utf8"))) : []; };
-  return { F, A, B, PM, sa, got, msg, sendMsg, sendGrant, inbox, gA, gB, aAgent, bAgent, bOther, bQuiet, active, audits, stateDir, setChain: (c) => { chainState = c; }, syncs,
-    digestOf: () => PM.grants.held(A.host)?.digest ?? null };
+  const cA = await connect(A, gA);
+  return { F, A, B, PM, ...cA, connect, tag, inbox, gA, gB, aAgent, bAgent, bOther, bQuiet, active, audits, stateDir, setChain: (c) => { chainState = c; }, syncs, revoked, gate,
+    held: () => PM.grants.held(A.host, A.cert.hash) };
 }
 
 test("a message from an agent on another host is delivered into the recipient's inbox exactly once: delivered receipt, from <agent>@<host>, thread per sender; a resend of the same id answers delivered again and writes nothing; the audit holds no text", async (t) => {
@@ -135,16 +142,78 @@ test("the sender's grant: not held yet -> retry grant_first (then, after the gra
   assert.deepEqual([old.status, old.reason], ["refused", "stale_generation"]);
   const ahead = await P.sendMsg(P.msg({ grant_gen: 3, grant_digest: P.digestOf() }));
   assert.deepEqual([ahead.status, ahead.reason], ["retry", "grant_first"], "a newer generation than held: send it first");
-  const held = P.PM.grants.held(P.A.host);
+  const held = P.held();
   // (an older grant frame never rolls the held one back)
   const older = P.F.grant(P.A, [{ agent: P.aAgent, broker: ["messages"], tags: [newId()] }], { gen: 1 });
   writeFrame(P.sa, { v: 1, op: "grant", grant: b64(older.bytes) });
   assert.ok(await until(() => P.audits.filter((a) => a.peer_grant?.refused === "stale_generation").length >= 1));
-  assert.equal(P.PM.grants.held(P.A.host).gen, 2, "still the newer one");
+  assert.equal(P.held().gen, 2, "still the newer one");
   const same = P.F.grant(P.A, [{ agent: P.aAgent, broker: ["messages"], tags: [newId()] }], { gen: 2 });
   writeFrame(P.sa, { v: 1, op: "grant", grant: b64(same.bytes) });
   assert.ok(await until(() => P.audits.filter((a) => a.peer_grant?.refused === "stale_generation").length >= 2));
-  assert.equal(P.PM.grants.held(P.A.host).digest, held.digest, "the held grant is unchanged");
+  assert.equal(P.held().digest, held.digest, "the held grant is unchanged");
+});
+
+test("a held grant binds the certificate it names: a session under another certificate of the same host can't use it (not delivered), and that certificate's own grant is held beside it at any generation; the converse holds too", async (t) => {
+  const P = await pair(t);
+  await P.sendGrant();
+  const A2 = await P.F.mkHost(P.A.host); // (the same host id, its own sign and X25519 keys)
+  assert.notEqual(A2.cert.hash, P.A.cert.hash);
+  const g2 = P.F.grant(A2, [{ agent: P.aAgent, broker: ["messages"], tags: [P.tag] }], { gen: 1 });
+  const C2 = await P.connect(A2, g2);
+  // (under C2, claiming C1's grant: generation and digest)
+  const stolen = await C2.sendMsg(C2.msg({ grant_gen: P.gA.body.gen, grant_digest: P.digestOf() }));
+  assert.notEqual(stolen.status, "delivered", "C1's grant isn't C2's");
+  assert.equal(P.inbox().length, 0);
+  // (C2's own grant, at the same generation as C1's: held beside it, not refused by C1's)
+  await C2.sendGrant();
+  assert.equal(P.PM.grants.held(A2.host, A2.cert.hash)?.gen, 1, "C2's grant is held");
+  assert.notEqual(C2.digestOf(), P.digestOf());
+  assert.equal((await C2.sendMsg(C2.msg({ grant_digest: C2.digestOf() }))).status, "delivered", "C2 with its own grant");
+  // (the converse: C2's newer grant held, C1's session claims it)
+  const g2b = P.F.grant(A2, [{ agent: P.aAgent, broker: ["messages"], tags: [P.tag] }], { gen: 2 });
+  await C2.sendGrant(g2b);
+  assert.equal(P.PM.grants.held(A2.host, A2.cert.hash).gen, 2);
+  const back = await P.sendMsg(P.msg({ grant_gen: 2, grant_digest: C2.digestOf() }));
+  assert.notEqual(back.status, "delivered", "C2's grant isn't C1's");
+  const back1 = await P.sendMsg(P.msg({ grant_gen: 1, grant_digest: b64(new Uint8Array(32).fill(9)) }));
+  assert.notEqual(back1.status, "delivered");
+  assert.equal(P.held().gen, 1, "C1's own grant is unchanged");
+  assert.equal(P.inbox().length, 1, "only C2's own message was delivered");
+  // (on disk: a grant file under another certificate's name is never taken as that certificate's)
+  const gdir = join(P.stateDir, "peer", "grants");
+  writeFileSync(join(gdir, `${P.A.host}.${A2.cert.hash}.json`), readFileSync(join(gdir, `${P.A.host}.${P.A.cert.hash}.json`)));
+  assert.equal(new PeerGrants(gdir).held(P.A.host, A2.cert.hash), null);
+  assert.equal(new PeerGrants(gdir).held(P.A.host, P.A.cert.hash).gen, 1);
+});
+
+test("a peer revoked in this host's chain is refused at once, before the session's next recheck: its next message is refused host_revoked (final) and writes nothing, and its grant frames are refused too", async (t) => {
+  const P = await pair(t);
+  await P.sendGrant();
+  assert.equal((await P.sendMsg(P.msg({ grant_digest: P.digestOf() }))).status, "delivered");
+  P.revoked.add(P.A.cert.hash);
+  const r = await P.sendMsg(P.msg({ grant_digest: P.digestOf() }));
+  assert.deepEqual([r.status, r.reason], ["refused", "host_revoked"]);
+  assert.equal(P.inbox().length, 1, "nothing more written");
+  writeFrame(P.sa, { v: 1, op: "grant", grant: b64(P.F.grant(P.A, [{ agent: P.aAgent, broker: ["messages"], tags: [P.tag] }], { gen: 2 }).bytes) });
+  assert.ok(await until(() => P.audits.some((a) => a.peer_session?.refused === "host_revoked" && a.peer_session.op === "grant")));
+  assert.equal(P.held().gen, 1, "the grant frame changed nothing");
+  assert.throws(() => peerMessages({ self: { host: P.B.host, aud: AUD, fleet: P.F.fleet }, stateDir: P.stateDir }), (e) => e.code === "bad_form", "the revocation check is required");
+});
+
+test("frames received and not yet handled are bounded: with the checks stalled, BACKLOG_MAX frames wait, and one more closes the session (1008)", async (t) => {
+  const P = await pair(t);
+  assert.ok(await until(() => P.got.some((f) => f.op === "grant")));
+  let release;
+  P.gate.wait = new Promise((r) => { release = r; });
+  t.after(() => release());
+  const rcpt = () => ({ v: 1, op: "receipt", id: newId(), status: "delivered" });
+  for (let i = 0; i < BACKLOG_MAX; i++) writeFrame(P.sa, rcpt());
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(P.sa.closed, false, "BACKLOG_MAX waiting: still open");
+  writeFrame(P.sa, rcpt());
+  assert.ok(await until(() => P.sa.closed), "one more: closed");
+  assert.ok(P.audits.some((a) => a.peer_session?.closed === "limit"));
 });
 
 test("checkAgentMessage's refusals reach the sender as final receipts: no messages right on the recipient, no shared tag, the recipient inactive, a message bound to another channel, a frame id that isn't the envelope's; text over the inbox's BODY_MAX is refused limit", async (t) => {
@@ -211,8 +280,10 @@ test("the frame layer: a grant larger than one Noise message is split and reasse
   // (live: more than FRAMES_PER_MIN frames in a minute closes the session)
   const Q = await pair(t);
   const rcpt = { v: 1, op: "receipt", id: newId(), status: "delivered" };
-  for (let i = 0; i <= FRAMES_PER_MIN && !Q.sa.closed; i++) writeFrame(Q.sa, rcpt);
+  // (in batches under BACKLOG_MAX, each handled before the next: the rate bound, not the backlog's, closes it)
+  for (let i = 0; i <= FRAMES_PER_MIN && !Q.sa.closed; i++) { writeFrame(Q.sa, rcpt); if (i % 8 === 7) await new Promise((r) => setTimeout(r, 15)); }
   assert.ok(await until(() => Q.sa.closed), "closed past FRAMES_PER_MIN");
+  assert.ok(Q.audits.some((a) => a.peer_session?.closed === "rate"), "by the rate bound");
 });
 
 test("the delivery ledger finishes what a crash left: a pending entry whose file never landed is written at its seq; one whose file landed, or was refused, or that the turn marks delivered, isn't written again; entries whose message expired are compacted away; a seq another writer holds is skipped", async () => {

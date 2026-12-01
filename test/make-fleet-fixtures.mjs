@@ -697,7 +697,18 @@ export async function build() {
   const HM = buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, honest, id });
   // ---- 13. the Worker's freshness receipt (sb.fleet-head.v1, the freshness rule) against the honest chain's service keys, and
   // the host's freshness timer as event sequences on a monotonic clock
-  const FH = buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed });
+  // (two fetched chains past the honest head, for the second phase of an ahead receipt: two policy entries, or a
+  // service-key rotation to S3 and a policy entry)
+  const policyOn = () => enc(next(N, nId, "policy", { policy: { require_native_for_widening: true } }));
+  restore();
+  push(policyOn()); push(policyOn());
+  const fetchedPlain = [...entries];
+  restore();
+  const S3 = keyFromSeed(seed(80));
+  push(enc(next(N, nId, "service-key", { service_key: { id: id(170), alg: "ed25519", key: b64(S3.raw) } }))); push(policyOn());
+  const fetchedRotated = [...entries];
+  restore();
+  const FH = buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed, fetchedPlain, fetchedRotated, S3 });
 
   return {
     $comment: "Shared fleet-protocol vectors (agent-autonomous-schemas.md r2.5 §9, §3.7.5, §3.8.3). Built by test/make-fleet-fixtures.mjs; every implementation must agree with every case. Mock data only: no real key, device or host.",
@@ -724,7 +735,7 @@ export async function build() {
 }
 
 // (section 13, the freshness receipts and the timer)
-function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed }) {
+function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed, fetchedPlain, fetchedRotated, S3 }) {
   const sv = (sid, k) => ({ kind: "service", id: sid, alg: "ed25519", key: k.key });
   const d = (n) => b64(new Uint8Array(32).fill(n));
   const nonce = d(41), other = d(42);
@@ -766,6 +777,15 @@ function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Se
   add("now at expires_at + 31 s", head({ issued_at_ms: NOW - 51_000, expires_at_ms: NOW - 31_000 }), "clock_skew");
   add("an arrival age of 90 s", head({ issued_at_ms: NOW - 90_000, expires_at_ms: NOW - 30_000 }), "equal");
   add("an arrival age of 91 s", head({ issued_at_ms: NOW - 91_000, expires_at_ms: NOW - 31_000 }), "clock_skew");
+  // (the same boundaries to the millisecond)
+  add("a lifetime of 60 000 ms", head({ issued_at_ms: NOW - 1000, expires_at_ms: NOW + 59_000 }), "equal");
+  add("a lifetime of 60 001 ms", head({ issued_at_ms: NOW - 1000, expires_at_ms: NOW + 59_001 }), "bad_form");
+  add("issued_at at now + 30 000 ms", head({ issued_at_ms: NOW + 30_000, expires_at_ms: NOW + 30_001 }), "equal");
+  add("issued_at at now + 30 001 ms", head({ issued_at_ms: NOW + 30_001, expires_at_ms: NOW + 30_002 }), "clock_skew");
+  add("now at expires_at + 30 000 ms", head({ issued_at_ms: NOW - 30_001, expires_at_ms: NOW - 30_000 }), "equal");
+  add("now at expires_at + 30 001 ms", head({ issued_at_ms: NOW - 30_002, expires_at_ms: NOW - 30_001 }), "clock_skew");
+  add("an arrival age of 90 000 ms", head({ issued_at_ms: NOW - 90_000, expires_at_ms: NOW - 30_000 }), "equal");
+  add("an arrival age of 90 001 ms (with a 60 s life, also 30 001 ms past expiry: the age bound follows from the others)", head({ issued_at_ms: NOW - 90_001, expires_at_ms: NOW - 30_001 }), "clock_skew");
 
   // the timer: each sequence starts from freshInit(pins) and checks { admit, live } (and fetch, pins) after each step.
   // A receipt is verifyFleetHead's result; `wall` is the wall clock, which the timer never reads.
@@ -806,17 +826,34 @@ function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Se
       step(6000, { kind: "peer-claim", claim: { ...known, chain_seq: known.chain_seq - 1, head_hash: d(58) } }, { ...RUN, fetch: false, pins: known })] },
     { name: "an ahead receipt counts only once the fetch verifies", steps: [
       step(0, { kind: "poll-sent", nonce: d(70) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(70), "ahead", higher) }, SUSPEND),
-      step(2000, { kind: "poll-ok-ahead-verified", receipt: r(d(70), "ahead", higher), pins: higher }, { ...RUN, pins: higher })] },
+      step(2000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(70), "ahead", higher), pins: higher } }, SUSPEND),
+      step(3000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(70), "ahead", higher), finalized: true, pins: higher } }, { ...RUN, pins: higher })] },
     { name: "a fetch that didn't reach the receipt's head counts for nothing", steps: [
       step(0, { kind: "poll-sent", nonce: d(71) }, SUSPEND),
-      step(1000, { kind: "poll-ok-ahead-verified", receipt: r(d(71), "ahead", { ...higher, chain_seq: higher.chain_seq + 1, head_hash: d(59) }), pins: higher }, { ...SUSPEND, pins: known })] },
+      step(1000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(71), "ahead", { ...higher, chain_seq: higher.chain_seq + 1, head_hash: d(59) }), finalized: true, pins: higher } }, { ...SUSPEND, pins: known })] },
     { name: "the deadline tracks the monotonic clock, not wall time", steps: [
       { ...step(0, { kind: "poll-sent", nonce: d(72) }, SUSPEND), wall: NOW },
       { ...step(1000, { kind: "poll-ok-equal", receipt: r(d(72)) }, RUN), wall: NOW + 1000 },
       { ...step(299_999, { kind: "poll-invalid" }, RUN), wall: NOW - 3_600_000 },
       { ...step(301_000, { kind: "poll-invalid" }, SUSPEND), wall: NOW - 3_500_000 }] },
+    { name: "a push between a poll and its receipt: the push resumes; the receipt, now below the pins, doesn't reset", steps: [
+      step(0, { kind: "poll-sent", nonce: d(75) }, SUSPEND), step(1000, { kind: "push", pins: higher }, { ...RUN, pins: higher }),
+      step(2000, { kind: "poll-ok-equal", receipt: r(d(75)) }, { ...RUN, pins: higher }), step(301_000, { kind: "poll-invalid" }, SUSPEND)] },
   ];
-  return { host, nonce, known, now_ms: NOW, cases, freshness, deadline_ms: 300_000, control_events: ["poll-ok-equal", "poll-ok-ahead-verified", "push"] };
+  // the second phase: each receipt is ahead at the honest pin (verifyFleetHead), then finalized against a fetched chain
+  // (finalizeFleetHead) and, when it is, fed to the timer as poll-ok-ahead-verified; `resumes` is the timer's answer
+  const chainHash = (entries, n) => { const x = JSON.parse(entries[n]); return sha256b64(signedBytes(x.type, x.signer, x.body)); };
+  const top = fetchedPlain.length - 1;
+  const fin = [];
+  const addFin = (name, bytes, fetched, expect, resumes) => fin.push({ name, bytes, fetched, expect, resumes });
+  addFin("the same key still in force at the claimed seq: finalized, and it resumes", head({ chain_seq: top, head_hash: chainHash(fetchedPlain, top) }), "plain", "ok", true);
+  addFin("a seq inside the fetched chain, below its head: finalized, and it resumes", head({ chain_seq: top - 1, head_hash: chainHash(fetchedPlain, top - 1) }), "plain", "ok", true);
+  addFin("an old key, replaced before the claimed seq on the fetched chain: refused, and it doesn't resume", head({ chain_seq: top, head_hash: chainHash(fetchedRotated, top) }), "rotated", "bad_signature", false);
+  addFin("the new key at the claimed seq: finalized, and it resumes", head({ chain_seq: top, head_hash: chainHash(fetchedRotated, top) }, S3, sv(id(170), S3)), "rotated", "ok", true);
+  addFin("a head the fetched chain doesn't have at that seq: refused", head({ chain_seq: top, head_hash: d(73) }), "plain", "chain_fork", false);
+  addFin("a seq past the fetched head: refused", head({ chain_seq: top + 1, head_hash: d(74) }), "plain", "device_unknown", false);
+  const finalize = { chains: { plain: fetchedPlain, rotated: fetchedRotated }, cases: fin };
+  return { host, nonce, known, now_ms: NOW, cases, freshness, finalize, deadline_ms: 300_000, control_events: ["poll-ok-equal", "poll-ok-ahead-verified", "push"] };
 }
 
 // (section 12, the host messages)
@@ -884,6 +921,7 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
   add("a recipient not in this host's grant", msg({ to_agent: id(158) }), "not_granted");
   add("the sender's grant expired", m0, "grant_expired", { sender: "sender_expired" });
   add("a sender grant of another host", m0, "not_granted", { sender: "sender_other_host" });
+  add("the same id delivered before from another host: not a replay (seen is keyed by the sending host)", m0, "deliver", { seen: [id(154)], seen_host: id(159) });
   return { host: to, channel, grants, cases };
 }
 
@@ -1018,6 +1056,13 @@ async function buildHostCandidates({ fleet, host, H, H2, N, nId, signer, certHas
   add("another audience", signed(await list([tunnel], null, { aud: "https://sagebrush.space" })), "bad_audience");
   add("an extra field", signed({ ...(await list([tunnel])), host_gen: 1 }), "bad_form");
   add("rev 0", signed(await list([tunnel], null, { rev: 0 })), "bad_form");
+  add("a sealed host url on a private address (wss://10.1.2.3:8443): a host literal is kind private", await inP1({ audience: "host", kind: "url", addr: "wss://10.1.2.3:8443", proto: "wss+noise" }), "bad_form");
+  // (an address class in the wrong kind: a browser url may carry a private address, a tunnel never)
+  add("a tunnel on a private address (wss://10.1.2.3)", signed(await one({ ...tunnel, addr: "wss://10.1.2.3" })), "bad_form");
+  add("a tailnet on a public address", await inP1({ ...hostList[4], addr: "tcp://8.8.8.8:7780" }), "bad_form");
+  add("a private candidate on a DNS name", await inP1({ ...hostList[0], addr: "ws://box.example.org:7780" }), "bad_form");
+  add("a private candidate on fc00::/8 (RFC 4193 is the whole /7)", await inP1({ ...hostList[0], addr: "ws://[fc00::5]:7780" }), "ok", {}, { host: ["ws://[fc00::5]:7780"] });
+  add("a sealed host url on a CGNAT address", await inP1({ audience: "host", kind: "url", addr: "tcp://100.100.100.100:7780", proto: "tcp+noise" }), "bad_form");
 
   // which candidates one dialer tries, from the full list as peer 1 opened it (and as a browser sees it)
   const opened = { browser: [tunnel, url], host: hostList };
@@ -1040,7 +1085,47 @@ async function buildHostCandidates({ fleet, host, H, H2, N, nId, signer, certHas
     { name: "an unknown role", list: opened, opts: { role: "relay" }, expect: "bad_form" },
     { name: "a CIDR that isn't one", list: opened, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0"] }, expect: "bad_form" },
   ];
-  return { peers, listen_port: 7780, cases, usable };
+  // the SSRF rule follows the address class, not the kind: a tailnet literal only inside the tailnet's ranges and on
+  // the fleet port; a private-class literal under any other kind only on the dialer's net and CIDRs
+  const tn = (addr) => ({ audience: "host", kind: "tailnet", addr, proto: addr.startsWith("tcp") ? "tcp+noise" : "wss+noise" });
+  usable.push(
+    { name: "tailnet literals: off the fleet port, or outside the tailnet's ranges, are skipped", list: { browser: [], host: [
+      tn("tcp://[fd00::1]:22"), tn("tcp://100.100.100.100:6379"), tn("tcp://[fd00::1]:7780"), tn("tcp://100.100.100.100:7780"), tn("tcp://[fd7a:115c:a1e0::5]:7780"), tn("wss://box.tail1234.ts.net"),
+    ] }, opts: { role: "host", net: NET_N, cidrs: ["10.0.0.0/8", "fd00::/8"] }, expect: ["tcp://100.100.100.100:7780", "tcp://[fd7a:115c:a1e0::5]:7780", "wss://box.tail1234.ts.net"] },
+    { name: "two nets sharing one CIDR: a host on N gets only N's candidate", list: { browser: [], host: [
+      { ...hostList[1], net: NET_N, addr: "ws://192.168.1.20:7780" }, { ...hostList[1], addr: "ws://192.168.1.21:7780" },
+    ] }, opts: { role: "host", net: NET_N, cidrs: ["192.168.1.0/24"] }, expect: ["ws://192.168.1.20:7780"] },
+    { name: "a private candidate on fc00::/8, inside the dialer's CIDR", list: { browser: [], host: [{ ...hostList[0], addr: "ws://[fc00::5]:7780" }] },
+      opts: { role: "host", net: NET_N, cidrs: ["fc00::/8"] }, expect: ["ws://[fc00::5]:7780"] },
+    { name: "a host url on a private address, handed in raw: held to the net and CIDRs", list: { browser: [], host: [{ audience: "host", kind: "url", addr: "wss://10.1.2.3:8443", proto: "wss+noise" }] },
+      opts: { role: "host", net: "other", cidrs: [] }, expect: [] },
+  );
+  // dialAllowed on the address a host actually connects to, after resolution (allowed: the answer)
+  const tun = (addr) => ({ audience: "host", kind: "tunnel", addr, proto: addr.startsWith("tcp") ? "tcp+noise" : "wss" });
+  const dial = [];
+  const addDial = (name, candidate, ip, allowed, opts = {}) => dial.push({ name, candidate, ip, opts, expect: "ok", allowed });
+  addDial("a tunnel name resolving to a public address", tun("wss://h1.agents.sagebrush.dev"), "151.101.1.1", true);
+  addDial("a tunnel name resolving to a public IPv6 address", tun("wss://h1.agents.sagebrush.dev"), "2606:4700::1", true);
+  addDial("a tunnel name resolving to 127.0.0.1", tun("wss://h1.agents.sagebrush.dev"), "127.0.0.1", false);
+  addDial("a name resolving to the metadata address (wss://metadata.google.internal)", tun("wss://metadata.google.internal"), "169.254.169.254", false);
+  addDial("a name resolving to 10.0.0.5 on port 22 (tcp://evil.example:22)", tun("tcp://evil.example:22"), "10.0.0.5", false, { net: NET_N, cidrs: ["10.0.0.0/8"] });
+  addDial("a name resolving to NAT64 loopback [64:ff9b::7f00:1]", tun("wss://h1.agents.sagebrush.dev"), "64:ff9b::7f00:1", false);
+  addDial("a name resolving to 6to4 loopback [2002:7f00:1::]", tun("wss://h1.agents.sagebrush.dev"), "2002:7f00:1::", false);
+  addDial("a name resolving to an IPv4-mapped address", tun("wss://h1.agents.sagebrush.dev"), "::ffff:a00:5", false);
+  addDial("a name resolving to link-local IPv6", tun("wss://h1.agents.sagebrush.dev"), "fe80::1", false);
+  addDial("a name resolving to multicast", tun("wss://h1.agents.sagebrush.dev"), "224.0.0.1", false);
+  addDial("a name resolving to the unspecified address", tun("wss://h1.agents.sagebrush.dev"), "0.0.0.0", false);
+  addDial("a tunnel name on the fleet port resolving to a private address (no net to match)", tun("wss://agents.example.org:7780"), "10.128.0.5", false, { net: NET_N, cidrs: ["10.128.0.0/20"] });
+  addDial("a tailnet name on the default port resolving into the tailnet", tn("wss://box.tail1234.ts.net"), "100.101.102.103", false);
+  addDial("a tailnet name on the fleet port resolving into the tailnet", tn("tcp://box.tail1234.ts.net:7780"), "100.101.102.103", true);
+  addDial("a tailnet name on the fleet port resolving to the tailnet's IPv6 range", tn("tcp://box.tail1234.ts.net:7780"), "fd7a:115c:a1e0::5", true);
+  addDial("a tailnet name on the fleet port resolving to other RFC 4193 space", tn("tcp://box.tail1234.ts.net:7780"), "fd00::1", false);
+  addDial("a tailnet literal tcp://[fd00::1]:22, at itself", tn("tcp://[fd00::1]:22"), "fd00::1", false);
+  addDial("a tailnet literal tcp://100.100.100.100:6379, at itself", tn("tcp://100.100.100.100:6379"), "100.100.100.100", false);
+  addDial("a literal resolved to another address than itself", tn("tcp://100.101.102.103:7780"), "100.101.102.104", false);
+  addDial("a private literal on the dialer's net and CIDR, at itself", hostList[0], "10.128.0.5", true, { net: NET_N, cidrs: ["10.128.0.0/20"] });
+  addDial("the same private literal from another net", hostList[0], "10.128.0.5", false, { net: NET_M, cidrs: ["10.128.0.0/20"] });
+  return { peers, listen_port: 7780, cases, usable, dial };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) process.stdout.write(canonText(await build(), 4 << 20) + "\n");

@@ -114,6 +114,10 @@ def _class6(b: bytes) -> str:
         return "mapped"
     if zero(0, 12):
         return "reserved"
+    if b[0] == 0x00 and b[1] == 0x64 and b[2] == 0xFF and b[3] == 0x9B and (zero(4, 12) or (b[4] == 0 and b[5] == 1)):
+        return "nat64"
+    if b[0] == 0x20 and b[1] == 0x02:
+        return "6to4"
     if (b[0] & 0xFE) == 0xFC:
         return "ula"
     if b[0] == 0xFE and (b[1] & 0xC0) == 0x80:
@@ -193,7 +197,8 @@ def _check_candidate(c, audience):
     if c["audience"] != audience:
         bad(f"a {c['audience']} candidate in the {audience} section")
     a = parse_addr(c["addr"])
-    if a["cls"] not in KIND_HOSTS[c["kind"]]:
+    hosts = ("name", "public") if audience == "host" and c["kind"] == "url" else KIND_HOSTS[c["kind"]]
+    if a["cls"] not in hosts:
         bad("a loopback address is never a signed candidate" if a["cls"] == "loopback" else f"a {a['cls']} host in a {c['kind']} candidate")
     if (c["kind"] == "private") != ("net" in c):
         bad("net exactly on a private candidate")
@@ -311,6 +316,33 @@ def _in_cidr(ip: bytes, net) -> bool:
     return True
 
 
+TAILNET = None  # (set below, once _parse_cidr exists)
+LOCAL_CLASSES = {"private", "cgnat", "ula"}
+NEVER_DIAL = {"loopback", "unspecified", "link-local", "reserved", "mapped", "nat64", "6to4"}
+
+
+def _class_of(ip: bytes) -> str:
+    return _class4(ip) if len(ip) == 4 else _class6(ip)
+
+
+def _address_allowed(c, ip, port, opts, cidrs) -> bool:
+    """The SSRF rule by address class (see addressAllowed in candidates.mjs)."""
+    cls = _class_of(ip)
+    if cls in NEVER_DIAL:
+        return False
+    if cls not in LOCAL_CLASSES:
+        return cls == "public"
+    if port != FLEET_LISTEN_PORT:
+        return False
+    if c["kind"] == "tailnet":
+        return any(_in_cidr(ip, n) for n in TAILNET)
+    return isinstance(opts.get("net"), str) and c.get("net") == opts["net"] and any(_in_cidr(ip, n) for n in cidrs)
+
+
+def _port_of(a):
+    return a["port"] if a["port"] is not None else DEFAULT_PORT.get(a["scheme"])
+
+
 def usable_candidates(lst, opts):
     """The ordered candidates one dialer may try (never reordered). opts: { role: "browser" | "host", net?, cidrs? }."""
     role = (opts or {}).get("role")
@@ -323,12 +355,32 @@ def usable_candidates(lst, opts):
     for c in lst["host"]:
         if c["audience"] != "host":
             continue
-        if c["kind"] != "private":
-            out.append(c)
-            continue
-        if not isinstance(opts.get("net"), str) or c.get("net") != opts["net"]:
-            continue
         a = parse_addr(c["addr"])
-        if a["port"] == FLEET_LISTEN_PORT and any(_in_cidr(a["ip"], n) for n in cidrs):
+        if (c["kind"] != "private") if a["ip"] is None else _address_allowed(c, a["ip"], _port_of(a), opts, cidrs):
             out.append(c)
     return out
+
+
+def dial_allowed(c, ip, opts=None) -> bool:
+    """Whether a host may connect to `ip` (the resolved address it actually connects to, 4 or 16 bytes) for candidate c.
+    The caller connects to exactly this address, with no second lookup (DNS rebinding)."""
+    opts = opts or {}
+    if not isinstance(ip, (bytes, bytearray)) or len(ip) not in (4, 16):
+        refuse("bad_form", "an address is 4 or 16 bytes")
+    a = parse_addr(c["addr"])
+    if a["ip"] is not None and bytes(a["ip"]) != bytes(ip):
+        return False
+    return _address_allowed(c, bytes(ip), _port_of(a), opts, [_parse_cidr(x) for x in opts.get("cidrs") or []])
+
+
+def parse_ip(text):
+    """An address's canonical text (dotted quad, or RFC 5952 IPv6 without brackets) to its bytes."""
+    b = None
+    if isinstance(text, str):
+        b = _ipv6_bytes(text) if ":" in text else _ipv4(text)
+    if b is None or (len(b) == 16 and _ipv6_text(b) != text):
+        refuse("bad_form", "an address in canonical text")
+    return b
+
+
+TAILNET = (_parse_cidr("100.64.0.0/10"), _parse_cidr("fd7a:115c:a1e0::/48"))

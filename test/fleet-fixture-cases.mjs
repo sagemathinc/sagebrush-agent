@@ -165,6 +165,11 @@ export async function checkFixtures(core, F) {
       const got = await result(() => { out = core.usableCandidates(c.list, c.opts); });
       check("usable_candidates", c.name, got === "ok" ? addrs(out) : got, Array.isArray(c.expect) ? c.expect.join(" ") : c.expect);
     }
+    for (const c of C.dial ?? []) {
+      let ok = null;
+      const got = await result(() => { ok = core.dialAllowed(c.candidate, core.parseIp(c.ip), c.opts); });
+      check("dial_allowed", c.name, got === "ok" ? `ok ${ok}` : got, c.expect === "ok" ? `ok ${c.allowed}` : c.expect);
+    }
     check("host_candidates", "the fleet listener's port", core.FLEET_LISTEN_PORT, C.listen_port);
   }
   // an agent's message to an agent on another host: the sending host's signature, then the receiving host's checks
@@ -179,7 +184,7 @@ export async function checkFixtures(core, F) {
         const { body } = await core.verifyHostMessage(enc(c.bytes), { ...ctx, cert: mcert, hostRevoked: () => x.revoked === true });
         out = core.checkAgentMessage(body, {
           host: x.host ?? M.host, channel: x.channel ?? M.channel, chain: mc, senderGrant: M.grants[x.sender ?? "sender"], recipientGrant: M.grants[x.recipient ?? "recipient"],
-          now: F.now_ms, seen: (id) => (x.seen ?? []).includes(id), sentInWindow: () => x.sent ?? 0, active: () => x.active ?? true,
+          now: F.now_ms, seen: (from, id) => (x.seen ?? []).includes(id) && from === (x.seen_host ?? body.from_host), sentInWindow: () => x.sent ?? 0, active: () => x.active ?? true,
         });
       });
       const shown = got !== "ok" ? got : out.deliver ? "deliver" : ["fetch", ...(out.fetch.chain ? ["chain"] : []), ...(out.fetch.grant ? ["grant"] : [])].join(" ");
@@ -212,6 +217,23 @@ export async function checkFixtures(core, F) {
         st = o.state;
       }
       check("freshness", c.name, got.join(" | "), want.join(" | "));
+    }
+    // the second phase of an ahead receipt: verified at the honest pin, finalized against a fetched chain, then the timer
+    if (FH.finalize) {
+      const fetched = {};
+      for (const [k, v] of Object.entries(FH.finalize.chains)) fetched[k] = await core.replayChain(v.map(enc), ctx);
+      const grant = { gen: FH.known.grant_gen, digest: FH.known.grant_digest };
+      for (const c of FH.finalize.cases) {
+        let st = core.freshness(core.freshInit(FH.known), { kind: "poll-sent", nonce: FH.nonce }, 0).state;
+        let token = null;
+        const first = await result(async () => {
+          const r = await core.verifyFleetHead(enc(c.bytes), { ...ctx, chain: fc, host: FH.host, nonce: FH.nonce, nonceSeen: () => false, now: FH.now_ms, known: FH.known });
+          if (r.status !== "ahead") throw new Error("not ahead at the pin");
+        });
+        const got = await result(async () => { token = await core.finalizeFleetHead(enc(c.bytes), fetched[c.fetched], { ...ctx, host: FH.host, nonce: FH.nonce, grant }); });
+        const o = core.freshness(st, token ? { kind: "poll-ok-ahead-verified", receipt: token } : { kind: "poll-invalid" }, 1000);
+        check("fleet_head_finalize", c.name, `${first} ${got} ${o.admit}`, `ok ${c.expect} ${c.resumes}`);
+      }
     }
     check("freshness", "the deadline and the control events", `${core.FRESHNESS_DEADLINE_MS} ${core.FRESHNESS_CONTROL_EVENTS.join(",")}`, `${FH.deadline_ms} ${FH.control_events.join(",")}`);
   }

@@ -14,7 +14,8 @@ test("parseAddr: the one canonical spelling, and each address class", () => {
     "ws://192.168.1.20:7780": "private", "tcp://100.64.0.1:7780": "cgnat", "ws://[fd00:12::5]:7780": "ula", "wss://8.8.8.8": "public",
     "wss://[2001:db8::1]/fleet/v1": "public", "wss://127.0.0.1": "loopback", "wss://localhost": "loopback", "wss://a.localhost": "loopback",
     "wss://[::1]": "loopback", "wss://0.0.0.0": "unspecified", "wss://[::]": "unspecified", "wss://169.254.0.1": "link-local", "wss://[fe80::1]": "link-local",
-    "wss://224.0.0.1": "reserved", "wss://[::ffff:a00:1]": "mapped", "wss://172.32.0.1": "public", "wss://100.128.0.1": "public",
+    "wss://224.0.0.1": "reserved", "wss://[::ffff:a00:1]": "mapped", "wss://[64:ff9b::7f00:1]": "nat64", "wss://[2002:7f00:1::]": "6to4",
+    "wss://[64:ff9b:1::1]": "nat64", "wss://[64:ff9b:2::1]": "public", "wss://[fc00::1]": "ula", "wss://[fe00::1]": "public", "wss://172.32.0.1": "public", "wss://100.128.0.1": "public",
   };
   for (const [a, cls] of Object.entries(ok)) assert.equal(parseAddr(a).cls, cls, a);
   assert.deepEqual({ ...parseAddr("ws://10.128.0.5:7780"), ip: null }, { scheme: "ws", host: "10.128.0.5", ip: null, cls: "private", port: FLEET_LISTEN_PORT, path: "" });
@@ -41,6 +42,8 @@ test("sealHostCandidates refuses what openHostCandidates would", async () => {
   assert.equal(await seal([tunnel], [{ ...priv, net: undefined }].map(({ net, ...c }) => c)), "bad_form");
   assert.equal(await seal([tunnel], [{ ...priv, addr: "ws://127.0.0.1:7780" }]), "bad_form");
   assert.equal(await seal([priv]), "bad_form");
+  assert.equal(await seal([tunnel], [{ audience: "host", kind: "url", addr: "wss://10.1.2.3:8443", proto: "wss+noise" }]), "bad_form");
+  assert.equal(await seal([{ ...tunnel, kind: "url", addr: "wss://10.1.2.3:8443" }]), "ok");
   assert.equal(await seal([tunnel], [tunnel]), "bad_form");
   assert.equal(await seal([tunnel], null, { not_after_ms: 1_000 + 24 * 3600_000 + 1 }), "bad_form");
   assert.equal(await codeAsync(() => sealHostCandidates(header, [tunnel], [{ to: host, encRaw: peerKey.raw, candidates: [priv] }], signer, H)), "bad_form");

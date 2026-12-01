@@ -41,7 +41,7 @@ def _entry(grant, agent):
 
 
 def check_agent_message(m, ctx):
-    """ctx: { host, channel, chain, sender_grant, recipient_grant ({ gen, digest, body }), now, seen(id),
+    """ctx: { host, channel, chain, sender_grant, recipient_grant ({ gen, digest, body }), now, seen(from_host, id),
     sent_in_window(agent), active(agent) }. The same checks, in the same order, as checkAgentMessage."""
     if m["to_host"] != ctx["host"]:
         refuse("not_granted", "a message for another host")
@@ -55,8 +55,8 @@ def check_agent_message(m, ctx):
         refuse("grant_expired", "outside the message's window")
     if len(m["text"].encode("utf-8")) > MESSAGE_TEXT_MAX:
         refuse("limit", "a message over 64 KiB")
-    if ctx["seen"](m["id"]):
-        refuse("replay", "this message id was delivered")
+    if ctx["seen"](m["from_host"], m["id"]):
+        refuse("replay", "this sending host's message id was delivered")
     chain = ctx["chain"]
     fetch_chain = fetch_grant = False
     if m["chain_seq"] > chain.seq:

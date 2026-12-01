@@ -9,8 +9,8 @@ from __future__ import annotations
 import math
 
 from .chain import service_key_at
-from .core import refuse
-from .envelope import body_validator, open_envelope
+from .core import FleetError, refuse, verify_strict
+from .envelope import body_validator, open_envelope, parse_envelope
 
 FLEET_HEAD_TYPE = "sb.fleet-head.v1"
 RECEIPT_LIFE_MS = 60_000
@@ -37,14 +37,23 @@ def verify_fleet_head(data: bytes, ctx):
     """ctx: { aud, fleet, chain, host, nonce, nonce_seen(nonce), now, known: { chain_seq, head_hash, grant_gen,
     grant_digest } }. The same checks, in the same order, as verifyFleetHead."""
     chain = ctx["chain"]
-
-    def resolve_key(signer, t, body):
-        if t != FLEET_HEAD_TYPE:
-            refuse("bad_form", "another type")
-        body_validator("fleet-head")(body)
-        return service_key_at(chain, signer, min(body["chain_seq"], chain.seq))
-
-    b = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})["body"]
+    p = parse_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"]})
+    b, signer = p.env["body"], p.env["signer"]
+    if p.env["type"] != FLEET_HEAD_TYPE:
+        refuse("bad_form", "another type")
+    body_validator("fleet-head")(b)
+    key_checked = False
+    if b["chain_seq"] <= chain.seq:
+        if not verify_strict(service_key_at(chain, signer, b["chain_seq"]), p.signed, p.sig):
+            refuse("bad_signature")
+        key_checked = True
+    else:
+        if signer["kind"] != "service":
+            refuse("bad_signature")
+        try:
+            key_checked = verify_strict(service_key_at(chain, signer, chain.seq), p.signed, p.sig)
+        except FleetError:
+            pass
     if b["host"] != ctx["host"]:
         refuse("not_granted", "a receipt for another host")
     if b["nonce"] != ctx["nonce"]:
@@ -67,8 +76,34 @@ def verify_fleet_head(data: bytes, ctx):
     if g == "lower":
         refuse("stale_generation", "a grant below this host's pin")
     ahead = {"chain": c == "higher", "grant": g == "higher"}
-    return {"status": "ahead" if ahead["chain"] or ahead["grant"] else "equal", "ahead": ahead, "nonce": b["nonce"],
+    return {"status": "ahead" if ahead["chain"] or ahead["grant"] else "equal", "ahead": ahead, "key_checked": key_checked, "nonce": b["nonce"],
             **{x: b[x] for x in PIN_KEYS}}
+
+
+def finalize_fleet_head(data: bytes, chain, ctx):
+    """The second phase of an "ahead" receipt (finalizeFleetHead): the original bytes re-opened with the service key in
+    force at the receipt's seq on the fetched chain, and its heads required to be the fetched ones. ctx: { aud, fleet,
+    host, nonce, grant: { gen, digest } | None }."""
+    def resolve_key(signer, t, body):
+        if t != FLEET_HEAD_TYPE:
+            refuse("bad_form", "another type")
+        body_validator("fleet-head")(body)
+        return service_key_at(chain, signer, body["chain_seq"])
+
+    b = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})["body"]
+    if b["host"] != ctx["host"]:
+        refuse("not_granted", "a receipt for another host")
+    if b["nonce"] != ctx["nonce"]:
+        refuse("replay", "not the nonce this host sent")
+    if b["chain_seq"] > chain.seq:
+        refuse("device_unknown", "past the fetched head")
+    if chain.hashes[b["chain_seq"]] != b["head_hash"]:
+        refuse("chain_fork", "not the fetched chain's head at that seq")
+    g = ctx.get("grant") or {"gen": None, "digest": None}
+    if b["grant_gen"] != g["gen"] or b["grant_digest"] != g["digest"]:
+        refuse("stale_generation", "not the fetched grant")
+    return {"status": "ahead", "finalized": True, "nonce": b["nonce"], **{x: b[x] for x in PIN_KEYS},
+            "pins": {"chain_seq": chain.seq, "head_hash": chain.head, "grant_gen": g["gen"], "grant_digest": g["digest"]}}
 
 
 def _pins(p):
@@ -118,8 +153,9 @@ def freshness(state, event, mono):
             ok = True
     elif kind == "poll-ok-ahead-verified":
         r = event.get("receipt")
-        if pending_receipt(r) and r["status"] == "ahead" and _forward(_compare(s["pins"], event["pins"])) and _not_lower(_compare(r, event["pins"])):
-            s["pins"] = _pins(event["pins"])
+        if pending_receipt(r) and r["status"] == "ahead" and r.get("finalized") is True and r.get("pins") \
+                and _forward(_compare(s["pins"], r["pins"])) and _not_lower(_compare(r, r["pins"])):
+            s["pins"] = _pins(r["pins"])
             ok = True
     elif kind == "poll-invalid":
         pass

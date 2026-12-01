@@ -18,14 +18,14 @@ from sagebrush_fleet import (  # noqa: E402
     parse_canonical, replay, service_key_at, lease_key_at, verify_lease_request, verify_execution_lease, verify_fence_ack, unb64, verify_approval, verify_grant, verify_grant_ack, verify_host_cert, verify_host_op,
     verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host, open_host_candidates, usable_candidates,
 )
-from sagebrush_fleet.candidates import FLEET_LISTEN_PORT  # noqa: E402
+from sagebrush_fleet.candidates import FLEET_LISTEN_PORT, dial_allowed, parse_ip  # noqa: E402
 from sagebrush_fleet.host_message import check_agent_message, verify_host_message  # noqa: E402
-from sagebrush_fleet.fleet_head import FRESHNESS_CONTROL_EVENTS, FRESHNESS_DEADLINE_MS, fresh_init, freshness, verify_fleet_head  # noqa: E402
+from sagebrush_fleet.fleet_head import FRESHNESS_CONTROL_EVENTS, FRESHNESS_DEADLINE_MS, finalize_fleet_head, fresh_init, freshness, verify_fleet_head  # noqa: E402
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 465, "hpke": 34}
+COUNTS = {"fleet": 513, "hpke": 34}
 
 
 def load(name):
@@ -249,6 +249,13 @@ class FleetFixtures(Cases):
 
         self.each("usable_candidates", ((c["name"], usable(c), " ".join(c["expect"]) if isinstance(c["expect"], list) else c["expect"]) for c in C["usable"]))
 
+        def dial(c):
+            out = {}
+            got = result(lambda: out.setdefault("a", dial_allowed(c["candidate"], parse_ip(c["ip"]), c["opts"])))
+            return f"ok {'true' if out['a'] else 'false'}" if got == "ok" else got
+
+        self.each("dial_allowed", ((c["name"], dial(c), f"ok {'true' if c['allowed'] else 'false'}" if c["expect"] == "ok" else c["expect"]) for c in C["dial"]))
+
     def test_host_messages(self):
         M = self.F["host_messages"]
         chain = replay([enc(x) for x in M["chain"]], self.ctx)
@@ -262,7 +269,7 @@ class FleetFixtures(Cases):
                 out["r"] = check_agent_message(body, {
                     "host": x.get("host", M["host"]), "channel": x.get("channel", M["channel"]), "chain": chain,
                     "sender_grant": M["grants"][x.get("sender", "sender")], "recipient_grant": M["grants"][x.get("recipient", "recipient")],
-                    "now": self.F["now_ms"], "seen": lambda i: i in x.get("seen", []), "sent_in_window": lambda _: x.get("sent", 0),
+                    "now": self.F["now_ms"], "seen": lambda frm, i: i in x.get("seen", []) and frm == x.get("seen_host", body["from_host"]), "sent_in_window": lambda _: x.get("sent", 0),
                     "active": lambda _: x.get("active", True),
                 })
             got = result(go)
@@ -316,13 +323,29 @@ class FleetFixtures(Cases):
             return " | ".join(got), " | ".join(exp)
 
         rows = [(c["name"], *sequence(c)) for c in FH["freshness"]]
+        fetched = {k: replay([enc(x) for x in v], self.ctx) for k, v in FH["finalize"]["chains"].items()}
+        grant = {"gen": FH["known"]["grant_gen"], "digest": FH["known"]["grant_digest"]}
+        for c in FH["finalize"]["cases"]:
+            st = freshness(fresh_init(FH["known"]), {"kind": "poll-sent", "nonce": FH["nonce"]}, 0)["state"]
+            out = {}
+
+            def first(c=c):
+                r = verify_fleet_head(enc(c["bytes"]), {**self.ctx, "chain": chain, "host": FH["host"], "nonce": FH["nonce"], "nonce_seen": lambda _: False,
+                                                        "now": FH["now_ms"], "known": FH["known"]})
+                if r["status"] != "ahead":
+                    raise AssertionError("not ahead at the pin")
+            one = result(first)
+            got = result(lambda c=c: out.setdefault("t", finalize_fleet_head(enc(c["bytes"]), fetched[c["fetched"]], {**self.ctx, "host": FH["host"], "nonce": FH["nonce"], "grant": grant})))
+            t = out.get("t")
+            o = freshness(st, {"kind": "poll-ok-ahead-verified", "receipt": t} if t else {"kind": "poll-invalid"}, 1000)
+            rows.append(("finalize: " + c["name"], f"{one} {got} {js(o['admit'])}", f"ok {c['expect']} {js(c['resumes'])}"))
         rows.append(("the deadline and the control events", f"{FRESHNESS_DEADLINE_MS} {','.join(FRESHNESS_CONTROL_EVENTS)}", f"{FH['deadline_ms']} {','.join(FH['control_events'])}"))
         self.each("freshness", rows)
 
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts", "host_candidates", "usable_candidates", "host_messages", "fleet_heads", "freshness"]
+                  "transfer_receipts", "transfer_hosts", "host_candidates", "usable_candidates", "dial_allowed", "host_messages", "fleet_heads", "freshness"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

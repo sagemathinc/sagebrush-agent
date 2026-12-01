@@ -186,6 +186,35 @@ export async function checkFixtures(core, F) {
       check("host_messages", c.name, shown, c.expect === "ok" ? c.outcome : c.expect);
     }
   }
+  // the Worker's freshness receipt, then the host's freshness timer (each sequence one row: every step's outputs)
+  const FH = F.fleet_heads;
+  if (FH) {
+    const fc = await core.replayChain(FH.chain.map(enc), ctx);
+    for (const c of FH.cases) {
+      const x = c.ctx;
+      let out = null;
+      const got = await result(async () => {
+        out = await core.verifyFleetHead(enc(c.bytes), {
+          ...ctx, chain: fc, host: FH.host, nonce: x.nonce ?? FH.nonce, nonceSeen: (n) => (x.seen ?? []).includes(n), now: FH.now_ms, known: x.known ?? FH.known,
+        });
+      });
+      check("fleet_heads", c.name, got === "ok" ? out.status : got, c.expect === "ok" ? c.status : c.expect);
+    }
+    const shownStep = (o, e) => [o.admit, o.live, ...("fetch" in e ? [o.fetch] : []), ...("pins" in e ? [core.canonText(o.state.pins)] : [])].join(" ");
+    const wantStep = (e) => [e.admit, e.live, ...("fetch" in e ? [e.fetch] : []), ...("pins" in e ? [core.canonText(e.pins)] : [])].join(" ");
+    for (const c of FH.freshness) {
+      let st = core.freshInit(FH.known);
+      const got = [], want = [];
+      for (const s of c.steps) {
+        const o = core.freshness(st, s.event, s.mono);
+        got.push(shownStep(o, s.expect));
+        want.push(wantStep(s.expect));
+        st = o.state;
+      }
+      check("freshness", c.name, got.join(" | "), want.join(" | "));
+    }
+    check("freshness", "the deadline and the control events", `${core.FRESHNESS_DEADLINE_MS} ${core.FRESHNESS_CONTROL_EVENTS.join(",")}`, `${FH.deadline_ms} ${FH.control_events.join(",")}`);
+  }
   return { bad, n };
 }
 

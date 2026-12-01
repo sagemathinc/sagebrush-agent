@@ -11,6 +11,7 @@ from .chain import device_key, lease_key_at, replay, require_tier, service_key_a
 from .chain import apply as apply_chain_entry
 from .core import FleetError, b64, canon_text, is_id, key_id, parse_canonical, unb64, verify_strict
 from .envelope import open_envelope
+from .fleet_head import fresh_init, freshness, verify_fleet_head
 from .hpke import derive_key_pair
 from .host_message import check_agent_message, verify_host_message
 from .sealed import open_cap, verify_package
@@ -25,5 +26,5 @@ __all__ = [
     "check_transfer_for_host", "verify_agent_transfer", "verify_transfer_receipt", "verify_lease_request", "verify_execution_lease", "verify_fence_ack",
     "verify_approval", "verify_grant", "verify_grant_ack", "verify_host_cert", "verify_host_op", "verify_package",
     "verify_revocation", "verify_strict", "open_host_candidates", "parse_addr", "usable_candidates",
-    "check_agent_message", "verify_host_message",
+    "check_agent_message", "verify_host_message", "fresh_init", "freshness", "verify_fleet_head",
 ]

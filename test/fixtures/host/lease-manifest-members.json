@@ -43,6 +43,7 @@
   "lib/fleet/core/crypto.mjs",
   "lib/fleet/core/ed25519.mjs",
   "lib/fleet/core/envelope.mjs",
+  "lib/fleet/core/fleet-head.mjs",
   "lib/fleet/core/host-message.mjs",
   "lib/fleet/core/hpke.mjs",
   "lib/fleet/core/lease-service.mjs",

@@ -695,6 +695,9 @@ export async function build() {
   // ---- 12. an agent's message to an agent on another host (sb.host-message.v1, fleet reachability r2 §3): signed by
   // the objects' host under its certificate, checked by the receiving host (to_host) under the grants it holds
   const HM = buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, honest, id });
+  // ---- 13. the Worker's freshness receipt (sb.fleet-head.v1, the freshness rule) against the honest chain's service keys, and
+  // the host's freshness timer as event sequences on a monotonic clock
+  const FH = buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed });
 
   return {
     $comment: "Shared fleet-protocol vectors (agent-autonomous-schemas.md r2.5 §9, §3.7.5, §3.8.3). Built by test/make-fleet-fixtures.mjs; every implementation must agree with every case. Mock data only: no real key, device or host.",
@@ -716,7 +719,104 @@ export async function build() {
     broker_rights: ["codex-access-token", "messages", "memory", "workspace", "browser"],
     host_candidates: { chain: honest, host_cert: cert, ...HC },
     host_messages: { chain: honest, host_cert: cert, ...HM },
+    fleet_heads: { chain: honest, ...FH },
   };
+}
+
+// (section 13, the freshness receipts and the timer)
+function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed }) {
+  const sv = (sid, k) => ({ kind: "service", id: sid, alg: "ed25519", key: k.key });
+  const d = (n) => b64(new Uint8Array(32).fill(n));
+  const nonce = d(41), other = d(42);
+  const known = { chain_seq: headAt.seq, head_hash: headAt.hash, grant_gen: 3, grant_digest: d(43) };
+  const body = (extra = {}) => ({ fleet, aud: AUD, host, nonce, ...known, issued_at_ms: NOW - 1000, expires_at_ms: NOW + 29_000, ...extra });
+  const head = (extra, k = S2, sg = sv(s2Id, S2)) => txt(seal("sb.fleet-head.v1", sg, body(extra), k));
+  const h0 = head();
+  const cases = [];
+  // (expect is "ok" or a reason code; an accepted receipt's status is "equal" or "ahead")
+  const add = (name, bytes, expect, ctx = {}) => cases.push(expect === "equal" || expect === "ahead" ? { name, bytes, ctx, expect: "ok", status: expect } : { name, bytes, ctx, expect });
+  add("an equal receipt", h0, "equal");
+  add("a receipt with the chain ahead", head({ chain_seq: headAt.seq + 2, head_hash: d(44) }), "ahead");
+  add("a receipt with the grant ahead", head({ grant_gen: 4, grant_digest: d(45) }), "ahead");
+  add("a receipt before the host's first grant (both null, known null)", head({ grant_gen: null, grant_digest: null }), "equal", { known: { ...known, grant_gen: null, grant_digest: null } });
+  add("a first grant against a known null", h0, "ahead", { known: { ...known, grant_gen: null, grant_digest: null } });
+  add("a replayed receipt (another nonce than the one just sent)", h0, "replay", { nonce: other });
+  add("a reused nonce", h0, "replay", { seen: [nonce] });
+  add("the right nonce with a lower seq", head({ chain_seq: s1Seq, head_hash: d(46) }, S1, sv(s1Id, S1)), "chain_fork");
+  add("an equal seq with another hash (a fork)", head({ head_hash: d(47) }), "chain_fork");
+  add("an equal gen with another digest (a substitution)", head({ grant_digest: d(48) }), "stale_generation");
+  add("a lower grant gen", head({ grant_gen: 2, grant_digest: d(49) }), "stale_generation");
+  add("no grant against a known one", head({ grant_gen: null, grant_digest: null }), "stale_generation");
+  add("grant_gen without a digest", head({ grant_digest: null }), "bad_form");
+  add("a wrong service key (another key under the service key's id)", head({}, keyFromSeed(seed(51)), sv(s2Id, keyFromSeed(seed(51)))), "bad_signature");
+  add("the service key's id, another key's signature", head({}, keyFromSeed(seed(51))), "bad_signature");
+  add("a key replaced before the receipt's seq", head({}, S1, sv(s1Id, S1)), "bad_signature");
+  add("a device's signature", txt(enc(canonText({ v: 1, type: "sb.fleet-head.v1", signer: signer(N, nId), body: body(), sig: b64(N.sign(signedBytes("sb.fleet-head.v1", signer(N, nId), body()))) }))), "bad_signature");
+  add("a receipt for another host", head({ host: id(160) }), "not_granted");
+  add("another fleet", head({ fleet: id(161) }), "bad_form");
+  add("another audience", head({ aud: "https://sagebrush.space" }), "bad_audience");
+  add("an extra field", head({ version: 1 }), "bad_form");
+  add("a lifetime of exactly 60 s", head({ issued_at_ms: NOW - 1000, expires_at_ms: NOW + 59_000 }), "equal");
+  add("a lifetime of 61 s", head({ issued_at_ms: NOW - 1000, expires_at_ms: NOW + 60_000 }), "bad_form");
+  add("a lifetime of 0", head({ issued_at_ms: NOW, expires_at_ms: NOW }), "bad_form");
+  add("issued_at at now + 30 s", head({ issued_at_ms: NOW + 30_000, expires_at_ms: NOW + 60_000 }), "equal");
+  add("issued_at at now + 31 s", head({ issued_at_ms: NOW + 31_000, expires_at_ms: NOW + 61_000 }), "clock_skew");
+  add("far in the future, though not expired", head({ issued_at_ms: NOW + 3_600_000, expires_at_ms: NOW + 3_660_000 }), "clock_skew");
+  add("now at expires_at + 30 s", head({ issued_at_ms: NOW - 50_000, expires_at_ms: NOW - 30_000 }), "equal");
+  add("now at expires_at + 31 s", head({ issued_at_ms: NOW - 51_000, expires_at_ms: NOW - 31_000 }), "clock_skew");
+  add("an arrival age of 90 s", head({ issued_at_ms: NOW - 90_000, expires_at_ms: NOW - 30_000 }), "equal");
+  add("an arrival age of 91 s", head({ issued_at_ms: NOW - 91_000, expires_at_ms: NOW - 31_000 }), "clock_skew");
+
+  // the timer: each sequence starts from freshInit(pins) and checks { admit, live } (and fetch, pins) after each step.
+  // A receipt is verifyFleetHead's result; `wall` is the wall clock, which the timer never reads.
+  const r = (n, status = "equal", p = known) => ({ status, ahead: { chain: status === "ahead", grant: false }, nonce: n, ...p });
+  const higher = { ...known, chain_seq: known.chain_seq + 1, head_hash: d(52) };
+  const RUN = { admit: true, live: "run" }, SUSPEND = { admit: false, live: "suspend" };
+  const step = (mono, event, expect) => ({ mono, event, expect });
+  const freshness = [
+    { name: "at boot: suspended until the first verified success, through invalid answers", steps: [
+      step(0, { kind: "poll-invalid" }, SUSPEND), step(1000, { kind: "poll-sent", nonce: d(60) }, SUSPEND), step(2000, { kind: "poll-invalid" }, SUSPEND),
+      step(3000, { kind: "poll-ok-equal", receipt: r(d(60)) }, RUN)] },
+    { name: "5 minutes of only invalid answers suspend; the next valid one resumes", steps: [
+      step(0, { kind: "poll-sent", nonce: d(61) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(61)) }, RUN),
+      step(60_000, { kind: "poll-sent", nonce: d(62) }, RUN), step(61_000, { kind: "poll-invalid" }, RUN), step(300_999, { kind: "poll-invalid" }, RUN),
+      step(301_000, { kind: "poll-invalid" }, SUSPEND), step(302_000, { kind: "poll-sent", nonce: d(63) }, SUSPEND),
+      step(303_000, { kind: "poll-ok-equal", receipt: r(d(63)) }, RUN)] },
+    { name: "a receipt relayed by a peer (another nonce) never resumes", steps: [
+      step(0, { kind: "poll-sent", nonce: d(64) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(65)) }, SUSPEND),
+      step(2000, { kind: "poll-ok-equal", receipt: r(d(64)) }, RUN)] },
+    { name: "a nonce counts once: the same receipt again doesn't reset the deadline", steps: [
+      step(0, { kind: "poll-sent", nonce: d(66) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(66)) }, RUN),
+      step(200_000, { kind: "poll-ok-equal", receipt: r(d(66)) }, RUN), step(301_000, { kind: "poll-invalid" }, SUSPEND)] },
+    { name: "suspended, then a pushed newer head verifies: run, and the pins move", steps: [
+      step(0, { kind: "poll-sent", nonce: d(67) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(67)) }, RUN),
+      step(301_000, { kind: "poll-invalid" }, SUSPEND), step(302_000, { kind: "push", pins: higher }, { ...RUN, pins: higher })] },
+    { name: "an equal or older push is ignored, and doesn't reset the deadline", steps: [
+      step(0, { kind: "poll-sent", nonce: d(68) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(68)) }, RUN),
+      step(100_000, { kind: "push", pins: known }, { ...RUN, pins: known }),
+      step(200_000, { kind: "push", pins: { ...known, chain_seq: known.chain_seq - 1, head_hash: d(53) } }, { ...RUN, pins: known }),
+      step(250_000, { kind: "push", pins: { ...known, head_hash: d(54) } }, { ...RUN, pins: known }),
+      step(301_000, { kind: "poll-invalid" }, SUSPEND)] },
+    { name: "a peer's claim above the pins: fetch, never persisted", steps: [
+      step(0, { kind: "poll-sent", nonce: d(69) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(69)) }, RUN),
+      step(2000, { kind: "peer-claim", claim: { ...known, chain_seq: known.chain_seq + 7, head_hash: d(55) } }, { ...RUN, fetch: true, pins: known }),
+      step(3000, { kind: "peer-claim", claim: { ...known, grant_gen: 9, grant_digest: d(56) } }, { ...RUN, fetch: true, pins: known }),
+      step(4000, { kind: "peer-claim", claim: { ...known, head_hash: d(57) } }, { ...RUN, fetch: true, pins: known }),
+      step(5000, { kind: "peer-claim", claim: known }, { ...RUN, fetch: false, pins: known }),
+      step(6000, { kind: "peer-claim", claim: { ...known, chain_seq: known.chain_seq - 1, head_hash: d(58) } }, { ...RUN, fetch: false, pins: known })] },
+    { name: "an ahead receipt counts only once the fetch verifies", steps: [
+      step(0, { kind: "poll-sent", nonce: d(70) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(70), "ahead", higher) }, SUSPEND),
+      step(2000, { kind: "poll-ok-ahead-verified", receipt: r(d(70), "ahead", higher), pins: higher }, { ...RUN, pins: higher })] },
+    { name: "a fetch that didn't reach the receipt's head counts for nothing", steps: [
+      step(0, { kind: "poll-sent", nonce: d(71) }, SUSPEND),
+      step(1000, { kind: "poll-ok-ahead-verified", receipt: r(d(71), "ahead", { ...higher, chain_seq: higher.chain_seq + 1, head_hash: d(59) }), pins: higher }, { ...SUSPEND, pins: known })] },
+    { name: "the deadline tracks the monotonic clock, not wall time", steps: [
+      { ...step(0, { kind: "poll-sent", nonce: d(72) }, SUSPEND), wall: NOW },
+      { ...step(1000, { kind: "poll-ok-equal", receipt: r(d(72)) }, RUN), wall: NOW + 1000 },
+      { ...step(299_999, { kind: "poll-invalid" }, RUN), wall: NOW - 3_600_000 },
+      { ...step(301_000, { kind: "poll-invalid" }, SUSPEND), wall: NOW - 3_500_000 }] },
+  ];
+  return { host, nonce, known, now_ms: NOW, cases, freshness, deadline_ms: 300_000, control_events: ["poll-ok-equal", "poll-ok-ahead-verified", "push"] };
 }
 
 // (section 12, the host messages)

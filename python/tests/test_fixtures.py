@@ -20,11 +20,12 @@ from sagebrush_fleet import (  # noqa: E402
 )
 from sagebrush_fleet.candidates import FLEET_LISTEN_PORT  # noqa: E402
 from sagebrush_fleet.host_message import check_agent_message, verify_host_message  # noqa: E402
+from sagebrush_fleet.fleet_head import FRESHNESS_CONTROL_EVENTS, FRESHNESS_DEADLINE_MS, fresh_init, freshness, verify_fleet_head  # noqa: E402
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 423, "hpke": 34}
+COUNTS = {"fleet": 465, "hpke": 34}
 
 
 def load(name):
@@ -272,10 +273,56 @@ class FleetFixtures(Cases):
 
         self.each("host_messages", ((c["name"], run(c), c["outcome"] if c["expect"] == "ok" else c["expect"]) for c in M["cases"]))
 
+    def test_fleet_heads(self):
+        FH = self.F["fleet_heads"]
+        chain = replay([enc(x) for x in FH["chain"]], self.ctx)
+
+        def run(c):
+            x, out = c["ctx"], {}
+            got = result(lambda: out.setdefault("r", verify_fleet_head(enc(c["bytes"]), {
+                **self.ctx, "chain": chain, "host": FH["host"], "nonce": x.get("nonce", FH["nonce"]), "nonce_seen": lambda n: n in x.get("seen", []),
+                "now": FH["now_ms"], "known": x.get("known", FH["known"]),
+            })))
+            return out["r"]["status"] if got == "ok" else got
+
+        self.each("fleet_heads", ((c["name"], run(c), c["status"] if c["expect"] == "ok" else c["expect"]) for c in FH["cases"]))
+
+        def js(v):
+            return "true" if v is True else "false" if v is False else str(v)
+
+        def shown(o, e):
+            parts = [js(o["admit"]), o["live"]]
+            if "fetch" in e:
+                parts.append(js(o["fetch"]))
+            if "pins" in e:
+                parts.append(canon_text(o["state"]["pins"]))
+            return " ".join(parts)
+
+        def want(e):
+            parts = [js(e["admit"]), e["live"]]
+            if "fetch" in e:
+                parts.append(js(e["fetch"]))
+            if "pins" in e:
+                parts.append(canon_text(e["pins"]))
+            return " ".join(parts)
+
+        def sequence(c):
+            st, got, exp = fresh_init(FH["known"]), [], []
+            for step in c["steps"]:
+                o = freshness(st, step["event"], step["mono"])
+                got.append(shown(o, step["expect"]))
+                exp.append(want(step["expect"]))
+                st = o["state"]
+            return " | ".join(got), " | ".join(exp)
+
+        rows = [(c["name"], *sequence(c)) for c in FH["freshness"]]
+        rows.append(("the deadline and the control events", f"{FRESHNESS_DEADLINE_MS} {','.join(FRESHNESS_CONTROL_EVENTS)}", f"{FH['deadline_ms']} {','.join(FH['control_events'])}"))
+        self.each("freshness", rows)
+
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts", "host_candidates", "usable_candidates", "host_messages"]
+                  "transfer_receipts", "transfer_hosts", "host_candidates", "usable_candidates", "host_messages", "fleet_heads", "freshness"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

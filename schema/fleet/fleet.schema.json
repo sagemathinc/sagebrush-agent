@@ -3092,6 +3092,69 @@
           "maxLength": 65536
         }
       }
+    },
+    "fleet-head": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "aud",
+        "chain_seq",
+        "expires_at_ms",
+        "fleet",
+        "grant_digest",
+        "grant_gen",
+        "head_hash",
+        "host",
+        "issued_at_ms",
+        "nonce"
+      ],
+      "$comment": "Amended Dec 1 2026 (fleet reachability r2, the freshness rule): the Worker's freshness receipt for one host's poll, signed by a chain service key (serviceKeyAt). nonce is the 32 random bytes of that poll, accepted once; chain_seq and head_hash the chain's head; grant_gen and grant_digest the host's current grant (the SHA-256 of its signed bytes), both null before its first. 0 < expires_at_ms - issued_at_ms <= 60 s; the clock and pin rules are the verifier's (lib/fleet/core/fleet-head.mjs). It proves the poll was answered live, not that the head is the latest.",
+      "properties": {
+        "fleet": {
+          "$ref": "#/$defs/id"
+        },
+        "aud": {
+          "$ref": "#/$defs/aud"
+        },
+        "host": {
+          "$ref": "#/$defs/id"
+        },
+        "nonce": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "chain_seq": {
+          "$ref": "#/$defs/count"
+        },
+        "head_hash": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "grant_gen": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/gen"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "grant_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/b64_32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "issued_at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "expires_at_ms": {
+          "$ref": "#/$defs/ms"
+        }
+      }
     }
   }
 }

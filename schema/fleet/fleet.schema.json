@@ -3022,6 +3022,76 @@
       },
       "maxItems": 16,
       "$comment": "The plaintext of one sealed section: host-audience candidates only."
+    },
+    "host-message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at_ms",
+        "aud",
+        "chain_seq",
+        "channel",
+        "fleet",
+        "from_agent",
+        "from_host",
+        "grant_digest",
+        "grant_gen",
+        "head_hash",
+        "id",
+        "not_after_ms",
+        "text",
+        "to_agent",
+        "to_host"
+      ],
+      "$comment": "Amended Dec 1 2026 (fleet reachability r2 §3): an agent's message to an agent on another host, signed by the sending host's certified key and checked by the receiving host under the grants it holds (lib/fleet/core/host-message.mjs). Bound to both hosts, the Noise channel (channel: its handshake hash), a unique id and an expiry (at most 1 hour). chain_seq and head_hash are the sender's chain; grant_gen and grant_digest its own grant (the SHA-256 of the grant's signed bytes). text is at most 64 KiB of UTF-8 (the byte bound is the verifier's). Not sb.agent-message.v1, which is a person's message to an agent, signed by a device.",
+      "properties": {
+        "fleet": {
+          "$ref": "#/$defs/id"
+        },
+        "aud": {
+          "$ref": "#/$defs/aud"
+        },
+        "from_host": {
+          "$ref": "#/$defs/id"
+        },
+        "from_agent": {
+          "$ref": "#/$defs/id"
+        },
+        "to_host": {
+          "$ref": "#/$defs/id"
+        },
+        "to_agent": {
+          "$ref": "#/$defs/id"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "not_after_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "channel": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "chain_seq": {
+          "$ref": "#/$defs/count"
+        },
+        "head_hash": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "grant_gen": {
+          "$ref": "#/$defs/gen"
+        },
+        "grant_digest": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        }
+      }
     }
   }
 }

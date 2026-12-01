@@ -19,11 +19,12 @@ from sagebrush_fleet import (  # noqa: E402
     verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host, open_host_candidates, usable_candidates,
 )
 from sagebrush_fleet.candidates import FLEET_LISTEN_PORT  # noqa: E402
+from sagebrush_fleet.host_message import check_agent_message, verify_host_message  # noqa: E402
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 386, "hpke": 34}
+COUNTS = {"fleet": 423, "hpke": 34}
 
 
 def load(name):
@@ -247,10 +248,34 @@ class FleetFixtures(Cases):
 
         self.each("usable_candidates", ((c["name"], usable(c), " ".join(c["expect"]) if isinstance(c["expect"], list) else c["expect"]) for c in C["usable"]))
 
+    def test_host_messages(self):
+        M = self.F["host_messages"]
+        chain = replay([enc(x) for x in M["chain"]], self.ctx)
+        cert = verify_host_cert(enc(M["host_cert"]), {**self.ctx, "chain": chain})
+
+        def run(c):
+            x, out = c["ctx"], {}
+
+            def go():
+                body = verify_host_message(enc(c["bytes"]), {**self.ctx, "cert": cert, "host_revoked": lambda _: x.get("revoked") is True})["body"]
+                out["r"] = check_agent_message(body, {
+                    "host": x.get("host", M["host"]), "channel": x.get("channel", M["channel"]), "chain": chain,
+                    "sender_grant": M["grants"][x.get("sender", "sender")], "recipient_grant": M["grants"][x.get("recipient", "recipient")],
+                    "now": self.F["now_ms"], "seen": lambda i: i in x.get("seen", []), "sent_in_window": lambda _: x.get("sent", 0),
+                    "active": lambda _: x.get("active", True),
+                })
+            got = result(go)
+            if got != "ok":
+                return got
+            r = out["r"]
+            return "deliver" if r["deliver"] else " ".join(["fetch"] + [k for k in ("chain", "grant") if r["fetch"][k]])
+
+        self.each("host_messages", ((c["name"], run(c), c["outcome"] if c["expect"] == "ok" else c["expect"]) for c in M["cases"]))
+
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts", "host_candidates", "usable_candidates"]
+                  "transfer_receipts", "transfer_hosts", "host_candidates", "usable_candidates", "host_messages"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

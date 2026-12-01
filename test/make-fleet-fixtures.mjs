@@ -692,6 +692,9 @@ export async function build() {
   // deriveKeyPair(enc_ikm). Each case opens as its ctx says: `self` names the reading peer ("p2-as-p1": peer 2's key
   // reading peer 1's section), `current` the list held before, `revoked` the certificate's state.
   const HC = await buildHostCandidates({ fleet, host, H, H2, N, nId, signer, certHash, keyFromSeed, seed, id });
+  // ---- 12. an agent's message to an agent on another host (sb.host-message.v1, fleet reachability r2 §3): signed by
+  // the objects' host under its certificate, checked by the receiving host (to_host) under the grants it holds
+  const HM = buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, honest, id });
 
   return {
     $comment: "Shared fleet-protocol vectors (agent-autonomous-schemas.md r2.5 §9, §3.7.5, §3.8.3). Built by test/make-fleet-fixtures.mjs; every implementation must agree with every case. Mock data only: no real key, device or host.",
@@ -712,7 +715,76 @@ export async function build() {
     // the broker rights, pinned (the schema's $defs/right must list exactly these, in this order)
     broker_rights: ["codex-access-token", "messages", "memory", "workspace", "browser"],
     host_candidates: { chain: honest, host_cert: cert, ...HC },
+    host_messages: { chain: honest, host_cert: cert, ...HM },
   };
+}
+
+// (section 12, the host messages)
+function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, honest, id }) {
+  const hs = { kind: "host", id: host, alg: "ed25519", key: H.key };
+  const hashes = honest.map((e) => { const x = JSON.parse(e); return sha256b64(signedBytes(x.type, x.signer, x.body)); });
+  const head = hashes.length - 1;
+  const to = id(150), toAgent = id(151), tag2 = id(152);
+  const channel = b64(new Uint8Array(32).fill(21));
+  const digest = (n) => b64(new Uint8Array(32).fill(n));
+  const window = { not_before_ms: NOW - 1000, not_after_ms: NOW + 3_600_000 };
+  const g = (h, agents, extra = {}) => ({ host: h, ...window, agents, ...extra });
+  const grants = {
+    sender: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }]) },
+    recipient: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }]) },
+    sender_no_messages: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: [], tags: [tag] }]) },
+    sender_every_other_right: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["codex-access-token", "memory", "workspace", "browser"], tags: [tag] }]) },
+    recipient_no_messages: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["browser"], tags: [tag] }]) },
+    recipient_other_tags: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages"], tags: [tag2] }]) },
+    sender_expired: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], { not_after_ms: NOW }) },
+    sender_other_host: { gen: 3, digest: digest(31), body: g(id(153), [{ agent, broker: ["messages"], tags: [tag] }]) },
+  };
+  const body = (extra = {}) => ({ fleet, aud: AUD, from_host: host, from_agent: agent, to_host: to, to_agent: toAgent, id: id(154), at_ms: NOW - 1000,
+    not_after_ms: NOW + 600_000, channel, chain_seq: head, head_hash: hashes[head], grant_gen: 3, grant_digest: digest(31), text: "the lattice run finished: 42 reduced bases", ...extra });
+  const msg = (extra, k = H, sg = hs) => txt(seal("sb.host-message.v1", sg, body(extra), k));
+  const m0 = msg();
+  const cases = [];
+  // (expect is "ok" or a reason code; an accepted message's outcome is "deliver", or "fetch" and what to fetch first)
+  const OUTCOMES = /^(deliver|fetch( chain)?( grant)?)$/;
+  const add = (name, bytes, expect, ctx = {}) => cases.push(OUTCOMES.test(expect) ? { name, bytes, ctx, expect: "ok", outcome: expect } : { name, bytes, ctx, expect });
+  add("a message", m0, "deliver");
+  add("a message from an agent at the rate's last slot", m0, "deliver", { sent: 59 });
+  add("a message over the rate", m0, "rate", { sent: 60 });
+  add("signed by a device", txt(enc(canonText({ v: 1, type: "sb.host-message.v1", signer: signer(N, nId), body: body(), sig: b64(N.sign(signedBytes("sb.host-message.v1", signer(N, nId), body()))) }))), "bad_signature");
+  add("another host's key under the sender's id", msg({}, H2, { ...hs, key: H2.key }), "bad_signature");
+  add("the sender's key id, another key's signature", msg({}, H2), "bad_signature");
+  add("a body naming another sending host", msg({ from_host: id(155) }), "bad_signature");
+  add("the sending host's certificate revoked", m0, "host_revoked", { revoked: true });
+  add("another fleet", msg({ fleet: id(156) }), "bad_form");
+  add("another audience", msg({ aud: "https://sagebrush.space" }), "bad_audience");
+  add("an extra field (a right)", msg({ rights: ["memory"] }), "bad_form");
+  add("a message for another host", msg({ to_host: id(157) }), "not_granted");
+  add("a message to the sending host itself", msg({ to_host: host }), "bad_form", { host });
+  add("a message bound to another channel", m0, "not_granted", { channel: b64(new Uint8Array(32).fill(22)) });
+  add("a lifetime of exactly 1 hour", msg({ not_after_ms: NOW - 1000 + 3_600_000 }), "deliver");
+  add("a lifetime over 1 hour", msg({ not_after_ms: NOW - 1000 + 3_600_001 }), "bad_form");
+  add("an expired message", msg({ at_ms: NOW - 600_000, not_after_ms: NOW }), "grant_expired");
+  add("a message from the future", msg({ at_ms: NOW + 300_001, not_after_ms: NOW + 600_000 }), "grant_expired");
+  add("a text of exactly 64 KiB", msg({ text: "\u00e9".repeat(32768) }), "deliver");
+  add("a text one byte over 64 KiB", msg({ text: "\u00e9".repeat(32768) + "x" }), "limit");
+  add("a message id already delivered (a replay)", m0, "replay", { seen: [id(154)] });
+  add("a chain ahead of this host's: fetch first, never delivered on the claim", msg({ chain_seq: head + 1, head_hash: digest(33) }), "fetch chain");
+  add("the same chain seq, another head (a fork)", msg({ head_hash: digest(33) }), "chain_fork");
+  add("an older chain seq on this host's chain", msg({ chain_seq: head - 2, head_hash: hashes[head - 2] }), "deliver");
+  add("an older chain seq with another hash (a fork)", msg({ chain_seq: head - 2, head_hash: hashes[head - 1] }), "chain_fork");
+  add("a sender grant ahead of the one held: fetch first", msg({ grant_gen: 4, grant_digest: digest(34) }), "fetch grant");
+  add("both ahead: fetch both", msg({ chain_seq: head + 3, head_hash: digest(33), grant_gen: 9, grant_digest: digest(34) }), "fetch chain grant");
+  add("the same grant gen, another digest (a substitution)", msg({ grant_digest: digest(34) }), "stale_generation");
+  add("an older sender grant than the one held", msg({ grant_gen: 2, grant_digest: digest(35) }), "deliver");
+  add("a sender without the messages right", m0, "not_granted", { sender: "sender_no_messages" });
+  add("a sender with every other right but messages (none implies it)", m0, "not_granted", { sender: "sender_every_other_right" });
+  add("a recipient that hasn't opted in", m0, "not_granted", { recipient: "recipient_no_messages" });
+  add("agents sharing no tag", m0, "not_granted", { recipient: "recipient_other_tags" });
+  add("a recipient that isn't active", m0, "not_granted", { active: false });
+  add("a recipient not in this host's grant", msg({ to_agent: id(158) }), "not_granted");
+  add("the sender's grant expired", m0, "grant_expired", { sender: "sender_expired" });
+  add("a sender grant of another host", m0, "not_granted", { sender: "sender_other_host" });
+  return { host: to, channel, grants, cases };
 }
 
 // (section 11, the candidate lists: its own function, so the sections above keep their bytes)

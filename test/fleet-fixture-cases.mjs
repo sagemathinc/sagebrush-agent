@@ -167,6 +167,25 @@ export async function checkFixtures(core, F) {
     }
     check("host_candidates", "the fleet listener's port", core.FLEET_LISTEN_PORT, C.listen_port);
   }
+  // an agent's message to an agent on another host: the sending host's signature, then the receiving host's checks
+  const M = F.host_messages;
+  if (M) {
+    const mc = await core.replayChain(M.chain.map(enc), ctx);
+    const mcert = await core.verifyHostCert(enc(M.host_cert), { ...ctx, chain: mc });
+    for (const c of M.cases) {
+      const x = c.ctx;
+      let out = null;
+      const got = await result(async () => {
+        const { body } = await core.verifyHostMessage(enc(c.bytes), { ...ctx, cert: mcert, hostRevoked: () => x.revoked === true });
+        out = core.checkAgentMessage(body, {
+          host: x.host ?? M.host, channel: x.channel ?? M.channel, chain: mc, senderGrant: M.grants[x.sender ?? "sender"], recipientGrant: M.grants[x.recipient ?? "recipient"],
+          now: F.now_ms, seen: (id) => (x.seen ?? []).includes(id), sentInWindow: () => x.sent ?? 0, active: () => x.active ?? true,
+        });
+      });
+      const shown = got !== "ok" ? got : out.deliver ? "deliver" : ["fetch", ...(out.fetch.chain ? ["chain"] : []), ...(out.fetch.grant ? ["grant"] : [])].join(" ");
+      check("host_messages", c.name, shown, c.expect === "ok" ? c.outcome : c.expect);
+    }
+  }
   return { bad, n };
 }
 

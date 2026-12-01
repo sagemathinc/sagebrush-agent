@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
-import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, enc, canonText, FleetError, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs";
+import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, enc, canonText, FleetError, MESSAGE_RATE_PER_MIN, MESSAGE_TEXT_MAX } from "../lib/fleet/index.mjs";
 import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore } from "../lib/fleet/channel/accept.mjs";
 import { x25519Generate } from "../lib/fleet/channel/noise.mjs";
@@ -214,6 +214,10 @@ test("frames received and not yet handled are bounded: with the checks stalled, 
   writeFrame(P.sa, rcpt());
   assert.ok(await until(() => P.sa.closed), "one more: closed");
   assert.ok(P.audits.some((a) => a.peer_session?.closed === "limit"));
+});
+
+test("a host message's text bound is inbox v1's body bound: a message the core accepts always fits the inbox (a drift between the two fails here)", () => {
+  assert.equal(MESSAGE_TEXT_MAX, BODY_MAX);
 });
 
 test("checkAgentMessage's refusals reach the sender as final receipts: no messages right on the recipient, no shared tag, the recipient inactive, a message bound to another channel, a frame id that isn't the envelope's; text over the inbox's BODY_MAX is refused limit", async (t) => {

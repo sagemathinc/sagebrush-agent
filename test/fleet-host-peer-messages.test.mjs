@@ -462,10 +462,12 @@ test("the ledger's live writes keep its promises: a retry seq after a collision 
   assert.equal(L2.state(host, id1), "done");
   assert.deepEqual(files(), [`${now + 1}.json`], "one copy, at the recorded seq");
   // (a writer racing in between the check and the write)
-  race = (target) => writeFileSync(target, JSON.stringify({ seq: 0, ...m("the racing writer") }));
+  let raced = null;
+  race = (target) => { raced = target; writeFileSync(target, JSON.stringify({ seq: 0, ...m("the racing writer") })); };
   const id2 = newId();
   const seq2 = L2.deliver({ from_host: host, id: id2, agent, not_after_ms: now + 60_000, m: m("raced") });
-  assert.equal(JSON.parse(readFileSync(join(inbox, `${now}.json`), "utf8")).body, "the racing writer", "never overwritten");
+  assert.equal(JSON.parse(readFileSync(raced, "utf8")).body, "the racing writer", "never overwritten");
+  assert.notEqual(join(inbox, `${seq2}.json`), raced);
   assert.equal(JSON.parse(readFileSync(join(inbox, `${seq2}.json`), "utf8")).body, "raced");
   // (a resend after a failed done record: finished with its own message at its seq)
   failDone = 1;
@@ -482,5 +484,96 @@ test("the ledger's live writes keep its promises: a retry seq after a collision 
   const edge = m("\u0001".repeat(k) + "a".repeat(room - 6 * k));
   assert.equal(Buffer.byteLength(JSON.stringify({ seq: 0, ...edge })), INBOX_MAX - 3);
   assert.throws(() => L2.deliver({ from_host: host, id: newId(), agent, not_after_ms: now + 60_000, m: edge }), (e) => e.code === "limit");
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+/** fs with some calls replaced: over[name](original, ...args). */
+const overFs = (over) => new Proxy(fs, { get: (o, k) => (typeof o[k] === "function" ? (over[k] ? (...a) => over[k](o[k].bind(o), ...a) : o[k].bind(o)) : o[k]) });
+
+test("the ledger's records and files are whole and durable: a short write continues until every byte is written (the inbox file and the journal both), a write of nothing fails before anything is linked or marked done, and the inbox directory is fsynced after the link and before done is recorded", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "fleet-ledger-dur-"));
+  const pdir = join(stateDir, "peer");
+  const host = newId(), agent = newId(), inbox = join(stateDir, "inbox", agent);
+  const now = 6_000_000;
+  const m = (body) => ({ at: "2026-12-01T00:00:00.000Z", thread: "peer:x:y", body, from: { kind: "agent", name: "a@b" } });
+  let short = 0, zero = false;
+  const events = [], dirs = new Map();
+  const fsx = overFs({
+    // (a short write: at most 8 bytes of what was asked, `short` times; or nothing at all)
+    writeSync: (orig, fd, buf, off = 0, len = buf.length - off) => {
+      if (zero) return 0;
+      if (off === 0 && String(buf).includes('"k":"done"')) events.push("done");
+      if (short > 0) { short--; return orig(fd, buf, off, Math.min(8, len)); }
+      return orig(fd, buf, off, len);
+    },
+    openSync: (orig, p, ...r) => { const fd = orig(p, ...r); dirs.set(fd, p); return fd; },
+    fsyncSync: (orig, fd) => { events.push(`fsync:${dirs.get(fd)}`); return orig(fd); },
+    linkSync: (orig, a, b) => { events.push(`link:${b}`); return orig(a, b); },
+  });
+  const L = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now, fsx });
+  // (short writes on the pending record and on the inbox file: both whole)
+  short = 1000;
+  const id = newId();
+  const seq = L.deliver({ from_host: host, id, agent, not_after_ms: now + 60_000, m: m("the lattice run finished") });
+  short = 0;
+  assert.equal(JSON.parse(readFileSync(join(inbox, `${seq}.json`), "utf8")).body, "the lattice run finished", "the inbox file is whole");
+  const L2 = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now });
+  assert.equal(L2.state(host, id), "done", "the journal's records are whole");
+  // (the order: link, then the inbox directory fsynced, then done)
+  const link = events.findIndex((e) => e.startsWith("link:"));
+  const dsync = events.findIndex((e, i) => i > link && e === `fsync:${inbox}`);
+  const done = events.findIndex((e, i) => i > link && e === "done");
+  assert.ok(link >= 0 && dsync > link && done > dsync, `link, directory fsync, done: ${events.slice(link).join(" ")}`);
+  // (the journal's own name is made durable after its first record)
+  const j1 = events.indexOf(`fsync:${join(pdir, "delivered.jsonl")}`);
+  assert.ok(j1 >= 0 && events.indexOf(`fsync:${pdir}`, j1) > j1, "the ledger directory fsynced after the journal's first record");
+  // (a write of nothing: refused before any link, and nothing is marked done)
+  zero = true;
+  const id2 = newId(), before = readdirSync(inbox).length;
+  assert.throws(() => L.deliver({ from_host: host, id: id2, agent, not_after_ms: now + 60_000, m: m("never half") }));
+  zero = false;
+  assert.equal(readdirSync(inbox).length, before, "nothing linked");
+  assert.notEqual(L.state(host, id2), "done");
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("two messages are two even when identical: distinct ids with the same content in the same millisecond each get a file (live, and after a crash between the first file and its done); a collision retry whose pending record failed is recorded before its write on the resend", () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "fleet-ledger-own-"));
+  const pdir = join(stateDir, "peer");
+  const host = newId(), agent = newId(), inbox = join(stateDir, "inbox", agent);
+  const now = 7_000_000;
+  const m = (body) => ({ at: "2026-12-01T00:00:00.000Z", thread: "peer:x:y", body, from: { kind: "agent", name: "a@b" } });
+  const files = () => readdirSync(inbox).filter((x) => x.endsWith(".json")).sort();
+  // (live)
+  const L = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now });
+  const a = newId(), b = newId();
+  const sa = L.deliver({ from_host: host, id: a, agent, not_after_ms: now + 60_000, m: m("same text") });
+  const sb = L.deliver({ from_host: host, id: b, agent, not_after_ms: now + 60_000, m: m("same text") });
+  assert.deepEqual([sa, sb], [now, now + 1]);
+  assert.deepEqual(files(), [`${now}.json`, `${now + 1}.json`], "two files");
+  // (after a crash: c's file landed at s, no done; d, identical, recorded at s too)
+  const s = now + 100, c = newId(), d = newId();
+  const P = (id, seq) => JSON.stringify({ k: "pending", from_host: host, id, agent, seq, not_after_ms: now + 60_000, m: m("same again") });
+  fs.appendFileSync(join(pdir, "delivered.jsonl"), P(c, s) + "\n" + P(d, s) + "\n");
+  writeFileSync(join(inbox, `${s}.json`), JSON.stringify({ seq: s, ...m("same again") }));
+  const L2 = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now });
+  assert.deepEqual([L2.state(host, c), L2.state(host, d)], ["done", "done"]);
+  assert.ok(files().includes(`${s}.json`) && files().includes(`${s + 1}.json`), "c at its seq, d at the next");
+  assert.equal(files().length, 4);
+  // (a collision retry whose pending record fails: the resend records it before writing)
+  let failNext = false;
+  const fsx = overFs({ writeSync: (orig, fd, buf, off = 0, len = buf.length - off) => {
+    if (failNext && off === 0 && String(buf).includes(`"seq":${now + 201}`)) { failNext = false; throw new Error("the pending record failed"); }
+    return orig(fd, buf, off, len);
+  } });
+  const L3 = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now + 200, fsx });
+  writeFileSync(join(inbox, `${now + 200}.json`), JSON.stringify({ seq: now + 200, ...m("another writer") }));
+  const e = newId();
+  failNext = true;
+  assert.throws(() => L3.deliver({ from_host: host, id: e, agent, not_after_ms: now + 60_000, m: m("retried") }), /pending record failed/);
+  assert.ok(!files().includes(`${now + 201}.json`), "nothing written at the unrecorded seq");
+  assert.equal(L3.deliver({ from_host: host, id: e, agent, not_after_ms: now + 60_000, m: m("retried") }), now + 201);
+  const journal = readFileSync(join(pdir, "delivered.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  assert.ok(journal.some((r) => r.k === "pending" && r.id === e && r.seq === now + 201), "the seq it was written at is recorded");
   rmSync(stateDir, { recursive: true, force: true });
 });

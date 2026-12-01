@@ -16,8 +16,10 @@ const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", impor
 
 test("user mode end to end: pair on a keyless state directory, run, receive a grant, start the agent, answer a message, drain on SIGTERM", async () => {
   const s = mkdtempSync(join(tmpdir(), "sb-user-e2e-"));
-  const r = await runUserHost({ s, message: "hello from the person", spawnFn: (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], o) });
+  const said = [];
+  const r = await runUserHost({ s, message: "hello from the person", log: (l) => said.push(l), spawnFn: (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], o) });
   assert.deepEqual(r.paired, { v: 1, paired: true });
+  assert.ok(said.includes("Paired. Start the host: sagebrush-agent host --user run"), "the user mode's own next step, not systemctl");
   assert.ok(r.lines.some((l) => l.warning === "audit_unanchored"), "the unanchored audit warning shown");
   assert.ok(r.lines.some((l) => l.state === "PAIRED" && l.serving));
   assert.match(r.replies.find((x) => x.type === "reply").text, /^echo: hello from the person /);

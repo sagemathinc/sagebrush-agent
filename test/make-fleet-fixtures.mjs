@@ -217,6 +217,40 @@ export async function build() {
     { name: "a lineage: the second browser narrowing on its own", bytes: n3, current: null, expect: "device_tier" },
     { name: "a lineage: a browser widening of the second narrowing", bytes: w4, current: { gen: 3, bytes: n3 }, expect: "device_tier" },
   );
+  // the agent's client and optional model: opencode is a client; model (1 to 128 ASCII bytes, the runtime's own form)
+  // is allowed for every client and is display and config only
+  const withAgent = (over) => grant(N, nId, { agents: [{ ...a0, ...over }] });
+  grants.push(
+    { name: "an opencode agent without a model", bytes: withAgent({ client: "opencode" }), current: null, expect: "ok" },
+    { name: "an opencode agent with a model", bytes: withAgent({ client: "opencode", model: "ollama/qwen2.5:7b" }), current: null, expect: "ok" },
+    { name: "a claude agent with a model", bytes: withAgent({ model: "claude-sonnet-4-5" }), current: null, expect: "ok" },
+    { name: "a codex agent with a model", bytes: withAgent({ client: "codex", model: "gpt-5-codex" }), current: null, expect: "ok" },
+    { name: "a model of exactly 128 bytes", bytes: withAgent({ client: "opencode", model: "openrouter/" + "m".repeat(117) }), current: null, expect: "ok" },
+    { name: "a model of 129 bytes", bytes: withAgent({ client: "opencode", model: "openrouter/" + "m".repeat(118) }), current: null, expect: "bad_form" },
+    { name: "an empty model", bytes: withAgent({ client: "opencode", model: "" }), current: null, expect: "bad_form" },
+    { name: "a model with a space", bytes: withAgent({ client: "opencode", model: "ollama/qwen 7b" }), current: null, expect: "bad_form" },
+    { name: "a non-ASCII model", bytes: withAgent({ client: "opencode", model: "ollama/qw\u00e9n" }), current: null, expect: "bad_form" },
+    { name: "a model with a leading slash", bytes: withAgent({ client: "opencode", model: "/ollama/qwen2.5:7b" }), current: null, expect: "bad_form" },
+    { name: "an unknown client", bytes: withAgent({ client: "opencode2" }), current: null, expect: "bad_form" },
+  );
+  // the model's grammar (ruled): components of letters, digits and _:@-, separated by "." or "/", each starting
+  // with a letter or digit
+  const models = [
+    ["anthropic/claude-sonnet-5-5", "ok"], ["openrouter/qwen/qwen3-235b-a22b", "ok"], ["gpt-5.1-codex", "ok"],
+    ["-x", "bad_form"], ["--config=y", "bad_form"], ["/x", "bad_form"], [".x", "bad_form"], ["a/../../x", "bad_form"],
+    ["http://x", "bad_form"], ["a+b", "bad_form"], ["a/", "bad_form"], ["a/./b", "bad_form"],
+  ];
+  for (const [model, expect] of models) grants.push({ name: `the model ${JSON.stringify(model)}`, bytes: withAgent({ client: "opencode", model }), current: null, expect });
+  // a model change is never a narrowing, either way: a browser device's grant that adds or drops the model is a
+  // widening under the native policy; the same model again, as a control, narrows
+  const gm = withAgent({ model: "ollama/qwen2.5:7b" });
+  grants.push(
+    { name: "a browser grant keeping the earlier grant's model", bytes: grant(B, bId, { gen: 2, agents: [{ ...a0, model: "ollama/qwen2.5:7b" }] }), current: { gen: 1, bytes: gm }, expect: "ok" },
+    { name: "a browser grant dropping the earlier grant's model", bytes: grant(B, bId, { gen: 2 }), current: { gen: 1, bytes: gm }, expect: "device_tier" },
+    { name: "a browser grant adding a model the earlier grant didn't name", bytes: grant(B, bId, { gen: 2, agents: [{ ...a0, model: "ollama/qwen2.5:7b" }] }), current: { gen: 1, bytes: g1 }, expect: "device_tier" },
+  );
+  // a component after a separator starts with a letter or digit too
+  for (const model of ["provider/-x", "provider/--config", "a.-x", "a/-.-x"]) grants.push({ name: `the model ${JSON.stringify(model)}`, bytes: withAgent({ client: "opencode", model }), current: null, expect: "bad_form" });
   const op = (k, kid, o, extra = {}) => txt(seal("sb.host-op.v1", signer(k, kid), { fleet, aud: AUD, chain_seq: headAt.seq, op_id: id(60 + Object.keys(extra).length), op: o, host, agent: "all", gen: 3, at_ms: NOW, not_after_ms: NOW + 600_000, ...extra }, k));
   const host_ops = [
     { name: "a pause", bytes: op(B, bId, "pause"), current_gen: 3, expect: "ok" },
@@ -652,6 +686,8 @@ export async function build() {
     transfers: { chain: honest, chain_removed: removedChain, receipts: transfer_receipts, hosts: transfer_hosts },
     fleet_fingerprints: fingerprints,
     bindings: { chains: { honest, bound: boundChain, removed: boundRemoved, renewed: boundRenewed }, records: bound_records },
+    // the agent's model bound, pinned (the schema's grant_agent.model must match it exactly)
+    model_bounds: { pattern: "^[A-Za-z0-9][A-Za-z0-9_:@-]*([./][A-Za-z0-9][A-Za-z0-9_:@-]*)*$", minLength: 1, maxLength: 128 },
   };
 }
 

@@ -37,19 +37,19 @@ async function fleetOf() {
 }
 
 /** One host's listener on an ephemeral loopback port, its accepted sessions, and its peerSessions registry. */
-async function hostOn(t, F, h, { revoked = new Set() } = {}) {
+async function hostOn(t, F, h, { revoked = new Set(), freshness = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fleet-peer-"));
   const lock = await lockDir(dir);
-  const accepted = [];
+  const accepted = [], events = [];
   const self = { host: h.host, aud: AUD, fleet: F.fleet };
   const peerLive = (c) => { if (revoked.has(c.body.host)) throw new FleetError("host_revoked", "revoked"); };
   const peers = peerSessions({ self });
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self, encKey: h.encKey, cert: h.cert, chain: () => F.chain, store: openChannelStore(dir, lock),
-    live: () => {}, peerLive, onSession: (s) => { accepted.push(s); peers.add(s); }, intervalMs: 3_600_000 });
+    live: () => {}, peerLive, onSession: (s) => { accepted.push(s); peers.add(s); }, log: (e) => events.push(e), freshness, intervalMs: 3_600_000 });
   t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const url = `ws://127.0.0.1:${L.addresses()[0].port}`;
-  const dial = (to, extra = {}) => dialPeer({ self, encKey: h.encKey, certBytes: h.bytes, target: { certBytes: to.bytes, url: to.url }, chain: F.chain, peerLive, handshakeMs: 2000, ...extra });
-  return Object.assign(h, { self, url, accepted, peers, revoked, L, dial });
+  const dial = (to, extra = {}) => dialPeer({ self, encKey: h.encKey, certBytes: h.bytes, target: { certBytes: to.bytes, url: to.url }, chain: F.chain, peerLive, freshness, handshakeMs: 2000, ...extra });
+  return Object.assign(h, { self, url, accepted, events, peers, revoked, L, dial });
 }
 
 const until = async (f, ms = 3000) => { const t0 = Date.now(); while (!f()) { if (Date.now() - t0 > ms) return false; await new Promise((r) => setTimeout(r, 10)); } return true; };
@@ -196,7 +196,7 @@ test("the user mode's hub (startHostListener): accepted peer sessions go through
   const dir = mkdtempSync(join(tmpdir(), "fleet-peer-um-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const store = { grants: { currentBytes: () => null, highwater: { gen: 0 } } };
-  const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, keys: { enc: me.encKey }, store, sync: { snapshot: () => F.chain, sync: async () => ({ status: "current" }) } };
+  const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store, sync: { snapshot: () => F.chain, sync: async () => ({ status: "current" }) } };
   const seen = [];
   const hub = { handlers: new Set([(s) => seen.push(s)]), sessions: new Set() };
   const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
@@ -222,4 +222,47 @@ test("the user mode's hub (startHostListener): accepted peer sessions go through
   assert.equal(seen.length, n0, "and it never reached a handler");
   assert.equal(hub.peers.get(other.host), mine, "this host's own dial is kept");
   assert.equal(mine.closed, false);
+  mine.close();
+  assert.ok(await until(() => hub.peers.get(other.host) === null));
+  // (hub.dial: the way every host to host dial goes; adopted (rechecked), through hub.peers, then the handlers)
+  const n1 = seen.length;
+  const viaHub = await hub.dial({ certBytes: other.bytes, url: other.url });
+  assert.equal(viaHub.dialed, true);
+  assert.ok(L.sessions().includes(viaHub), "in the listener's live set: the minute loop rechecks it");
+  assert.equal(hub.peers.get(other.host), viaHub);
+  assert.equal(seen.length, n1 + 1, "the handlers see a dialed session too");
+  assert.ok(hub.sessions.has(viaHub));
+  viaHub.close();
+  assert.ok(await until(() => !L.sessions().includes(viaHub) && !hub.sessions.has(viaHub)), "gone from both once closed");
+});
+
+test("a dialed session is rechecked like an accepted one once adopted: a revoked peer or stale heads close it (4001) at the recheck; a dial while stale is refused (stale_generation) before any socket; adopt takes only a dialed peer session", async (t) => {
+  const F = await fleetOf();
+  let fresh = true;
+  const freshness = { refresh: async () => fresh };
+  const A = await hostOn(t, F, await F.mkHost(), { freshness }), B = await hostOn(t, F, await F.mkHost());
+  // (revoked)
+  const s1 = A.L.adopt(await A.dial(B));
+  assert.ok(A.L.sessions().includes(s1));
+  A.revoked.add(B.host);
+  await A.L.recheck();
+  assert.equal(s1.closed, true, "a revoked peer: closed");
+  assert.ok(A.events.some((e) => e.closed === "peer" && e.why === "revoked"));
+  assert.ok(await until(() => !A.L.sessions().includes(s1)), "and out of the live set once its socket has closed");
+  A.revoked.clear();
+  // (stale)
+  const s2 = A.L.adopt(await A.dial(B));
+  fresh = false;
+  await A.L.recheck();
+  assert.equal(s2.closed, true, "stale heads: closed");
+  assert.ok(A.events.some((e) => e.closed === "peer" && e.why === "stale"));
+  // (a dial while stale: refused before any socket)
+  const before = B.accepted.length;
+  await assert.rejects(A.dial(B), (e) => e.code === "stale_generation");
+  assert.equal(B.accepted.length, before, "no socket reached the peer");
+  fresh = true;
+  // (adopt: a dialed peer session only)
+  assert.ok(await until(() => B.accepted.length > 0));
+  assert.throws(() => B.L.adopt(B.accepted[0]), (e) => e.code === "bad_form", "an accepted session");
+  assert.throws(() => A.L.adopt({ kind: "browser", dialed: true }), (e) => e.code === "bad_form", "not a peer session");
 });

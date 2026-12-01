@@ -13,7 +13,7 @@ import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprin
 import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore } from "../lib/fleet/channel/accept.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
-import { PEER_RACE_MS, PeerUnreachable, SUPERSEDED, dialPeer, peerPrologue, peerSessions, startListener } from "../lib/fleet/host/listener.mjs";
+import { EARLY_FRAMES_MAX, PEER_RACE_MS, PeerUnreachable, SUPERSEDED, dialPeer, peerPrologue, peerSessions, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 let n = 60;
@@ -95,10 +95,15 @@ test("dialPeer refuses before any socket: a peer certificate outside the chain, 
   A.revoked.add(B.host);
   assert.equal(await code(A.dial(B)), "host_revoked", "a revoked peer (peerLive, before any socket)");
   A.revoked.clear();
-  for (const url of [B.url.replace("ws:", "http:"), `${B.url}/?x=1`, `${B.url}/#f`, `${B.url}/some/path`, B.url.replace("ws://", "ws://u:p@")]) {
+  for (const url of [B.url.replace("ws:", "http:"), `${B.url}/?x=1`, `${B.url}/#f`, `${B.url}/some/path`, B.url.replace("ws://", "ws://u:p@"),
+    `${B.url}/?`, `${B.url}/#`, `${B.url}/segment/..`, `${B.url}?`, `${B.url}//`, ` ${B.url}`]) {
     assert.equal(await code(A.dial({ bytes: B.bytes, url })), "bad_form", url);
   }
   assert.equal(B.accepted.length, 0, "no session from any of these");
+  // (a single trailing slash is the same origin: accepted)
+  const ok = await A.dial({ bytes: B.bytes, url: `${B.url}/` });
+  assert.equal(ok.peer.body.host, B.host);
+  ok.close();
 });
 
 test("the peer's Noise key is its certificate's, never the candidate's: a candidate pointing at another host's listener fails the handshake (PeerUnreachable), and so do a closed port and a peer that never answers", async (t) => {
@@ -300,4 +305,49 @@ test("a dialed session is rechecked like an accepted one once adopted: a revoked
   assert.ok(await until(() => B.accepted.length > 0));
   assert.throws(() => B.L.adopt(B.accepted[0]), (e) => e.code === "bad_form", "an accepted session");
   assert.throws(() => A.L.adopt({ kind: "browser", dialed: true }), (e) => e.code === "bad_form", "not a peer session");
+});
+
+/** A responder holding B's key that answers message 1 and then sends `frames` (encrypted) in the same turn as message 2. */
+async function eagerResponder(t, F, B, frames) {
+  const srv = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  t.after(() => srv.close());
+  await new Promise((r) => srv.once("listening", r));
+  srv.on("connection", (ws) => ws.once("message", (d) => {
+    const R = responder({ s: B.encKey, prologue: peerPrologue({ fleet: F.fleet, aud: AUD, to: B.host }) });
+    R.readMessage1(new Uint8Array(d));
+    const r2 = R.writeMessage2(enc(canonText({ host: B.host })));
+    ws.send(r2.message, { binary: true });
+    for (const f of frames) ws.send(r2.send.encrypt(AD, enc(f)), { binary: true });
+  }));
+  return `ws://127.0.0.1:${srv.address().port}`;
+}
+
+test("frames sent in the same turn as message 2 are not lost: the dialer delivers the first and second encrypted frames in order to its first subscriber", async (t) => {
+  const F = await fleetOf();
+  const A = await hostOn(t, F, await F.mkHost()), B = await F.mkHost();
+  const url = await eagerResponder(t, F, B, ["first frame", "second frame", "third frame"]);
+  const s = await A.dial({ bytes: B.bytes, url });
+  // (the subscriber comes a little later, as a handler would)
+  await new Promise((r) => setTimeout(r, 50));
+  const got = [];
+  s.deliver((ct) => got.push(dec(s.cipher.receive.decrypt(AD, ct))));
+  assert.ok(await until(() => got.length === 3), JSON.stringify(got));
+  assert.deepEqual(got, ["first frame", "second frame", "third frame"]);
+  s.close();
+});
+
+test("a session holds at most EARLY_FRAMES_MAX frames before its first subscriber: one more closes it (1008) rather than growing", async (t) => {
+  const F = await fleetOf();
+  const A = await hostOn(t, F, await F.mkHost()), B = await F.mkHost();
+  const url = await eagerResponder(t, F, B, Array.from({ length: EARLY_FRAMES_MAX + 1 }, (_, i) => `f${i}`));
+  const s = await A.dial({ bytes: B.bytes, url });
+  assert.ok(await until(() => s.closed), "closed past the bound");
+  const ok = await A.dial({ bytes: B.bytes, url: await eagerResponder(t, F, B, Array.from({ length: EARLY_FRAMES_MAX }, (_, i) => `g${i}`)) });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(ok.closed, false, "exactly the bound is held");
+  const got = [];
+  ok.deliver((ct) => got.push(dec(ok.cipher.receive.decrypt(AD, ct))));
+  assert.equal(got.length, EARLY_FRAMES_MAX);
+  assert.equal(got.at(-1), `g${EARLY_FRAMES_MAX - 1}`);
+  ok.close();
 });

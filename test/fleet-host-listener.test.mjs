@@ -455,3 +455,36 @@ test("SEC A's carry (#235 slots): every retire path (revocation, deprovision, re
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("SEC HOLD at 03bc1ef: the transferred fence is read strictly; a fence directory that can't be read refuses admission (fails closed), with or without a transferred fence in it", { skip: process.getuid?.() === 0 ? "chmod 000 doesn't stop root" : false }, async (t) => {
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const { chmodSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-fence-"));
+  const fence = join(dir, "fence");
+  t.after(() => { try { chmodSync(fence, 0o700); } catch { /* (absent) */ } rmSync(dir, { recursive: true, force: true }); });
+  const agents = new UserAgents(join(dir, "run"));
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, agents: [{ agent: s.agent, broker: ["browser"] }] } })), highwater: { gen: 3 } },
+    registry: { agent: () => ({ state: "running" }) }, deprovision: { record: () => null } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  const L = await startHostListener(x, { s: dir, agents, hub: makeHub(), uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  t.after(() => L.close().catch(() => {}));
+  s.port = L.addresses()[0].port;
+  agents.set(s.agent, { active: true });
+  const ok = await browserOpen(s, s.session());
+  assert.ok(ok.ws, "no fence directory at all: no fence, admitted");
+  ok.ws.close();
+  mkdirSync(join(fence, "transferred"), { recursive: true });
+  const ok2 = await browserOpen(s, s.session());
+  assert.ok(ok2.ws, "a readable fence directory without the agent's fence: admitted");
+  ok2.ws.close();
+  chmodSync(fence, 0o000);
+  assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "unreadable, no transferred fence in it: refused");
+  chmodSync(fence, 0o700);
+  writeFileSync(join(fence, "transferred", s.agent), "");
+  chmodSync(fence, 0o000);
+  assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "unreadable, with the transferred fence (SEC's repro): refused");
+  chmodSync(fence, 0o700);
+  assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "readable, with the transferred fence: refused");
+});

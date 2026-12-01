@@ -409,13 +409,15 @@ test("SEC A's carry (#235 slots): every retire path (revocation, deprovision, re
   const s = await setup(t);
   await s.L.close();
   const other = newId();
-  for (const path of ["revocation", "deprovision", "removed from the grant", "transferred"]) {
+  for (const path of ["revocation", "deleted", "deprovision", "removed from the grant", "transferred"]) {
     const dir = mkdtempSync(join(tmpdir(), "fleet-listener-retire-"));
     const agents = new UserAgents(join(dir, "run"));
     let granted = [s.agent, other];
     const grantBody = () => ({ gen: 3, agents: granted.map((agent) => ({ agent, broker: ["browser"] })) });
+    const reg = new Map(), dpRecords = new Map();
     const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: grantBody() })), highwater: { gen: 3 } },
-      deprovision: { ensure: () => ({ steps_done: [] }), markStep: () => {} }, registry: { agent: () => ({}) } };
+      deprovision: { ensure: (a) => { const r = { steps_done: [] }; dpRecords.set(a, r); return r; }, markStep: () => {}, record: (a) => dpRecords.get(a) ?? null },
+      registry: { agent: (a) => ({ state: reg.get(a) ?? "running" }) } };
     const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store,
       sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
     const hub = makeHub();
@@ -434,13 +436,21 @@ test("SEC A's carry (#235 slots): every retire path (revocation, deprovision, re
     assert.deepEqual(slots().sort(), [s.agent, `${s.agent}#streams`, other].sort(), `${path}: both slots before`);
     const closed = [next(drive.ws), next(streams.ws)];
     const fx = userEffects({ store, agents, procs: null, turns: null, fenceDir: join(dir, "fence"), s: dir, hub });
-    if (path === "revocation") await fx.brokerRevoke(s.agent);
-    else if (path === "deprovision") await fx.deprovision(s.agent);
+    // (each path as the executor leaves the durable state: revoked or deleted in the registry, a deprovision record,
+    //  the grant without the agent, the transferred fence; the grant otherwise still at host_gen 3, the agent active)
+    if (path === "revocation") { reg.set(s.agent, "revoked"); await fx.brokerRevoke(s.agent); }
+    else if (path === "deleted") { reg.set(s.agent, "deleted"); await fx.brokerRevoke(s.agent); }
+    else if (path === "deprovision") await fx.deprovision(s.agent); // (its record alone refuses: the registry's "deleted" is checked by the revocation path's twin)
     else if (path === "removed from the grant") { granted = [other]; await hub.grantChanged(); }
     else { raiseFence("transferred", s.agent, { dir: join(dir, "fence") }); await hub.grantChanged(); }
     assert.deepEqual(await Promise.all(closed), [{ closed: 4001 }, { closed: 4001 }], `${path}: no session survives`);
     assert.deepEqual(slots(), [other], `${path}: neither slot remains; the other agent's stays`);
     assert.equal(kept.ws.readyState, 1, `${path}: the other agent's session stays open`);
+    // (and it stays retired: with no slot left, admission itself refuses it, drive and streams alike, after the grant change too)
+    await hub.grantChanged();
+    assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, `${path}: a new drive session refused`);
+    assert.deepEqual(await browserOpen(s, s.session({ mode: "streams", scope: "agent" })), { closed: 1008 }, `${path}: a new streams session refused`);
+    assert.deepEqual(slots(), [other], `${path}: the refusals wrote nothing`);
     await L.close();
     rmSync(dir, { recursive: true, force: true });
   }

@@ -568,7 +568,7 @@ test("the engine right: the grant's host_engine AND the local switch; losing eit
   x.relay.tick();
   assert.deepEqual(a.s.closed, { code: CLOSE.engineOff, reason: "engine-off" });
   assert.deepEqual(b.s.closed, { code: CLOSE.engineOff, reason: "engine-off" });
-  assert.deepEqual(streamClose(CLOSE.engineOff, "engine-off"), { reason: "cancel", detail: "4403 engine-off" });
+  assert.deepEqual(streamClose(CLOSE.engineOff, "engine-off"), { reason: "engine-off", detail: "4403 engine-off" });
   assert.equal(x.page("terminal").error.code, CLOSE.engineOff);
   x.grant = { host_engine: true };
   const c = x.page("terminal");
@@ -673,9 +673,9 @@ test("a grant update to host_engine false closes the open kernel and terminal st
   const term = await s.streams.open("terminal", {}, WHO);
   s.x.grant = { host_engine: false };
   s.x.relay.tick(); // (TODO(fleet2): a grant-change event; until then the tick)
-  // (#233's close reasons have no "engine-off": "cancel", the relay's code and reason in the detail; the session goes on)
-  assert.deepEqual([k.closedWith.reason, k.closedWith.detail], ["cancel", "4403 engine-off"]);
-  assert.deepEqual([term.closedWith.reason, term.closedWith.detail], ["cancel", "4403 engine-off"]);
+  // (#233's server-only close reason "engine-off"; the session, and its chat, go on)
+  assert.deepEqual([k.closedWith.reason, k.closedWith.detail], ["engine-off", "4403 engine-off"]);
+  assert.deepEqual([term.closedWith.reason, term.closedWith.detail], ["engine-off", "4403 engine-off"]);
   assert.deepEqual(controls(s.x.runner).filter((c) => c.relay === "page-close").map((c) => c.gen), [1, 2]);
   assert.equal(s.ctl.recheck(), false);
   assert.equal((await s.streams.open("terminal", {}, WHO)).refused, "engine-off");
@@ -731,6 +731,28 @@ test("H2 over a stream: a send the stream rejects closes it error 1013, page-clo
   assert.equal(controls(s.x.runner).at(-1).relay, "page-close");
   assert.deepEqual(s.events.map((e) => `${e.remote}:${e.reason ?? ""}`), ["open:", "close:1013 the page isn't reading"]);
   assert.deepEqual(seen, []);
+});
+
+test("relay limits known at open are refused in accept, before open_ok: the fifth terminal is refused \"limit\"", async (t) => {
+  const s = session(t);
+  const four = [];
+  for (let i = 0; i < 4; i++) four.push(await s.streams.open("terminal", {}));
+  assert.ok(four.every((st) => st.refused === null && st.closedWith === null));
+  const n = s.x.runner.sent.length, g = s.x.relay.genHigh;
+  const fifth = await s.streams.open("terminal", {});
+  assert.equal(fifth.refused, "limit");
+  assert.equal(s.x.runner.sent.length, n); // (no page-open, no generation)
+  assert.equal(s.x.relay.genHigh, g);
+  assert.equal(`${s.events.at(-1).remote}:${s.events.at(-1).reason}`, "refuse:limit");
+  // (another session counts too: the relay's limit is the runner's)
+  const o = session(t, { x: s.x });
+  assert.equal((await o.streams.open("terminal", {})).refused, "limit");
+  // (the kernel channel replaces instead of refusing)
+  assert.equal((await o.streams.open("kernel", {})).refused, null);
+  assert.equal((await o.streams.open("kernel", {})).refused, null);
+  four[0].pageClose();
+  await settle();
+  assert.equal((await o.streams.open("terminal", {})).refused, null);
 });
 
 test("suspend over a stream: terminal input and kernel execute not delivered, nothing sent back, counted", async (t) => {
@@ -836,7 +858,7 @@ test("resume: the same scope, fleet and host only; any change, or the right gone
   const zt = await z.streams.open("terminal", {}, WHO);
   z.x.grant = {};
   assert.equal(z.ctl.resume(hostRecord()), false);
-  assert.deepEqual([zt.closedWith.reason, zt.closedWith.detail], ["cancel", "4403 engine-off"]);
+  assert.deepEqual([zt.closedWith.reason, zt.closedWith.detail], ["engine-off", "4403 engine-off"]);
 });
 
 test("audit (R4): open, refuse and close with their reasons; owner, host, scope, type, outcome and time only", async (t) => {
@@ -905,7 +927,7 @@ test("no rebinding: only a host-scope channel stream makes a page; no API takes 
   const mod = await import("../lib/fleet/host/remote-relay.mjs");
   assert.deepEqual(Object.getOwnPropertyNames(mod.HostRelay.prototype).sort(), [
     "ack", "attachRunner", "bucketOk", "constructor", "deliver", "drainOut", "end", "endPage", "finalClose", "sendFailed", "sendNow", "endRunner", "engineAllowed", "forward", "fromPage", "fromRunner",
-    "livePages", "nextGen", "nextSgen", "openPage", "pageClose", "pageGone", "push", "recheckEngine", "runnerGone", "sendControl",
+    "limitFor", "livePages", "nextGen", "nextSgen", "openPage", "pageClose", "pageGone", "push", "recheckEngine", "runnerGone", "sendControl",
     "setLocalEngine", "closePagesOf", "tick",
   ].sort());
   // (openPage's one caller in the host is registerRemote's handler, after admission; attachRunner's is the supervisor,

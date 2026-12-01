@@ -1,7 +1,7 @@
-// A STUB of #233's lib/fleet/channel/streams.mjs, the server side (agents-ui/channel-streams at bde3ebd6), until it is
+// A STUB of #233's lib/fleet/channel/streams.mjs, the server side (agents-ui/channel-streams at 24efab9e), until it is
 // on this branch: the same shape, enough for the remote kernel and terminal handlers' rows.
 //   handle(type, run, { accept }): accept(meta, type) decides every open BEFORE open_ok (true, or a promise of true,
-//     accepts; a refuse reason "forbidden" | "engine-off" | "no-engine-right" refuses with it; anything else, or a
+//     accepts; a refuse reason "limit" | "forbidden" | "engine-off" | "no-engine-right" refuses with it; anything else, or a
 //     throw, refuses "forbidden"); the stream gets no data until it's decided; then run(stream, meta);
 //   an unknown type is refused "unknown-type", a 17th live stream "limit";
 //   close(reason): the whole session, every stream at once; closed: Promise<{ reason, resumable: false }>;
@@ -10,7 +10,7 @@
 // Test-only: open(type, meta) (the page's open, resolving once decided), stream.push(message), stream.pageClose(),
 // stream.sendImpl (replace to make send reject or hang), stream.sent (what the host sent, as text).
 
-export const CLOSE_REASONS = Object.freeze(["done", "error", "cancel", "superseded"]);
+export const CLOSE_REASONS = Object.freeze(["done", "error", "cancel", "superseded", "engine-off"]); // (the last two: the server's only)
 export const REFUSE_REASONS = Object.freeze(["unknown-type", "limit", "forbidden", "engine-off", "no-engine-right"]);
 export const STREAM_TYPES = Object.freeze(["chat", "fleet", "files", "kernel", "terminal"]);
 const dec = new TextDecoder();
@@ -68,7 +68,7 @@ export class FakeStream {
   }
 }
 
-const refusal = (x) => (typeof x === "string" && x !== "unknown-type" && x !== "limit" && REFUSE_REASONS.includes(x) ? x : "forbidden");
+const refusal = (x) => (typeof x === "string" && x !== "unknown-type" && REFUSE_REASONS.includes(x) ? x : "forbidden");
 
 /** One session's server-side streams. */
 export function fakeStreams({ maxStreams = 16 } = {}) {

@@ -73,14 +73,15 @@ test("an unknown type is refused with unknown-type; a 17th stream with limit", a
   assert.equal(await code(() => w.client.open("chat", {})), "limit");
 });
 
-test("a kernel message of 4 MiB flows within a 256 KiB window and arrives whole", async () => {
+for (const type of ["kernel", "browser"]) test(`a ${type} message of 4 MiB flows within a 256 KiB window and arrives whole`, async () => {
+  assert.equal(CAPS[type], 4 * 1024 * 1024);
   const w = pair();
   let got = null;
-  w.server.handle("kernel", async (st) => { for await (const m of st) { got = m; } }, OPEN);
-  const p = w.client.open("kernel", { nb: "n1", entry: "python" });
+  w.server.handle(type, async (st) => { for await (const m of st) { got = m; } }, OPEN);
+  const p = w.client.open(type, type === "kernel" ? { nb: "n1", entry: "python" } : {});
   await w.run();
   const st = await p;
-  const big = new Uint8Array(CAPS.kernel);
+  const big = new Uint8Array(CAPS[type]);
   for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
   const done = st.send(big);
   await w.run(400);
@@ -88,7 +89,7 @@ test("a kernel message of 4 MiB flows within a 256 KiB window and arrives whole"
   assert.equal(got.length, big.length);
   assert.deepEqual(got.subarray(0, 1000), big.subarray(0, 1000));
   assert.equal(got[big.length - 1], big[big.length - 1]);
-  assert.equal(await code(() => st.send(new Uint8Array(CAPS.kernel + 1))), "limit");
+  assert.equal(await code(() => st.send(new Uint8Array(CAPS[type] + 1))), "limit");
 });
 
 test("round-robin: a terminal keystroke is not held behind a kernel flood", async () => {
@@ -370,6 +371,23 @@ test("sends wait for room uncopied, and at most WAITING wait per stream", async 
   await w.run();
   const codes = await Promise.race([Promise.all(pending.slice(-1)), new Promise((r) => setTimeout(() => r(["pending"]), 50))]);
   assert.deepEqual(codes, ["limit"]);
+});
+
+test("at most WAITING sends wait per stream, by count alone (zero-byte sends behind one waiting send)", async () => {
+  const w = pair();
+  w.server.handle("kernel", async () => {}, OPEN); // (reads nothing)
+  const p = w.client.open("kernel", {});
+  await w.run();
+  const s = await p;
+  const big = new Uint8Array(CAPS.kernel);
+  const pending = [];
+  for (let i = 0; i < 3; i++) pending.push(s.send(big).catch((e) => e.code)); // (the queue holds two; the third waits)
+  for (let i = 0; i < WAITING - 1; i++) pending.push(s.send(new Uint8Array(0)).catch((e) => e.code)); // (WAITING wait, far under WAITING_BYTES)
+  await w.run();
+  const over = await Promise.race([code(() => s.send(new Uint8Array(0))), new Promise((r) => setTimeout(() => r("waits"), 50))]);
+  assert.equal(over, "limit", "the WAITING+1th send is refused, not queued");
+  const early = await Promise.race([Promise.all(pending), new Promise((r) => setTimeout(() => r("pending"), 50))]);
+  assert.equal(early, "pending", "the ones waiting still wait");
 });
 
 test("resume after a large backlog: the replay is paced under the link's queue and arrives whole", async () => {

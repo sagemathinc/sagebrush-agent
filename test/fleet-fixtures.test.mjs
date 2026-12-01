@@ -31,7 +31,7 @@ test("the committed fixtures are exactly what the generator builds, and pin the 
 test("the agent's model bound in the fixtures is exactly the schema's", () => {
   const m = JSON.parse(readFileSync(new URL("../schema/fleet/fleet.schema.json", import.meta.url), "utf8")).$defs.grant_agent.properties.model;
   assert.deepEqual({ pattern: m.pattern, minLength: m.minLength, maxLength: m.maxLength }, F.model_bounds);
-  assert.equal(F.model_bounds.pattern, "^[A-Za-z0-9]([A-Za-z0-9_:@-]|[./][A-Za-z0-9_:@-])*$");
+  assert.equal(F.model_bounds.pattern, "^[A-Za-z0-9][A-Za-z0-9_:@-]*([./][A-Za-z0-9][A-Za-z0-9_:@-]*)*$");
   assert.equal(F.model_bounds.maxLength, 128);
 });
 

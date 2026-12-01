@@ -973,8 +973,8 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
   add("a lifetime over 1 hour", msg({ not_after_ms: NOW - 1000 + 3_600_001 }), "bad_form");
   add("an expired message", msg({ at_ms: NOW - 600_000, not_after_ms: NOW }), "grant_expired");
   add("a message from the future", msg({ at_ms: NOW + 300_001, not_after_ms: NOW + 600_000 }), "grant_expired");
-  add("a text of exactly 64 KiB", msg({ text: "\u00e9".repeat(32768) }), "deliver");
-  add("a text one byte over 64 KiB", msg({ text: "\u00e9".repeat(32768) + "x" }), "limit");
+  add("a text of exactly 32 KiB", msg({ text: "\u00e9".repeat(16384) }), "deliver");
+  add("a text one byte over 32 KiB", msg({ text: "\u00e9".repeat(16384) + "x" }), "limit");
   add("a message id already delivered (a replay)", m0, "replay", { seen: [id(154)] });
   add("a chain ahead of this host's: fetch first, never delivered on the claim", msg({ chain_seq: head + 1, head_hash: digest(33) }), "fetch chain");
   add("the same chain seq, another head (a fork)", msg({ head_hash: digest(33) }), "chain_fork");

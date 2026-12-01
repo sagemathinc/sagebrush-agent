@@ -2,11 +2,11 @@
 // version answer. Rows named "claude-path: …". POSIX only.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bindExecutable, boundedRun, CLAUDE_PATH_REASONS, claudeVersionOf, ClaudePathError, minimalEnv, recheck } from "../lib/claude-path.mjs";
+import { bindExecutable, boundedRun, heldSpawn, CLAUDE_PATH_REASONS, claudeVersionOf, ClaudePathError, minimalEnv, recheck } from "../lib/claude-path.mjs";
 
 const skip = process.platform === "win32" ? "POSIX only" : false;
 const UID = process.getuid?.();
@@ -369,5 +369,174 @@ test("claude-path: a hard link to the bound file from elsewhere doesn't change i
   linkSync(f, join(b, "second-name"));
   // (the link count changes, but the identity is device, inode, size, mtime, mode and owner: unchanged)
   assert.equal(reason(() => recheck(r, { lstat: hostLstat })), "ok");
+  rmSync(b, { recursive: true });
+});
+
+// (a long run's holder: CliRun's spawn. The rows record every signal sent to the group, and when)
+const exitOf = (held) => new Promise((r) => { held.once("exit", (code, signal) => r({ code, signal })); held.once("error", (e) => r({ error: e })); });
+const readPid = async (f) => { for (let i = 0; i < 200; i++) { try { const t = readFileSync(f, "utf8").trim(); if (t) return Number(t); } catch {} await new Promise((r) => setTimeout(r, 10)); } throw new Error("no pid"); };
+function recordKills(pg) {
+  const realKill = process.kill, log = [];
+  process.kill = function (pid, sig) { if (pid === -pg()) log.push(sig); return realKill.call(process, pid, sig); };
+  return { log, restore: () => { process.kill = realKill; } };
+}
+
+test("claude-path: a long run's group gets TERM, then KILL at the helper's exit; a grandchild that ignores TERM is ended; no signal after the holder is gone", { skip, timeout: 30_000 }, async () => {
+  const b = base();
+  const gp = join(b, "gp");
+  const f = exe(b, "helper", `#!/bin/sh\n(trap '' TERM; exec sleep 600) &\necho $! > ${JSON.stringify(gp)}\nexec sleep 600\n`);
+  const held = heldSpawn(f, [], { env: {}, cwd: b });
+  const exited = exitOf(held);
+  const grandchild = await readPid(gp);
+  const k = recordKills(() => held.pid);
+  try {
+    const t0 = Date.now();
+    const err = await held.end({ graceMs: 10_000, boundMs: 10_000 });
+    assert.equal(err, null);
+    assert.ok(Date.now() - t0 < 5_000, "the KILL came at the helper's exit, not after the grace");
+    assert.deepEqual(k.log, ["SIGTERM", "SIGKILL"]);
+    assert.equal((await exited).signal, "SIGTERM", "the helper ended on the TERM");
+    assert.equal(held.alive(), false);
+    assert.equal(held.signal("SIGKILL"), false, "nothing is sent once the holder is gone");
+    assert.deepEqual(k.log, ["SIGTERM", "SIGKILL"]);
+    assert.ok(await gone(grandchild), "the grandchild is gone");
+  } finally { k.restore(); try { process.kill(grandchild, "SIGKILL"); } catch {} }
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: a long run whose helper ignores TERM is KILLed after the grace", { skip, timeout: 30_000 }, async () => {
+  const b = base();
+  const pf = join(b, "pid");
+  const f = exe(b, "helper", `#!/bin/sh\ntrap '' TERM\necho $$ > ${JSON.stringify(pf)}\nexec sleep 600\n`);
+  const held = heldSpawn(f, [], { env: {}, cwd: b });
+  const exited = exitOf(held);
+  const pid = await readPid(pf);
+  const k = recordKills(() => held.pid);
+  try {
+    const t0 = Date.now();
+    assert.equal(await held.end({ graceMs: 400, boundMs: 10_000 }), null);
+    assert.ok(Date.now() - t0 >= 400, "TERM was ignored: the KILL waited for the grace");
+    assert.deepEqual(k.log, ["SIGTERM", "SIGKILL"]);
+    await exited;
+    assert.ok(await gone(pid));
+  } finally { k.restore(); try { process.kill(pid, "SIGKILL"); } catch {} }
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: a long run's output ends when the helper and its group let go of it, while the holder still lives", { skip, timeout: 30_000 }, async () => {
+  const b = base();
+  const f = exe(b, "helper", "#!/bin/sh\necho hi\necho err >&2\n");
+  const held = heldSpawn(f, [], { env: {}, cwd: b });
+  let out = "";
+  held.stdout.setEncoding("utf8").on("data", (d) => { out += d; });
+  held.stderr.resume();
+  const ended = (st) => new Promise((r) => st.once("end", r));
+  let t;
+  try {
+    const r = await Promise.race([Promise.all([ended(held.stdout), ended(held.stderr), exitOf(held)]).then(() => "ended"),
+      new Promise((res) => { t = setTimeout(() => res("still open"), 5_000); })]);
+    assert.equal(r, "ended", "nothing but the helper held its output");
+    assert.equal(out, "hi\n");
+    assert.equal(held.alive(), true, "the holder keeps the group's id until it is ended");
+  } finally { clearTimeout(t); assert.equal(await held.end({ graceMs: 10_000, boundMs: 10_000 }), null); }
+  assert.equal(held.alive(), false);
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: a long run that can't start says so; its holder is ended", { skip, timeout: 30_000 }, async () => {
+  const held = heldSpawn("/nonexistent/claude", [], { env: {}, cwd: "/" });
+  const r = await exitOf(held);
+  assert.match(String(r.error?.message), /ENOENT/);
+  assert.equal(await held.end({ graceMs: 10_000, boundMs: 10_000 }), null);
+  assert.equal(held.alive(), false);
+});
+
+test("claude-path: a holder that can't start (its cwd is gone) is terminal at once: an error, no group, end() resolves", { skip, timeout: 30_000 }, async () => {
+  const b = base(); const gone = join(b, "gone"); // (never created)
+  const held = heldSpawn(process.execPath, ["-e", ""], { env: {}, cwd: gone });
+  const r = await exitOf(held);
+  assert.match(String(r.error?.message), /ENOENT/);
+  assert.equal(held.pid, undefined, "no holder, so no group id");
+  assert.equal(held.alive(), false, "a holder that never started is gone");
+  assert.equal(held.signal("SIGTERM"), false, "no signal to a group that never existed");
+  const t0 = Date.now();
+  assert.equal(await held.end({ graceMs: 10_000, boundMs: 10_000 }), null, "end() reports no survivor");
+  assert.ok(Date.now() - t0 < 2_000, "end() doesn't wait out the grace or the bound");
+  rmSync(b, { recursive: true });
+});
+
+// (a swap between this side's last re-check and the holder's exec: the holder looks again just before its exec)
+const swapTo = (f, body) => { const t = f + ".new"; writeFileSync(t, body); chmodSync(t, 0o755); renameSync(t, f); };
+
+test("claude-path: a swap after the re-check is caught by the holder: the version check refuses identity_changed and runs nothing", { skip, timeout: 30_000 }, async () => {
+  const b = base(), f = exe(b, "claude"), ran = join(b, "ran");
+  const bound = bind(f);
+  // (run: swap the file in the window after claudeVersionOf's recheck, then the real bounded run)
+  const swapThenRun = (file, args, opts) => { swapTo(f, `#!/bin/sh\ntouch ${JSON.stringify(ran)}\necho '2.1.330 (Claude Code)'\n`); return boundedRun(file, args, opts); };
+  await assert.rejects(claudeVersionOf(bound, ["2.1.330"], { run: swapThenRun, env: {}, lstat: hostLstat }), (e) => e.reason === "identity_changed");
+  assert.equal(existsSync(ran), false, "the replacement never ran");
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: a swap after the re-check is caught by the holder of a long run: identity_changed, nothing run", { skip, timeout: 30_000 }, async () => {
+  const b = base(), f = exe(b, "claude", "#!/bin/sh\nexit 0\n"), ran = join(b, "ran");
+  const bound = bind(f);
+  recheck(bound, { lstat: hostLstat }); // (this side's last re-check passes)
+  swapTo(f, `#!/bin/sh\ntouch ${JSON.stringify(ran)}\nexit 1\n`); // (then the swap, before the exec)
+  const h = heldSpawn(f, [], { env: {}, cwd: "/", expect: bound.identity });
+  const e = await new Promise((r) => { h.once("error", r); h.once("exit", () => r(null)); });
+  assert.ok(e instanceof ClaudePathError && e.reason === "identity_changed", `refused: ${e?.message}`);
+  assert.equal(existsSync(ran), false, "the replacement never ran");
+  assert.equal(await h.end({ graceMs: 100, boundMs: 5000 }), null);
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: with the identity unchanged, the holder runs the bound file (the check doesn't refuse what was bound)", { skip, timeout: 30_000 }, async () => {
+  const b = base(), f = exe(b, "claude");
+  const bound = bind(f);
+  const r = await boundedRun(f, ["--version"], { env: {}, cwd: "/", expect: bound.identity });
+  assert.equal(r.identityChanged, false);
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout, "2.1.330 (Claude Code)\n");
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: when this process dies during a bounded run (the version check), its holder ends its own group too", { skip, timeout: 30_000 }, async () => {
+  const b = base();
+  const pf = join(b, "pid");
+  // (a version check that hangs: the helper records its pid and its holder's, then waits, ignoring TERM)
+  const f = exe(b, "helper", `#!/bin/sh\ntrap '' TERM\necho "$$ $PPID" > ${JSON.stringify(pf)}\nexec sleep 600\n`);
+  const lib = new URL("../lib/claude-path.mjs", import.meta.url).href;
+  const parent = spawn(process.execPath, ["--input-type=module", "-e",
+    `import { boundedRun } from ${JSON.stringify(lib)}; boundedRun(${JSON.stringify(f)}, ["--version"], { env: {}, cwd: "/", timeoutMs: 600000 }); setInterval(() => {}, 1 << 30);`],
+  { stdio: ["ignore", "ignore", "inherit"] });
+  let helper, holderPid;
+  for (let i = 0; i < 200 && !helper; i++) {
+    try { [helper, holderPid] = readFileSync(pf, "utf8").trim().split(" ").map(Number); } catch { await new Promise((r) => setTimeout(r, 50)); }
+  }
+  assert.ok(helper > 0 && holderPid > 0, "the helper started under its holder");
+  parent.kill("SIGKILL");
+  try {
+    assert.ok(await gone(holderPid), "the holder is gone");
+    assert.ok(await gone(helper), "the helper, which ignores TERM, is gone");
+  } finally { try { process.kill(helper, "SIGKILL"); } catch {} try { process.kill(-holderPid, "SIGKILL"); } catch {} }
+  rmSync(b, { recursive: true });
+});
+
+test("claude-path: when this process dies, the holder ends its own group (nothing is left running)", { skip, timeout: 30_000 }, async () => {
+  const b = base();
+  const pf = join(b, "pid");
+  const f = exe(b, "helper", `#!/bin/sh\ntrap '' TERM\necho $$ > ${JSON.stringify(pf)}\nexec sleep 600\n`);
+  const lib = new URL("../lib/claude-path.mjs", import.meta.url).href;
+  const parent = spawn(process.execPath, ["--input-type=module", "-e",
+    `import { heldSpawn } from ${JSON.stringify(lib)}; const h = heldSpawn(${JSON.stringify(f)}, [], { env: {}, cwd: "/" }); console.log(h.pid); setInterval(() => {}, 1 << 30);`],
+  { stdio: ["ignore", "pipe", "inherit"] });
+  const holderPid = Number(await new Promise((r) => parent.stdout.once("data", (d) => r(String(d).trim()))));
+  const helper = await readPid(pf);
+  parent.kill("SIGKILL");
+  try {
+    assert.ok(await gone(holderPid), "the holder is gone");
+    assert.ok(await gone(helper), "the helper, which ignores TERM, is gone");
+  } finally { try { process.kill(helper, "SIGKILL"); } catch {} try { process.kill(-holderPid, "SIGKILL"); } catch {} }
   rmSync(b, { recursive: true });
 });

@@ -182,6 +182,15 @@ test("envelope: the type and signer are in the signed bytes; signer kinds per ty
   assert.equal(code(() => open(addish, ctx)), "ok");
   assert.equal(code(() => open(withSig2, ctx)), "bad_form");
   assert.equal(Object.keys(TYPES).length, 20);
+  // (device-binding-and-browser-channel-d1.md §2: a bound key signs browser-session records only; bind entries are
+  // device-chain entries, which a bound key never signs, so a binding is one level only)
+  assert.equal(code(() => seal("sb.browser-session.v1", { ...signer, kind: "bound" }, body, dev)), "ok");
+  assert.equal(code(() => seal("sb.browser-session.v1", signer, body, dev)), "ok");
+  assert.deepEqual(Object.keys(TYPES).filter((t) => TYPES[t].includes("bound")), ["sb.browser-session.v1"]);
+  assert.equal(code(() => seal("sb.device-chain.v1", { ...signer, kind: "bound" }, body, dev)), "bad_signature");
+  assert.equal(code(() => seal("sb.host-op.v1", { ...signer, kind: "bound" }, body, dev)), "bad_signature");
+  assert.equal(code(() => seal("sb.approval.v1", { ...signer, kind: "bound" }, body, dev)), "bad_signature");
+  assert.equal(code(() => seal("sb.device-binding.v1", signer, body, dev)), "bad_form", "no binding envelope type (d1.2 §2e)");
   // (agent messages, agent-messages r6 §2: a person's message is signed by a device only, a host's record by a host only)
   assert.equal(code(() => seal("sb.agent-message.v1", { ...signer, kind: "host" }, body, host)), "bad_signature");
   assert.equal(code(() => seal("sb.agent-reply.v1", signer, body, dev)), "bad_signature");

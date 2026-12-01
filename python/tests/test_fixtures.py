@@ -25,7 +25,7 @@ from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export 
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 513, "hpke": 34}
+COUNTS = {"fleet": 520, "hpke": 34}
 
 
 def load(name):
@@ -335,7 +335,9 @@ class FleetFixtures(Cases):
                 if r["status"] != "ahead":
                     raise AssertionError("not ahead at the pin")
             one = result(first)
-            got = result(lambda c=c: out.setdefault("t", finalize_fleet_head(enc(c["bytes"]), fetched[c["fetched"]], {**self.ctx, "host": FH["host"], "nonce": FH["nonce"], "grant": grant})))
+            got = result(lambda c=c: out.setdefault("t", finalize_fleet_head(enc(c["bytes"]), fetched[c["fetched"]], {
+                **self.ctx, "host": FH["host"], "nonce": FH["nonce"], "nonce_seen": lambda _, c=c: c.get("nonce_seen") is True, "now": c.get("now_ms", FH["now_ms"]),
+                "grant": c.get("grant", grant)})))
             t = out.get("t")
             o = freshness(st, {"kind": "poll-ok-ahead-verified", "receipt": t} if t else {"kind": "poll-invalid"}, 1000)
             rows.append(("finalize: " + c["name"], f"{one} {got} {js(o['admit'])}", f"ok {c['expect']} {js(c['resumes'])}"))

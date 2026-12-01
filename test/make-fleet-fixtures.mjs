@@ -708,7 +708,12 @@ export async function build() {
   push(enc(next(N, nId, "service-key", { service_key: { id: id(170), alg: "ed25519", key: b64(S3.raw) } }))); push(policyOn());
   const fetchedRotated = [...entries];
   restore();
-  const FH = buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed, fetchedPlain, fetchedRotated, S3 });
+  // (and a rotation AFTER the first new entry: a policy entry, the rotation to S3, a policy entry)
+  push(policyOn());
+  push(enc(next(N, nId, "service-key", { service_key: { id: id(170), alg: "ed25519", key: b64(S3.raw) } }))); push(policyOn());
+  const fetchedRotatedLater = [...entries];
+  restore();
+  const FH = buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed, fetchedPlain, fetchedRotated, fetchedRotatedLater, S3 });
 
   return {
     $comment: "Shared fleet-protocol vectors (agent-autonomous-schemas.md r2.5 §9, §3.7.5, §3.8.3). Built by test/make-fleet-fixtures.mjs; every implementation must agree with every case. Mock data only: no real key, device or host.",
@@ -735,7 +740,7 @@ export async function build() {
 }
 
 // (section 13, the freshness receipts and the timer)
-function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed, fetchedPlain, fetchedRotated, S3 }) {
+function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Seq, s2Seq, headAt, id, keyFromSeed, seed, fetchedPlain, fetchedRotated, fetchedRotatedLater, S3 }) {
   const sv = (sid, k) => ({ kind: "service", id: sid, alg: "ed25519", key: k.key });
   const d = (n) => b64(new Uint8Array(32).fill(n));
   const nonce = d(41), other = d(42);
@@ -827,10 +832,10 @@ function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Se
     { name: "an ahead receipt counts only once the fetch verifies", steps: [
       step(0, { kind: "poll-sent", nonce: d(70) }, SUSPEND), step(1000, { kind: "poll-ok-equal", receipt: r(d(70), "ahead", higher) }, SUSPEND),
       step(2000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(70), "ahead", higher), pins: higher } }, SUSPEND),
-      step(3000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(70), "ahead", higher), finalized: true, pins: higher } }, { ...RUN, pins: higher })] },
+      step(3000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(70), "ahead", higher), finalized: true, finalized_at_ms: NOW, pins: higher } }, { ...RUN, pins: higher })] },
     { name: "a fetch that didn't reach the receipt's head counts for nothing", steps: [
       step(0, { kind: "poll-sent", nonce: d(71) }, SUSPEND),
-      step(1000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(71), "ahead", { ...higher, chain_seq: higher.chain_seq + 1, head_hash: d(59) }), finalized: true, pins: higher } }, { ...SUSPEND, pins: known })] },
+      step(1000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(71), "ahead", { ...higher, chain_seq: higher.chain_seq + 1, head_hash: d(59) }), finalized: true, finalized_at_ms: NOW, pins: higher } }, { ...SUSPEND, pins: known })] },
     { name: "the deadline tracks the monotonic clock, not wall time", steps: [
       { ...step(0, { kind: "poll-sent", nonce: d(72) }, SUSPEND), wall: NOW },
       { ...step(1000, { kind: "poll-ok-equal", receipt: r(d(72)) }, RUN), wall: NOW + 1000 },
@@ -839,6 +844,11 @@ function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Se
     { name: "a push between a poll and its receipt: the push resumes; the receipt, now below the pins, doesn't reset", steps: [
       step(0, { kind: "poll-sent", nonce: d(75) }, SUSPEND), step(1000, { kind: "push", pins: higher }, { ...RUN, pins: higher }),
       step(2000, { kind: "poll-ok-equal", receipt: r(d(75)) }, { ...RUN, pins: higher }), step(301_000, { kind: "poll-invalid" }, SUSPEND)] },
+    { name: "a finalized result without its finalize instant, or for another nonce, never resumes", steps: [
+      step(0, { kind: "poll-sent", nonce: d(77) }, SUSPEND),
+      step(1000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(77), "ahead", higher), finalized: true, pins: higher } }, { ...SUSPEND, pins: known }),
+      step(2000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(78), "ahead", higher), finalized: true, finalized_at_ms: NOW, pins: higher } }, { ...SUSPEND, pins: known }),
+      step(3000, { kind: "poll-ok-ahead-verified", receipt: { ...r(d(77), "ahead", higher), finalized: true, finalized_at_ms: NOW, pins: higher } }, { ...RUN, pins: higher })] },
   ];
   // the second phase: each receipt is ahead at the honest pin (verifyFleetHead), then finalized against a fetched chain
   // (finalizeFleetHead) and, when it is, fed to the timer as poll-ok-ahead-verified; `resumes` is the timer's answer
@@ -852,7 +862,19 @@ function buildFleetHeads({ fleet, host, N, nId, signer, S1, S2, s1Id, s2Id, s1Se
   addFin("the new key at the claimed seq: finalized, and it resumes", head({ chain_seq: top, head_hash: chainHash(fetchedRotated, top) }, S3, sv(id(170), S3)), "rotated", "ok", true);
   addFin("a head the fetched chain doesn't have at that seq: refused", head({ chain_seq: top, head_hash: d(73) }), "plain", "chain_fork", false);
   addFin("a seq past the fetched head: refused", head({ chain_seq: top + 1, head_hash: d(74) }), "plain", "device_unknown", false);
-  const finalize = { chains: { plain: fetchedPlain, rotated: fetchedRotated }, cases: fin };
+  // (the freshness and grant checks at finalize: `now_ms` is the wall clock when the fetch completes, `nonce_seen`
+  // whether another success consumed the nonce meanwhile, `grant` the fetched grant when it isn't the pinned one)
+  const ok7 = head({ chain_seq: top, head_hash: chainHash(fetchedPlain, top) });
+  fin.push(
+    { name: "finalized 20 s after verify, inside the receipt's window: it resumes", bytes: ok7, fetched: "plain", now_ms: NOW + 20_000, expect: "ok", resumes: true },
+    { name: "fresh at verify, expired by finalize (an hour later): refused, the timer stays suspended", bytes: ok7, fetched: "plain", now_ms: NOW + 3_600_000, expect: "clock_skew", resumes: false },
+    { name: "the nonce consumed during the fetch (another success first): refused", bytes: ok7, fetched: "plain", nonce_seen: true, expect: "replay", resumes: false },
+    { name: "the fetched chain matches, the fetched grant has another digest: refused", bytes: ok7, fetched: "plain", grant: { gen: known.grant_gen, digest: d(76) }, expect: "stale_generation", resumes: false },
+    { name: "the fetched chain matches, the fetched grant has another gen: refused", bytes: ok7, fetched: "plain", grant: { gen: known.grant_gen + 1, digest: known.grant_digest }, expect: "stale_generation", resumes: false },
+    { name: "a key rotated after the receipt's seq, before the fetched head: the old key holds at the receipt's seq, and it resumes",
+      bytes: head({ chain_seq: headAt.seq + 1, head_hash: chainHash(fetchedRotatedLater, headAt.seq + 1) }), fetched: "rotatedLater", expect: "ok", resumes: true },
+  );
+  const finalize = { chains: { plain: fetchedPlain, rotated: fetchedRotated, rotatedLater: fetchedRotatedLater }, cases: fin };
   return { host, nonce, known, now_ms: NOW, cases, freshness, finalize, deadline_ms: 300_000, control_events: ["poll-ok-equal", "poll-ok-ahead-verified", "push"] };
 }
 

@@ -230,7 +230,9 @@ export async function checkFixtures(core, F) {
           const r = await core.verifyFleetHead(enc(c.bytes), { ...ctx, chain: fc, host: FH.host, nonce: FH.nonce, nonceSeen: () => false, now: FH.now_ms, known: FH.known });
           if (r.status !== "ahead") throw new Error("not ahead at the pin");
         });
-        const got = await result(async () => { token = await core.finalizeFleetHead(enc(c.bytes), fetched[c.fetched], { ...ctx, host: FH.host, nonce: FH.nonce, grant }); });
+        const got = await result(async () => {
+          token = await core.finalizeFleetHead(enc(c.bytes), fetched[c.fetched], { ...ctx, host: FH.host, nonce: FH.nonce, nonceSeen: () => c.nonce_seen === true, now: c.now_ms ?? FH.now_ms, grant: c.grant ?? grant });
+        });
         const o = core.freshness(st, token ? { kind: "poll-ok-ahead-verified", receipt: token } : { kind: "poll-invalid" }, 1000);
         check("fleet_head_finalize", c.name, `${first} ${got} ${o.admit}`, `ok ${c.expect} ${c.resumes}`);
       }

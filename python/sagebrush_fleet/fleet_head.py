@@ -33,6 +33,16 @@ def _order(known_n, known_h, n, h, code):
     return "equal"
 
 
+def _clock_rule(b, now):
+    if not isinstance(now, int) or isinstance(now, bool):
+        raise TypeError("a receipt is checked against the wall clock (ctx now)")
+    life = b["expires_at_ms"] - b["issued_at_ms"]
+    if not (0 < life <= RECEIPT_LIFE_MS):
+        refuse("bad_form", "a receipt lives more than 0 and at most 60 s")
+    if b["issued_at_ms"] > now + RECEIPT_SKEW_MS or now > b["expires_at_ms"] + RECEIPT_SKEW_MS or now - b["issued_at_ms"] > RECEIPT_AGE_MS:
+        refuse("clock_skew", "outside the receipt's window")
+
+
 def verify_fleet_head(data: bytes, ctx):
     """ctx: { aud, fleet, chain, host, nonce, nonce_seen(nonce), now, known: { chain_seq, head_hash, grant_gen,
     grant_digest } }. The same checks, in the same order, as verifyFleetHead."""
@@ -60,12 +70,7 @@ def verify_fleet_head(data: bytes, ctx):
         refuse("replay", "not the nonce this host just sent")
     if ctx["nonce_seen"](b["nonce"]):
         refuse("replay", "this nonce was answered before")
-    life = b["expires_at_ms"] - b["issued_at_ms"]
-    if not (0 < life <= RECEIPT_LIFE_MS):
-        refuse("bad_form", "a receipt lives more than 0 and at most 60 s")
-    now = ctx["now"]
-    if b["issued_at_ms"] > now + RECEIPT_SKEW_MS or now > b["expires_at_ms"] + RECEIPT_SKEW_MS or now - b["issued_at_ms"] > RECEIPT_AGE_MS:
-        refuse("clock_skew", "outside the receipt's window")
+    _clock_rule(b, ctx["now"])
     if (b["grant_gen"] is None) != (b["grant_digest"] is None):
         refuse("bad_form", "grant_gen and grant_digest are both null or both set")
     k = ctx["known"]
@@ -83,7 +88,8 @@ def verify_fleet_head(data: bytes, ctx):
 def finalize_fleet_head(data: bytes, chain, ctx):
     """The second phase of an "ahead" receipt (finalizeFleetHead): the original bytes re-opened with the service key in
     force at the receipt's seq on the fetched chain, and its heads required to be the fetched ones. ctx: { aud, fleet,
-    host, nonce, grant: { gen, digest } | None }."""
+    host, nonce, nonce_seen(nonce), now, grant: { gen, digest } | None }. Freshness is re-checked here: the nonce is
+    unconsumed and the clock rule holds at now."""
     def resolve_key(signer, t, body):
         if t != FLEET_HEAD_TYPE:
             refuse("bad_form", "another type")
@@ -95,6 +101,9 @@ def finalize_fleet_head(data: bytes, chain, ctx):
         refuse("not_granted", "a receipt for another host")
     if b["nonce"] != ctx["nonce"]:
         refuse("replay", "not the nonce this host sent")
+    if ctx["nonce_seen"](b["nonce"]):
+        refuse("replay", "this nonce was consumed during the fetch")
+    _clock_rule(b, ctx.get("now"))
     if b["chain_seq"] > chain.seq:
         refuse("device_unknown", "past the fetched head")
     if chain.hashes[b["chain_seq"]] != b["head_hash"]:
@@ -102,7 +111,7 @@ def finalize_fleet_head(data: bytes, chain, ctx):
     g = ctx.get("grant") or {"gen": None, "digest": None}
     if b["grant_gen"] != g["gen"] or b["grant_digest"] != g["digest"]:
         refuse("stale_generation", "not the fetched grant")
-    return {"status": "ahead", "finalized": True, "nonce": b["nonce"], **{x: b[x] for x in PIN_KEYS},
+    return {"status": "ahead", "finalized": True, "finalized_at_ms": ctx["now"], "nonce": b["nonce"], **{x: b[x] for x in PIN_KEYS},
             "pins": {"chain_seq": chain.seq, "head_hash": chain.head, "grant_gen": g["gen"], "grant_digest": g["digest"]}}
 
 
@@ -153,7 +162,7 @@ def freshness(state, event, mono):
             ok = True
     elif kind == "poll-ok-ahead-verified":
         r = event.get("receipt")
-        if pending_receipt(r) and r["status"] == "ahead" and r.get("finalized") is True and r.get("pins") \
+        if pending_receipt(r) and r["status"] == "ahead" and r.get("finalized") is True and isinstance(r.get("finalized_at_ms"), int) and r.get("pins") \
                 and _forward(_compare(s["pins"], r["pins"])) and _not_lower(_compare(r, r["pins"])):
             s["pins"] = _pins(r["pins"])
             ok = True

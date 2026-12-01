@@ -35,6 +35,7 @@
   "lib/fleet/bytes.mjs",
   "lib/fleet/core/agent-bounds.mjs",
   "lib/fleet/core/bytes.mjs",
+  "lib/fleet/core/candidates.mjs",
   "lib/fleet/core/canon.mjs",
   "lib/fleet/core/canonical.mjs",
   "lib/fleet/core/chain-service.mjs",

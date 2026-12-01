@@ -137,6 +137,36 @@ export async function checkFixtures(core, F) {
       check("bound_records", c.name, got, c.expect);
     }
   }
+  // a host's candidate list (fleet reachability r2 §4): each case opened as its ctx says, then the dialers' views
+  const C = F.host_candidates;
+  if (C) {
+    const hex = (h) => Uint8Array.from(h.match(/../g) ?? [], (x) => parseInt(x, 16));
+    const cc = await core.replayChain(C.chain.map(enc), ctx);
+    const ccert = await core.verifyHostCert(enc(C.host_cert), { ...ctx, chain: cc });
+    const keys = {};
+    for (const [name, p] of Object.entries(C.peers)) keys[name] = await core.deriveKeyPair(hex(p.enc_ikm));
+    const selfOf = (s) => (s === null ? undefined : s === "p2-as-p1" ? { host: C.peers.p1.host, encKey: keys.p2 } : { host: C.peers[s].host, encKey: keys[s] });
+    const addrs = (l) => l.map((c) => c.addr).join(" ");
+    for (const c of C.cases) {
+      let r = null;
+      const x = c.ctx;
+      const got = await result(async () => {
+        r = await core.openHostCandidates(enc(c.bytes), {
+          ...ctx, cert: ccert, hostRevoked: () => x.revoked === true, now: F.now_ms, self: selfOf(x.self),
+          current: x.current ? { rev: x.current.rev, bytes: enc(x.current.bytes) } : null,
+        });
+      });
+      check("host_candidates", c.name, got, c.expect);
+      if (c.browser) check("host_candidates", `${c.name}: its browser entries`, r && addrs(r.browser), c.browser.join(" "));
+      if (c.host) check("host_candidates", `${c.name}: its host entries`, r && addrs(r.host), c.host.join(" "));
+    }
+    for (const c of C.usable) {
+      let out = null;
+      const got = await result(() => { out = core.usableCandidates(c.list, c.opts); });
+      check("usable_candidates", c.name, got === "ok" ? addrs(out) : got, Array.isArray(c.expect) ? c.expect.join(" ") : c.expect);
+    }
+    check("host_candidates", "the fleet listener's port", core.FLEET_LISTEN_PORT, C.listen_port);
+  }
   return { bad, n };
 }
 

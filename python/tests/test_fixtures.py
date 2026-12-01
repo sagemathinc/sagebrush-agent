@@ -16,13 +16,14 @@ sys.path.insert(0, str(ROOT / "python"))
 from sagebrush_fleet import (  # noqa: E402
     FleetError, apply_chain_entry, canon_text, derive_key_pair, device_key, is_id, key_id, open_cap, open_envelope,
     parse_canonical, replay, service_key_at, lease_key_at, verify_lease_request, verify_execution_lease, verify_fence_ack, unb64, verify_approval, verify_grant, verify_grant_ack, verify_host_cert, verify_host_op,
-    verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host,
+    verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host, open_host_candidates, usable_candidates,
 )
+from sagebrush_fleet.candidates import FLEET_LISTEN_PORT  # noqa: E402
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 298, "hpke": 34}
+COUNTS = {"fleet": 386, "hpke": 34}
 
 
 def load(name):
@@ -206,10 +207,50 @@ class FleetFixtures(Cases):
 
         self.each("transfer_hosts", ((c["name"], run(c), f"ok first={str(c['first']).lower()}" if c["expect"] == "ok" else c["expect"]) for c in self.F["transfers"]["hosts"]))
 
+    def test_host_candidates(self):
+        C = self.F["host_candidates"]
+        chain = replay([enc(x) for x in C["chain"]], self.ctx)
+        cert = verify_host_cert(enc(C["host_cert"]), {**self.ctx, "chain": chain})
+        keys = {name: derive_key_pair(bytes.fromhex(p["enc_ikm"])) for name, p in C["peers"].items()}
+
+        def self_of(s):
+            if s is None:
+                return None
+            if s == "p2-as-p1":
+                return {"host": C["peers"]["p1"]["host"], "enc_key": keys["p2"]}
+            return {"host": C["peers"][s]["host"], "enc_key": keys[s]}
+
+        def addrs(lst):
+            return " ".join(c["addr"] for c in lst)
+
+        rows = []
+        for c in C["cases"]:
+            x, out = c["ctx"], {}
+            cur = x.get("current")
+            ctx = {
+                **self.ctx, "cert": cert, "host_revoked": lambda _, x=x: x.get("revoked") is True, "now": self.F["now_ms"], "self": self_of(x.get("self")),
+                "current": cur and {"rev": cur["rev"], "bytes": enc(cur["bytes"])},
+            }
+            rows.append((c["name"], result(lambda c=c, ctx=ctx, out=out: out.setdefault("r", open_host_candidates(enc(c["bytes"]), ctx))), c["expect"]))
+            r = out.get("r")
+            if c.get("browser") is not None:
+                rows.append((c["name"] + ": its browser entries", r and addrs(r["browser"]), " ".join(c["browser"])))
+            if c.get("host") is not None:
+                rows.append((c["name"] + ": its host entries", r and addrs(r["host"]), " ".join(c["host"])))
+        rows.append(("the fleet listener's port", FLEET_LISTEN_PORT, C["listen_port"]))
+        self.each("host_candidates", rows)
+
+        def usable(c):
+            out = {}
+            got = result(lambda: out.setdefault("u", usable_candidates(c["list"], c["opts"])))
+            return addrs(out["u"]) if got == "ok" else got
+
+        self.each("usable_candidates", ((c["name"], usable(c), " ".join(c["expect"]) if isinstance(c["expect"], list) else c["expect"]) for c in C["usable"]))
+
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts"]
+                  "transfer_receipts", "transfer_hosts", "host_candidates", "usable_candidates"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

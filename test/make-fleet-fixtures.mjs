@@ -7,7 +7,8 @@
 // Each case gives its inputs as exact bytes or JSON, and its expected result: "ok" or a reason code from
 // schema/fleet/reasons.json. Stateful cases carry everything a verifier needs (the chain entries, the context).
 
-import { b64, enc, idOfBytes, canonText, keyFromSeed, seal, sealAdd, signedBytes, FREEZE, hostFingerprint, fleetFingerprint, showFingerprint, preimageHash, sha256b64 } from "../lib/fleet/index.mjs";
+import { b64, enc, idOfBytes, canonText, keyFromSeed, seal, sealAdd, signedBytes, FREEZE, hostFingerprint, fleetFingerprint, showFingerprint, preimageHash, sha256b64,
+  deriveKeyPair, hpkeSeal, sealHostCandidates } from "../lib/fleet/index.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const NOW = 1_800_000_000_000;
@@ -686,6 +687,12 @@ export async function build() {
     await fp("one byte more after the genesis's text: other bytes, another fingerprint", fleet, honest[0] + " "),
   ];
 
+  // ---- 11. a host's candidate list (sb.host-candidates.v1, fleet reachability r2 §4): signed by the objects' host
+  // under its certificate above; browser entries in plaintext, host entries sealed per peer to an X25519 key from
+  // deriveKeyPair(enc_ikm). Each case opens as its ctx says: `self` names the reading peer ("p2-as-p1": peer 2's key
+  // reading peer 1's section), `current` the list held before, `revoked` the certificate's state.
+  const HC = await buildHostCandidates({ fleet, host, H, H2, N, nId, signer, certHash, keyFromSeed, seed, id });
+
   return {
     $comment: "Shared fleet-protocol vectors (agent-autonomous-schemas.md r2.5 §9, §3.7.5, §3.8.3). Built by test/make-fleet-fixtures.mjs; every implementation must agree with every case. Mock data only: no real key, device or host.",
     freeze: FREEZE.sha256,
@@ -704,7 +711,164 @@ export async function build() {
     model_bounds: { pattern: "^[A-Za-z0-9][A-Za-z0-9_:@-]*([./][A-Za-z0-9][A-Za-z0-9_:@-]*)*$", minLength: 1, maxLength: 128 },
     // the broker rights, pinned (the schema's $defs/right must list exactly these, in this order)
     broker_rights: ["codex-access-token", "messages", "memory", "workspace", "browser"],
+    host_candidates: { chain: honest, host_cert: cert, ...HC },
   };
+}
+
+// (section 11, the candidate lists: its own function, so the sections above keep their bytes)
+async function buildHostCandidates({ fleet, host, H, H2, N, nId, signer, certHash, keyFromSeed, seed, id }) {
+  const hs = { kind: "host", id: host, alg: "ed25519", key: H.key };
+  const hex = (b) => Buffer.from(b).toString("hex");
+  const ikm = (n) => Uint8Array.from({ length: 32 }, (_, i) => (n * 17 + i * 3) & 255);
+  const peers = {};
+  const peerKeys = {};
+  for (const [name, n] of [["p1", 1], ["p2", 2], ["p3", 3]]) {
+    const k = await deriveKeyPair(ikm(n));
+    peers[name] = { host: id(130 + n), enc_ikm: hex(ikm(n)) };
+    peerKeys[name] = k;
+  }
+  const P1 = peers.p1.host, P2 = peers.p2.host;
+  const ephemeral = (to) => deriveKeyPair(Uint8Array.from({ length: 32 }, (_, i) => (to.charCodeAt(i % 26) * 7 + i) & 255));
+  const header = (extra = {}) => ({ fleet, aud: AUD, host, cert: certHash, rev: 5, at_ms: NOW - 60_000, not_after_ms: NOW + 3_600_000, ...extra });
+  const tunnel = { audience: "browser", kind: "tunnel", addr: "wss://h1.agents.sagebrush.dev", proto: "wss" };
+  const url = { audience: "browser", kind: "url", addr: "wss://agents.example.org/fleet", proto: "wss" };
+  const NET_N = "gcp:projects/lab/networks/default", NET_M = "lan:3f9a0c27d1b4";
+  const hostList = [
+    { audience: "host", kind: "private", addr: "ws://10.128.0.5:7780", net: NET_N, proto: "wss+noise" },
+    { audience: "host", kind: "private", addr: "ws://192.168.1.20:7780", net: NET_M, proto: "wss+noise" },
+    { audience: "host", kind: "private", addr: "ws://[fd00:12::5]:7780", net: NET_N, proto: "wss+noise" },
+    { audience: "host", kind: "tailnet", addr: "wss://box.tail1234.ts.net", proto: "wss+noise" },
+    { audience: "host", kind: "tailnet", addr: "tcp://100.101.102.103:7780", proto: "tcp+noise" },
+    { audience: "host", kind: "tunnel", addr: "wss://h1.agents.sagebrush.dev", proto: "wss" },
+  ];
+  // (sealed by hand, so a refused section can be signed as an attacker would)
+  const section = async (b, to, list, encRaw = peerKeys[to === P1 ? "p1" : to === P2 ? "p2" : "p3"].raw) => {
+    const info = enc("sagebrush.host-candidates.v1\n" + canonText({ fleet: b.fleet, aud: b.aud, host: b.host, cert: b.cert, rev: b.rev, to }));
+    const { enc: e, ct } = await hpkeSeal(encRaw, info, new Uint8Array(0), enc(canonText(list)), await ephemeral(to));
+    return { to, enc: b64(e), ct: b64(ct) };
+  };
+  const signed = (b, k = H, sg = hs) => txt(seal("sb.host-candidates.v1", sg, b, k));
+  const list = async (browser, toP1 = null, extra = {}, more = []) => {
+    const b = { ...header(extra), candidates: browser, sealed: [] };
+    if (toP1) b.sealed.push(await section(b, P1, toP1));
+    for (const [to, l] of more) b.sealed.push(await section(b, to, l));
+    return b;
+  };
+  const full = txt(await sealHostCandidates(header(), [tunnel, url], [{ to: P1, encRaw: peerKeys.p1.raw, candidates: hostList }, { to: P2, encRaw: peerKeys.p2.raw, candidates: hostList.slice(3) }], hs, H, { ephemeral }));
+  const tunnelOnly = txt(await sealHostCandidates(header(), [tunnel], [], hs, H));
+  const addrs = (l) => l.map((c) => c.addr);
+  const one = (c) => list([c]);
+  const inP1 = async (c, extra) => signed(await list([tunnel], [c], extra));
+  const cases = [];
+  const add = (name, bytes, expect, ctx = {}, out = {}) => cases.push({ name, bytes, ctx: { self: "p1", ...ctx }, expect, ...out });
+  // valid
+  add("a tunnel-only list", tunnelOnly, "ok", {}, { browser: [tunnel.addr], host: [] });
+  add("a full list, opened by a peer it is sealed to", full, "ok", {}, { browser: addrs([tunnel, url]), host: addrs(hostList) });
+  add("a full list, opened by the second peer (its own section)", full, "ok", { self: "p2" }, { browser: addrs([tunnel, url]), host: addrs(hostList.slice(3)) });
+  add("a full list, opened by a peer outside the recipient list: no host candidates", full, "ok", { self: "p3" }, { browser: addrs([tunnel, url]), host: [] });
+  add("a full list, opened by a browser (no self)", full, "ok", { self: null }, { browser: addrs([tunnel, url]), host: [] });
+  add("a host can't open another host's section (peer 2's key on peer 1's section)", full, "bad_form", { self: "p2-as-p1" });
+  add("the same bytes again", full, "ok", { current: { rev: 5, bytes: full } });
+  add("a newer list than the one held", full, "ok", { current: { rev: 4, bytes: tunnelOnly } });
+  add("an older list than the one held (a replay)", full, "stale_generation", { current: { rev: 6, bytes: tunnelOnly } });
+  add("the same rev, other bytes", full, "stale_generation", { current: { rev: 5, bytes: tunnelOnly } });
+  // an organization's VPN: a url may be an internal name or a private address under the organization's own CA
+  add("a url on an internal name and port (wss://agents.corp.internal:8443)", signed(await one({ ...url, addr: "wss://agents.corp.internal:8443" })), "ok");
+  add("a url on a private address (wss://10.1.2.3)", signed(await one({ ...url, addr: "wss://10.1.2.3" })), "ok");
+  add("a url on a loopback address (wss://127.0.0.1)", signed(await one({ ...url, addr: "wss://127.0.0.1" })), "bad_form");
+  // loopback is never a signed candidate, in any kind
+  add("loopback in a tunnel (wss://localhost)", signed(await one({ ...tunnel, addr: "wss://localhost" })), "bad_form");
+  add("loopback in a sealed private candidate (ws://127.0.0.1:7780)", await inP1({ ...hostList[0], addr: "ws://127.0.0.1:7780" }), "bad_form");
+  add("loopback in a sealed tailnet candidate (wss://[::1])", await inP1({ ...hostList[3], addr: "wss://[::1]" }), "bad_form");
+  add("loopback in a sealed tunnel candidate (wss://agents.localhost)", await inP1({ ...hostList[5], addr: "wss://agents.localhost" }), "bad_form");
+  // each candidate rule
+  add("a private address without a net", await inP1((({ net, ...c }) => c)(hostList[0])), "bad_form");
+  add("a net on a tailnet candidate", await inP1({ ...hostList[3], net: NET_N }), "bad_form");
+  add("a private candidate on a public address", await inP1({ ...hostList[0], addr: "ws://8.8.8.8:7780" }), "bad_form");
+  add("a private candidate on a link-local address", await inP1({ ...hostList[0], addr: "ws://169.254.1.1:7780" }), "bad_form");
+  add("a private candidate on an IPv4-mapped address", await inP1({ ...hostList[0], addr: "ws://[::ffff:a00:5]:7780" }), "bad_form");
+  add("a private IPv6 literal not in RFC 5952 form", await inP1({ ...hostList[2], addr: "ws://[fd00:12:0::5]:7780" }), "bad_form");
+  add("a ws tunnel", signed(await one({ ...tunnel, addr: "ws://h1.agents.sagebrush.dev" })), "bad_form");
+  add("a ws tunnel for hosts", await inP1({ ...hostList[5], addr: "ws://h1.agents.sagebrush.dev", proto: "wss+noise" }), "bad_form");
+  add("a userinfo URL", signed(await one({ ...tunnel, addr: "wss://user@h1.agents.sagebrush.dev" })), "bad_form");
+  add("a query URL", signed(await one({ ...url, addr: "wss://agents.example.org/fleet?x=1" })), "bad_form");
+  add("a fragment URL", signed(await one({ ...url, addr: "wss://agents.example.org/fleet#x" })), "bad_form");
+  add("the default port written out", signed(await one({ ...tunnel, addr: "wss://h1.agents.sagebrush.dev:443" })), "bad_form");
+  add("an uppercase host", signed(await one({ ...tunnel, addr: "wss://H1.agents.sagebrush.dev" })), "bad_form");
+  add("a numeric last label", signed(await one({ ...tunnel, addr: "wss://h1.2.3" })), "bad_form");
+  add("a dot-dot path segment", signed(await one({ ...url, addr: "wss://agents.example.org/../x" })), "bad_form");
+  const long = (n) => "wss://agents.example.org/" + "a".repeat(n - "wss://agents.example.org/".length);
+  add("an addr of exactly 256 bytes", signed(await one({ ...url, addr: long(256) })), "ok");
+  add("an addr of 257 bytes", signed(await one({ ...url, addr: long(257) })), "bad_form");
+  const many = (n) => Array.from({ length: n }, (_, i) => ({ ...url, addr: `wss://agents.example.org/${i}` }));
+  add("16 candidates", signed(await list(many(16))), "ok");
+  add("17 candidates", signed(await list(many(17))), "bad_form");
+  add("a duplicate addr", signed(await list([tunnel, url, tunnel])), "bad_form");
+  add("a duplicate addr in a sealed section", signed(await list([tunnel], [hostList[3], hostList[3]])), "bad_form");
+  add("a host candidate in the plaintext section", signed(await one(hostList[3])), "bad_form");
+  add("a browser candidate in a sealed section", await inP1(tunnel), "bad_form");
+  add("a tcp+noise candidate for browsers", signed(await one({ ...tunnel, addr: "tcp://h1.agents.sagebrush.dev:7000", proto: "tcp+noise" })), "bad_form");
+  add("a tcp+noise url for hosts", await inP1({ audience: "host", kind: "url", addr: "tcp://agents.example.org:7000", proto: "tcp+noise" }), "bad_form");
+  add("a tailnet candidate for browsers", signed(await one({ ...hostList[3], audience: "browser", proto: "wss" })), "bad_form");
+  add("no audience (the old `for` left empty)", signed(await one((({ audience, ...c }) => c)(tunnel))), "bad_form");
+  add("an audience list instead of one value", signed(await one({ ...tunnel, audience: ["browser"] })), "bad_form");
+  add("an unknown kind (forward)", signed(await one({ ...tunnel, kind: "forward" })), "bad_form");
+  add("an unknown kind (relay)", signed(await one({ ...tunnel, kind: "relay" })), "bad_form");
+  add("a device scope (dropped: forwards live in the browser only)", signed(await one({ ...tunnel, device: nId })), "bad_form");
+  add("an unknown proto", signed(await one({ ...tunnel, proto: "https" })), "bad_form");
+  // the window, the peers, the signer and the certificate
+  add("not_after exactly 24 h after at_ms", signed(await list([tunnel], null, { not_after_ms: NOW - 60_000 + 24 * 3600_000 })), "ok");
+  add("not_after over 24 h after at_ms", signed(await list([tunnel], null, { not_after_ms: NOW - 60_000 + 24 * 3600_000 + 1 })), "bad_form");
+  add("an expired list", signed(await list([tunnel], null, { at_ms: NOW - 7_200_000, not_after_ms: NOW })), "grant_expired");
+  add("a list from the future", signed(await list([tunnel], null, { at_ms: NOW + 300_001, not_after_ms: NOW + 3_600_000 })), "grant_expired");
+  {
+    const b = await list([tunnel], hostList);
+    b.sealed.push(await section(b, P1, hostList));
+    add("a peer twice", signed(b), "bad_form");
+    add("a section sealed to the host itself", signed({ ...b, sealed: [await section(b, host, hostList, peerKeys.p3.raw)] }), "bad_form");
+    const thirtyThree = Array.from({ length: 33 }, (_, i) => ({ to: id(140 + i), enc: b.sealed[0].enc, ct: b.sealed[0].ct }));
+    add("33 sealed sections", signed({ ...b, sealed: thirtyThree }), "bad_form");
+  }
+  {
+    const e = JSON.parse(full);
+    const ct = e.body.sealed[0].ct;
+    const flipped = (ct[5] === "A" ? "B" : "A");
+    e.body.sealed[0].ct = ct.slice(0, 5) + flipped + ct.slice(6);
+    add("a tampered sealed ct (the signature no longer verifies)", txt(enc(canonText(e))), "bad_signature");
+  }
+  add("signed by another host's key under this host's id", signed(await list([tunnel]), H2, { ...hs, key: H2.key }), "bad_signature");
+  add("this host's id and key id, another key's signature", signed(await list([tunnel]), H2), "bad_signature");
+  add("a list naming another host, signed by this one", signed({ ...(await list([tunnel])), host: P1 }), "bad_signature");
+  add("signed by a device", txt(enc(canonText({ v: 1, type: "sb.host-candidates.v1", signer: signer(N, nId), body: await list([tunnel]), sig: b64(N.sign(signedBytes("sb.host-candidates.v1", signer(N, nId), await list([tunnel])))) }))), "bad_signature");
+  add("under another certificate", signed(await list([tunnel], null, { cert: b64(new Uint8Array(32).fill(3)) })), "not_granted");
+  add("the host's certificate revoked", full, "host_revoked", { revoked: true });
+  add("another fleet", signed(await list([tunnel], null, { fleet: id(139) })), "bad_form");
+  add("another audience", signed(await list([tunnel], null, { aud: "https://sagebrush.space" })), "bad_audience");
+  add("an extra field", signed({ ...(await list([tunnel])), host_gen: 1 }), "bad_form");
+  add("rev 0", signed(await list([tunnel], null, { rev: 0 })), "bad_form");
+
+  // which candidates one dialer tries, from the full list as peer 1 opened it (and as a browser sees it)
+  const opened = { browser: [tunnel, url], host: hostList };
+  const reordered = { browser: [url, tunnel], host: [hostList[5], hostList[3], hostList[0], hostList[4]] };
+  const extraPrivate = { browser: [], host: [
+    { ...hostList[0], addr: "ws://10.128.0.7:7781" }, { ...hostList[0], addr: "ws://10.200.0.5:7780" }, hostList[0], { ...hostList[0], addr: "wss://10.128.0.9:7780" },
+  ] };
+  const usable = [
+    { name: "a browser sees only the wss entries, never a private or tailnet address", list: opened, opts: { role: "browser" }, expect: addrs([tunnel, url]) },
+    { name: "a host on net N sees N's private candidates (inside its CIDRs), not net M's", list: opened, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0/20", "fd00:12::/64"] },
+      expect: addrs([hostList[0], hostList[2], hostList[3], hostList[4], hostList[5]]) },
+    { name: "a host on net M sees M's private candidate, not net N's", list: opened, opts: { role: "host", net: NET_M, cidrs: ["192.168.1.0/24"] },
+      expect: addrs([hostList[1], hostList[3], hostList[4], hostList[5]]) },
+    { name: "a host without a network identity sees no private candidate", list: opened, opts: { role: "host" }, expect: addrs(hostList.slice(3)) },
+    { name: "a host on net N without that CIDR sees none of N's private candidates", list: opened, opts: { role: "host", net: NET_N, cidrs: ["10.129.0.0/16"] }, expect: addrs(hostList.slice(3)) },
+    { name: "a private candidate off the fleet port, or outside the CIDR, is skipped", list: extraPrivate, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0/16"] },
+      expect: ["ws://10.128.0.5:7780", "wss://10.128.0.9:7780"] },
+    { name: "the browser order is kept", list: reordered, opts: { role: "browser" }, expect: addrs([url, tunnel]) },
+    { name: "the host order is kept", list: reordered, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0/20"] }, expect: addrs([hostList[5], hostList[3], hostList[0], hostList[4]]) },
+    { name: "an unknown role", list: opened, opts: { role: "relay" }, expect: "bad_form" },
+    { name: "a CIDR that isn't one", list: opened, opts: { role: "host", net: NET_N, cidrs: ["10.128.0.0"] }, expect: "bad_form" },
+  ];
+  return { peers, listen_port: 7780, cases, usable };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) process.stdout.write(canonText(await build(), 4 << 20) + "\n");

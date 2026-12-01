@@ -11,6 +11,7 @@ A second implementation of the verifying side of the fleet protocol, design r2.3
 | `verify.py` | `verify.mjs` | host certificates, grants, acks, host operations, revocations, approvals |
 | `hpke.py` | `hpke.mjs` | RFC 9180 base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM |
 | `sealed.py` | `sealed.mjs` | the host's side of sealed packages and capability mints |
+| `candidates.py` | `candidates.mjs` | a host's signed candidate list (opening it, and a reading host's sealed section), and which candidates one dialer tries |
 
 It verifies and opens only. Nothing here signs or seals for real use. The rule tests sign variants with the fixtures' mock seeds, and the RFC 9180 vector seals with its own fixed keys.
 

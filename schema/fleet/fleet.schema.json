@@ -2891,6 +2891,137 @@
           ]
         }
       }
+    },
+    "host-candidates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at_ms",
+        "aud",
+        "candidates",
+        "cert",
+        "fleet",
+        "host",
+        "not_after_ms",
+        "rev",
+        "sealed"
+      ],
+      "$comment": "Amended Dec 1 2026 (fleet reachability r2 §4): a host's signed list of the ways to reach it, signed by the host's certified sign key (signer kind host). cert is the SHA-256 of the host certificate's signed bytes; rev rises strictly per host; not_after_ms - at_ms is at most 24 hours. candidates holds the browser-audience entries in plaintext; sealed holds the host-audience entries, per peer host, HPKE-sealed to that peer certificate's enc_key (lib/fleet/core/candidates.mjs). A candidate only says where to dial: the responder's Noise key always comes from the certificate. Cross-field rules (each kind's address classes and schemes, net exactly on private, no addr or peer twice, loopback never) are the verifier's.",
+      "properties": {
+        "fleet": {
+          "$ref": "#/$defs/id"
+        },
+        "aud": {
+          "$ref": "#/$defs/aud"
+        },
+        "host": {
+          "$ref": "#/$defs/id"
+        },
+        "cert": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "rev": {
+          "$ref": "#/$defs/gen"
+        },
+        "at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "not_after_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/candidate"
+          },
+          "maxItems": 16
+        },
+        "sealed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/candidate_sealed"
+          },
+          "maxItems": 32
+        }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "addr",
+        "audience",
+        "kind",
+        "proto"
+      ],
+      "$comment": "One way to reach a host. addr is scheme://host[:port][/path] in printable ASCII, at most 256 bytes; the pattern bounds its characters, and the verifier parses it and re-checks its scheme and host per kind and proto. net is a network id (e.g. gcp:projects/p/networks/n, lan:<hash>), exactly on a private candidate.",
+      "properties": {
+        "audience": {
+          "enum": [
+            "browser",
+            "host"
+          ]
+        },
+        "kind": {
+          "enum": [
+            "tunnel",
+            "private",
+            "tailnet",
+            "url"
+          ]
+        },
+        "addr": {
+          "type": "string",
+          "pattern": "^(wss|ws|tcp)://[-.0-9:A-_a-z]+(/[-.0-9A-Z_a-z~]+)*$",
+          "minLength": 8,
+          "maxLength": 256
+        },
+        "net": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,15}:[A-Za-z0-9][-.0-9:/A-Z_a-z]*$",
+          "minLength": 3,
+          "maxLength": 128
+        },
+        "proto": {
+          "enum": [
+            "wss",
+            "wss+noise",
+            "tcp+noise"
+          ]
+        }
+      }
+    },
+    "candidate_sealed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ct",
+        "enc",
+        "to"
+      ],
+      "$comment": "One peer host's sealed section: to is the peer's host id, enc the HPKE encapsulated key, ct the sealed canonical candidate array (at most 8 KiB of plaintext, so 8208 bytes of ciphertext).",
+      "properties": {
+        "to": {
+          "$ref": "#/$defs/id"
+        },
+        "enc": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "ct": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]*$",
+          "minLength": 22,
+          "maxLength": 10944
+        }
+      }
+    },
+    "host_candidate_list": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/candidate"
+      },
+      "maxItems": 16,
+      "$comment": "The plaintext of one sealed section: host-audience candidates only."
     }
   }
 }

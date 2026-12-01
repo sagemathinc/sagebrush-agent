@@ -7,6 +7,8 @@ import { decodeSt, encodeBody, fragment, reader, ST_OPS } from "../lib/fleet/cha
 import { CAPS, CHUNK, INBOX, INITIAL, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
 import { handshake, manualClock, settle, sink, code } from "./fleet-channel-harness.mjs";
 
+const OPEN = { accept: () => true };
+
 /** A client and a server session over one transport; run() moves both directions and the clock until quiet. */
 function pair({ clock = manualClock() } = {}) {
   const client = streams({ role: "client", clock });
@@ -38,7 +40,7 @@ const text = (s) => new TextEncoder().encode(s);
 const read = (b) => new TextDecoder().decode(b);
 
 async function echoServer(w, type = "chat") {
-  w.server.handle(type, async (st) => { for await (const m of st) await st.send(m); });
+  w.server.handle(type, async (st) => { for await (const m of st) await st.send(m); }, OPEN);
 }
 
 test("open, a message each way, close: the server's handler echoes", async () => {
@@ -60,7 +62,7 @@ test("open, a message each way, close: the server's handler echoes", async () =>
 
 test("an unknown type is refused with unknown-type; a 17th stream with limit", async () => {
   const w = pair();
-  w.server.handle("chat", async () => {});
+  w.server.handle("chat", async () => {}, OPEN);
   const p = w.client.open("terminal", {}).catch((e) => e);
   await w.run();
   assert.equal((await p).code, "unknown-type");
@@ -74,7 +76,7 @@ test("an unknown type is refused with unknown-type; a 17th stream with limit", a
 test("a kernel message of 4 MiB flows within a 256 KiB window and arrives whole", async () => {
   const w = pair();
   let got = null;
-  w.server.handle("kernel", async (st) => { for await (const m of st) { got = m; } });
+  w.server.handle("kernel", async (st) => { for await (const m of st) { got = m; } }, OPEN);
   const p = w.client.open("kernel", { nb: "n1", entry: "python" });
   await w.run();
   const st = await p;
@@ -92,8 +94,8 @@ test("a kernel message of 4 MiB flows within a 256 KiB window and arrives whole"
 test("round-robin: a terminal keystroke is not held behind a kernel flood", async () => {
   const w = pair();
   const order = [];
-  w.server.handle("kernel", async (st) => { for await (const m of st) order.push(`k${m.length}`); });
-  w.server.handle("terminal", async (st) => { for await (const m of st) order.push(`t${m.length}`); });
+  w.server.handle("kernel", async (st) => { for await (const m of st) order.push(`k${m.length}`); }, OPEN);
+  w.server.handle("terminal", async (st) => { for await (const m of st) order.push(`t${m.length}`); }, OPEN);
   const pk = w.client.open("kernel", { nb: "n1", entry: "python" }), pt = w.client.open("terminal", {});
   await w.run();
   const k = await pk, t = await pt;
@@ -106,7 +108,7 @@ test("round-robin: a terminal keystroke is not held behind a kernel flood", asyn
 test("resume: a dropped transport, messages sent meanwhile, a new transport: each arrives once, in order", async () => {
   const w = pair();
   const got = [];
-  w.server.handle("chat", async (st) => { for await (const m of st) got.push(read(m)); });
+  w.server.handle("chat", async (st) => { for await (const m of st) got.push(read(m)); }, OPEN);
   const p = w.client.open("chat", {});
   await w.run();
   const st = await p;
@@ -126,7 +128,7 @@ test("resume: a dropped transport, messages sent meanwhile, a new transport: eac
 
 test("past the resume window every stream ends transport-lost, not resumable", async () => {
   const w = pair();
-  w.server.handle("chat", async () => {});
+  w.server.handle("chat", async () => {}, OPEN);
   const p = w.client.open("chat", {});
   await w.run();
   const st = await p;
@@ -173,7 +175,7 @@ test("a protocol error ends the session: data beyond credit, a reused stream id"
   // (a raw client: the server session must refuse what an honest client never sends)
   const clock = manualClock();
   const server = streams({ role: "server", clock });
-  server.handle("chat", async () => {});
+  server.handle("chat", async () => {}, OPEN);
   const c = handshake();
   const out = [];
   const sl = server.attach({ cipher: c.broker, sink: sink(out) });
@@ -186,7 +188,7 @@ test("a protocol error ends the session: data beyond credit, a reused stream id"
   assert.deepEqual(await server.closed, { reason: "credits", resumable: false });
 
   const s2 = streams({ role: "server", clock });
-  s2.handle("chat", async () => {});
+  s2.handle("chat", async () => {}, OPEN);
   const c2 = handshake();
   const sl2 = s2.attach({ cipher: c2.broker, sink: sink([]) });
   seq = 0;
@@ -200,7 +202,7 @@ test("a protocol error ends the session: data beyond credit, a reused stream id"
 /** A server session against a raw client: the test writes the client's frames itself. */
 function rawClient(clock = manualClock()) {
   const server = streams({ role: "server", clock });
-  server.handle("chat", async () => {});
+  server.handle("chat", async () => {}, OPEN);
   const c = handshake();
   const out = [];
   const sl = server.attach({ cipher: c.broker, sink: sink(out) });
@@ -251,7 +253,7 @@ test("window grants past the link's cap end the session (credits)", async () => 
 test("a close crossing the peer's data in flight is not an error: the late frames are dropped", async () => {
   const w = pair();
   let serverStream;
-  w.server.handle("chat", async (s) => { serverStream = s; });
+  w.server.handle("chat", async (s) => { serverStream = s; }, OPEN);
   const p = w.client.open("chat", {});
   await w.run();
   const s = await p;
@@ -329,7 +331,7 @@ test("the accept hook decides before any data: refused forbidden, or accepted la
 
 test("closing the session tells the peer, which ends at once (not after the resume window)", async () => {
   const w = pair();
-  w.server.handle("chat", async () => {});
+  w.server.handle("chat", async () => {}, OPEN);
   const p = w.client.open("chat", {});
   await w.run();
   const s = await p;
@@ -342,7 +344,7 @@ test("closing the session tells the peer, which ends at once (not after the resu
 test("a bad open is refused locally and the session stays usable; a close detail is cut on a code point", async () => {
   const w = pair();
   let got = null;
-  w.server.handle("chat", async (s) => { for await (const m of s) got = read(m); });
+  w.server.handle("chat", async (s) => { for await (const m of s) got = read(m); }, OPEN);
   const bad = w.client.open("chat", { big: "x".repeat(5000) }).catch((e) => e);
   assert.equal((await bad).code, "limit");
   const p = w.client.open("chat", {});
@@ -358,7 +360,7 @@ test("a bad open is refused locally and the session stays usable; a close detail
 
 test("sends wait for room uncopied, and at most WAITING wait per stream", async () => {
   const w = pair();
-  w.server.handle("kernel", async () => {}); // (reads nothing)
+  w.server.handle("kernel", async () => {}, OPEN); // (reads nothing)
   const p = w.client.open("kernel", {});
   await w.run();
   const s = await p;
@@ -373,7 +375,7 @@ test("sends wait for room uncopied, and at most WAITING wait per stream", async 
 test("resume after a large backlog: the replay is paced under the link's queue and arrives whole", async () => {
   const w = pair();
   const got = [];
-  w.server.handle("kernel", async (s) => { for await (const m of s) got.push(m.length); });
+  w.server.handle("kernel", async (s) => { for await (const m of s) got.push(m.length); }, OPEN);
   const p = w.client.open("kernel", {});
   await w.run();
   const s = await p;
@@ -390,7 +392,7 @@ test("resume after a large backlog: the replay is paced under the link's queue a
 
 test("a server's superseded close round-trips: the client's answer is done, and both sessions stay open", async () => {
   const w = pair();
-  w.server.handle("kernel", async (s) => { s.close("superseded"); });
+  w.server.handle("kernel", async (s) => { s.close("superseded"); }, OPEN);
   const p = w.client.open("kernel", {});
   await w.run();
   const s = await p;
@@ -408,7 +410,7 @@ test("a slow sink over HIGH: one pump timer at most, and the session finishes cl
   const client = streams({ role: "client", clock });
   const server = streams({ role: "server", clock });
   const got = [];
-  server.handle("kernel", async (s) => { for await (const m of s) got.push(m.length); });
+  server.handle("kernel", async (s) => { for await (const m of s) got.push(m.length); }, OPEN);
   const c = handshake();
   const toServer = [], toClient = [], held = [];
   const slow = { write(ct, cb) { toServer.push(ct); held.push(cb); return true; }, once() {}, end() {}, destroy() {} };
@@ -438,7 +440,7 @@ test("a slow sink over HIGH: one pump timer at most, and the session finishes cl
 test("room freed in the session goes to every waiting stream", async () => {
   const w = pair();
   const got = [];
-  for (const t of ["kernel", "files", "chat"]) w.server.handle(t, async (s) => { for await (const m of s) got.push(`${t}:${m.length}`); });
+  for (const t of ["kernel", "files", "chat"]) w.server.handle(t, async (s) => { for await (const m of s) got.push(`${t}:${m.length}`); }, OPEN);
   const [b, c2, a] = await (async () => { const ps = [w.client.open("kernel", {}), w.client.open("files", {}), w.client.open("chat", {})]; await w.run(); return Promise.all(ps); })();
   const sends = [];
   for (let i = 0; i < 2; i++) sends.push(b.send(new Uint8Array(4 * 1024 * 1024)));
@@ -452,8 +454,8 @@ test("room freed in the session goes to every waiting stream", async () => {
 
 test("closing a stream with queued sends frees session room for the others", async () => {
   const w = pair();
-  w.server.handle("kernel", async () => {}); // (reads nothing: its queue never drains)
-  w.server.handle("chat", async (s) => { for await (const m of s) void m; });
+  w.server.handle("kernel", async () => {}, OPEN); // (reads nothing: its queue never drains)
+  w.server.handle("chat", async (s) => { for await (const m of s) void m; }, OPEN);
   const ps = [w.client.open("kernel", {}), w.client.open("kernel", {}), w.client.open("chat", {})];
   await w.run();
   const [k1, k2, a] = await Promise.all(ps);
@@ -470,7 +472,7 @@ test("closing a stream with queued sends frees session room for the others", asy
 
 test("a close answer that arrives after CLOSE_MS is dropped quietly (frames held, then released)", async () => {
   const w = pair();
-  w.server.handle("chat", async () => {});
+  w.server.handle("chat", async () => {}, OPEN);
   const p = w.client.open("chat", {});
   await w.run();
   const s = await p;
@@ -489,7 +491,7 @@ test("a close answer that arrives after CLOSE_MS is dropped quietly (frames held
 
 test("a close made while resuming, replayed after more than CLOSE_MS, doesn't end the session", async () => {
   const w = pair();
-  w.server.handle("chat", async () => {});
+  w.server.handle("chat", async () => {}, OPEN);
   const p = w.client.open("chat", {});
   await w.run();
   const s = await p;
@@ -535,4 +537,10 @@ test("frames for a retired close are still checked: data past its credit, or a w
   c.clock.advance(31_000);
   c.send({ op: "open_ok", stream: 1 }); // (no open answer was owed)
   assert.deepEqual(await c.client.closed, { reason: "bad_form", resumable: false });
+});
+
+test("a handler can't be registered without its accept hook (fail closed)", () => {
+  const server = streams({ role: "server", clock: manualClock() });
+  assert.throws(() => server.handle("chat", async () => {}), /accept/);
+  assert.throws(() => server.handle("chat", async () => {}, {}), /accept/);
 });

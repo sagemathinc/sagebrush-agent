@@ -27,7 +27,7 @@ function world({ clock = manualClock() } = {}) {
     const record = { mode, scope, session, browser_gen, ...(scope === "agent" ? { agent } : {}) };
     if (mode === "drive") delete record.mode;
     const s = {
-      kind: "browser", mode, scope, key: scope === "host" ? "@host" : agent, record, resume_n, signer: { device: "dev1" }, suspended: false,
+      kind: "browser", mode, scope, key: scope === "host" ? "@host" : agent, slot: scope === "host" ? "@host" : mode === "streams" ? `${agent}#streams` : agent, record, resume_n, signer: { device: "dev1" }, suspended: false,
       closed: false, closeCode: null, cipher: c.broker, sink: sink(w.toClient),
       deliver(fn) { listeners.add(fn); },
       onClose(fn) { closers.add(fn); },
@@ -167,7 +167,7 @@ test("a fresh session under the same key supersedes the old streams session (it 
   const second = w3.session({ scope: "host", session: "s2", browser_gen: 2 });
   hub.admit(second.s);
   assert.notEqual(H.live().get("@host"), old);
-  assert.ok(H.live().has("a"), "the agent-scope session: another key");
+  assert.ok(H.live().has("a#streams"), "the agent-scope session: another slot");
   await w.run();
   assert.equal((await st.closed).reason, "peer-closed", "the old session ended, and its browser was told");
   assert.notEqual(first.cl.state, "open");

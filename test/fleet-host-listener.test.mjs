@@ -336,7 +336,15 @@ test("SEC (#235 host wiring): a host-scope streams session is admitted only whil
   const a = await browserOpen(s, s.session({ mode: "streams", scope: "agent" }));
   assert.ok(a.ws);
   const as = s.sessions.at(-1);
-  assert.deepEqual([as.mode, as.scope, as.key], ["streams", "agent", s.agent]);
+  assert.deepEqual([as.mode, as.scope, as.key, as.slot], ["streams", "agent", s.agent, `${s.agent}#streams`]);
+  assert.equal(hs.slot, "@host");
+  // (#235's slots: the same agent's drive session beside its streams session; neither replaces the other)
+  const d = await browserOpen(s, s.session());
+  assert.ok(d.ws);
+  assert.equal(s.sessions.at(-1).slot, s.agent, "drive: the bare agent id");
+  assert.equal(as.closed, false, "a drive session doesn't replace the agent's streams session");
+  assert.equal(hs.closed, false);
+  d.ws.close();
   await s.L.recheck();
   assert.equal(hs.closed, false, "host_engine still on: open");
   const closed = next(h.ws);

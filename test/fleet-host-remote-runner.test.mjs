@@ -121,7 +121,7 @@ test("end to end over a real socketpair: a kernel stream runs 2+3 and gets 5; a 
   assert.equal(fs.readFileSync(`${x.report}.pong`, "utf8"), "pong\n");
 
   const streams = fakeStreams();
-  const session = { record: { mode: "streams", scope: "host", fleet: "f".repeat(26), host: "h".repeat(26), not_after_ms: Date.now() + 3_600_000 }, signer: { device: "d".repeat(26) } };
+  const session = { mode: "streams", scope: "host", record: { mode: "streams", scope: "host", fleet: "f".repeat(26), host: "h".repeat(26), not_after_ms: Date.now() + 3_600_000 }, signer: { device: "d".repeat(26) } };
   const audit = [];
   registerRemote(streams, x.relay, { session, isOwnerLive: () => true, audit: (e) => audit.push(e) });
   const k = await streams.open("kernel", {}, session.signer);

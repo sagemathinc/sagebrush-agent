@@ -11,9 +11,10 @@ import { fileURLToPath } from "node:url";
 import { test } from "./host-linux-only.mjs";
 import {
   CLOSE, ENGINE_FRAME, ENGINE_PAGES, HostRelay, PAGE_OPS, PEER_OPS, PEER_WINDOW, RELAY_CAPS, RELAY_LIMITS, STREAM_SCOPES,
-  admitType, classifyPeer, grantHostEngine, hasRelayKey, parseControl, registerRemote, sessionScope, streamClose,
+  admitType, classifyPeer, grantHostEngine, hasRelayKey, parseControl, registerRemote, streamClose, verifiedScope,
 } from "../lib/fleet/host/remote-relay.mjs";
 import { fakeStreams } from "./helpers/fake-streams.mjs";
+import { sessionScope as coreSessionScope } from "../lib/fleet/index.mjs";
 
 const prefixedBytes = (gen, body) => new Uint8Array([...Buffer.from(`${gen}\n`), ...body]);
 const settle = () => new Promise((r) => { setImmediate(r); });
@@ -584,11 +585,18 @@ test("the engine right: the grant's host_engine AND the local switch; losing eit
 const FLEET = "f".repeat(26), HOST = "h".repeat(26);
 const hostRecord = (more = {}) => ({ mode: "streams", scope: "host", fleet: FLEET, host: HOST, session: "s".repeat(26), browser_gen: 42, not_after_ms: 10_000, ...more });
 const WHO = { device: "d".repeat(26), label: "laptop", binding: null };
+/** A session as the host's accept result carries it (acceptMessage1): mode and scope from core's sessionScope of the
+ *  signed record (a refused record: null), beside the record. */
+const accepted = (record) => {
+  let ms = { mode: null, scope: null };
+  try { ms = coreSessionScope(record); } catch { /* (refused: neither) */ }
+  return { mode: ms.mode, scope: ms.scope, record };
+};
 
 function session(t, o = {}) {
   const x = o.x ?? setup(t, o);
   const streams = fakeStreams();
-  const sess = { record: o.record ?? hostRecord(), signer: WHO, suspended: false };
+  const sess = { ...accepted(o.record ?? hostRecord()), ...(o.over ?? {}), signer: WHO, suspended: false };
   const events = [];
   x.ownerLive = true;
   const clock = { t: 5 };
@@ -598,8 +606,8 @@ function session(t, o = {}) {
 
 test("#7b's dispatch matrix: kernel and terminal only, both host scope; nothing else is this module's to admit", () => {
   assert.deepEqual(STREAM_SCOPES, { kernel: "host", terminal: "host" });
-  const agent = { mode: "streams", scope: "agent", agent: "a".repeat(26) };
-  const host = hostRecord();
+  const agent = accepted({ mode: "streams", scope: "agent", agent: "a".repeat(26) });
+  const host = accepted(hostRecord());
   assert.equal(admitType("kernel", host), null);
   assert.equal(admitType("terminal", host), null);
   assert.equal(admitType("kernel", agent), "no-engine-right");
@@ -610,18 +618,44 @@ test("#7b's dispatch matrix: kernel and terminal only, both host scope; nothing 
   }
 });
 
-test("scope from the signed record only: absent, unknown, drive mode or an agent field is never host", () => {
-  assert.equal(sessionScope(hostRecord()), "host");
+test("scope from the signed record only, through core (#235): absent, unknown, drive mode or an agent field is never host", () => {
+  assert.equal(verifiedScope(accepted(hostRecord())), "host");
   for (const r of [
     hostRecord({ scope: undefined }), (() => { const r = hostRecord(); delete r.scope; return r; })(), hostRecord({ scope: "HOST" }),
-    hostRecord({ mode: undefined }), hostRecord({ mode: "drive" }), hostRecord({ agent: "a".repeat(26) }), hostRecord({ agent: undefined }),
-    null, "host",
+    hostRecord({ mode: undefined }), hostRecord({ mode: "drive" }), hostRecord({ agent: "a".repeat(26) }),
   ]) {
-    assert.notEqual(sessionScope(r), "host", JSON.stringify(r));
-    assert.equal(admitType("kernel", r), "no-engine-right");
-    assert.equal(admitType("terminal", r), "no-engine-right");
+    assert.notEqual(verifiedScope(accepted(r)), "host", JSON.stringify(r));
+    assert.equal(admitType("kernel", accepted(r)), "no-engine-right");
+    assert.equal(admitType("terminal", accepted(r)), "no-engine-right");
   }
-  assert.equal(sessionScope({ mode: "streams", scope: "agent" }), null);
+  for (const x of [null, "host", {}, { record: hostRecord() }, accepted(null)]) assert.equal(verifiedScope(x), null);
+  assert.equal(verifiedScope(accepted({ mode: "streams", scope: "agent" })), null);
+  assert.equal(verifiedScope(accepted({ mode: "streams", scope: "agent", agent: "a".repeat(26) })), "agent");
+});
+
+test("one definition (SEC N2): no mode laid over a result, none missing, and the scope cross-checked against the record", async (t) => {
+  // (the result's mode isn't "streams" while its record says streams: refused)
+  for (const over of [{ mode: "drive" }, { mode: "STREAMS" }]) {
+    const s = session(t, { over });
+    assert.equal(verifiedScope(s.sess), null, JSON.stringify(over));
+    assert.equal((await s.streams.open("terminal", {})).refused, "no-engine-right");
+    assert.equal((await s.streams.open("kernel", {})).refused, "no-engine-right");
+  }
+  // (mode or scope missing from the result: refused)
+  for (const over of [{ mode: undefined }, { scope: undefined }, { mode: undefined, scope: undefined }]) {
+    const s = session(t, { over });
+    assert.equal((await s.streams.open("terminal", {})).refused, "no-engine-right", JSON.stringify(over));
+  }
+  // (scope "host" on the result, an agent-scope record: the cross-check refuses it)
+  const s = session(t, { record: { mode: "streams", scope: "agent", agent: "a".repeat(26), fleet: FLEET, host: HOST, not_after_ms: 10_000 }, over: { scope: "host" } });
+  assert.equal(s.sess.scope, "host");
+  assert.equal(verifiedScope(s.sess), null);
+  assert.equal((await s.streams.open("kernel", {})).refused, "no-engine-right");
+  assert.equal((await s.streams.open("terminal", {})).refused, "no-engine-right");
+  // (and the reverse: a host record under a result that says agent)
+  const r = session(t, { over: { scope: "agent" } });
+  assert.equal((await r.streams.open("terminal", {})).refused, "no-engine-right");
+  assert.equal(s.x.relay.genHigh + r.x.relay.genHigh, 0);
 });
 
 test("an agent-scope session's kernel and terminal opens are refused no-engine-right; host scope is accepted", async (t) => {
@@ -691,7 +725,7 @@ test("the owner re-checked at every open; recheck ends the pages when the owner 
   assert.match(term.closedWith.detail, /^4401 /);
   // (no isOwnerLive given: fail closed)
   const streams = fakeStreams();
-  registerRemote(streams, s.x.relay, { session: { record: hostRecord({ not_after_ms: Date.now() + 3_600_000 }), signer: WHO } });
+  registerRemote(streams, s.x.relay, { session: { ...accepted(hostRecord({ not_after_ms: Date.now() + 3_600_000 })), signer: WHO } });
   assert.equal((await streams.open("terminal", {}, WHO)).refused, "no-engine-right");
 });
 
@@ -805,7 +839,7 @@ test("R3 expiry: an open at or past the record's not_after_ms is refused; rechec
   assert.deepEqual([term.closedWith.reason, term.closedWith.detail], ["error", "4401 the session's record or binding expired"]);
   assert.ok(k.closedWith);
   assert.deepEqual(controls(s.x.runner).filter((c) => c.relay === "page-close").map((c) => c.gen), [1, 2]);
-  assert.equal(s.ctl.resume(hostRecord()), false);
+  assert.equal(s.ctl.resume(accepted(hostRecord())), false);
   // (tick() runs every session's recheck)
   const y = session(t);
   const yt = await y.streams.open("terminal", {});
@@ -855,23 +889,27 @@ test("session.close(\"revoked\") closes all of that session's pages, page-close 
 test("resume: the same scope, fleet and host only; any change, or the right gone, fails closed for good", async (t) => {
   const s = session(t);
   await s.streams.open("terminal", {}, WHO);
-  assert.equal(s.ctl.resume(hostRecord()), true);
+  assert.equal(s.ctl.resume(accepted(hostRecord())), true);
+  // (a resume is a verified accept result too: a bare record, with no mode or scope, never matches)
+  const bare = session(t);
+  await bare.streams.open("terminal", {});
+  assert.equal(bare.ctl.resume(hostRecord()), false);
   for (const r of [hostRecord({ host: "x".repeat(26) }), hostRecord({ fleet: "x".repeat(26) }), { mode: "streams", scope: "agent", agent: "a".repeat(26), fleet: FLEET, host: HOST }, hostRecord({ agent: "a".repeat(26) })]) {
     const y = session(t);
     const st = await y.streams.open("terminal", {}, WHO);
-    assert.equal(y.ctl.resume(r), false, JSON.stringify(r));
+    assert.equal(y.ctl.resume(accepted(r)), false, JSON.stringify(r));
     assert.ok(st.closedWith);
     assert.equal((await y.streams.open("terminal", {}, WHO)).refused, "forbidden");
-    assert.equal(y.ctl.resume(hostRecord()), false);
+    assert.equal(y.ctl.resume(accepted(hostRecord())), false);
   }
   // (an agent-scope session's resume carrying a host-scope record: refused)
   const ag = session(t, { record: { mode: "streams", scope: "agent", agent: "a".repeat(26), fleet: FLEET, host: HOST } });
-  assert.equal(ag.ctl.resume(hostRecord()), false);
+  assert.equal(ag.ctl.resume(accepted(hostRecord())), false);
   // (engine off, then a resume: fails closed)
   const z = session(t);
   const zt = await z.streams.open("terminal", {}, WHO);
   z.x.grant = {};
-  assert.equal(z.ctl.resume(hostRecord()), false);
+  assert.equal(z.ctl.resume(accepted(hostRecord())), false);
   assert.deepEqual([zt.closedWith.reason, zt.closedWith.detail], ["engine-off", "4403 engine-off"]);
 });
 
@@ -931,7 +969,7 @@ test("the same agent identity can't reach the person's kernel or terminal: open,
   assert.deepEqual(host.x.relay.livePages().map((p) => [p.gen, p.chan]), [[1, "kernel"]]);
   assert.deepEqual(host.ctl.pages(), [1]);
   // (resuming into a host-scope record: refused, for good)
-  assert.equal(ag.ctl.resume(hostRecord()), false);
+  assert.equal(ag.ctl.resume(accepted(hostRecord())), false);
   assert.equal((await ag.streams.open("kernel", { nb: "nb1", entry: "python" }, { device: AGENT })).refused, "no-engine-right");
   assert.equal(k.closedWith, null);
   assert.equal(host.x.relay.genHigh, 1);

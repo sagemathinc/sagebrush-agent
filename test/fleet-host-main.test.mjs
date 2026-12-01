@@ -830,11 +830,11 @@ test("the unit as shipped: the release's host run as root, refusals (status 3) n
 // ---- the host audit stream's three adapters (audit stream d1-d1r5)
 
 const BROKER_SIDE = ADAPTERS.filter((k) => !AUDIT_ADAPTERS.includes(k));
-const fakeAuditOf = (anchored) => (ev, made) => async (ident) => {
+const fakeAuditOf = (anchored, state = anchored ? "ok" : "degraded_audit") => (ev, made) => async (ident) => {
   ev("auditOpen");
   made.auditIdent = ident;
   made.auditAdapters = Object.fromEntries(AUDIT_ADAPTERS.map((k) => [k, () => {}]));
-  return { adapters: made.auditAdapters, anchored, health: () => ({ state: "ok", reasons: [] }), close: async () => ev("auditClose") };
+  return { adapters: made.auditAdapters, anchored, health: () => ({ state, reasons: state === "ok" ? [] : ["audit_unavailable"] }), close: async () => ev("auditClose") };
 };
 const fakeAudit = fakeAuditOf(true);
 
@@ -875,15 +875,29 @@ test("certValidity: the certificate counts at each seq from its issue until its 
   assert.deepEqual([...w.entries()].filter(([, ok]) => ok).map(([s]) => s), [chain.seq]);
 });
 
-test("the hard readiness refusal (N12/N13): an unanchored stream, genesis included, refuses to serve PAIRED work with every adapter present: audit_unavailable, item unanchored, after the proven containment; no executor", async () => {
+test("an unanchored stream, genesis included, is a visible warning, not a refusal (ruling Dec 1 2026): the warning line, then PAIRED work served; an anchored one has no warning", async () => {
   const { id } = await paired();
   const others = Object.fromEntries(BROKER_SIDE.map((k) => [k, () => {}]));
-  const h = harness({ id, adapters: others, openAudit: fakeAuditOf(false) });
+  for (const anchored of [false, true]) {
+    const h = harness({ id, adapters: others, openAudit: fakeAuditOf(anchored) });
+    const run = hostRun(h.d);
+    await until(() => h.lines.some((l) => l.serving));
+    assert.deepEqual(h.lines.filter((l) => l.warning), anchored ? [] : [{ v: 1, warning: "audit_unanchored" }], `anchored ${anchored}`);
+    assert.ok(!h.lines.some((l) => l.refused) && h.log.includes("supervisor"), `anchored ${anchored}: served`);
+    h.term();
+    assert.equal((await run).code, 0);
+  }
+});
+
+test("a stream failed closed (a genuine break) still refuses PAIRED work: audit_unavailable, item fail_closed, after the proven containment; no executor", async () => {
+  const { id } = await paired();
+  const others = Object.fromEntries(BROKER_SIDE.map((k) => [k, () => {}]));
+  const h = harness({ id, adapters: others, openAudit: fakeAuditOf(false, "fail_closed") });
   const out = await Promise.race([hostRun(h.d), new Promise((r) => setTimeout(() => r("served"), 2000))]);
-  if (out === "served") { h.term(); assert.fail("an unanchored stream served PAIRED work"); }
+  if (out === "served") { h.term(); assert.fail("a failed-closed stream served PAIRED work"); }
   assert.equal(out.code, 3);
-  assert.deepEqual(h.lines.filter((l) => l.refused), [{ v: 1, refused: "audit_unavailable", item: "unanchored" }]);
-  assert.ok(h.log.includes("auditOpen") && h.log.includes("stopAll") && !h.log.includes("supervisor") && !h.log.includes("effects"));
+  assert.deepEqual(h.lines.filter((l) => l.refused), [{ v: 1, refused: "audit_unavailable", item: "fail_closed" }]);
+  assert.ok(h.log.includes("stopAll") && !h.log.includes("supervisor") && !h.log.includes("effects"));
   assert.ok(h.log.indexOf("auditClose") > h.log.indexOf("auditOpen") && h.log.includes("storeClose"), "the stream and store closed");
 });
 
@@ -905,7 +919,7 @@ test("registry: every emitter's refusal is a host-owned registered name whose me
     [{ linux: false }, "preflight_missing", "platform"],
     [{ broker: null }, "preflight_missing", "account"],
     ...ADAPTERS.map((k) => [{ id, adapters: Object.fromEntries(ADAPTERS.filter((x) => x !== k).map((x) => [x, () => {}])) }, "preflight_missing", "adapter"]),
-    [{ id, adapters: Object.fromEntries(BROKER_SIDE.map((k) => [k, () => {}])), openAudit: fakeAuditOf(false) }, "audit_unavailable", "unavailable"],
+    [{ id, adapters: Object.fromEntries(BROKER_SIDE.map((k) => [k, () => {}])), openAudit: fakeAuditOf(false, "fail_closed") }, "audit_unavailable", "unavailable"],
     [{ lock: "bad" }, "identity_broken", "trusted parents"],
     [{ lock: "bad" }, "identity_broken", "ownership lock"],
     [{ state: "BROKEN" }, "identity_broken", "restore-root separation"],

@@ -55,7 +55,7 @@ afterEach(async () => { for (const st of OPEN.splice(0)) await st.close().catch(
 async function setup(o = {}) {
   const root = o.root ?? mkdtempSync(join(tmpdir(), "sb-intake-")); // (o.root: the same host reopened, its stream included)
   const stream = await openAuditStream({ fleet: FLEET, aud: "https://dev.sagebrush.space", host: HOST, cert: CERT, chainSeq: () => 3, signer: key, keyFor: () => key.raw },
-    { dir: join(root, "audit"), trustGenesis: o.anchored ?? true });
+    { dir: join(root, "audit"), trustGenesis: o.anchored ?? true, refuseUnanchored: o.refuseUnanchored ?? false });
   OPEN.push(stream);
   const w = o.world ?? world();
   const ex = { gen: o.applied ?? 0, hash: o.appliedHash ?? null, submits: [], listed: new Map() };
@@ -410,13 +410,23 @@ test("pairOf: the intaken pair byte-identical; null for a tampered file, a symli
 
 // ---- audit: unanchored, refusals (d1r4 B-H3, d1r5 N8, d1r8 N13)
 
-test("an unanchored stream refuses the intake's intent: nothing written, nothing submitted", async () => {
+test("a stream that refuses the intake's intent (unanchored with refuseUnanchored, the rule once the upload slice lands): nothing written, nothing submitted", async () => {
+  const w = world();
+  const x = A();
+  w.add(1, [x], [x]);
+  const s = await setup({ world: w, anchored: false, refuseUnanchored: true });
+  const r = await s.intake.cycle();
+  assert.deepEqual([r.status, r.reason, s.ex.submits, s.files.list()], ["fault", "audit_unavailable", [], []]);
+});
+
+test("an unanchored stream by default (ruling Dec 1 2026): the intake runs, its pair stored and audited, the grant submitted; the stream's health says unanchored", async () => {
   const w = world();
   const x = A();
   w.add(1, [x], [x]);
   const s = await setup({ world: w, anchored: false });
   const r = await s.intake.cycle();
-  assert.deepEqual([r.status, r.reason, s.ex.submits, s.files.list()], ["fault", "audit_unavailable", [], []]);
+  assert.deepEqual([r.status, s.ex.submits, s.files.list()], ["applied", [1], [x]]);
+  assert.equal(s.stream.health().state, "degraded_audit");
 });
 
 test("refusals: two for one (gen, reason) within 10 s give ONE signed record with count 2; a third after the window gives a new record with its own count", async () => {

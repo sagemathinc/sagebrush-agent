@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey 
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat  # noqa: E402
 
 from sagebrush_fleet import (  # noqa: E402
-    FleetError, apply_chain_entry, device_key, open_cap, open_envelope, replay, verify_approval, verify_grant, verify_grant_ack,
+    HOST_SCOPE_KEY, FleetError, allows_streams, apply_chain_entry, device_key, is_id, open_browser_session, open_cap, open_envelope, replay, verify_approval, verify_grant, verify_grant_ack,
     verify_host_cert, verify_host_op, verify_package, verify_revocation,
 )
 from sagebrush_fleet.hpke import derive_key_pair  # noqa: E402
@@ -233,6 +233,39 @@ class Verifiers(unittest.TestCase):
         if g["not_after_ms"] is not None:
             later["not_after_ms"] += 1
             self.assertFalse(narrows_only(g, later), "a later expiry widens")
+        later = copy.deepcopy(g)
+        later["agents"][0]["model"] = "ollama/qwen2.5:7b"
+        self.assertFalse(narrows_only(g, later), "a model the earlier grant didn't name is no narrowing")
+        self.assertFalse(narrows_only(later, g), "nor is dropping it")
+        later = copy.deepcopy(g)
+        later["agents"][0]["broker"] = [*g["agents"][0]["broker"], "browser"]
+        self.assertFalse(narrows_only(g, later), "adding the browser right widens")
+        self.assertTrue(narrows_only(later, g), "removing it narrows")
+        on, off = {**g, "host_engine": True}, {**g, "host_engine": False}
+        self.assertFalse(narrows_only(g, on), "host_engine absent to true widens")
+        self.assertFalse(narrows_only(off, on), "false to true widens")
+        self.assertTrue(narrows_only(on, off), "true to false narrows")
+        self.assertTrue(narrows_only(on, g), "true to absent narrows")
+        self.assertTrue(narrows_only(g, off), "absent to false: the same, fail closed")
+
+
+class Sessions(unittest.TestCase):
+    """The result's mode is the signed body's alone; a record as before is drive and allows no streams."""
+
+    def test_mode_from_the_body_only(self):
+        st = replay([x.encode("utf-8") for x in F["bindings"]["chains"]["bound"]], CTX)
+        ctx = {**CTX, "chain": st, "now": F["now_ms"]}
+        cases = {c["name"]: c["bytes"].encode("utf-8") for c in F["browser_sessions"]}
+        legacy = cases["a device record without mode or scope (as before): drive, agent"]
+        r = open_browser_session(legacy, "aesgcm", {**ctx, "mode": "streams", "scope": "host", "key": "@host"})
+        self.assertEqual((r["mode"], r["scope"], r["key"], allows_streams(r)), ("drive", "agent", F["ids"]["agent"], False))
+        self.assertFalse(allows_streams({**r, "mode": "streams"}), "a mode laid over a drive result doesn't count")
+        s = open_browser_session(cases["mode streams, scope agent"], "aesgcm", ctx)
+        self.assertTrue(allows_streams(s))
+        h = open_browser_session(cases["scope host, mode streams, no agent (the key is @host)"], "aesgcm", ctx)
+        self.assertEqual((h["scope"], h["key"], HOST_SCOPE_KEY, allows_streams(h)), ("host", "@host", "@host", True))
+        self.assertFalse(any("@" in a for a in [F["ids"]["agent"]]) or not is_id(F["ids"]["agent"]), "an agent id is an id, never with @")
+        self.assertFalse(is_id(HOST_SCOPE_KEY), "@host is no id")
 
 
 class Schema(unittest.TestCase):

@@ -217,6 +217,68 @@ export async function build() {
     { name: "a lineage: the second browser narrowing on its own", bytes: n3, current: null, expect: "device_tier" },
     { name: "a lineage: a browser widening of the second narrowing", bytes: w4, current: { gen: 3, bytes: n3 }, expect: "device_tier" },
   );
+  // the agent's client and optional model: opencode is a client; model (1 to 128 ASCII bytes, the runtime's own form)
+  // is allowed for every client and is display and config only
+  const withAgent = (over) => grant(N, nId, { agents: [{ ...a0, ...over }] });
+  grants.push(
+    { name: "an opencode agent without a model", bytes: withAgent({ client: "opencode" }), current: null, expect: "ok" },
+    { name: "an opencode agent with a model", bytes: withAgent({ client: "opencode", model: "ollama/qwen2.5:7b" }), current: null, expect: "ok" },
+    { name: "a claude agent with a model", bytes: withAgent({ model: "claude-sonnet-4-5" }), current: null, expect: "ok" },
+    { name: "a codex agent with a model", bytes: withAgent({ client: "codex", model: "gpt-5-codex" }), current: null, expect: "ok" },
+    { name: "a model of exactly 128 bytes", bytes: withAgent({ client: "opencode", model: "openrouter/" + "m".repeat(117) }), current: null, expect: "ok" },
+    { name: "a model of 129 bytes", bytes: withAgent({ client: "opencode", model: "openrouter/" + "m".repeat(118) }), current: null, expect: "bad_form" },
+    { name: "an empty model", bytes: withAgent({ client: "opencode", model: "" }), current: null, expect: "bad_form" },
+    { name: "a model with a space", bytes: withAgent({ client: "opencode", model: "ollama/qwen 7b" }), current: null, expect: "bad_form" },
+    { name: "a non-ASCII model", bytes: withAgent({ client: "opencode", model: "ollama/qw\u00e9n" }), current: null, expect: "bad_form" },
+    { name: "a model with a leading slash", bytes: withAgent({ client: "opencode", model: "/ollama/qwen2.5:7b" }), current: null, expect: "bad_form" },
+    { name: "an unknown client", bytes: withAgent({ client: "opencode2" }), current: null, expect: "bad_form" },
+  );
+  // the model's grammar (ruled): components of letters, digits and _:@-, separated by "." or "/", each starting
+  // with a letter or digit
+  const models = [
+    ["anthropic/claude-sonnet-5-5", "ok"], ["openrouter/qwen/qwen3-235b-a22b", "ok"], ["gpt-5.1-codex", "ok"],
+    ["-x", "bad_form"], ["--config=y", "bad_form"], ["/x", "bad_form"], [".x", "bad_form"], ["a/../../x", "bad_form"],
+    ["http://x", "bad_form"], ["a+b", "bad_form"], ["a/", "bad_form"], ["a/./b", "bad_form"],
+  ];
+  for (const [model, expect] of models) grants.push({ name: `the model ${JSON.stringify(model)}`, bytes: withAgent({ client: "opencode", model }), current: null, expect });
+  // a model change is never a narrowing, either way: a browser device's grant that adds or drops the model is a
+  // widening under the native policy; the same model again, as a control, narrows
+  const gm = withAgent({ model: "ollama/qwen2.5:7b" });
+  grants.push(
+    { name: "a browser grant keeping the earlier grant's model", bytes: grant(B, bId, { gen: 2, agents: [{ ...a0, model: "ollama/qwen2.5:7b" }] }), current: { gen: 1, bytes: gm }, expect: "ok" },
+    { name: "a browser grant dropping the earlier grant's model", bytes: grant(B, bId, { gen: 2 }), current: { gen: 1, bytes: gm }, expect: "device_tier" },
+    { name: "a browser grant adding a model the earlier grant didn't name", bytes: grant(B, bId, { gen: 2, agents: [{ ...a0, model: "ollama/qwen2.5:7b" }] }), current: { gen: 1, bytes: g1 }, expect: "device_tier" },
+  );
+  // a component after a separator starts with a letter or digit too
+  for (const model of ["provider/-x", "provider/--config", "a.-x", "a/-.-x"]) grants.push({ name: `the model ${JSON.stringify(model)}`, bytes: withAgent({ client: "opencode", model }), current: null, expect: "bad_form" });
+  // the browser right (the agent may be reached from the browser over the end-to-end channel): a right like the
+  // others, in any order, unique; adding it widens and removing it narrows
+  const withBroker = (k, kid, broker, extra = {}) => grant(k, kid, { ...extra, agents: [{ ...a0, broker }] });
+  const gb = withBroker(N, nId, ["messages", "browser"]);
+  grants.push(
+    { name: "the browser right alone", bytes: withBroker(N, nId, ["browser"]), current: null, expect: "ok" },
+    { name: "the browser right after messages", bytes: gb, current: null, expect: "ok" },
+    { name: "the browser right before messages", bytes: withBroker(N, nId, ["browser", "messages"]), current: null, expect: "ok" },
+    { name: "the browser right twice", bytes: withBroker(N, nId, ["browser", "browser"]), current: null, expect: "bad_form" },
+    { name: "an unknown right", bytes: withBroker(N, nId, ["browserx"]), current: null, expect: "bad_form" },
+    { name: "a browser grant adding the browser right", bytes: withBroker(B, bId, ["messages", "browser"], { gen: 2 }), current: { gen: 1, bytes: g1 }, expect: "device_tier" },
+    { name: "a browser grant removing the browser right", bytes: withBroker(B, bId, ["messages"], { gen: 2 }), current: { gen: 1, bytes: gb }, expect: "ok" },
+    { name: "a native grant adding the browser right", bytes: withBroker(N, nId, ["messages", "browser"], { gen: 2 }), current: { gen: 1, bytes: g1 }, expect: "ok" },
+  );
+  // host_engine (the person's host-scope streams: kernel, terminal, files), absent meaning false: turning it on widens,
+  // turning it off (false or absent) narrows
+  const ge = grant(N, nId, { host_engine: true });
+  grants.push(
+    { name: "host_engine true", bytes: ge, current: null, expect: "ok" },
+    { name: "host_engine false", bytes: grant(N, nId, { host_engine: false }), current: null, expect: "ok" },
+    { name: "host_engine not a boolean", bytes: grant(N, nId, { host_engine: 1 }), current: null, expect: "bad_form" },
+    { name: "a browser grant turning host_engine on, under the native policy", bytes: grant(B, bId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: g1 }, expect: "device_tier" },
+    { name: "a browser grant turning host_engine from false to true", bytes: grant(B, bId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: grant(N, nId, { host_engine: false }) }, expect: "device_tier" },
+    { name: "a browser grant turning host_engine off (false)", bytes: grant(B, bId, { gen: 2, host_engine: false }), current: { gen: 1, bytes: ge }, expect: "ok" },
+    { name: "a browser grant turning host_engine off (absent)", bytes: grant(B, bId, { gen: 2 }), current: { gen: 1, bytes: ge }, expect: "ok" },
+    { name: "a browser grant keeping host_engine on", bytes: grant(B, bId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: ge }, expect: "ok" },
+    { name: "a native grant turning host_engine on", bytes: grant(N, nId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: g1 }, expect: "ok" },
+  );
   const op = (k, kid, o, extra = {}) => txt(seal("sb.host-op.v1", signer(k, kid), { fleet, aud: AUD, chain_seq: headAt.seq, op_id: id(60 + Object.keys(extra).length), op: o, host, agent: "all", gen: 3, at_ms: NOW, not_after_ms: NOW + 600_000, ...extra }, k));
   const host_ops = [
     { name: "a pause", bytes: op(B, bId, "pause"), current_gen: 3, expect: "ok" },
@@ -630,6 +692,39 @@ export async function build() {
     { name: "a bound signer on a chain entry", bytes: await forge("sb.device-chain.v1", boundSigner(b1, C), JSON.parse(boundChain[boundChain.length - 1]).body, C), type: "sb.device-chain.v1", schema: "device-chain", expect: "bad_signature" },
   ];
 
+  // (browser-session records through openBrowserSession, by a device or a binding on the bound chain: the record's mode
+  // and scope. Absent mode is drive; absent scope is agent, and only in a drive record; agent is present iff scope is
+  // agent; scope host only with mode streams. `opened` is the result's mode, scope and session key when ok)
+  const drec = (extra) => txt(seal("sb.browser-session.v1", signer(N, nId), bsBody(extra), N));
+  const HOSTS = { scope: "host", mode: "streams", agent: undefined };
+  // (a legacy record's text reserialized as a host-scope streams record under its old signature: the signature covers
+  // the canonical body, so the new bytes don't verify)
+  const reserialize = (text) => { const e = JSON.parse(text); return canonText({ ...e, body: DROP({ ...e.body, ...HOSTS }) }); };
+  const browser_sessions = [
+    { name: "a device record without mode or scope (as before): drive, agent", bytes: drec(), expect: "ok", opened: `drive agent ${agent}` },
+    { name: "a bound record without mode or scope (as before): drive, agent", bytes: brec(b1, C), expect: "ok", opened: `drive agent ${agent}` },
+    { name: "mode drive named, no scope: agent", bytes: drec({ mode: "drive" }), expect: "ok", opened: `drive agent ${agent}` },
+    { name: "mode drive, scope agent, both named", bytes: drec({ mode: "drive", scope: "agent" }), expect: "ok", opened: `drive agent ${agent}` },
+    { name: "mode streams, scope agent", bytes: drec({ mode: "streams", scope: "agent" }), expect: "ok", opened: `streams agent ${agent}` },
+    { name: "a bound record: mode streams, scope agent", bytes: brec(b1, C, { mode: "streams", scope: "agent" }), expect: "ok", opened: `streams agent ${agent}` },
+    { name: "scope host, mode streams, no agent (the key is @host)", bytes: drec(HOSTS), expect: "ok", opened: "streams host @host" },
+    { name: "a bound record: scope host, mode streams, no agent", bytes: brec(b1, C, HOSTS), expect: "ok", opened: "streams host @host" },
+    { name: "scope host naming an agent", bytes: drec({ ...HOSTS, agent }), expect: "bad_form" },
+    { name: "scope agent without an agent", bytes: drec({ scope: "agent", agent: undefined }), expect: "bad_form" },
+    { name: "no scope (agent) without an agent", bytes: drec({ agent: undefined }), expect: "bad_form" },
+    { name: "scope host, mode drive", bytes: drec({ ...HOSTS, mode: "drive" }), expect: "bad_form" },
+    { name: "scope host, no mode (drive)", bytes: drec({ ...HOSTS, mode: undefined }), expect: "bad_form" },
+    { name: "a bound record: scope host, mode drive", bytes: brec(b1, C, { ...HOSTS, mode: "drive" }), expect: "bad_form" },
+    { name: "mode streams without a scope, with an agent (an absent scope never upgrades)", bytes: drec({ mode: "streams" }), expect: "bad_form" },
+    { name: "mode streams without a scope or an agent", bytes: drec({ mode: "streams", agent: undefined }), expect: "bad_form" },
+    { name: "an unknown mode", bytes: drec({ mode: "watch", scope: "agent" }), expect: "bad_form" },
+    { name: "an unknown scope", bytes: drec({ mode: "streams", scope: "fleet" }), expect: "bad_form" },
+    { name: "a mode that isn't a string", bytes: drec({ mode: 1 }), expect: "bad_form" },
+    { name: "a legacy device record reserialized as scope host, mode streams, under its old signature", bytes: reserialize(drec()), expect: "bad_signature" },
+    { name: "a legacy bound record reserialized as scope host, mode streams, under its old signature", bytes: reserialize(brec(b1, C)), expect: "bad_signature" },
+    { name: "a record whose suite isn't the one used (chachapoly)", bytes: drec(HOSTS), suite: "chachapoly", expect: "bad_form" },
+  ];
+
   // ---- the fleet fingerprint (host pairing's trust anchor): over the fleet id and the genesis entry's exact bytes
   const fp = async (name, f, genesis) => { const full = await fleetFingerprint(f, enc(genesis)); return { name, fleet: f, genesis, full: b64(full), shown: showFingerprint(full) }; };
   const fingerprints = [
@@ -652,6 +747,12 @@ export async function build() {
     transfers: { chain: honest, chain_removed: removedChain, receipts: transfer_receipts, hosts: transfer_hosts },
     fleet_fingerprints: fingerprints,
     bindings: { chains: { honest, bound: boundChain, removed: boundRemoved, renewed: boundRenewed }, records: bound_records },
+    // (each through openBrowserSession on the bindings' bound chain, in the suite named, aesgcm when absent)
+    browser_sessions,
+    // the agent's model bound, pinned (the schema's grant_agent.model must match it exactly)
+    model_bounds: { pattern: "^[A-Za-z0-9][A-Za-z0-9_:@-]*([./][A-Za-z0-9][A-Za-z0-9_:@-]*)*$", minLength: 1, maxLength: 128 },
+    // the broker rights, pinned (the schema's $defs/right must list exactly these, in this order)
+    broker_rights: ["codex-access-token", "messages", "memory", "workspace", "browser"],
   };
 }
 

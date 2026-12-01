@@ -16,13 +16,16 @@ sys.path.insert(0, str(ROOT / "python"))
 from sagebrush_fleet import (  # noqa: E402
     FleetError, apply_chain_entry, canon_text, derive_key_pair, device_key, is_id, key_id, open_cap, open_envelope,
     parse_canonical, replay, service_key_at, lease_key_at, verify_lease_request, verify_execution_lease, verify_fence_ack, unb64, verify_approval, verify_grant, verify_grant_ack, verify_host_cert, verify_host_op,
-    verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host,
+    verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host, open_host_candidates, usable_candidates,
 )
+from sagebrush_fleet.candidates import FLEET_LISTEN_PORT, dial_allowed, parse_ip  # noqa: E402
+from sagebrush_fleet.host_message import check_agent_message, verify_host_message  # noqa: E402
+from sagebrush_fleet.fleet_head import FRESHNESS_CONTROL_EVENTS, FRESHNESS_DEADLINE_MS, finalize_fleet_head, fresh_init, freshness, verify_fleet_head  # noqa: E402
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 298, "hpke": 34}
+COUNTS = {"fleet": 520, "hpke": 34}
 
 
 def load(name):
@@ -206,10 +209,145 @@ class FleetFixtures(Cases):
 
         self.each("transfer_hosts", ((c["name"], run(c), f"ok first={str(c['first']).lower()}" if c["expect"] == "ok" else c["expect"]) for c in self.F["transfers"]["hosts"]))
 
+    def test_host_candidates(self):
+        C = self.F["host_candidates"]
+        chain = replay([enc(x) for x in C["chain"]], self.ctx)
+        cert = verify_host_cert(enc(C["host_cert"]), {**self.ctx, "chain": chain})
+        keys = {name: derive_key_pair(bytes.fromhex(p["enc_ikm"])) for name, p in C["peers"].items()}
+
+        def self_of(s):
+            if s is None:
+                return None
+            if s == "p2-as-p1":
+                return {"host": C["peers"]["p1"]["host"], "enc_key": keys["p2"]}
+            return {"host": C["peers"][s]["host"], "enc_key": keys[s]}
+
+        def addrs(lst):
+            return " ".join(c["addr"] for c in lst)
+
+        rows = []
+        for c in C["cases"]:
+            x, out = c["ctx"], {}
+            cur = x.get("current")
+            ctx = {
+                **self.ctx, "cert": cert, "host_revoked": lambda _, x=x: x.get("revoked") is True, "now": self.F["now_ms"], "self": self_of(x.get("self")),
+                "current": cur and {"rev": cur["rev"], "bytes": enc(cur["bytes"])},
+            }
+            rows.append((c["name"], result(lambda c=c, ctx=ctx, out=out: out.setdefault("r", open_host_candidates(enc(c["bytes"]), ctx))), c["expect"]))
+            r = out.get("r")
+            if c.get("browser") is not None:
+                rows.append((c["name"] + ": its browser entries", r and addrs(r["browser"]), " ".join(c["browser"])))
+            if c.get("host") is not None:
+                rows.append((c["name"] + ": its host entries", r and addrs(r["host"]), " ".join(c["host"])))
+        rows.append(("the fleet listener's port", FLEET_LISTEN_PORT, C["listen_port"]))
+        self.each("host_candidates", rows)
+
+        def usable(c):
+            out = {}
+            got = result(lambda: out.setdefault("u", usable_candidates(c["list"], c["opts"])))
+            return addrs(out["u"]) if got == "ok" else got
+
+        self.each("usable_candidates", ((c["name"], usable(c), " ".join(c["expect"]) if isinstance(c["expect"], list) else c["expect"]) for c in C["usable"]))
+
+        def dial(c):
+            out = {}
+            got = result(lambda: out.setdefault("a", dial_allowed(c["candidate"], parse_ip(c["ip"]), c["opts"])))
+            return f"ok {'true' if out['a'] else 'false'}" if got == "ok" else got
+
+        self.each("dial_allowed", ((c["name"], dial(c), f"ok {'true' if c['allowed'] else 'false'}" if c["expect"] == "ok" else c["expect"]) for c in C["dial"]))
+
+    def test_host_messages(self):
+        M = self.F["host_messages"]
+        chain = replay([enc(x) for x in M["chain"]], self.ctx)
+        cert = verify_host_cert(enc(M["host_cert"]), {**self.ctx, "chain": chain})
+
+        def run(c):
+            x, out = c["ctx"], {}
+
+            def go():
+                body = verify_host_message(enc(c["bytes"]), {**self.ctx, "cert": cert, "host_revoked": lambda _: x.get("revoked") is True})["body"]
+                out["r"] = check_agent_message(body, {
+                    "host": x.get("host", M["host"]), "channel": x.get("channel", M["channel"]), "chain": chain,
+                    "sender_grant": M["grants"][x.get("sender", "sender")], "recipient_grant": M["grants"][x.get("recipient", "recipient")],
+                    "now": self.F["now_ms"], "seen": lambda frm, i: i in x.get("seen", []) and frm == x.get("seen_host", body["from_host"]), "sent_in_window": lambda _: x.get("sent", 0),
+                    "active": lambda _: x.get("active", True),
+                })
+            got = result(go)
+            if got != "ok":
+                return got
+            r = out["r"]
+            return "deliver" if r["deliver"] else " ".join(["fetch"] + [k for k in ("chain", "grant") if r["fetch"][k]])
+
+        self.each("host_messages", ((c["name"], run(c), c["outcome"] if c["expect"] == "ok" else c["expect"]) for c in M["cases"]))
+
+    def test_fleet_heads(self):
+        FH = self.F["fleet_heads"]
+        chain = replay([enc(x) for x in FH["chain"]], self.ctx)
+
+        def run(c):
+            x, out = c["ctx"], {}
+            got = result(lambda: out.setdefault("r", verify_fleet_head(enc(c["bytes"]), {
+                **self.ctx, "chain": chain, "host": FH["host"], "nonce": x.get("nonce", FH["nonce"]), "nonce_seen": lambda n: n in x.get("seen", []),
+                "now": FH["now_ms"], "known": x.get("known", FH["known"]),
+            })))
+            return out["r"]["status"] if got == "ok" else got
+
+        self.each("fleet_heads", ((c["name"], run(c), c["status"] if c["expect"] == "ok" else c["expect"]) for c in FH["cases"]))
+
+        def js(v):
+            return "true" if v is True else "false" if v is False else str(v)
+
+        def shown(o, e):
+            parts = [js(o["admit"]), o["live"]]
+            if "fetch" in e:
+                parts.append(js(o["fetch"]))
+            if "pins" in e:
+                parts.append(canon_text(o["state"]["pins"]))
+            return " ".join(parts)
+
+        def want(e):
+            parts = [js(e["admit"]), e["live"]]
+            if "fetch" in e:
+                parts.append(js(e["fetch"]))
+            if "pins" in e:
+                parts.append(canon_text(e["pins"]))
+            return " ".join(parts)
+
+        def sequence(c):
+            st, got, exp = fresh_init(FH["known"]), [], []
+            for step in c["steps"]:
+                o = freshness(st, step["event"], step["mono"])
+                got.append(shown(o, step["expect"]))
+                exp.append(want(step["expect"]))
+                st = o["state"]
+            return " | ".join(got), " | ".join(exp)
+
+        rows = [(c["name"], *sequence(c)) for c in FH["freshness"]]
+        fetched = {k: replay([enc(x) for x in v], self.ctx) for k, v in FH["finalize"]["chains"].items()}
+        grant = {"gen": FH["known"]["grant_gen"], "digest": FH["known"]["grant_digest"]}
+        for c in FH["finalize"]["cases"]:
+            st = freshness(fresh_init(FH["known"]), {"kind": "poll-sent", "nonce": FH["nonce"]}, 0)["state"]
+            out = {}
+
+            def first(c=c):
+                r = verify_fleet_head(enc(c["bytes"]), {**self.ctx, "chain": chain, "host": FH["host"], "nonce": FH["nonce"], "nonce_seen": lambda _: False,
+                                                        "now": FH["now_ms"], "known": FH["known"]})
+                if r["status"] != "ahead":
+                    raise AssertionError("not ahead at the pin")
+            one = result(first)
+            got = result(lambda c=c: out.setdefault("t", finalize_fleet_head(enc(c["bytes"]), fetched[c["fetched"]], {
+                **self.ctx, "host": FH["host"], "nonce": FH["nonce"], "nonce_seen": lambda _, c=c: c.get("nonce_seen") is True, "now": c.get("now_ms", FH["now_ms"]),
+                "grant": c.get("grant", grant)})))
+            t = out.get("t")
+            o = freshness(st, {"kind": "poll-ok-ahead-verified", "receipt": t} if t else {"kind": "poll-invalid"}, 1000)
+            rows.append(("finalize: " + c["name"], f"{one} {got} {js(o['admit'])}", f"ok {c['expect']} {js(c['resumes'])}"))
+        rows.append(("the deadline and the control events", f"{FRESHNESS_DEADLINE_MS} {','.join(FRESHNESS_CONTROL_EVENTS)}", f"{FH['deadline_ms']} {','.join(FH['control_events'])}"))
+        self.each("freshness", rows)
+
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts"]
+                  "transfer_receipts", "transfer_hosts", "host_candidates", "usable_candidates", "dial_allowed", "host_messages", "fleet_heads", "freshness"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

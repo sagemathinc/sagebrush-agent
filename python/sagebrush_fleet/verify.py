@@ -120,6 +120,13 @@ SESSION_MODES = ("drive", "streams")
 SESSION_SCOPES = ("agent", "host")
 # (a host-scope session's key where an agent's takes its agent id: an id is 26 lowercase base32 characters, never "@")
 HOST_SCOPE_KEY = "@host"
+# (an agent's streams session's store slot, beside its drive session's bare id: "#" is never in an id either)
+STREAMS_SLOT_SUFFIX = "#streams"
+
+
+def session_slot(mode: str, scope: str, key: str) -> str:
+    """The channel store slot (sessionSlot): "@host", "<agent>#streams" or "<agent>"."""
+    return key + STREAMS_SLOT_SUFFIX if scope == "agent" and mode == "streams" else key
 
 
 def session_scope(body):
@@ -136,17 +143,21 @@ def session_scope(body):
     if scope == "agent":
         if "agent" not in body:
             refuse("bad_form", "an agent-scope session names its agent")
-        return {"mode": mode, "scope": scope, "key": body["agent"]}
+        return {"mode": mode, "scope": scope, "key": body["agent"], "slot": session_slot(mode, scope, body["agent"])}
     if "agent" in body:
         refuse("bad_form", "a host-scope session names no agent")
     if mode != "streams":
         refuse("bad_form", "a host-scope session is a streams session")
-    return {"mode": mode, "scope": scope, "key": HOST_SCOPE_KEY}
+    return {"mode": mode, "scope": scope, "key": HOST_SCOPE_KEY, "slot": HOST_SCOPE_KEY}
 
 
 def allows_streams(result) -> bool:
-    """Whether a verified session may open streams: only when its signed body says mode streams (allowsStreams)."""
-    return isinstance(result, dict) and result.get("mode") == "streams" and isinstance(result.get("body"), dict) and result["body"].get("mode") == "streams"
+    """Whether a verified session may open streams (allowsStreams): its mode and its signed body's (`body` from
+    open_browser_session, or `record` from the channel's accept) both say streams; nothing unsigned decides it."""
+    if not isinstance(result, dict):
+        return False
+    signed = result["body"] if "body" in result else result.get("record")
+    return result.get("mode") == "streams" and isinstance(signed, dict) and signed.get("mode") == "streams"
 
 
 def open_browser_session(data: bytes, suite: str, ctx):

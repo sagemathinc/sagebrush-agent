@@ -288,7 +288,12 @@ test("the session as the frame layer sees it: the verified signer (device, bindi
   const closed = next(r.ws);
   await L.recheck();
   assert.equal(hs.closed, false, "still valid: open");
+  const calls = [];
+  hs.onClose(() => calls.push(1));
+  hs.onClose(() => calls.push(2));
   removed = true;
   await L.recheck();
   assert.deepEqual(await closed, { closed: 4001 });
+  await hs.whenClosed;
+  assert.deepEqual(calls, [1, 2], "every close callback, once");
 });

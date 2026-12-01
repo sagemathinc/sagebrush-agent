@@ -1696,8 +1696,15 @@
         "client": {
           "enum": [
             "claude",
-            "codex"
+            "codex",
+            "opencode"
           ]
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_:@-]*([./][A-Za-z0-9][A-Za-z0-9_:@-]*)*$",
+          "minLength": 1,
+          "maxLength": 128
         },
         "root": {
           "type": "boolean"
@@ -1735,7 +1742,8 @@
         "config": {
           "$ref": "#/$defs/config"
         }
-      }
+      },
+      "$comment": "Amended Dec 1 2026: client may be opencode, an open-source agent runtime used with open-weight models; it has no subscription provider or sealed purpose here. model is optional for every client and names the model in the runtime's own form (e.g. \"ollama/qwen2.5:7b\"); absent means the CLI's default. It is 1 to 128 ASCII bytes: components of letters, digits and _:@-, separated by \".\" or \"/\", each component starting with a letter or digit (so no leading \"-\", \".\" or \"/\", no \"..\", \"./\", \"//\", \"/-\", \".-\" or trailing separator, no \"+\", spaces or control characters); display and config only, never interpreted by the service. An entry without model has the same canonical bytes as before."
     },
     "grant_tag": {
       "type": "object",
@@ -2259,8 +2267,10 @@
         "codex-access-token",
         "messages",
         "memory",
-        "workspace"
-      ]
+        "workspace",
+        "browser"
+      ],
+      "$comment": "Amended Dec 1 2026: browser means the person allows this agent to be reached from the browser over the end-to-end channel; the host reads it in the channel's live check before admitting a session. Like every right, adding it is a widening and removing it a narrowing. A broker array without it has the same canonical bytes as before."
     },
     "scope": {
       "type": "object",

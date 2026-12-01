@@ -104,7 +104,7 @@ test("a grant giving any agent the claude-subscription right is refused whole; t
   for (const broker of [["claude-subscription"], ["messages", "claude-subscription"]]) {
     refused(() => verifyGrant(grant({ agents: [{ ...b.agents[0], broker }] }), ctx()), "bad_form");
   }
-  for (const broker of [[], ["messages"], ["codex-access-token", "messages", "memory", "workspace"]]) {
+  for (const broker of [[], ["messages"], ["browser"], ["browser", "messages"], ["codex-access-token", "messages", "memory", "workspace", "browser"]]) {
     assert.deepEqual(verifyGrant(grant({ agents: [{ ...b.agents[0], broker }] }), ctx()).body.agents[0].broker, broker);
   }
 });

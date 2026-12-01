@@ -76,8 +76,8 @@ test("an unknown type is refused with unknown-type; a 17th stream with limit", a
 for (const type of ["kernel", "browser"]) test(`a ${type} message of 4 MiB flows within a 256 KiB window and arrives whole`, async () => {
   assert.equal(CAPS[type], 4 * 1024 * 1024);
   const w = pair();
-  let got = null;
-  w.server.handle(type, async (st) => { for await (const m of st) { got = m; } }, OPEN);
+  const all = [];
+  w.server.handle(type, async (st) => { for await (const m of st) all.push(m); }, OPEN);
   const p = w.client.open(type, type === "kernel" ? { nb: "n1", entry: "python" } : {});
   await w.run();
   const st = await p;
@@ -86,6 +86,9 @@ for (const type of ["kernel", "browser"]) test(`a ${type} message of 4 MiB flows
   const done = st.send(big);
   await w.run(400);
   await done;
+  await w.run();
+  assert.equal(all.length, 1, "exactly one delivery per send");
+  const got = all[0];
   assert.equal(got.length, big.length);
   assert.ok(Buffer.from(got.buffer, got.byteOffset, got.byteLength).equals(Buffer.from(big.buffer)), "every byte arrives, in order");
   assert.equal(await code(() => st.send(new Uint8Array(CAPS[type] + 1))), "limit");

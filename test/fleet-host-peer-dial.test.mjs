@@ -76,6 +76,13 @@ test("dialPeer: one session on each side, the same handshake hash, the cipher wo
   const sa2 = await A.dial(B);
   assert.notEqual(sa2.hash, sa.hash);
   sa2.close();
+  // (the stamp is the dialer's at_ms, the same number on both ends: here the dialer's clock is a minute behind)
+  const past = Date.now() - 60_000;
+  const sa3 = await A.dial(B, { now: () => past });
+  assert.ok(await until(() => B.accepted.length === 3));
+  assert.equal(sa3.stamp, past, "the dialer's stamp is what it sent");
+  assert.equal(B.accepted[2].stamp, past, "the acceptor's stamp is the dialer's at_ms, not its own clock");
+  sa3.close();
 });
 
 test("dialPeer refuses before any socket: a peer certificate outside the chain, this host as the target, a revoked peer, a candidate that isn't ws:// or wss:// (or carries a query, a fragment, a path or credentials)", async (t) => {
@@ -129,43 +136,71 @@ test("message 2 must name the dialed host: a responder holding the right key tha
   await assert.rejects(A.dial({ bytes: B.bytes, url: `ws://127.0.0.1:${fake.address().port}` }), (e) => e.code === "not_granted");
 });
 
-/** A fake peer session for the registry rows: what peerSessions reads (kind, peer, dialed, at, closed, close, onClose). */
-function fakeSession(peerHost, { dialed, at }) {
-  const s = { kind: "peer", peer: { body: { host: peerHost } }, dialed, at, closed: false, code: null, fns: [],
+/** A fake peer session for the registry rows: what peerSessions reads (kind, peer, dialed, stamp, hash, closed, close, onClose). */
+function fakeSession(peerHost, { dialed, stamp, hash = "h" }) {
+  const s = { kind: "peer", peer: { body: { host: peerHost } }, dialed, stamp, hash, closed: false, code: null, fns: [],
     close(c) { if (!s.closed) { s.closed = true; s.code = c; for (const f of s.fns) f(); } }, onClose(f) { s.fns.push(f); } };
   return s;
 }
 
-test("peerSessions: a newer session replaces the older (4009) in either direction; a closed one is forgotten; one held per host", () => {
+/**
+ * One connection between lo and hi as both ends hold it: two linked halves (closing one closes the other, as a socket
+ * close crosses), with the shared stamp (the dialer's at_ms), dialer and hash.
+ */
+function connection(lo, hi, { dialer, stamp, hash }) {
+  const atLo = fakeSession(hi, { dialed: dialer === lo, stamp, hash }), atHi = fakeSession(lo, { dialed: dialer === hi, stamp, hash });
+  atLo.onClose(() => atHi.close(atLo.code)); atHi.onClose(() => atLo.close(atHi.code));
+  return { atLo, atHi };
+}
+
+test("peerSessions: a newer dial (higher stamp) replaces the older (4009) in either direction; a closed one is forgotten; one held per host", () => {
   const me = { host: newId() }, h = newId();
   const P = peerSessions({ self: me });
-  const s1 = fakeSession(h, { dialed: true, at: 1_000 });
+  const s1 = fakeSession(h, { dialed: true, stamp: 1_000 });
   assert.equal(P.add(s1), s1); assert.equal(P.get(h), s1);
-  const s2 = fakeSession(h, { dialed: true, at: 1_000 + PEER_RACE_MS + 1 });
-  assert.equal(P.add(s2), s2, "same direction: the newer stays");
+  const s2 = fakeSession(h, { dialed: true, stamp: 1_000 + PEER_RACE_MS + 1 });
+  assert.equal(P.add(s2), s2, "same dialer: the newer stays");
   assert.equal(s1.code, SUPERSEDED);
-  const s3 = fakeSession(h, { dialed: false, at: 1_000 + 3 * PEER_RACE_MS });
-  assert.equal(P.add(s3), s3, "a reconnect in the other direction, outside the race window: the newer stays");
+  const s3 = fakeSession(h, { dialed: false, stamp: 1_000 + 3 * PEER_RACE_MS });
+  assert.equal(P.add(s3), s3, "a reconnect by the other host, outside the race window: the newer stays");
   assert.equal(s2.code, SUPERSEDED);
+  const s4 = fakeSession(h, { dialed: false, stamp: 1_000 });
+  assert.equal(P.add(s4), s3, "an older dial that arrives later loses: the order of arrival doesn't decide");
+  assert.equal(s4.code, SUPERSEDED);
   s3.close(1000);
   assert.equal(P.get(h), null, "closed: forgotten");
   assert.deepEqual(P.hosts(), []);
+  assert.throws(() => P.add(fakeSession(h, { dialed: true, stamp: undefined })), (e) => e.code === "bad_form", "a session without a stamp");
 });
 
-test("peerSessions: a simultaneous dial (opposite directions within the race window) keeps the session dialed by the lower host id, on both hosts alike, whichever arrives first", () => {
+test("peerSessions: a simultaneous dial (different dialers, stamps within the race window) keeps the session dialed by the lower host id, on both hosts alike, whichever arrives first", () => {
   const [lo, hi] = [newId(), newId()].sort();
-  for (const firstDialed of [true, false]) {
-    // (the two sessions as each host sees them: the lower host's dial is `dialed` at lo and accepted at hi)
+  for (const loFirst of [true, false]) {
     const atLo = peerSessions({ self: { host: lo } }), atHi = peerSessions({ self: { host: hi } });
-    const loDialAtLo = fakeSession(hi, { dialed: true, at: 100 }), hiDialAtLo = fakeSession(hi, { dialed: false, at: 101 });
-    const loDialAtHi = fakeSession(lo, { dialed: false, at: 100 }), hiDialAtHi = fakeSession(lo, { dialed: true, at: 102 });
-    const orderLo = firstDialed ? [loDialAtLo, hiDialAtLo] : [hiDialAtLo, loDialAtLo];
-    const orderHi = firstDialed ? [hiDialAtHi, loDialAtHi] : [loDialAtHi, hiDialAtHi];
-    for (const x of orderLo) atLo.add(x);
-    for (const x of orderHi) atHi.add(x);
-    assert.equal(atLo.get(hi), loDialAtLo, "the lower host keeps its own dial");
-    assert.equal(atHi.get(lo), loDialAtHi, "the higher host keeps the lower host's dial");
-    assert.equal(hiDialAtLo.code, SUPERSEDED); assert.equal(hiDialAtHi.code, SUPERSEDED);
+    const c1 = connection(lo, hi, { dialer: lo, stamp: 100, hash: "a" }), c2 = connection(lo, hi, { dialer: hi, stamp: 101, hash: "b" });
+    for (const x of loFirst ? [c1.atLo, c2.atLo] : [c2.atLo, c1.atLo]) atLo.add(x);
+    for (const x of loFirst ? [c2.atHi, c1.atHi] : [c1.atHi, c2.atHi]) atHi.add(x);
+    assert.equal(atLo.get(hi), c1.atLo, "the lower host keeps its own dial");
+    assert.equal(atHi.get(lo), c1.atHi, "the higher host keeps the lower host's dial");
+    assert.equal(c2.atLo.code, SUPERSEDED); assert.equal(c2.atHi.code, SUPERSEDED);
+  }
+});
+
+test("the two hosts can't disagree: the same two connections, arriving at local times that straddle the race window differently on each host (4 s at one, 6 s at the other), with closes crossing between the ends, leave both hosts holding the same live connection", () => {
+  const [lo, hi] = [newId(), newId()].sort();
+  // (stamps are the dialers' at_ms; whatever each host's arrival times, both ends of a connection carry the same stamp)
+  for (const [s1, s2, want] of [[0, 4_000, "c1"], [0, PEER_RACE_MS + 1_000, "c2"], [0, PEER_RACE_MS, "c1"], [0, PEER_RACE_MS + 1, "c2"]]) {
+    const atLo = peerSessions({ self: { host: lo } }), atHi = peerSessions({ self: { host: hi } });
+    const c1 = connection(lo, hi, { dialer: lo, stamp: s1, hash: "x1" }), c2 = connection(lo, hi, { dialer: hi, stamp: s2, hash: "x2" });
+    // (both hosts hold c1 first; c2 arrives at lo at local 4 s and at hi at local 6 s: the local times play no part)
+    c1.atLo.at = 0; c1.atHi.at = 0; c2.atLo.at = 4_000; c2.atHi.at = 6_000;
+    atLo.add(c1.atLo); atHi.add(c1.atHi);
+    atLo.add(c2.atLo); atHi.add(c2.atHi);
+    const kept = want === "c1" ? c1 : c2, lost = want === "c1" ? c2 : c1;
+    assert.equal(atLo.get(hi), kept.atLo, `${s2}: lo keeps ${want}`);
+    assert.equal(atHi.get(lo), kept.atHi, `${s2}: hi keeps ${want}`);
+    assert.equal(kept.atLo.closed || kept.atHi.closed, false, `${s2}: after the closes crossed, ${want} is live at both ends`);
+    assert.equal(lost.atLo.closed && lost.atHi.closed, true, `${s2}: the other is closed at both ends`);
   }
 });
 

@@ -380,3 +380,85 @@ test("resume after a large backlog: the replay is paced under the link's queue a
   await w.run(400);
   assert.deepEqual(got, [3 * 1024 * 1024]);
 });
+
+// ---- owner re-review (B1-B3)
+
+test("a server's superseded close round-trips: the client's answer is done, and both sessions stay open", async () => {
+  const w = pair();
+  w.server.handle("kernel", async (s) => { s.close("superseded"); });
+  const p = w.client.open("kernel", {});
+  await w.run();
+  const s = await p;
+  await w.run();
+  assert.deepEqual(await s.closed, { reason: "superseded" });
+  assert.equal(w.client.state, "open");
+  assert.equal(w.server.state, "open");
+  const again = w.client.open("kernel", {}); // (and its slot is free again)
+  await w.run();
+  assert.equal((await again).type, "kernel");
+});
+
+test("a slow sink over HIGH: one pump timer at most, and the session finishes cleanly", async () => {
+  const clock = manualClock();
+  const client = streams({ role: "client", clock });
+  const server = streams({ role: "server", clock });
+  const got = [];
+  server.handle("kernel", async (s) => { for await (const m of s) got.push(m.length); });
+  const c = handshake();
+  const toServer = [], toClient = [], held = [];
+  const slow = { write(ct, cb) { toServer.push(ct); held.push(cb); return true; }, once() {}, end() {}, destroy() {} };
+  const cl = client.attach({ cipher: c.app, sink: slow });
+  const sl = server.attach({ cipher: c.broker, sink: sink(toClient) });
+  const move = async () => { for (const ct of toServer.splice(0)) sl.deliver(ct); for (const ct of toClient.splice(0)) cl.deliver(ct); await settle(2); };
+  const opens = [];
+  for (let i = 0; i < 8; i++) opens.push(client.open("kernel", { i }));
+  await move(); clock.advance(60); await move();
+  const ss = await Promise.all(opens);
+  for (const s of ss) s.send(new Uint8Array(1024 * 1024));
+  let maxPending = 0;
+  for (let i = 0; i < 400; i++) {
+    clock.advance(10);
+    maxPending = Math.max(maxPending, clock.pending);
+    if (i % 3 === 0) for (const cb of held.splice(0)) cb(); // (the sink drains, slowly)
+    await move();
+  }
+  for (const cb of held.splice(0)) cb();
+  for (let i = 0; i < 100; i++) { clock.advance(60); await move(); }
+  assert.ok(maxPending <= 6, `pending timers stay small (${maxPending})`);
+  assert.deepEqual(got, Array(8).fill(1024 * 1024));
+  client.close("done");
+  assert.equal(clock.pending <= 1, true); // (link's bounded-close timer at most)
+});
+
+test("room freed in the session goes to every waiting stream", async () => {
+  const w = pair();
+  const got = [];
+  for (const t of ["kernel", "files", "chat"]) w.server.handle(t, async (s) => { for await (const m of s) got.push(`${t}:${m.length}`); });
+  const [b, c2, a] = await (async () => { const ps = [w.client.open("kernel", {}), w.client.open("files", {}), w.client.open("chat", {})]; await w.run(); return Promise.all(ps); })();
+  const sends = [];
+  for (let i = 0; i < 2; i++) sends.push(b.send(new Uint8Array(4 * 1024 * 1024)));
+  for (let i = 0; i < 8; i++) sends.push(c2.send(new Uint8Array(1024 * 1024)));
+  const small = a.send(new Uint8Array(10)); // (waits: the session's queue is full)
+  await w.run(800);
+  await Promise.all(sends);
+  await small;
+  assert.ok(got.includes("chat:10"));
+});
+
+test("closing a stream with queued sends frees session room for the others", async () => {
+  const w = pair();
+  w.server.handle("kernel", async () => {}); // (reads nothing: its queue never drains)
+  w.server.handle("chat", async (s) => { for await (const m of s) void m; });
+  const ps = [w.client.open("kernel", {}), w.client.open("kernel", {}), w.client.open("chat", {})];
+  await w.run();
+  const [k1, k2, a] = await Promise.all(ps);
+  for (const k of [k1, k2]) for (let i = 0; i < 2; i++) k.send(new Uint8Array(4 * 1024 * 1024)).catch(() => {});
+  let done = false;
+  a.send(new Uint8Array(10)).then(() => { done = true; });
+  await w.run(50);
+  assert.equal(done, false); // (the session's queue is full of kernel bytes the peer won't take)
+  k1.close("cancel");
+  k2.close("cancel");
+  await w.run(50);
+  assert.equal(done, true);
+});

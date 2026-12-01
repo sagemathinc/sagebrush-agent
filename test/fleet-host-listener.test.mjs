@@ -221,7 +221,8 @@ test("freshness: a handshake re-reads first and is refused when the heads aren't
   await L.recheck();
   assert.deepEqual(await closedA, { closed: 4001 }, "revoked: closed");
   revokedAgents.clear();
-  const b = await browserOpen(s, s.session());
+  const sb = s.session();
+  const b = await browserOpen(s, sb);
   assert.ok(b.ws);
   const closedB = next(b.ws);
   chainStatus = "failed";
@@ -231,6 +232,13 @@ test("freshness: a handshake re-reads first and is refused when the heads aren't
   assert.equal(hb.suspended, true, "R3: past the deadline, suspended at once, before any recheck");
   await L.recheck();
   assert.deepEqual(await closedB, { closed: 4001 }, "stale: closed");
+  // (R3, SEC's acceptance: coming back needs a normal admission with a fresh read: its resume is refused while stale)
+  assert.deepEqual(await browserOpen(s, sb, { resume_n: 1 }), { closed: 1008 }, "stale: the resume refused");
+  chainStatus = "current";
+  const back = await browserOpen(s, sb, { resume_n: 1 });
+  assert.ok(back.ws, "fresh again: readmitted through the full admission");
+  assert.equal(s.sessions.at(-1).suspended, false);
+  back.ws.close();
 });
 
 test("the user mode's listener (startHostListener): a browser is admitted only for an agent whose grant entry carries the browser right, at the grant's generation, active on this host; listen [] starts none", async (t) => {

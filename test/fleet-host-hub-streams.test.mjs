@@ -83,8 +83,14 @@ test("dispatch gates every open before open_ok (audited, every refusal included)
   s.suspended = true;
   assert.equal(await open("chat", { agent: "a" }), "forbidden", "suspended (R3): nothing opens");
   assert.ok(lines.every((l) => l.op === "stream" && l.device === "dev1" && l.host === "h1" && l.scope === "host"));
-  assert.deepEqual(lines.filter((l) => l.outcome === "refuse").map((l) => l.reason), ["engine-off", "engine-off", "not-owner", "engine-off", "no-agent", "suspended"]);
-  assert.equal(runs.length, 2, "a handler runs only for an accepted open");
+  // (the audit records no content: an open's meta never reaches it, whatever it holds)
+  s.suspended = false;
+  await open("chat", { agent: "a", text: "SECRET-CONTENT" });
+  await open("chat", { agent: "nope", text: "SECRET-CONTENT" });
+  assert.ok(!JSON.stringify(lines).includes("SECRET"), "no meta in the audit");
+  for (const l of lines) assert.ok(Object.keys(l).every((k) => ["op", "device", "host", "scope", "type", "outcome", "reason"].includes(k)), JSON.stringify(l));
+  assert.deepEqual(lines.filter((l) => l.outcome === "refuse").map((l) => l.reason), ["engine-off", "engine-off", "not-owner", "engine-off", "no-agent", "suspended", "no-agent"]);
+  assert.equal(runs.length, 3, "a handler runs only for an accepted open");
   H.stop();
 });
 
@@ -137,6 +143,11 @@ test("a fatal close (4001: revoked, expired, stale, host scope off) ends the str
   assert.equal((await st.closed).reason !== undefined, true);
   assert.equal(H.live().size, 0);
   assert.notEqual(cl.state, "open", "the browser's session ended too");
+  // (R3: after a fatal close nothing is carried over: the session's next admitted transport gets a NEW streams session,
+  //  and every stream must be opened again, through dispatch)
+  w.session({ scope: "host", resume_n: 2 });
+  hub.admit(w.s);
+  assert.ok(H.live().get("@host") && H.live().get("@host") !== l, "a new streams session, none of the old streams");
   H.stop();
 });
 

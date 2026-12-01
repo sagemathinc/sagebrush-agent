@@ -467,3 +467,40 @@ test("closing a stream with queued sends frees session room for the others", asy
   await w.run(50);
   assert.equal(done, true);
 });
+
+test("a close answer that arrives after CLOSE_MS is dropped quietly (frames held, then released)", async () => {
+  const w = pair();
+  w.server.handle("chat", async () => {});
+  const p = w.client.open("chat", {});
+  await w.run();
+  const s = await p;
+  s.close("done");
+  const held = []; // (the server's answer, held back)
+  w.clock.advance(60);
+  for (const ct of w.toServer.splice(0)) w.sl.deliver(ct);
+  await settle(3);
+  held.push(...w.toClient.splice(0));
+  w.clock.advance(31_000);
+  for (const ct of held) w.cl.deliver(ct);
+  await w.run();
+  assert.equal(w.client.state, "open");
+  assert.equal(w.server.state, "open");
+});
+
+test("a close made while resuming, replayed after more than CLOSE_MS, doesn't end the session", async () => {
+  const w = pair();
+  w.server.handle("chat", async () => {});
+  const p = w.client.open("chat", {});
+  await w.run();
+  const s = await p;
+  w.cl.lost(); w.sl.lost();
+  s.close("done");
+  w.clock.advance(45_000);
+  w.connect();
+  await w.run();
+  assert.equal(w.client.state, "open");
+  assert.equal(w.server.state, "open");
+  const again = w.client.open("chat", {});
+  await w.run();
+  assert.equal((await again).type, "chat");
+});

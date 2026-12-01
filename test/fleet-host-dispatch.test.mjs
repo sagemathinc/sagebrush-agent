@@ -3,7 +3,7 @@
 // live owner at every engine open, metadata-only audit, and engine-off closing the open engine streams.
 import assert from "node:assert/strict";
 import { test } from "./host-linux-only.mjs";
-import { ENGINE_TYPES, MATRIX, auditLine, closeOnEngineOff, decideOpen } from "../lib/fleet/host/dispatch.mjs";
+import { ENGINE_TYPES, MATRIX, OPS, auditLine, closeOnEngineOff, decideOp, decideOpen } from "../lib/fleet/host/dispatch.mjs";
 
 const on = { hostEngine: () => true, ownerLive: () => true };
 
@@ -17,12 +17,32 @@ test("kernel and terminal: never in agent scope (whatever else holds); in host s
   }
 });
 
-test("closed types and scopes: an unknown type, a type outside the session's scope, or an unknown or absent scope is refused", () => {
-  for (const t of ["", "Kernel", "shell", "x".repeat(17), 7, null, "__proto__", "constructor"]) assert.equal(decideOpen(t, { scope: "host" }, on).reason, "unknown-type", String(t));
-  assert.equal(decideOpen("agents", { scope: "agent", agent: "a" }, on).reason, "scope");
-  assert.equal(decideOpen("chat", { scope: "host" }, on).reason, "scope");
-  for (const scope of [undefined, "both", "HOST"]) assert.equal(decideOpen("chat", { scope }, on).reason, "scope", String(scope));
-  for (const [type, scopes] of Object.entries(MATRIX)) for (const scope of scopes) assert.equal(decideOpen(type, { scope, agent: "a" }, on).ok, true, `${type}/${scope}`);
+test("five stream types, closed: unknown types refused; agent scope gets chat and files for its own agent only, and fleet; host scope gets all five", () => {
+  assert.deepEqual(Object.keys(MATRIX).sort(), ["chat", "files", "fleet", "kernel", "terminal"]);
+  for (const t of ["", "Kernel", "agents", "shell", "x".repeat(17), 7, null, "__proto__", "constructor"]) assert.equal(decideOpen(t, { scope: "host" }, on).reason, "unknown-type", String(t));
+  for (const scope of [undefined, "both", "HOST"]) assert.equal(decideOpen("chat", { scope }, on, { agent: "a" }).reason, "scope", String(scope));
+  const ag = { scope: "agent", agent: "a" };
+  assert.equal(decideOpen("chat", ag, on, { agent: "a" }).ok, true);
+  assert.equal(decideOpen("chat", ag, on, { agent: "b" }).reason, "not-own");
+  assert.equal(decideOpen("files", ag, on, { agent: "b" }).reason, "not-own");
+  assert.equal(decideOpen("files", ag, on, {}).reason, "not-own");
+  assert.equal(decideOpen("fleet", ag, on).ok, true);
+  for (const t of Object.keys(MATRIX)) assert.equal(decideOpen(t, { scope: "host" }, on, { agent: "z" }).ok, true, t);
+});
+
+test("fleet ops, per request: unknown ops refused; host-wide ops host scope only; per-agent ops in agent scope for its own agent only; the request can't name the scope", () => {
+  const ag = { scope: "agent", agent: "a" }, host = { scope: "host" };
+  for (const op of ["", "agents.nuke", "__proto__", undefined, 7]) assert.equal(decideOp({ op }, host).reason, "unknown-op", String(op));
+  for (const op of ["agents.start", "agents.list", "pools.set", "host.status", "audit.query", "team.post"]) {
+    assert.equal(decideOp({ op, args: { agent: "a" } }, ag).reason, "scope", op);
+    assert.equal(decideOp({ op }, host).ok, true, op);
+  }
+  for (const [op, rule] of Object.entries(OPS)) if (rule.own) {
+    assert.equal(decideOp({ op, args: { agent: "a" } }, ag).ok, true, op);
+    assert.equal(decideOp({ op, args: { agent: "b" } }, ag).reason, "not-own", op);
+    assert.equal(decideOp({ op, args: { agent: "b" } }, host).ok, true, `${op} in host scope`);
+  }
+  assert.equal(decideOp({ op: "agents.start", scope: "host" }, ag).reason, "scope", "a scope in the request is ignored");
 });
 
 test("the audit line carries metadata only; engine-off closes exactly the open kernel and terminal streams", () => {

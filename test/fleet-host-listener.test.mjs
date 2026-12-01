@@ -266,3 +266,28 @@ test("a plain browser's suite (aesgcm, WebCrypto has no ChaCha20-Poly1305): admi
   r.ws.close();
   assert.deepEqual(await browserOpen(s, s.session({ suite: "aesgcm" }), { suite: "chachapoly" }), { closed: 1008 });
 });
+
+test("the session as the frame layer sees it: the verified signer (device, binding), the record's bytes and suite, resume_n; a removed device closes it at the recheck", async (t) => {
+  const s = await setup(t);
+  await s.L.close();
+  let removed = false;
+  const { openBrowserSession } = await import("../lib/fleet/core/verify.mjs");
+  const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
+    chain: () => s.chain, store: s.store, live: () => {}, peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000,
+    recheckRecord: async (x) => { if (removed) throw Object.assign(new Error("removed"), { code: "device_unknown" }); await openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: s.fleet, chain: s.chain, now: Date.now() }); } });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  const sess = s.session();
+  const r = await browserOpen(s, sess);
+  assert.ok(r.ws);
+  const hs = s.sessions.at(-1);
+  assert.deepEqual([hs.signer.binding, typeof hs.signer.device, hs.suite, hs.resume_n], [null, "string", "chachapoly", 0]);
+  assert.equal(hs.signer.device, s.sN.id, "the device that signed the record");
+  assert.deepEqual([...hs.recordBytes], [...sess.record]);
+  const closed = next(r.ws);
+  await L.recheck();
+  assert.equal(hs.closed, false, "still valid: open");
+  removed = true;
+  await L.recheck();
+  assert.deepEqual(await closed, { closed: 4001 });
+});

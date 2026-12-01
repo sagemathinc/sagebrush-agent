@@ -26,7 +26,8 @@ jobs:
         with:
           node-version: 24.21.0
       - run: npm ci --ignore-scripts
-      - run: node --test --test-force-exit "test/*.test.mjs"
+      # (and no test leaves its temporary directories behind: scripts/tmp-guard.mjs)
+      - run: node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs"
 
   # The Delegate runner's acceptance rows against the pinned Deno and engine (scripts/runner-ci.mjs), on Linux and
   # macOS, where runs are on (RUN_PLATFORMS): both required.
@@ -60,7 +61,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.23.5
-      - run: node --test "test/fleet-*.test.mjs" test/tags.test.mjs test/canon.test.mjs
+      - run: node scripts/tmp-guard.mjs -- node --test "test/fleet-*.test.mjs" test/tags.test.mjs test/canon.test.mjs
 
   # The backup binary (backup/): its licenses and sources (cargo-deny, backup/deny.toml), its third-party list, its
   # unit tests in both builds, and its integration tests against a local S3 server (SeaweedFS 4.53, pinned by

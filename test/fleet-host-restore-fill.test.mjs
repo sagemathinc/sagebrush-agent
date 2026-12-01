@@ -17,6 +17,7 @@ import { EXIT, classOwners, classPaths, destOf, fillExpect, outcomeOf, ownersOf,
 import { realIo } from "../lib/fleet/host/store.mjs";
 import { STAGED, CLASSES, MAX_ATTEMPTS, newRecord, newRestoreRun, ownerOf, readFillReport, readRecord, retryRecord, writeRecord } from "../lib/fleet/host/restore-record.mjs";
 import { copyKey, encodePath, quote } from "../lib/fleet/host/restore-validate.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // The fixtures here are made with the default modes, and the code under test refuses anything group- or
 // world-writable, as it must. So the file's own umask is fixed (a host's services run with 022): the rows then
@@ -98,7 +99,7 @@ const planOf = (kind, id, run = RUN) => withConfig({ v: 1, host: "old-host", man
 function world(kind, { script = () => 0, onCall = () => {}, failDiscards = 0, report = () => ({}), observe = (c, t) => t,
   stdout = (op, cls, t) => t, stopped = async () => true, unrestorable = () => [], beforeDigest = () => {}, seed = () => {},
   listOf = (c, t) => t, identify = (c, o) => o, skipCopy = () => false, afterCopy = () => {}, hooks = {}, empty = () => false } = {}) {
-  const base = mkdtempSync(join(tmpdir(), "sb-fill-"));
+  const base = tmpDir("sb-fill-");
   const stage = join(base, "staging"), dir = join(base, "restore");
   const dests = {};
   for (const c of CLASSES[kind]) { dests[c] = join(base, "dest", c); mkdirSync(dests[c], { recursive: true }); }
@@ -524,7 +525,7 @@ test("fillExpect: the launcher's identity of the destination plus the class's ow
   assert.equal(destOf({ ...object, mode: 0o40755 }).mode, 0o755);
   // The test seam: this process's uid and gid stand for root's (the real caller passes 0 and 0).
   const me = { rootUid: typeof process.getuid === "function" ? process.getuid() : -1, rootGid: typeof process.getgid === "function" ? process.getgid() : -1 };
-  const dir = join(mkdtempSync(join(tmpdir(), "sb-expect-")), "expect");
+  const dir = join(tmpDir("sb-expect-"), "expect");
   const id = newId();
   assert.throws(() => writeExpectFile(dir, `agent-${id}-home.json`, {}), (e) => e.code === "not_granted", "by default only root's directory");
   const p = writeExpectFile(dir, `agent-${id}-home.json`, fillExpect(identity, owners), me);
@@ -533,16 +534,16 @@ test("fillExpect: the launcher's identity of the destination plus the class's ow
   assert.deepEqual([statSync(dir).mode & 0o777, statSync(p).mode & 0o777], [0o700, 0o600]);
   for (const name of ["x.json", `agent-${id}-home`, `../agent-${id}-home.json`, `agent-nope-home.json`]) assert.throws(() => writeExpectFile(dir, name, {}, me), (e) => e.code === "bad_form", name);
   // The directory: root's, its group root's, nobody else's mode, never a link.
-  const open = join(mkdtempSync(join(tmpdir(), "sb-expect-")), "expect");
+  const open = join(tmpDir("sb-expect-"), "expect");
   mkdirSync(open, { mode: 0o755 });
   assert.throws(() => writeExpectFile(open, `agent-${id}-home.json`, {}, me), (e) => e.code === "not_granted", "a readable directory");
   assert.throws(() => writeExpectFile(dir, `agent-${id}-home.json`, {}, { ...me, rootUid: me.rootUid + 1 }), (e) => e.code === "not_granted", "another owner");
   assert.throws(() => writeExpectFile(dir, `agent-${id}-home.json`, {}, { ...me, rootGid: me.rootGid + 1 }), (e) => e.code === "not_granted", "another group");
-  const linkDir = join(mkdtempSync(join(tmpdir(), "sb-expect-")), "expect");
+  const linkDir = join(tmpDir("sb-expect-"), "expect");
   symlinkSync(dir, linkDir);
   assert.throws(() => writeExpectFile(linkDir, `agent-${id}-home.json`, {}, me), (e) => e.code === "not_granted", "a link to the directory");
   // A link planted at the name is replaced, never written through; the temp name is fresh and created exclusively.
-  const outside = join(mkdtempSync(join(tmpdir(), "sb-outside-")), "victim");
+  const outside = join(tmpDir("sb-outside-"), "victim");
   writeFileSync(outside, "untouched");
   symlinkSync(outside, join(dir, `agent-${id}-sessions.json`));
   const opened = [];
@@ -946,7 +947,7 @@ test("validation of sessions: each SQLite database's private copy passes quick_c
     return db;
   };
   // A session store with a plain database and a WAL one, copied as the backup holds them (main and -wal).
-  const src = mkdtempSync(join(tmpdir(), "sb-sess-"));
+  const src = tmpDir("sb-sess-");
   make(join(src, "plain.db")).close();
   const live = make(join(src, "live.db"), { wal: true });
   live.exec("BEGIN");

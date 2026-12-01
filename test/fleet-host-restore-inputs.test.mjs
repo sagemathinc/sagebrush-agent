@@ -13,13 +13,14 @@ import { realIo } from "../lib/fleet/host/store.mjs";
 import {
   INPUTS, MAX_INPUT_BYTES, MAX_MEMBERS, MAX_PATH_BYTES, MAX_UNRESTORABLE, buildInput, checkInput, readInput, removeInputs, writeInput,
 } from "../lib/fleet/host/restore-inputs.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const RUN = newRestoreRun(1795500000000, () => Buffer.alloc(6));
 const obj = (over = {}) => ({ type: "dir", mode: 0o700, uid: 70000, gid: 70000, dev: [8, 1], ino: 4242, gen: 1, mnt_id: 7, projid: 70000, inherit: true, ...over });
 const dest = (over = {}) => ({ epoch: { boot_id: "00000000-0000-4000-8000-000000000000", mnt_id: 7 }, fsid: "0123456789abcdef", object: obj(over) });
-const dirOf = () => { const d = join(mkdtempSync(join(tmpdir(), "sb-inputs-")), "restore"); mkdirSync(d, { mode: 0o700 }); return d; };
+const dirOf = () => { const d = join(tmpDir("sb-inputs-"), "restore"); mkdirSync(d, { mode: 0o700 }); return d; };
 
 /** A registry: agent a (tag t), agent b (tag t), c deleted (tag t, not a live member), tag t. */
 function world() {

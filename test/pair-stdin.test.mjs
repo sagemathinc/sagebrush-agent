@@ -14,6 +14,7 @@ import WebSocket from "ws";
 import { PAIR_LINE_MAX, pairOrigin, parsePairLine, readPairLine } from "../lib/pair-stdin.mjs";
 import { AgentServer } from "../lib/server.mjs";
 import { fakeQuery } from "../lib/fake.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 const APP = "http://127.0.0.1:41234"; // (the app page's origin; nothing listens there: the agent only compares it)
@@ -121,7 +122,7 @@ test("the server with the app's code: exact (case matters), single use, no TTL, 
 
 // The program: started as the app starts it.
 function launch(args, { env = {} } = {}) {
-  const home = mkdtempSync(join(tmpdir(), "sb-pair-"));
+  const home = tmpDir("sb-pair-");
   const p = spawn(process.execPath, [BIN, ...args], { env: { ...process.env, SAGEBRUSH_AGENT_FAKE: "1", SAGEBRUSH_TASKS_HOME: home, ...env }, stdio: ["pipe", "pipe", "pipe"] });
   let out = "", err = "";
   p.stdout.on("data", (d) => { out += d; });

@@ -14,6 +14,7 @@ import { HOST_SCOPE_KEY, STREAMS_SLOT_SUFFIX, allowsStreams, openBrowserSession 
 import { appRecord } from "../lib/fleet/core/relay.mjs";
 import { message2Outcome } from "../lib/fleet/channel/message2.mjs";
 import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const NOW = 1_800_000_000_000;
@@ -31,7 +32,7 @@ async function setup(t) {
   const H = key(), encKey = x25519Generate();
   const fp = await hostFingerprint(host, H.raw, encKey.raw);
   const cert = await verifyHostCert(seal("sb.host-cert.v1", sN, { fleet, aud: AUD, chain_seq: 0, host, sign_key: b64(H.raw), enc_key: b64(encKey.raw), fingerprint: b64(fp), name: "box", at_ms: 1 }, N), { ...ctx, chain });
-  const dir = mkdtempSync(join(tmpdir(), "fleet-channel-"));
+  const dir = tmpDir("fleet-channel-");
   const lock = await lockDir(dir);
   t.after(async () => { await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const store = openChannelStore(dir, lock);
@@ -162,7 +163,7 @@ test("the live checks: a refusal before the commit, and one only at commit time,
 test("(a) durable before message 2: a failed commit gives no message 2; a lost reply (or a failed relay authorization) never rolls back", async (t) => {
   const s = await setup(t);
   // a store whose write fails at the fsync: the commit refuses, there is no reply to send, and the store is in doubt
-  const dir = mkdtempSync(join(tmpdir(), "fleet-channel-io-"));
+  const dir = tmpDir("fleet-channel-io-");
   const lock = await lockDir(dir);
   t.after(async () => { await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   let failing = false;

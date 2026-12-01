@@ -16,6 +16,7 @@ import { TaskStore } from "../lib/tasks.mjs";
 import { TaskTurns } from "../lib/task-turns.mjs";
 import { TaskRpc } from "../lib/task-rpc.mjs";
 import { BRIEF_CUT, BRIEF_LIMITS, BRIEF_PROMPT, BRIEF_UNTITLED, cutBytes, shapeBrief } from "../lib/brief.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // (Delegate is refused on Windows in this version, and briefs come with it: declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
@@ -73,7 +74,7 @@ function models() {
 }
 
 async function setup({ tasks = true, backend = false, briefMs, retireTimeoutMs, deleteSession } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-brief-"));
+  const dir = tmpDir("sb-brief-");
   const m = models();
   if (deleteSession) m.deleteSession = deleteSession(m);
   const logs = [];

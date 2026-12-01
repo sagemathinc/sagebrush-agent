@@ -13,6 +13,7 @@ import { accountProblem, claudeBinary, cliCreateServer, cliQuery, sdkGuard } fro
 import { permissionRules } from "../lib/server.mjs";
 import { briefOptions } from "../lib/brief.mjs";
 import { fakeAnthropic, toolResults } from "./fake-anthropic.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = claudeBinary();
 const STRACE = spawnSync("strace", ["-V"]).status === 0;
@@ -20,7 +21,7 @@ const skip = !BIN || process.platform !== "linux" ? "the pinned linux Claude Cod
 const skipStrace = skip || (!STRACE ? "no strace here" : false);
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-const freshEnv = (api, home = mkdtempSync(join(tmpdir(), "sb-cli-home-"))) => ({
+const freshEnv = (api, home = tmpDir("sb-cli-home-")) => ({
   home,
   env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, ".claude"), ANTHROPIC_API_KEY: "test-key-not-a-credential", ANTHROPIC_BASE_URL: api.url, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
 });
@@ -45,7 +46,7 @@ async function mcpCall(l, server, method, params) {
 }
 // The binary run under strace (the kernel's view of every connect and exec of its whole tree).
 function traced(log) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-strace-"));
+  const dir = tmpDir("sb-strace-");
   const w = join(dir, "claude");
   writeFileSync(w, `#!/bin/sh\nexec strace -f -qq -e trace=connect,execve -o ${JSON.stringify(log)} ${JSON.stringify(BIN)} "$@"\n`);
   chmodSync(w, 0o700);
@@ -55,7 +56,7 @@ function traced(log) {
 const connects = (log) => [...readFileSync(log, "utf8").matchAll(/connect\(\d+, \{sa_family=AF_INET6?, sin6?_port=htons\((\d+)\),[^}]*?(?:inet_addr\("([^"]+)"\)|inet_pton\(AF_INET6, "([^"]+)")/g)].map((m) => ({ port: Number(m[1]), addr: m[2] ?? m[3] }));
 
 test("cli gate: startup sources: planted user, project and local SessionStart hooks, a plugin and a project MCP server all run with the sources open (control), and none runs or connects in the closed launch", { skip, timeout: 120_000 }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-plants-"));
+  const root = tmpDir("sb-plants-");
   const canary = join(root, "canary");
   mkdirSync(canary);
   const home = join(root, "home"), cfg = join(home, ".claude"), proj = join(root, "proj"), mk = join(root, "mk");
@@ -168,7 +169,7 @@ test("cli gate: chat.brief's fork through the CLI: no tools, the Pair session re
 });
 
 test("cli gate: egress, the kernel's view: a turn connects only to the fake API and our two listeners; a direct socket that ignores proxies is seen (the canary)", { skip: skipStrace, timeout: 120_000 }, async () => {
-  const log = join(mkdtempSync(join(tmpdir(), "sb-eg-")), "trace");
+  const log = join(tmpDir("sb-eg-"), "trace");
   const api = await fakeAnthropic((body) => {
     if (toolResults(body).length) return [{ type: "text", text: "done" }];
     return (body.tools ?? []).some((t) => t.name === "Bash") ? [{ type: "tool_use", name: "Bash", input: { command: "curl -s --noproxy '*' --max-time 2 http://127.0.0.2:9/ ; true", description: "canary" } }] : [{ type: "tool_use", name: "mcp__sagebrush__echo", input: { text: "e" } }];
@@ -231,8 +232,8 @@ test("cli gate: SDK mode sends zero Messages requests for any credential but the
 
 test("cli gate: the release entry refuses any *_BASE_URL before it starts anything, and the package holds no test endpoint", { skip: skipStrace, timeout: 120_000 }, () => {
   for (const v of ["ANTHROPIC_BASE_URL", "ANTHROPIC_BEDROCK_BASE_URL"]) {
-    const log = join(mkdtempSync(join(tmpdir(), "sb-bu-")), "trace");
-    const r = spawnSync("strace", ["-f", "-qq", "-e", "trace=execve", "-o", log, process.execPath, join(ROOT, "bin", "sagebrush-agent.mjs"), "--stdio"], { env: { PATH: process.env.PATH, HOME: mkdtempSync(join(tmpdir(), "sb-h-")), [v]: "http://127.0.0.1:9" }, encoding: "utf8", timeout: 60_000 });
+    const log = join(tmpDir("sb-bu-"), "trace");
+    const r = spawnSync("strace", ["-f", "-qq", "-e", "trace=execve", "-o", log, process.execPath, join(ROOT, "bin", "sagebrush-agent.mjs"), "--stdio"], { env: { PATH: process.env.PATH, HOME: tmpDir("sb-h-"), [v]: "http://127.0.0.1:9" }, encoding: "utf8", timeout: 60_000 });
     assert.equal(r.status, 2, r.stderr);
     assert.match(r.stderr, new RegExp(`${v} is set`));
     const execs = readFileSync(log, "utf8").split("\n").filter((l) => l.includes("execve("));
@@ -250,7 +251,7 @@ test("cli gate: the release entry refuses any *_BASE_URL before it starts anythi
 });
 
 test("cli gate: the SDK's settings resolver never opens Claude Code's auth files", { skip: skipStrace, timeout: 60_000 }, () => {
-  const home = mkdtempSync(join(tmpdir(), "sb-res-"));
+  const home = tmpDir("sb-res-");
   const cfg = join(home, ".claude");
   mkdirSync(cfg);
   writeFileSync(join(cfg, ".credentials.json"), "{}");

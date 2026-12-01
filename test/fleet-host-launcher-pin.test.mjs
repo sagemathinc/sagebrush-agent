@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { LAUNCHER, LAUNCHER_PIN, checkLauncherPin, pinnedLauncherRunner } from "../lib/fleet/host/restore-adapters.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
@@ -17,7 +18,7 @@ const hex = (b) => createHash("sha256").update(b).digest("hex");
 
 /** A release: bin/sagebrush-agent-launch (0755) and its pin (0644), every directory 0755. */
 function release({ bytes = BYTES, pin = `${hex(BYTES)}  sagebrush-agent-launch\n` } = {}) {
-  const r = mkdtempSync(join(tmpdir(), "sb-pin-"));
+  const r = tmpDir("sb-pin-");
   chmodSync(r, 0o755);
   for (const d of ["bin", "lib", "lib/fleet", "lib/fleet/host"]) { mkdirSync(join(r, d), { mode: 0o755 }); chmodSync(join(r, d), 0o755); }
   writeFileSync(join(r, LAUNCHER), bytes);
@@ -102,7 +103,7 @@ test("the console's restore ops run the launcher only through the pinned runner:
   const { newRestoreRun } = await import("../lib/fleet/host/restore-record.mjs");
   const run = newRestoreRun(1795500000000, () => Buffer.alloc(6));
   // A staged host-store attempt, so the removal needs the launcher (identify, then remove-tree).
-  const staging = mkdtempSync(join(tmpdir(), "sb-pin-stage-"));
+  const staging = tmpDir("sb-pin-stage-");
   mkdirSync(join(staging, run, "host", "hoststore", "1"), { recursive: true });
   const ran = [];
   const ops = realRestoreOps({ release: release({ bytes: Buffer.from("tampered") }), staging, enabled: () => ({ enabled: false }),

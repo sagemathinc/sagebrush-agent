@@ -14,6 +14,7 @@ import { ABANDON, BEGIN, withExclusion } from "../lib/fleet/host/restore-begin.m
 import { setLockPath } from "../lib/fleet/host/restore-worker.mjs";
 import { attestationName, auditPair, canonicalNonce, checkIntent, intentName } from "../lib/fleet/host/restore-sidecars.mjs";
 import { boundIntent, finishAbandon, finishOnce } from "../lib/fleet/host/restore-abandon.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const hex = (c) => c.repeat(64);
@@ -45,7 +46,7 @@ function reach(kind, id, target, run = RUN) {
 
 /** An open restore on real directories with sets agent-A, archive-D and tag-T, and the exclusion's lock. */
 function world() {
-  const base = private_(mkdtempSync(join(tmpdir(), "sb-abandon-")));
+  const base = private_(tmpDir("sb-abandon-"));
   const dir = private_(join(base, "restore"));
   const exclusion = { path: join(private_(join(base, "lib")), "backup-restore.lock"), waitMs: 0, uid: UID };
   const a = newId(), d = newId(), t = newId();

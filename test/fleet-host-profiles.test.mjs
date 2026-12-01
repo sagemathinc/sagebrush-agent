@@ -11,9 +11,10 @@ import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { AUTH_TABLE, HARNESSES, PROJECT_RANGE, STORAGE_UID_RANGE, authKinds, checkProfiles } from "../lib/fleet/host/profiles.mjs";
 import { GID_RANGE, UID_RANGE } from "../lib/fleet/host/registry.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-profiles-")), "state");
+const fresh = () => join(tmpDir("sb-profiles-"), "state");
 const disk = (root) => JSON.parse(readFileSync(join(root, "profiles", "profiles.json"), "utf8"));
 const CL = { harness: "claude", auth: "subscription" };
 const open = async (root) => { const h = await HostStore.open(root); const p = h.profiles; p.close = () => h.close(); return p; };

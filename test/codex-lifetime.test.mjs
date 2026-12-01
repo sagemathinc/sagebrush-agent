@@ -10,11 +10,12 @@ import { join } from "node:path";
 import { AgentServer } from "../lib/server.mjs";
 import { CodexBackend } from "../lib/codex.mjs";
 import { CodexTurn } from "../lib/codex-turns.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // (each row has a timeout: an answer that never comes fails the row by its name, not the run by hanging)
 
 function setup({ turnId = "turn1" } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "codex-lifetime-"));
+  const dir = tmpDir("codex-lifetime-");
   const server = new AgentServer({ stdio: true, runnerCwd: dir, log: () => {} });
   const binding = { grant: { native: true }, features: ["permission.digest"] };
   server.binding = binding;

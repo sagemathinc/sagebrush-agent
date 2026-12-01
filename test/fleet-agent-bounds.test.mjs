@@ -20,6 +20,7 @@ import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { MAX_UIDS, ownersOf } from "../lib/fleet/host/restore-fill.mjs";
 import { MAX_MEMBERS } from "../lib/fleet/host/restore-inputs.mjs";
 import { MAX_AGENTS as JOURNAL_MAX_AGENTS } from "../lib/fleet/host/backup-journal.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = JSON.parse(readFileSync(new URL("../schema/fleet/fleet.schema.json", import.meta.url), "utf8"));
 const H = JSON.parse(readFileSync(new URL("../schema/fleet/host-config.schema.json", import.meta.url), "utf8"));
@@ -145,7 +146,7 @@ hostTest("the registry enforces its bound: 10,000 agents load; a 10,001st is ref
   assert.ok(refusedForm(() => checkRegistry(extra(UID_RANGE[1] + 1))));
   assert.ok(refusedForm(() => checkRegistry(extra(UID_RANGE[0]))));
   assert.ok(refusedForm(() => checkRegistry({ ...full, next_uid: UID_RANGE[1] + 2 })));
-  const root = mkdtempSync(join(tmpdir(), "sb-bounds-"));
+  const root = tmpDir("sb-bounds-");
   const h = await HostStore.open(root);
   try {
     h.registry.addAgent(newId(), 1); // (the store creates its registry file; it is replaced by a full one below)

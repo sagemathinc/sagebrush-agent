@@ -16,6 +16,7 @@ import { sleepHook } from "../lib/fleet/host/lease.mjs";
 import { DECLARED, EXPLICIT, ROOTS, leaseManifest, lex, loadsOf } from "../lib/fleet/host/lease-manifest.mjs";
 import { RECORD, argvOf, leaseQualified } from "../lib/fleet/host/lease-qualified.mjs";
 import { SUBCASES } from "../lib/fleet/host/lease-qual-subcases.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // The fixtures here are made with the default modes, and the code under test refuses anything group- or
 // world-writable, as it must. So the file's own umask is fixed (a host's services run with 022): the rows then
@@ -25,7 +26,7 @@ process.umask(0o022);
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const UID = process.getuid?.() ?? 0;
 const sha = (b) => createHash("sha256").update(b).digest("hex");
-const tmp = (p) => fs.mkdtempSync(join(tmpdir(), `sb-qual-${p}-`));
+const tmp = (p) => fs.tmpDir(`sb-qual-${p}-`);
 const CG = "/cg";
 const MOUNTINFO = "24 1 0:22 / / rw - ext4 /dev/root rw\n30 24 0:26 / /cg rw,nosuid - cgroup2 cgroup2 rw\n";
 const KERNEL = "6.8.0-45-generic";

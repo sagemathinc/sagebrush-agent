@@ -20,8 +20,9 @@ import { RESUME_HELPER_MS, requestResume, resumeCgroup, resumeRestored } from ".
 import { IGNORED, LeaseMachine, MAX_TTL_MS, RENEW_MS } from "../lib/fleet/host/lease-machine.mjs";
 import { resumeBase, resumeRequester } from "../lib/fleet/host/host-main.mjs";
 import { agentSlice } from "../lib/fleet/host/names.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
-const tmp = (n) => mkdtempSync(join(tmpdir(), `sb-lm-${n}-`));
+const tmp = (n) => tmpDir(`sb-lm-${n}-`);
 const A = newId(), B = newId();
 const BOOT_ID = "0f6c2b5e-8d3a-4c1e-9b7f-2a4d6e8f0a1c";
 

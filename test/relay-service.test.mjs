@@ -23,6 +23,7 @@ import { Feed } from "../lib/fleet/relay/feed.mjs";
 import { createRelayServer, INGRESS, SOURCE_HEADER, APP_RECORD_MAX_MS } from "../lib/fleet/relay/service.mjs";
 import { CONSUMED_MS } from "../lib/fleet/relay/store.mjs";
 import { manualClock, FakeWorker, ids, rid, settle, KEY_TEXT } from "./fleet-relay-harness.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const KEY = controlKey(KEY_TEXT());
 
@@ -166,7 +167,7 @@ test("ingress refusals happen before any control-plane call: the query, the role
 });
 
 test("replay: a host nonce or an app request id is consumed once, and stays consumed after a restart on the same store", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "relay-svc-")), path = join(dir, "relay.sqlite");
+  const dir = tmpDir("relay-svc-"), path = join(dir, "relay.sqlite");
   try {
     const t = ids(), worker = new FakeWorker(KEY); // (the same Worker: its cursor is ahead of the stored one)
     let r = await relay({ store: openStore(path), worker });
@@ -344,7 +345,7 @@ test("a commit held while the agent is revoked: its late answer switches nothing
 test("the configuration: exactly its fields, loopback only, a key of 32 bytes or more; refusals never echo a value", async () => {
   const { readConfig } = await import("../lib/fleet/relay/main.mjs");
   const { writeFileSync } = await import("node:fs");
-  const dir = mkdtempSync(join(tmpdir(), "relay-cfg-"));
+  const dir = tmpDir("relay-cfg-");
   try {
     const keyFile = join(dir, "k"), cfg = join(dir, "c.json");
     writeFileSync(keyFile, randomBytes(32).toString("base64url"));
@@ -417,7 +418,7 @@ test("retention: host nonces keep the 10-minute rule; a restart keeps an app id'
       r.store.prune(t0 + CONSUMED_MS + 1000);
       assert.equal(r.store.consumed("host", nonce), false);
     } finally { await r.close(); } }
-  { const dir = mkdtempSync(join(tmpdir(), "relay-ret-")), path = join(dir, "r.sqlite");
+  { const dir = tmpDir("relay-ret-"), path = join(dir, "r.sqlite");
     try {
       const t0 = Date.now(), request = rid(), t = ids();
       const a = await timed({ store: openStore(path) });

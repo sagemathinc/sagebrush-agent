@@ -20,6 +20,7 @@ import { Supervisor } from "../lib/fleet/host/executor.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { brokerUidEmpty } from "../lib/fleet/host/uid-proof.mjs";
 import { BROKER_UNIT, BROKER_USER } from "../lib/fleet/host/names.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = JSON.parse(readFileSync(new URL("./fixtures/fleet-fixtures.json", import.meta.url), "utf8"));
 const REG = JSON.parse(readFileSync(new URL("../schema/fleet/reasons.json", import.meta.url), "utf8")).reasons;
@@ -28,7 +29,7 @@ const enc = (s) => new TextEncoder().encode(s);
 const UID = process.getuid?.() ?? -1;
 const AUD = F.aud, FLEET = F.ids.fleet, HOST = F.ids.host, NOW = 1_800_000_000_000;
 const N = keyFromSeed(Buffer.from(F.keys["device-native"].seed, "hex"));
-const tmp = () => mkdtempSync(join(tmpdir(), "sb-main-"));
+const tmp = () => tmpDir("sb-main-");
 const machine = () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
 const GOOD = `systemd ${QUALIFIED_MAJOR} (${QUALIFIED_MAJOR}.4-1ubuntu8.19)\n`, BAD = `systemd ${QUALIFIED_MAJOR + 1} (${QUALIFIED_MAJOR + 1}.1-1)\n`;
 

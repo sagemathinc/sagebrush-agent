@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BRIEF_PROMPT, briefOptions, shapeBrief } from "../lib/brief.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const require = createRequire(import.meta.url);
 let cli = null;
@@ -62,7 +63,7 @@ function messagesApi() {
 }
 
 function fixtures(port) {
-  const root = mkdtempSync(join(tmpdir(), "sb-brief-sdk-"));
+  const root = tmpDir("sb-brief-sdk-");
   const d = { root, home: join(root, "home"), cfg: join(root, "cfg"), ws: join(root, "ws"), mark: join(root, "MARK") };
   for (const x of [d.home, d.cfg, join(d.ws, ".claude")]) mkdirSync(x, { recursive: true });
   const sentinel = join(root, "sentinel.sh");

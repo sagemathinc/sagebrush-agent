@@ -13,6 +13,7 @@ import { test } from "./host-linux-only.mjs";
 import { EMPTY_CONFIG_HASH, GEN_TMP, MAX_BYTES, MAX_DEPTH, MAX_FILES, MAX_PATH_BYTES, configHash, readConfigTree } from "../lib/fleet/host/agent-config.mjs";
 import { TREE_PAGE_MS, configFold, proveConfig } from "../lib/fleet/host/backup-config.mjs";
 import { STRICT_MARK, checkRequest, parseResult } from "../lib/fleet/host/backup-binary.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const rm = (p) => rmSync(p, { recursive: true });
 const sub = (p, name) => Buffer.concat([Buffer.from(p), Buffer.from("/"), name]);
@@ -26,7 +27,7 @@ const GEN2 = { ...GEN1, "instructions.md": "be kinder\n" };
 
 /** A live config tree: <base>/agent-config/<id>, 0700; its generations from { path: content | null (a directory) }. */
 function live(gens = {}, current = null) {
-  const base = mkdtempSync(join(tmpdir(), "sb-bcfg-"));
+  const base = tmpDir("sb-bcfg-");
   chmodSync(base, 0o700);
   const root = join(base, "agent-config", ID);
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -129,7 +130,7 @@ function store(saved, root, { pageEntries = 2048, spoil = (_req, v) => v, fail =
 
 /** The restore: the saved tree made again (exact modes) in a fresh place, and read as the restore's import reads it. */
 function restored(saved) {
-  const base = mkdtempSync(join(tmpdir(), "sb-bcfg-restore-"));
+  const base = tmpDir("sb-bcfg-restore-");
   chmodSync(base, 0o700);
   const at = join(base, ID);
   mkdirSync(at, { mode: 0o700 }); chmodSync(at, 0o700); // (the staged directory: the root's stored metadata is never used)

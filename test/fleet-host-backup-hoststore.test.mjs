@@ -6,11 +6,12 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { HOSTSTORE_INCLUDE, copyHostStore } from "../lib/fleet/host/backup-hoststore.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 
 function store() {
-  const root = mkdtempSync(join(tmpdir(), "sb-bhs-"));
+  const root = tmpDir("sb-bhs-");
   const s = join(root, "store");
   for (const d of ["registry", "grant", "pool", "profiles", "deprovision", "provisioned", "audit/2026"]) mkdirSync(join(s, d), { recursive: true });
   writeFileSync(join(s, "registry", "registry.json"), '{"v":1}');

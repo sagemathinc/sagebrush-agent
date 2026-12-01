@@ -17,6 +17,7 @@ import { REASONS, requestResume, resumeArgv, resumeCgroup, resumeRestored } from
 import { writeRecord } from "../lib/fleet/host/lease.mjs";
 import { restoreResumeScope } from "../lib/fleet/host/names.mjs";
 import { liveLease } from "../lib/fleet/host/lease-live.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const A = newId();
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
@@ -74,7 +75,7 @@ function fakeSys(e, { locks }) {
  * read through lease.mjs's own readRecord. `over` replaces any option.
  */
 async function world(over = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-resume-"));
+  const root = tmpDir("sb-resume-");
   const e = { root, dir: join(root, "run"), fenceDir: join(root, "fence"), leaseFenceDir: join(root, "fence", "lease"), slice: join(root, "cg") };
   const c = fakeClock(), locks = fakeLocks(), sys = fakeSys(e, { locks });
   const rec = { lease_id: "L", lg: 1, expiry_tick: c.boot() + 600_000, gen: 5, sg: 0 };
@@ -406,7 +407,7 @@ test("the supervisor with the REAL verifiers (the shared vectors): accepted once
 test("the supervisor with the REAL liveLease: a published, live record for the current entry_gen resumes; anything else waits or refuses", async () => {
   // The lease module's own reader over a real published record, with a fake systemd (the watchdog timer) and clock.
   const real = ({ rec, timer = { active: "active", sub: "waiting", next: 9e15 }, spent = null }) => {
-    const dir = mkdtempSync(join(tmpdir(), "sb-resume-live-"));
+    const dir = tmpDir("sb-resume-live-");
     const timers = {};
     if (rec !== null) { writeRecord(A, rec, { dir }); timers[watchdogTimer(A, rec.lg)] = timer; }
     if (spent !== null) writeFileSync(join(dir, `${A}.spent`), `${spent}\n`);
@@ -470,7 +471,7 @@ test("C7' (ii): the helper refuses a lease from another gate generation, and whi
 
 test("C7' (i): requestResume with the REAL liveLease over a closed gate, or one open at another generation, launches and records nothing", async () => {
   const dirFor = (sleep, reopen, sg) => {
-    const dir = mkdtempSync(join(tmpdir(), "sb-resume-gate-"));
+    const dir = tmpDir("sb-resume-gate-");
     writeRecord(A, { lease_id: "L7", lg: 3, expiry_tick: 1_000_000 + 600_000, gen: 5, sg }, { dir });
     gateWrite(dir, sleep, reopen);
     const timers = { [watchdogTimer(A, 3)]: { active: "active", sub: "waiting", next: 9e15 } };
@@ -500,7 +501,7 @@ test("C7: PRE with the real resume helper held at after_lock, after_checks and a
     // (lowering restore takes the real fence lock: a real-time wait, bounded at 5 s)
     for (let i = 0; i < 500 && !reached; i++) await new Promise((r) => setTimeout(r, 10));
     assert.ok(reached, `${seam}: the helper is held`);
-    const cg = mkdtempSync(join(tmpdir(), "sb-c7-cg-")), units = mkdtempSync(join(tmpdir(), "sb-c7-units-"));
+    const cg = tmpDir("sb-c7-cg-"), units = tmpDir("sb-c7-units-");
     writeFileSync(join(units, `sagebrush-agent-${A}.service`), "");
     const ss = { calls: [], freeze: "0", procs: 1, cgroup: (d) => (d === cg ? d : null),
       kill: () => { ss.calls.push("kill"); w.locks.killSliceHolders(); ss.procs = 0; }, empty: () => ss.procs === 0,

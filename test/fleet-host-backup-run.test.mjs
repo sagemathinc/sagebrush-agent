@@ -11,13 +11,14 @@ import { agentSliceCgroup, backupScopeCgroup } from "../lib/fleet/host/names.mjs
 import { newJournal, readJournal, recoverBackup, writeJournal } from "../lib/fleet/host/backup-journal.mjs";
 import { backupSet, checkedParent, scopedArgv, scopedSpawn, workerUnit } from "../lib/fleet/host/backup-run.mjs";
 import { STRICT_MARK } from "../lib/fleet/host/backup-binary.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const RUN = "20261124T030000Z-abcdefgh";
 const SCOPE = `sagebrush-backup-${RUN}.scope`;
 const W = "1".repeat(64), G = "2".repeat(64), P = "3".repeat(64);
 
 function dirs() {
-  const root = mkdtempSync(join(tmpdir(), "sb-brun-"));
+  const root = tmpDir("sb-brun-");
   const dir = join(root, "backup"), fenceDir = join(root, "fence");
   mkdirSync(dir, { mode: 0o700 }); mkdirSync(fenceDir, { mode: 0o700 });
   return { dir, fenceDir };

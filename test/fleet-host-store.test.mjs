@@ -7,11 +7,12 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, refuse } from "../lib/fleet/index.mjs";
 import { DurableState, exactKeys, lockDir, writeDurable } from "../lib/fleet/host/store.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const check = (s) => { if (!exactKeys(s, ["n"]) || !Number.isSafeInteger(s.n)) refuse("bad_form", "shape"); return true; };
 
 test("a candidate that fails the shape check is refused before writing; not poisoned; disk unchanged", async () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-store-"));
+  const root = tmpDir("sb-store-");
   const lock = await lockDir(root);
   const dir = join(root, "s");
   const s = DurableState.attach(dir, "x.json", { check, initial: () => ({ n: 0 }), lock });
@@ -29,7 +30,7 @@ test("a candidate that fails the shape check is refused before writing; not pois
 });
 
 test("attach refuses without a held lock: components never lock by themselves", async () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-store-"));
+  const root = tmpDir("sb-store-");
   assert.throws(() => DurableState.attach(join(root, "s"), "x.json", { check, initial: () => ({ n: 0 }) }), (e) => e instanceof FleetError && e.code === "in_progress");
   const lock = await lockDir(root);
   await lock.release();
@@ -37,7 +38,7 @@ test("attach refuses without a held lock: components never lock by themselves", 
 });
 
 test("writeDurable sets the requested mode exactly, whatever the umask, even over a crashed write's leftover temp", () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-store-mode-"));
+  const dir = tmpDir("sb-store-mode-");
   const old = process.umask(0o077);
   try {
     writeDurable(dir, "unit.service", "a\n", undefined, 0o644);
@@ -61,12 +62,12 @@ test("lockDir creates a missing .lock exactly 0600 whatever the umask, and leave
   const { join } = await import("node:path");
   const old = process.umask(0o022);
   try {
-    const d = mkdtempSync(join(tmpdir(), "sb-lockdir-"));
+    const d = tmpDir("sb-lockdir-");
     const lock = await lockDir(d);
     assert.equal(statSync(join(d, ".lock")).mode & 0o7777, 0o600);
     await lock.release();
     // An existing lock file (another mode, made by an earlier version) is used as it is, never rewritten.
-    const e = mkdtempSync(join(tmpdir(), "sb-lockdir-"));
+    const e = tmpDir("sb-lockdir-");
     writeFileSync(join(e, ".lock"), "");
     chmodSync(join(e, ".lock"), 0o640);
     const l2 = await lockDir(e);

@@ -11,6 +11,7 @@ import { CLASSES, newRestoreRun, newRecord, step } from "../lib/fleet/host/resto
 import { destOf } from "../lib/fleet/host/restore-fill.mjs";
 import { checkInput } from "../lib/fleet/host/restore-inputs.mjs";
 import { EMPTY_LISTING, launcherRunner, restoreAdapters } from "../lib/fleet/host/restore-adapters.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1, GID = typeof process.getgid === "function" ? process.getgid() : -1;
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
@@ -35,7 +36,7 @@ function launcherWith(answer) {
 function setup(kind, { answer, ...over } = {}) {
   const id = newId();
   const input = inputOf(kind, id, over);
-  const base = mkdtempSync(join(tmpdir(), "sb-adapt-"));
+  const base = tmpDir("sb-adapt-");
   const expectDir = join(base, "expect"), staging = join(base, "staging"), copies = join(base, "copies");
   const idents = { home: obj({ ino: 4242 }), sessions: obj({ ino: 4243 }), archive: obj({ ino: 4242 }), tag: obj({ ino: 4242 }) };
   const l = launcherWith(answer ?? ((args) => {

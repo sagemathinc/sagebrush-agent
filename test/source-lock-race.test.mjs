@@ -8,11 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const CHILD = fileURLToPath(new URL("./fixtures/source-lock-child.mjs", import.meta.url));
 
 async function race(end) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-src-lock-"));
+  const dir = tmpDir("sb-src-lock-");
   mkdirSync(join(dir, "cache"), { mode: 0o700 });
   const kids = {};
   const at = (n) => existsSync(join(dir, n));

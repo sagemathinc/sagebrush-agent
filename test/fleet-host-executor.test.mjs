@@ -21,9 +21,10 @@ import { CLASSES, newRestoreRun, readRecord } from "../lib/fleet/host/restore-re
 import { BEGIN, writeRequest } from "../lib/fleet/host/restore-begin.mjs";
 import { holdSets, runWorker, setLockPath } from "../lib/fleet/host/restore-worker.mjs";
 import { INPUTS, buildInput, readInput, writeInput } from "../lib/fleet/host/restore-inputs.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
-const tmp = (n) => join(mkdtempSync(join(tmpdir(), "sb-exec-")), n);
+const tmp = (n) => join(tmpDir("sb-exec-"), n);
 
 // ---- a grant is JSON here; `verify` stands in for the §3.2 check (tested in grant.mjs)
 const bytesOf = (body) => Buffer.from(JSON.stringify(body));
@@ -2081,7 +2082,7 @@ test("the restore tick is coalesced: a held import and ten more ticks queue no d
  * "held" when its lock is held by someone else, "free" otherwise.
  */
 function openRestore(keys) {
-  const dir = join(mkdtempSync(join(tmpdir(), "sb-exec-restore-")), "restore");
+  const dir = join(tmpDir("sb-exec-restore-"), "restore");
   mkdirSync(dir, { mode: 0o700 });
   const run = newRestoreRun(1795500000000, () => Buffer.alloc(6));
   writeFileSync(join(dir, BEGIN), JSON.stringify({ v: 1, snapshot: "1".repeat(64), manifest_sha256: "2".repeat(64), run, state: "done" }) + "\n", { mode: 0o600 });

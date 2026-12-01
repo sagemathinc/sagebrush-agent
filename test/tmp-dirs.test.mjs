@@ -1,0 +1,39 @@
+// test/tmp-dirs.mjs and scripts/tmp-guard.mjs: a test process's directories are gone when it exits, a read-only one
+// included, and SB_KEEP_TMP keeps them; the guard names the new sb-* entries by prefix and passes when there are none.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { leaks, prefixOf } from "../scripts/tmp-guard.mjs";
+
+const helper = fileURLToPath(new URL("./tmp-dirs.mjs", import.meta.url));
+const child = (env = {}) => {
+  const src = `import { tmpDir } from ${JSON.stringify(helper)}; import { mkdirSync, writeFileSync, chmodSync } from "node:fs"; import { join } from "node:path";
+const a = tmpDir("sb-tmpdirs-a-"), b = tmpDir("sb-tmpdirs-b-");
+mkdirSync(join(b, "ro")); writeFileSync(join(b, "ro", "f"), "x"); if (process.platform !== "win32") chmodSync(join(b, "ro"), 0o500);
+console.log(JSON.stringify([a, b]));`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", src], { encoding: "utf8", env: { ...process.env, ...env } });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+};
+
+test("a test process's temporary directories are removed when it exits, a read-only subdirectory included", () => {
+  const dirs = child();
+  for (const d of dirs) assert.equal(existsSync(d), false, d);
+});
+
+test("SB_KEEP_TMP keeps them", async () => {
+  const dirs = child({ SB_KEEP_TMP: "1" });
+  for (const d of dirs) assert.equal(existsSync(d), true, d);
+  const { rmSync, chmodSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  try { chmodSync(join(dirs[1], "ro"), 0o700); } catch {}
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+test("the guard names new sb-* entries by prefix, most first, and none when nothing is new", () => {
+  assert.equal(prefixOf("sb-codes-attach-00ErBS"), "sb-codes-attach");
+  assert.deepEqual(leaks(["sb-x-aaaaaa"], ["sb-x-aaaaaa", "sb-x-bbbbbb", "sb-x-cccccc", "sb-y-dddddd"]), [["sb-x", 2], ["sb-y", 1]]);
+  assert.deepEqual(leaks(["sb-x-aaaaaa"], ["sb-x-aaaaaa"]), []);
+});

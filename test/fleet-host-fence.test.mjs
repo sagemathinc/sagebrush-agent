@@ -11,11 +11,12 @@ import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { CAUSES, fenceCauses, stop, raiseFence, lowerFence, fenced, countProcs, rootUnitsIn, realSystemd } from "../lib/fleet/host/fence.mjs";
 import { agentSlice } from "../lib/fleet/host/names.mjs";
 import { lockDir, realIo } from "../lib/fleet/host/store.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
 const unitOf = (a) => `sagebrush-agent-${a}.service`;
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-fence-")), "fence");
+const fresh = () => join(tmpDir("sb-fence-"), "fence");
 
 /**
  * A fake systemd. `units`: name -> { active, procs }. `jobs`: pending start jobs { id, unit, type, passed, ticks }:
@@ -108,7 +109,7 @@ test("expiry fences all, as a separate file from a manual stop", async () => {
 // ---- outcomes: success only with a durable fence, a proven drain and a readable empty tree
 
 test("a fence that can't be written: the kill still runs; proven drained and empty -> killed, not durable", async () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-fence-"));
+  const root = tmpDir("sb-fence-");
   const dir = join(root, "fence");
   const a = newId();
   const sys = fakeSystemd(dir, { units: { [unitOf(a)]: { active: true, procs: 3 } } });
@@ -457,7 +458,7 @@ test("best_effort: true when the installed units can't be read, the budget is sp
 });
 
 test("rootUnitsIn: only generated agent units with User=root; other files and non-root units don't count", () => {
-  const d = mkdtempSync(join(tmpdir(), "sb-units-"));
+  const d = tmpDir("sb-units-");
   const a = newId(), r = newId();
   writeFileSync(join(d, unitOf(a)), "[Service]\nUser=sb-" + a + "\n");
   writeFileSync(join(d, unitOf(r)), "# ROOT AGENT\n[Service]\nUser=root\n");

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "./host-linux-only.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const SCRIPT = readFileSync(fileURLToPath(new URL("../scripts/launcher-build.sh", import.meta.url)), "utf8");
 const exe = (p, body) => { writeFileSync(p, `#!/bin/sh\n${body}\n`); chmodSync(p, 0o755); };
@@ -17,7 +18,7 @@ const PINNED = { "gcc-13": "13.3.0-6ubuntu2~24.04.1", binutils: "2.42-4ubuntu2.1
 
 /** A world: root/scripts/launcher-build.sh (its TOOLS the mock directory), the mock tools, a cargo home with mock cargo and rustc. */
 function world({ versions = PINNED, rustc = "1.99.0", gcc13 = "13.3.0" } = {}) {
-  const w = mkdtempSync(join(tmpdir(), "sb-lbuild-"));
+  const w = tmpDir("sb-lbuild-");
   const root = join(w, "root"), tools = join(w, "tools"), home = join(w, "home"), cargoHome = join(w, "cargo");
   for (const d of [join(root, "scripts"), join(root, "launcher"), tools, home, join(cargoHome, "bin")]) mkdirSync(d, { recursive: true });
   assert.equal(SCRIPT.split("\nTOOLS=/usr/bin\n").length, 2, "the script names its tool directory once");

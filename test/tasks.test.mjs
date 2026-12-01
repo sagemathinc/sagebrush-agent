@@ -13,12 +13,13 @@ import { TaskStore, buildIntent, canonical, eventProblem } from "../lib/tasks.mj
 import { checkRequest, TaskError } from "../lib/tasks-schema.mjs";
 import { blobId, casRef, readRef, RefConflict } from "../lib/task-git.mjs";
 import { nameKey, pathProblem, pathSetProblem, privateDirProblem } from "../lib/task-paths.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 // (Delegate is refused on Windows in this version: its rows here are declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 
 const NB = JSON.stringify({ cells: [{ cell_type: "code", id: "a", metadata: {}, source: "x = 1", outputs: [], execution_count: null }], metadata: { sagebrush: { seed: "0".repeat(64) } }, nbformat: 4, nbformat_minor: 5 });
 const NB2 = NB.replace("x = 1", "x = 2");
-const fresh = () => { const d = mkdtempSync(join(tmpdir(), "sb-tasks-")); return { root: join(d, "tasks"), dir: d }; };
+const fresh = () => { const d = tmpDir("sb-tasks-"); return { root: join(d, "tasks"), dir: d }; };
 let clock = 1_800_000_000_000;
 const store = (root) => new TaskStore({ root, scope: "install-1", now: () => (clock += 1000) }).init();
 const start = (s, extra = {}) => s.start(checkRequest("tasks.start", { title: "Fix the notebook", prompt: "make x two", target: "local", run: false, docs: [{ path: "a.ipynb", kind: "notebook", content: NB }, { path: "lib/helper.py", kind: "file", content: "def f():\n    return 1\n" }], ...extra }));

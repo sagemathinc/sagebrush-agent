@@ -1,0 +1,48 @@
+// The tests' temporary directories: each made under the system's temporary directory with the caller's prefix
+// (mkdtemp), and every one removed when the test process exits, whether it passed or failed.  Tests made them with
+// mkdtempSync and never removed them: about 700,000 accumulated in /tmp on the shared machine (Dec 1 2026) and filled
+// the disk.  SB_KEEP_TMP=1 keeps them, to look at after a failure.
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const made = [];
+
+export function tmpDir(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  if (made.push(dir) === 1) process.on("exit", removeAll);
+  return dir;
+}
+
+// (a test may leave a directory without write permission, or a file in one: made writable again, then removed)
+function writable(p) {
+  let st;
+  try {
+    st = lstatSync(p);
+  } catch {
+    return;
+  }
+  if (!st.isDirectory()) return;
+  try {
+    chmodSync(p, 0o700);
+  } catch {}
+  let names = [];
+  try {
+    names = readdirSync(p);
+  } catch {}
+  for (const n of names) writable(join(p, n));
+}
+
+export function removeAll() {
+  if (process.env.SB_KEEP_TMP) return;
+  for (const dir of made.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      writable(dir);
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
+}

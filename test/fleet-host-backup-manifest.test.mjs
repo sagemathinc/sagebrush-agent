@@ -9,6 +9,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { buildManifest, canonical, checkManifest, commitManifest, parseManifest, referenced, sha256 } from "../lib/fleet/host/backup-manifest.mjs";
 import { checkDataPart, classify, forgetPlan, isoWeek, keepManifests, pruneDue, retentionPass, rootsOf, snapshotTime } from "../lib/fleet/host/backup-retention.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const hex = (n) => n.toString(16).padStart(64, "0");
@@ -103,7 +104,7 @@ test("commit: backed up as sb-kind=manifest, read back, dumped and compared byte
   const m = buildManifest(fixture().args);
   {
     const binary = commitBinary();
-    const staging = join(mkdtempSync(join(tmpdir(), "sb-man-")), "staging");
+    const staging = join(tmpDir("sb-man-"), "staging");
     const r = await commitManifest(m, staging, { binary });
     assert.deepEqual(r, { ok: true, snapshot: hex(77), sha256: sha256(canonical(m) + "\n") });
     assert.deepEqual(binary.calls.map((c) => c.op), ["backup", "readback", "dump"]);
@@ -112,7 +113,7 @@ test("commit: backed up as sb-kind=manifest, read back, dumped and compared byte
   }
   for (const [name, opts] of [["a dump that differs", { text: "{}\n" }], ["read-back findings", { readback: { ok: true, value: { findings: 1 } } }], ["a read-back failure", { readback: { ok: false, code: "readback_failed" } }]]) {
     const binary = commitBinary(opts);
-    const r = await commitManifest(m, join(mkdtempSync(join(tmpdir(), "sb-man-")), "staging"), { binary });
+    const r = await commitManifest(m, join(tmpDir("sb-man-"), "staging"), { binary });
     assert.equal(r.ok, false, name);
     assert.deepEqual(binary.calls.at(-1), { op: "forget", snapshots: [hex(77)] }, `${name}: the failed manifest is forgotten`);
   }

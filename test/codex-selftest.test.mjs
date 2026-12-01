@@ -84,7 +84,7 @@ const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url)
 const F = 64 * 1024;
 
 function agent(fakeEnv) {
-  const runnerCwd = realpathSync(mkdtempSync(join(tmpdir(), "runner-cwd-")));
+  const runnerCwd = realpathSync(tmpDir("runner-cwd-"));
   const record = join(runnerCwd, ".record.jsonl");
   const p = spawn(process.execPath, [BIN, "--codex", "--stdio"], { cwd: runnerCwd, env: { ...process.env, SAGEBRUSH_AGENT_FAKE: "1", FAKE_CODEX_RECORD: record, ...fakeEnv }, stdio: ["pipe", "pipe", "pipe"] });
   const lines = [];
@@ -107,7 +107,7 @@ function agent(fakeEnv) {
 }
 
 test("through the agent: a broken contract fails the turn in one line, and no thread or turn is ever started", T, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "schema-"));
+  const dir = tmpDir("schema-");
   const d = fresh();
   BREAKS[0][1](d);
   const file = join(dir, "broken.json");
@@ -154,7 +154,8 @@ test("through the agent: notifications before initialize's answer (as Codex 0.16
 
 import { generateSchemas } from "../lib/codex-selftest.mjs";
 import { chmodSync as chmod2 } from "node:fs";
-const script = (body) => { const d = mkdtempSync(join(tmpdir(), "probe-")); const f = join(d, "codex"); writeFileSync(f, `#!/bin/sh\n${body}\n`); chmod2(f, 0o755); return f; };
+import { tmpDir } from "./tmp-dirs.mjs";
+const script = (body) => { const d = tmpDir("probe-"); const f = join(d, "codex"); writeFileSync(f, `#!/bin/sh\n${body}\n`); chmod2(f, 0o755); return f; };
 
 test("the probe's failures are fixed words: an exit, a schema it can't read, not found; never its output", T, async () => {
   // (on Windows, through the job helper: a program that can't be started is said as "it couldn't start"; the /bin/sh
@@ -166,7 +167,7 @@ test("the probe's failures are fixed words: an exit, a schema it can't read, not
 });
 
 test("the probe is bounded, and the agent stopping ends it (its whole process group)", T, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "probe-pg-"));
+  const dir = tmpDir("probe-pg-");
   const marker = join(dir, "child-alive");
   const slow = script(`(sleep 3; echo alive > "${marker}") & sleep 30`);
   const t = Date.now();

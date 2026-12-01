@@ -14,10 +14,11 @@ import { fileURLToPath } from "node:url";
 import { b64, canonText, enc, FleetError, seal, signedBytes, hostFingerprint, isId, keyFromSeed, newId, replayChain, unb64, verifyGrant, verifyHostCert, deviceKey } from "../lib/fleet/index.mjs";
 import { DEV_AUD, devAddDevice, devClientOnly, devComplete, devInit, main, verifyBundle } from "../lib/fleet/dev-init.mjs";
 import { verifyCertFor } from "../lib/fleet/host/identity.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 const dirs = [];
-const tmp = () => { const d = mkdtempSync(join(tmpdir(), "sb-dev-init-")); dirs.push(d); return d; };
+const tmp = () => { const d = tmpDir("sb-dev-init-"); dirs.push(d); return d; };
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 const json = (p) => JSON.parse(readFileSync(p, "utf8"));
 const code = async (p) => { try { await p; return "ok"; } catch (e) { if (e instanceof FleetError) return e.code; throw e; } };

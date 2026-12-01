@@ -9,6 +9,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError, newId, keyFromSeed, seal, sha256b64 } from "../lib/fleet/index.mjs";
 import { verifyGrant } from "../lib/fleet/host/grant.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
@@ -109,7 +110,7 @@ test("a grant giving any agent the claude-subscription right is refused whole; t
   }
 });
 
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-grant-")), "state");
+const fresh = () => join(tmpDir("sb-grant-"), "state");
 const okIntent = () => { const log = []; const f = async (r) => { log.push(r); }; f.log = log; return f; };
 const stateFile = (root) => join(root, "grant", "state.json");
 /** begin's records input: these grants list no agents. */

@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./host-linux-only.mjs";
 import { newId } from "../lib/fleet/index.mjs";
-import { Procs, TurnHost, TurnMarks, groupCounts, readInbox, sendLocal } from "../lib/fleet/host/user-turns.mjs";
+import { BODY_MAX, Procs, TurnHost, TurnMarks, appendLine, groupCounts, readInbox, sendLocal, validInboxMessage } from "../lib/fleet/host/user-turns.mjs";
 
 const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
 const until = async (f, ms = 10_000) => { const end = Date.now() + ms; while (!(await f())) { if (Date.now() > end) throw new Error("timed out"); await new Promise((r) => { setTimeout(r, 20); }); } };
@@ -123,4 +123,39 @@ test("inbox v1's verified sender: an agent's message is framed kind agent with i
   assert.match(h.replies(A).find((r) => r.type === "reply").text, /^echo: from a peer /);
   const frames = readFileSync(join(h.s, "agents", A, "home", ".frames"), "utf8");
   assert.match(frames, /kind: "agent"\nfrom: "helper"/);
+});
+
+test("inbox v1's validator: exactly the host's rules, each failure named; readInbox and sendLocal use it", () => {
+  const ok = { seq: 3, at: "2026-12-01T00:00:00.000Z", thread: "t", body: "b" };
+  assert.equal(validInboxMessage(ok), "ok");
+  assert.equal(validInboxMessage({ ...ok, from: { kind: "agent", name: "a" } }), "ok");
+  assert.equal(validInboxMessage({ ...ok, body: "x".repeat(BODY_MAX) }), "ok");
+  const cases = [[null, "not an object"], [[], "not an object"], [{ ...ok, extra: 1 }, "unknown key extra"], [{ ...ok, seq: -1 }, "seq"], [{ ...ok, seq: 1.5 }, "seq"],
+    [{ ...ok, at: 1 }, "at"], [{ ...ok, thread: null }, "thread"], [{ ...ok, body: "" }, "body"], [{ ...ok, body: "é".repeat(BODY_MAX / 2 + 1) }, "body"],
+    [{ ...ok, from: { kind: "human" } }, "from"], [{ ...ok, from: { kind: "x", name: "n" } }, "from"],
+    [{ ...ok, body: "\u0001".repeat(BODY_MAX) }, "size"]]; // (within the body's bytes, but its file over 64 KiB escaped)
+  for (const [m, why] of cases) assert.equal(validInboxMessage(m), why, JSON.stringify(m)?.slice(0, 60));
+  assert.equal(validInboxMessage(ok, 4), "seq differs from the file's name");
+  const s = mkdtempSync(join(tmpdir(), "sb-user-valid-"));
+  const A = newId();
+  assert.throws(() => sendLocal(s, A, "x".repeat(BODY_MAX + 1)), (e) => e.code === "bad_form" && /body/.test(e.message));
+  fs.mkdirSync(join(s, "inbox", A), { recursive: true });
+  writeFileSync(join(s, "inbox", A, "3.json"), JSON.stringify({ ...ok, extra: 1 }));
+  writeFileSync(join(s, "inbox", A, "4.json"), JSON.stringify({ ...ok, seq: 4 }));
+  assert.deepEqual(readInbox(s, A).map((m) => m.seq), [4]);
+});
+
+test("replies.jsonl: each line appended whole by one write on an O_APPEND descriptor; a short write is an error, never a second write", () => {
+  const s = mkdtempSync(join(tmpdir(), "sb-user-append-"));
+  const p = join(s, "r.jsonl");
+  const writes = [];
+  const spy = { ...fs, openSync: (path, flags, mode) => { assert.ok(flags & fs.constants.O_APPEND, "O_APPEND"); return fs.openSync(path, flags, mode); },
+    writeSync: (fd, b, o, l) => { writes.push(l); return fs.writeSync(fd, b, o, l); } };
+  appendLine(p, '{"a":1}\n', spy);
+  appendLine(p, '{"b":2}\n', spy);
+  assert.deepEqual(writes, [8, 8]);
+  assert.equal(readFileSync(p, "utf8"), '{"a":1}\n{"b":2}\n');
+  assert.equal(fs.statSync(p).mode & 0o777, 0o600);
+  const short = { ...fs, writeSync: (fd, b, o, l) => fs.writeSync(fd, b, o, l - 1) };
+  assert.throws(() => appendLine(p, '{"c":3}\n', short), (e) => e.code === "EIO");
 });

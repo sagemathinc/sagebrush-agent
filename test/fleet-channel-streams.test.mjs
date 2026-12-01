@@ -153,6 +153,8 @@ test("st ops are held to their sender: a client may not send open_ok, a server m
   assert.equal(decodeSt(st({ op: "close", stream: 1, reason: "superseded" }), "server").reason, "superseded"); // (a newer kernel page)
   assert.throws(() => encodeBody("st", { op: "close", stream: 1, reason: "gone" }), { code: "bad_form" });
   assert.throws(() => decodeSt(st({ op: "close", stream: 1, reason: "superseded" }), "client"), { code: "bad_form" });
+  assert.throws(() => decodeSt(st({ op: "close", stream: 1, reason: "engine-off" }), "client"), { code: "bad_form" });
+  assert.equal(decodeSt(st({ op: "close", stream: 1, reason: "engine-off" }), "server").reason, "engine-off");
   assert.throws(() => encodeBody("st", { op: "window", stream: 1, credit: 0 }), { code: "bad_form" });
   assert.throws(() => encodeBody("st", { op: "window", stream: 1, credit: 2 ** 32 }), { code: "bad_form" });
   assert.throws(() => decodeSt(st({ op: "open", stream: 1, type: "chat", meta: { x: "y".repeat(5000) } }), "client"), { code: "limit" });
@@ -306,19 +308,22 @@ test("the accept hook decides before any data: refused forbidden, or accepted la
   let ran = 0;
   w.server.handle("files", async () => { ran++; }, { accept: (meta) => meta.agent === "mine" });
   w.server.handle("kernel", async () => { ran++; }, { accept: () => "no-engine-right" });
-  w.server.handle("terminal", async () => { ran++; }, { accept: () => "limit" }); // (not the hook's to give: forbidden)
+  w.server.handle("terminal", async () => { ran++; }, { accept: () => "limit" }); // (a handler's own limit, before open_ok)
+  w.server.handle("fleet", async () => { ran++; }, { accept: () => "unknown-type" }); // (not the hook's to give: forbidden)
   w.server.handle("chat", async () => { ran++; }, { accept: async (meta) => meta.ok === true });
   const no = w.client.open("files", { agent: "other" }).catch((e) => e);
   const no2 = w.client.open("chat", { ok: false }).catch((e) => e);
   const yes = w.client.open("chat", { ok: true });
   const k = w.client.open("kernel", {}).catch((e) => e);
   const t = w.client.open("terminal", {}).catch((e) => e);
+  const f = w.client.open("fleet", {}).catch((e) => e);
   await w.run();
   assert.equal((await no).code, "forbidden");
   assert.equal((await no2).code, "forbidden");
   assert.equal((await yes).type, "chat");
   assert.equal((await k).code, "no-engine-right");
-  assert.equal((await t).code, "forbidden");
+  assert.equal((await t).code, "limit");
+  assert.equal((await f).code, "forbidden");
   assert.equal(ran, 1);
 });
 
@@ -379,4 +384,155 @@ test("resume after a large backlog: the replay is paced under the link's queue a
   w.connect();
   await w.run(400);
   assert.deepEqual(got, [3 * 1024 * 1024]);
+});
+
+// ---- owner re-review (B1-B3)
+
+test("a server's superseded close round-trips: the client's answer is done, and both sessions stay open", async () => {
+  const w = pair();
+  w.server.handle("kernel", async (s) => { s.close("superseded"); });
+  const p = w.client.open("kernel", {});
+  await w.run();
+  const s = await p;
+  await w.run();
+  assert.deepEqual(await s.closed, { reason: "superseded" });
+  assert.equal(w.client.state, "open");
+  assert.equal(w.server.state, "open");
+  const again = w.client.open("kernel", {}); // (and its slot is free again)
+  await w.run();
+  assert.equal((await again).type, "kernel");
+});
+
+test("a slow sink over HIGH: one pump timer at most, and the session finishes cleanly", async () => {
+  const clock = manualClock();
+  const client = streams({ role: "client", clock });
+  const server = streams({ role: "server", clock });
+  const got = [];
+  server.handle("kernel", async (s) => { for await (const m of s) got.push(m.length); });
+  const c = handshake();
+  const toServer = [], toClient = [], held = [];
+  const slow = { write(ct, cb) { toServer.push(ct); held.push(cb); return true; }, once() {}, end() {}, destroy() {} };
+  const cl = client.attach({ cipher: c.app, sink: slow });
+  const sl = server.attach({ cipher: c.broker, sink: sink(toClient) });
+  const move = async () => { for (const ct of toServer.splice(0)) sl.deliver(ct); for (const ct of toClient.splice(0)) cl.deliver(ct); await settle(2); };
+  const opens = [];
+  for (let i = 0; i < 8; i++) opens.push(client.open("kernel", { i }));
+  await move(); clock.advance(60); await move();
+  const ss = await Promise.all(opens);
+  for (const s of ss) s.send(new Uint8Array(1024 * 1024));
+  let maxPending = 0;
+  for (let i = 0; i < 400; i++) {
+    clock.advance(10);
+    maxPending = Math.max(maxPending, clock.pending);
+    if (i % 3 === 0) for (const cb of held.splice(0)) cb(); // (the sink drains, slowly)
+    await move();
+  }
+  for (const cb of held.splice(0)) cb();
+  for (let i = 0; i < 100; i++) { clock.advance(60); await move(); }
+  assert.ok(maxPending <= 6, `pending timers stay small (${maxPending})`);
+  assert.deepEqual(got, Array(8).fill(1024 * 1024));
+  client.close("done");
+  assert.equal(clock.pending <= 1, true); // (link's bounded-close timer at most)
+});
+
+test("room freed in the session goes to every waiting stream", async () => {
+  const w = pair();
+  const got = [];
+  for (const t of ["kernel", "files", "chat"]) w.server.handle(t, async (s) => { for await (const m of s) got.push(`${t}:${m.length}`); });
+  const [b, c2, a] = await (async () => { const ps = [w.client.open("kernel", {}), w.client.open("files", {}), w.client.open("chat", {})]; await w.run(); return Promise.all(ps); })();
+  const sends = [];
+  for (let i = 0; i < 2; i++) sends.push(b.send(new Uint8Array(4 * 1024 * 1024)));
+  for (let i = 0; i < 8; i++) sends.push(c2.send(new Uint8Array(1024 * 1024)));
+  const small = a.send(new Uint8Array(10)); // (waits: the session's queue is full)
+  await w.run(800);
+  await Promise.all(sends);
+  await small;
+  assert.ok(got.includes("chat:10"));
+});
+
+test("closing a stream with queued sends frees session room for the others", async () => {
+  const w = pair();
+  w.server.handle("kernel", async () => {}); // (reads nothing: its queue never drains)
+  w.server.handle("chat", async (s) => { for await (const m of s) void m; });
+  const ps = [w.client.open("kernel", {}), w.client.open("kernel", {}), w.client.open("chat", {})];
+  await w.run();
+  const [k1, k2, a] = await Promise.all(ps);
+  for (const k of [k1, k2]) for (let i = 0; i < 2; i++) k.send(new Uint8Array(4 * 1024 * 1024)).catch(() => {});
+  let done = false;
+  a.send(new Uint8Array(10)).then(() => { done = true; });
+  await w.run(50);
+  assert.equal(done, false); // (the session's queue is full of kernel bytes the peer won't take)
+  k1.close("cancel");
+  k2.close("cancel");
+  await w.run(50);
+  assert.equal(done, true);
+});
+
+test("a close answer that arrives after CLOSE_MS is dropped quietly (frames held, then released)", async () => {
+  const w = pair();
+  w.server.handle("chat", async () => {});
+  const p = w.client.open("chat", {});
+  await w.run();
+  const s = await p;
+  s.close("done");
+  const held = []; // (the server's answer, held back)
+  w.clock.advance(60);
+  for (const ct of w.toServer.splice(0)) w.sl.deliver(ct);
+  await settle(3);
+  held.push(...w.toClient.splice(0));
+  w.clock.advance(31_000);
+  for (const ct of held) w.cl.deliver(ct);
+  await w.run();
+  assert.equal(w.client.state, "open");
+  assert.equal(w.server.state, "open");
+});
+
+test("a close made while resuming, replayed after more than CLOSE_MS, doesn't end the session", async () => {
+  const w = pair();
+  w.server.handle("chat", async () => {});
+  const p = w.client.open("chat", {});
+  await w.run();
+  const s = await p;
+  w.cl.lost(); w.sl.lost();
+  s.close("done");
+  w.clock.advance(45_000);
+  w.connect();
+  await w.run();
+  assert.equal(w.client.state, "open");
+  assert.equal(w.server.state, "open");
+  const again = w.client.open("chat", {});
+  await w.run();
+  assert.equal((await again).type, "chat");
+});
+
+test("frames for a retired close are still checked: data past its credit, or a window past what was spent, end the session", async () => {
+  const mk = () => {
+    const clock = manualClock();
+    const client = streams({ role: "client", clock });
+    const c = handshake();
+    const cl = client.attach({ cipher: c.app, sink: sink([]) });
+    const p = client.open("chat", {});
+    let seq = 0;
+    const send = (v) => { for (const f of fragment("st", ++seq, st(v), { recv: 0, rack: 1 })) cl.deliver(c.broker.send.encrypt(new Uint8Array(0), f)); };
+    return { client, send, p, clock };
+  };
+  const a = mk();
+  a.send({ op: "open_ok", stream: 1 });
+  (await a.p).close("done");
+  a.clock.advance(31_000); // (unanswered: retired)
+  const chunk = new Uint8Array(CHUNK + 1);
+  for (let i = 0; i < 5; i++) a.send({ op: "data", stream: 1, bytes: chunk }); // (5 x 59995 > 256 KiB)
+  assert.deepEqual(await a.client.closed, { reason: "credits", resumable: false });
+  const b = mk();
+  b.send({ op: "open_ok", stream: 1 });
+  (await b.p).close("done");
+  b.clock.advance(31_000);
+  b.send({ op: "window", stream: 1, credit: 1 }); // (nothing was spent)
+  assert.deepEqual(await b.client.closed, { reason: "credits", resumable: false });
+  const c = mk();
+  c.send({ op: "open_ok", stream: 1 });
+  (await c.p).close("done");
+  c.clock.advance(31_000);
+  c.send({ op: "open_ok", stream: 1 }); // (no open answer was owed)
+  assert.deepEqual(await c.client.closed, { reason: "bad_form", resumable: false });
 });

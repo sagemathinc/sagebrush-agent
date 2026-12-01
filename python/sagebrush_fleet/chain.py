@@ -259,13 +259,15 @@ def apply(state: ChainState | None, data: bytes, ctx):
             if r64 in raws:
                 refuse("bad_form", "one key twice in a binding")
             raws.add(r64)
+            # (a key bound before comes back only in a renewal of the binding it was last bound in, for the same
+            # purpose, device and account: never from an unbound binding or an older superseded one)
             prior = bound_keys.get(r64)
             if prior is not None:
                 pb = bindings[prior[0]]
                 if prior[1] != k["purpose"] or pb.device != body["device"]:
                     refuse("bad_form", "a key already bound for another purpose or device")
-                if old is None or pb.account != account:
-                    refuse("bad_form", "a key bound before is reused only by a renewal, for the same account")
+                if old is None or prior[0] != body.get("supersedes") or pb.account != account:
+                    refuse("bad_form", "a key bound before is reused only by a renewal of its own binding, for the same account")
             bound.append(BoundKey(k["purpose"], k["alg"], raw, key_id(k["alg"], raw)))
         if bool(purposes & {"e2e-sign", "e2e-kem"}) != (account is not None):
             refuse("bad_form", "account exactly when an e2e purpose is bound")

@@ -519,6 +519,8 @@ export async function build() {
   pushNext(N, nId, "remove", { remove: bId, regrants: [] });
   const boundRemoved = [...entries];
   bindChain.push(
+    { name: "remove: a renewal of the removed device's binding, by the removed device, reusing its key", entries: boundRemoved, append: next(B, bId, "bind", bindAt(bId, id(117), [CS(C2)], { supersedes: b2 })), expect: "device_unknown" },
+    { name: "remove: a renewal of the removed device's binding, by another device", entries: boundRemoved, append: next(N, nId, "bind", bindAt(nId, id(117), [CS(C5)], { supersedes: b2 })), expect: "bad_form" },
     { name: "remove: removing the browser device ends its binding (the chain replays)", entries: boundRemoved, expect: "ok" },
     { name: "remove: an unbind of the removed device's binding, already ended", entries: boundRemoved, append: next(N, nId, "unbind", { binding: b2 }), expect: "bad_form" },
     { name: "remove: the removed device unbinds", entries: boundRemoved, append: next(B, bId, "unbind", { binding: b1 }), expect: "device_unknown" },
@@ -533,6 +535,24 @@ export async function build() {
     { name: "renewal: an unbind of the superseded binding, already ended", entries: boundRenewed, append: next(N, nId, "unbind", { binding: b1 }), expect: "bad_form" },
     { name: "renewal: a second renewal of the superseded binding", entries: boundRenewed, append: next(N, nId, "bind", bindAt(nId, id(117), [CS(C5)], { supersedes: b1 })), expect: "bad_form" },
     { name: "renewal: a renewal of the renewal, reusing the key again", entries: boundRenewed, append: next(N, nId, "bind", bindAt(nId, id(117), [CS(C)], { supersedes: b6 })), expect: "ok" },
+  );
+  restore();
+  // (a revoked or superseded key never comes back: on the bound chain, a binding X of key C6 unbound, then A (C7)
+  // renewed by B (C8); a renewal brings back a key only from the binding it supersedes)
+  const C6 = key("bound-revoked", seed(67)), C7 = key("bound-renewal-a", seed(68)), C8 = key("bound-renewal-b", seed(69));
+  const [bX, bA, bB] = [122, 123, 124].map(id);
+  boundChain.slice(saved10.n).forEach((e) => push(enc(e)));
+  pushNext(N, nId, "bind", bindAt(nId, bX, [CS(C6)]));
+  pushNext(B, bId, "unbind", { binding: bX });
+  pushNext(N, nId, "bind", bindAt(nId, bA, [CS(C7)]));
+  pushNext(N, nId, "bind", bindAt(nId, bB, [CS(C8)], { supersedes: bA }));
+  const boundRevoked = [...entries];
+  bindChain.push(
+    { name: "reuse: the revoked chain replays", entries: boundRevoked, expect: "ok" },
+    { name: "reuse: an unbound binding's key, brought back by renewing another live binding", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C6)], { supersedes: b1 })), expect: "bad_form" },
+    { name: "reuse: a key only the older superseded binding had (A -> B, renewing B with A's key)", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C7)], { supersedes: bB })), expect: "bad_form" },
+    { name: "reuse: renewing B with its own key", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C8)], { supersedes: bB })), expect: "ok" },
+    { name: "reuse: another live binding's key, brought in by renewing a third", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C8)], { supersedes: b1 })), expect: "bad_form" },
   );
   restore();
   // (on the honest chain: every rule of one bind entry)

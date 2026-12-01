@@ -67,7 +67,7 @@ export function facts(role, t, over = {}) {
   const epochs = { account: 0, agent: 0, host: 0 };
   if (role === "host") return { result: "ok", role, ...tuple, nonce: rid(), account: t.account, not_after_ms: null, epochs, ...over };
   return { result: "ok", role, ...tuple, request: rid(), account: t.account, account_session: "sess-1", account_session_expires_ms: Date.now() + 3_600_000,
-    signer: newId(), chain_seq: 1, not_after_ms: Date.now() + 3_600_000, epochs, ...over };
+    signer: newId(), chain_seq: 1, not_after_ms: Date.now() + 3_600_000, suite: "chachapoly", epochs, ...over };
 }
 
 /**
@@ -114,7 +114,7 @@ export class FakeWorker {
     return { result: "ok", since, cursor: this.cursor, at_ms: this.wallNow(), more: false, agents: [], accounts: [], hosts: [], ...over };
   }
 
-  /** Facts from the request, as the real Worker would after its checks. Host sig: "host=..;gen=..;nonce=.."; app record: starts with the host id; token: one issueToken() gave, taken once (its account). */
+  /** Facts from the request, as the real Worker would after its checks. Host sig: "host=..;gen=..;nonce=.."; app record: starts with the host id; token: one issueToken() gave, taken once (its account); suite: the request's (app.suite overrides it). */
   defaultDecide(p) {
     const ep = (agent, account, host) => ({ agent: this.epochOf("agent", agent), account: this.epochOf("account", account), host: this.epochOf("host", host) });
     if (p.kind === "commit") {
@@ -137,7 +137,7 @@ export class FakeWorker {
     const now = this.wallNow(), notAfter = this.app?.not_after_ms ?? now + 3_600_000, session = this.app?.session_ms ?? now + 3_600_000;
     if (this.app?.checkWindow !== false && (now >= notAfter || now >= session)) return { result: "refused", code: "grant_expired" };
     return { result: "ok", role: "app", ...tuple, host: p.record.slice(0, 26), request: p.request, account, account_session: "sess-1", account_session_expires_ms: session,
-      signer: newId(), chain_seq: 1, not_after_ms: notAfter, epochs: ep(q.agent, account, p.record.slice(0, 26)) };
+      signer: newId(), chain_seq: 1, not_after_ms: notAfter, suite: this.app?.suite ?? p.suite ?? "chachapoly", epochs: ep(q.agent, account, p.record.slice(0, 26)) };
   }
 }
 

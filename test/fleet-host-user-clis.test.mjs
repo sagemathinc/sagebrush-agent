@@ -123,3 +123,24 @@ for (const [cli, client, runtime] of [["codex", "codex", null], ["opencode", "cl
     assert.equal(r.left, 0);
   });
 }
+
+test("codex without system CA certificates: its start is refused with the plain hint (recorded for the person); its own 'workspace routing discovery failed' becomes that hint; with a bundle (SSL_CERT_FILE) it's found", async () => {
+  const { CA_HINT, hasCaBundle, normalize } = await import("../lib/fleet/host/user-clis.mjs");
+  const { userEffects, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const s = mkdtempSync(join(tmpdir(), "sb-user-ca-"));
+  const A = newId();
+  const agents = new UserAgents(join(s, "run"));
+  agents.set(A, { config: { agent: A, client: "codex" } });
+  const fx = userEffects({ store: null, agents, procs: new Procs(join(s, "run")), turns: { activate() { throw new Error("never"); }, active: () => false }, fenceDir: join(s, "fence"), s, caCheck: () => false });
+  await assert.rejects(fx.start(A, 1000), (e) => e.code === "preflight_missing" && e.message === CA_HINT);
+  assert.deepEqual(readFileSync(join(s, "agents", A, "replies.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).map(({ type, cli, message }) => ({ type, cli, message })),
+    [{ type: "cli_error", cli: "codex", message: CA_HINT }]);
+  const notes = [], seen = {};
+  const ev = normalize("codex", { type: "error", message: "Reconnecting... 2/5 (workspace routing discovery failed)" }, { note: (m) => notes.push(m), seen, caMissing: true });
+  normalize("codex", { type: "error", message: "Reconnecting... 3/5 (workspace routing discovery failed)" }, { note: (m) => notes.push(m), seen, caMissing: true });
+  assert.deepEqual([ev, notes], [{ type: "stream_event" }, [CA_HINT]], "the hint, once");
+  const bundle = join(s, "ca.pem");
+  writeFileSync(bundle, "-----BEGIN CERTIFICATE-----\n");
+  assert.equal(hasCaBundle({ SSL_CERT_FILE: bundle }, { statSync: (p) => (p === bundle ? fs.statSync(p) : (() => { throw new Error("none"); })()) }), true);
+  assert.equal(hasCaBundle({}, { statSync: () => { throw new Error("none"); } }), false, "no bundle anywhere");
+});

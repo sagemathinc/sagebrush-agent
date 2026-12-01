@@ -12,9 +12,26 @@ test("the model pattern: provider/model ids pass; options, paths, path steps, UR
     assert.equal(isModel(m), true, m);
     assert.ok(validRuntime({ cli: "opencode", model: m }), m);
   }
-  for (const m of ["-x", "--config=y", "/x", ".x", "a/../../x", "http://x", "a+b", "a/", "a/./b", "", "x".repeat(129), "a b", "a\nb", 7]) {
+  for (const m of ["-x", "--config=y", "/x", ".x", "a/../../x", "http://x", "a+b", "a/", "a/./b", "provider/-x", "provider/--config", "a.-x", "a/-.-x",
+    "", "x".repeat(129), "a b", "a\nb", 7]) {
     assert.equal(isModel(m), false, JSON.stringify(m));
     assert.equal(validRuntime({ cli: "opencode", model: m }), null, JSON.stringify(m));
+  }
+});
+
+test("SEC A's carry-forward: a model that a URL parser would take for a URL (\"https:evil.example\") reaches argv unchanged, as its own element, and nothing in the launchers URL-parses it", async () => {
+  const { argvOf } = await import("../lib/fleet/host/user-clis.mjs");
+  const m = "https:evil.example";
+  assert.equal(isModel(m), true, "the pattern accepts it");
+  for (const cli of CLIS) {
+    const argv = argvOf({ cli, model: m, args: [] }, null);
+    assert.equal(argv.filter((a) => a === m).length, 1, `${cli}: once, verbatim`);
+    assert.equal(argv[argv.indexOf(m) - 1], CLIENTS[cli].modelFlag, `${cli}: right after its model flag`);
+    assert.ok(!argv.some((a) => a !== m && a.includes(m)), `${cli}: never joined into another element`);
+  }
+  for (const f of ["clients.mjs", "user-clis.mjs"]) {
+    const src = readFileSync(new URL(`../lib/fleet/host/${f}`, import.meta.url), "utf8");
+    assert.ok(!/new URL\(|URL\.parse|url\.parse/.test(src), `${f}: no URL parsing`);
   }
 });
 

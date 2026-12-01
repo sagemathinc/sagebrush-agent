@@ -385,6 +385,37 @@ test("H3: dev-add-device refuses a production-audience bundle (otherwise valid, 
   assert.deepEqual(readFileSync(join(out, "bundle.json")), before);
 });
 
+test("the client file is never replaced: dev-init into a FRESH --out with the same --client-config, and --client-only twice on one path", async () => {
+  const h = await hostKeys(), cfg = join(tmp(), "cfg", "client.json");
+  const first = tmp();
+  await init(first, h, { clientConfig: cfg });
+  if (posix) assert.equal(mode(join(first, "bundle.json")), 0o644, "bundle.json right after dev-init: not group- or world-writable");
+  const before = readFileSync(cfg);
+  const fresh = tmp();
+  assert.equal(await code(init(fresh, h, { clientConfig: cfg })), "bad_form");
+  assert.deepEqual(readFileSync(cfg), before);
+  for (const f of ["bundle.json", "recovery.json"]) assert.throws(() => statSync(join(fresh, f)), /ENOENT/, `${f}: nothing written`);
+  // the laptop: --client-only twice on the same path
+  const laptop = join(tmp(), "laptop", "client.json");
+  const bundle = json(join(first, "bundle.json"));
+  await devClientOnly({ path: laptop, bundle });
+  const laptopBefore = readFileSync(laptop);
+  assert.equal(await code(devClientOnly({ path: laptop, bundle })), "bad_form");
+  assert.deepEqual(readFileSync(laptop), laptopBefore);
+});
+
+test("dev-init refuses an --out holding only bundle.json (no recovery.json); the bundle byte-unchanged", async () => {
+  const out = tmp(), h = await hostKeys();
+  await init(out, h, { clientConfig: join(tmp(), "a", "client.json") });
+  rmSync(join(out, "recovery.json"));
+  const before = readFileSync(join(out, "bundle.json"));
+  const other = join(tmp(), "b", "client.json");
+  assert.equal(await code(init(out, h, { clientConfig: other })), "bad_form");
+  assert.deepEqual(readFileSync(join(out, "bundle.json")), before);
+  assert.throws(() => statSync(join(out, "recovery.json")), /ENOENT/);
+  assert.throws(() => statSync(other), /ENOENT/);
+});
+
 test("main: an unknown fleet command is a usage error", async () => {
   const sink = { text: "", write(s) { this.text += s; } };
   assert.equal(await main(["nope"], { stdout: sink, stderr: sink }), 2);

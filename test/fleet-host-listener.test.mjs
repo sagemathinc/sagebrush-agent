@@ -20,7 +20,7 @@ let n = 140;
 const key = () => keyFromSeed(new Uint8Array(32).fill(n++));
 
 /** A fleet with a native device, two hosts (each a certificate and an X25519 key), an agent, the host's store. */
-async function setup(t, { bounds } = {}) {
+async function setup(t, { bounds, live = () => {} } = {}) {
   const fleet = newId(), agent = newId(), ctx = { aud: AUD, fleet };
   const N = key(), nId = newId(), rec = key();
   const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
@@ -38,26 +38,29 @@ async function setup(t, { bounds } = {}) {
   const store = openChannelStore(dir, lock);
   const sessions = [], events = [];
   const revoked = new Set();
+  const grantState = { body: null, allow: true };
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: me.host, aud: AUD, fleet }, encKey: me.encKey, cert: me.cert, chain: () => chain, store,
-    live: () => {}, peerLive: (c) => { if (revoked.has(c.body.host)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
+    live: (r, sc) => live(r, sc), currentGrant: () => grantState.body, allowHostScope: () => grantState.allow, peerLive: (c) => { if (revoked.has(c.body.host)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
     onSession: (s) => sessions.push(s), log: (e) => events.push(e), ...(bounds ? { bounds } : {}) });
   t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const port = L.addresses()[0].port;
   let gen = 1;
   return {
-    fleet, agent, chain, me, other, store, sessions, events, revoked, L, port, sN, N, mkHost,
+    fleet, agent, chain, me, other, store, sessions, events, revoked, L, port, sN, N, mkHost, grantState,
     session(extra = {}) {
       const app = x25519Generate();
       const now = Date.now();
       const body = { fleet, aud: AUD, at_ms: now - 1000, not_before_ms: now - 1000, not_after_ms: now + 3_600_000, session: newId(), host: me.host, agent,
         browser_gen: gen++, host_gen: 3, chain_seq: 0, app_session_pub: b64(app.raw), account_origins_manifest_sha256: b64(new Uint8Array(32).fill(1)),
         exceptions_sha256: b64(new Uint8Array(32).fill(2)), ...extra };
-      return { app, body, record: seal("sb.browser-session.v1", sN, body, N) };
+      // (a host-scope record names no agent; its stream's agent field is "@host")
+      if (body.scope === "host") delete body.agent;
+      return { app, body, key: body.scope === "host" ? "@host" : agent, record: seal("sb.browser-session.v1", sN, body, N) };
     },
   };
 }
 
-const query = (s, sess, resume_n = 0, suite = "chachapoly") => new URLSearchParams({ fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: s.agent,
+const query = (s, sess, resume_n = 0, suite = "chachapoly") => new URLSearchParams({ fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent,
   browser_gen: String(sess.body.browser_gen), host_gen: String(sess.body.host_gen), resume_n: String(resume_n), suite }).toString();
 
 /** Open a ws; resolves { ws, status } once open, or { status } on an HTTP refusal. */
@@ -73,7 +76,7 @@ const next = (ws) => new Promise((resolve) => { ws.once("message", (d) => resolv
 
 /** A browser's whole open: message 1 with the record, message 2 read. Resolves { ws, i2 } or { closed }. */
 async function browserOpen(s, sess, { resume_n = 0, origin = ORIGIN, suite = "chachapoly" } = {}) {
-  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n };
+  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n };
   const o = await open(s.port, `${BROWSER_PATH}?${query(s, sess, resume_n, suite)}`, origin ? { origin } : {});
   if (o.status !== 101) return { status: o.status };
   const I = initiator({ s: sess.app, rs: s.me.encKey.raw, prologue: prologueBytes(p), suite });
@@ -222,7 +225,10 @@ test("freshness: a handshake re-reads first and is refused when the heads aren't
   assert.ok(b.ws);
   const closedB = next(b.ws);
   chainStatus = "failed";
+  const hb = s.sessions.at(-1);
+  assert.equal(hb.suspended, false, "fresh: not suspended");
   clock += 6 * 60_000; // (the last good read is now older than 5 minutes, and the re-read fails)
+  assert.equal(hb.suspended, true, "R3: past the deadline, suspended at once, before any recheck");
   await L.recheck();
   assert.deepEqual(await closedB, { closed: 4001 }, "stale: closed");
 });
@@ -296,4 +302,86 @@ test("the session as the frame layer sees it: the verified signer (device, bindi
   assert.deepEqual(await closed, { closed: 4001 });
   await hs.whenClosed;
   assert.deepEqual(calls, [1, 2], "every close callback, once");
+});
+
+test("SEC (#235 host wiring): a host-scope streams session is admitted only while the current grant says host_engine (and the local switch allows it); the live check branches on scope and never looks up an agent for host scope; host_engine turned off closes the whole host-scope session at the next recheck", async (t) => {
+  const seen = [];
+  const s = await setup(t, { live: (r, sc) => {
+    seen.push(sc.scope);
+    if (sc.scope === "host") { assert.equal(r.agent, undefined); return; }
+    assert.equal(typeof r.agent, "string", "an agent-scope check looks up a named agent only");
+  } });
+  const host = () => s.session({ mode: "streams", scope: "host" });
+  assert.deepEqual(await browserOpen(s, host()), { closed: 1008 }, "no grant: refused");
+  s.grantState.body = { gen: 3 };
+  assert.deepEqual(await browserOpen(s, host()), { closed: 1008 }, "host_engine absent: refused");
+  s.grantState.body = { gen: 3, host_engine: true };
+  s.grantState.allow = false;
+  assert.deepEqual(await browserOpen(s, host()), { closed: 1008 }, "the local switch off: refused");
+  s.grantState.allow = true;
+  const h = await browserOpen(s, host());
+  assert.ok(h.ws, "host_engine true: admitted");
+  const hs = s.sessions.at(-1);
+  assert.deepEqual([hs.mode, hs.scope, hs.key], ["streams", "host", "@host"]);
+  assert.ok(seen.length > 0 && seen.every((x) => x === "host"));
+  // (an agent-scope session beside it: another key, so neither replaces the other)
+  const a = await browserOpen(s, s.session({ mode: "streams", scope: "agent" }));
+  assert.ok(a.ws);
+  const as = s.sessions.at(-1);
+  assert.deepEqual([as.mode, as.scope, as.key], ["streams", "agent", s.agent]);
+  await s.L.recheck();
+  assert.equal(hs.closed, false, "host_engine still on: open");
+  const closed = next(h.ws);
+  s.grantState.body = { gen: 3, host_engine: false };
+  await s.L.recheck();
+  assert.deepEqual(await closed, { closed: 4001 }, "host_engine off: the host-scope session closed");
+  assert.equal(as.closed, false, "the agent-scope session isn't host scope: open");
+  a.ws.close();
+});
+
+test("one live session per key (#237): a newer fresh session under the same key closes the older socket at once (4009), and a resume replaces the socket it resumes; another key is untouched", async (t) => {
+  const s = await setup(t);
+  const first = await browserOpen(s, s.session());
+  assert.ok(first.ws);
+  const firstClosed = next(first.ws);
+  const sess2 = s.session();
+  const second = await browserOpen(s, sess2);
+  assert.ok(second.ws);
+  assert.deepEqual(await firstClosed, { closed: 4009 }, "replaced");
+  const secondClosed = next(second.ws);
+  const resumed = await browserOpen(s, sess2, { resume_n: 1 });
+  assert.ok(resumed.ws, "its resume admitted");
+  assert.deepEqual(await secondClosed, { closed: 4009 }, "the socket it resumes: replaced");
+  assert.ok(s.events.some((e) => e.why === "replaced"));
+  resumed.ws.close();
+});
+
+test("a session ends at its record's not_after_ms (4001), not only at the next recheck", async (t) => {
+  const s = await setup(t);
+  const now = Date.now();
+  const r = await browserOpen(s, s.session({ not_after_ms: now + 1500 }));
+  assert.ok(r.ws);
+  const t0 = Date.now();
+  assert.deepEqual(await next(r.ws), { closed: 4001 });
+  assert.ok(Date.now() - t0 < 5000, "at the window's end");
+  assert.ok(s.events.some((e) => e.why === "expired"));
+});
+
+test("the recheck ends a session past its record's not_after_ms too (4001), whatever the timer did", async (t) => {
+  const s = await setup(t);
+  await s.L.close();
+  let clock = Date.now();
+  const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
+    chain: () => s.chain, store: s.store, live: () => {}, peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000, now: () => clock });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  const r = await browserOpen(s, s.session());
+  assert.ok(r.ws);
+  const closed = next(r.ws);
+  await L.recheck();
+  assert.equal(s.sessions.at(-1).closed, false, "inside its window: open");
+  clock += 2 * 3_600_000; // (past not_after_ms; the timer, set for an hour of real time, hasn't fired)
+  await L.recheck();
+  assert.deepEqual(await closed, { closed: 4001 });
+  assert.equal(s.sessions.at(-1).closeCode, 4001, "the code this end closed it with");
 });

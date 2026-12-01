@@ -546,12 +546,18 @@ export async function build() {
   pushNext(B, bId, "unbind", { binding: bX });
   pushNext(N, nId, "bind", bindAt(nId, bA, [CS(C7)]));
   pushNext(N, nId, "bind", bindAt(nId, bB, [CS(C8)], { supersedes: bA }));
+  // (P: a channel-sign key K and an e2e-kem key, with the account, so a renewal that moves K to e2e-sign meets every
+  // other rule: only the purpose check refuses it)
+  const K = key("bound-purpose-k", seed(70)), kemP = b64(new Uint8Array(32).fill(17)), bP = id(126);
+  pushNext(N, nId, "bind", bindAt(nId, bP, [CS(K), EK(kemP)], { account }));
   const boundRevoked = [...entries];
   bindChain.push(
     { name: "reuse: the revoked chain replays", entries: boundRevoked, expect: "ok" },
     { name: "reuse: an unbound binding's key, brought back by renewing another live binding", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C6)], { supersedes: b1 })), expect: "bad_form" },
     { name: "reuse: a key only the older superseded binding had (A -> B, renewing B with A's key)", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C7)], { supersedes: bB })), expect: "bad_form" },
     { name: "reuse: renewing B with its own key", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C8)], { supersedes: bB })), expect: "ok" },
+    { name: "reuse: a renewal of its own binding moving K from channel-sign to e2e-sign (the account kept)", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [ES(K), EK(kemP)], { supersedes: bP, account })), expect: "bad_form" },
+    { name: "reuse: the same renewal keeping K as channel-sign", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(K), EK(kemP)], { supersedes: bP, account })), expect: "ok" },
     { name: "reuse: another live binding's key, brought in by renewing a third", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C8)], { supersedes: b1 })), expect: "bad_form" },
   );
   restore();
@@ -611,6 +617,8 @@ export async function build() {
     { name: "a record's window ending with its binding's", bytes: brec(b1, C, { not_after_ms: NOW + 7 * DAY }), expect: "ok" },
     { name: "a record's window starting before its binding's at_ms", bytes: brec(b1, C, { not_before_ms: NOW - DAY - 1 }), expect: "grant_expired" },
     { name: "now past the binding's window, the record's inside it", bytes: brec(b4, C4, { at_ms: NOW - 2 * DAY, not_before_ms: NOW - 2 * DAY, not_after_ms: NOW - DAY }), expect: "grant_expired" },
+    { name: "now 1 ms before the record's not_before_ms, inside the binding's window", bytes: brec(b1, C, { not_before_ms: NOW + 1, not_after_ms: NOW + 3_600_000 }), expect: "grant_expired" },
+    { name: "now at the record's not_before_ms", bytes: brec(b1, C, { not_before_ms: NOW, not_after_ms: NOW + 3_600_000 }), expect: "ok" },
     { name: "now past the record's window, inside the binding's", bytes: brec(b1, C, { not_before_ms: NOW - 7_200_000, not_after_ms: NOW - 3_600_000 }), expect: "grant_expired" },
     { name: "now at the record's not_after_ms", bytes: brec(b1, C, { not_after_ms: NOW }), expect: "grant_expired" },
     { name: "a record with an unknown suite", bytes: brec(b1, C, { suite: "aes" }), expect: "bad_form" },

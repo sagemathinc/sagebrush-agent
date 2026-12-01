@@ -122,7 +122,7 @@ def narrows_only(prev, nxt) -> bool:
     pa = {a["agent"]: a for a in prev["agents"]}
     for a in nxt["agents"]:
         p = pa.get(a["agent"])
-        if p is None or a["client"] != p["client"] or (a.get("root") and not p.get("root")) or not sub(a["tags"], p["tags"]) or not sub(a["broker"], p["broker"]):
+        if p is None or a["client"] != p["client"] or a.get("model") != p.get("model") or (a.get("root") and not p.get("root")) or not sub(a["tags"], p["tags"]) or not sub(a["broker"], p["broker"]):
             return False
         if a["spend_cap_cents"] > p["spend_cap_cents"] or canon_text(a.get("config")) != canon_text(p.get("config")):
             return False

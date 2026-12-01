@@ -140,6 +140,7 @@ test("narrowsOnly: each widening dimension counts; pure narrowing doesn't", asyn
   assert.equal(narrowsOnly(null, p), false);
   for (const next of [
     { ...p, agents: [{ ...a, root: true }] }, { ...p, agents: [{ ...a, client: "codex" }] }, { ...p, agents: [{ ...a, spend_cap_cents: 1 }] },
+    { ...p, agents: [{ ...a, model: "ollama/qwen2.5:7b" }] },
     { ...p, agents: [{ ...a, workspace: [{ path: "/Other", access: "read" }] }] }, { ...p, agents: [a, { ...a, agent: newId() }] },
     { ...p, tags: [...p.tags, { tag: newId(), name: "x" }] }, { ...p, not_after_ms: null }, { ...p, not_before_ms: p.not_before_ms - 1 },
     { ...p, offline: { revocation_check_s: 901, horizon_s: 3600 } }, { ...p, offline: { revocation_check_s: 900, horizon_s: 3601 } },

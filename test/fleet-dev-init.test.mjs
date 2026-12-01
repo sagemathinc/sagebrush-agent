@@ -10,7 +10,7 @@ import { mkdtempSync, readFileSync, statSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { b64, canonText, enc, FleetError, hostFingerprint, isId, keyFromSeed, newId, replayChain, unb64, verifyGrant, verifyHostCert, deviceKey } from "../lib/fleet/index.mjs";
+import { b64, canonText, enc, FleetError, seal, signedBytes, hostFingerprint, isId, keyFromSeed, newId, replayChain, unb64, verifyGrant, verifyHostCert, deviceKey } from "../lib/fleet/index.mjs";
 import { DEV_AUD, devAddDevice, devClientOnly, devComplete, devInit, main, verifyBundle } from "../lib/fleet/dev-init.mjs";
 import { verifyCertFor } from "../lib/fleet/host/identity.mjs";
 
@@ -237,15 +237,15 @@ test("the CLI: dev-init --host-keys, --client-only, dev-add-device and --complet
   assert.equal(c.status, 0, c.stderr);
   const laptopCfg = join(home, ".config", "sagebrush", "client.json");
   if (posix) { assert.equal(mode(laptopCfg), 0o600); assert.equal(mode(join(laptopCfg, "..")), 0o700); }
-  const a = run(["dev-add-device", "--out", project, "--client-config", projectCfg, "--device", c.stdout.trim()]);
+  const a = run(["dev-add-device", "--out", project, "--client-config", projectCfg, `--device=${c.stdout.trim()}`]);
   assert.equal(a.status, 0, a.stderr);
   assert.equal(json(join(project, "bundle.json")).entries.length, 2);
-  const d = run(["dev-init", "--client-only", "--complete", a.stdout.trim()]);
+  const d = run(["dev-init", "--client-only", `--complete=${a.stdout.trim()}`]);
   assert.equal(d.status, 0, d.stderr);
   assert.equal(json(laptopCfg).chain_seq, 1);
   for (const out of [r, c, a, d]) for (const s of [json(projectCfg).device.seed, json(laptopCfg).device.seed]) assert.ok(!out.stdout.includes(s) && !out.stderr.includes(s));
   // the keys apart, as flags, are the same input; both at once is a usage error
-  const k = run(["dev-init", "--out", tmp(), "--host-id", h.out.host, "--host-sign-key", h.out.sign_key, "--host-enc-key", h.out.enc_key, "--agent", "w", "--client", "opencode"]);
+  const k = run(["dev-init", "--out", tmp(), `--host-id=${h.out.host}`, `--host-sign-key=${h.out.sign_key}`, `--host-enc-key=${h.out.enc_key}`, "--agent", "w", "--client", "opencode"]);
   assert.equal(k.status, 0, k.stderr);
   assert.equal(run(["dev-init", "--out", tmp(), "--host-keys", keysFile, "--host-id", h.out.host, "--agent", "w", "--client", "claude"]).status, 2);
   assert.equal(run(["dev-init", "--out", tmp()]).status, 2);
@@ -253,6 +253,105 @@ test("the CLI: dev-init --host-keys, --client-only, dev-add-device and --complet
   assert.match(help, /DEV \/ M0 TOOLING ONLY/);
   assert.match(help, /pairs through the service/);
   assert.match(execFileSync(process.execPath, [BIN, "fleet", "dev-add-device", "--help"], { encoding: "utf8" }), /no private key ever leaves its machine/);
+});
+
+test("dev-init --aud https://sagebrush.space (production) exits 2, names the reason and writes nothing", async () => {
+  const out = join(tmp(), "fleet"), cfg = join(tmp(), "cfg", "client.json"), h = await hostKeys();
+  const r = spawnSync(process.execPath, [BIN, "fleet", "dev-init", "--out", out, "--host-keys", "-", "--agent", "hello", "--client", "claude",
+    "--aud", "https://sagebrush.space", "--client-config", cfg], { encoding: "utf8", input: JSON.stringify(h.out) });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /dev audience https:\/\/dev\.sagebrush\.space only/);
+  assert.match(r.stderr, /never for the production audience/);
+  assert.throws(() => statSync(out), /ENOENT/);
+  assert.throws(() => statSync(join(cfg, "..")), /ENOENT/);
+});
+
+test("a second dev-init into the same --out with another --client-config is refused; recovery.json and bundle.json byte-unchanged", async () => {
+  const out = tmp(), h = await hostKeys();
+  await init(out, h, { clientConfig: join(tmp(), "a", "client.json") });
+  const before = ["recovery.json", "bundle.json"].map((f) => readFileSync(join(out, f)));
+  const other = join(tmp(), "b", "client.json");
+  assert.equal(await code(init(out, h, { clientConfig: other })), "bad_form");
+  assert.deepEqual(["recovery.json", "bundle.json"].map((f) => readFileSync(join(out, f))), before);
+  assert.throws(() => statSync(other), /ENOENT/, "nothing written");
+  // (either file alone refuses)
+  rmSync(join(out, "bundle.json"));
+  assert.equal(await code(init(out, h, { clientConfig: other })), "bad_form");
+  assert.deepEqual(readFileSync(join(out, "recovery.json")), before[0]);
+});
+
+test("the keys apart: a key beginning with \"-\" passes in the = form (--host-sign-key=<k>, --host-enc-key=<k>)", async () => {
+  let sign;
+  do sign = keyFromSeed(new Uint8Array(randomBytes(32))); while (!b64(sign.raw).startsWith("-"));
+  const encRaw = unb64(generateKeyPairSync("x25519").publicKey.export({ format: "jwk" }).x, 32);
+  encRaw[0] = 0xf8; // (its first base64url character "-": any 32 non-zero bytes are an X25519 public key to a certificate)
+  const host = newId(), out = tmp();
+  assert.ok(b64(sign.raw).startsWith("-") && b64(encRaw).startsWith("-"));
+  const r = spawnSync(process.execPath, [BIN, "fleet", "dev-init", "--out", out, `--host-id=${host}`, `--host-sign-key=${b64(sign.raw)}`, `--host-enc-key=${b64(encRaw)}`,
+    "--agent", "hello", "--client", "claude"], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const c = json(join(out, "bundle.json"));
+  const v = await verifyBundle(c);
+  assert.equal(v.cert.body.sign_key, b64(sign.raw));
+  assert.equal(v.cert.body.enc_key, b64(encRaw));
+});
+
+test("D1: --client-only refuses a bundle naming the production audience, and --complete refuses production fields", async () => {
+  const project = tmp(), h = await hostKeys();
+  await init(project, h);
+  const bundle = json(join(project, "bundle.json"));
+  const path = join(tmp(), "cfg", "client.json");
+  const r = await devClientOnly({ path, bundle: { ...bundle, aud: "https://sagebrush.space" } }).then(() => null, (e) => e);
+  assert.equal(r?.code, "bad_form");
+  assert.match(r.message, /dev audience/);
+  assert.throws(() => statSync(path), /ENOENT/, "nothing written");
+  const { line } = await devClientOnly({ path, bundle });
+  const { completion } = await devAddDevice({ out: project, line });
+  const before = readFileSync(path);
+  assert.throws(() => devComplete({ path, completion: { ...completion, aud: "https://sagebrush.space" } }), (e) => e.code === "bad_form" && /dev audience/.test(e.message));
+  assert.deepEqual(readFileSync(path), before);
+});
+
+test("T2: dev-add-device refuses a line whose signature doesn't hold (bad_signature), bundle.json byte-unchanged", async () => {
+  const project = tmp(), h = await hostKeys();
+  await init(project, h);
+  const { line } = await devClientOnly({ path: join(tmp(), "c.json"), bundle: json(join(project, "bundle.json")) });
+  const before = readFileSync(join(project, "bundle.json"));
+  const req = JSON.parse(line);
+  const other = keyFromSeed(new Uint8Array(randomBytes(32)));
+  // the device's key swapped after sig2 (the first device signs the swapped body; sig2 was over the original)
+  const swapped = { v: 1, dev_add: { ...req.dev_add, body: { ...req.dev_add.body, device: { ...req.dev_add.body.device, key: b64(other.raw) } } } };
+  // sig2 replaced by another key's signature over the same bytes
+  const forged = { v: 1, dev_add: { ...req.dev_add, sig2: b64(other.sign(signedBytes("sb.device-chain.v1", req.dev_add.signer, req.dev_add.body))) } };
+  for (const [name, x] of [["key swapped", swapped], ["another key's sig2", forged]]) {
+    assert.equal(await code(devAddDevice({ out: project, line: canonText(x) })), "bad_signature", name);
+    assert.deepEqual(readFileSync(join(project, "bundle.json")), before, name);
+  }
+  // (the honest line, as the control)
+  await devAddDevice({ out: project, line });
+  if (posix) assert.equal(mode(join(project, "bundle.json")), 0o644, "bundle.json: not group- or world-writable");
+});
+
+test("--client-only with --signer naming a removed device is refused", async () => {
+  const project = tmp(), h = await hostKeys();
+  await init(project, h);
+  const { line, device: second } = await devClientOnly({ path: join(tmp(), "c.json"), bundle: json(join(project, "bundle.json")) });
+  await devAddDevice({ out: project, line });
+  // the first device removes the second (the core's own seal, as the fixtures make a remove)
+  const b = json(join(project, "bundle.json"));
+  const chain = await chainOf(b);
+  const me = json(join(project, "client.json")).device;
+  const K = keyFromSeed(unb64(me.seed, 32));
+  const now = Date.now();
+  const rm = seal("sb.device-chain.v1", { kind: "device", id: me.id, alg: "ed25519", key: K.key },
+    { fleet: b.fleet, aud: b.aud, seq: chain.seq + 1, prev: chain.head, at_ms: now, auth_time_ms: now, op: "remove", remove: second, regrants: [] }, K);
+  const grown = { ...b, entries: [...b.entries, new TextDecoder().decode(rm)] };
+  assert.equal((await chainOf(grown)).devices.get(second).removed, 2);
+  const path = join(tmp(), "c2.json");
+  const r = await devClientOnly({ path, bundle: grown, signer: second }).then(() => null, (e) => e);
+  assert.equal(r?.code, "bad_form");
+  assert.match(r.message, /live native device/);
+  assert.throws(() => statSync(path), /ENOENT/);
 });
 
 test("main: an unknown fleet command is a usage error", async () => {

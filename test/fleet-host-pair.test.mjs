@@ -489,3 +489,107 @@ test("d3r4: a crash after the identity's commit, before the intent's removal: th
   assert.equal(h.intentBytes(), null, "the intent removed");
   assert.deepEqual((await h.run([])).line, { v: 1, refused: "in_progress" }, "then already paired");
 });
+
+// ---- SEC A and B at 3da46299: every removal under the lock, of this attempt only; the chain bounded as a whole
+
+/** An attempt left on disk with its pairing id (the run killed as its code was shown). */
+async function leftAttempt(h) {
+  const tty = { write: (s) => { if (/Pairing code/.test(s)) throw new Error("killed"); }, ask: async () => null, close: () => {} };
+  await h.run(undefined, { tty });
+  const x = h.intent();
+  assert.ok(x?.pairing);
+  return x;
+}
+
+test("d3r5: each of the five cleanup paths with the lock lost: outcome_unknown, the intent NOT removed", async () => {
+  const lost = { lock: async () => ({ release() {}, held: () => false }) };
+  // (a lock lost only once the run is under way: held for the intent's first write and pairing id, then gone)
+  const lostLater = (h, when) => { let held = true; when(() => { held = false; }); return async () => ({ release() {}, held: () => held }); };
+  const cases = {
+    "past the resume horizon": async (h) => { await leftAttempt(h); h.clock.t += RESUME_HORIZON_MS + 1; return h.run([], lost); },
+    "a backwards clock": async (h) => { await leftAttempt(h); h.clock.t -= 1; return h.run([], lost); },
+    "the keys changed": async (h) => {
+      const x = await leftAttempt(h);
+      writeFileSync(join(h.p.identity, PAIRING), JSON.stringify({ ...x, host_fp: b64(new Uint8Array(32)) }) + "\n", { mode: 0o600 });
+      return h.run([], lost);
+    },
+    "an expired re-POST": async (h) => {
+      const x = await leftAttempt(h);
+      h.svc.byHost.get(x.host).expired = true;
+      let drop;
+      const lock = lostLater(h, (f) => { drop = f; });
+      const pair = h.svc.pair;
+      h.svc.pair = async (...a) => { const r = await pair(...a); drop(); return r; };
+      return h.run([], { lock });
+    },
+    "an expired poll": async (h) => {
+      let drop;
+      const lock = lostLater(h, (f) => { drop = f; });
+      return h.run(undefined, { lock, onSleep: async () => { h.svc.only().expired = true; drop(); } });
+    },
+    "not_found from the poll": async (h) => {
+      let drop;
+      const lock = lostLater(h, (f) => { drop = f; });
+      return h.run(undefined, { lock, onSleep: async () => { h.svc.byHost.clear(); drop(); } });
+    },
+  };
+  for (const [what, go] of Object.entries(cases)) {
+    const h = setup();
+    const r = await go(h);
+    assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, what);
+    assert.ok(h.intentBytes(), `${what}: the intent kept`);
+    assert.equal(h.writes.length, 0, `${what}: nothing of the identity written`);
+  }
+});
+
+test("d3r5: a cleanup never removes another attempt's intent (a new owner's, written since): not_granted, that intent untouched", async () => {
+  const h = setup();
+  const x = await leftAttempt(h);
+  // (the intent replaced since this run read it: the removal reads it again first, and never reaches the unlink)
+  const other = JSON.stringify({ ...x, host: newId() }) + "\n";
+  const fsx = { ...fs, unlinkSync: () => { throw new Error("unreached"); } };
+  const { removeIntent } = await import("../lib/fleet/host/pair.mjs");
+  writeFileSync(join(h.p.identity, PAIRING), other, { mode: 0o600 });
+  assert.throws(() => removeIntent(h.p.identity, x, { owned: () => {}, uid: UID, fsx }), (e) => e.code === "not_granted");
+  assert.equal(h.intentBytes().toString(), other, "the other attempt's intent untouched");
+  assert.throws(() => removeIntent(h.p.identity, x, { uid: UID }), (e) => e.code === "outcome_unknown", "no ownership given: refused");
+  assert.throws(() => removeIntent(h.p.identity, JSON.parse(other), { owned: () => { refuse("outcome_unknown"); }, uid: UID }), (e) => e.code === "outcome_unknown");
+  assert.equal(h.intentBytes().toString(), other, "still untouched");
+  removeIntent(h.p.identity, JSON.parse(other), { owned: () => {}, uid: UID });
+  assert.equal(h.intentBytes(), null, "its own attempt removes it");
+});
+
+test("d3r5: the chain's genesis is checked on the FIRST page: a wrong anchor reads one page only, nothing written", async () => {
+  const h = setup({ pageSize: 1 });
+  const wrong = "aaaa-aaaa-aaaa-aaaa-aaaa";
+  const r = await h.run(["--fleet", wrong, "--service", AUD], { onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, refused: "not_granted" });
+  assert.equal(h.svc.log.filter((x) => x === "chain").length, 1, "one page read");
+  assert.equal(h.writes.length, 0);
+});
+
+test("d3r5: the chain's budget, as a whole: entries (the service's head included) and bytes, each exact passes and one over refuses limit; many small pages count the same", async () => {
+  const n = ENTRIES.length;
+  // the bytes of the chain as pages of one entry each, measured on a run with no budget
+  const probe = setup({ pageSize: 1 });
+  let total = 0;
+  const page = probe.svc.chainPage;
+  probe.svc.chainPage = async (...a) => { const r = await page(...a); total += r.bytes.length; return r; };
+  assert.deepEqual((await probe.run(undefined, { onSleep: approveSoon(probe) })).line, { v: 1, paired: true });
+  assert.ok(total > 0 && probe.svc.log.filter((x) => x === "chain").length === n, "one page per entry");
+  const cases = [[{ entries: n, bytes: total }, { v: 1, paired: true }], [{ entries: n - 1, bytes: total }, { v: 1, refused: "limit" }],
+    [{ entries: n, bytes: total - 1 }, { v: 1, refused: "limit" }]];
+  for (const [chainBudget, want] of cases) {
+    const h = setup({ pageSize: 1 });
+    const r = await h.run(undefined, { onSleep: approveSoon(h), chainBudget });
+    assert.deepEqual(r.line, want, JSON.stringify(chainBudget));
+    if (want.refused) assert.equal(h.writes.length, 0);
+  }
+  // a service claiming a head past the budget is refused at its first page, before reading on
+  const h = setup({ pageSize: 1 });
+  const p1 = h.svc.chainPage;
+  h.svc.chainPage = async (o, t, hd) => { const r = await p1(o, t, hd); const v = JSON.parse(Buffer.from(r.bytes).toString("utf8")); return { bytes: canonBytes({ ...v, head: 1_000_000 }) }; };
+  const r = await h.run(undefined, { onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, refused: "limit" });
+  assert.equal(h.svc.log.filter((x) => x === "chain").length, 1);
+});

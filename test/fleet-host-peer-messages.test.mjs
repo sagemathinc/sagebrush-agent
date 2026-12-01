@@ -4,7 +4,7 @@
 // own frames. The delivery ledger's crash recovery and the frame layer's bounds are rows of their own. No process is
 // killed anywhere.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
@@ -13,8 +13,8 @@ import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore } from "../lib/fleet/channel/accept.mjs";
 import { x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { dialPeer, startListener } from "../lib/fleet/host/listener.mjs";
-import { BACKLOG_MAX, CHUNK, DeliveryLedger, PeerGrants, FRAMES_PER_MIN, FRAME_MAX, checkFrame, frameReader, peerMessages, writeFrame } from "../lib/fleet/host/peer-messages.mjs";
-import { BODY_MAX } from "../lib/fleet/host/user-turns.mjs";
+import { BACKLOG_MAX, CHUNK, ENV_MAX, DeliveryLedger, PeerGrants, FRAMES_PER_MIN, FRAME_MAX, checkFrame, frameReader, peerMessages, writeFrame } from "../lib/fleet/host/peer-messages.mjs";
+import { BODY_MAX, INBOX_MAX } from "../lib/fleet/host/user-turns.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 let n = 90;
@@ -71,8 +71,15 @@ async function pair(t, { aGen = 1 } = {}) {
   let chainState = F.chain;
   const syncs = [];
   // (B's revocation check, as the listener's peerLive: a certificate hash in `revoked` fails; `gate.wait`, when set, stalls it)
-  const revoked = new Set(), gate = { wait: null };
-  const peerLive = async (c) => { if (gate.wait) await gate.wait; if (revoked.has(c.hash)) throw new FleetError("host_revoked", "revoked"); };
+  // (`revokedIn`: a chain object -> the certificate hashes it revokes, so a check is against the chain it began with;
+  //  `gate.entered` resolves when a check begins)
+  const revoked = new Set(), revokedIn = new Map(), gate = { wait: null, entered: null, enter: () => {} };
+  const peerLive = async (c) => {
+    const ch = chainState;
+    gate.enter();
+    if (gate.wait) { const w = gate.wait; gate.wait = null; await w; }
+    if (revoked.has(c.hash) || revokedIn.get(ch)?.has(c.hash)) throw new FleetError("host_revoked", "revoked");
+  };
   const PM = peerMessages({ self: { host: B.host, aud: AUD, fleet: F.fleet }, stateDir, chain: () => chainState, peerLive, ownGrant: () => ({ gen: gB.body.gen, body: gB.body }),
     ownGrantBytes: () => gB.bytes, active: (a) => active.has(a), marks: { isDelivered: () => false }, syncChain: () => syncs.push(1), audit: (l) => audits.push(l) });
   const ldir = mkdtempSync(join(tmpdir(), "fleet-peermsg-l-"));
@@ -107,7 +114,7 @@ async function pair(t, { aGen = 1 } = {}) {
   };
   const inbox = (agent = bAgent) => { const d = join(stateDir, "inbox", agent); return existsSync(d) ? readdirSync(d).filter((x) => x.endsWith(".json")).map((x) => JSON.parse(readFileSync(join(d, x), "utf8"))) : []; };
   const cA = await connect(A, gA);
-  return { F, A, B, PM, ...cA, connect, tag, inbox, gA, gB, aAgent, bAgent, bOther, bQuiet, active, audits, stateDir, setChain: (c) => { chainState = c; }, syncs, revoked, gate,
+  return { F, A, B, PM, ...cA, connect, tag, inbox, gA, gB, aAgent, bAgent, bOther, bQuiet, active, audits, stateDir, setChain: (c) => { chainState = c; }, chainNow: () => chainState, syncs, revoked, revokedIn, gate,
     held: () => PM.grants.held(A.host, A.cert.hash) };
 }
 
@@ -290,44 +297,187 @@ test("the frame layer: a grant larger than one Noise message is split and reasse
   assert.ok(Q.audits.some((a) => a.peer_session?.closed === "rate"), "by the rate bound");
 });
 
-test("the delivery ledger finishes what a crash left: a pending entry whose file never landed is written at its seq; one whose file landed, or was refused, or that the turn marks delivered, isn't written again; entries whose message expired are compacted away; a seq another writer holds is skipped", async () => {
+test("a peer revoked by a re-read that lands while its frame's check is under way is refused: the check runs again against the new chain (msg refused host_revoked, nothing written; a grant frame changes nothing)", async (t) => {
+  const P = await pair(t);
+  await P.sendGrant();
+  assert.equal((await P.sendMsg(P.msg({ grant_digest: P.digestOf() }))).status, "delivered");
+  const race = async (send) => {
+    let release;
+    P.gate.wait = new Promise((r) => { release = r; });
+    const entered = new Promise((r) => { P.gate.enter = r; });
+    const out = send();
+    await entered;
+    P.gate.enter = () => {};
+    const next = { ...P.chainNow() };
+    P.revokedIn.set(next, new Set([P.A.cert.hash]));
+    P.setChain(next); // (the re-read: the old chain still passes the check under way, the new one revokes the peer)
+    release();
+    return out;
+  };
+  const r = await race(() => P.sendMsg(P.msg({ grant_digest: P.digestOf() })));
+  assert.deepEqual([r.status, r.reason], ["refused", "host_revoked"]);
+  assert.equal(P.inbox().length, 1, "nothing more written");
+  // (a grant frame in the same race)
+  const before = P.audits.filter((a) => a.peer_session?.refused === "host_revoked" && a.peer_session.op === "grant").length;
+  const chain1 = P.chainNow();
+  P.revokedIn.delete(chain1); P.setChain({ ...chain1 }); // (un-revoked again, for the next race to revoke)
+  await race(async () => writeFrame(P.sa, { v: 1, op: "grant", grant: b64(P.F.grant(P.A, [{ agent: P.aAgent, broker: ["messages"], tags: [P.tag] }], { gen: 2 }).bytes) }));
+  assert.ok(await until(() => P.audits.filter((a) => a.peer_session?.refused === "host_revoked" && a.peer_session.op === "grant").length > before));
+  assert.equal(P.held().gen, 1, "the grant frame changed nothing");
+});
+
+test("bounds follow the worst case, not a typical one: a grant frame up to FRAME_MAX is sent and reassembled; the rate counts frames, not parts; a 40 KiB text of backslashes is refused limit (a receipt, not a closed session); a text within BODY_MAX whose JSON escapes put the stored record over INBOX_MAX is refused limit and nothing is written", async (t) => {
+  // (pure: a grant frame of about 1.17 MB, as a verified grant of 879,571 bytes makes, through the writer and the reader)
+  const big = { v: 1, op: "grant", grant: "A".repeat(1_172_762) };
+  const parts = [];
+  writeFrame({ closed: false, sink: { write: (b) => parts.push(b) }, cipher: { send: { encrypt: (_a, p) => p } } }, big);
+  const r = frameReader();
+  let got = null;
+  for (const p of parts) got = r.push(p) ?? got;
+  assert.deepEqual(got, big);
+  assert.throws(() => frameReader().push(new Uint8Array([1, 1, 2, 3])), (e) => e.code === "bad_form", "a part before the last must be a full CHUNK");
+  // (live)
+  const P = await pair(t);
+  await P.sendGrant();
+  const d = P.digestOf();
+  const bs = await P.sendMsg(P.msg({ grant_digest: d, text: "\\".repeat(40 * 1024) }));
+  assert.deepEqual([bs.status, bs.reason], ["refused", "limit"]);
+  const ctl = await P.sendMsg(P.msg({ grant_digest: d, text: "\u0001".repeat(11_000) }));
+  assert.deepEqual([ctl.status, ctl.reason], ["refused", "limit"]);
+  const worst = await P.sendMsg(P.msg({ grant_digest: d, text: "\u0001".repeat(MESSAGE_TEXT_MAX) }));
+  assert.deepEqual([worst.status, worst.reason], ["refused", "limit"], "the worst-case envelope still gets a receipt");
+  // (near the worst case and still checked on its merits: a 32 KiB control text to an agent not opted in is refused
+  //  not_granted, not limit; an envelope just over ENV_MAX gets refused limit as a receipt)
+  const quiet = await P.sendMsg(P.msg({ to_agent: P.bQuiet, grant_digest: d, text: "\u0001".repeat(MESSAGE_TEXT_MAX) }));
+  assert.deepEqual([quiet.status, quiet.reason], ["refused", "not_granted"]);
+  const overId = newId(), nr = P.got.filter((f) => f.op === "receipt").length;
+  writeFrame(P.sa, { v: 1, op: "msg", id: overId, env: "A".repeat(ENV_MAX + 1) });
+  assert.ok(await until(() => P.got.filter((f) => f.op === "receipt").length > nr));
+  const over = P.got.filter((f) => f.op === "receipt").at(-1);
+  assert.deepEqual([over.id, over.status, over.reason], [overId, "refused", "limit"]);
+  assert.equal(P.sa.closed, false);
+  assert.equal(P.inbox().length, 0, "nothing written");
+  // (the rate: FRAMES_PER_MIN - 1 one-part frames, then one frame of two parts: still open, and answered)
+  const Q = await pair(t);
+  const rcpt = { v: 1, op: "receipt", id: newId(), status: "delivered" };
+  for (let i = 0; i < FRAMES_PER_MIN - 2; i++) { writeFrame(Q.sa, rcpt); if (i % 8 === 7) await new Promise((res) => setTimeout(res, 15)); }
+  const id = newId();
+  writeFrame(Q.sa, { v: 1, op: "msg", id, env: "A".repeat(CHUNK + 100) });
+  assert.ok(await until(() => Q.got.some((f) => f.op === "receipt" && f.id === id)), "the two-part frame is handled");
+  assert.equal(Q.sa.closed, false, "and the session is open");
+});
+
+test("a resend of an id whose earlier attempt failed after its pending record is finished, not refused as a replay: delivered, one inbox copy", async (t) => {
+  const P = await pair(t);
+  await P.sendGrant();
+  const L = P.PM.ledger, deliver = L.deliver.bind(L);
+  // (the first attempt: pending recorded, then a failure, e.g. appending `done`)
+  L.deliver = (x) => { L.deliver = deliver; L.entries.set(`${x.from_host}/${x.id}`, { state: "pending", ...x, seq: Date.now() }); throw new Error("the done record failed"); };
+  const m = P.msg({ grant_digest: P.digestOf() });
+  const r1 = await P.sendMsg(m);
+  assert.deepEqual([r1.status, r1.reason], ["retry", "outcome_unknown"]);
+  const r2 = await P.sendMsg(m);
+  assert.equal(r2.status, "delivered");
+  assert.equal(P.inbox().length, 1);
+});
+
+test("the delivery ledger finishes what a crash left, at most one copy and never none: a file that never landed is written; one that landed or was refused isn't written again; a seq another writer took, an unreadable file there, or a seq marked delivered with no file (another message's acknowledgment proves nothing) costs the next seq; a collision retry already written at its recorded seq isn't written again; expired entries are dropped; half-written temporaries are removed", async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "fleet-ledger-"));
   const pdir = join(stateDir, "peer");
-  mkdirSync(pdir, { recursive: true });
+  mkdirSync(join(pdir, "tmp"), { recursive: true });
+  writeFileSync(join(pdir, "tmp", "half.json"), "{\"seq\":");
   const host = newId(), agent = newId();
   const m = (body) => ({ at: "2026-12-01T00:00:00.000Z", thread: "peer:x:y", body, from: { kind: "agent", name: "a@b" } });
   const now = Date.now();
   const delivered = new Set();
-  const lines = [
-    { k: "pending", from_host: host, id: newId(), agent, seq: 1001, not_after_ms: now + 60_000, m: m("never landed") },
-    { k: "pending", from_host: host, id: newId(), agent, seq: 1002, not_after_ms: now + 60_000, m: m("landed") },
-    { k: "pending", from_host: host, id: newId(), agent, seq: 1003, not_after_ms: now + 60_000, m: m("refused") },
-    { k: "pending", from_host: host, id: newId(), agent, seq: 1004, not_after_ms: now + 60_000, m: m("acked") },
-    { k: "pending", from_host: host, id: newId(), agent, seq: 1005, not_after_ms: now - 1, m: m("expired") },
-    { k: "pending", from_host: host, id: newId(), agent, seq: 1006, not_after_ms: now + 60_000, m: m("taken seq") },
-  ];
+  const P = (seq, body, extra = {}) => ({ k: "pending", from_host: host, id: newId(), agent, seq, not_after_ms: now + 60_000, m: m(body), ...extra });
+  const A = P(1100, "never landed"), B = P(1200, "landed"), C = P(1300, "refused"), D = P(1400, "seq acked by another"), E = P(1500, "expired", { not_after_ms: now - 1 });
+  const F = P(1600, "taken seq"), G = P(1700, "unreadable there"), H = P(1800, "collision retry");
+  const H2 = { ...H, seq: 1801 }; // (the retry's seq, recorded before its write)
   const inbox = join(stateDir, "inbox", agent);
   mkdirSync(join(inbox, "refused"), { recursive: true });
-  writeFileSync(join(inbox, "1002.json"), JSON.stringify({ seq: 1002, ...m("landed") }));
-  writeFileSync(join(inbox, "refused", "1003.json"), JSON.stringify({ seq: 1003, ...m("refused") }));
-  delivered.add(1004);
-  writeFileSync(join(inbox, "1006.json"), JSON.stringify({ seq: 1006, ...m("another writer's message") }));
-  writeFileSync(join(pdir, "delivered.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n{\"torn");
+  const put = (seq, body, dir = inbox) => writeFileSync(join(dir, `${seq}.json`), JSON.stringify({ seq, ...m(body) }));
+  put(1200, "landed");
+  put(1300, "refused", join(inbox, "refused"));
+  delivered.add(1400); // (another message took 1400 and was acknowledged before the restart)
+  put(1600, "another writer's message");
+  writeFileSync(join(inbox, "1700.json"), "");
+  put(1800, "another writer at 1800"); put(1801, "collision retry");
+  writeFileSync(join(pdir, "delivered.jsonl"), [A, B, C, D, E, F, G, H, H2].map((l) => JSON.stringify(l)).join("\n") + "\n{\"torn");
   const L = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: (_a, s) => delivered.has(s) }, now: () => now });
-  assert.equal(JSON.parse(readFileSync(join(inbox, "1001.json"), "utf8")).body, "never landed", "written at its own seq");
-  assert.equal(JSON.parse(readFileSync(join(inbox, "1006.json"), "utf8")).body, "another writer's message", "another writer's file is never overwritten");
-  assert.equal(JSON.parse(readFileSync(join(inbox, "1007.json"), "utf8")).body, "taken seq", "the crashed message lands at the next free seq");
-  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).sort().join(), "1001.json,1002.json,1006.json,1007.json", "nothing else written (1003 refused, 1004 acked, 1005 expired)");
-  assert.equal(L.state(host, lines[0].id), "done");
-  assert.equal(L.state(host, lines[4].id), null, "the expired entry is gone");
+  const body = (seq) => JSON.parse(readFileSync(join(inbox, `${seq}.json`), "utf8")).body;
+  assert.equal(body(1100), "never landed", "written at its own seq");
+  assert.equal(body(1401), "seq acked by another", "not lost: at the next seq");
+  assert.equal(body(1600), "another writer's message", "another writer's file is never overwritten");
+  assert.equal(body(1601), "taken seq");
+  assert.equal(readFileSync(join(inbox, "1700.json"), "utf8"), "", "an unreadable file is never overwritten");
+  assert.equal(body(1701), "unreadable there");
+  assert.equal(body(1801), "collision retry");
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).sort().join(), "1100.json,1200.json,1401.json,1600.json,1601.json,1700.json,1701.json,1800.json,1801.json",
+    "nothing else written (1200 landed, 1300 refused, 1500 expired, 1801 not written again at 1802)");
+  for (const e of [A, B, C, D, F, G, H]) assert.equal(L.state(host, e.id), "done");
+  assert.equal(L.state(host, E.id), null, "the expired entry is gone");
+  assert.deepEqual(readdirSync(join(pdir, "tmp")), [], "temporaries removed");
   // (a seq another writer holds is skipped, never overwritten)
   writeFileSync(join(inbox, `${now}.json`), "{}");
   const seq = L.deliver({ from_host: host, id: newId(), agent, not_after_ms: now + 60_000, m: m("next") });
   assert.equal(seq, now + 1);
   assert.equal(readFileSync(join(inbox, `${now}.json`), "utf8"), "{}");
   // (reopened: the same state, nothing written twice)
-  const L2 = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now });
-  assert.equal(L2.state(host, lines[0].id), "done");
-  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 6);
+  const L2 = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: (_a, s) => delivered.has(s) }, now: () => now });
+  assert.equal(L2.state(host, A.id), "done");
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 11);
+  // (a record over INBOX_MAX once escaped is refused, before anything is recorded)
+  assert.throws(() => L2.deliver({ from_host: host, id: newId(), agent, not_after_ms: now + 60_000, m: m("\u0001".repeat(11_000)) }), (e) => e.code === "limit");
+  rmSync(stateDir, { recursive: true, force: true });
+});
+
+/** fs, except as `hook` says: hook(op, args) runs before each call and may throw or act. */
+const hookedFs = (hook) => new Proxy(fs, { get: (o, k) => (typeof o[k] === "function" ? (...a) => { hook(k, a); return o[k](...a); } : o[k]) });
+
+test("the ledger's live writes keep its promises: a retry seq after a collision is recorded before its write (a crash before done, then the colliding file gone, writes no second copy); a writer racing between the check and the write is never overwritten; a resend of an id whose done record failed is finished at its seq, one copy; a record a few bytes under INBOX_MAX at seq 0 but over it at a real seq is refused", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "fleet-ledger-live-"));
+  const pdir = join(stateDir, "peer");
+  const host = newId(), agent = newId(), inbox = join(stateDir, "inbox", agent);
+  const now = 5_000_000;
+  const m = (body, at = "2026-12-01T00:00:00.000Z") => ({ at, thread: "peer:x:y", body, from: { kind: "agent", name: "a@b" } });
+  const files = () => readdirSync(inbox).filter((x) => x.endsWith(".json")).sort();
+  let failDone = 0, race = null;
+  const fsx = hookedFs((k, a) => {
+    if (k === "writeSync" && failDone > 0 && String(a[1]).includes('"k":"done"')) { failDone--; throw new Error("the done record failed"); }
+    if (k === "linkSync" && race) { const r = race; race = null; r(a[1]); }
+  });
+  mkdirSync(inbox, { recursive: true });
+  // (a collision at `now`, the retry at now + 1 written, done failing: then the colliding file goes, with no turn mark)
+  writeFileSync(join(inbox, `${now}.json`), JSON.stringify({ seq: now, ...m("someone else") }));
+  const L = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now, fsx });
+  failDone = 1;
+  const id1 = newId();
+  assert.throws(() => L.deliver({ from_host: host, id: id1, agent, not_after_ms: now + 60_000, m: m("after a collision") }), /done record failed/);
+  rmSync(join(inbox, `${now}.json`));
+  const L2 = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now, fsx });
+  assert.equal(L2.state(host, id1), "done");
+  assert.deepEqual(files(), [`${now + 1}.json`], "one copy, at the recorded seq");
+  // (a writer racing in between the check and the write)
+  race = (target) => writeFileSync(target, JSON.stringify({ seq: 0, ...m("the racing writer") }));
+  const id2 = newId();
+  const seq2 = L2.deliver({ from_host: host, id: id2, agent, not_after_ms: now + 60_000, m: m("raced") });
+  assert.equal(JSON.parse(readFileSync(join(inbox, `${now}.json`), "utf8")).body, "the racing writer", "never overwritten");
+  assert.equal(JSON.parse(readFileSync(join(inbox, `${seq2}.json`), "utf8")).body, "raced");
+  // (a resend after a failed done record: finished with its own message at its seq)
+  failDone = 1;
+  const id3 = newId();
+  assert.throws(() => L2.deliver({ from_host: host, id: id3, agent, not_after_ms: now + 60_000, m: m("resent", "2026-12-01T00:00:01.000Z") }));
+  const n3 = files().length;
+  const seq3 = L2.deliver({ from_host: host, id: id3, agent, not_after_ms: now + 60_000, m: m("resent", "2026-12-01T00:00:09.000Z") });
+  assert.equal(files().length, n3, "no second copy");
+  assert.equal(L2.state(host, id3), "done");
+  assert.equal(JSON.parse(readFileSync(join(inbox, `${seq3}.json`), "utf8")).at, "2026-12-01T00:00:01.000Z", "the first attempt's message");
+  // (a record within a few bytes of INBOX_MAX at seq 0: over it at any real seq, so refused)
+  const base = Buffer.byteLength(JSON.stringify({ seq: 0, ...m("") }));
+  const room = INBOX_MAX - 3 - base, k = Math.floor(room / 6);
+  const edge = m("\u0001".repeat(k) + "a".repeat(room - 6 * k));
+  assert.equal(Buffer.byteLength(JSON.stringify({ seq: 0, ...edge })), INBOX_MAX - 3);
+  assert.throws(() => L2.deliver({ from_host: host, id: newId(), agent, not_after_ms: now + 60_000, m: edge }), (e) => e.code === "limit");
   rmSync(stateDir, { recursive: true, force: true });
 });

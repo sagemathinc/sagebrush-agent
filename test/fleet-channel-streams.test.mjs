@@ -87,8 +87,7 @@ for (const type of ["kernel", "browser"]) test(`a ${type} message of 4 MiB flows
   await w.run(400);
   await done;
   assert.equal(got.length, big.length);
-  assert.deepEqual(got.subarray(0, 1000), big.subarray(0, 1000));
-  assert.equal(got[big.length - 1], big[big.length - 1]);
+  assert.ok(Buffer.from(got.buffer, got.byteOffset, got.byteLength).equals(Buffer.from(big.buffer)), "every byte arrives, in order");
   assert.equal(await code(() => st.send(new Uint8Array(CAPS[type] + 1))), "limit");
 });
 
@@ -380,14 +379,17 @@ test("at most WAITING sends wait per stream, by count alone (zero-byte sends beh
   await w.run();
   const s = await p;
   const big = new Uint8Array(CAPS.kernel);
-  const pending = [];
-  for (let i = 0; i < 3; i++) pending.push(s.send(big).catch((e) => e.code)); // (the queue holds two; the third waits)
-  for (let i = 0; i < WAITING - 1; i++) pending.push(s.send(new Uint8Array(0)).catch((e) => e.code)); // (WAITING wait, far under WAITING_BYTES)
+  const settled = [];
+  const track = (p, i) => p.then(() => settled.push(i), (e) => settled.push(`${i}:${e.code}`));
+  for (let i = 0; i < 3; i++) track(s.send(big), i); // (the queue holds two; the third waits)
+  for (let i = 3; i < WAITING + 2; i++) track(s.send(new Uint8Array(0)), i); // (WAITING wait, far under WAITING_BYTES)
   await w.run();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(settled.filter((x) => typeof x === "string"), [], "no send up to the WAITINGth waiter is refused early");
   const over = await Promise.race([code(() => s.send(new Uint8Array(0))), new Promise((r) => setTimeout(() => r("waits"), 50))]);
   assert.equal(over, "limit", "the WAITING+1th send is refused, not queued");
-  const early = await Promise.race([Promise.all(pending), new Promise((r) => setTimeout(() => r("pending"), 50))]);
-  assert.equal(early, "pending", "the ones waiting still wait");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(settled.filter((x) => x !== 0 && x !== 1), [], "the WAITING waiters still wait (only the two queued sends may settle)");
 });
 
 test("resume after a large backlog: the replay is paced under the link's queue and arrives whole", async () => {

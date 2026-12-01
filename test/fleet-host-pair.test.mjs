@@ -100,11 +100,12 @@ function setup(o = {}) {
   const writes = [];
   const run = (argv = ["--fleet", FP, "--service", AUD], extra = {}) => pairCommand(argv, {
     uid: () => UID, rootUid: UID, paths: p, tty, service: svc, now: () => clock.now(),
-    lock: async () => ({ release() {} }),
+    lock: async () => ({ release() {}, held: () => true }),
     classify: (pp) => classify(pp, { machineId: machine, brokerUid: UID, rootUid: UID }),
     sleep: async (ms) => { clock.t += ms; await (extra.onSleep ?? (() => {}))(); },
     ...extra,
-    pairWrite: extra.pairWrite ?? (async (...a) => { writes.push(1); return (await import("../lib/fleet/host/identity.mjs")).pairWrite(...a); }),
+    // (pairCommand's seam is `write`; a test's own `pairWrite` replaces the real one, both counted)
+    write: async (...a) => { writes.push(1); return (extra.pairWrite ?? (await import("../lib/fleet/host/identity.mjs")).pairWrite)(...a); },
   });
   const intent = () => readIntent(p.identity, { uid: UID });
   const intentBytes = () => (existsSync(join(p.identity, PAIRING)) ? readFileSync(join(p.identity, PAIRING)) : null);
@@ -422,4 +423,69 @@ test("d3r3: a resume whose re-POST answers with another pairing than the saved o
   assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
   assert.deepEqual(h.svc.log, ["pair"], "no poll of either pairing");
   assert.deepEqual(h.intent(), x, "the attempt kept");
+});
+
+test("d3r4: the ownership lock lost while polling: outcome_unknown, nothing of the identity written, the attempt kept; the rerun under a held lock pairs", async () => {
+  const h = setup();
+  let held = true;
+  const lock = async () => ({ release() {}, held: () => held });
+  const r = await h.run(undefined, { lock, onSleep: async () => { await approveSoon(h)(); held = false; } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(h.writes.length, 0, "no pairWrite");
+  assert.deepEqual(h.identityFiles(), [PAIRING], "only the intent in the identity directory");
+  const x = h.intent();
+  assert.ok(x?.pairing, "the attempt kept, with its pairing");
+  assert.equal(await h.state(), "FRESH");
+  const again = await h.run([]);
+  assert.deepEqual(again.line, { v: 1, paired: true });
+  assert.equal(await h.state(), "PAIRED");
+  assert.equal(h.intentBytes(), null);
+});
+
+test("d3r4: a lock missing held(), or lost before the first intent: outcome_unknown, nothing sent or written", async () => {
+  for (const lock of [async () => ({ release() {} }), async () => ({ release() {}, held: () => false })]) {
+    const h = setup();
+    const r = await h.run(undefined, { lock });
+    assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+    assert.deepEqual(h.svc.log, []);
+    assert.equal(h.intentBytes(), null);
+  }
+});
+
+test("d3r4: the lock lost during the identity's write: outcome_unknown, the intent kept; the rerun reconciles (paired, the intent removed, nothing sent)", async () => {
+  const h = setup();
+  let held = true;
+  const lock = async () => ({ release() {}, held: () => held });
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  const r = await h.run(undefined, { lock, onSleep: approveSoon(h), pairWrite: async (...a) => { const c = await real(...a); held = false; return c; } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(await h.state(), "PAIRED");
+  assert.ok(h.intent(), "the intent kept");
+  h.svc.log.length = 0;
+  const again = await h.run([]);
+  assert.deepEqual(again.line, { v: 1, paired: true });
+  assert.deepEqual(h.svc.log, [], "nothing sent");
+  assert.equal(h.intentBytes(), null, "the intent removed");
+});
+
+test("d3r4: a crash after the identity's commit, before the intent's removal: the rerun reports paired and removes the intent; an intent of another host id stays in_progress", async () => {
+  const h = setup();
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  const r = await h.run(undefined, { onSleep: approveSoon(h), pairWrite: async (...a) => { await real(...a); throw new Error("crash"); } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(await h.state(), "PAIRED");
+  const x = h.intent();
+  assert.ok(x);
+  // Another attempt's intent (another host id) is not this identity's: still in_progress, kept.
+  const bytes = h.intentBytes();
+  writeFileSync(join(h.p.identity, PAIRING), JSON.stringify({ ...x, host: newId() }) + "\n", { mode: 0o600 });
+  assert.deepEqual((await h.run([])).line, { v: 1, refused: "in_progress" });
+  assert.ok(h.intentBytes(), "kept");
+  writeFileSync(join(h.p.identity, PAIRING), bytes, { mode: 0o600 });
+  h.svc.log.length = 0;
+  const again = await h.run([]);
+  assert.deepEqual(again.line, { v: 1, paired: true });
+  assert.deepEqual(h.svc.log, [], "nothing sent");
+  assert.equal(h.intentBytes(), null, "the intent removed");
+  assert.deepEqual((await h.run([])).line, { v: 1, refused: "in_progress" }, "then already paired");
 });

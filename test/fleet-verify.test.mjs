@@ -150,6 +150,10 @@ test("narrowsOnly: each widening dimension counts; pure narrowing doesn't", asyn
   assert.equal(narrowsOnly(pinned, p), false, "dropping the model");
   assert.equal(narrowsOnly(p, pinned), false, "adding a model");
   assert.equal(narrowsOnly(pinned, pinned), true, "the same model");
+  // the browser right, like any right: adding it widens, removing it narrows
+  const browser = { ...p, agents: [{ ...a, broker: [...a.broker, "browser"] }] };
+  assert.equal(narrowsOnly(p, browser), false, "adding the browser right");
+  assert.equal(narrowsOnly(browser, p), true, "removing the browser right");
   const writeToRead = { ...p, agents: [{ ...a, workspace: [{ path: "/Algebra", access: "read" }], tags: [] }], not_after_ms: p.not_after_ms - 1 };
   assert.equal(narrowsOnly(p, writeToRead), true);
 });

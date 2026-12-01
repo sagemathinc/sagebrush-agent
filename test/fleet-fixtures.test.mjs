@@ -35,6 +35,12 @@ test("the agent's model bound in the fixtures is exactly the schema's", () => {
   assert.equal(F.model_bounds.maxLength, 128);
 });
 
+test("the broker rights in the fixtures are exactly the schema's", () => {
+  const r = JSON.parse(readFileSync(new URL("../schema/fleet/fleet.schema.json", import.meta.url), "utf8")).$defs.right;
+  assert.deepEqual(r.enum, F.broker_rights);
+  assert.ok(F.broker_rights.includes("browser"));
+});
+
 test("every case, through the core with Node's backend", async () => {
   const { bad, n } = await checkFixtures(core, F);
   assert.deepEqual(bad, []);

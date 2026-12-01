@@ -237,6 +237,10 @@ class Verifiers(unittest.TestCase):
         later["agents"][0]["model"] = "ollama/qwen2.5:7b"
         self.assertFalse(narrows_only(g, later), "a model the earlier grant didn't name is no narrowing")
         self.assertFalse(narrows_only(later, g), "nor is dropping it")
+        later = copy.deepcopy(g)
+        later["agents"][0]["broker"] = [*g["agents"][0]["broker"], "browser"]
+        self.assertFalse(narrows_only(g, later), "adding the browser right widens")
+        self.assertTrue(narrows_only(later, g), "removing it narrows")
 
 
 class Schema(unittest.TestCase):

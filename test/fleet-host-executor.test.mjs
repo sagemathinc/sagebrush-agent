@@ -161,6 +161,12 @@ test("first grant: intent before any effect; steps in order; registry running; a
   assert.ok(store.registry.tag(T));
   assert.deepEqual(store.grants.pending(), { phase: "applied", gen: 1, remaining: [] });
   assert.ok(fx.audits.some((a) => a.kind === "agent.start" && a.phase === "succeeded" && !("reason" in a)));
+  // The application's terminal (grant intake review finding 1): one grant.apply success, after applied(N) is durable;
+  // the audit adapter adds the grant's hash, which the intake's recovery binds a stored pair to.
+  assert.deepEqual(fx.audits.filter((a) => a.kind === "grant.apply"), [{ kind: "grant.apply", gen: 1, phase: "succeeded" }]);
+  // A byte-identical re-apply writes no second one.
+  await sup.submit({ kind: "grant", bytes: grant(1, [entry(A, { tags: [T] }), entry(B)]) });
+  assert.equal(fx.audits.filter((a) => a.kind === "grant.apply").length, 1);
   await close();
 });
 

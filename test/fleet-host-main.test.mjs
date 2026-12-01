@@ -139,7 +139,7 @@ function harness(o = {}) {
     hostInfo: { ramMb: 8192, cpus: 4 },
     inputs: (x) => {
       ev("inputs"); made.submit = x.submit; made.inputsCtx = x;
-      const stop = o.inputsDrainMs ? () => { ev("inputsStop"); return new Promise((r) => setTimeout(() => { ev("inputsDrained"); r(); }, o.inputsDrainMs)); } : () => ev("inputsStop");
+      const stop = o.inputsStop ? () => o.inputsStop(ev, made) : o.inputsDrainMs ? () => { ev("inputsStop"); return new Promise((r) => setTimeout(() => { ev("inputsDrained"); r(); }, o.inputsDrainMs)); } : () => ev("inputsStop");
       if (o.inputsExtra) Object.assign(stop, o.inputsExtra(ev));
       return stop;
     },
@@ -1156,7 +1156,7 @@ test("slice B's wiring: the inputs get the daemon's context; an adoption that ad
   await run;
 });
 
-test("A-H2: SIGTERM awaits the inputs' drain before the executor and the audit stream close", async () => {
+test("A-H2: SIGTERM stops the inputs, closes the executor, then awaits the inputs' drain, all before the audit stream closes", async () => {
   const { id } = await paired();
   const h = harness({ id, adapters: Object.fromEntries(BROKER_SIDE.map((k) => [k, () => {}])), openAudit: fakeAudit, inputsDrainMs: 30 });
   const run = hostRun(h.d);
@@ -1164,7 +1164,31 @@ test("A-H2: SIGTERM awaits the inputs' drain before the executor and the audit s
   h.term();
   assert.equal((await run).code, 0);
   const i = (x) => h.log.indexOf(x);
-  assert.ok(i("inputsStop") < i("inputsDrained") && i("inputsDrained") < i("close") && i("close") < i("auditClose"), JSON.stringify(h.log.slice(-8)));
+  assert.ok(i("inputsStop") < i("close") && i("close") < i("inputsDrained") && i("inputsDrained") < i("auditClose"), JSON.stringify(h.log.slice(-8)));
+});
+
+test("A-H2 r2: SIGTERM while an input's submit waits behind an op that can't finish (an unproven stop): the executor's close refuses the queued submit, the drain settles, the daemon exits", async () => {
+  const { id } = await paired();
+  let refuseQueued = null;
+  const h = harness({ id, adapters: Object.fromEntries(BROKER_SIDE.map((k) => [k, () => {}])), openAudit: fakeAudit,
+    // (the executor: a submit queued forever, until close() refuses it in_progress, as Supervisor.close does)
+    supervisor: (_x, ev) => ({
+      submit: (op) => { ev("submit", op.kind); return new Promise((_r, reject) => { refuseQueued = () => reject(Object.assign(new Error("closing"), { code: "in_progress" })); }); },
+      close: async () => { ev("close"); refuseQueued?.(); },
+    }),
+    // (the input: a cycle in flight on that submit; its stop resolves once the cycle has settled)
+    inputsStop: (ev, made) => { ev("inputsStop"); return made.inflight.catch(() => {}).then(() => ev("inputsDrained")); },
+  });
+  const run = hostRun(h.d);
+  await until(() => h.lines.some((l) => l.serving));
+  h.made.inflight = h.made.submit({ kind: "grant", bytes: new Uint8Array(1) });
+  await until(() => refuseQueued !== null);
+  h.term();
+  const out = await Promise.race([run, new Promise((r) => setTimeout(() => r("hung"), 2000))]);
+  assert.notEqual(out, "hung", "the daemon exits without the submit being released by hand");
+  assert.equal(out.code, 0);
+  const i = (x) => h.log.indexOf(x);
+  assert.ok(i("inputsStop") < i("close") && i("close") < i("inputsDrained") && i("inputsDrained") < i("auditClose"), JSON.stringify(h.log.slice(-8)));
 });
 
 test("the restore resume through hostRun's wiring: exactly the base keys plus the per-call liveLease and verifyCtx; pairOf is null, so a real request refuses no_receipt and launches nothing", async () => {

@@ -18,6 +18,7 @@ const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Li
 const HOST = newId(), FP = b64(new Uint8Array(32).fill(3));
 const key = keyFromSeed(new Uint8Array(32).fill(9));
 const CERT = b64(new Uint8Array(32).fill(1));
+const FLEET = newId();
 const env = (body) => enc(canonText({ type: "t", body }));
 const hashOf = (bytes) => sha256b64(bytes);
 
@@ -52,8 +53,8 @@ afterEach(async () => { for (const st of OPEN.splice(0)) await st.close().catch(
 
 /** An intake over a real anchored stream, real pair files and a fake executor at `applied`. */
 async function setup(o = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-intake-"));
-  const stream = await openAuditStream({ fleet: newId(), aud: "https://dev.sagebrush.space", host: HOST, cert: CERT, chainSeq: () => 3, signer: key, keyFor: () => key.raw },
+  const root = o.root ?? mkdtempSync(join(tmpdir(), "sb-intake-")); // (o.root: the same host reopened, its stream included)
+  const stream = await openAuditStream({ fleet: FLEET, aud: "https://dev.sagebrush.space", host: HOST, cert: CERT, chainSeq: () => 3, signer: key, keyFor: () => key.raw },
     { dir: join(root, "audit"), trustGenesis: o.anchored ?? true });
   OPEN.push(stream);
   const w = o.world ?? world();
@@ -151,7 +152,7 @@ test("one generation's order: intent, then each pair temp+fsync+rename, ONE dire
   w.add(1, [x, y], [x, y]);
   const ops = [];
   const io = {
-    open: (p, f, m) => { ops.push(p.endsWith("pairs") ? "open dir" : "open temp"); return realIo.open(p, f, m); },
+    open: (p, f, m) => { ops.push(p.endsWith("pairs") ? "open dir" : p.includes("/pairs/") ? "open temp" : `open ${p === s.root ? "root" : "transfers"}`); return realIo.open(p, f, m); },
     write: (fd, b, o, l) => { ops.push("write"); return realIo.write(fd, b, o, l); },
     fsync: (fd) => { ops.push("fsync"); return realIo.fsync(fd); },
     close: (fd) => realIo.close(fd),
@@ -161,7 +162,9 @@ test("one generation's order: intent, then each pair temp+fsync+rename, ONE dire
   const s = await setup({ world: w, io, barrier: async (name) => { if (name === "after_dir_fsync") storedBeforeDirFsync = s.stream.latestPairStore(x); } });
   await s.intake.cycle();
   assert.equal(storedBeforeDirFsync, null, "no pair.store before the directory fsync");
-  assert.deepEqual(ops, ["open temp", "write", "fsync", "rename", "open temp", "write", "fsync", "rename", "open dir", "fsync"]);
+  // (the new directories' entries first: transfers/ in the store root, pairs/ in transfers/, Codex review finding 3)
+  assert.deepEqual(ops, ["open transfers", "fsync", "open root", "fsync",
+    "open temp", "write", "fsync", "rename", "open temp", "write", "fsync", "rename", "open dir", "fsync"]);
   const ev = (await events(s)).filter((b) => b.op === "grant.intake" || b.op === "pair.store");
   assert.deepEqual(ev.map((b) => `${b.op}:${b.phase}`), ["grant.intake:authorized", "pair.store:succeeded", "pair.store:succeeded", "grant.intake:succeeded"]);
   assert.equal(ev[0].detail.grant_hash, w.grants.get(1).hash);
@@ -609,4 +612,40 @@ test("T3: recovery refuses a pair that differs from L's binding in ONE field: th
     assert.deepEqual(await s2.intake.recover(), [], "a pair whose " + what + " isn't L's: not reconciled");
     assert.equal(await s2.intake.pairOf(y), null, what);
   }
+});
+
+// ---- Codex review at ea6757f3 (findings 1 and 2)
+
+test("finding 1: the executor's grant.apply success (its records as fleet-host-executor's first-grant row shows them), through the audit adapter, closes the intent and names the grant's hash; a reopened stream's appliedGrantHash serves it", async () => {
+  const audits = [];
+  const w = world();
+  w.add(1, [A()]);
+  const s = await setup({ world: w });
+  const h = w.grants.get(1).hash;
+  const adapters = auditAdapters(s.stream, { grantHashAt: (g) => (g === 1 ? h : null) });
+  await adapters.appendIntent({ kind: "grant.apply", gen: 1 });
+  adapters.audit({ kind: "grant.apply", gen: 1, phase: "succeeded" });
+  audits.push(...(await events(s)).filter((b) => b.op === "grant.apply"));
+  assert.deepEqual(audits.map((b) => [b.phase, b.detail?.grant_hash ?? null, Boolean(b.intent)]), [["authorized", null, false], ["succeeded", h, true]]);
+  await s.stream.close();
+  const s2 = await setup({ world: w, root: s.root });
+  assert.equal(s2.stream.appliedGrantHash(1), h);
+  assert.deepEqual(s2.stream.recoveredIntents().filter((x) => x.op === "grant.apply"), [], "the intent closed by its success");
+});
+
+test("finding 2: a restart after the pair.store records are durable but before the intake's terminal: the grant.intake intent is still open (recovered), so the next intake reconciles it", async () => {
+  const w = world();
+  const x = A();
+  w.add(1, [x], [x]);
+  const s = await setup({ world: w, barrier: async (name) => { if (name === "after_pair_store") throw new Error("crash"); } });
+  assert.equal((await s.intake.cycle()).status, "fault");
+  const ev = await events(s);
+  const intent = ev.find((b) => b.op === "grant.intake" && b.phase === "authorized");
+  assert.ok(ev.some((b) => b.op === "pair.store" && b.intent?.seq === intent.seq), "the pair.store names the intent");
+  assert.ok(!ev.some((b) => b.op === "grant.intake" && b.intent?.seq === intent.seq), "no terminal");
+  await s.stream.close();
+  // (the reopened stream is unanchored until an external checkpoint exists; its recovery still reads every record)
+  const s2 = await setup({ world: w, root: s.root });
+  const open = s2.stream.recoveredIntents().filter((r) => r.op === "grant.intake");
+  assert.deepEqual(open.map((r) => [r.gen, r.seq]), [[1, intent.seq]], "still open after the restart");
 });

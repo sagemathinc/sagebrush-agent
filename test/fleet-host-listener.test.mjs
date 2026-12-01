@@ -488,3 +488,96 @@ test("SEC HOLD at 03bc1ef: the transferred fence is read strictly; a fence direc
   chmodSync(fence, 0o700);
   assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "readable, with the transferred fence: refused");
 });
+
+/** A close awaited at most ms: a hang fails by name instead of stalling the run. */
+const closedWithin = (p, what, ms = 5000) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what}: not closed within ${ms} ms`)), ms).unref?.())]);
+
+/** startHostListener with a mutable grant (body and highwater gen), the user-mode hub and effects. */
+async function userHost(t, s, { gen = 3, hostEngine = true, agents: list = [] } = {}) {
+  const { startHostListener, UserAgents, makeHub, userEffects } = await import("../lib/fleet/host/user-mode.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-uh-"));
+  const g = { gen, hostEngine, agents: list };
+  const agents = new UserAgents(join(dir, "run"));
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: g.gen, host_engine: g.hostEngine, agents: g.agents.map((agent) => ({ agent, broker: ["browser"] })) } })),
+    get highwater() { return { gen: g.gen }; } }, registry: { agent: () => ({ state: "running" }) }, deprovision: { record: () => null } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  const hub = makeHub();
+  const L = await startHostListener(x, { s: dir, agents, hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  t.after(async () => { await L.close().catch(() => {}); rmSync(dir, { recursive: true, force: true }); });
+  s.port = L.addresses()[0].port;
+  for (const a of list) agents.set(a, { active: true });
+  const fx = userEffects({ store, agents, procs: null, turns: null, fenceDir: join(dir, "fence"), s: dir, hub });
+  return { dir, g, hub, L, fx, agents };
+}
+
+test("TESTS T1: a grant applied with host_engine false (the effects' sendAck, applied(N)) closes the host-scope session at once (4001), with no direct recheck; an onGrant handler sees it closed", async (t) => {
+  const s = await setup(t);
+  await s.L.close();
+  const u = await userHost(t, s);
+  const h = await browserOpen(s, s.session({ mode: "streams", scope: "host" }));
+  assert.ok(h.ws, "host_engine true: admitted");
+  const sess = [...u.hub.sessions].find((x) => x.scope === "host");
+  const seen = new Promise((resolve) => u.hub.onGrant(() => resolve(sess.closed)));
+  const closed = next(h.ws);
+  u.g.hostEngine = false; // (grant N: host_engine off; the listener's minute loop is far away)
+  await u.fx.sendAck(4, { ack: "applied" });
+  assert.deepEqual(await closedWithin(closed, "the host-scope session"), { closed: 4001 });
+  assert.equal(await closedWithin(seen, "the onGrant handler"), true, "the handler runs after the recheck closed it");
+});
+
+test("TESTS T2: user-mode live()'s host-scope branch keeps the host_gen check: a host-scope record at an old host_gen is refused at admission, and a live one is closed (4001) at the recheck once the grant moves on", async (t) => {
+  const s = await setup(t);
+  await s.L.close();
+  const u = await userHost(t, s, { gen: 4 });
+  assert.deepEqual(await browserOpen(s, s.session({ mode: "streams", scope: "host", host_gen: 3 })), { closed: 1008 }, "host_gen 3 under grant 4: refused");
+  const h = await browserOpen(s, s.session({ mode: "streams", scope: "host", host_gen: 4 }));
+  assert.ok(h.ws, "the grant's gen, host_engine true: admitted");
+  const closed = next(h.ws);
+  u.g.gen = 5; // (grant 5, host_engine still true)
+  await u.L.recheck();
+  assert.deepEqual(await closedWithin(closed, "the host-scope session"), { closed: 4001 });
+});
+
+test("host.json unreadable while listening: host scope fails closed (allowHostScope reads false), agent scope is unaffected", { skip: process.getuid?.() === 0 ? "chmod 000 doesn't stop root" : false }, async (t) => {
+  const { chmodSync, writeFileSync } = await import("node:fs");
+  const s = await setup(t);
+  await s.L.close();
+  const u = await userHost(t, s, { agents: [s.agent] });
+  const hj = join(u.dir, "host.json");
+  writeFileSync(hj, JSON.stringify({ allowHostScope: true }), { mode: 0o600 });
+  const h = await browserOpen(s, s.session({ mode: "streams", scope: "host" }));
+  assert.ok(h.ws, "readable: admitted");
+  const closed = next(h.ws);
+  chmodSync(hj, 0o000);
+  t.after(() => { try { chmodSync(hj, 0o600); } catch { /* (gone) */ } });
+  assert.deepEqual(await browserOpen(s, s.session({ mode: "streams", scope: "host" })), { closed: 1008 }, "unreadable: refused");
+  await u.L.recheck();
+  assert.deepEqual(await closedWithin(closed, "the host-scope session"), { closed: 4001 }, "and the live one closed at the recheck");
+  const a = await browserOpen(s, s.session());
+  assert.ok(a.ws, "agent scope doesn't read the switch");
+  a.ws.close();
+});
+
+test("the sweep at the listener's start: a slot left by an agent retired while the listener was down is cleared before anything is admitted", async (t) => {
+  const { lockDir: lk } = await import("../lib/fleet/host/store.mjs");
+  const { readFileSync, mkdirSync } = await import("node:fs");
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-sweep-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const gone = newId();
+  // (a slot for `gone`, written while no listener runs: the store as a past session left it)
+  const cdir = join(dir, "channels");
+  mkdirSync(cdir, { recursive: true, mode: 0o700 });
+  const lock = await lk(cdir);
+  const st = openChannelStore(cdir, lock);
+  st.commit((x) => { x.agents[gone] = { high: 1, live: null }; x.agents[`${gone}#streams`] = { high: 1, live: null }; x.agents[s.agent] = { high: 1, live: null }; });
+  await lock.release();
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, agents: [{ agent: s.agent, broker: ["browser"] }] } })), highwater: { gen: 3 } },
+    registry: { agent: () => ({ state: "running" }) }, deprovision: { record: () => null } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub: makeHub(), uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  t.after(() => L.close().catch(() => {}));
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(cdir, "browser-channels.json"), "utf8")).agents), [s.agent], "the retired agent's two slots cleared at start; the granted one kept");
+});

@@ -462,6 +462,174 @@ export async function build() {
     { name: "an extra field", bytes: txt(seal("sb.agent-fence-ack.v1", hs, fbody({ reason: "x" }), H)), expect: "bad_form" },
   ];
 
+  // ---- 10. device bindings (device-binding-and-browser-channel-d1.md §2): "bind" and "unbind" device-chain entries
+  // and their chain rules, then browser-session records signed by a bound channel-sign key, through openByBound against
+  // the chain state. The bound chain is the honest chain plus five bindings and an unbind; its variants add a removal of
+  // the browser device (ending its binding) or a renewal (ending the first binding). An X25519 key is any 32 bytes but
+  // zero, so the e2e-kem keys are fixed bytes here.
+  const DAY = 24 * 3600_000;
+  const C = key("bound-channel-native", seed(60)), C2 = key("bound-channel-browser", seed(61)), E2 = key("bound-e2e-sign-browser", seed(62));
+  const C3 = key("bound-channel-native-2", seed(63)), C4 = key("bound-channel-expired", seed(64)), E3 = key("bound-e2e-sign-native", seed(65));
+  const C5 = key("bound-spare", seed(66));
+  const kemB = b64(new Uint8Array(32).fill(12)), kemN = b64(new Uint8Array(32).fill(15));
+  const [b1, b2, b3, b4, b5, b6] = [110, 111, 112, 113, 114, 115].map(id);
+  const account = id(116);
+  Object.assign(ids, { binding_1: b1, binding_2: b2, binding_3: b3, binding_4: b4, binding_5: b5, binding_6: b6, account });
+  const bindRq = (n) => sha256b64(enc(`a binding request ${n}`));
+  const CS = (k) => ({ purpose: "channel-sign", alg: "ed25519", key: b64(k.raw) });
+  const ES = (k) => ({ purpose: "e2e-sign", alg: "ed25519", key: b64(k.raw) });
+  const EK = (raw64) => ({ purpose: "e2e-kem", alg: "x25519", key: raw64 });
+  // (a field given as undefined is left out: an entry or record without it)
+  const DROP = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+  const bindAt = (did, bid, bound, extra = {}) => DROP({ binding: bid, device: did, bound, at_ms: NOW - DAY, not_after_ms: NOW + 7 * DAY, request: bindRq(bid), ...extra });
+  // (the entries, pushed onto the honest chain; each variant restores the honest chain's seq and head, as 5b does)
+  const saved10 = { seq, head, n: entries.length };
+  const restore = () => { entries.length = saved10.n; seq = saved10.seq; head = saved10.head; };
+  const pushNext = (...a) => push(enc(next(...a)));
+  pushNext(N, nId, "bind", bindAt(nId, b1, [CS(C)]));
+  pushNext(B, bId, "bind", bindAt(bId, b2, [CS(C2), ES(E2), EK(kemB)], { account }));
+  pushNext(N2, n2Id, "bind", bindAt(n2Id, b3, [CS(C3)]));
+  pushNext(B, bId, "unbind", { binding: b3 });
+  pushNext(N, nId, "bind", bindAt(nId, b4, [CS(C4)], { at_ms: NOW - 10 * DAY, not_after_ms: NOW - DAY }));
+  pushNext(N, nId, "bind", bindAt(nId, b5, [ES(E3), EK(kemN)], { account }));
+  const boundChain = [...entries];
+  const onBound = (name, by, byId, op, extra, expect, kind) => ({ name, entries: boundChain, append: next(by, byId, op, extra, kind), expect });
+  const bindChain = [
+    { name: "bind: the bound chain replays (five bindings, an unbind)", entries: boundChain, expect: "ok" },
+    onBound("bind: a binding id used before", N, nId, "bind", bindAt(nId, b1, [CS(C5)], { request: bindRq(200) }), "bad_form"),
+    onBound("bind: a request digest bound before (replay)", N, nId, "bind", bindAt(nId, id(117), [CS(C5)], { request: bindRq(b1) }), "replay"),
+    onBound("bind: a live binding's key again, not a renewal", N, nId, "bind", bindAt(nId, id(117), [CS(C)]), "bad_form"),
+    onBound("bind: a channel-sign key bound again for e2e-sign", N, nId, "bind", bindAt(nId, id(117), [ES(C)], { account }), "bad_form"),
+    onBound("bind: another device's bound key, the same purpose", N, nId, "bind", bindAt(nId, id(117), [CS(C2)]), "bad_form"),
+    onBound("bind: an ended binding's key again, not a renewal", N2, n2Id, "bind", bindAt(n2Id, id(117), [CS(C3)]), "bad_form"),
+    onBound("bind: a renewal reusing its key for the same purpose", N, nId, "bind", bindAt(nId, b6, [CS(C)], { supersedes: b1 }), "ok"),
+    onBound("bind: a renewal with a new key", N, nId, "bind", bindAt(nId, b6, [CS(C5)], { supersedes: b1 }), "ok"),
+    onBound("bind: a renewal reusing a key for another purpose", N, nId, "bind", bindAt(nId, b6, [ES(C)], { supersedes: b1, account }), "bad_form"),
+    onBound("bind: a renewal of another device's binding", N, nId, "bind", bindAt(nId, b6, [CS(C5)], { supersedes: b2 }), "bad_form"),
+    onBound("bind: a renewal of an ended binding", N2, n2Id, "bind", bindAt(n2Id, b6, [CS(C5)], { supersedes: b3 }), "bad_form"),
+    onBound("bind: a renewal of an unknown binding", N, nId, "bind", bindAt(nId, b6, [CS(C5)], { supersedes: id(118) }), "bad_form"),
+    onBound("bind: a renewal of the e2e binding, same keys, same account", N, nId, "bind", bindAt(nId, b6, [ES(E3), EK(kemN)], { supersedes: b5, account }), "ok"),
+    onBound("bind: a renewal of the e2e binding, same keys, another account", N, nId, "bind", bindAt(nId, b6, [ES(E3), EK(kemN)], { supersedes: b5, account: id(119) }), "bad_form"),
+    onBound("unbind: a browser device unbinds a native device's binding (no tier: a narrowing)", B, bId, "unbind", { binding: b1 }, "ok"),
+    onBound("unbind: an unknown binding", N, nId, "unbind", { binding: id(118) }, "bad_form"),
+    onBound("unbind: a binding already ended", N, nId, "unbind", { binding: b3 }, "bad_form"),
+    onBound("unbind: by the recovery key", R2, null, "unbind", { binding: b1 }, "device_unknown", "recovery"),
+    onBound("unbind: no binding named", N, nId, "unbind", {}, "bad_form"),
+  ];
+  pushNext(N, nId, "remove", { remove: bId, regrants: [] });
+  const boundRemoved = [...entries];
+  bindChain.push(
+    { name: "remove: a renewal of the removed device's binding, by the removed device, reusing its key", entries: boundRemoved, append: next(B, bId, "bind", bindAt(bId, id(117), [CS(C2)], { supersedes: b2 })), expect: "device_unknown" },
+    { name: "remove: a renewal of the removed device's binding, by another device", entries: boundRemoved, append: next(N, nId, "bind", bindAt(nId, id(117), [CS(C5)], { supersedes: b2 })), expect: "bad_form" },
+    { name: "remove: removing the browser device ends its binding (the chain replays)", entries: boundRemoved, expect: "ok" },
+    { name: "remove: an unbind of the removed device's binding, already ended", entries: boundRemoved, append: next(N, nId, "unbind", { binding: b2 }), expect: "bad_form" },
+    { name: "remove: the removed device unbinds", entries: boundRemoved, append: next(B, bId, "unbind", { binding: b1 }), expect: "device_unknown" },
+    { name: "remove: the removed device binds", entries: boundRemoved, append: next(B, bId, "bind", bindAt(bId, id(117), [CS(C5)])), expect: "device_unknown" },
+  );
+  restore();
+  boundChain.slice(saved10.n).forEach((e) => push(enc(e)));
+  pushNext(N, nId, "bind", bindAt(nId, b6, [CS(C)], { supersedes: b1 }));
+  const boundRenewed = [...entries];
+  bindChain.push(
+    { name: "renewal: the renewed chain replays", entries: boundRenewed, expect: "ok" },
+    { name: "renewal: an unbind of the superseded binding, already ended", entries: boundRenewed, append: next(N, nId, "unbind", { binding: b1 }), expect: "bad_form" },
+    { name: "renewal: a second renewal of the superseded binding", entries: boundRenewed, append: next(N, nId, "bind", bindAt(nId, id(117), [CS(C5)], { supersedes: b1 })), expect: "bad_form" },
+    { name: "renewal: a renewal of the renewal, reusing the key again", entries: boundRenewed, append: next(N, nId, "bind", bindAt(nId, id(117), [CS(C)], { supersedes: b6 })), expect: "ok" },
+  );
+  restore();
+  // (a revoked or superseded key never comes back: on the bound chain, a binding X of key C6 unbound, then A (C7)
+  // renewed by B (C8); a renewal brings back a key only from the binding it supersedes)
+  const C6 = key("bound-revoked", seed(67)), C7 = key("bound-renewal-a", seed(68)), C8 = key("bound-renewal-b", seed(69));
+  const [bX, bA, bB] = [122, 123, 124].map(id);
+  boundChain.slice(saved10.n).forEach((e) => push(enc(e)));
+  pushNext(N, nId, "bind", bindAt(nId, bX, [CS(C6)]));
+  pushNext(B, bId, "unbind", { binding: bX });
+  pushNext(N, nId, "bind", bindAt(nId, bA, [CS(C7)]));
+  pushNext(N, nId, "bind", bindAt(nId, bB, [CS(C8)], { supersedes: bA }));
+  // (P: a channel-sign key K and an e2e-kem key, with the account, so a renewal that moves K to e2e-sign meets every
+  // other rule: only the purpose check refuses it)
+  const K = key("bound-purpose-k", seed(70)), kemP = b64(new Uint8Array(32).fill(17)), bP = id(126);
+  pushNext(N, nId, "bind", bindAt(nId, bP, [CS(K), EK(kemP)], { account }));
+  const boundRevoked = [...entries];
+  bindChain.push(
+    { name: "reuse: the revoked chain replays", entries: boundRevoked, expect: "ok" },
+    { name: "reuse: an unbound binding's key, brought back by renewing another live binding", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C6)], { supersedes: b1 })), expect: "bad_form" },
+    { name: "reuse: a key only the older superseded binding had (A -> B, renewing B with A's key)", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C7)], { supersedes: bB })), expect: "bad_form" },
+    { name: "reuse: renewing B with its own key", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C8)], { supersedes: bB })), expect: "ok" },
+    { name: "reuse: a renewal of its own binding moving K from channel-sign to e2e-sign (the account kept)", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [ES(K), EK(kemP)], { supersedes: bP, account })), expect: "bad_form" },
+    { name: "reuse: the same renewal keeping K as channel-sign", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(K), EK(kemP)], { supersedes: bP, account })), expect: "ok" },
+    { name: "reuse: another live binding's key, brought in by renewing a third", entries: boundRevoked, append: next(N, nId, "bind", bindAt(nId, id(125), [CS(C8)], { supersedes: b1 })), expect: "bad_form" },
+  );
+  restore();
+  // (on the honest chain: every rule of one bind entry)
+  const onHonest = (name, by, byId, op, extra, expect, kind) => ({ name, entries: honest, append: next(by, byId, op, extra, kind), expect });
+  const ident32 = b64(ident);
+  bindChain.push(
+    onHonest("bind: a native device binds a channel-sign key", N, nId, "bind", bindAt(nId, b1, [CS(C)]), "ok"),
+    onHonest("bind: a browser device binds its keys for all three purposes (no tier)", B, bId, "bind", bindAt(bId, b2, [CS(C2), ES(E2), EK(kemB)], { account }), "ok"),
+    onHonest("bind: the keys of another device", N, nId, "bind", bindAt(bId, b1, [CS(C)]), "bad_form"),
+    onHonest("bind: by the recovery key", R2, null, "bind", bindAt(nId, b1, [CS(C)]), "device_unknown", "recovery"),
+    onHonest("bind: no bound key", N, nId, "bind", bindAt(nId, b1, []), "bad_form"),
+    onHonest("bind: four bound keys", N, nId, "bind", bindAt(nId, b1, [CS(C), ES(E2), EK(kemB), ES(E3)], { account }), "bad_form"),
+    onHonest("bind: a purpose twice", N, nId, "bind", bindAt(nId, b1, [CS(C), CS(C5)]), "bad_form"),
+    onHonest("bind: channel-sign with alg x25519", N, nId, "bind", bindAt(nId, b1, [{ ...CS(C), alg: "x25519" }]), "bad_form"),
+    onHonest("bind: e2e-kem with alg ed25519 (a KEM key never signs)", N, nId, "bind", bindAt(nId, b1, [CS(C), { ...EK(b64(C5.raw)), alg: "ed25519" }], { account }), "bad_form"),
+    onHonest("bind: one key for channel-sign and e2e-sign in one entry", N, nId, "bind", bindAt(nId, b1, [CS(C), ES(C)], { account }), "bad_form"),
+    onHonest("bind: one key for e2e-sign and e2e-kem in one entry", N, nId, "bind", bindAt(nId, b1, [ES(E3), EK(b64(E3.raw))], { account }), "bad_form"),
+    onHonest("bind: a small-order channel-sign key", N, nId, "bind", bindAt(nId, b1, [{ ...CS(C), key: ident32 }]), "bad_signature"),
+    onHonest("bind: an e2e-kem key of zero", N, nId, "bind", bindAt(nId, b1, [CS(C), EK(b64(new Uint8Array(32)))], { account }), "bad_form"),
+    onHonest("bind: an unknown purpose", N, nId, "bind", bindAt(nId, b1, [CS(C), { purpose: "approve", alg: "ed25519", key: b64(C5.raw) }]), "bad_form"),
+    onHonest("bind: not_after_ms exactly 30 days after at_ms", N, nId, "bind", bindAt(nId, b1, [CS(C)], { not_after_ms: NOW - DAY + 30 * DAY }), "ok"),
+    onHonest("bind: not_after_ms past 30 days after at_ms", N, nId, "bind", bindAt(nId, b1, [CS(C)], { not_after_ms: NOW - DAY + 30 * DAY + 1 }), "bad_form"),
+    onHonest("bind: not_after_ms at at_ms (an empty lifetime)", N, nId, "bind", bindAt(nId, b1, [CS(C)], { not_after_ms: NOW - DAY }), "bad_form"),
+    onHonest("bind: an e2e purpose without the account", N, nId, "bind", bindAt(nId, b1, [CS(C), ES(E3)]), "bad_form"),
+    onHonest("bind: the account without an e2e purpose", N, nId, "bind", bindAt(nId, b1, [CS(C)], { account }), "bad_form"),
+    onHonest("bind: no request digest", N, nId, "bind", bindAt(nId, b1, [CS(C)], { request: undefined }), "bad_form"),
+    onHonest("bind: d1.1's chain_seq and chain_hash (removed forms)", N, nId, "bind", bindAt(nId, b1, [CS(C)], { chain_seq: headAt.seq, chain_hash: headAt.hash }), "bad_form"),
+  );
+  // (the removed device on the transfers' removed chain: the browser device removed at the honest chain's next seq)
+  push(enc(removedChain[removedChain.length - 1]));
+  bindChain.push({ name: "bind: by a removed device", entries: removedChain, append: next(B, bId, "bind", bindAt(bId, b1, [CS(C)])), expect: "device_unknown" });
+  restore();
+  chain.push(...bindChain);
+
+  // (bound browser-session records, each opened against a named chain: bound, removed, renewed or honest)
+  const bsBody = (extra = {}) => DROP({ fleet, aud: AUD, at_ms: NOW - 1000, not_before_ms: NOW - 1000, not_after_ms: NOW + 3_600_000, session: id(120), host, agent,
+    browser_gen: 1, host_gen: 3, chain_seq: headAt.seq, app_session_pub: b64(new Uint8Array(32).fill(14)), account_origins_manifest_sha256: b64(new Uint8Array(32).fill(1)),
+    exceptions_sha256: b64(new Uint8Array(32).fill(2)), suite: "aesgcm", ...extra });
+  const boundSigner = (bid, k) => ({ kind: "bound", id: bid, alg: "ed25519", key: k.key });
+  const brec = (bid, k, extra, signWith = k) => txt(seal("sb.browser-session.v1", boundSigner(bid, k), bsBody(extra), signWith));
+  const bound_records = [
+    { name: "a record signed by a live binding's channel-sign key", bytes: brec(b1, C), expect: "ok" },
+    { name: "a record naming no suite", bytes: brec(b1, C, { suite: undefined }), expect: "ok" },
+    { name: "a record by the browser device's binding (with an account)", bytes: brec(b2, C2), expect: "ok" },
+    { name: "a record by the renewal's binding", bytes: brec(b6, C), chain: "renewed", expect: "ok" },
+    { name: "a record by a binding a renewal ended", bytes: brec(b1, C), chain: "renewed", expect: "device_removed" },
+    { name: "a record by an unknown binding", bytes: brec(id(118), C), expect: "device_unknown" },
+    { name: "a record by a binding on a chain without bindings", bytes: brec(b1, C), chain: "honest", expect: "device_unknown" },
+    { name: "a record by an unbound binding", bytes: brec(b3, C3), expect: "device_removed" },
+    { name: "a record by a binding whose root was removed", bytes: brec(b2, C2), chain: "removed", expect: "device_removed" },
+    { name: "a key id that isn't the binding's channel-sign key", bytes: brec(b1, C2), expect: "bad_signature" },
+    { name: "the e2e-sign key of a binding with channel-sign signing", bytes: brec(b2, E2), expect: "bad_signature" },
+    { name: "a binding without a channel-sign key", bytes: brec(b5, E3), expect: "bad_signature" },
+    { name: "a bad signature (another key under the channel-sign key's id)", bytes: brec(b1, C, {}, C5), expect: "bad_signature" },
+    { name: "a record's window ending after its binding's", bytes: brec(b1, C, { not_after_ms: NOW + 7 * DAY + 1 }), expect: "grant_expired" },
+    { name: "a record's window ending with its binding's", bytes: brec(b1, C, { not_after_ms: NOW + 7 * DAY }), expect: "ok" },
+    { name: "a record's window starting before its binding's at_ms", bytes: brec(b1, C, { not_before_ms: NOW - DAY - 1 }), expect: "grant_expired" },
+    { name: "now past the binding's window, the record's inside it", bytes: brec(b4, C4, { at_ms: NOW - 2 * DAY, not_before_ms: NOW - 2 * DAY, not_after_ms: NOW - DAY }), expect: "grant_expired" },
+    { name: "now 1 ms before the record's not_before_ms, inside the binding's window", bytes: brec(b1, C, { not_before_ms: NOW + 1, not_after_ms: NOW + 3_600_000 }), expect: "grant_expired" },
+    { name: "now at the record's not_before_ms", bytes: brec(b1, C, { not_before_ms: NOW, not_after_ms: NOW + 3_600_000 }), expect: "ok" },
+    { name: "now past the record's window, inside the binding's", bytes: brec(b1, C, { not_before_ms: NOW - 7_200_000, not_after_ms: NOW - 3_600_000 }), expect: "grant_expired" },
+    { name: "now at the record's not_after_ms", bytes: brec(b1, C, { not_after_ms: NOW }), expect: "grant_expired" },
+    { name: "a record with an unknown suite", bytes: brec(b1, C, { suite: "aes" }), expect: "bad_form" },
+    { name: "a record with an extra field", bytes: brec(b1, C, { extra: 1 }), expect: "bad_form" },
+    { name: "a record for another audience", bytes: brec(b1, C, { aud: "https://sagebrush.space" }), expect: "bad_audience" },
+    { name: "a record for another fleet", bytes: brec(b1, C, { fleet: id(121) }), expect: "bad_form" },
+    { name: "a device-signed record opened as a bound one", bytes: txt(seal("sb.browser-session.v1", signer(N, nId), bsBody(), N)), expect: "bad_signature" },
+    { name: "a bound signer on a host op", bytes: await forge("sb.host-op.v1", boundSigner(b1, C), JSON.parse(host_ops[0].bytes).body, C), type: "sb.host-op.v1", schema: "host-op", expect: "bad_signature" },
+    { name: "a bound signer on a chain entry", bytes: await forge("sb.device-chain.v1", boundSigner(b1, C), JSON.parse(boundChain[boundChain.length - 1]).body, C), type: "sb.device-chain.v1", schema: "device-chain", expect: "bad_signature" },
+  ];
+
   // ---- the fleet fingerprint (host pairing's trust anchor): over the fleet id and the genesis entry's exact bytes
   const fp = async (name, f, genesis) => { const full = await fleetFingerprint(f, enc(genesis)); return { name, fleet: f, genesis, full: b64(full), shown: showFingerprint(full) }; };
   const fingerprints = [
@@ -483,6 +651,7 @@ export async function build() {
     objects: { chain: honest, host_cert: cert, grants, grant_acks, host_ops, approvals, envelopes, agent_messages, agent_replies },
     transfers: { chain: honest, chain_removed: removedChain, receipts: transfer_receipts, hosts: transfer_hosts },
     fleet_fingerprints: fingerprints,
+    bindings: { chains: { honest, bound: boundChain, removed: boundRemoved, renewed: boundRenewed }, records: bound_records },
   };
 }
 

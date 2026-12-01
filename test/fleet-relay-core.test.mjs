@@ -114,6 +114,14 @@ function corpus(w) {
   appOpen("app: the token's request id isn't the open's", at, { row: { request: nonce() } });
   appOpen("app: the token's host isn't the record's", at, { row: { host: newId() } });
   appOpen("app: another account's session (the token's), the record still valid", at, { row: { account: newId() } });
+  // (the suite the open names, device-binding-and-browser-channel-d1.md §3 B1: an aesgcm open of an aesgcm record, and
+  // of records naming chachapoly or no suite)
+  const sa = w.session({ suite: "aesgcm" }), aesTarget = core.openTarget(fields(sa, "app"));
+  appOpen("app: an aesgcm open of an aesgcm record", aesTarget, { rec: sa.record, extra: { "sagebrush-browser-suite": "aesgcm" } });
+  appOpen("app: an aesgcm open of a record naming no suite", at, { extra: { "sagebrush-browser-suite": "aesgcm" } });
+  const sc = w.session({ suite: "chachapoly" });
+  appOpen("app: an aesgcm open of a record naming chachapoly", core.openTarget(fields(sc, "app")), { rec: sc.record, extra: { "sagebrush-browser-suite": "aesgcm" } });
+  appOpen("app: an unknown suite", at, { extra: { "sagebrush-browser-suite": "aes" } });
   for (const k of cases) if (k.headers?.["sagebrush-relay-token"] === undefined && k.kind === "app") delete k.headers["sagebrush-relay-token"];
 
   const body = { fleet: w.fleet, session: s.body.session, agent: w.agent, browser_gen: 2, resume_n: 0, host_nonce: nonce(), app_request: nonce() };
@@ -166,6 +174,7 @@ const EXPECT = {
   "app: the token's browser_gen isn't the open's": "bad_form", "app: the token's host_gen isn't the open's": "bad_form", "app: the token's resume_n isn't the open's": "bad_form",
   "app: the token's request id isn't the open's": "bad_form", "app: the token's host isn't the record's": "bad_form",
   "app: at the window's end": "grant_expired", "app: the host's gen moved on": "stale_generation",
+  "app: an aesgcm open of a record naming no suite": "bad_form", "app: an aesgcm open of a record naming chachapoly": "bad_form", "app: an unknown suite": "bad_form",
 };
 
 test("the corpus: Node's face, the core on Node's backend and the core on WebCrypto alone give the same code and fields", async () => {
@@ -178,7 +187,7 @@ test("the corpus: Node's face, the core on Node's backend and the core on WebCry
   assert.equal(child.length, cases.length);
   const valid = cases.filter((k) => k.why.endsWith(": valid")).length;
   assert.equal(valid, 3, "one valid case of each kind");
-  const admitted = new Set(["app: the token 1 ms before its expiry"]);
+  const admitted = new Set(["app: the token 1 ms before its expiry", "app: an aesgcm open of an aesgcm record"]);
   for (const why of [...Object.keys(EXPECT), ...admitted]) assert.ok(cases.some((k) => k.why === why), `a case named ${why}`);
   for (const [i, k] of cases.entries()) {
     const viaNode = await run(nodeFace, w, k, nodeCtx(w, k.ctx, cases.tokens));
@@ -194,6 +203,8 @@ test("the corpus: Node's face, the core on Node's backend and the core on WebCry
       if (k.kind === "commit") assert.match(commitNonce, core.B22);
       assert.deepEqual(want, viaNode.value, `core's fields: ${k.why}`);
       assert.deepEqual(child[i].value, viaCore.value, `WebCrypto's fields: ${k.why}`);
+      // (the identity names the suite the open named, through both faces)
+      if (k.kind === "app") assert.deepEqual([viaNode.value.suite, viaCore.value.suite], k.headers["sagebrush-browser-suite"] === "aesgcm" ? ["aesgcm", "aesgcm"] : ["chachapoly", "chachapoly"], k.why);
     }
   }
 });

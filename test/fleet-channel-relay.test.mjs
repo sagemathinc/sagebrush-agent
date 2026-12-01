@@ -75,7 +75,7 @@ async function world(t) {
   const account = newId(), accountSession = newId(), tokens = new AppTokens({ now: () => clock });
   let sessionLive = true;
   const w = {
-    fleet, host, agent, chain, cert, encKey, store, H, relay: new FakeRelay({ now: () => clock }),
+    fleet, host, agent, chain, cert, encKey, store, H, N, sN, relay: new FakeRelay({ now: () => clock }),
     advance(ms) { clock += ms; },
     sig: { aud: AUD, get now() { return clock; }, hostKey: (h) => { if (h !== host) refuse(); return H.raw; }, currentGen: () => 3, consumeNonce: (h, x) => (nonces.has(x) ? false : (nonces.add(x), true)), agentHasBrowser: (h, a) => a === agent },
     tokens, account, accountSession, logout() { sessionLive = false; tokens.logout(accountSession); },
@@ -151,6 +151,38 @@ test("the app's open (§5.3, A1): its token taken once, the record verified and 
   const fill = HEADERS_MAX - 200;
   assert.equal(await code(() => verifyAppOpen(w.appOpen(sess, 0, { "x-filler": "a".repeat(fill) }), w.app)), "limit", "a header block filled by other headers");
   assert.equal(await code(() => verifyAppOpen(w.appOpen(sess, 0, { "sagebrush-request": "short" }), w.app)), "bad_form", "the request id's form");
+});
+
+test("the app's open with a bound record (device-binding-and-browser-channel-d1.md §2, §3): the record only, its binding in the chain, the suite header", async (t) => {
+  const w = await world(t);
+  const C = key(), bindingId = newId(), DAY = 24 * 3600_000;
+  const bind = seal("sb.device-chain.v1", w.sN, { fleet: w.fleet, aud: AUD, seq: 1, prev: w.chain.head, op: "bind", at_ms: NOW - DAY, auth_time_ms: NOW - DAY, binding: bindingId,
+    device: w.sN.id, bound: [{ purpose: "channel-sign", alg: "ed25519", key: b64(C.raw) }], not_after_ms: NOW + 7 * DAY, request: b64(new Uint8Array(32).fill(3)) }, w.N);
+  const bound = (await apply(w.chain, bind, { aud: AUD, fleet: w.fleet })).state;
+  const unbind = seal("sb.device-chain.v1", w.sN, { fleet: w.fleet, aud: AUD, seq: 2, prev: bound.head, op: "unbind", at_ms: NOW, auth_time_ms: NOW, binding: bindingId }, w.N);
+  const unbound = (await apply(bound, unbind, { aud: AUD, fleet: w.fleet })).state;
+  // (apply copies: the state before the unbind still has the binding live, and a published state's maps are read-only)
+  assert.deepEqual([bound.bindings.get(bindingId).seq_ended, unbound.bindings.get(bindingId).seq_ended], [null, 2]);
+  assert.throws(() => bound.bindings.delete(bindingId), TypeError);
+  assert.throws(() => bound.boundKeys.set("x", {}), TypeError);
+  assert.equal(w.chain.bindings.size, 0);
+  const app = { ...w.app, chainOf: () => bound };
+  const boundSess = (extra = {}) => {
+    const sess = w.session({ suite: "aesgcm", ...extra });
+    return { ...sess, record: seal("sb.browser-session.v1", { kind: "bound", id: bindingId, alg: "ed25519", key: C.key }, sess.body, C) };
+  };
+  const aes = { "sagebrush-browser-suite": "aesgcm" };
+  const v = await verifyAppOpen(w.appOpen(boundSess(), 0, aes), app);
+  assert.deepEqual([v.role, v.signer, v.binding, v.suite], ["app", w.sN.id, bindingId, "aesgcm"], "admitted: the root device, the binding, the suite");
+  const d = await verifyAppOpen(w.appOpen(w.session()), app);
+  assert.deepEqual([d.signer, d.binding, d.suite], [w.sN.id, null, "chachapoly"], "a device record, as before");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess(), 0, aes), { ...app, chainOf: () => unbound })), "device_removed", "an unbound binding");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess(), 0, aes), w.app)), "device_unknown", "a chain without the binding");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess()), app)), "bad_form", "a record naming aesgcm, the open none (chachapoly)");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess({ suite: "chachapoly" }), 0, aes), app)), "bad_form", "a record naming chachapoly, the open aesgcm");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(w.session(), 0, aes), app)), "bad_form", "a device record naming no suite, the open aesgcm");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess(), 0, { "sagebrush-browser-suite": "aes" }), app)), "bad_form", "an unknown suite");
+  assert.equal(await code(() => verifyAppOpen(w.appOpen(boundSess({ not_after_ms: NOW + 7 * DAY + 1 }), 0, aes), app)), "grant_expired", "a record outliving its binding");
 });
 
 test("the relay token (A1): issued for one open, taken once whatever the outcome, its expiry exact, the session read at use, never in a message", async (t) => {

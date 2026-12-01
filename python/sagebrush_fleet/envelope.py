@@ -23,7 +23,7 @@ TYPES = {
     "sb.revocation.v1": ("device",),
     "sb.approval.v1": ("device",),
     "sb.sealed-package.v1": ("device",),
-    "sb.browser-session.v1": ("device",),
+    "sb.browser-session.v1": ("device", "bound"),
     "sb.audit-event.v1": ("host",),
     "sb.audit-checkpoint.v1": ("host",),
     "sb.audit-continuity.v1": ("host",),
@@ -34,7 +34,7 @@ TYPES = {
     "sb.lease-request.v1": ("host",),
     "sb.execution-lease.v1": ("lease",),
 }
-KINDS = {"device", "host", "recovery", "service", "lease"}
+KINDS = {"device", "host", "recovery", "service", "lease", "bound"}
 
 
 @lru_cache(maxsize=1)

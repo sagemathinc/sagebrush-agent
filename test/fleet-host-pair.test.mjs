@@ -15,6 +15,7 @@ import { parseChainTarget } from "../lib/fleet/core/chain-service.mjs";
 import { classify, firstBoot, hostPaths, resetIdentity } from "../lib/fleet/host/identity.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import * as PAIR from "../lib/fleet/host/pair.mjs";
+import { showFingerprint } from "../lib/fleet/core/verify.mjs";
 import { PAIRING, PAIR_ROUTE, realService, POLL_MS, RESULT_ROUTE, RESUME_HORIZON_MS, addPairing, fleetFp, normalizeFleetFp, pairCommand, readIntent } from "../lib/fleet/host/pair.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
@@ -1302,6 +1303,7 @@ test("--no-tty: the code goes to stdout at once as one JSON line, the words to s
   assert.equal(j.pairing.code, `${rec.code.slice(0, 4)}-${rec.code.slice(4)}`);
   assert.equal(j.pairing.expires_ms, rec.expires, "the service's own expiry");
   assert.match(j.pairing.host_fingerprint, /^[a-z2-7]{4}(-[a-z2-7]{4}){4}$/);
+  assert.equal(j.pairing.host_fingerprint, showFingerprint(unb64(rec.fingerprint)), "the fingerprint the service was given, not just its form");
   assert.ok(stderr.join("").includes("Pairing code"), "the words on stderr");
   assert.deepEqual(h.out, [], "the injected terminal is never used");
   for (const argv of [["--no-tty"], ["--service", AUD, "--no-tty"], ["--fleet", FP, "--no-tty", "--no-tty"]]) assert.equal((await pairCommand(argv, {})).code, 2, JSON.stringify(argv));
@@ -1349,4 +1351,17 @@ test("--no-tty with no --service and a PENDING attempt (not committed) of anothe
   assert.deepEqual(r.line, { v: 1, refused: "not_granted" });
   assert.ok(h.intentBytes()?.equals(before), "the intent kept, unchanged");
   assert.deepEqual(h.svc.log, [], "nothing sent: no re-POST, no poll");
+});
+
+test("--no-tty on a paired host: the ownership lock lost after the reads reports outcome_unknown, never paired; nothing sent (Codex at 8a303d2)", async () => {
+  const h = setup();
+  assert.equal((await h.run(undefined, { onSleep: approveSoon(h) })).code, 0);
+  h.svc.log.length = 0;
+  let held = true;
+  const real = (pp) => classify(pp, { machineId: machine, brokerUid: UID, rootUid: UID });
+  const r = await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], { stdout: () => {}, stderr: () => {},
+    lock: async () => ({ release() {}, held: () => held }),
+    classify: async (pp) => { const st = await real(pp); held = false; return st; } });
+  assert.deepEqual(r, { code: 1, line: { v: 1, refused: "outcome_unknown" } });
+  assert.deepEqual(h.svc.log, [], "nothing sent");
 });

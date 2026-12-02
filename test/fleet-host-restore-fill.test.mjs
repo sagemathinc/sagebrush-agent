@@ -972,8 +972,9 @@ test("validation of sessions: each SQLite database's private copy passes quick_c
   await failedAs({ ...opts(), beforeDigest: (cls, d) => { if (cls === "sessions") { const b = readFileSync(join(d, "live.db-wal")); b[40] ^= 1; writeFileSync(join(d, "live.db-wal"), b); } } }, "bad_form", "a damaged WAL in the destination");
 });
 
-/** A Unix socket bound at `path` and left there (its listener gone): an open of it gives ENXIO. */
-const unixSocket = (path) => execFileSync("python3", ["-I", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])", path]);
+/** A Unix socket bound at `path` and left there (its listener gone): an open of it gives ENXIO.  (Bound by its name
+ * from inside its directory: an AF_UNIX address is at most 108 bytes, and a fixture's full path can be longer.) */
+const unixSocket = (path) => execFileSync("python3", ["-I", "-c", "import os,socket,sys; os.chdir(os.path.dirname(sys.argv[1])); s=socket.socket(socket.AF_UNIX); s.bind(os.path.basename(sys.argv[1]))", path]);
 
 test("permanent list or report faults are a durable failed; an interruption stays published and is validated again", async () => {
   const list = (w, id, cls) => join(attemptDir(w, id, cls), "data", "digests.json");

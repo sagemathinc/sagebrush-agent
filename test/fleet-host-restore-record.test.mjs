@@ -508,7 +508,7 @@ test("records are read as one regular file: a link, a FIFO, a socket or an overs
   execFileSync("mkfifo", [file]);
   refused(() => readRecord("agent", r.id, { dir }), "bad_form");
   rmSync(file);
-  execFileSync("python3", ["-I", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])", file]);
+  execFileSync("python3", ["-I", "-c", "import os,socket,sys; os.chdir(os.path.dirname(sys.argv[1])); s=socket.socket(socket.AF_UNIX); s.bind(os.path.basename(sys.argv[1]))", file]);
   refused(() => readRecord("agent", r.id, { dir }), "bad_form");
   rmSync(file);
   // Longer than any record can be, even when it starts as a valid one.
@@ -812,6 +812,6 @@ test("readRegular: lstat, a no-follow open, fstat of the SAME object; anything d
   fs.symlinkSync(p, join(dir, "l"));
   fs.mkdirSync(join(dir, "d"));
   execFileSync("mkfifo", [join(dir, "q")]);
-  execFileSync("python3", ["-I", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])", join(dir, "s")]);
+  execFileSync("python3", ["-I", "-c", "import os,socket,sys; os.chdir(os.path.dirname(sys.argv[1])); s=socket.socket(socket.AF_UNIX); s.bind(os.path.basename(sys.argv[1]))", join(dir, "s")]);
   for (const n of ["l", "d", "q", "s"]) refused(() => readRegular(join(dir, n), 100, "it"), "bad_form");
 });

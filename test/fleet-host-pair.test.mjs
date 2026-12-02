@@ -3,6 +3,7 @@
 // verifyRequest with gen 1 and the BODY's sign_key; POST /host/pair/result, verified with the pairing's STORED key
 // (another key or host: not_found); the approved, expired and pending states; and the existing paged chain read. On a
 // temporary root with the shared fixtures' honest chain; certificates sealed by the fixtures' native device.
+import { AUDIENCES } from "../lib/fleet/envelope.mjs";
 import assert from "node:assert/strict";
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1304,7 +1305,9 @@ test("--no-tty on a host already paired (its home restored on a new machine): pa
   const sent = h.svc.log.length;
   const quiet = { stdout: () => {}, stderr: () => {} };
   assert.deepEqual((await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, paired: true });
-  assert.deepEqual((await h.run(["--fleet", FP, "--no-tty"], quiet)).line, { v: 1, paired: true }, "the service defaults to the pin's");
+  const defaultService = AUD === AUDIENCES[0];
+  assert.deepEqual((await h.run(["--fleet", FP, "--no-tty"], quiet)).line, defaultService ? { v: 1, paired: true } : { v: 1, refused: "not_granted" },
+    "no --service: the default service, compared with the pin's (SEC review at 5f5ad9f)");
   const other = FP.replace(/^(.)(.)/, (m, a, b) => `${a}${b === "a" ? "b" : "a"}`);
   assert.deepEqual((await h.run(["--fleet", other, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, refused: "not_granted" }, "another fleet");
   assert.deepEqual((await h.run(undefined, {})).line, { v: 1, refused: "in_progress" }, "interactive: unchanged");

@@ -21,12 +21,13 @@ from sagebrush_fleet import (  # noqa: E402
 from sagebrush_fleet.candidates import FLEET_LISTEN_PORT, dial_allowed, parse_ip  # noqa: E402
 from sagebrush_fleet.host_message import check_agent_message, verify_host_message  # noqa: E402
 from sagebrush_fleet.chain import check_repo_key, repo_key_fp  # noqa: E402
+from sagebrush_fleet.verify import verify_repo_key, verify_repo_offer  # noqa: E402
 from sagebrush_fleet.fleet_head import FRESHNESS_CONTROL_EVENTS, FRESHNESS_DEADLINE_MS, finalize_fleet_head, fresh_init, freshness, verify_fleet_head  # noqa: E402
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 617, "hpke": 34}
+COUNTS = {"fleet": 641, "hpke": 34}
 
 
 def load(name):
@@ -364,6 +365,21 @@ class FleetFixtures(Cases):
         rows.append(("the deadline and the control events", f"{FRESHNESS_DEADLINE_MS} {','.join(FRESHNESS_CONTROL_EVENTS)}", f"{FH['deadline_ms']} {','.join(FH['control_events'])}"))
         self.each("freshness", rows)
 
+    def test_repo_statements(self):
+        RS = self.F["repo_statements"]
+        chain = replay([enc(x) for x in RS["chain"]], self.ctx)
+        cert = verify_host_cert(enc(RS["host_cert"]), {**self.ctx, "chain": chain})
+        self.each("repo_keys", ((c["name"], result(lambda c=c: verify_repo_key(enc(c["bytes"]), unb64(c["key"]), {**self.ctx, "chain": chain, "host": RS["host"], "now": self.F["now_ms"]})), c["expect"])
+                                for c in RS["keys"]))
+
+        def offer(c):
+            out = {}
+            got = result(lambda: out.setdefault("r", verify_repo_offer(enc(c["bytes"]), unb64(c["key"]), {
+                **self.ctx, "chain": chain, "cert": cert, "project": self.F["repo_bindings"]["project"], "machine": c.get("machine", "machine-c"), "now": self.F["now_ms"]})))
+            return f"ok {'true' if out['r']['bound'] else 'false'}" if got == "ok" else got
+
+        self.each("repo_offers", ((c["name"], offer(c), f"ok {'true' if c['bound'] else 'false'}" if c["expect"] == "ok" else c["expect"]) for c in RS["offers"]))
+
     def test_repo_bindings(self):
         RB = self.F["repo_bindings"]
         chains = {k: replay([enc(x) for x in v], self.ctx) for k, v in RB["chains"].items()}
@@ -385,7 +401,7 @@ class FleetFixtures(Cases):
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts", "bound_records", "browser_sessions", "host_candidates", "usable_candidates", "dial_allowed", "host_messages", "fleet_heads", "freshness", "repo_bindings", "repo_fingerprints"]
+                  "transfer_receipts", "transfer_hosts", "bound_records", "browser_sessions", "host_candidates", "usable_candidates", "dial_allowed", "host_messages", "fleet_heads", "freshness", "repo_bindings", "repo_fingerprints", "repo_keys", "repo_offers"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

@@ -3236,6 +3236,118 @@
           "$ref": "#/$defs/ms"
         }
       }
+    },
+    "repo-key": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at_ms",
+        "aud",
+        "chain_seq",
+        "fleet",
+        "host",
+        "key_fp",
+        "machine",
+        "not_after_ms",
+        "project",
+        "repo_id"
+      ],
+      "properties": {
+        "fleet": {
+          "$ref": "#/$defs/id"
+        },
+        "aud": {
+          "$ref": "#/$defs/aud"
+        },
+        "host": {
+          "$ref": "#/$defs/id"
+        },
+        "project": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "machine": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "repo_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "key_fp": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "chain_seq": {
+          "$ref": "#/$defs/count"
+        },
+        "at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "not_after_ms": {
+          "$ref": "#/$defs/ms"
+        }
+      },
+      "$comment": "pod-e2e-backup.md K1/K2: a device's release of a machine's repo key to one host (verify.mjs verifyRepoKey). The key itself travels beside it on the channel; key_fp binds it. Lives at most 10 minutes."
+    },
+    "repo-offer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at_ms",
+        "aud",
+        "fleet",
+        "host",
+        "key_fp",
+        "machine",
+        "not_after_ms",
+        "project",
+        "repo_id"
+      ],
+      "properties": {
+        "fleet": {
+          "$ref": "#/$defs/id"
+        },
+        "aud": {
+          "$ref": "#/$defs/aud"
+        },
+        "host": {
+          "$ref": "#/$defs/id"
+        },
+        "project": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "machine": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "repo_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "key_fp": {
+          "$ref": "#/$defs/b64_32"
+        },
+        "at_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "not_after_ms": {
+          "$ref": "#/$defs/ms"
+        }
+      },
+      "$comment": "pod-e2e-backup.md K1: a host's offer of the repo it made for a machine and its new key's fingerprint, signed with the host's certified sign key (verify.mjs verifyRepoOffer), before a device binds it in the chain. Lives at most 10 minutes."
     }
   }
 }

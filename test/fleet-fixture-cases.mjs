@@ -245,6 +245,18 @@ export async function checkFixtures(core, F) {
     }
     check("freshness", "the deadline and the control events", `${core.FRESHNESS_DEADLINE_MS} ${core.FRESHNESS_CONTROL_EVENTS.join(",")}`, `${FH.deadline_ms} ${FH.control_events.join(",")}`);
   }
+  // the repo statements (pod-e2e-backup.md K1, K2): a device's key release, checked by the host; a host's offer, by a device
+  const RS = F.repo_statements;
+  if (RS) {
+    const sc = await core.replayChain(RS.chain.map(enc), ctx);
+    const rcert = await core.verifyHostCert(enc(RS.host_cert), { ...ctx, chain: sc });
+    for (const c of RS.keys) check("repo_keys", c.name, await result(() => core.verifyRepoKey(enc(c.bytes), core.unb64(c.key), { ...ctx, chain: sc, host: RS.host, now: F.now_ms })), c.expect);
+    for (const c of RS.offers) {
+      let out = null;
+      const got = await result(async () => { out = await core.verifyRepoOffer(enc(c.bytes), core.unb64(c.key), { ...ctx, chain: sc, cert: rcert, project: F.repo_bindings.project, machine: c.machine ?? "machine-c", now: F.now_ms }); });
+      check("repo_offers", c.name, got === "ok" ? `ok ${out.bound}` : got, c.expect === "ok" ? `ok ${c.bound}` : c.expect);
+    }
+  }
   // backup repo bindings (pod-e2e-backup.md K1): what a host's checkRepoKey answers, and each key's fingerprint
   const RB = F.repo_bindings;
   if (RB) {

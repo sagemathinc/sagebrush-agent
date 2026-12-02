@@ -36,6 +36,8 @@ TYPES = {
     "sb.host-candidates.v1": ("host",),
     "sb.host-message.v1": ("host",),
     "sb.fleet-head.v1": ("service",),
+    "sb.repo-key.v1": ("device",),
+    "sb.repo-offer.v1": ("host",),
 }
 KINDS = {"device", "host", "recovery", "service", "lease", "bound"}
 

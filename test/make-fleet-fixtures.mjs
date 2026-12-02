@@ -675,6 +675,7 @@ export async function build() {
   const repoChainFirst = [...entries];
   pushNext(B, bId, "repo", repoAt(RM1, 3, fpA2, { replaces: fpA }));
   const repoChain = [...entries];
+  const repoHeadSeq = seq - 1;
   const onRepo = (name, by, byId, extra, expect, kind) => ({ name, entries: repoChain, append: next(by, byId, "repo", extra, kind), expect });
   chain.push(
     { name: "repo: the repo chain replays (two machines of one project, one replaced)", entries: repoChain, expect: "ok" },
@@ -705,6 +706,48 @@ export async function build() {
   push(enc(removedChain[removedChain.length - 1]));
   chain.push({ name: "repo: by a removed device", entries: removedChain, append: next(B, bId, "repo", repoAt("machine-c", 4, fpA)), expect: "device_unknown" });
   restore10b();
+  // ---- 10c. the repo statements (pod-e2e-backup.md K1, K2), each verified against the repo chain: a device's release
+  // of a machine's key to this host (sb.repo-key.v1, verifyRepoKey), and the host's offer of a new repo
+  // (sb.repo-offer.v1, verifyRepoOffer). The 32-byte key travels beside each; its fingerprint must be key_fp.
+  const RHS = { kind: "host", id: host, alg: "ed25519", key: H.key };
+  const fpC = repoFp(RP, "machine-c", repoKeyBytes(39));
+  const rkBody = (extra = {}) => DROP({ fleet, aud: AUD, host, project: RP, machine: RM1, repo_id: repoId(3), key_fp: fpA2, chain_seq: repoHeadSeq, at_ms: NOW - 1000, not_after_ms: NOW + 5 * 60_000, ...extra });
+  const roBody = (extra = {}) => DROP({ fleet, aud: AUD, host, project: RP, machine: "machine-c", repo_id: repoId(9), key_fp: fpC, at_ms: NOW - 1000, not_after_ms: NOW + 5 * 60_000, ...extra });
+  const rk = (by, byId, b) => txt(seal("sb.repo-key.v1", signer(by, byId), b, by));
+  const ro = (b, s = RHS, k = H) => rawSeal("sb.repo-offer.v1", s, b, k);
+  const k33 = b64(repoKeyBytes(33)), k39 = b64(repoKeyBytes(39));
+  const repo_statements = {
+    chain: repoChain, host_cert: cert, host,
+    keys: [
+      { name: "a browser device releases the bound key to this host", bytes: rk(B, bId, rkBody()), key: k33, expect: "ok" },
+      { name: "a native device releases it", bytes: rk(N, nId, rkBody()), key: k33, expect: "ok" },
+      { name: "a release to another host", bytes: rk(N, nId, rkBody({ host: id(57) })), key: k33, expect: "not_granted" },
+      { name: "the replaced binding's repo and key", bytes: rk(N, nId, rkBody({ repo_id: repoId(1), key_fp: fpA })), key: b64(repoKeyBytes(31)), expect: "not_granted" },
+      { name: "the bound binding, another key beside it", bytes: rk(N, nId, rkBody()), key: b64(repoKeyBytes(34)), expect: "not_granted" },
+      { name: "a machine the chain binds no repo for (a first key)", bytes: rk(N, nId, rkBody({ machine: "machine-c", repo_id: repoId(9), key_fp: fpC })), key: k39, expect: "not_granted" },
+      { name: "a 16-byte key beside it", bytes: rk(N, nId, rkBody()), key: b64(new Uint8Array(16).fill(33)), expect: "bad_form" },
+      { name: "lives exactly 10 minutes", bytes: rk(N, nId, rkBody({ not_after_ms: NOW - 1000 + 10 * 60_000 })), key: k33, expect: "ok" },
+      { name: "lives past 10 minutes", bytes: rk(N, nId, rkBody({ not_after_ms: NOW - 1000 + 10 * 60_000 + 1 })), key: k33, expect: "bad_form" },
+      { name: "expired", bytes: rk(N, nId, rkBody({ at_ms: NOW - 6 * 60_000, not_after_ms: NOW })), key: k33, expect: "grant_expired" },
+      { name: "a chain_seq past the head", bytes: rk(N, nId, rkBody({ chain_seq: repoHeadSeq + 1 })), key: k33, expect: "device_unknown" },
+      { name: "signed by the host", bytes: rawSeal("sb.repo-key.v1", RHS, rkBody(), H), key: k33, expect: "bad_signature" },
+      { name: "signed with a service key", bytes: rawSeal("sb.repo-key.v1", { kind: "service", id: s1Id, alg: "ed25519", key: S1.key }, rkBody(), S1), key: k33, expect: "bad_signature" },
+      { name: "an extra field (the key inside)", bytes: rk(N, nId, rkBody({ key: k33 })), key: k33, expect: "bad_form" },
+    ],
+    // (each asked about machine-c unless it names another machine; bound: the chain already names exactly this offer)
+    offers: [
+      { name: "a new repo for a machine the chain binds nothing for", bytes: ro(roBody()), key: k39, expect: "ok", bound: false },
+      { name: "a bound machine's own repo and key again", machine: RM1, bytes: ro(roBody({ machine: RM1, repo_id: repoId(3), key_fp: fpA2 })), key: k33, expect: "ok", bound: true },
+      { name: "a new repo over a bound machine", machine: RM1, bytes: ro(roBody({ machine: RM1, key_fp: repoFp(RP, RM1, repoKeyBytes(39)) })), key: k39, expect: "not_granted" },
+      { name: "an offer for another machine than asked", bytes: ro(roBody({ machine: "machine-d", key_fp: repoFp(RP, "machine-d", repoKeyBytes(39)) })), key: k39, expect: "not_granted" },
+      { name: "another key beside it", bytes: ro(roBody()), key: b64(repoKeyBytes(40)), expect: "not_granted" },
+      { name: "signed by another host's key", bytes: ro(roBody(), RHS, H2), key: k39, expect: "bad_signature" },
+      { name: "naming another host", bytes: ro(roBody({ host: id(57) })), key: k39, expect: "bad_signature" },
+      { name: "signed by a device", bytes: rawSeal("sb.repo-offer.v1", signer(N, nId), roBody(), N), key: k39, expect: "bad_signature" },
+      { name: "lives past 10 minutes", bytes: ro(roBody({ not_after_ms: NOW - 1000 + 10 * 60_000 + 1 })), key: k39, expect: "bad_form" },
+      { name: "expired", bytes: ro(roBody({ at_ms: NOW - 6 * 60_000, not_after_ms: NOW })), key: k39, expect: "grant_expired" },
+    ],
+  };
   // (the lookups: on the repo chain, on its first two entries, and on the honest chain, which names no repo)
   const repo_bindings = {
     chains: { honest, first: repoChainFirst, repo: repoChain },
@@ -863,6 +906,7 @@ export async function build() {
     host_messages: { chain: honest, host_cert: cert, ...HM },
     fleet_heads: { chain: honest, ...FH },
     repo_bindings,
+    repo_statements,
   };
 }
 

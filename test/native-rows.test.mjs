@@ -10,12 +10,13 @@ import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { AgentServer, SYSTEM_NATIVE, nativeMode } from "../lib/server.mjs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = 64 * 1024;
 const RESOLVER = { resolveSettings: async () => ({ effective: {}, sources: [] }), filterEscalatingDefaultMode: (r) => r.effective };
 
 function inproc({ deleteSession, query = fakeQuery } = {}) {
-  const scratch = mkdtempSync(join(tmpdir(), "runner-cwd-"));
+  const scratch = tmpDir("runner-cwd-");
   const server = new AgentServer({ query, log: () => {}, stdio: true, resolver: RESOLVER, runnerCwd: scratch, deleteSession });
   server.createServer = fakeCreateServer;
   const input = new PassThrough();

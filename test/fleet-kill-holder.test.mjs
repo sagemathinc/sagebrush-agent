@@ -3,18 +3,15 @@
 // so the lock is really free when killHolderNow returns.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { lockFile } from "../lib/fleet/host/store.mjs";
 import { holderPids, killHolder, killHolderNow, lockPathOk } from "./kill-holder.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
-const dirFor = (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-killholder-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-};
+const dirFor = () => tmpDir("sb-killholder-"); // (removed at exit: tmp-dirs.mjs)
 const alive = (pid) => { try { return !/\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
 const until = async (f, ms = 5000) => { const t0 = Date.now(); while (!f()) { if (Date.now() - t0 > ms) return false; await new Promise((r) => setTimeout(r, 10)); } return true; };
 /** Every flock naming `path`, whoever started it (read only: this never kills). */
@@ -23,7 +20,7 @@ const flocksNaming = (path) => readdirSync("/proc").filter((p) => /^[0-9]+$/.tes
 });
 
 test("fails closed: an empty, missing, relative, root or outside path names no holder and kills nothing; a live holder of a real lock stays alive", async (t) => {
-  const path = join(dirFor(t), "held.lock");
+  const path = join(dirFor(), "held.lock");
   const lock = await lockFile(path);
   t.after(() => lock.release());
   const real = holderPids(path);
@@ -41,7 +38,7 @@ test("fails closed: an empty, missing, relative, root or outside path names no h
 });
 
 test("only this process's own flock: a holder of the same path that another process started (a shell between) is never a target", async (t) => {
-  const path = join(dirFor(t), "theirs.lock");
+  const path = join(dirFor(), "theirs.lock");
   // (its own process group, so the cleanup ends exactly the group this test made)
   const other = spawn("sh", ["-c", `flock '${path}' sleep 30; true`], { detached: true, stdio: "ignore" });
   t.after(() => { try { process.kill(-other.pid, "SIGKILL"); } catch { /* gone */ } });
@@ -54,7 +51,7 @@ test("only this process's own flock: a holder of the same path that another proc
 });
 
 test("killHolderNow finds the helper before the kill: both are dead on return and the lock is free at once (a no-wait lock right after succeeds), every time", async (t) => {
-  const dir = dirFor(t);
+  const dir = dirFor();
   for (let i = 0; i < 20; i++) {
     const path = join(dir, `n${i}.lock`);
     const lock = await lockFile(path);
@@ -68,7 +65,7 @@ test("killHolderNow finds the helper before the kill: both are dead on return an
 });
 
 test("killHolder kills only the flock (a crash of the holder); its helper ends once the lock's owner sees it go, and the lock is lost", async (t) => {
-  const path = join(dirFor(t), "crash.lock");
+  const path = join(dirFor(), "crash.lock");
   const lock = await lockFile(path);
   t.after(() => lock.release());
   const [flock, helper] = holderPids(path);

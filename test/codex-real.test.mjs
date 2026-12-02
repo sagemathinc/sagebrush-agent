@@ -11,13 +11,14 @@ import { PassThrough, Writable } from "node:stream";
 import { AgentServer } from "../lib/server.mjs";
 import { CodexBackend, CODEX_TEXT } from "../lib/codex.mjs";
 import { fakeCreateServer } from "../lib/fake.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const bins = (process.env.SAGEBRUSH_TEST_CODEX_BINS ?? "").split(",").filter(Boolean).map((x) => x.split("="));
 
 for (const [version, bin] of bins.length ? bins : [["(none given)", null]]) {
   test(`real Codex ${version}: initialize and the self-test pass; the start stops at the login, nothing else sent`, { skip: !bin, timeout: 60000 }, async () => {
-    const scratch = mkdtempSync(join(tmpdir(), "real-codex-"));
-    const home = mkdtempSync(join(tmpdir(), "codex-home-"));
+    const scratch = tmpDir("real-codex-");
+    const home = tmpDir("codex-home-");
     const server = new AgentServer({ log: () => {}, stdio: true, runnerCwd: scratch, name: "Codex", client: "codex-app-server" });
     server.createServer = fakeCreateServer;
     const sent = [];

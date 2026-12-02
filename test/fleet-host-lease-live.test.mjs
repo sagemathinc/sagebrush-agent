@@ -9,9 +9,10 @@ import { newId } from "../lib/fleet/index.mjs";
 import { withFenceLock, holdsFenceLock } from "../lib/fleet/host/fence.mjs";
 import { activationLock, runHelper, watchdogTimer, writeRecord, MARGIN_MS } from "../lib/fleet/host/lease.mjs";
 import { activeTurns, liveLease, turnScopePattern } from "../lib/fleet/host/lease-live.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const A = newId();
-const tmp = (n) => mkdtempSync(join(tmpdir(), `sb-lease-live-${n}-`));
+const tmp = (n) => tmpDir(`sb-lease-live-${n}-`);
 const T = (i) => i.toString(16).padStart(32, "0");
 
 /** A clock at boot B ms (CLOCK_BOOTTIME) and monotonic M µs; a systemd whose one watchdog timer is waiting. */

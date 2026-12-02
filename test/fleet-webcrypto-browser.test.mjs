@@ -21,6 +21,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path, { posix } from "node:path";
 import { test } from "node:test";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const ROOT = new URL("..", import.meta.url);
 // (per launch: until Chromium asks for the page; SAGEBRUSH_CHROME_ASK_MS shortens it for the relaunch controls)
@@ -112,7 +113,7 @@ test("headless Chromium: the core with the WebCrypto backend passes every shared
   const launches = [];
   /** One launch with its own profile and process group; stop() kills it and waits, bounded, then removes the profile. */
   const launch = () => {
-    const profile = mkdtempSync(path.join(tmpdir(), "fleet-webcrypto-"));
+    const profile = tmpDir("fleet-webcrypto-");
     // (--no-sandbox: containers and Ubuntu 24.04 runners refuse the namespaces Chromium's sandbox needs, and the page
     // loads nothing but the files above, from this loopback server)
     const args = ["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--password-store=basic",

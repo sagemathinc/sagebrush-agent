@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { NOLOGIN, QUOTA_INODES, provisioner } from "../lib/fleet/host/provision.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const A = "abcdefghijklmnopqrstuvwxya", T1 = "tagtagtagtagtagtagtagtagaa", T2 = "bbbbbbbbbbbbbbbbbbbbbbbbbe";
 const UID = 70000, G1 = 80000, G2 = 80001;
@@ -16,10 +17,8 @@ const USER = `sb-${A}`, HOME = `/srv/sagebrush/agents/${A}/home`;
 const host = (e) => !(e instanceof FleetError) && e.code === "effect_failed";
 const grantAgent = (over = {}) => ({ agent: A, client: "claude", root: false, tags: [T1, T2], config: { resources: { disk_gb: 50 } }, ...over });
 
-let seq = 0;
 function setup({ quota = { mount: "/srv" }, passwd = {}, group = {}, over = {}, refuseCheck = null } = {}) {
-  const root = join(os.tmpdir(), `sb-prov-${process.pid}-${seq++}`);
-  fs.rmSync(root, { recursive: true, force: true });
+  const root = tmpDir("sb-prov-");
   fs.mkdirSync(join(root, "etc"), { recursive: true });
   fs.mkdirSync(join(root, "srv"), { recursive: true }); // as on any Ubuntu host
   fs.writeFileSync(join(root, "etc/subuid"), "someone:100000:65536\n");

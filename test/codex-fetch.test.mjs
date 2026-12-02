@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { CodexFetchError, FETCH, archiveBounds, cacheRoot, download, ensureCodex, memberPath, platformKey, tarSink, treeMatches } from "../lib/codex-fetch.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 
@@ -80,7 +81,7 @@ function server(routes) {
   f.calls = [];
   return f;
 }
-const scratch = () => mkdtempSync(join(tmpdir(), "codex-cache-"));
+const scratch = () => tmpDir("codex-cache-");
 const rootIn = (dir) => join(dir, "sagebrush-agent", "codex");
 const run = (dir, pin, fetchFn, more = {}) => ensureCodex({ root: rootIn(dir), pin, platform: "linux-x64", fetchFn, ...more });
 const refused = async (p, code, re) => {

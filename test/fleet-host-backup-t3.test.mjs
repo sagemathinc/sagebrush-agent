@@ -14,6 +14,7 @@ import { advance, newJournal, readJournal, recoverBackup, withJournalLock, write
 import { recoverLeftover } from "../lib/fleet/host/backup-scheduler.mjs";
 import { raiseFence } from "../lib/fleet/host/fence.mjs";
 import { agentSliceCgroup, backupScopeCgroup } from "../lib/fleet/host/names.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const RUN = "20261126T030000Z-abcdefgh";
 const STOP_BOUND_MS = 5000 + 1000; // (lease.mjs: the kill's wait, KILL_WAIT_MS, and its first polls)
@@ -23,7 +24,7 @@ const STOP_BOUND_MS = 5000 + 1000; // (lease.mjs: the kill's wait, KILL_WAIT_MS,
  * target (members[0]) has processes; `stuck` can't be thawed; the worker's scope reaps only after `reapAfterMs`.
  */
 function world({ reapAfterMs = 20_000 } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-t3-"));
+  const root = tmpDir("sb-t3-");
   const dir = join(root, "backup"), fenceDir = join(root, "fence"), leaseDir = join(root, "lease"), leaseFence = join(root, "lease-fence");
   for (const d of [dir, fenceDir, leaseDir, leaseFence]) mkdirSync(d, { recursive: true, mode: 0o700 });
   const members = Array.from({ length: 64 }, () => newId());

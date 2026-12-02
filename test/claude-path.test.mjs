@@ -7,6 +7,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bindExecutable, boundedRun, heldSpawn, CLAUDE_PATH_REASONS, claudeVersionOf, ClaudePathError, minimalEnv, recheck } from "../lib/claude-path.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const skip = process.platform === "win32" ? "POSIX only" : false;
 const UID = process.getuid?.();
@@ -39,7 +40,7 @@ async function gone(pid) {
   return false;
 }
 function base() {
-  const b = mkdtempSync(join(tmpdir(), "sb-cp-")); // (/tmp-like: root-owned sticky above, this folder 0700 and ours)
+  const b = tmpDir("sb-cp-"); // (/tmp-like: root-owned sticky above, this folder 0700 and ours)
   chmodSync(b, 0o700);
   return b;
 }
@@ -254,7 +255,7 @@ test("claude-path: PATH keeps a folder only if it and every folder above it, res
 test("claude-path: with no folder qualified, PATH is /dev/null and a helper in the working folder isn't found", { skip }, () => {
   const none = minimalEnv({ lstat: () => { throw new Error("EACCES"); }, realpath: (p) => p }).PATH;
   assert.equal(none, "/dev/null");
-  const dir = mkdtempSync(join(tmpdir(), "sb-cwd-"));
+  const dir = tmpDir("sb-cwd-");
   const mark = join(dir, "ran");
   writeFileSync(join(dir, "sbhelper"), `#!/bin/sh\necho x > ${JSON.stringify(mark)}\n`);
   chmodSync(join(dir, "sbhelper"), 0o755);

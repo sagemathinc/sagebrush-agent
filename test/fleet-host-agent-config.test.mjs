@@ -14,6 +14,7 @@ import { FleetError } from "../lib/fleet/index.mjs";
 import {
   CURRENT_TMP, EMPTY_CONFIG_HASH, MAX_FILES, MAX_GENERATIONS, configHash, devOf, generationHash, importGeneration, readConfigTree, readGenerationDir, setCurrent,
 } from "../lib/fleet/host/agent-config.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1;
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
@@ -21,7 +22,7 @@ const O = { uid: UID };
 
 /** A fresh tree root, 0700. */
 function tree() {
-  const base = mkdtempSync(join(tmpdir(), "sb-cfg-"));
+  const base = tmpDir("sb-cfg-");
   chmodSync(base, 0o700);
   const root = join(base, "agent-config");
   mkdirSync(root, { mode: 0o700 });

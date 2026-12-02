@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { BACKUP_BIN, BACKUP_PIN, realBackupBinary } from "../lib/fleet/host/backup-binary.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const REPO = fileURLToPath(new URL("..", import.meta.url));
@@ -19,7 +20,7 @@ const notGranted = (e) => e instanceof FleetError && e.code === "not_granted";
 
 /** A release whose bin/sagebrush-agent-backup is a script that marks each run and answers `snapshots`. */
 function release({ pinOf = (b) => hex(b), mode = 0o755 } = {}) {
-  const r = mkdtempSync(join(tmpdir(), "sb-bpin-"));
+  const r = tmpDir("sb-bpin-");
   chmodSync(r, 0o755);
   for (const d of ["bin", "lib", "lib/fleet", "lib/fleet/host"]) { mkdirSync(join(r, d), { mode: 0o755 }); chmodSync(join(r, d), 0o755); }
   const marker = join(r, "ran");

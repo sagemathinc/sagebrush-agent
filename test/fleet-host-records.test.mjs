@@ -12,10 +12,11 @@ import { checkTransferForHost } from "../lib/fleet/core/verify.mjs";
 import { checkGrantState, entryDigest, nextRecords, verifyGrant as hostVerifyGrant } from "../lib/fleet/host/grant.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { MAX_NONCES, checkTransfers, hostRecords, hostRecordsFromCert, recordTransfer } from "../lib/fleet/host/host-records.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-records-")), "state");
+const fresh = () => join(tmpDir("sb-records-"), "state");
 const okIntent = async () => {};
 const d = (s) => sha256b64(Buffer.from(String(s)));
 const X = newId(), Y = newId(), Z = newId();

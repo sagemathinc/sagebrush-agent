@@ -18,6 +18,7 @@ import { STAGED,
   readMarker, readRecord, recordName, recoveryStep, restoreReady, retryRecord, runTime, stagingDir, stagingName, step as rawStep,
   writeRecord, digestsWhole, checkFillReport, readFillReport, writeFillReport, readRegular, MAX_RECORD_BYTES,
 } from "../lib/fleet/host/restore-record.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
@@ -28,7 +29,7 @@ const SNAP = "a".repeat(64), SNAP2 = "b".repeat(64);
 const ID = (ino) => ({ dev: "2049", ino, uid: 70000, gid: 70000, mode: 0o700, projid: 70000 });
 const DEST = { home: ID("131"), sessions: ID("132") };
 const HX = (c) => c.repeat(64);
-const fresh = () => mkdtempSync(join(tmpdir(), "sb-restore-"));
+const fresh = () => tmpDir("sb-restore-");
 /** A class's digest list hash, as its restore-stage would report it (distinct per class and attempt). */
 const H = (r, cls) => String(CLASSES[r.kind].indexOf(cls) + 1).repeat(2) + r.attempt + "f".repeat(61);
 /** Every class's hash not yet recorded, recorded (the "digest" step), as a whole staging records them. */
@@ -507,7 +508,7 @@ test("records are read as one regular file: a link, a FIFO, a socket or an overs
   execFileSync("mkfifo", [file]);
   refused(() => readRecord("agent", r.id, { dir }), "bad_form");
   rmSync(file);
-  execFileSync("python3", ["-I", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])", file]);
+  execFileSync("python3", ["-I", "-c", "import os,socket,sys; os.chdir(os.path.dirname(sys.argv[1])); s=socket.socket(socket.AF_UNIX); s.bind(os.path.basename(sys.argv[1]))", file]);
   refused(() => readRecord("agent", r.id, { dir }), "bad_form");
   rmSync(file);
   // Longer than any record can be, even when it starts as a valid one.
@@ -811,6 +812,6 @@ test("readRegular: lstat, a no-follow open, fstat of the SAME object; anything d
   fs.symlinkSync(p, join(dir, "l"));
   fs.mkdirSync(join(dir, "d"));
   execFileSync("mkfifo", [join(dir, "q")]);
-  execFileSync("python3", ["-I", "-c", "import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])", join(dir, "s")]);
+  execFileSync("python3", ["-I", "-c", "import os,socket,sys; os.chdir(os.path.dirname(sys.argv[1])); s=socket.socket(socket.AF_UNIX); s.bind(os.path.basename(sys.argv[1]))", join(dir, "s")]);
   for (const n of ["l", "d", "q", "s"]) refused(() => readRegular(join(dir, n), 100, "it"), "bad_form");
 });

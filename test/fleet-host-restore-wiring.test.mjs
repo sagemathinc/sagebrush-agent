@@ -19,6 +19,7 @@ import { EMPTY_LISTING } from "../lib/fleet/host/restore-adapters.mjs";
 import { anyRestoreScope, liveStop, restoreWorkerSeam, startDetached, workerDeps } from "../lib/fleet/host/restore-wiring.mjs";
 import { parseWorkerArgv, workerMain } from "../lib/fleet/host/restore-worker-main.mjs";
 import { workerScope } from "../lib/fleet/host/restore-worker.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1;
 const rejects = (p, code) => assert.rejects(p, (e) => (e instanceof FleetError || e?.code) && e.code === code, code);
@@ -203,7 +204,7 @@ test("anyRestoreScope: systemd's list of restore scopes in every state; none is 
 
 /** An open restore with agent A's set requested, and a fence directory. */
 function world({ sets }) {
-  const base = mkdtempSync(join(tmpdir(), "sb-wiring-"));
+  const base = tmpDir("sb-wiring-");
   const dir = join(base, "restore"), fenceDir = join(base, "fence");
   mkdirSync(dir, { mode: 0o700 });
   mkdirSync(fenceDir, { mode: 0o700 });
@@ -276,7 +277,7 @@ test("the worker's deps: identify without an input; the adapters (and isEmpty) o
     classes: Object.fromEntries(["home", "sessions"].map((c, i) => [c, { dest: { epoch: EPOCH, fsid: FSID, object: obj({ ino: i + 1 }) }, owners: { uids: [70000], gid: 70000, projid: 70000 }, unrestorable: [] }])) };
   const fillSet = deps.filler({ admit: async () => {}, veto: async () => false }, input);
   assert.equal(typeof fillSet, "function", "the fill driver over the adapters");
-  const expectDir = join(mkdtempSync(join(tmpdir(), "sb-wiring-x-")), "expect");
+  const expectDir = join(tmpDir("sb-wiring-x-"), "expect");
   const d2 = workerDeps({ launch: launcher(), mount: "/", fenceRaised: async () => true, sliceEmpty: async () => true, adapterOpts: { expectDir, rootUid: UID, rootGid: process.getgid() } });
   d2.filler({ admit: async () => {}, veto: async () => false }, input);
   assert.equal(await d2.isEmpty("agent", a, "home", { epoch: EPOCH, fsid: FSID, object: obj({ ino: 1 }) }), true, "the empty listing");
@@ -284,7 +285,7 @@ test("the worker's deps: identify without an input; the adapters (and isEmpty) o
 
 test("the live stop proof: the restore fence raised and the agent's slice empty, asked now; an unreadable slice is never empty", async () => {
   const a = newId();
-  const fenceDir = mkdtempSync(join(tmpdir(), "sb-wiring-f-"));
+  const fenceDir = tmpDir("sb-wiring-f-");
   let count = 0;
   const asked = [];
   const sys = { procCount: (unit) => { asked.push(unit); if (count === null) throw new Error("EIO"); return count; } };
@@ -360,7 +361,7 @@ test("the seam's imports, composed: an agent set at files_validated, its live tr
   const { chmodSync, statSync } = await import("node:fs");
   for (const [recorded, mode] of [[true, "ok"], [false, "ok"], [true, "held"], [true, "substitute"]]) {
     const a = newId(), key = `agent-${a}`;
-    const base = mkdtempSync(join(tmpdir(), "sb-wiring-imp-"));
+    const base = tmpDir("sb-wiring-imp-");
     const dir = join(base, "restore"), staging = join(base, "staging"), expectDir = join(base, "expect");
     for (const d of [dir, staging, expectDir]) mkdirSync(d, { mode: 0o700 });
     writeFileSync(join(dir, BEGIN), JSON.stringify({ v: 1, snapshot: hex("1"), manifest_sha256: hex("2"), run: RUN, state: "done" }) + "\n", { mode: 0o600 });
@@ -419,7 +420,7 @@ test("the seam's abandons, composed: an archive's accepted intent finished by th
   const { chmodSync, rmSync, readdirSync } = await import("node:fs");
   for (const mode of ["ok", "another-object", "swapped-after-clean"]) {
     const d = newId(), key = `archive-${d}`;
-    const base = mkdtempSync(join(tmpdir(), "sb-wiring-ab-"));
+    const base = tmpDir("sb-wiring-ab-");
     chmodSync(base, 0o700);
     const dir = join(base, "restore"), staging = join(base, "staging"), expectDir = join(base, "expect"), lib = join(base, "lib");
     for (const x of [dir, staging, expectDir, lib]) mkdirSync(x, { mode: 0o700 });

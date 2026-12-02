@@ -22,6 +22,7 @@ import { parseOpenTarget } from "../lib/fleet/core/relay.mjs";
 import { x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { netChannel, wsOpen } from "../lib/fleet/browser/channel-net.mjs";
 import { channelKey } from "../lib/fleet/browser/sidecar-net.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -57,7 +58,7 @@ async function world(t, plan, { wrapOpen = (o) => o } = {}) {
   const H = key(), encKey = x25519Generate();
   const fp = await hostFingerprint(host, H.raw, encKey.raw);
   const cert = await verifyHostCert(seal("sb.host-cert.v1", sN, { fleet, aud: AUD, chain_seq: 0, host, sign_key: b64(H.raw), enc_key: b64(encKey.raw), fingerprint: b64(fp), name: "box", at_ms: 1 }, N), { ...ctx, chain });
-  const dir = mkdtempSync(join(tmpdir(), "net-channel-resume-"));
+  const dir = tmpDir("net-channel-resume-");
   const lock = await lockDir(dir);
   const store = openChannelStore(dir, lock);
   const app = channelKey();

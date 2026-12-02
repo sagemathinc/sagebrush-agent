@@ -11,6 +11,7 @@ import { askedNote, fakeCreateServer, fakeQuery, inlinedImages, texText } from "
 import { TaskStore } from "../lib/tasks.mjs";
 import { TaskTurns } from "../lib/task-turns.mjs";
 import { checkRequest } from "../lib/tasks-schema.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 // (Delegate is refused on Windows in this version: its rows here are declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 
@@ -19,7 +20,7 @@ const until = async (f, ms = 10000) => { const t = Date.now(); while (!f()) { if
 
 for (const [what, docs, changed] of [["a notebook: a closing note added", [{ path: "a.ipynb", kind: "notebook", content: NB }], ["a.ipynb", "modified"]], ["no notebook: a note written", [{ path: "notes.md", kind: "file", content: "hi" }], ["fake-delegate.md", "added"]]]) {
   test(`the fake model on a task's turn: ${what}, then a proposal`, WIN_DELEGATE, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "sb-fake-task-"));
+    const dir = tmpDir("sb-fake-task-");
     try {
       const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
       const turns = new TaskTurns({ store, query: fakeQuery, createServer: fakeCreateServer, free: () => 1e12 });
@@ -38,7 +39,7 @@ for (const [what, docs, changed] of [["a notebook: a closing note added", [{ pat
 // (an Ask for changes: round 2 carries the person's note, "Asked: <note>", in the file round 1 changed)
 const TEX = "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n";
 const round2 = async (docs, note) => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-fake-ask-"));
+  const dir = tmpDir("sb-fake-ask-");
   const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
   const turns = new TaskTurns({ store, query: fakeQuery, createServer: fakeCreateServer, free: () => 1e12 });
   const task = store.start(checkRequest("tasks.start", { title: "t", prompt: "do it", target: "local", run: false, docs })).task;
@@ -84,7 +85,7 @@ test("the fake model's read report: a task turn on a notebook with a picture say
   const withPlot = JSON.stringify({ cells: [{ cell_type: "code", id: "p", metadata: {}, source: "plot()", execution_count: 1, outputs: [{ output_type: "display_data", data: { "image/png": png, "text/plain": ["<Figure>"] }, metadata: {} }] }], metadata: {}, nbformat: 4, nbformat_minor: 5 });
   assert.equal(inlinedImages(withPlot), 1, "the raw file inlines it");
   assert.equal(inlinedImages(JSON.stringify({ kind: "image", mime: "image/png", bytes: 37500 })), 0);
-  const dir = mkdtempSync(join(tmpdir(), "sb-fake-report-"));
+  const dir = tmpDir("sb-fake-report-");
   try {
     const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
     const turns = new TaskTurns({ store, query: fakeQuery, createServer: fakeCreateServer, free: () => 1e12 });

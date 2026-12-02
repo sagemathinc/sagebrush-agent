@@ -16,6 +16,7 @@ import { PassThrough, Writable } from "node:stream";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
 import { permissionDigest } from "../lib/canon.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 const F = 64 * 1024;
@@ -23,7 +24,7 @@ const F = 64 * 1024;
 function agent({ userMode, projectMode, localMode, configMode } = {}) {
   // (the runner's working folder: where it started the agent; native mode works there. And a home of its own, so the
   //  person's settings are the row's, never this machine's)
-  const runnerCwd = realpathSync(mkdtempSync(join(tmpdir(), "runner-cwd-")));
+  const runnerCwd = realpathSync(tmpDir("runner-cwd-"));
   const home = join(runnerCwd, ".home");
   mkdirSync(join(home, ".claude"), { recursive: true });
   if (userMode) writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { defaultMode: userMode } }));
@@ -244,7 +245,7 @@ test("native: the Sagebrush workspace tools keep their own rules (removing a fil
 
 test("over the loopback address, native true is not taken: tools-only, logged, and Bash refused", async () => {
   const logs = [];
-  const scratch = mkdtempSync(join(tmpdir(), "runner-cwd-"));
+  const scratch = tmpDir("runner-cwd-");
   const server = new AgentServer({ query: fakeQuery, log: (m) => logs.push(m), runnerCwd: scratch });
   server.createServer = fakeCreateServer;
   const port = await server.listen();
@@ -397,7 +398,7 @@ test("native: removing a workspace file asks even when the person's rules let th
 
 test("each session's transcript is deleted where it ran: the runner's folder for a native one, the agent's own for the rest", async () => {
   const deleted = [];
-  const scratch = mkdtempSync(join(tmpdir(), "runner-cwd-"));
+  const scratch = tmpDir("runner-cwd-");
   const server = new AgentServer({ query: fakeQuery, log: () => {}, runnerCwd: scratch, deleteSession: async (id, o) => { deleted.push([id, o.dir]); } });
   const own = server.cwd;
   try {
@@ -431,7 +432,7 @@ test("native: a workspace remove the permission callback lets through is asked o
 // (an in-process --stdio server whose resolver the row holds: what a Stop, a new grant or a queued message does while the
 //  mode is being resolved)
 function held() {
-  const scratch = mkdtempSync(join(tmpdir(), "runner-cwd-"));
+  const scratch = tmpDir("runner-cwd-");
   const calls = [];
   let release;
   const gate = new Promise((r) => (release = r));
@@ -536,7 +537,7 @@ test("native without a resolver: the turn ends as an error; tools-only needs non
 
 test("a native session's transcript that can't be deleted is logged under the runner's folder, where it is", async () => {
   const logs = [];
-  const scratch = mkdtempSync(join(tmpdir(), "runner-cwd-"));
+  const scratch = tmpDir("runner-cwd-");
   const server = new AgentServer({ query: fakeQuery, log: (m) => logs.push(m), runnerCwd: scratch, deleteSession: async () => { throw new Error("no"); } });
   try {
     server.sessions.add("native-9"); server.sessionDirs.set("native-9", scratch);

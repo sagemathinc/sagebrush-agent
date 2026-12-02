@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { conformTurnEvent, cut, pageId, split } from "../lib/turn-bounds.mjs";
 import { eventProblem } from "../lib/tasks.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 // (Delegate is refused on Windows in this version: its rows here are declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 
@@ -138,7 +139,7 @@ test("a task's turn records its events conformed: a tool call whose id the page 
   const { TaskTurns, TASK_SERVER } = await import("../lib/task-turns.mjs");
   const { checkRequest } = await import("../lib/tasks-schema.mjs");
   const { fakeCreateServer } = await import("../lib/fake.mjs");
-  const dir = mkdtempSync(join(tmpdir(), "sb-bounds-"));
+  const dir = tmpDir("sb-bounds-");
   try {
     const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
     const task = store.start(checkRequest("tasks.start", { title: "t", prompt: "p", target: "local", run: false, docs: [{ path: "a.txt", kind: "file", content: "x" }] })).task;

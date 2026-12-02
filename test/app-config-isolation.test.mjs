@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 const require = createRequire(import.meta.url);
@@ -27,7 +28,7 @@ const skip = process.platform === "win32" || !cli ? "no Claude CLI for this plat
 const APP = "http://127.0.0.1:41234";
 
 function fixtures() {
-  const root = mkdtempSync(join(tmpdir(), "sb-appcfg-"));
+  const root = tmpDir("sb-appcfg-");
   const d = { root, home: join(root, "home"), cfg: join(root, "cfg"), ws: join(root, "ws"), tmp: join(root, "tmp"), mark: join(root, "MARK") };
   for (const x of [d.home, d.cfg, join(d.ws, ".claude"), join(d.tmp, ".claude")]) mkdirSync(x, { recursive: true });
   const sentinel = join(root, "sentinel.sh");

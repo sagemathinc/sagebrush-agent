@@ -13,6 +13,7 @@ import { LEASE_ROUTE, handleLease } from "../lib/fleet/core/lease-service.mjs";
 import { RESPONSE_MAX, SEND_CLASSES, leaseDeps } from "../lib/fleet/host/lease-client.mjs";
 import { LeaseMachine } from "../lib/fleet/host/lease-machine.mjs";
 import { readRecord } from "../lib/fleet/host/lease.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = JSON.parse(readFileSync(new URL("./fixtures/fleet-fixtures.json", import.meta.url), "utf8"));
 const E = F.leases;
@@ -101,7 +102,7 @@ test("interop end to end: the host's request, the service's REAL handler, the ho
   assert.equal(v.body.request, hash);
   assert.equal(v.body.host_key, cert.body.fingerprint);
   // Through the LeaseMachine: request, send, accept, arm and publish.
-  const dir = mkdtempSync(join(tmpdir(), "sb-lc-")), timers = {};
+  const dir = tmpDir("sb-lc-"), timers = {};
   const clock = { boot: () => 1_000_000, mono: () => 1_000_000_000 + 7_000_000_000 };
   const sys = {
     arm: async (argv) => { const unit = argv.find((a) => a.startsWith("--unit=")).slice(7); timers[`${unit}.timer`] = { active: "active", sub: "waiting", next: Number(argv.find((a) => a.startsWith("--on-boot=")).slice(10, -2)) }; },

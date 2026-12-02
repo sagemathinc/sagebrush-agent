@@ -9,6 +9,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { newRestoreRun } from "../lib/fleet/host/restore-record.mjs";
 import { HOSTSTORE_BLOCKS_KB, HOSTSTORE_INODES, HOSTSTORE_PROJID, hostAttempts, removeHostStage, stageHostStore, stagedHostCopy } from "../lib/fleet/host/restore-hoststage.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const RUN = newRestoreRun(1795500000000, () => Buffer.alloc(6));
@@ -27,7 +28,7 @@ function plantAttempt(staging, n, { marked = true, leaf = "run1", marker } = {})
 
 /** The fakes: the binary (listing and usage), setquota, the launcher (its stage writes the attempt), removeUnder. */
 function world({ usage = {}, quotaCode = 0, stageCode = 0, stageMarks = true, inStore = true } = {}) {
-  const staging = private_(join(mkdtempSync(join(tmpdir(), "sb-hs-")), "staging"));
+  const staging = private_(join(tmpDir("sb-hs-"), "staging"));
   const calls = [];
   const deps = {
     mount: "/srv/sagebrush",
@@ -108,7 +109,7 @@ test("refusals: over the bound, no quota, a quota hit, another failure, an unmar
 });
 
 test("the copy is found only as one marked attempt with one leaf, every ancestor a private directory", () => {
-  const staging = private_(join(mkdtempSync(join(tmpdir(), "sb-hs-")), "staging"));
+  const staging = private_(join(tmpDir("sb-hs-"), "staging"));
   assert.equal(stagedHostCopy(RUN, { staging, uid: UID }), null);
   plantAttempt(staging, 1, { marked: false });
   assert.equal(stagedHostCopy(RUN, { staging, uid: UID }), null, "unmarked: none");
@@ -116,13 +117,13 @@ test("the copy is found only as one marked attempt with one leaf, every ancestor
   assert.equal(stagedHostCopy(RUN, { staging, uid: UID }), join(att(staging, 2), "data", "run1"));
   plantAttempt(staging, 4);
   refused(() => stagedHostCopy(RUN, { staging, uid: UID }), "not_granted"); // (two marked)
-  const two = private_(join(mkdtempSync(join(tmpdir(), "sb-hs-")), "staging"));
+  const two = private_(join(tmpDir("sb-hs-"), "staging"));
   plantAttempt(two, 1);
   private_(join(att(two, 1), "data", "other"));
   refused(() => stagedHostCopy(RUN, { staging: two, uid: UID }), "not_granted"); // (two leaves)
   // An ancestor that isn't a private directory (group or other writable): refused (moved from the context rows).
   for (const level of [join(RUN), join(RUN, "host"), join(RUN, "host", "hoststore")]) {
-    const s = private_(join(mkdtempSync(join(tmpdir(), "sb-hs-")), "staging"));
+    const s = private_(join(tmpDir("sb-hs-"), "staging"));
     plantAttempt(s, 1);
     chmodSync(join(s, level), 0o777);
     // (an unmarked/unlisted path is never reached; a marked one under a writable ancestor refuses)
@@ -132,7 +133,7 @@ test("the copy is found only as one marked attempt with one leaf, every ancestor
 });
 
 test("close's removal: every hoststore attempt of the run by its exact name; begin's close requires it, before the commit", async () => {
-  const staging = private_(join(mkdtempSync(join(tmpdir(), "sb-hs-")), "staging"));
+  const staging = private_(join(tmpDir("sb-hs-"), "staging"));
   plantAttempt(staging, 1, { marked: false });
   plantAttempt(staging, 2);
   const removed = [];
@@ -140,7 +141,7 @@ test("close's removal: every hoststore attempt of the run by its exact name; beg
   assert.deepEqual(removed, [[staging, `${RUN}/host/hoststore/1`, "hoststage"], [staging, `${RUN}/host/hoststore/2`, "hoststage"]]);
   // close without the removal: refused before anything (bad_form), nothing committed.
   const { close } = await import("../lib/fleet/host/restore-begin.mjs");
-  const dir = private_(join(mkdtempSync(join(tmpdir(), "sb-hs-")), "restore"));
+  const dir = private_(join(tmpDir("sb-hs-"), "restore"));
   await rejects(close({ now: () => 1, restoreRaised: () => false }, { dir }), "bad_form");
   assert.equal(existsSync(join(dir, "plan.json")), false);
   void newId;
@@ -155,7 +156,7 @@ test("isolation: every set's staging discard (the fill's, and the abandon finish
     : readFileSync(p).toString("base64"));
   for (const kind of ["agent", "archive", "tag"]) {
     for (const all of [false, true]) {
-      const staging = private_(join(mkdtempSync(join(tmpdir(), "sb-hs-iso-")), "staging"));
+      const staging = private_(join(tmpDir("sb-hs-iso-"), "staging"));
       plantAttempt(staging, 1);
       plantAttempt(staging, 2, { marked: false });
       const id = newId();

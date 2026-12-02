@@ -17,6 +17,7 @@ import { TaskRpc } from "../lib/task-rpc.mjs";
 import { TaskTurns, TASK_SERVER } from "../lib/task-turns.mjs";
 import { TaskStore } from "../lib/tasks.mjs";
 import { checkRequest } from "../lib/tasks-schema.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 // (Delegate is refused on Windows in this version: its rows here are declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 // (procInfo reads /proc or ps; Windows has neither, and its identity source (GetProcessTimes) isn't wired while runs are off there)
@@ -73,7 +74,7 @@ const RUNTIME = (() => {
 const T = RUNTIME ? {} : { skip: "needs a node that keeps TMPDIR and TZDIR in a child's environment, or deno on PATH" };
 
 function setup({ mode = "report", enabled = true, run = true, root = null, limits = {}, zoneSource } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-runner-"));
+  const dir = tmpDir("sb-runner-");
   const fake = join(dir, "fake");
   mkdirSync(fake);
   writeFileSync(join(fake, "deno.cjs"), FAKE);
@@ -184,7 +185,7 @@ test("the wall bound kills a run that outlives its cells' time; too much output 
 });
 
 test("paths: a space works; a comma anywhere Deno must be granted makes runs unavailable, nothing started; a path outside the copy is refused", { ...T, ...WIN_DELEGATE }, async () => {
-  const base = mkdtempSync(join(tmpdir(), "sb-runner-paths-"));
+  const base = tmpDir("sb-runner-paths-");
   const c = setup({ root: join(base, "with,comma", "tasks") });
   await assert.rejects(c.runner.run(c.task, "nb dir/a.ipynb"), (e) => e.code === "unavailable" && /comma/.test(e.message));
   assert.equal(c.spawned.length, 0);
@@ -197,7 +198,7 @@ test("paths: a space works; a comma anywhere Deno must be granted makes runs una
 });
 
 test("the zone data: copied only as pinned; a changed file or a link in the source makes runs unavailable, nothing started; its bytes count in the task's budget", { ...T, ...WIN_DELEGATE }, async () => {
-  const src = mkdtempSync(join(tmpdir(), "sb-zones-"));
+  const src = tmpDir("sb-zones-");
   cpSync(TZ_SOURCE, src, { recursive: true });
   writeFileSync(join(src, "Europe/Paris"), "not the pinned bytes");
   const t = setup({ zoneSource: src + "/" });
@@ -262,7 +263,7 @@ test("in a turn: notebook_run gives the model the report; calls run one at a tim
 });
 
 test("leftovers of a crash during a run or an undo (run tmp folders, a half-built or dropped copy) are cleared when the store loads; other names are kept", WIN_DELEGATE, () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-runner-left-"));
+  const dir = tmpDir("sb-runner-left-");
   const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
   const task = store.start(checkRequest("tasks.start", { title: "t", prompt: "p", target: "local", run: true, docs: [{ path: "a.ipynb", kind: "notebook", content: NB }] })).task;
   const tdir = store.dir(task), tmp = store.runTmpRoot(task);
@@ -275,7 +276,7 @@ test("leftovers of a crash during a run or an undo (run tmp folders, a half-buil
 });
 
 test("a crash between an undo's two renames: at load the undo is finished (the copy as before the run, the unproposed edit kept); with only the run's copy, that is put back; never both deleted", WIN_DELEGATE, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-runner-undo-"));
+  const dir = tmpDir("sb-runner-undo-");
   const open = () => new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
   let s = open();
   const { task } = s.start(checkRequest("tasks.start", { title: "t", prompt: "p", target: "local", run: true, docs: [{ path: "a.txt", kind: "file", content: "base" }] }));
@@ -330,7 +331,7 @@ test("the zone data is admitted as any write is: against the total as well as th
 
 // ---- an agent that died with a run alive: recovery at the next load (the backstop; the lifeline is the real rows')
 function deadAgentFixture(signal) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-runner-dead-"));
+  const dir = tmpDir("sb-runner-dead-");
   const open = (more = {}) => new TaskStore({ root: join(dir, "tasks"), scope: "install-1", ...more }).init();
   const s = open();
   const { task } = s.start(checkRequest("tasks.start", { title: "t", prompt: "p", target: "local", run: true, docs: [{ path: "a.txt", kind: "file", content: "base" }] }));
@@ -435,7 +436,7 @@ test("the watch covers the copy and the run's folder within the entry bound: a r
 });
 
 test("the measure and the watch skip an entry that goes between its listing and its lstat (a run's scratch file come and gone), and still fail on any other error", WIN_DELEGATE, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-runner-gone-"));
+  const dir = tmpDir("sb-runner-gone-");
   const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
   const task = store.start(checkRequest("tasks.start", { title: "t", prompt: "p", target: "local", run: true, docs: [{ path: "a.txt", kind: "file", content: "x" }] })).task;
   writeFileSync(join(store.work(task), "gone.txt"), "here when listed");
@@ -543,7 +544,7 @@ test("procInfo on this computer: its own process is found (start time and group)
 
 test("procInfo (macOS's answers, from a stand-in ps): gone only on ESRCH; a start time and group read; a ps that fails or prints nothing, or another error, is unknown", WIN_PROCINFO, async () => {
   const { procInfo } = await import("../lib/proc-start.mjs");
-  const dir = mkdtempSync(join(tmpdir(), "sb-ps-"));
+  const dir = tmpDir("sb-ps-");
   // (a stand-in ps: prints what out.txt holds, and exits with code.txt's number)
   const ps = join(dir, "ps");
   writeFileSync(ps, `#!/bin/sh\ncat "${dir}/out.txt"\nexit "$(cat "${dir}/code.txt")"\n`);

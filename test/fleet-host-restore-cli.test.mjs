@@ -15,6 +15,7 @@ import { ABANDON, BEGIN, REQUESTS, requestText, writeRequest } from "../lib/flee
 import { setLockPath } from "../lib/fleet/host/restore-worker.mjs";
 import { attestationName, attestationText, intentName } from "../lib/fleet/host/restore-sidecars.mjs";
 import { restoreCommand, restoreRetry, restoreStatus } from "../lib/fleet/host/restore-cli.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const hex = (c) => c.repeat(64);
@@ -41,7 +42,7 @@ function reach(kind, id, target, run = RUN) {
 
 /** A begun, open restore with sets agent-A, archive-D, tag-T, their requests, a fence directory and the exclusion. */
 function world({ state = "done" } = {}) {
-  const base = private_(mkdtempSync(join(tmpdir(), "sb-rcli-")));
+  const base = private_(tmpDir("sb-rcli-"));
   const dir = private_(join(base, "restore")), fenceDir = private_(join(base, "fence"));
   const exclusion = { path: join(private_(join(base, "lib")), "backup-restore.lock"), waitMs: 0, uid: UID };
   const a = newId(), d = newId(), t = newId();
@@ -67,7 +68,7 @@ const snapshotOf = (w, key) => {
 };
 
 test("status: none; then every set's plan run, state, request, abandon state and resume, in key order", async () => {
-  const empty = private_(join(private_(mkdtempSync(join(tmpdir(), "sb-rcli-"))), "restore"));
+  const empty = private_(join(private_(tmpDir("sb-rcli-")), "restore"));
   assert.deepEqual(restoreStatus({ dir: empty, uid: UID }), { v: 1, restore: "none", sets: [] });
   const w = world();
   writeRecord(reach("agent", w.a, "validated"), { dir: w.dir });
@@ -343,7 +344,7 @@ test("the real ops: begin refuses unless the supervisor's unit is definitely not
  * argv and then blocks with a grandchild; a setquota stand-in that does the same (or exits 0 at once with `quick`). */
 async function childWorld({ quickSetquota = false } = {}) {
   const { createHash } = await import("node:crypto");
-  const base = mkdtempSync(join(tmpdir(), "sb-csig-"));
+  const base = tmpDir("sb-csig-");
   const log = join(base, "log"), kids = join(base, "kids");
   const blocking = (what) => Buffer.from(`#!/bin/sh\necho "$$ ${what} $*" >> ${log}\nsleep 60 &\necho $! >> ${kids}\nwait\n`);
   const r = join(base, "release");

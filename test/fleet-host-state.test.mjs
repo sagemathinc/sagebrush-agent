@@ -11,9 +11,10 @@ import { HEALTH, HEALTH_REASONS, hostState, hostStateReaders } from "../lib/flee
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { MARGIN_MS } from "../lib/fleet/host/lease.mjs";
 import { newRecord, newRestoreRun, writeRecord } from "../lib/fleet/host/restore-record.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
-const tmp = (n) => mkdtempSync(join(tmpdir(), `sb-state-${n}-`));
+const tmp = (n) => tmpDir(`sb-state-${n}-`);
 const A = newId(), B = newId();
 const NOW = 1_800_000_000_000, BOOT = 5_000_000;
 

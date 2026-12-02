@@ -13,6 +13,7 @@ import { attestationName, attestationText, intentName } from "../lib/fleet/host/
 import { PLAN, closePlan, newPlan, readPlan, replanSet, updatePlan } from "../lib/fleet/host/restore-plan.mjs";
 import { ABANDON, BEGIN, CLOSED, REQUESTS, begin, close, closeBlockers, readBegin, removeBeneath, restoreOpen, withExclusion } from "../lib/fleet/host/restore-begin.mjs";
 import { killHolder } from "./kill-holder.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // The fixtures here are made with the default modes, and the code under test refuses anything group- or
 // world-writable, as it must. So the file's own umask is fixed (a host's services run with 022): the rows then
@@ -48,7 +49,7 @@ const removeHostStage = async (run) => { removedStages.push(run); };
 
 /** A host: a private lock directory, a restore directory, and fakes that record every outside effect. */
 function host(over = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-begin-"));
+  const root = tmpDir("sb-begin-");
   chmodSync(root, 0o700);
   const dir = join(root, "restore"), lockDir = join(root, "lib");
   mkdirSync(lockDir, { mode: 0o700 });
@@ -191,7 +192,7 @@ test("begin's continuation is bound exactly: another snapshot, a changed store, 
 });
 
 test("an open restore: begin.json AND (no plan, or a plan not closed); unreadable or malformed counts as open", () => {
-  const dir = join(mkdtempSync(join(tmpdir(), "sb-open-")), "restore");
+  const dir = join(tmpDir("sb-open-"), "restore");
   mkdirSync(dir, { recursive: true });
   const { chosen } = chosenOf();
   const b = JSON.stringify({ v: 1, snapshot: SNAP, manifest_sha256: hex("2"), run: RUN, state: "begun" }) + "\n";
@@ -374,7 +375,7 @@ test("close refuses a restore whose begin hasn't finished, and a host with no re
 });
 
 test("closePlan: the one commit point, durable and idempotent; a closed plan's shape", () => {
-  const dir = join(mkdtempSync(join(tmpdir(), "sb-close-")), "restore");
+  const dir = join(tmpDir("sb-close-"), "restore");
   mkdirSync(dir, { recursive: true });
   refused(() => closePlan(1, { dir }), "not_found");
   writeFileSync(join(dir, PLAN), JSON.stringify(newPlan(chosenOf().chosen, RUN)) + "\n");
@@ -514,7 +515,7 @@ test("close: a holder killed before the commit leaves the restore open; after it
 
 test("removeBeneath walks by handle: a nested directory replaced by a link before its open, or moved away after it, never reaches the outside", async () => {
   const mk = () => {
-    const root = mkdtempSync(join(tmpdir(), "sb-rm-"));
+    const root = tmpDir("sb-rm-");
     chmodSync(root, 0o700);
     const top = join(root, "top"), ext = join(root, "outside");
     mkdirSync(join(top, "run", "sub", "deeper"), { recursive: true });

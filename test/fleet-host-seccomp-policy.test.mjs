@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPolicy, expand, FILTER, GROUPS, numbersFile, parseSyscallFilter, serializePolicy, systemdMajorRefusal } from "../lib/fleet/host/seccomp-policy.mjs";
 import { ARTIFACT, check, debLines, FILTER_FIXTURE, generated, NUMBERS_FIXTURE, readPin } from "../scripts/seccomp-policy.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const filterText = readFileSync(FILTER_FIXTURE, "latin1");
 const numbersText = readFileSync(NUMBERS_FIXTURE, "utf8");
@@ -141,7 +142,7 @@ test("CI's comparison accepts exactly the three machine-dependent tails, and not
 });
 
 test("the check command itself: a changed or absent Unlisted section passes, a named or Ungrouped change fails", () => {
-  const dir = mkdtempSync(join(tmpdir(), "sbl-seccomp-"));
+  const dir = tmpDir("sbl-seccomp-");
   const write = (name, text) => { const f = join(dir, name); writeFileSync(f, text, "latin1"); return f; };
   const u = write("unistd_64.h", unistd);
   const v = write("version", "systemd 255 (255.4-1ubuntu8.19)\n+PAM\n");

@@ -18,6 +18,7 @@ import {
   APP_TOKEN, APP_TOKEN_MS, AppTokens, FakeRelay, appTokenKey, appTokenRequest, HEADERS_MAX, RECORD_HEADER_MAX, ROUTE, openTarget, parseOpenTarget, signCommit, suiteNotice, verifyAppOpen,
   verifyCommit, verifyHostOpen,
 } from "../lib/fleet/channel/relay.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const NOW = 1_800_000_000_000;
@@ -66,7 +67,7 @@ async function world(t) {
   const H = key(), encKey = x25519Generate();
   const fp = await hostFingerprint(host, H.raw, encKey.raw);
   const cert = await verifyHostCert(seal("sb.host-cert.v1", sN, { fleet, aud: AUD, chain_seq: 0, host, sign_key: b64(H.raw), enc_key: b64(encKey.raw), fingerprint: b64(fp), name: "box", at_ms: 1 }, N), { ...ctx, chain });
-  const dir = mkdtempSync(join(tmpdir(), "fleet-relay-"));
+  const dir = tmpDir("fleet-relay-");
   const lock = await lockDir(dir);
   t.after(async () => { await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const store = openChannelStore(dir, lock);

@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FleetError } from "../lib/fleet/index.mjs";
 import * as mod from "../lib/fleet/host/restore-validate.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 const { checkCopies, compareTrees, copyKey, encodePath, parseListing, quickCheck, rawPath, sha256File, sqliteCopies } = mod;
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
@@ -106,7 +107,7 @@ test("unrestorable entries: exactly those are left out, one that is present anyw
 test("quick_check on a private copy: a sound database is ok, a WAL is replayed and a hot journal recovered in the copy; corrupt ones fail", async (t) => {
   let sqlite;
   try { sqlite = await import("node:sqlite"); } catch { return t.skip("node:sqlite is unavailable"); }
-  const dir = mkdtempSync(join(tmpdir(), "sb-qc-"));
+  const dir = tmpDir("sb-qc-");
   const make = (path, journal) => {
     const db = new sqlite.DatabaseSync(path);
     db.exec(`PRAGMA journal_mode=${journal}; CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT); CREATE INDEX tv ON t (v);`);
@@ -122,7 +123,7 @@ test("quick_check on a private copy: a sound database is ok, a WAL is replayed a
   db.exec("PRAGMA wal_autocheckpoint=0;");
   const ins = db.prepare("INSERT INTO t (v) VALUES (?)");
   for (let i = 0; i < 500; i++) ins.run(`late ${i}`);
-  const copyDir = mkdtempSync(join(tmpdir(), "sb-qc-copy-"));
+  const copyDir = tmpDir("sb-qc-copy-");
   copyFileSync(wal, join(copyDir, "db")); copyFileSync(wal + "-wal", join(copyDir, "db-wal"));
   db.close();
   assert.deepEqual(await quickCheck(join(copyDir, "db")), { ok: true, result: "ok" });
@@ -145,7 +146,7 @@ test("quick_check on a private copy: a sound database is ok, a WAL is replayed a
 });
 
 test("sha256File: the file's bytes", () => {
-  const d = mkdtempSync(join(tmpdir(), "sb-sha-"));
+  const d = tmpDir("sb-sha-");
   writeFileSync(join(d, "f"), "hello");
   assert.equal(sha256File(join(d, "f")), H("hello"));
 });
@@ -188,7 +189,7 @@ test("SQLite copies: the name follows the main's raw path; every present sidecar
 test("checking the copies: each copy's hash is its entry's first; then quick_check on the main, with its WAL beside it", async (t) => {
   let sqlite;
   try { sqlite = await import("node:sqlite"); } catch { return t.skip("node:sqlite is unavailable"); }
-  const src = mkdtempSync(join(tmpdir(), "sb-cc-src-")), priv = mkdtempSync(join(tmpdir(), "sb-cc-priv-"));
+  const src = tmpDir("sb-cc-src-"), priv = tmpDir("sb-cc-priv-");
   const db = new sqlite.DatabaseSync(join(src, "db"));
   db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t (v TEXT);");
   for (let i = 0; i < 300; i++) db.prepare("INSERT INTO t VALUES (?)").run(`r${i}`);
@@ -197,7 +198,7 @@ test("checking the copies: each copy's hash is its entry's first; then quick_che
   const mainBytes = readFileSync(join(src, "db")), walBytes = readFileSync(join(src, "db-wal"));
   db.close();
   const copies = (wal = walBytes) => {
-    const d = mkdtempSync(join(tmpdir(), "sb-cc-priv-"));
+    const d = tmpDir("sb-cc-priv-");
     writeFileSync(join(d, `${h}.db`), mainBytes); writeFileSync(join(d, `${h}.db-wal`), wal);
     return d;
   };
@@ -206,7 +207,7 @@ test("checking the copies: each copy's hash is its entry's first; then quick_che
   assert.deepEqual(await checkCopies(obs, copies()), { ok: true, failed: [] });
   const w = Buffer.from(walBytes); w[100] ^= 1;
   assert.deepEqual(await checkCopies(obs, copies(w)), { ok: false, failed: ["db"] }, "a copy whose bytes aren't its entry's fails before SQLite reads it");
-  const priv2 = mkdtempSync(join(tmpdir(), "sb-cc-priv2-"));
+  const priv2 = tmpDir("sb-cc-priv2-");
   assert.deepEqual(await checkCopies(obs, priv2), { ok: false, failed: ["db"] });
 });
 

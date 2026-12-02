@@ -13,6 +13,7 @@ import { newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { STEPS } from "../lib/fleet/host/deprovision-record.mjs";
 import { deprovisioner } from "../lib/fleet/host/deprovision.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BOOT = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", FSID = "0000abcd00001234";
 const LAUNCH = "/opt/sagebrush/1/bin/sagebrush-agent-launch";
@@ -20,7 +21,7 @@ const obj = (x = {}) => ({ type: "dir", mode: 0o700, uid: 0, gid: 0, dev: [8, 1]
 
 /** The fake host: a store with a deleted agent, a provisioned record, and a launcher over a small object model. */
 async function setup({ procs = 0, uidEmpty = true, pool = false } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-deprov-"));
+  const root = tmpDir("sb-deprov-");
   const h = await HostStore.open(join(root, "state"));
   const A = newId();
   const uid = h.registry.addAgent(A, 1);
@@ -390,6 +391,8 @@ test("an adapter or command that REJECTS after the abort or the deadline: the pa
   // Each rejects with a plain error (no aborted flag), as a real adapter or runArgv does: on the signal, or after the
   // pass's deadline has passed while it ran (the clock moved past it, then the rejection).
   const onAbort = (sig) => new Promise((_, rej) => sig.addEventListener("abort", () => rej(new Error("killed")), { once: true }));
+  // (a budget far past any real run and inside the 1e7 ms skew: the deadline passes only where the row puts it)
+  const BUDGET = 1_000_000;
   const realNow = Date.now;
   let skew = 0;
   Date.now = () => realNow() + skew;
@@ -409,7 +412,7 @@ test("an adapter or command that REJECTS after the abort or the deadline: the pa
         const dp = mk({ store: t.h, launcher: LAUNCH, mount: "/", fsx: t.fsx, root: t.root, rootUid: 0, ...seams,
           removeNetwork: async () => { effects.push("network"); }, daemonReload: async () => { effects.push("daemon-reload"); }, inPool: () => false });
         skew = 0;
-        const r = await dp.pass(t.A, 10000, ac.signal).then((x) => x, (e) => ({ threw: e.message, aborted: e.aborted }));
+        const r = await dp.pass(t.A, BUDGET, ac.signal).then((x) => x, (e) => ({ threw: e.message, aborted: e.aborted }));
         assert.equal(r.aborted, true, `${seam}, ${how}: ${JSON.stringify(r)}`);
         const done = t.h.deprovision.record(t.A).steps_done;
         if (seam === "run") {
@@ -450,6 +453,10 @@ test("an abort or the deadline at EVERY point of a pass: after it, no effect sta
   // written, renamed, unlinked or removed (expect files included). An expect file already being written is finished
   // whole, so the read inside that write is not a point.
   const { deprovisioner: mk } = await import("../lib/fleet/host/deprovision.mjs");
+  // (the pass's budget: far past any real run, even on a loaded runner, but well inside the 1e7 ms skew a deadline
+  //  trigger adds, so the deadline passes only where the sweep puts it, never on its own: a 10 s budget once ran out
+  //  under load at an unswept point)
+  const BUDGET = 1_000_000;
   const realNow = Date.now;
   let skew = 0;
   Date.now = () => realNow() + skew;
@@ -489,7 +496,7 @@ test("an abort or the deadline at EVERY point of a pass: after it, no effect sta
       return { t, ac, log, dp };
     };
     const base = await make(null);
-    assert.equal((await base.dp.pass(base.t.A, 10000, base.ac.signal)).status, "done");
+    assert.equal((await base.dp.pass(base.t.A, BUDGET, base.ac.signal)).status, "done");
     const n = base.log.points;
     await base.t.close();
     assert.ok(n > 40, `the sweep covers the pass (${n} points)`);
@@ -500,7 +507,7 @@ test("an abort or the deadline at EVERY point of a pass: after it, no effect sta
         const { t, ac, log, dp } = await make({ at, kind });
         const marked = () => t.h.deprovision.record(t.A)?.steps_done.length ?? 0;
         let r;
-        try { r = await dp.pass(t.A, 10000, ac.signal); } catch (e) { r = { threw: e.message, aborted: e.aborted }; }
+        try { r = await dp.pass(t.A, BUDGET, ac.signal); } catch (e) { r = { threw: e.message, aborted: e.aborted }; }
         const what = `point ${at} (${log.fired}, ${kind}): ${JSON.stringify(r)}`;
         assert.ok(log.fired, what);
         assert.deepEqual(log.after, [], `${what}: effects after the trigger`);

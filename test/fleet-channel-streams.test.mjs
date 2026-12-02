@@ -567,3 +567,23 @@ test("a handler can't be registered without its accept hook (fail closed)", () =
   assert.throws(() => server.handle("chat", async () => {}), /accept/);
   assert.throws(() => server.handle("chat", async () => {}, {}), /accept/);
 });
+
+test("a graceful close keeps what came before it: messages not yet read are still read after the peer's done; cancel drops them", async () => {
+  for (const [reason, want] of [["done", ["one", "two", "three"]], ["cancel", []]]) {
+    const w = pair();
+    let server;
+    w.server.handle("chat", async (st) => { server = st; }, OPEN);
+    const p = w.client.open("chat", {});
+    await w.run();
+    const st = await p;
+    const sent = ["one", "two", "three"].map((m) => server.send(text(m)));
+    await w.run();
+    await Promise.all(sent); // (each written: a close drops what is still queued, so the sender waits for these)
+    server.close(reason);
+    await w.run(); // (all three and the close have arrived before the client reads any)
+    const got = [];
+    for await (const m of st) got.push(read(m));
+    assert.deepEqual(got, want, reason);
+    assert.deepEqual(await st.closed, { reason });
+  }
+});

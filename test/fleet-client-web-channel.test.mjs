@@ -390,6 +390,34 @@ test("streamSocket on a real stream: send then close(1000) in one turn: the host
   } finally { r.done(); }
 });
 
+test("streamSocket on a real stream: the host's three messages and its done in one batch: all three are delivered, in order, then close 1000", async () => {
+  const enc = new TextEncoder();
+  const r = await realSocket(async (st) => {
+    await Promise.all([1, 2, 3].map((i) => st.send(enc.encode(`{"result":${i}}`))));
+    st.close("done");
+  });
+  try {
+    await tick(200);
+    assert.deepEqual(r.ev.messages, ['{"result":1}', '{"result":2}', '{"result":3}']);
+    assert.deepEqual(r.ev.closes, [{ code: 1000, reason: "1000 done" }], "onclose after the last message");
+    assert.equal(r.ev.errors, 0);
+  } finally { r.done(); }
+});
+
+test("streamSocket on a real stream: three sends then close(1000) in one turn, the host reading slowly: it gets all three, then done", async () => {
+  const got = [];
+  let hostEnd;
+  const r = await realSocket(async (st) => { for await (const m of st) { got.push(new TextDecoder().decode(m)); await tick(30); } hostEnd = (await st.closed).reason; });
+  try {
+    for (const i of [1, 2, 3]) r.sock.send(`{"result":${i}}`);
+    r.sock.close(1000);
+    await tick(400);
+    assert.deepEqual(got, ['{"result":1}', '{"result":2}', '{"result":3}']);
+    assert.equal(hostEnd, "done");
+    assert.deepEqual(r.ev.closes.map((c) => c.reason), ["1000 done"]);
+  } finally { r.done(); }
+});
+
 test("streamSocket: bytes that aren't UTF-8, or an onmessage that throws, end the stream with error", async () => {
   {
     const st = fakeStream();

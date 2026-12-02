@@ -8,6 +8,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { planNetwork } from "../lib/fleet/host/net.mjs";
 import { NFT_DIR, ipArgv, nftAbsent, replaceTransaction, runtime } from "../lib/fleet/host/runtime.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const A = "abcdefghijklmnopqrstuvwxya", UID = 70007, NS = `sb-${A}`;
 const host = (e) => !(e instanceof FleetError) && e.code === "effect_failed";
@@ -88,10 +89,8 @@ test("the nft transaction deletes exactly this agent's rules by handle and its o
   assert.throws(() => replaceTransaction(listing(), -1, ""), badForm);
 });
 
-let seq = 0;
 function setup(over = {}) {
-  const root = join(os.tmpdir(), `sb-rt-${process.pid}-${seq++}`);
-  fs.rmSync(root, { recursive: true, force: true });
+  const root = tmpDir("sb-rt-");
   fs.mkdirSync(join(root, "run"), { recursive: true });
   const calls = [];
   const run = async (argv, { ms }) => {

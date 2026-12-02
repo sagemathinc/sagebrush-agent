@@ -26,7 +26,7 @@ process.umask(0o022);
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const UID = process.getuid?.() ?? 0;
 const sha = (b) => createHash("sha256").update(b).digest("hex");
-const tmp = (p) => fs.tmpDir(`sb-qual-${p}-`);
+const tmp = (p) => tmpDir(`sb-qual-${p}-`);
 const CG = "/cg";
 const MOUNTINFO = "24 1 0:22 / / rw - ext4 /dev/root rw\n30 24 0:26 / /cg rw,nosuid - cgroup2 cgroup2 rw\n";
 const KERNEL = "6.8.0-45-generic";

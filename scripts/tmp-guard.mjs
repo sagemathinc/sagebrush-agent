@@ -32,7 +32,9 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).p
   // (the command runs as a child; a SIGTERM, SIGINT or SIGHUP the guard gets is passed on to it, and the guard waits
   // for it to finish, so a stopped run's workers stop too and clean up before the check)
   const child = spawn(process.argv[i + 1], process.argv.slice(i + 2), { stdio: "inherit" });
-  const pass = (sig) => () => child.kill(sig);
+  // (a SIGHUP is passed on as SIGTERM: node --test stops its test workers on SIGTERM and SIGINT, but dies of a SIGHUP
+  // without telling them, and they go on writing after the check)
+  const pass = (sig) => () => child.kill(sig === "SIGHUP" ? "SIGTERM" : sig);
   for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, pass(sig));
   const r = await new Promise((res) => {
     child.once("error", (error) => res({ error }));

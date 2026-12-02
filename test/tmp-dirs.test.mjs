@@ -13,6 +13,7 @@ const helper = new URL("./tmp-dirs.mjs", import.meta.url).href;
 const envWith = (over = {}) => {
   const env = { ...process.env, ...over };
   if (!over.SB_KEEP_TMP) delete env.SB_KEEP_TMP;
+  delete env.NODE_TEST_CONTEXT; // (a node --test started from a test runs as a runner of its own, not as this run's worker)
   return env;
 };
 const child = (env = {}) => {
@@ -65,6 +66,34 @@ test("the guard, stopped by SIGTERM, passes it to the test command and waits: it
   const { code } = await ended;
   assert.equal(code, 128 + 15);
   assert.equal(existsSync(dir), false, dir);
+});
+
+test("the guard, stopped by SIGHUP while node --test runs a worker, stops the worker too: no directory is left or made after", { skip: process.platform === "win32" }, async () => {
+  const { spawn } = await import("node:child_process");
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpDir } = await import(helper);
+  const guard = fileURLToPath(new URL("../scripts/tmp-guard.mjs", import.meta.url));
+  // (a test file in this test's own directory: one test that makes a directory, writes its path to a file (node --test
+  // holds a worker's output until the test ends), then waits)
+  const here = tmpDir("sb-tmpdirs-hup-file-"), file = join(here, "hang.test.mjs"), note = join(here, "dir");
+  writeFileSync(file, `import test from "node:test"; import { writeFileSync } from "node:fs"; import { tmpDir } from ${JSON.stringify(helper)};
+test("hangs", async () => { writeFileSync(${JSON.stringify(note)}, tmpDir("sb-tmpdirs-hup-")); await new Promise(() => {}); });`);
+  // (this test's own guard process, by its pid: no other process is signalled)
+  const g = spawn(process.execPath, [guard, "--", process.execPath, "--test", file], { stdio: "ignore", env: envWith() });
+  const ended = new Promise((res) => g.once("exit", (code, signal) => res({ code, signal })));
+  let dir = "";
+  for (let i = 0; i < 300 && !dir; i++) {
+    try { dir = readFileSync(note, "utf8"); } catch {}
+    if (!dir) await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(dir && existsSync(dir), "the worker made its directory");
+  g.kill("SIGHUP");
+  const { code } = await ended;
+  assert.notEqual(code, 0);
+  assert.equal(existsSync(dir), false, dir);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(existsSync(dir), false, "nothing writes after the guard ends");
 });
 
 test("the guard names new sb-* entries by prefix, most first, and none when nothing is new", () => {

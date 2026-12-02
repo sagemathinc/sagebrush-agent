@@ -347,13 +347,12 @@ test("a thaw that keeps throwing: the recovery order can't prove it, so the fenc
   assert.ok(existsSync(join(d.fenceDir, "backup", a)), "never a fence down on a frozen slice");
 });
 
-test("a lease read that never answers: the one idle deadline still holds, and the pass goes on as consistency=crash", { timeout: 10000 }, async () => {
+// (bounded is shown by finishing at all: the read never answers, so without the deadline the pass would hang until the
+//  row's timeout. No wall-clock bound under it: on a loaded CI runner the rest of the pass alone took 8 s once)
+test("a lease read that never answers: the one idle deadline still holds, and the pass goes on as consistency=crash", { timeout: 60_000 }, async () => {
   const { d, members: [a], set, deps } = setup("agent", 1, {}, { activeTurns: () => new Promise(() => {}) });
-  const t0 = Date.now();
   const r = await backupSet(set, RUN, { ...deps, limits: { idleMs: 300, pollMs: 50 } });
-  const took = Date.now() - t0;
   assert.equal(r.outcome, "good"); assert.equal(r.consistency, "crash");
-  assert.ok(took < 3000, `bounded by the idle deadline (took ${took} ms)`);
   assert.equal(existsSync(join(d.fenceDir, "backup", a)), false);
 });
 

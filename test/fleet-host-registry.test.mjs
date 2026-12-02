@@ -154,13 +154,15 @@ test("grant updates move the generation forward only", async () => {
 const failAt = (step, code = "ENOSPC") => {
   const boom = () => { throw Object.assign(new Error(code), { code }); };
   let dirOpen = false;
-  return {
+  const io = {
     ...realIo,
     open: (p, f, m) => { if (step === "open" && f === "w") boom(); dirOpen = f === "r"; return realIo.open(p, f, m); },
     write: (fd, b, o, l) => { if (step === "write") boom(); return realIo.write(fd, b, o, l); },
-    fsync: (fd) => { if ((step === "fsync" && !dirOpen) || (step === "dirfsync" && dirOpen)) boom(); return realIo.fsync(fd); },
+    // (armed once the store is open: the grant state's attach fsyncs its directory too)
+    fsync: (fd) => { if (io.armed !== false && ((step === "fsync" && !dirOpen) || (step === "dirfsync" && dirOpen))) boom(); return realIo.fsync(fd); },
     rename: (a, b) => { if (step === "rename") boom(); return realIo.rename(a, b); },
   };
+  return io;
 };
 
 for (const step of ["open", "write", "fsync", "rename", "dirfsync"]) {
@@ -168,7 +170,9 @@ for (const step of ["open", "write", "fsync", "rename", "dirfsync"]) {
     const dir = fresh();
     const a = newId();
     { const r = await Registry.open(dir); r.addAgent(a, 1); r.setState(a, "running"); r.setState(a, "paused", "pause"); await r.close(); }
-    const r = await Registry.open(dir, { io: failAt(step) });
+    const io = Object.assign(failAt(step), { armed: false });
+    const r = await Registry.open(dir, { io });
+    io.armed = true;
     assert.throws(() => r.setState(a, "running", "resume"), /ENOSPC/);
     assert.equal(r.poisoned, true);
     refused(() => r.agent(a), "outcome_unknown");

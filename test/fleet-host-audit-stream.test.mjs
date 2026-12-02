@@ -23,7 +23,7 @@ const fresh = () => join(tmpDir("sb-audit-"), "audit");
 const lines = (dir, e) => readFileSync(join(dir, `epoch-${e}.log`), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 const open = (dir, o = {}) => openAuditStream(ident(o.id), { dir, limits: SMALL, ...o });
 
-test("genesis: the stream file, epoch 0, the reserve; continuity genesis with every link null; unanchored: degraded, widening refused with the one reason", async () => {
+test("genesis: the stream file, epoch 0, the reserve; continuity genesis with every link null; unanchored: degraded; with refuseUnanchored, widening refused with the one reason", async () => {
   const dir = fresh();
   const s = await open(dir);
   await s.close();
@@ -35,9 +35,29 @@ test("genesis: the stream file, epoch 0, the reserve; continuity genesis with ev
   for (const k of ["fleet", "aud", "host", "cert", "chain_seq", "stream", "epoch", "at_ms"]) assert.ok(Object.hasOwn(c.body, k), k);
   const h = s.health();
   assert.deepEqual([h.state, h.reason, h.completeness], ["degraded_audit", UNANCHORED, "unknown"]);
-  const s2 = await open(dir);
+  const s2 = await open(dir, { refuseUnanchored: true });
   await assert.rejects(auditAdapters(s2).appendIntent({ op: "grant.apply", gen: 1 }, 2000), (e) => e.code === "audit_unavailable" && e.message.includes(UNANCHORED));
   await s2.close();
+});
+
+test("unanchored is a warning by default (ruling Dec 1 2026): a widening intent is written durably and accepted, at genesis and after a restart; health stays degraded_audit with the reason; a stream failed closed still refuses", async () => {
+  const dir = fresh();
+  const s = await open(dir);
+  await auditAdapters(s).appendIntent({ op: "grant.apply", gen: 1 }, 2000);
+  assert.deepEqual([s.health().state, s.health().reason, s.anchored, s.counters.refusals], ["degraded_audit", UNANCHORED, false, 0], "accepted at genesis");
+  await s.close();
+  const s2 = await open(dir);
+  await auditAdapters(s2).appendIntent({ op: "grant.apply", gen: 2 }, 2000);
+  assert.deepEqual([s2.health().reason, s2.counters.refusals], [UNANCHORED, 0], "accepted after a restart, still unanchored");
+  await s2.close();
+  assert.ok(lines(dir, 1).some((r) => r.body.op === "grant.apply" && r.body.phase === "authorized" && r.body.gen === 2), "durable in the new epoch");
+  // A genuine break still refuses: a terminated record with its signature flipped is fail_closed, and the intent too.
+  const p = join(dir, "epoch-1.log");
+  writeFileSync(p, readFileSync(p, "utf8").replace(/"sig":"(.)/g, (m, c) => `"sig":"${c === "A" ? "B" : "A"}`));
+  const s3 = await open(dir);
+  assert.equal(s3.health().state, "fail_closed");
+  await assert.rejects(auditAdapters(s3).appendIntent({ op: "grant.apply", gen: 3 }, 2000), (e) => e.code === "audit_unavailable" && /failed closed/.test(e.message));
+  await s3.close();
 });
 
 test("a restart is restart_unanchored: prior_last is the prior epoch's last record, prev its digest, prior_checkpoint null; still unanchored", async () => {
@@ -496,4 +516,22 @@ test("H6: a record dropped past heldMax keeps health out of ok after the disk re
   await s2.drain();
   assert.equal(s2.health().state, "ok");
   await s2.close();
+});
+
+test("appendAll (slice B's pair.store set): the second of three writes held past the group-commit interval, still ONE fsync covers all three", async () => {
+  let fsyncs = 0, armed = false, n = 0;
+  const io = {
+    open: (p, f, m) => import("node:fs").then((fs) => fs.promises.open(p, f, m)),
+    write: (fh, b) => fh.write(b, 0, b.length, null),
+    fsync: (fh) => { if (armed) fsyncs += 1; return fh.datasync(); },
+    close: (fh) => fh.close(),
+  };
+  const barrier = async (name) => { if (armed && name === "before_append" && ++n === 2) await new Promise((r) => setTimeout(r, 150)); };
+  const s = await open(fresh(), { io, barrier, limits: { ...SMALL, commitMs: 50 } });
+  armed = true;
+  const rec = (i) => ({ op: "pair.store", op_id: b64(new Uint8Array(16).fill(i)), phase: "succeeded", gen: 1, agent: newId(), detail: { pair: { action: "written", receipt_digest: D32(i), transfer_digest: D32(i + 1), replaces: null } } });
+  await s.appendAll([rec(1), rec(3), rec(5)]);
+  assert.equal(fsyncs, 1);
+  armed = false;
+  await s.close();
 });

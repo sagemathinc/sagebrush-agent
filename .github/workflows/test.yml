@@ -83,7 +83,8 @@ jobs:
 
   # The fleet protocol's tests on Node 22 too. Node 22's own Ed25519 verify accepts a forged signature under a
   # small-order public key, while Node 24 and 26 refuse it, so only here would a missing library-side check fail
-  # the shared vectors (test/fixtures/fleet-fixtures.json). No dependencies needed.
+  # the shared vectors (test/fixtures/fleet-fixtures.json). Its one dependency set: the pinned @noble packages the
+  # browser's Noise adapter (lib/fleet/channel/crypto-noble.mjs) and its tests import.
   fleet-node22:
     needs: changes
     # (a failed gate, or one that wrote no output, runs the job: only a gate that ran and said false skips it)
@@ -97,6 +98,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.23.5
+      - run: npm ci --ignore-scripts
       - run: node scripts/tmp-guard.mjs -- node --test "test/fleet-*.test.mjs" test/tags.test.mjs test/canon.test.mjs
 
   # The backup binary (backup/): its licenses and sources (cargo-deny, backup/deny.toml), its third-party list, its

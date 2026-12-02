@@ -696,6 +696,9 @@ export async function build() {
     onRepo("repo: a repo id of 63 hex digits", N, nId, { ...repoAt("machine-c", 4, fpA), repo_id: repoId(4).slice(1) }, "bad_form"),
     onRepo("repo: a key_fp that isn't 32 bytes", N, nId, { ...repoAt("machine-c", 4, fpA), key_fp: fpA.slice(1) }, "bad_form"),
     onRepo("repo: an extra field", N, nId, repoAt("machine-c", 4, fpA, { key: b64(repoKeyBytes(34)) }), "bad_form"),
+    // (the control plane's case: a service key signs no chain entry, so it can neither set nor replace a binding)
+    { name: "repo: signed with a service key", entries: repoChain, append: rawSeal("sb.device-chain.v1", { kind: "service", id: s1Id, alg: "ed25519", key: S1.key },
+      body("repo", repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: fpA2 })), S1), expect: "bad_signature" },
   );
   restore10b();
   // (the removed device on the transfers' removed chain, as the bindings' row does)

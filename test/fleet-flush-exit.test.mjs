@@ -106,3 +106,23 @@ test("the bin runs host and fleet modes through runCommand, and never exits on i
   assert.match(code, /=== "host"\) await runMode\("\.\.\/lib\/fleet\/host\/host-main\.mjs"\)/);
   assert.match(code, /=== "fleet"\) await runMode\("\.\.\/lib\/fleet\/dev-init\.mjs"\)/);
 });
+
+test("runCommand under backpressure: main's 4 MiB and its final JSON line all reach a reader that drains only after main returned (Codex at 90b5032: the wrapper's own exit path)", { skip }, async () => {
+  const src = `import { runCommand } from ${JSON.stringify(FLUSH)};
+    await runCommand(async () => {
+      process.stdout.write("x".repeat(${N}) + "\\n");
+      process.stdout.write(JSON.stringify({ v: 1, paired: true }) + "\\n");
+      return 0;
+    }, []);`;
+  const r = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, ["--input-type=module", "-e", src], { stdio: ["ignore", "pipe", "inherit"] });
+    ch.stdout.pause();
+    const chunks = [];
+    setTimeout(() => { ch.stdout.on("data", (d) => chunks.push(d)); ch.stdout.resume(); }, 300);
+    const guard = setTimeout(() => ch.kill("SIGKILL"), 10_000);
+    ch.on("close", (code) => { clearTimeout(guard); resolve({ code, out: Buffer.concat(chunks).toString() }); });
+  });
+  assert.equal(r.code, 0);
+  assert.equal(r.out.length, N + 1 + '{"v":1,"paired":true}'.length + 1);
+  assert.ok(r.out.endsWith('{"v":1,"paired":true}\n'));
+});

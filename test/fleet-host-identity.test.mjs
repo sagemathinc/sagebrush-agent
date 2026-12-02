@@ -5,10 +5,11 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, lstatSync as lstatReal, renameSync as renameReal, rmdirSync as rmdirReal, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import realFsAll from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
-import { b64, hostFingerprint, keyFromSeed, replayChain, seal } from "../lib/fleet/index.mjs";
+import { b64, hostFingerprint, keyFromSeed, refuse, replayChain, seal } from "../lib/fleet/index.mjs";
 import { classify, completeReset, contain, dropOrphans, firstBoot, hostPaths, pairWrite, resetIdentity, takeOwnership } from "../lib/fleet/host/identity.mjs";
 import { CHAIN_ENTRY_MAX } from "../lib/fleet/core/chain-service.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
@@ -23,6 +24,7 @@ const UID = process.getuid?.() ?? -1;
 // A host root with the package's /var/lib/sagebrush (0755, the test's own uid standing for root): nothing creates it.
 const tmp = () => { const r = tmpDir("sb-ident-"); mkdirSync(join(r, "var/lib/sagebrush"), { recursive: true, mode: 0o755 }); return r; };
 const R = { rootUid: UID };
+const owned = () => {}; // (pairWrite's ownership check: the lock still held)
 const machineA = () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", machineB = () => "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
 const opts = (root, machine = machineA) => ({ machineId: machine, brokerUid: UID, rootUid: UID });
 
@@ -444,7 +446,7 @@ test("creation never inherits an unsafe directory: an existing keys or identity 
   const h = await host("none");
   mkdirSync(h.p.identity, { recursive: true, mode: 0o755 });
   chmodSync(h.p.identity, 0o755);
-  await assert.rejects(pairWrite(h.p, { keys: h.keys, entries: ENTRIES, pin: h.pin, certBytes: h.certBytes }, { rootUid: UID }), (e) => e.code === "bad_form");
+  await assert.rejects(pairWrite(h.p, { keys: h.keys, entries: ENTRIES, pin: h.pin, certBytes: h.certBytes }, { owned, rootUid: UID }), (e) => e.code === "bad_form");
   assert.equal(existsSync(join(h.p.identity, "pin")), false);
 });
 
@@ -459,8 +461,12 @@ test("chain file names are canonical safe integers only", async () => {
 test("first boot discards identity files left behind (keys gone, a pin and a certificate still there)", async () => {
   const h = await host("cert");
   for (const f of ["sign", "enc", "first-boot"]) unlinkSync(join(h.p.keys, f));
+  writeFileSync(join(h.p.identity, "pairing.json"), "{\"v\":1,", { mode: 0o600 }); // (an attempt of the keys gone, malformed)
+  writeFileSync(join(h.p.identity, ".pairing.json.tmp"), "x", { mode: 0o600 });
   assert.equal((await classify(h.p, opts())).state, "NO_KEYS");
   firstBoot(h.p, { machineId: machineA, brokerUid: UID });
+  assert.equal(existsSync(join(h.p.identity, "pairing.json")), false, "the old attempt's intent discarded");
+  assert.equal(existsSync(join(h.p.identity, ".pairing.json.tmp")), false);
   assert.equal(existsSync(join(h.p.identity, "pin")), false);
   assert.equal(existsSync(join(h.p.identity, "host-cert")), false);
   assert.equal((await classify(h.p, opts())).state, "FRESH");
@@ -485,22 +491,40 @@ test("pairing writes entries, then the pin, then the certificate; a certificate 
   const h = await host("none");
   const other = await host("none");
   // Another host's certificate: refused before any write.
-  await assert.rejects(pairWrite(h.p, { keys: h.keys, entries: ENTRIES, pin: h.pin, certBytes: other.certBytes }, { rootUid: UID }));
+  await assert.rejects(pairWrite(h.p, { keys: h.keys, entries: ENTRIES, pin: h.pin, certBytes: other.certBytes }, { owned, rootUid: UID }));
   assert.equal(existsSync(join(h.p.identity, "pin")), false);
   assert.equal((await classify(h.p, opts())).state, "FRESH");
   // A pin that isn't the head: refused, above it and below it.
-  await assert.rejects(pairWrite(h.p, { keys: h.keys, entries: ENTRIES.slice(0, 4), pin: h.pin, certBytes: h.certBytes }, { rootUid: UID }));
+  await assert.rejects(pairWrite(h.p, { keys: h.keys, entries: ENTRIES.slice(0, 4), pin: h.pin, certBytes: h.certBytes }, { owned, rootUid: UID }));
   const below = await replayChain(ENTRIES.slice(0, 4), { aud: AUD, fleet: FLEET });
-  await assert.rejects(pairWrite(h.p, { keys: h.keys, entries: ENTRIES, pin: { ...h.pin, seq: below.seq, hash: below.head }, certBytes: h.certBytes }, { rootUid: UID }));
+  await assert.rejects(pairWrite(h.p, { keys: h.keys, entries: ENTRIES, pin: { ...h.pin, seq: below.seq, hash: below.head }, certBytes: h.certBytes }, { owned, rootUid: UID }));
   assert.equal(existsSync(join(h.p.identity, "pin")), false);
   // The real one.
-  const cert = await pairWrite(h.p, { keys: h.keys, entries: ENTRIES, pin: h.pin, certBytes: h.certBytes }, { rootUid: UID });
+  const cert = await pairWrite(h.p, { keys: h.keys, entries: ENTRIES, pin: h.pin, certBytes: h.certBytes }, { owned, rootUid: UID });
   assert.equal(cert.body.host, HOST);
   assert.equal((await classify(h.p, opts())).state, "PAIRED");
-  // A restarted pairing from PAIRING rewrites its entries and completes.
+  // A restarted pairing from PAIRING keeps its pinned entries and completes.
   const g = await host("pin");
-  await pairWrite(g.p, { keys: g.keys, entries: ENTRIES, pin: g.pin, certBytes: g.certBytes }, { rootUid: UID });
+  await pairWrite(g.p, { keys: g.keys, entries: ENTRIES, pin: g.pin, certBytes: g.certBytes }, { owned, rootUid: UID });
   assert.equal((await classify(g.p, opts())).state, "PAIRED");
+  // No ownership check given, or one that fails: nothing written.
+  const n = await host("none");
+  await assert.rejects(pairWrite(n.p, { keys: n.keys, entries: ENTRIES, pin: n.pin, certBytes: n.certBytes }, { rootUid: UID }), (e) => e.code === "outcome_unknown");
+  await assert.rejects(pairWrite(n.p, { keys: n.keys, entries: ENTRIES, pin: n.pin, certBytes: n.certBytes }, { owned: () => refuse("outcome_unknown"), rootUid: UID }), (e) => e.code === "outcome_unknown");
+  assert.equal(existsSync(join(n.p.identity, "chain")), false, "no entry written");
+  assert.equal((await classify(n.p, opts())).state, "FRESH");
+});
+
+test("a durable write's temporary left in the chain directory by a crash (never read): not a stray file, the state unchanged", async () => {
+  for (const upTo of ["entries", "pin", "cert"]) {
+    const h = await host(upTo);
+    const before = (await classify(h.p, opts())).state;
+    writeFileSync(join(h.p.identity, "chain", ".6.4242.tmp"), "partial", { mode: 0o600 });
+    assert.equal((await classify(h.p, opts())).state, before, upTo);
+  }
+  const h = await host("cert");
+  writeFileSync(join(h.p.identity, "chain", ".6.tmp"), "x", { mode: 0o600 });
+  assert.equal((await classify(h.p, opts())).state, "BROKEN", "any other dot name is still stray");
 });
 
 // ---- §3.1 containment and §3.3 the reset
@@ -565,4 +589,17 @@ test("a crash at each step after the record: the next start is RESETTING and com
     firstBoot(h.p, { machineId: machineA, brokerUid: UID });
     assert.notDeepEqual((await classify(h.p, opts())).keys.sign.raw, h.keys.sign.raw, at);
   }
+});
+
+test("d3r7: a directory made whole: under umask 0200, a crash right after the keys directory's mkdir (before its mode): the next first boot completes, the directory exactly 0700", async () => {
+  const root = tmp(), p = hostPaths(root);
+  mkdirSync(join(root, "var/lib/sagebrush-broker"), { recursive: true, mode: 0o755 });
+  let n = 0;
+  const fsx = { ...realFsAll, mkdirSync: (q, ...r) => { const out = realFsAll.mkdirSync(q, ...r); if (String(q).endsWith("keys") || String(q).endsWith(".keys.tmp")) { if (++n === 1) throw Object.assign(new Error("crash"), { code: "crash" }); } return out; } };
+  const old = process.umask(0o200);
+  try { assert.throws(() => firstBoot(p, { machineId: machineA, brokerUid: UID, fsx }), (e) => e.code === "crash"); } finally { process.umask(old); }
+  assert.equal((await classify(p, opts(root))).state, "NO_KEYS");
+  firstBoot(p, { machineId: machineA, brokerUid: UID });
+  assert.equal(statSync(p.keys).mode & 0o777, 0o700);
+  assert.equal((await classify(p, opts(root))).state, "FRESH");
 });

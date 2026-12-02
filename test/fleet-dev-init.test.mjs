@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { b64, canonText, enc, FleetError, seal, signedBytes, hostFingerprint, isId, keyFromSeed, newId, replayChain, unb64, verifyGrant, verifyHostCert, deviceKey } from "../lib/fleet/index.mjs";
 import { DEV_AUD, devAddDevice, devClientOnly, devComplete, devInit, main, verifyBundle } from "../lib/fleet/dev-init.mjs";
 import { verifyCertFor } from "../lib/fleet/host/identity.mjs";
+import { hostScopeAllowed } from "../lib/fleet/channel/accept.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
@@ -116,6 +117,23 @@ test("dev-init --config-empty: the shared schema's {} config, and the grant veri
   assert.deepEqual([...g.body.agents[0].broker].sort(), ["browser", "messages"]);
   // (the split it documents: the host's verifier wants its config_schema 1 config; the default grant has it, {} doesn't)
   assert.equal(await code(verifyBundle(bundle)), "bad_form");
+});
+
+test("dev-init --host-engine: the grant says host_engine: true and still verifies; without it the field is absent (false)", async () => {
+  const h = await hostKeys();
+  const plain = tmp(), on = tmp();
+  await init(plain, h);
+  const keysFile = join(tmp(), "host-keys.json");
+  writeFileSync(keysFile, JSON.stringify(h.out));
+  const quiet = { write: () => true };
+  assert.equal(await main(["dev-init", "--out", on, "--host-keys", keysFile, "--agent", "hello", "--client", "codex", "--host-engine", "--client-config", join(on, "c.json")], { stdout: quiet, stderr: quiet }), 0);
+  const body = (dir) => JSON.parse(json(join(dir, "bundle.json")).grant).body;
+  assert.equal("host_engine" in body(plain), false);
+  assert.equal(hostScopeAllowed(body(plain)), false);
+  assert.equal(body(on).host_engine, true);
+  assert.equal(hostScopeAllowed(body(on)), true);
+  // (the whole bundle, the grant with it, verifies as the host checks it)
+  await verifyBundle(json(join(on, "bundle.json")));
 });
 
 /** Assert that none of `secrets` (bytes) is in `raw` (a Buffer), as bytes, base64, base64url or hex. */

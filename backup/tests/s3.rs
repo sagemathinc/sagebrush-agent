@@ -305,7 +305,11 @@ fn run_cmd(cmd: &mut Command, h: &Host, req: Value, extra: &[&str]) -> Value {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+    // (a run that refuses before it reads its request may have exited already: a broken pipe here is that, not a failure,
+    //  as in tests/parent.rs; the answer on stdout still decides the row)
+    if let Err(e) = c.stdin.take().unwrap().write_all(req.to_string().as_bytes()) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     let out = c.wait_with_output().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
         panic!("stdout is one JSON value: {}; stderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))

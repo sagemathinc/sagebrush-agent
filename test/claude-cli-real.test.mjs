@@ -254,9 +254,12 @@ test("cli: a Stop, or a leader that already exited, ends every process of the ch
     try { for await (const _ of q) {} } catch {}
     await q.return();
     const pg = q.child.pid;
-    let alive = true;
-    try { process.kill(-pg, 0); } catch { alive = false; }
-    assert.equal(alive, false, `${label}: the group is empty`);
+    // (the run settles when the group's leader is gone; a member KILLed with it can still be exiting, or a zombie not
+    //  yet reaped by its new parent, and kill(-pg, 0) counts it: a short wait for that, never for a survivor, which a
+    //  KILL can't leave running and which this still catches)
+    const groupAlive = () => { try { process.kill(-pg, 0); return true; } catch { return false; } };
+    for (const until = Date.now() + 2_000; groupAlive() && Date.now() < until;) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(groupAlive(), false, `${label}: the group is empty`);
   }
 });
 

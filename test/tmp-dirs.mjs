@@ -10,7 +10,12 @@ const made = [];
 
 export function tmpDir(prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  if (made.push(dir) === 1) process.on("exit", removeAll);
+  if (made.push(dir) === 1) {
+    process.on("exit", removeAll);
+    // (a test file the runner stops, at its timeout or on Ctrl-C, gets a signal and no "exit": removed, then the
+    // same signal again with its default action, so the process still ends as it would have)
+    for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(sig, () => (removeAll(), process.kill(process.pid, sig)));
+  }
   return dir;
 }
 

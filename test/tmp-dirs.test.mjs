@@ -23,6 +23,19 @@ test("a test process's temporary directories are removed when it exits, a read-o
   for (const d of dirs) assert.equal(existsSync(d), false, d);
 });
 
+test("a test process stopped by SIGTERM (the runner's timeout) removes them too, and still dies of the signal", { skip: process.platform === "win32" }, async () => {
+  const { spawn } = await import("node:child_process");
+  const src = `import { tmpDir } from ${JSON.stringify(helper)}; console.log(JSON.stringify(tmpDir("sb-tmpdirs-sig-"))); setInterval(() => {}, 1000);`;
+  // (this test's own child, by its pid: no other process is signalled)
+  const p = spawn(process.execPath, ["--input-type=module", "-e", src], { stdio: ["ignore", "pipe", "inherit"] });
+  const dir = await new Promise((res) => p.stdout.once("data", (d) => res(JSON.parse(String(d)))));
+  assert.equal(existsSync(dir), true);
+  const ended = new Promise((res) => p.once("exit", (code, signal) => res({ code, signal })));
+  p.kill("SIGTERM");
+  assert.deepEqual(await ended, { code: null, signal: "SIGTERM" });
+  assert.equal(existsSync(dir), false, dir);
+});
+
 test("SB_KEEP_TMP keeps them", async () => {
   const dirs = child({ SB_KEEP_TMP: "1" });
   for (const d of dirs) assert.equal(existsSync(d), true, d);

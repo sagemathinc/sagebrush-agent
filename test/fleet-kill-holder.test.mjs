@@ -95,6 +95,16 @@ test("flockLockFile: the lock file is flock's first operand, after its options (
   assert.equal(flockLockFile(["/usr/bin/flock", "-w", "5.000", "-s", "-E", "75", "/t/b.lock", "sh"]), "/t/b.lock");
   assert.equal(flockLockFile(["flock", "--", "-odd.lock", "true"]), "-odd.lock");
   assert.equal(flockLockFile(["flock", "/t/a.lock", "sh", "-c", "echo /t/b.lock"]), "/t/a.lock");
+  // (short options cluster, and a valued one takes the rest of the word or else the next argument; --name=value too)
+  assert.equal(flockLockFile(["flock", "-nE", "75", "/t/a.lock", "sh"]), "/t/a.lock");
+  assert.equal(flockLockFile(["flock", "-nE75", "/t/a.lock", "sh"]), "/t/a.lock");
+  assert.equal(flockLockFile(["flock", "-sw5", "/t/a.lock", "sh"]), "/t/a.lock");
+  assert.equal(flockLockFile(["flock", "--wait=5", "--conflict-exit-code", "75", "/t/a.lock", "sh"]), "/t/a.lock");
+  // (an unlocking flock holds nothing; an option this doesn't know isn't guessed at)
+  assert.equal(flockLockFile(["flock", "-u", "/t/a.lock", "sh"]), null);
+  assert.equal(flockLockFile(["flock", "-nu", "/t/a.lock", "sh"]), null);
+  assert.equal(flockLockFile(["flock", "--unlock", "/t/a.lock", "sh"]), null);
+  assert.equal(flockLockFile(["flock", "-Z", "/t/a.lock", "sh"]), null);
   assert.equal(flockLockFile(["sh", "-c", "flock /t/a.lock true"]), null);
   assert.equal(flockLockFile(["notflock", "/t/a.lock"]), null);
   assert.equal(flockLockFile(null), null);
@@ -134,14 +144,46 @@ test("only the flock of this lock: a flock of this process on another lock, whos
   assert.equal(lock2.held(), true);
 });
 
-test("lockPathOk under an unusual TMPDIR: a root spelled with a trailing /. still admits its normalized paths; a relative TMPDIR admits no relative path", (t) => {
+test("lockPathOk under an unusual TMPDIR: a root spelled with a trailing /. still admits its normalized paths, a root of / admits the paths under it, and a relative TMPDIR admits no relative path", (t) => {
   const was = process.env.TMPDIR;
   t.after(() => { if (was === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = was; });
   const root = tmpdir();
   process.env.TMPDIR = `${root}/.`;
   assert.equal(lockPathOk(join(root, "sb-x", "a.lock")), true, "the normalized path under the aliased root");
   assert.equal(lockPathOk(`${root}/./sb-x/a.lock`), false, "the unnormalized spelling");
+  process.env.TMPDIR = "/";
+  assert.equal(lockPathOk("/sb-x/a.lock"), true, "a path under a root of /");
+  assert.equal(lockPathOk("/"), false, "the root itself");
   process.env.TMPDIR = "reltmp";
   assert.equal(lockPathOk("reltmp/sb-x/a.lock"), false, "a relative path under a relative TMPDIR");
   assert.equal(lockPathOk("reltmp"), false);
+});
+
+test("an unlocking flock of the same path (-u: it holds nothing, and runs its command at once) is never a target", async (t) => {
+  const path = join(dirFor(), "unlock.lock");
+  const lock = await lockFile(path);
+  t.after(() => lock.release());
+  const unlocker = spawn("flock", ["-u", path, "sh", "-c", "sleep 30"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-unlocker.pid, "SIGKILL"); } catch { /* gone */ } });
+  assert.ok(await until(() => hasChild(String(unlocker.pid))), "the unlocking flock runs its command");
+  const pids = killHolderNow(path);
+  assert.equal(pids.length, 2, "the holding flock and its helper only");
+  assert.ok(!pids.includes(String(unlocker.pid)));
+  assert.equal(alive(String(unlocker.pid)), true, "the unlocking flock is alive");
+});
+
+test("killHolder signals only this process's flock, never its helper, even when the helper is itself a flock of the same path", async (t) => {
+  const path = join(dirFor(), "nested.lock");
+  // (shared, so the inner flock takes the lock too and runs its command; its own process group for the cleanup)
+  const outer = spawn("flock", ["-s", path, "flock", "-s", path, "sh", "-c", "sleep 30"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-outer.pid, "SIGKILL"); } catch { /* gone */ } });
+  const inner = () => readdirSync("/proc").find((p) => /^[0-9]+$/.test(p) && (() => {
+    try { const st = readFileSync(`/proc/${p}/stat`, "utf8"); return st.slice(st.lastIndexOf(")") + 2).split(" ")[1] === String(outer.pid); } catch { return false; }
+  })());
+  assert.ok(await until(() => inner() && hasChild(inner())), "the inner flock holds the lock and runs its command");
+  const innerPid = inner();
+  assert.deepEqual(killHolder(path), [String(outer.pid)]);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  assert.equal(alive(String(outer.pid)), false, "the outer flock is dead");
+  assert.equal(alive(innerPid), true, "the inner flock, its helper, wasn't signalled");
 });

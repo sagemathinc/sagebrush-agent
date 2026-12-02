@@ -4,8 +4,8 @@
 // not any word of the command it runs) is exactly `path`, and that holds the lock (it has started its helper: a
 // flock still waiting has none), with that helper. `path` must be an absolute, normalized path strictly inside the
 // system's temporary directory (where every test makes its own). An empty, missing, relative or outside path, a
-// waiter, a flock on another lock, or a flock some other process started, is never a target; there is no
-// scan-and-kill by name alone.
+// waiter, a flock that unlocks (-u) or has an option this doesn't know, a flock on another lock, or a flock some
+// other process started, is never a target; there is no scan-and-kill by name alone.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,14 +20,29 @@ const ppidOf = (pid) => {
 };
 const argvOf = (pid) => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { return null; } };
 
-// (flock's options that take a value: their value is never the lock file)
-const VALUED = new Set(["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"]);
-/** A flock command line's lock file: its first operand after the options, or null when it isn't a flock. */
+// flock's options (util-linux; it stops at its first operand). -u (--unlock) is in neither list: a flock with it
+// holds nothing, so it is never a target, and neither is a flock with an option this doesn't know.
+const SHORT_FLAGS = new Set(["s", "x", "e", "n", "o", "F"]);
+const SHORT_VALUED = new Set(["w", "E"]); // (the value is the rest of the word, or else the next argument)
+const LONG_FLAGS = new Set(["--shared", "--exclusive", "--nonblock", "--nb", "--close", "--no-fork", "--verbose"]);
+const LONG_VALUED = new Set(["--wait", "--timeout", "--conflict-exit-code"]); // (--name=value, or --name value)
+/** A flock command line's lock file: its first operand after the options, or null when it isn't a flock that locks. */
 export function flockLockFile(argv) {
   if (!Array.isArray(argv) || typeof argv[0] !== "string" || !/(^|\/)flock$/.test(argv[0])) return null;
   let i = 1;
-  while (i < argv.length && argv[i].startsWith("-") && argv[i] !== "--") i += VALUED.has(argv[i]) ? 2 : 1;
-  if (argv[i] === "--") i += 1;
+  for (; i < argv.length && argv[i].startsWith("-") && argv[i] !== "-"; i++) {
+    const a = argv[i];
+    if (a === "--") { i++; break; }
+    if (a.startsWith("--")) {
+      if (LONG_VALUED.has(a.split("=")[0])) { if (!a.includes("=")) i++; continue; }
+      if (!LONG_FLAGS.has(a)) return null;
+      continue;
+    }
+    for (let k = 1; k < a.length; k++) {
+      if (SHORT_VALUED.has(a[k])) { if (k === a.length - 1) i++; break; }
+      if (!SHORT_FLAGS.has(a[k])) return null;
+    }
+  }
   return i < argv.length ? argv[i] : null;
 }
 
@@ -35,7 +50,8 @@ export function flockLockFile(argv) {
 export function lockPathOk(path) {
   if (typeof path !== "string" || !isAbsolute(path) || normalize(path) !== path) return false;
   const root = resolve(tmpdir());
-  return path.startsWith(root + sep) && path.length > root.length + 1;
+  const prefix = root.endsWith(sep) ? root : root + sep; // (the root itself may be "/")
+  return path.startsWith(prefix) && path.length > prefix.length;
 }
 
 /**
@@ -45,17 +61,24 @@ export function lockPathOk(path) {
  * `path` isn't a test's lock path.
  */
 export function holderPids(path, { self = String(process.pid) } = {}) {
-  if (!lockPathOk(path)) return [];
+  const { held, helpers } = holders(path, self);
+  return [...held, ...helpers];
+}
+function holders(path, self = String(process.pid)) {
+  if (!lockPathOk(path)) return { held: [], helpers: [] };
   const all = procs();
   const children = (pid) => all.filter((p) => ppidOf(p) === pid);
   const flocks = all.filter((pid) => ppidOf(pid) === self && flockLockFile(argvOf(pid)) === path);
   const held = flocks.filter((pid) => children(pid).length > 0);
-  return [...held, ...held.flatMap(children)];
+  return { held, helpers: held.flatMap(children) };
 }
 
-/** Kill the flock holding `path` (only the flock: its helper ends when the lock's owner sees it go). Returns its pids. */
+/**
+ * Kill the flock holding `path` (only that flock, this process's child: never its helper, even a helper that is itself
+ * a flock of the same path; the helper ends when the lock's owner sees the flock go). Returns its pids.
+ */
 export function killHolder(path) {
-  const flocks = holderPids(path).filter((pid) => flockLockFile(argvOf(pid)) === path);
+  const flocks = holders(path).held;
   assert.ok(flocks.length > 0, `a holder of ${path} was found`);
   for (const pid of flocks) { try { process.kill(Number(pid), "SIGKILL"); } catch { /* gone */ } }
   return flocks;

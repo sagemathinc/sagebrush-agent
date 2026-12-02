@@ -14,6 +14,10 @@ function hubOf() {
   h.on = (fn) => { h.handlers.add(fn); return () => h.handlers.delete(fn); };
   h.engineOn = () => h.engine;
   h.isOwnerLive = (s) => s.closed === false && h.owner;
+  // (the chain now, as user mode's recheckOne re-verifies it: `chainOwner` false is a signer removed since the last recheck)
+  h.chainOwner = true;
+  h.rechecks = 0;
+  h.recheckOne = async (s) => { h.rechecks++; return s.closed === false && h.owner && h.chainOwner; };
   h.admit = (sess) => { for (const fn of h.handlers) fn(sess); };
   return h;
 }
@@ -244,5 +248,26 @@ test("Codex at 02cd069: a kernel open whose provider check outlives its streams 
   assert.equal(await k, "peer-closed");
   assert.equal(runs.length, 0, "no handler ran");
   assert.deepEqual(lines.map((l) => [l.type, l.outcome, l.reason ?? null]), [["kernel", "refuse", "closed"]], "one line, the refusal");
+  H.stop();
+});
+
+test("Codex at e7bf42c: an engine open re-verifies the signer against the chain now: a device removed since the session's last recheck gets no-engine-right (audited not-owner), with the session's cached flag still true; chat is not rechecked", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  const H = serveStreams(hub, { providers: providers(runs), agentExists: (a) => a === "a", audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  hub.chainOwner = false; // (the chain removed the signer; isOwnerLive, the cached flag, still says true)
+  for (const type of ["kernel", "terminal"]) {
+    const r = code(() => cl.open(type, {}));
+    await w.run();
+    assert.equal(await r, "no-engine-right", type);
+    assert.deepEqual(lines.at(-1), { op: "stream", device: "dev1", host: "h1", scope: "host", type, outcome: "refuse", reason: "not-owner" });
+  }
+  const n = hub.rechecks;
+  const c = code(() => cl.open("chat", { agent: "a" }));
+  await w.run();
+  assert.notEqual(await c, "no-engine-right");
+  assert.equal(hub.rechecks, n, "chat needs no chain recheck");
+  assert.equal(runs.length, 1, "only the chat handler ran");
   H.stop();
 });

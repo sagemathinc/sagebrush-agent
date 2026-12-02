@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeSt, encodeBody, fragment, reader, ST_OPS } from "../lib/fleet/channel/frames.mjs";
-import { CAPS, CHUNK, INBOX, INITIAL, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
+import { CAPS, CHUNK, INBOX, INITIAL, KEEP_MS, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
 import { handshake, manualClock, settle, sink, code } from "./fleet-channel-harness.mjs";
 
 const OPEN = { accept: () => true };
@@ -566,4 +566,176 @@ test("a handler can't be registered without its accept hook (fail closed)", () =
   const server = streams({ role: "server", clock: manualClock() });
   assert.throws(() => server.handle("chat", async () => {}), /accept/);
   assert.throws(() => server.handle("chat", async () => {}, {}), /accept/);
+});
+
+test("a graceful close keeps what came before it: messages not yet read are still read after the peer's done; cancel drops them", async () => {
+  for (const [reason, want] of [["done", ["one", "two", "three"]], ["cancel", []]]) {
+    const w = pair();
+    let server;
+    w.server.handle("chat", async (st) => { server = st; }, OPEN);
+    const p = w.client.open("chat", {});
+    await w.run();
+    const st = await p;
+    const sent = ["one", "two", "three"].map((m) => server.send(text(m)));
+    await w.run();
+    await Promise.all(sent); // (each written: a close drops what is still queued, so the sender waits for these)
+    server.close(reason);
+    await w.run(); // (all three and the close have arrived before the client reads any)
+    const got = [];
+    for await (const m of st) got.push(read(m));
+    assert.deepEqual(got, want, reason);
+    assert.deepEqual(await st.closed, { reason });
+  }
+});
+
+test("only the peer's per-stream done keeps unread messages: the session's own end discards them, whatever its reason", async () => {
+  const w = pair();
+  let server;
+  w.server.handle("chat", async (st) => { server = st; }, OPEN);
+  const p = w.client.open("chat", {});
+  await w.run();
+  const st = await p;
+  const sent = ["one", "two"].map((m) => server.send(text(m)));
+  await w.run();
+  await Promise.all(sent);
+  w.client.close("done"); // (a session end named "done" is still a session end)
+  const got = [];
+  for await (const m of st) got.push(read(m));
+  assert.deepEqual(got, []);
+});
+
+test("a session end discards what a peer's done kept: before any read nothing is delivered; during a read, nothing past it", async () => {
+  for (const readFirst of [0, 1]) {
+    const w = pair();
+    let server;
+    w.server.handle("chat", async (st) => { server = st; }, OPEN);
+    const p = w.client.open("chat", {});
+    await w.run();
+    const st = await p;
+    const sent = ["authorized-before-done", "two", "three"].map((m) => server.send(text(m)));
+    await w.run();
+    await Promise.all(sent);
+    server.close("done");
+    await w.run(); // (the peer's done has arrived: the client's stream is draining)
+    const it = st[Symbol.asyncIterator]();
+    const got = [];
+    for (let i = 0; i < readFirst; i++) got.push(read((await it.next()).value));
+    w.client.close("engine-off"); // (the session ends: the grant gone)
+    for (let r = await it.next(); !r.done; r = await it.next()) got.push(read(r.value));
+    assert.deepEqual(got, readFirst ? ["authorized-before-done"] : [], `${readFirst} read before the session end`);
+  }
+});
+
+test("kept inboxes count toward STREAMS: open, send, done, repeat can't hold more than STREAMS streams' data; reading one through frees its slot", async () => {
+  const w = pair(), t0 = w.clock.now();
+  const held = [];
+  w.server.handle("chat", (st) => { held.push(st); return new Promise(() => {}); }, OPEN); // (handlers that hold their streams and never read)
+  for (let i = 0; i < STREAMS; i++) {
+    const p = w.client.open("chat", { i });
+    await w.run(4);
+    const st = await p;
+    const sent = st.send(bytes(1000, i));
+    await w.run(4);
+    await sent;
+    st.close("done");
+    await w.run(4);
+  }
+  assert.equal(held.length, STREAMS);
+  assert.ok(w.clock.now() - t0 < KEEP_MS, "all of it inside KEEP_MS");
+  const over = code(() => w.client.open("chat", { i: "over" }));
+  await w.run(4);
+  assert.equal(await over, "limit", "the host refuses a stream past STREAMS while every slot holds a kept inbox");
+  for await (const m of held[0]) assert.equal(m.length, 1000); // (one kept inbox read through: its slot is free)
+  const again = w.client.open("chat", { i: "again" });
+  await w.run(4);
+  assert.equal((await again).type, "chat");
+});
+
+test("kept inboxes count toward STREAMS on the client too: STREAMS streams the host ended done, unread, leave no room for another open", { timeout: 10_000 }, async () => {
+  const w = pair(), t0 = w.clock.now();
+  w.server.handle("chat", async (st) => { const s = st.send(text("kept")); await s; st.close("done"); }, OPEN);
+  const mine = [];
+  for (let i = 0; i < STREAMS; i++) { const p = w.client.open("chat", { i }); await w.run(4); mine.push(await p); await w.run(4); }
+  assert.ok(w.clock.now() - t0 < KEEP_MS, "all of it inside KEEP_MS");
+  const over = code(() => w.client.open("chat", { i: "over" }));
+  const toServer = w.toServer.length;
+  await w.run(4);
+  assert.equal(await over, "limit", "refused");
+  assert.equal(toServer, 0, "at the client: no open frame was sent");
+  for await (const m of mine[0]) assert.equal(read(m), "kept");
+  const again = w.client.open("chat", { i: "again" });
+  await w.run(4);
+  assert.equal((await again).type, "chat");
+});
+
+test("no leak from a handler that never reads: it returns, the client sends 2x100 kB then done, past STREAMS times: every open is still admitted", async () => {
+  const w = pair(), t0 = w.clock.now();
+  let ran = 0;
+  w.server.handle("chat", async () => { ran++; }, OPEN); // (returns at once, reading nothing)
+  const cycles = STREAMS + 4;
+  for (let i = 0; i < cycles; i++) {
+    const p = w.client.open("chat", { i });
+    await w.run(3);
+    const st = await p; // (a leaked kept inbox would count toward STREAMS, and an open past it would be refused)
+    const sent = [st.send(bytes(100_000, 1)), st.send(bytes(100_000, 2))];
+    await w.run(3);
+    await Promise.all(sent);
+    st.close("done");
+    await w.run(3);
+  }
+  assert.equal(ran, cycles);
+  assert.ok(w.clock.now() - t0 < KEEP_MS, "inside KEEP_MS: no timer freed them");
+});
+
+/** A client stream the host ended "done" after sending `msgs`, nothing read yet. */
+async function keptStream(msgs) {
+  const w = pair();
+  w.server.handle("chat", async (st) => { await Promise.all(msgs.map((m) => st.send(text(m)))); st.close("done"); }, OPEN);
+  const p = w.client.open("chat", {});
+  await w.run(4);
+  const st = await p;
+  await w.run(4);
+  return { w, st };
+}
+
+test("a reader letting go (break) releases what a done kept: a later read gets nothing", async () => {
+  const { st } = await keptStream(["one", "two", "three"]);
+  for await (const m of st) { assert.equal(read(m), "one"); break; }
+  const rest = [];
+  for await (const m of st) rest.push(read(m));
+  assert.deepEqual(rest, []);
+  assert.deepEqual(await st.closed, { reason: "done" }, "the end is still the peer's done");
+});
+
+test("KEEP_MS bounds what a done kept: read inside the bound, it's all there; past it, it's gone, and the read says so (limit, expired), once", async () => {
+  {
+    const { w, st } = await keptStream(["one", "two"]);
+    w.clock.advance(KEEP_MS - 1000);
+    const got = [];
+    for await (const m of st) got.push(read(m));
+    assert.deepEqual(got, ["one", "two"]);
+  }
+  {
+    const { w, st } = await keptStream(["one", "two"]);
+    w.clock.advance(KEEP_MS + 1000);
+    const it = st[Symbol.asyncIterator]();
+    await assert.rejects(it.next(), (e) => e.code === "limit" && /expired/.test(e.message), "the loss is seen, never a clean end");
+    assert.deepEqual(await it.next(), { value: undefined, done: true }, "once: then the end");
+  }
+});
+
+test("a host handler slower than KEEP_MS: what the client's done kept is gone when it reads, and its read rejects (limit, expired)", async () => {
+  const w = pair();
+  let reading;
+  w.server.handle("chat", (st) => new Promise((resolve) => { reading = async () => { const got = []; try { for await (const m of st) got.push(read(m)); return { got }; } catch (e) { return { got, code: e.code }; } finally { resolve(); } }; }), OPEN);
+  const p = w.client.open("chat", {});
+  await w.run(4);
+  const st = await p;
+  const sent = ["one", "two"].map((m) => st.send(text(m)));
+  await w.run(4);
+  await Promise.all(sent);
+  st.close("done");
+  await w.run(4);
+  w.clock.advance(KEEP_MS + 1000); // (the handler is still busy elsewhere)
+  assert.deepEqual(await reading(), { got: [], code: "limit" });
 });

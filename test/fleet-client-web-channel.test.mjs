@@ -13,7 +13,7 @@ import { HOST_SCOPE_KEY } from "../lib/fleet/core/verify.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { prologueBytes } from "../lib/fleet/channel/prologue.mjs";
 import { streams } from "../lib/fleet/channel/streams.mjs";
-import { openWebChannel } from "../lib/fleet/client/web-channel.mjs";
+import { openWebChannel, streamSocket } from "../lib/fleet/client/web-channel.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const device = { id: newId(), key: keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i + 7)) };
@@ -40,7 +40,10 @@ function testHost({ refuse = false } = {}) {
         const r2 = R.writeMessage2(new TextEncoder().encode(JSON.stringify({ ok: true })));
         ws.send(r2.message);
         const s = streams({ role: "server" });
-        s.handle("kernel", async (st) => { for await (const m of st) st.send(Uint8Array.from([...m].reverse())); }, { accept: () => true });
+        s.handle("kernel", async (st, meta) => {
+          if (meta?.echo === "text") { for await (const m of st) { const t = new TextDecoder().decode(m); if (t === "bye") return st.close("done"); st.send(new TextEncoder().encode(t.toUpperCase())); } return; }
+          for await (const m of st) st.send(Uint8Array.from([...m].reverse()));
+        }, { accept: () => true });
         const l = s.attach({ cipher: { send: r2.send, receive: r2.receive }, sink: { write: (ct, cb) => { ws.send(ct, cb); return true; }, once() {}, end: () => ws.close(1000), destroy: () => ws.terminate() } });
         ws.on("message", (ct) => l.deliver(new Uint8Array(ct)));
       } catch (e) { seen.push({ error: e.message }); ws.close(1008); }
@@ -72,6 +75,35 @@ for (const suite of ["aesgcm", "chachapoly"]) {
     } finally { h.close(); }
   });
 }
+
+test("streamSocket: a kernel stream as a WebSocket-shaped text socket (the page tunnel's shape): send, onmessage, the host's done as 1000, close", async () => {
+  const h = await testHost();
+  try {
+    const ch = await openWebChannel(opts(h));
+    const sock = streamSocket(await ch.session.open("kernel", { echo: "text" }));
+    assert.equal(sock.readyState, 1);
+    const got = [];
+    const closed = new Promise((r) => { sock.onclose = r; });
+    const two = new Promise((r) => { sock.onmessage = (e) => { got.push(e.data); if (got.length === 2) r(); }; });
+    sock.send('{"id":"t1"}');
+    sock.send("é ok");
+    await two;
+    assert.deepEqual(got, ['{"ID":"T1"}', "É OK"], "text both ways, in order, UTF-8");
+    assert.throws(() => sock.send(new Uint8Array(1)), /text/);
+    sock.send("bye");
+    const c = await closed;
+    assert.equal(c.code, 1000, "the host's done is a normal close");
+    assert.equal(sock.readyState, 3);
+    assert.throws(() => sock.send("late"), /ended/);
+    // (and the page's own close: 1000 ends the stream done, and onclose follows once)
+    const sock2 = streamSocket(await ch.session.open("kernel", { echo: "text" }));
+    const closed2 = new Promise((r) => { sock2.onclose = r; });
+    sock2.close(1000);
+    assert.equal(sock2.readyState, 2);
+    assert.equal((await closed2).reason, "done");
+    ch.close();
+  } finally { h.close(); }
+});
 
 test("a refusal before message 2 is the socket closing: rejected with code refused; a bad url or key is refused unopened", async () => {
   const h = await testHost({ refuse: true });

@@ -126,3 +126,27 @@ test("runCommand under backpressure: main's 4 MiB and its final JSON line all re
   assert.equal(r.out.length, N + 1 + '{"v":1,"paired":true}'.length + 1);
   assert.ok(r.out.endsWith('{"v":1,"paired":true}\n'));
 });
+
+test("runCommand under backpressure on stderr too: main's 4 MiB of stderr and its last message all reach a reader that drains only after main returned (Codex at bea72c6)", { skip }, async () => {
+  const src = `import { runCommand } from ${JSON.stringify(FLUSH)};
+    await runCommand(async () => {
+      process.stderr.write("w".repeat(${N}) + "\\n");
+      process.stderr.write("Paired. Start the host.\\n");
+      process.stdout.write(JSON.stringify({ v: 1, paired: true }) + "\\n");
+      return 0;
+    }, []);`;
+  const r = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, ["--input-type=module", "-e", src], { stdio: ["ignore", "pipe", "pipe"] });
+    ch.stderr.pause();
+    let out = "";
+    ch.stdout.on("data", (d) => { out += d; });
+    const errs = [];
+    setTimeout(() => { ch.stderr.on("data", (d) => errs.push(d)); ch.stderr.resume(); }, 300);
+    const guard = setTimeout(() => ch.kill("SIGKILL"), 10_000);
+    ch.on("close", (code) => { clearTimeout(guard); resolve({ code, out, err: Buffer.concat(errs).toString() }); });
+  });
+  assert.equal(r.code, 0);
+  assert.equal(r.out, '{"v":1,"paired":true}\n');
+  assert.equal(r.err.length, N + 1 + "Paired. Start the host.\n".length);
+  assert.ok(r.err.endsWith("Paired. Start the host.\n"));
+});

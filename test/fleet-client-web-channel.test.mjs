@@ -15,8 +15,8 @@ import { canonText } from "../lib/fleet/core/canonical.mjs";
 import { HOST_SCOPE_KEY } from "../lib/fleet/core/verify.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { prologueBytes } from "../lib/fleet/channel/prologue.mjs";
-import { streams } from "../lib/fleet/channel/streams.mjs";
-import { openWebChannel, socketSink, streamSocket } from "../lib/fleet/client/web-channel.mjs";
+import { CAPS, streams } from "../lib/fleet/channel/streams.mjs";
+import { closeReason, openWebChannel, socketSink, streamSocket } from "../lib/fleet/client/web-channel.mjs";
 
 
 const AUD = "https://dev.sagebrush.space";
@@ -191,6 +191,97 @@ test("a host that accepts and never answers message 2: the open is bounded (time
     assert.equal(h.stalled.length, 1);
     assert.equal(await h.stalled[0], "closed", "the page closed its socket");
   } finally { h.close(); }
+});
+
+/** A streams.mjs-shaped stream for streamSocket's fault paths: messages pushed in, sends recorded, close recorded. */
+function fakeStream(type = "kernel") {
+  const inbox = [];
+  let wake = null, resolveClosed;
+  const closed = new Promise((r) => { resolveClosed = r; });
+  const st = {
+    type, sent: [], closedWith: null, sendResult: () => Promise.resolve(),
+    send(b) { st.sent.push(b); return st.sendResult(b); },
+    close(reason) { if (st.closedWith) return; st.closedWith = reason; wake?.(); resolveClosed({ reason }); },
+    closed,
+    push(b) { inbox.push(b); wake?.(); },
+    [Symbol.asyncIterator]() {
+      return {
+        next: async () => {
+          while (!inbox.length && !st.closedWith) await new Promise((r) => { wake = r; });
+          return inbox.length ? { value: inbox.shift(), done: false } : { value: undefined, done: true };
+        },
+        return: async () => ({ value: undefined, done: true }),
+      };
+    },
+  };
+  return st;
+}
+const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+/** A socket over `st` with its events recorded. */
+function watched(st) {
+  const sock = streamSocket(st);
+  const ev = { errors: 0, closes: [], messages: [] };
+  sock.onerror = () => { ev.errors++; };
+  sock.onclose = (e) => { ev.closes.push(e); };
+  sock.onmessage = (e) => { ev.messages.push(e.data); };
+  return { sock, ev };
+}
+
+test("streamSocket: a message over the stream type's cap is refused at send and ends the socket (no later send, onclose 1006)", async () => {
+  const st = fakeStream("terminal"); // (1 MiB)
+  const { sock, ev } = watched(st);
+  assert.throws(() => sock.send("x".repeat(CAPS.terminal + 1)), /over the terminal stream/);
+  assert.equal(st.closedWith, "error");
+  assert.equal(st.sent.length, 0, "nothing over the cap reaches the stream");
+  assert.throws(() => sock.send("after"), /ended/, "no send follows a refused one");
+  await tick();
+  assert.equal(ev.errors, 1);
+  assert.deepEqual(ev.closes.map((c) => [c.code, c.reason]), [[1006, "1006 error"]]);
+  assert.equal(sock.readyState, 3);
+});
+
+test("streamSocket: a send the stream refuses later ends the socket, so the next send can't leave a gap", async () => {
+  const st = fakeStream();
+  const { sock, ev } = watched(st);
+  st.sendResult = () => Promise.reject(Object.assign(new Error("limit"), { code: "limit" }));
+  sock.send("a");
+  await tick();
+  assert.equal(st.closedWith, "error");
+  assert.throws(() => sock.send("c"), /ended/, "the host never sees c without a");
+  assert.equal(st.sent.length, 1);
+  assert.equal(ev.errors, 1);
+  assert.deepEqual(ev.closes.map((c) => c.code), [1006]);
+});
+
+test("streamSocket: bytes that aren't UTF-8, or an onmessage that throws, end the stream with error", async () => {
+  {
+    const st = fakeStream();
+    const { ev } = watched(st);
+    st.push(Uint8Array.of(0xff, 0xfe));
+    await tick();
+    assert.equal(st.closedWith, "error");
+    assert.deepEqual(ev.messages, []);
+    assert.deepEqual(ev.closes.map((c) => c.reason), ["1006 error"]);
+  }
+  {
+    const st = fakeStream();
+    const sock = streamSocket(st);
+    sock.onmessage = () => { throw new Error("the page's handler failed"); };
+    st.push(new TextEncoder().encode("one"));
+    st.push(new TextEncoder().encode("two"));
+    await tick();
+    assert.equal(st.closedWith, "error", "a throwing handler ends the stream, not just the read loop");
+    assert.equal(sock.readyState, 3);
+  }
+});
+
+test("closeReason: \"<code> <reason>\", at most 120 bytes, never splitting a character", () => {
+  assert.equal(closeReason(1006, "error"), "1006 error");
+  const long = closeReason(1006, "é".repeat(200));
+  const bytes = new TextEncoder().encode(long);
+  assert.ok(bytes.length <= 120 && bytes.length >= 118, `${bytes.length} bytes`);
+  assert.ok(!long.includes("\uFFFD"), "no half character");
+  assert.ok(long.startsWith("1006 é"));
 });
 
 test("the deadline ends with the open: a session that opened outlives handshakeMs (the timer is cleared)", async () => {

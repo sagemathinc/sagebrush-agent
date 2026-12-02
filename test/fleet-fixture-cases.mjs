@@ -245,6 +245,22 @@ export async function checkFixtures(core, F) {
     }
     check("freshness", "the deadline and the control events", `${core.FRESHNESS_DEADLINE_MS} ${core.FRESHNESS_CONTROL_EVENTS.join(",")}`, `${FH.deadline_ms} ${FH.control_events.join(",")}`);
   }
+  // backup repo bindings (pod-e2e-backup.md K1): what a host's checkRepoKey answers, and each key's fingerprint
+  const RB = F.repo_bindings;
+  if (RB) {
+    const rc = {};
+    for (const [k, v] of Object.entries(RB.chains)) rc[k] = await core.replayChain(v.map(enc), ctx);
+    for (const c of RB.lookups) {
+      let out = null;
+      const got = await result(() => { out = core.checkRepoKey(rc[c.chain], RB.project, c.machine, c.offer); });
+      check("repo_bindings", c.name, got === "ok" ? out : got, c.expect === "ok" ? c.answer : c.expect);
+    }
+    for (const c of RB.fingerprints) {
+      let out = null;
+      const got = await result(async () => { out = await core.repoKeyFp(F.ids.fleet, c.project, c.machine, core.unb64(c.key)); });
+      check("repo_fingerprints", c.name, got === "ok" ? out : got, c.expect === "ok" ? c.fp : c.expect);
+    }
+  }
   return { bad, n };
 }
 

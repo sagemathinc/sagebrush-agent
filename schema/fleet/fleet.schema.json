@@ -1538,6 +1538,73 @@
               "$ref": "#/$defs/id"
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "at_ms",
+            "aud",
+            "auth_time_ms",
+            "fleet",
+            "key_fp",
+            "machine",
+            "op",
+            "prev",
+            "project",
+            "repo_id",
+            "seq"
+          ],
+          "properties": {
+            "fleet": {
+              "$ref": "#/$defs/id"
+            },
+            "aud": {
+              "$ref": "#/$defs/aud"
+            },
+            "seq": {
+              "$ref": "#/$defs/count"
+            },
+            "prev": {
+              "type": "string",
+              "pattern": "^(|[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$",
+              "maxLength": 43
+            },
+            "at_ms": {
+              "$ref": "#/$defs/ms"
+            },
+            "auth_time_ms": {
+              "$ref": "#/$defs/ms"
+            },
+            "op": {
+              "const": "repo"
+            },
+            "project": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "machine": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "repo_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "key_fp": {
+              "$ref": "#/$defs/b64_32"
+            },
+            "replaces": {
+              "$ref": "#/$defs/b64_32"
+            }
+          },
+          "$comment": "pod-e2e-backup.md K1: a machine's backup repo (rustic's 64-hex repo id) and its key's fingerprint (chain.mjs repoKeyFp), keyed by project and machine: the unit of saved work is a student's machine (William, Dec 2). replaces: the key_fp of the live binding it replaces, exactly when there is one."
         }
       ],
       "$comment": "§2.1. Who may sign each op (tiers, recovery key, the predecessor rule) is checked by the verifier, not the schema. bind and unbind are device-binding-and-browser-channel-d1.md §2's: the rules over bound (purposes, algs, distinct keys, key separation across bindings), supersedes, not_after_ms, account and request are the verifier's (chain.mjs apply)."

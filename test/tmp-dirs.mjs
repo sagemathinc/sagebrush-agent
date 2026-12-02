@@ -38,16 +38,19 @@ function writable(p) {
   for (const n of names) writable(join(p, n));
 }
 
-export function removeAll() {
-  if (process.env.SB_KEEP_TMP) return;
-  for (const dir of made.splice(0)) {
+// One directory and everything in it, made writable first where a plain removal fails.
+export function removeTree(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    writable(dir);
     try {
       rmSync(dir, { recursive: true, force: true });
-    } catch {
-      writable(dir);
-      try {
-        rmSync(dir, { recursive: true, force: true });
-      } catch {}
-    }
+    } catch {}
   }
+}
+
+export function removeAll() {
+  if (process.env.SB_KEEP_TMP === "1") return;
+  for (const dir of made.splice(0)) removeTree(dir);
 }

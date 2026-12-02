@@ -1,15 +1,19 @@
 #!/usr/bin/env node
-// Runs a test command and fails it if it leaves new sb-* entries in the temporary directory: the tests' own
-// directories (test/tmp-dirs.mjs) are removed when each test process exits, so any new one is a leak.  Tests that
-// made them and never removed them filled a shared machine's /tmp with about 700,000 (Dec 1 2026).
+// Runs a test command with a temporary directory of its own and fails it if the command leaves sb-* entries there:
+// the tests' own directories (test/tmp-dirs.mjs) are removed when each test process exits, so any one left is a leak.
+// Tests that made them and never removed them filled a shared machine's /tmp with about 700,000 (Dec 1 2026).
 //
 //   node scripts/tmp-guard.mjs -- COMMAND [ARGS...]
 //
-// The command's own exit status wins when it fails; otherwise the guard's.  New entries are listed by prefix (the
-// name without its random suffix), most first.
+// The command's temporary directory (TMPDIR, TMP and TEMP) is a fresh one under the guard's own, so only this run's
+// entries are counted (not another run's on the same machine), and it is removed with everything in it when the run
+// ends, a run stopped part way included.  The command's own exit status wins when it fails; otherwise the guard's.
+// Entries left are listed by prefix (the name without its random suffix), most first.
 import { spawn } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
+import { join } from "node:path";
+import { removeTree } from "../test/tmp-dirs.mjs";
 
 export const prefixOf = (name) => name.replace(/[-_]?[A-Za-z0-9]{6}$/, "");
 
@@ -20,7 +24,6 @@ export function leaks(before, after) {
   return [...by].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
 }
 
-const list = () => readdirSync(tmpdir()).filter((n) => n.startsWith("sb-"));
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).pop())) {
   const i = process.argv.indexOf("--");
@@ -28,23 +31,50 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).p
     console.error("usage: node scripts/tmp-guard.mjs -- COMMAND [ARGS...]");
     process.exit(2);
   }
-  const before = list();
-  // (the command runs as a child; a SIGTERM, SIGINT or SIGHUP the guard gets is passed on to it, and the guard waits
-  // for it to finish, so a stopped run's workers stop too and clean up before the check)
-  const child = spawn(process.argv[i + 1], process.argv.slice(i + 2), { stdio: "inherit" });
-  // (a SIGHUP is passed on as SIGTERM: node --test stops its test workers on SIGTERM and SIGINT, but dies of a SIGHUP
-  // without telling them, and they go on writing after the check)
-  const pass = (sig) => () => child.kill(sig === "SIGHUP" ? "SIGTERM" : sig);
-  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, pass(sig));
+  const own = mkdtempSync(join(tmpdir(), "sb-guard-"));
+  const list = () => readdirSync(own).filter((n) => n.startsWith("sb-"));
+  // (the command runs in a process group of its own, so its test workers are in it too; a SIGTERM, SIGINT or SIGHUP
+  // the guard gets goes to the whole group as SIGTERM (node --test dies of a SIGHUP without stopping its workers), and
+  // the guard checks only once every process of the group has ended: a runner can exit before its workers, which go
+  // on cleaning up, or writing)
+  const posix = process.platform !== "win32";
+  const child = spawn(process.argv[i + 1], process.argv.slice(i + 2), {
+    stdio: "inherit",
+    detached: posix,
+    env: { ...process.env, TMPDIR: own, TMP: own, TEMP: own },
+  });
+  const group = (sig) => {
+    try {
+      if (posix) process.kill(-child.pid, sig);
+      else child.kill(sig);
+    } catch {}
+  };
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => group("SIGTERM"));
   const r = await new Promise((res) => {
     child.once("error", (error) => res({ error }));
     child.once("exit", (status, signal) => res({ status, signal }));
   });
-  const found = leaks(before, list());
+  if (posix && !r.error) {
+    const alive = () => {
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (let t = 0; alive() && t < 300; t++) await new Promise((res) => setTimeout(res, 100));
+    if (alive()) {
+      console.error("tmp-guard: the command's processes outlived it by 30 s; stopped");
+      group("SIGKILL");
+    }
+  }
+  const found = leaks([], list());
   if (found.length) {
-    console.error(`tmp-guard: the tests left ${found.reduce((s, [, n]) => s + n, 0)} new sb-* entries in ${tmpdir()} (make them with test/tmp-dirs.mjs tmpDir, or remove them):`);
+    console.error(`tmp-guard: the tests left ${found.reduce((s, [, n]) => s + n, 0)} sb-* entries in their temporary directory (make them with test/tmp-dirs.mjs tmpDir, or remove them):`);
     for (const [p, n] of found.slice(0, 40)) console.error(`  ${n}  ${p}`);
-  } else console.log(`tmp-guard: no new sb-* entries in ${tmpdir()}`);
+  } else console.log("tmp-guard: no sb-* entries left in the run's temporary directory");
+  removeTree(own);
   if (r.error) throw r.error;
   process.exit(r.signal ? 128 + (osConstants.signals[r.signal] ?? 0) : r.status !== 0 ? (r.status ?? 1) : found.length ? 1 : 0);
 }

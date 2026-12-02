@@ -96,6 +96,26 @@ test("hangs", async () => { writeFileSync(${JSON.stringify(note)}, tmpDir("sb-tm
   assert.equal(existsSync(dir), false, "nothing writes after the guard ends");
 });
 
+test("SB_KEEP_TMP keeps them only when it is 1: SB_KEEP_TMP=0 removes them as usual", () => {
+  for (const d of child({ SB_KEEP_TMP: "0" })) assert.equal(existsSync(d), false, d);
+});
+
+test("the guard fails a command that leaves an sb-* directory, naming its prefix, and removes it with the run's temporary directory", async () => {
+  const { spawnSync: run } = await import("node:child_process");
+  const { rmSync } = await import("node:fs");
+  const guard = fileURLToPath(new URL("../scripts/tmp-guard.mjs", import.meta.url));
+  const src = `import { mkdtempSync } from "node:fs"; import { tmpdir } from "node:os"; import { join } from "node:path"; console.log(mkdtempSync(join(tmpdir(), "sb-tmpdirs-leak-")));`;
+  const r = run(process.execPath, [guard, "--", process.execPath, "--input-type=module", "-e", src], { encoding: "utf8", env: envWith() });
+  const dir = r.stdout.split("\n")[0];
+  try {
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /^ +1 +sb-tmpdirs-leak$/m);
+    assert.ok(dir && !existsSync(dir), dir);
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the guard names new sb-* entries by prefix, most first, and none when nothing is new", () => {
   assert.equal(prefixOf("sb-codes-attach-00ErBS"), "sb-codes-attach");
   assert.deepEqual(leaks(["sb-x-aaaaaa"], ["sb-x-aaaaaa", "sb-x-bbbbbb", "sb-x-cccccc", "sb-y-dddddd"]), [["sb-x", 2], ["sb-y", 1]]);

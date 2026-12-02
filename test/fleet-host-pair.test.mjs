@@ -1018,3 +1018,41 @@ test("d3r8: the poll is bounded by the attempt's resume horizon, whatever the se
   assert.ok(h.intent(), "the attempt kept");
   assert.deepEqual((await h.run([])).line, { v: 1, refused: "pairing_expired" });
 });
+
+// ---- d3r9: the Codex hold at 1c39f27 (findings 2, 3 and 5; 1 and 4 are backlog, see the PR's classification table)
+
+test("d3r9: a poll answered 503 with a not_found body is a fault, not the registered 404: outcome_unknown, the attempt kept; the rerun polls the same pairing and pairs", async () => {
+  const h = setup();
+  const result = h.svc.result;
+  let once = true;
+  h.svc.result = async (...a) => { if (once) { once = false; return { status: 503, json: { error: "not_found" } }; } return result(...a); };
+  assert.deepEqual((await h.run()).line, { v: 1, refused: "outcome_unknown" });
+  const kept = h.intent();
+  assert.ok(kept?.pairing, "the attempt and its pairing kept");
+  const r = await h.run(undefined, { onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, paired: true });
+  assert.equal(h.svc.byHost.size, 1, "one attempt at the service, not two (the rerun resumed the same pairing)");
+});
+
+test("d3r9: a lock file a crash left 0400 (between its create and its fchmod, under a narrow umask) is finished by the next run, which pairs; a wider or foreign one still refuses", async () => {
+  const h = setup();
+  fs.writeFileSync(h.p.lock, "", { mode: 0o400 });
+  fs.chmodSync(h.p.lock, 0o400);
+  const r = await h.run(undefined, { lock: undefined, onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, paired: true });
+  assert.equal(fs.statSync(h.p.lock).mode & 0o777, 0o600);
+  const g = setup();
+  fs.writeFileSync(g.p.lock, "", { mode: 0o644 });
+  fs.chmodSync(g.p.lock, 0o644);
+  assert.deepEqual((await g.run(undefined, { lock: undefined })).line, { v: 1, refused: "bad_form" });
+});
+
+test("d3r9: a chain retry that wakes past the read's deadline sends nothing more: outcome_unknown, one chain request, no identity written", async () => {
+  const h = setup();
+  let pages = 0, chain = false;
+  h.svc.chainPage = async () => { chain = true; pages += 1; return { status: 429, json: { error: "rate", retry_after_s: 1799 } }; };
+  const r = await h.run(undefined, { onSleep: async () => { if (chain) h.clock.t += 1001; else await approveSoon(h)(); } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(pages, 1, "no request after the deadline");
+  assert.equal(await h.state(), "FRESH");
+});

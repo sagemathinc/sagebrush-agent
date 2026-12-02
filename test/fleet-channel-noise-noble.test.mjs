@@ -108,16 +108,29 @@ test("@noble keys: a private key is 32 bytes and copied (wiping the caller's buf
   assert.notEqual(toHex(x25519GenerateNoble().raw), toHex(x25519GenerateNoble().raw));
 });
 
+/** `src` with its comments blanked (a comment can sit anywhere, an import's parentheses included). */
+const uncomment = (src) => src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
 /** Every module specifier in `src`: static `import … from`, `export … from`, side-effect `import "x"`, and `import("x")`. */
-export const specifiers = (src) => [
+export const specifiers = (raw, src = uncomment(raw)) => [
   ...src.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
   ...src.matchAll(/^\s*import\s+["']([^"']+)["']/gm),
   ...src.matchAll(/\bimport\s*\(\s*["'`]([^"'`]+)["'`]/g), // (with or without options after it)
 ].map((m) => m[1]);
 
 test("the import walk sees every form of import: from, a side-effect import, and a dynamic import() (with options, or a template literal)", () => {
-  assert.deepEqual(specifiers('import { a } from "./a.mjs";\nimport "node:path";\nexport { b } from "./b.mjs";\nconst c = await import("node:fs");\nawait import("node:os", {});\nawait import(`node:url`);\n').sort(),
-    ["./a.mjs", "./b.mjs", "node:fs", "node:os", "node:path", "node:url"]);
+  assert.deepEqual(specifiers('import { a } from "./a.mjs";\nimport "node:path";\nexport { b } from "./b.mjs";\nconst c = await import("node:fs");\nawait import("node:os", {});\nawait import(`node:url`);\nawait import(/* a comment */ "node:util", {});\n').sort(),
+    ["./a.mjs", "./b.mjs", "node:fs", "node:os", "node:path", "node:url", "node:util"]);
+});
+
+test("browser-safe at run time: a fresh Node process loads noise-core.mjs and crypto-noble.mjs with node: imports from lib/ refused", () => {
+  // (the loader itself judges every import that runs at load, however it's written; @noble's own files are left to the
+  //  bundler's browser conditions, so only imports made from this repo's lib/ are refused)
+  const hook = `data:text/javascript,${encodeURIComponent('export async function resolve(s, c, n) { if ((s.startsWith("node:") || s === "ws" || s === "zod") && String(c.parentURL ?? "").includes("/lib/fleet/")) throw new Error("BROWSER-UNSAFE " + s + " from " + c.parentURL); return n(s, c); }')}`;
+  const reg = `data:text/javascript,${encodeURIComponent(`import { register } from "node:module"; register(${JSON.stringify(hook)});`)}`;
+  const r = spawnSync(process.execPath, ["--import", reg, "--input-type=module", "-e",
+    'await import("./lib/fleet/channel/noise-core.mjs"); await import("./lib/fleet/channel/crypto-noble.mjs"); console.log("loaded");'], { cwd: new URL("..", import.meta.url), encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "loaded");
 });
 
 test("browser-safe: noise-core.mjs and crypto-noble.mjs import nothing from node: (directly or through their imports)", () => {

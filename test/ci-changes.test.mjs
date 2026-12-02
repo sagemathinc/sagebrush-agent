@@ -124,7 +124,7 @@ function cli(cwd, env) {
   const out = join(tmp(), "out");
   const r = spawnSync(process.execPath, [SCRIPT], { cwd, env: { ...process.env, GITHUB_OUTPUT: out, ...env }, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
-  return Object.fromEntries(fs.readFileSync(out, "utf8").trim().split("\n").map((l) => { const [k, v] = l.split("="); return [k, v === "true"]; }));
+  return Object.fromEntries(fs.readFileSync(out, "utf8").trim().split(/\r?\n/).map((l) => { const [k, v] = l.split("="); return [k, v === "true"]; }));
 }
 
 test("CLI: a rename out of backup/ counts the deleted path; a non-ASCII path is read whole", () => {
@@ -168,7 +168,7 @@ test("CLI: a push, a git failure, or a missing commit runs everything", () => {
 });
 
 test("every script a gated job's steps run (and every script those run) is an input of that job: OWN or its closure agrees with test.yml", () => {
-  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split("\n");
+  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split(/\r?\n/);
   const JOB = { backup: "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
   const named = (text) => [...text.matchAll(/scripts\/[A-Za-z0-9._-]+/g)].map((m) => m[0]);
   let job = null;
@@ -233,7 +233,7 @@ test("a %-escaped relative specifier resolves as Node resolves it (a URL): the d
 });
 
 test("each slow job runs unless the gate ran and said false for THAT job (a failed gate or a missing output runs it)", () => {
-  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split("\n");
+  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split(/\r?\n/);
   const JOB = { backup: "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
   const seen = {};
   let job = null;
@@ -288,5 +288,5 @@ test("CLI: a closure passes through a root-level module (the tree's every module
 
 test("the changes job publishes each output from the gate's own key (outputs: <job>: steps.c.outputs.<job>)", () => {
   const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8");
-  for (const k of JOBS) assert.match(yml, new RegExp(`^      ${k}: \\$\\{\\{ steps\\.c\\.outputs\\.${k} \\}\\}$`, "m"), k);
+  for (const k of JOBS) assert.match(yml, new RegExp(`^      ${k}: \\$\\{\\{ steps\\.c\\.outputs\\.${k} \\}\\}\\r?$`, "m"), k);
 });

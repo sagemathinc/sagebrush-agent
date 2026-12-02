@@ -1171,3 +1171,23 @@ test("d3r13: a saved intent whose fleet fingerprint isn't a string (an array hol
   assert.deepEqual(h.svc.log, []);
   assert.deepEqual(h.intentBytes(), before);
 });
+
+// ---- d3r14: the Codex hold at 99d8214
+
+test("d3r14: an answer first seen at or past the request's deadline is a timeout, whatever its status (a late 404 never drops the attempt)", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const late = () => new Promise((r) => { const t0 = performance.now(); while (performance.now() - t0 < 60) { /* (block past the deadline, so the timer can't run first) */ } r(new Response('{"error":"not_found"}', { status: 404 })); });
+  assert.deepEqual(await boundedPost(late, "https://x.invalid/a", "{}", {}, { ms: 50 }), { cls: "timeout" });
+});
+
+test("d3r14: a poll answered 200 with a body that isn't JSON, or is over its cap, is a fault: outcome_unknown after one poll, the attempt kept", async () => {
+  for (const cls of ["bad_reply", "oversize"]) {
+    const h = setup();
+    const result = h.svc.result;
+    let polls = 0;
+    h.svc.result = async (...a) => { polls += 1; return polls === 1 ? { cls } : result(...a); };
+    assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" }, cls);
+    assert.equal(polls, 1, cls);
+    assert.ok(h.intent(), cls);
+  }
+});

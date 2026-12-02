@@ -475,6 +475,19 @@ test("streamSocket: bytes that aren't UTF-8, or an onmessage that throws, end th
   }
 });
 
+test("streamSocket: a read that rejects (kept messages expired unread) is an error end: onerror once, 1006, never a clean done", async () => {
+  let resolveClosed;
+  const st = {
+    type: "kernel", closed: new Promise((r) => { resolveClosed = r; }), send: () => Promise.resolve(), close() {},
+    [Symbol.asyncIterator]() { return { next: () => Promise.reject(Object.assign(new Error("expired"), { code: "limit" })), return: async () => ({ done: true }) }; },
+  };
+  const { ev } = watched(st);
+  resolveClosed({ reason: "done" });
+  await tick();
+  assert.equal(ev.errors, 1);
+  assert.deepEqual(ev.closes, [{ code: 1006, reason: "1006 error" }]);
+});
+
 test("closeReason: \"<code> <reason>\", at most 120 bytes, never splitting a character", () => {
   assert.equal(closeReason(1006, "error"), "1006 error");
   const long = closeReason(1006, "é".repeat(200));

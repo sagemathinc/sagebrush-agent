@@ -707,7 +707,7 @@ test("a reader letting go (break) releases what a done kept: a later read gets n
   assert.deepEqual(await st.closed, { reason: "done" }, "the end is still the peer's done");
 });
 
-test("KEEP_MS bounds what a done kept: read inside the bound, it's all there; past it, it's gone", async () => {
+test("KEEP_MS bounds what a done kept: read inside the bound, it's all there; past it, it's gone, and the read says so (limit, expired), once", async () => {
   {
     const { w, st } = await keptStream(["one", "two"]);
     w.clock.advance(KEEP_MS - 1000);
@@ -718,8 +718,24 @@ test("KEEP_MS bounds what a done kept: read inside the bound, it's all there; pa
   {
     const { w, st } = await keptStream(["one", "two"]);
     w.clock.advance(KEEP_MS + 1000);
-    const got = [];
-    for await (const m of st) got.push(read(m));
-    assert.deepEqual(got, []);
+    const it = st[Symbol.asyncIterator]();
+    await assert.rejects(it.next(), (e) => e.code === "limit" && /expired/.test(e.message), "the loss is seen, never a clean end");
+    assert.deepEqual(await it.next(), { value: undefined, done: true }, "once: then the end");
   }
+});
+
+test("a host handler slower than KEEP_MS: what the client's done kept is gone when it reads, and its read rejects (limit, expired)", async () => {
+  const w = pair();
+  let reading;
+  w.server.handle("chat", (st) => new Promise((resolve) => { reading = async () => { const got = []; try { for await (const m of st) got.push(read(m)); return { got }; } catch (e) { return { got, code: e.code }; } finally { resolve(); } }; }), OPEN);
+  const p = w.client.open("chat", {});
+  await w.run(4);
+  const st = await p;
+  const sent = ["one", "two"].map((m) => st.send(text(m)));
+  await w.run(4);
+  await Promise.all(sent);
+  st.close("done");
+  await w.run(4);
+  w.clock.advance(KEEP_MS + 1000); // (the handler is still busy elsewhere)
+  assert.deepEqual(await reading(), { got: [], code: "limit" });
 });

@@ -161,6 +161,11 @@ test("replies.jsonl: each line appended whole by one write on an O_APPEND descri
   assert.throws(() => appendLine(p, '{"c":3}\n', short), (e) => e.code === "EIO");
 });
 
+/** The second message's fate after a drain or deactivate: still queued, or written into the first (still running)
+ *  turn before its result arrived (the runner accepts until then); either way never lost and never a new turn. */
+const keptOrWritten = (h, A, seq, body) => readInbox(h.s, A).some((m) => m.seq === seq)
+  || (() => { try { return readFileSync(join(h.s, "agents", A, "home", ".frames"), "utf8").includes(body); } catch { return false; } })();
+
 test("SEC B at 139f7ef: the SIGTERM drain (userDeps' inputs stop) kills a turn still running and proves its group gone before it resolves; no turn starts after it", async () => {
   const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
   const s = mkdtempSync(join(tmpdir(), "sb-user-drain-"));
@@ -248,7 +253,7 @@ test("Codex at 5c6e335: a turn KILLed by the drain doesn't wake the next queued 
   assert.equal(await h.turns.drain(10_000), true);
   await new Promise((r) => { setTimeout(r, 300); });
   assert.equal(h.procs.of(null).length, 0, "no CLI started during or after the drain");
-  assert.ok(readInbox(h.s, A).some((m) => m.seq === second), `the second message is still queued: ${JSON.stringify({ inbox: readInbox(h.s, A).map((m) => m.seq), second, replies: h.replies(A).map((r) => r.type) })}`);
+  assert.ok(keptOrWritten(h, A, second, "second"), `the second message is kept (queued, or in the first turn): ${JSON.stringify({ inbox: readInbox(h.s, A).map((m) => m.seq), second, replies: h.replies(A).map((r) => r.type) })}`);
 });
 
 test("Codex at 93ef53e: deactivating an agent (its grant removed) with a lingering CLI and a queued message starts no new turn; the message stays queued", async () => {
@@ -269,5 +274,5 @@ test("Codex at 93ef53e: deactivating an agent (its grant removed) with a lingeri
   await new Promise((r) => { setTimeout(r, 300); });
   h.turns.poll();
   assert.equal(h.procs.of(null).length, 0, "no CLI started for the removed agent");
-  assert.ok(readInbox(h.s, A).some((m) => m.seq === second), "the second message is still queued");
+  assert.ok(keptOrWritten(h, A, second, "second"), "the second message is kept (queued, or in the first turn)");
 });

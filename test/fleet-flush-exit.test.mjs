@@ -66,3 +66,43 @@ test("a reader that keeps the pipe open but never reads: the process still exits
   assert.ok(r.ms >= 1400 && r.ms < 10_000, `exited after ${r.ms} ms`);
   keep.destroy();
 });
+
+/** A child running runCommand with a main that writes stderr words, then (later) its stdout JSON lines. */
+function runChild({ closeStdout = false, closeStderr = false } = {}) {
+  const src = `import { runCommand } from ${JSON.stringify(FLUSH)};
+    await runCommand(async () => {
+      for (let i = 0; i < 50; i++) { process.stderr.write("words " + i + "\\n"); await new Promise((r) => setTimeout(r, 5)); }
+      process.stdout.write(JSON.stringify({ v: 1, pairing: { code: "ABCD-EFGH" } }) + "\\n");
+      await new Promise((r) => setTimeout(r, 100));
+      for (let i = 0; i < 20; i++) process.stderr.write("more words\\n");
+      process.stdout.write(JSON.stringify({ v: 1, paired: true }) + "\\n");
+      return 0;
+    }, []);`;
+  return new Promise((resolve) => {
+    const ch = spawn(process.execPath, ["--input-type=module", "-e", src], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "";
+    if (closeStderr) ch.stderr.destroy(); else ch.stderr.on("data", (d) => { err += d; });
+    if (closeStdout) ch.stdout.destroy(); else ch.stdout.on("data", (d) => { out += d; });
+    const guard = setTimeout(() => ch.kill("SIGKILL"), 10_000);
+    ch.on("close", (code) => { clearTimeout(guard); resolve({ code, out, err }); });
+  });
+}
+
+test("runCommand: a reader that closed stderr (or stdout) mid-command never aborts it: exit 0, and the other stream gets every line (Codex at f119d95)", { skip }, async () => {
+  const a = await runChild({ closeStderr: true });
+  assert.equal(a.code, 0, "stderr closed: the command finishes");
+  assert.equal(a.out, '{"v":1,"pairing":{"code":"ABCD-EFGH"}}\n{"v":1,"paired":true}\n');
+  const b = await runChild({ closeStdout: true });
+  assert.equal(b.code, 0, "stdout closed: the command finishes");
+  assert.doesNotMatch(b.err, /EPIPE|Unhandled|Error/);
+});
+
+test("the bin runs host and fleet modes through runCommand, and never exits on its own (no process.exit after main)", { skip }, async () => {
+  const { readFileSync } = await import("node:fs");
+  const bin = readFileSync(fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url)), "utf8");
+  const code = bin.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
+  assert.doesNotMatch(code, /process\.exit\(/, "no immediate exit");
+  assert.match(code, /runCommand\(/);
+  assert.match(code, /=== "host"\) await runMode\("\.\.\/lib\/fleet\/host\/host-main\.mjs"\)/);
+  assert.match(code, /=== "fleet"\) await runMode\("\.\.\/lib\/fleet\/dev-init\.mjs"\)/);
+});

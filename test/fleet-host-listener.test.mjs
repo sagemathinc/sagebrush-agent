@@ -248,6 +248,36 @@ test("a browser whose record is revoked in the await gap before publication is n
   assert.equal(s.sessions.length, before, "nothing published");
 });
 
+test("a browser whose device is removed by a chain replaced in the await gap before publication is not published: its record is verified again against the chain now, repeating while the chain changes", async (t) => {
+  const s = await setup(t);
+  await s.L.close();
+  const chain0 = s.chain;
+  t.after(() => { s.chain = chain0; });
+  const revokedIn = new Set();
+  // (a re-read as a microtask: it lands while an awaited step resumes, after that step's check)
+  const swap = (revoke) => queueMicrotask(() => { const next = { ...s.chain }; if (revoke) revokedIn.add(next); s.chain = next; });
+  let lives = 0, rechecks = 0;
+  const before = s.sessions.length;
+  const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
+    chain: () => s.chain, store: s.store,
+    // (the accept verifies the record against the chain it began with; its commit-time live check schedules a swap that
+    //  still admits the device; the recheck against that chain passes and schedules one that removes it, so only a
+    //  recheck repeated until the chain holds still sees it)
+    live: () => { if (lives++ === 1) swap(false); },
+    recheckRecord: async ({ recordBytes }) => {
+      assert.ok(recordBytes instanceof Uint8Array);
+      if (rechecks++ === 0) swap(true);
+      if (revokedIn.has(s.chain)) throw Object.assign(new Error("device removed"), { code: "device_removed" });
+    },
+    peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000 });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  await browserOpen(s, s.session()).catch(() => {});
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(rechecks, 2, "verified again against each new chain");
+  assert.equal(s.sessions.length, before, "nothing published");
+});
+
 test("the user mode's listener (startHostListener): a browser is admitted only for an agent whose grant entry carries the browser right, at the grant's generation, active on this host; listen [] starts none", async (t) => {
   const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
   const s = await setup(t);

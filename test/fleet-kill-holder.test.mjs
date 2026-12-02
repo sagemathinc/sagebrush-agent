@@ -3,7 +3,8 @@
 // so the lock is really free when killHolderNow returns.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { test } from "./host-linux-only.mjs";
@@ -206,4 +207,65 @@ test("killHolderNow kills everything under the holding flock, so a helper's own 
   assert.ok(!pids.some(alive));
   const again = await lockFile(path, { waitMs: 0 });
   await again.release();
+});
+
+test("killHolderNow freezes the holder's tree before the kill: a helper starting children as fast as it can loses none of them, and the lock is free on return", async (t) => {
+  const path = join(dirFor(), "forking.lock");
+  // (the helper keeps starting children that inherit the locked file, one every 10 ms until it is stopped; its own
+  //  process group for the cleanup, which ends any child that escaped)
+  const holder = spawn("flock", [path, "sh", "-c", "while :; do sleep 30 & sleep 0.01; done"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-holder.pid, "SIGKILL"); } catch { /* gone */ } });
+  assert.ok(await until(() => holderPids(path).length >= 20), "the helper is starting children");
+  const pids = killHolderNow(path);
+  assert.ok(pids.length >= 4);
+  assert.ok(!pids.some(alive));
+  const again = await lockFile(path, { waitMs: 0 });
+  await again.release();
+});
+
+test("a lock path inside the temporary directory that a symlink leads out of it is refused, for a directory or the file itself", (t) => {
+  const was = process.env.TMPDIR;
+  t.after(() => { if (was === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = was; });
+  const root = dirFor(), outside = dirFor(); // (two siblings: `outside` is outside `root`)
+  mkdirSync(join(root, "real"));
+  symlinkSync(outside, join(root, "link"));
+  writeFileSync(join(outside, "target.lock"), "");
+  symlinkSync(join(outside, "target.lock"), join(root, "file.lock"));
+  process.env.TMPDIR = root;
+  assert.equal(lockPathOk(join(root, "real", "a.lock")), true, "a plain directory inside");
+  assert.equal(lockPathOk(join(root, "a.lock")), true);
+  assert.equal(lockPathOk(join(root, "link", "a.lock")), false, "through a directory link leading out");
+  assert.equal(lockPathOk(join(root, "link", "target.lock")), false, "an existing file through it");
+  assert.equal(lockPathOk(join(root, "file.lock")), false, "the lock file itself a link leading out");
+  assert.deepEqual(holderPids(join(root, "link", "target.lock")), []);
+});
+
+test("a process that only calls itself flock (its argv[0]) is never a target, even holding the lock on exactly that path", { skip: spawnSync("/usr/bin/python3", ["-c", "0"]).status !== 0 && "no /usr/bin/python3" }, async (t) => {
+  const path = join(dirFor(), "impostor.lock");
+  // (the lock file is also the script: argv is ["flock", path], and it has a child, as a holding flock has, so only
+  //  the executable tells it apart; it really holds the lock)
+  writeFileSync(path, "import fcntl, subprocess, sys, time\nf = open(sys.argv[0], 'r')\nfcntl.flock(f, fcntl.LOCK_EX)\nsubprocess.Popen(['sleep', '30'])\nprint('locked', flush=True)\ntime.sleep(30)\n");
+  const impostor = spawn("/usr/bin/python3", [path], { argv0: "flock", detached: true, stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => { try { process.kill(-impostor.pid, "SIGKILL"); } catch { /* gone */ } });
+  await new Promise((r) => impostor.stdout.once("data", r));
+  assert.deepEqual(readFileSync(`/proc/${impostor.pid}/cmdline`, "utf8").split("\0").slice(0, 2), ["flock", path], "it calls itself flock, naming the path");
+  await assert.rejects(lockFile(path, { waitMs: 0 }), (e) => e.code === "in_progress", "and really holds the lock");
+  assert.deepEqual(holderPids(path), []);
+  assert.throws(() => killHolder(path), /a holder of/);
+  assert.throws(() => killHolderNow(path), /a holder of/);
+  assert.equal(alive(String(impostor.pid)), true, "untouched");
+});
+
+test("a real flock whose helper released the lock holds nothing: it isn't a target, and both stay alive", async (t) => {
+  const path = join(dirFor(), "released.lock");
+  // (the helper unlocks the descriptor it inherited (3), then lives on)
+  const holder = spawn("flock", [path, "sh", "-c", "flock -u 3; echo released; sleep 30"], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => { try { process.kill(-holder.pid, "SIGKILL"); } catch { /* gone */ } });
+  await new Promise((r) => holder.stdout.once("data", r));
+  assert.ok(hasChild(String(holder.pid)), "its helper is alive");
+  const again = await lockFile(path, { waitMs: 0 }); // (the lock is free)
+  await again.release();
+  assert.deepEqual(holderPids(path), []);
+  assert.throws(() => killHolder(path), /a holder of/);
+  assert.equal(alive(String(holder.pid)), true);
 });

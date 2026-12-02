@@ -1,15 +1,20 @@
 // Killing the flock that holds a test's own lock (as an OOM kill or a crash would), for the rows that prove a lost
 // lock stops the operation. Tests share the project's uid with every other process on the machine, so this fails
-// closed: a target is only a flock that is a direct child of this test process, whose lock file (its first operand,
-// not any word of the command it runs) is exactly `path`, and that holds the lock (it has started its helper: a
-// flock still waiting has none), with everything under it. `path` must be an absolute, normalized path strictly inside the
-// system's temporary directory (where every test makes its own). An empty, missing, relative or outside path, a
-// waiter, a flock that unlocks (-u) or has an option this doesn't know, a flock on another lock, or a flock some
-// other process started, is never a target; there is no scan-and-kill by name alone.
+// closed. A target is only a process that is
+// - a direct child of this test process,
+// - really flock (its executable, not only its argv[0]),
+// - naming exactly `path` as its lock file (its first operand, not any word of the command it runs),
+// - and holding that lock now, by the kernel's own record (/proc/locks: a waiter, or a flock whose lock was released,
+//   holds nothing),
+// with everything under it. `path` must be an absolute, normalized path strictly inside the system's temporary
+// directory, and stay inside it once every symlink on the way is resolved. An empty, missing, relative or outside
+// path, a waiter, a flock that unlocks (-u) or has an option this doesn't know, a flock on another lock, a process
+// that only calls itself flock, or a flock some other process started, is never a target; there is no scan-and-kill
+// by name alone.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, normalize, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
 const procs = () => readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p));
 const ppidOf = (pid) => {
@@ -19,6 +24,32 @@ const ppidOf = (pid) => {
   } catch { return null; }
 };
 const argvOf = (pid) => { try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { return null; } };
+/** Whether the process's executable is flock (argv[0] is the caller's to choose; /proc/<pid>/exe isn't). */
+const isFlock = (pid) => { try { return basename(readlinkSync(`/proc/${pid}/exe`)) === "flock"; } catch { return false; } };
+const stateOf = (pid) => { try { const st = readFileSync(`/proc/${pid}/stat`, "utf8"); return st[st.lastIndexOf(")") + 2]; } catch { return "X"; } };
+const dead = (pid) => "ZX".includes(stateOf(pid));
+/** The pids the kernel records as holding a lock on inode `ino` now (/proc/locks; a waiter's "->" line is no hold). */
+const lockedBy = (ino) => {
+  const pids = new Set();
+  let text = "";
+  try { text = readFileSync("/proc/locks", "utf8"); } catch { return pids; }
+  for (const line of text.split("\n")) {
+    const f = line.trim().split(/\s+/);
+    if (f.length < 6 || f[1] === "->") continue;
+    if (f[5].split(":")[2] === String(ino)) pids.add(f[4]);
+  }
+  return pids;
+};
+const inodeOf = (path) => { try { return statSync(path).ino; } catch { return null; } };
+/** A path with every symlink resolved; for a path not (all) there yet, its nearest existing ancestor's, plus the rest. */
+const realOf = (path) => {
+  const rest = [];
+  for (let p = path; ; p = dirname(p)) {
+    try { return join(realpathSync(p), ...rest.reverse()); } catch { /* not there yet */ }
+    if (dirname(p) === p) return null;
+    rest.push(basename(p));
+  }
+};
 
 // flock's options (util-linux; it stops at its first operand). -u (--unlock) is in neither list: a flock with it
 // holds nothing, so it is never a target, and neither is a flock with an option this doesn't know.
@@ -46,20 +77,23 @@ export function flockLockFile(argv) {
   return i < argv.length ? argv[i] : null;
 }
 
-/** Whether `path` may name a test's lock: absolute, already normalized, strictly inside the temporary directory. */
+/**
+ * Whether `path` may name a test's lock: absolute, already normalized, strictly inside the temporary directory, as
+ * written and again with every symlink resolved (a link inside the root may lead out of it).
+ */
 export function lockPathOk(path) {
   if (typeof path !== "string" || !isAbsolute(path) || normalize(path) !== path) return false;
-  const root = resolve(tmpdir());
-  const prefix = root.endsWith(sep) ? root : root + sep; // (the root itself may be "/")
-  return path.startsWith(prefix) && path.length > prefix.length;
+  const inside = (p, root) => { const prefix = root.endsWith(sep) ? root : root + sep; return p.startsWith(prefix) && p.length > prefix.length; };
+  const root = resolve(tmpdir()); // (the root itself may be "/")
+  const real = realOf(path), realRoot = realOf(root);
+  return inside(path, root) && real !== null && realRoot !== null && inside(real, realRoot);
 }
 
 /**
- * The holders of `path`: the flocks that are direct children of this process, lock exactly `path` and hold it (they
- * have a helper), then every descendant of those flocks (the helper, and anything the helper started: each inherited
- * the locked file), all found before anything is killed, since a killed process's children are reparented at once and
- * could no longer be found by their parent. [] when
- * `path` isn't a test's lock path.
+ * The holders of `path`: the flocks that are direct children of this process, are really flock, lock exactly `path` and
+ * hold it now (/proc/locks), then every descendant of those flocks (the helper, and anything the helper started: each
+ * inherited the locked file), all found before anything is killed, since a killed process's children are reparented at
+ * once and could no longer be found by their parent. [] when `path` isn't a test's lock path.
  */
 export function holderPids(path, { self = String(process.pid) } = {}) {
   const { held, helpers } = holders(path, self);
@@ -67,14 +101,21 @@ export function holderPids(path, { self = String(process.pid) } = {}) {
 }
 function holders(path, self = String(process.pid)) {
   if (!lockPathOk(path)) return { held: [], helpers: [] };
+  const ino = inodeOf(path);
+  if (ino === null) return { held: [], helpers: [] };
+  const holding = lockedBy(ino);
   const all = procs();
-  const children = (pid) => all.filter((p) => ppidOf(p) === pid);
-  const flocks = all.filter((pid) => ppidOf(pid) === self && flockLockFile(argvOf(pid)) === path);
-  const held = flocks.filter((pid) => children(pid).length > 0);
-  // (the whole tree under each holding flock: a helper's own children hold the lock too, until they exit)
-  const helpers = [];
-  for (let next = held.flatMap(children); next.length; next = next.flatMap(children)) helpers.push(...next);
-  return { held, helpers };
+  const held = all.filter((pid) => ppidOf(pid) === self && flockLockFile(argvOf(pid)) === path && isFlock(pid) && holding.has(pid));
+  return { held, helpers: descendants(held, all) };
+}
+/** Every descendant of `roots` among `all` (the process list read once, each parent read once), breadth first. */
+function descendants(roots, all = procs()) {
+  const kids = new Map();
+  for (const p of all) { const pp = ppidOf(p); if (pp !== null) kids.set(pp, [...(kids.get(pp) ?? []), p]); }
+  const children = (pid) => kids.get(pid) ?? [];
+  const out = [];
+  for (let next = roots.flatMap(children); next.length; next = next.flatMap(children)) out.push(...next);
+  return out;
 }
 
 /**
@@ -88,13 +129,29 @@ export function killHolder(path) {
   return flocks;
 }
 
-/** Kill the flock holding `path` and everything under it, and wait (synchronously) until all are dead: the lock is free on return. */
+/**
+ * Kill the flock holding `path` and everything under it, and wait (synchronously) until all are dead: the lock is free
+ * on return (checked: otherwise this fails). The tree is frozen first (SIGSTOP, top down, read again until nothing in
+ * it is new and every process in it is stopped: a stopped process can't start another), so no child started between
+ * the reading and the kill escapes it. Returns the pids killed.
+ */
 export function killHolderNow(path) {
-  const pids = holderPids(path);
-  assert.ok(pids.length > 0, `a holder of ${path} was found`);
-  for (const pid of pids) { try { process.kill(Number(pid), "SIGKILL"); } catch { /* gone */ } }
-  const dead = (pid) => { try { return /\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return true; } };
+  const ino = inodeOf(path);
+  const { held } = holders(path);
+  assert.ok(held.length > 0, `a holder of ${path} was found`);
+  const frozen = new Set();
   const until = Date.now() + 5000;
+  for (;;) {
+    const tree = [...held, ...descendants(held)];
+    const fresh = tree.filter((pid) => !frozen.has(pid));
+    if (fresh.length === 0 && [...frozen].every((pid) => "tTZX".includes(stateOf(pid)))) break;
+    for (const pid of fresh) { try { process.kill(Number(pid), "SIGSTOP"); } catch { /* gone */ } frozen.add(pid); }
+    if (Date.now() > until) assert.fail("the holder's tree didn't stop");
+  }
+  const pids = [...frozen];
+  for (const pid of pids) { try { process.kill(Number(pid), "SIGKILL"); } catch { /* gone */ } }
   while (!pids.every(dead)) if (Date.now() > until) assert.fail("the holder didn't die");
+  // (a process the tree lost before it was frozen, reparented away, could still hold the lock: never return then)
+  assert.equal(lockedBy(ino).size, 0, `the lock on ${path} is free`);
   return pids;
 }

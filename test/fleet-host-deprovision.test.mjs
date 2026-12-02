@@ -450,6 +450,10 @@ test("an abort or the deadline at EVERY point of a pass: after it, no effect sta
   // written, renamed, unlinked or removed (expect files included). An expect file already being written is finished
   // whole, so the read inside that write is not a point.
   const { deprovisioner: mk } = await import("../lib/fleet/host/deprovision.mjs");
+  // (the pass's budget: far past any real run, even on a loaded runner, but well inside the 1e7 ms skew a deadline
+  //  trigger adds, so the deadline passes only where the sweep puts it, never on its own: a 10 s budget once ran out
+  //  under load at an unswept point)
+  const BUDGET = 1_000_000;
   const realNow = Date.now;
   let skew = 0;
   Date.now = () => realNow() + skew;
@@ -489,7 +493,7 @@ test("an abort or the deadline at EVERY point of a pass: after it, no effect sta
       return { t, ac, log, dp };
     };
     const base = await make(null);
-    assert.equal((await base.dp.pass(base.t.A, 10000, base.ac.signal)).status, "done");
+    assert.equal((await base.dp.pass(base.t.A, BUDGET, base.ac.signal)).status, "done");
     const n = base.log.points;
     await base.t.close();
     assert.ok(n > 40, `the sweep covers the pass (${n} points)`);
@@ -500,7 +504,7 @@ test("an abort or the deadline at EVERY point of a pass: after it, no effect sta
         const { t, ac, log, dp } = await make({ at, kind });
         const marked = () => t.h.deprovision.record(t.A)?.steps_done.length ?? 0;
         let r;
-        try { r = await dp.pass(t.A, 10000, ac.signal); } catch (e) { r = { threw: e.message, aborted: e.aborted }; }
+        try { r = await dp.pass(t.A, BUDGET, ac.signal); } catch (e) { r = { threw: e.message, aborted: e.aborted }; }
         const what = `point ${at} (${log.fired}, ${kind}): ${JSON.stringify(r)}`;
         assert.ok(log.fired, what);
         assert.deepEqual(log.after, [], `${what}: effects after the trigger`);

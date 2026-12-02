@@ -18,8 +18,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Which areas a pull request touches (its diff against the base), so the slow jobs run only when they can be
-  # affected. Every push to main, and any change under .github/, runs everything.
+  # Which slow jobs a pull request can affect (its diff against the base), so each runs only then (scripts/ci-changes.mjs:
+  # a path runs a job unless it is known not to be one of its inputs). Every push to main, any change under .github/,
+  # and any failure to decide runs everything.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -39,21 +40,8 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          all() { for k in backup launcher seccomp fleet python; do echo "$k=true" >> "$GITHUB_OUTPUT"; done; exit 0; }
-          [ "$EVENT" = pull_request ] || all
-          files="$(git diff --name-only "$(git merge-base "$BASE" "$HEAD")" "$HEAD")" || all
-          printf '%s\n' "$files" | grep -q '^\.github/' && all
-          has() { printf '%s\n' "$files" | grep -Eq "$1" && echo true || echo false; }
-          {
-            echo "backup=$(has '^(backup/|scripts/backup-|scripts/fetch-test-s3\.sh|lib/fleet/host/backup\.sha256)')"
-            # (the launcher job builds both binaries and runs the release trust test against the host's installer)
-            echo "launcher=$(has '^(launcher/|backup/|scripts/|lib/fleet/host/)')"
-            echo "seccomp=$(has '^(schema/fleet/agent-seccomp-policy\.json|scripts/seccomp-)')"
-            echo "fleet=$(has '^(lib/fleet/|test/fleet-|test/fixtures/|test/helpers/|test/tags\.test|test/canon\.test|schema/|package\.json|package-lock\.json|npm-shrinkwrap\.json)')"
-            echo "python=$(has '^(python/|test/fixtures/|schema/)')"
-          } >> "$GITHUB_OUTPUT"
-          cat "$GITHUB_OUTPUT"
+        # (the runner's own Node, 20 or later: the script has no dependencies; its rows run in the test job)
+        run: node scripts/ci-changes.mjs
 
   test:
     strategy:

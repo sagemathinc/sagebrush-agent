@@ -274,8 +274,10 @@ test("the user mode's hub (startHostListener): accepted peer sessions go through
   const mine = await dialPeer({ self: { host: me.host, aud: AUD, fleet: F.fleet }, encKey: me.encKey, certBytes: me.bytes, target: { certBytes: other.bytes, url: other.url }, chain: F.chain, peerLive: () => {} });
   hub.peers.add(mine);
   const n0 = seen.length;
-  const incoming = await other.dial(me);
-  assert.ok(await until(() => incoming.closed), "the incoming one (dialed by the higher host) lost the race: closed");
+  // (the loser is closed 4009 right after message 2: its dialer sees a closed session, or, when message 2 and the close
+  //  arrive in one read, a refused dial; either way it never becomes a working session)
+  const incoming = await other.dial(me).catch((e) => e);
+  assert.ok(incoming instanceof PeerUnreachable || await until(() => incoming.closed), "the incoming one (dialed by the higher host) lost the race: refused or closed");
   assert.equal(seen.length, n0, "and it never reached a handler");
   assert.equal(hub.peers.get(other.host), mine, "this host's own dial is kept");
   assert.equal(mine.closed, false);
@@ -588,4 +590,70 @@ test("dialPeer's own collection is bounded (deterministic): message 2 and EARLY_
   ok.deliver((ct) => got.push(dec(ok.cipher.receive.decrypt(AD, ct))));
   assert.equal(got.length, EARLY_FRAMES_MAX);
   assert.equal(got.at(-1), `b${EARLY_FRAMES_MAX - 1}`);
+});
+
+test("a socket that is no longer OPEN never becomes a session: message 2 and a close in one read refuse the dial (PeerUnreachable); a dialed session whose socket begins closing before adopt isn't adopted; peerSessions never holds or weighs a closing session, so the working one stays", async (t) => {
+  const F = await fleetOf();
+  const A = await hostOn(t, F, await F.mkHost()), B = await F.mkHost();
+  // (a stand-in socket: message 2, then the close begins at once (CLOSING), or only when told)
+  const fakeClass = (state) => class extends EventEmitter {
+    constructor() { super(); queueMicrotask(() => this.emit("open")); }
+    send(m1) {
+      const R = responder({ s: B.encKey, prologue: peerPrologue({ fleet: F.fleet, aud: AUD, to: B.host }) });
+      R.readMessage1(new Uint8Array(m1));
+      this.emit("message", Buffer.from(R.writeMessage2(enc(canonText({ host: B.host }))).message), true);
+      if (state.closeWithM2) state.ready = 2;
+    }
+    pause() {} resume() {} close() { state.ready = 2; } terminate() { state.ended = true; state.ready = 3; }
+    get readyState() { return state.ready; } get bufferedAmount() { return 0; }
+  };
+  const s1 = { ready: 1, closeWithM2: true };
+  await assert.rejects(A.dial({ bytes: B.bytes, url: "ws://127.0.0.1:1" }, { WebSocket: fakeClass(s1) }), (e) => e instanceof PeerUnreachable);
+  assert.equal(s1.ended, true, "the socket is ended");
+  const s2 = { ready: 1 };
+  const sess = await A.dial({ bytes: B.bytes, url: "ws://127.0.0.1:1" }, { WebSocket: fakeClass(s2) });
+  s2.ready = 2; // (the close begins before adopt)
+  await assert.rejects(A.L.adopt(sess), (e) => e instanceof PeerUnreachable);
+  assert.equal(A.L.sessions().length, 0);
+  // (the registry: a working session stays when a closing one arrives)
+  const me = { host: newId() }, h = newId();
+  const P = peerSessions({ self: me });
+  const live = fakeSession(h, { dialed: true, stamp: 100 });
+  P.add(live);
+  const closing = Object.assign(fakeSession(h, { dialed: true, stamp: 101 }), { open: false });
+  assert.equal(P.add(closing), live);
+  assert.equal(live.closed, false, "the working session isn't evicted (4009)");
+  assert.equal(P.get(h), live);
+});
+
+// A test-only self-signed certificate for 127.0.0.1 (not in any trust store; it protects nothing).
+const UNTRUSTED_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxhfCoHMjvKbVMfZF
+5qFDGVO3eRJkoSnJBCGH4bAQRtChRANCAAQmueZDcptj0lTNhygQkUG4MYhDR7Uw
+g2HLLfi4fSHv6zCHpqu8fYgdJCPtZ/OCDQfdGOZb/veRFwbucDtPciIA
+-----END PRIVATE KEY-----`;
+const UNTRUSTED_CERT = `-----BEGIN CERTIFICATE-----
+MIIBkDCCATagAwIBAgIUe5qecFArKsk0Ts6jAIyNZKUsaRIwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJMTI3LjAuMC4xMCAXDTI2MTIwMjA1MzI1N1oYDzIxMjYxMTA4
+MDUzMjU3WjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQmueZDcptj0lTNhygQkUG4MYhDR7Uwg2HLLfi4fSHv6zCHpqu8fYgd
+JCPtZ/OCDQfdGOZb/veRFwbucDtPciIAo2QwYjAdBgNVHQ4EFgQUM4LBtq+06tZr
+gEml2Db4vjqc8agwHwYDVR0jBBgwFoAUM4LBtq+06tZrgEml2Db4vjqc8agwDwYD
+VR0TAQH/BAUwAwEB/zAPBgNVHREECDAGhwR/AAABMAoGCCqGSM49BAMCA0gAMEUC
+ICFFByRCCA4ro512gGVo0x2Uks3SSCSfkqte+qcINS98AiEAmnf8FlH6DuvWNR8H
+H7oKGp+CVgIa0p/CaM4d89MID1s=
+-----END CERTIFICATE-----`;
+
+test("a wss:// candidate's TLS certificate is verified (kept on as defence in depth, beside Noise): a server whose certificate Node doesn't trust fails the dial (PeerUnreachable) before any Noise message reaches it", async (t) => {
+  const { createServer } = await import("node:https");
+  const F = await fleetOf();
+  const A = await hostOn(t, F, await F.mkHost()), B = await F.mkHost();
+  const srv = createServer({ key: UNTRUSTED_KEY, cert: UNTRUSTED_CERT });
+  const wss = new WebSocketServer({ server: srv });
+  let reached = 0;
+  wss.on("connection", (ws) => ws.once("message", () => { reached++; }));
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => { wss.close(); srv.close(); });
+  await assert.rejects(A.dial({ bytes: B.bytes, url: `wss://127.0.0.1:${srv.address().port}` }), (e) => e instanceof PeerUnreachable);
+  assert.equal(reached, 0, "no Noise message 1 was sent");
 });

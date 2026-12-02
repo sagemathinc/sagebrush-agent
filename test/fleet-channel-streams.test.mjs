@@ -544,3 +544,18 @@ test("a handler can't be registered without its accept hook (fail closed)", () =
   assert.throws(() => server.handle("chat", async () => {}), /accept/);
   assert.throws(() => server.handle("chat", async () => {}, {}), /accept/);
 });
+
+test("a graceful close (done) keeps what arrived before it: the reader takes every message, in order, then the end; an error close drops what's untaken", async () => {
+  for (const [reason, expect] of [["done", ["r0", "r1", "r2"]], ["error", []]]) {
+    const w = pair();
+    w.server.handle("kernel", async (st) => { for (const m of ["r0", "r1", "r2"]) await st.send(text(m)); st.close(reason); }, OPEN);
+    const p = w.client.open("kernel", {});
+    await w.run();
+    const st = await p;
+    await w.run(); // (all three and the close arrive before the reader takes any)
+    const got = [];
+    for await (const m of st) got.push(read(m));
+    assert.deepEqual(got, expect, reason);
+    assert.equal((await st.closed).reason, reason);
+  }
+});

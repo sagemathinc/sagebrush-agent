@@ -2,7 +2,7 @@
 // sessions (the frames the sender writes are read back; receipts are answered by the row) and stand-in timers, so every
 // wait is one the row fires. The real two-host path is in fleet-host-peer-send.test.mjs.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "./host-linux-only.mjs";
 import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FleetError, enc, newId, unb64, MESSAGE_LIFE_MS, MESSAGE_TEXT_MAX } from "../lib/fleet/index.mjs";

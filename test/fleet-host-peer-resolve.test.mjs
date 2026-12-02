@@ -1,7 +1,7 @@
 // peer-resolve.mjs: peers.json, a lookup of where a peer host is reached (never a trust root: dialPeer verifies the
 // certificate against the chain), read afresh at every resolve; a corrupt source throws, an unknown host is null.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "./host-linux-only.mjs";
 import { chmodSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { b64, newId } from "../lib/fleet/index.mjs";

@@ -72,7 +72,7 @@ test("the audit line carries metadata only; engine-off closes exactly the open k
 // ---- SEC's paired rows (Dec 1 2026): the person-only rule is a channel-admission rule, nothing more
 
 test("paired 1: an agent computes on its host as its own process (its turn runs the engine-like child and answers with the result), under its normal permissions", async () => {
-  const { mkdtempSync, readFileSync, mkdirSync } = await import("node:fs");
+  const { readFileSync, mkdirSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { spawn } = await import("node:child_process");
@@ -80,7 +80,7 @@ test("paired 1: an agent computes on its host as its own process (its turn runs 
   const { newId } = await import("../lib/fleet/index.mjs");
   const { Procs, TurnHost, TurnMarks, sendLocal } = await import("../lib/fleet/host/user-turns.mjs");
   const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
-  const s = mkdtempSync(join(tmpdir(), "sb-dispatch-compute-"));
+  const s = (await import("./tmp-dirs.mjs")).tmpDir("sb-dispatch-compute-");
   const A = newId();
   const turns = new TurnHost({ stateDir: s, procs: new Procs(join(s, "run")), marks: new TurnMarks(join(s, "turns")),
     homeOf: (a) => { const h = join(s, "agents", a, "home"); mkdirSync(h, { recursive: true }); return h; },
@@ -100,10 +100,9 @@ test("paired 2: the same agent's identity (an agent-scope session) is refused op
   }
   // (the hub's only entry is the listener's admission; it has no way to adopt a process or socket as a session)
   const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
-  const { mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const d = await userDeps(mkdtempSync(join(tmpdir(), "sb-dispatch-hub-")), { terminated: new Promise(() => {}), out: () => {}, listen: [] });
+  const d = await userDeps((await import("./tmp-dirs.mjs")).tmpDir("sb-dispatch-hub-"), { terminated: new Promise(() => {}), out: () => {}, listen: [] });
   // (its hooks read state or subscribe; none takes a pid, socket, fd or session object to adopt)
   assert.deepEqual(Object.keys(d.hub).sort(), ["engineOn", "grantChanged", "grantHandlers", "handlers", "isOwnerLive", "on", "onGrant", "providers", "recheck", "recheckOne", "retire", "sessions", "sweep"]);
   assert.equal(d.hub.isOwnerLive({ closed: false }), false, "a session the listener didn't admit is no owner");

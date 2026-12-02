@@ -102,7 +102,7 @@ test("streamSocket: a kernel stream as a WebSocket-shaped text socket (the page 
     const closed2 = new Promise((r) => { sock2.onclose = r; });
     sock2.close(1000);
     assert.equal(sock2.readyState, 2);
-    assert.equal((await closed2).reason, "done");
+    assert.equal((await closed2).reason, "1000 done");
     ch.close();
   } finally { h.close(); }
 });

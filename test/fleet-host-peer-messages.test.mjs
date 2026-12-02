@@ -610,3 +610,27 @@ test("a journal append that fails after part of its record reached the file leav
   assert.deepEqual(files(), [`${seq}.json`]);
   rmSync(stateDir, { recursive: true, force: true });
 });
+
+test("in user mode (startHostListener): a startup failure while building the message handler holds nothing, so a second start in the same process succeeds; and the ledger sees turn acknowledgments written after it was built", async (t) => {
+  const { startHostListener, UserAgents, TurnMarks } = await import("../lib/fleet/host/user-mode.mjs");
+  const F = await fleetOf();
+  const me = await F.mkHost();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-peermsg-um-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store: { grants: { currentBytes: () => null, highwater: { gen: 0 } } },
+    sync: { snapshot: () => F.chain, sync: async () => ({ status: "current" }) } };
+  const start = (hub) => startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  // (a regular file where the peer state directory goes: the first start fails)
+  writeFileSync(join(dir, "peer"), "not a directory");
+  await assert.rejects(start({ handlers: new Set(), sessions: new Set() }));
+  rmSync(join(dir, "peer"));
+  const hub = { handlers: new Set(), sessions: new Set() };
+  const L = await start(hub);
+  t.after(() => L.close());
+  // (an ack the turn runner records after the ledger exists, through its own TurnMarks)
+  const agent = newId(), seq = 9_000_000;
+  const marks = hub.peerMessages.ledger.marks;
+  assert.equal(marks.isDelivered(agent, seq), false);
+  new TurnMarks(join(dir, "turns")).deliveredMark(agent, seq);
+  assert.equal(marks.isDelivered(agent, seq), true, "seen without a restart");
+});

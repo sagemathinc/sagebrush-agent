@@ -22,6 +22,7 @@ const walk = (d) => {
   }
 };
 for (const d of ["lib", "bin", "test", "scripts"]) walk(d);
+for (const e of fs.readdirSync(ROOT)) if (/\.(mjs|cjs|js)$/.test(e)) code.set(e, fs.readFileSync(join(ROOT, e), "utf8")); // (root-level modules too)
 const closure = importClosure(code);
 const decide = (...paths) => affected(paths, { importClosure: closure });
 const only = (...on) => Object.fromEntries(JOBS.map((k) => [k, on.includes(k)]));
@@ -270,4 +271,22 @@ test("CLI: a file main renamed that the PR edits counts under main's name too (t
   const merge = r.git("rev-parse", "HEAD");
   assert.equal(r.git("show", `${merge}:lib/helper2.mjs`), "export const y = 2;", "(git carried the edit to the new name)");
   assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head, MERGE: merge }).seccomp, true);
+});
+
+test("CLI: a closure passes through a root-level module (the tree's every module is read)", () => {
+  const r = repo();
+  r.put("scripts/seccomp-policy.mjs", "export const x = 1;\n");
+  r.put("scripts/helper.mjs", "export const y = 1;\n");
+  r.put("root-glue.mjs", 'import "./scripts/helper.mjs";\n');
+  const base = r.commit();
+  r.put("scripts/seccomp-policy.mjs", 'import "../root-glue.mjs";\n');
+  const main = r.commit();
+  r.put("scripts/helper.mjs", "export const y = 2;\n");
+  const head = r.commit();
+  assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head }).seccomp, true);
+});
+
+test("the changes job publishes each output from the gate's own key (outputs: <job>: steps.c.outputs.<job>)", () => {
+  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8");
+  for (const k of JOBS) assert.match(yml, new RegExp(`^      ${k}: \\$\\{\\{ steps\\.c\\.outputs\\.${k} \\}\\}$`, "m"), k);
 });

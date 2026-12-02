@@ -253,14 +253,15 @@ export function changedPaths(base, head) {
   return { paths, special };
 }
 
-/** The head tree's modules (lib/, bin/, test/, scripts/): Map of repo path to source, read from git, not the checkout. */
+/** The tree's modules (every .mjs/.cjs/.js): Map of repo path to source, read from git, not the checkout. */
 export function headModules(head) {
   const entries = git(["ls-tree", "-r", "-z", head]).toString("utf8").split("\0").filter(Boolean);
   const want = [];
   for (const e of entries) {
     const [meta, path] = [e.slice(0, e.indexOf("\t")), e.slice(e.indexOf("\t") + 1)];
     const [, type, sha] = meta.split(" ");
-    if (type === "blob" && CODE.test(path) && /^(lib|bin|test|scripts)\//.test(path)) want.push([path, sha]);
+    // (every module in the tree, root-level ones too: a closure can pass through any of them)
+    if (type === "blob" && CODE.test(path)) want.push([path, sha]);
   }
   const code = new Map();
   if (!want.length) return code;

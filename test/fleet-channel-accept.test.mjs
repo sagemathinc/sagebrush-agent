@@ -7,9 +7,11 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
-import { FleetError, b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, sha256b64 } from "../lib/fleet/index.mjs";
+import { FleetError, b64, newId, keyFromSeed, seal, sealAdd, applyChainEntry as apply, hostFingerprint, verifyHostCert, sha256b64 } from "../lib/fleet/index.mjs";
 import { lockDir, realIo } from "../lib/fleet/host/store.mjs";
 import { acceptMessage1, openChannelStore, prologueBytes, STORE_NAME } from "../lib/fleet/channel/accept.mjs";
+import { HOST_SCOPE_KEY, STREAMS_SLOT_SUFFIX, allowsStreams, openBrowserSession } from "../lib/fleet/core/verify.mjs";
+import { appRecord } from "../lib/fleet/core/relay.mjs";
 import { message2Outcome } from "../lib/fleet/channel/message2.mjs";
 import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 
@@ -39,9 +41,10 @@ async function setup(t) {
     // a session as the app makes it: its X25519 key, and the record the person's device signs
     session(extra = {}) {
       const app = x25519Generate();
-      const body = { fleet, aud: AUD, at_ms: NOW - 1000, not_before_ms: NOW - 1000, not_after_ms: NOW + 3_600_000, session: newId(), host, agent,
+      // (a field given as undefined is left out: a host-scope record names no agent)
+      const body = Object.fromEntries(Object.entries({ fleet, aud: AUD, at_ms: NOW - 1000, not_before_ms: NOW - 1000, not_after_ms: NOW + 3_600_000, session: newId(), host, agent,
         browser_gen: gen++, host_gen: 3, chain_seq: 0, app_session_pub: b64(app.raw), account_origins_manifest_sha256: b64(new Uint8Array(32).fill(1)),
-        exceptions_sha256: b64(new Uint8Array(32).fill(2)), ...extra };
+        exceptions_sha256: b64(new Uint8Array(32).fill(2)), ...extra }).filter(([, v]) => v !== undefined));
       return { app, body, record: seal("sb.browser-session.v1", sN, body, N) };
     },
     prologue: (sess, resume_n = 0, extra = {}) => ({ fleet, aud: AUD, session: sess.body.session, host, agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n, ...extra }),
@@ -313,4 +316,265 @@ test("A2: the app's reading of message 2: two closed shapes, exactly this attemp
   bad('{"host_gen":3,"browser_gen":5,"resume_n":2}', "not canonical");
   const top = { host_gen: 3, browser_gen: 5, resume_n: Number.MAX_SAFE_INTEGER };
   assert.throws(() => message2Outcome(p({ browser_gen: 5, host_gen: 3, refused: "resume_n", resume_n: Number.MAX_SAFE_INTEGER }), top), (e) => e.code === "bad_form", "no next past the safe integers");
+});
+
+// ---- a record signed by a bound key, and the suite (device-binding-and-browser-channel-d1.md §2, §3 B1)
+
+const DAY = 24 * 3600_000;
+/** The fleet's chain plus a "bind" entry by its device of a fresh channel-sign key: { chain, bindingId, C }. */
+async function bindOn(s, chain = s.chain, extra = {}) {
+  const C = key(), bindingId = newId();
+  const entry = seal("sb.device-chain.v1", s.sN, { fleet: s.fleet, aud: AUD, seq: chain.seq + 1, prev: chain.head, op: "bind", at_ms: NOW - DAY, auth_time_ms: NOW - DAY,
+    binding: bindingId, device: s.sN.id, bound: [{ purpose: "channel-sign", alg: "ed25519", key: b64(C.raw) }], not_after_ms: NOW + 7 * DAY, request: b64(new Uint8Array(32).fill(n++)), ...extra }, s.N);
+  return { chain: (await apply(chain, entry, { aud: AUD, fleet: s.fleet })).state, bindingId, C };
+}
+/** A session record signed by binding b's channel-sign key, with its suite (none for null). */
+function boundSession(s, b, { suite = "aesgcm", ...extra } = {}) {
+  const sess = s.session(suite === null ? extra : { suite, ...extra });
+  return { ...sess, record: seal("sb.browser-session.v1", { kind: "bound", id: b.bindingId, alg: "ed25519", key: b.C.key }, sess.body, b.C) };
+}
+/** One attempt with both ends in `suite` (or the host in hostSuite), against `chain`. */
+async function suiteAttempt(s, sess, { suite = "aesgcm", hostSuite = suite, chain = s.chain, resume_n = 0 } = {}) {
+  const p = s.prologue(sess, resume_n);
+  const I = initiator({ s: sess.app, rs: s.encKey.raw, prologue: prologueBytes(p), suite });
+  const a = await acceptMessage1(I.writeMessage1(sess.record), s.ctx(p, { suite: hostSuite, chain }));
+  const r2 = a.reply();
+  return { a, r2, i2: I.readMessage2(r2.message) };
+}
+
+test("§2, §3: a record signed by a bound channel-sign key, over the aesgcm suite, is admitted end to end", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const sess = boundSession(s, b, { browser_gen: 4 });
+  const { a, r2, i2 } = await suiteAttempt(s, sess, { chain: b.chain });
+  assert.deepEqual(a.accepted, { host_gen: 3, browser_gen: 4, resume_n: 0 });
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(i2.payload)), { browser_gen: 4, host_gen: 3, resume_n: 0 });
+  const live = s.store.get().agents[s.agent].live;
+  assert.deepEqual([live.session, live.app_static, live.record_sha256], [sess.body.session, sess.body.app_session_pub, await sha256b64(sess.record)]);
+  assert.deepEqual(r2.receive.decrypt(new Uint8Array(0), i2.send.encrypt(new Uint8Array(0), Uint8Array.of(9))), Uint8Array.of(9), "the aesgcm transport");
+  assert.equal((await suiteAttempt(s, sess, { chain: b.chain, resume_n: 1 })).a.accepted.resume_n, 1, "and its resume");
+  // (a device-signed record naming aesgcm, over aesgcm)
+  assert.equal((await suiteAttempt(s, s.session({ browser_gen: 5, suite: "aesgcm" }))).a.accepted.browser_gen, 5);
+});
+
+test("§3 B1: the record's suite is the one used; absent means chachapoly; a lie in the open fails message 1", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const on = { chain: b.chain };
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b, { suite: "chachapoly" }), on)), "bad_form", "a record naming chachapoly, run over aesgcm");
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b), { ...on, suite: "chachapoly" })), "bad_form", "a record naming aesgcm, run over chachapoly");
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b, { suite: null }), on)), "bad_form", "no suite in the record, run over aesgcm");
+  assert.equal(await code(() => suiteAttempt(s, s.session({ suite: "chachapoly" }))), "bad_form", "a device record naming chachapoly, run over aesgcm");
+  assert.equal(await code(() => suiteAttempt(s, s.session())), "bad_form", "a device record naming no suite, run over aesgcm");
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b), { ...on, hostSuite: "chachapoly" })), "bad_signature", "the open names another suite than the initiator ran: message 1 fails");
+  const p = s.prologue(s.session());
+  assert.equal(await code(() => acceptMessage1(new Uint8Array(200), s.ctx(p, { suite: "aes" }))), "bad_form", "an unknown suite");
+  assert.deepEqual(s.store.get().agents, {}, "nothing committed");
+  assert.equal((await suiteAttempt(s, boundSession(s, b, { suite: null, browser_gen: 7 }), { ...on, suite: "chachapoly" })).a.accepted.browser_gen, 7, "a bound record with no suite, over chachapoly");
+});
+
+test("§2: a bound record against the pinned chain: an unbound binding, a removed root, an unknown or expired binding, another key, refused", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const sess = boundSession(s, b);
+  const at = (c, extra = {}) => seal("sb.device-chain.v1", s.sN, { fleet: s.fleet, aud: AUD, seq: c.seq + 1, prev: c.head, at_ms: NOW, auth_time_ms: NOW, ...extra }, s.N);
+  const unbound = (await apply(b.chain, at(b.chain, { op: "unbind", binding: b.bindingId }), { aud: AUD, fleet: s.fleet })).state;
+  assert.equal(await code(() => suiteAttempt(s, sess, { chain: unbound })), "device_removed", "a fresh handshake after the binding is unbound");
+  assert.equal(await code(() => suiteAttempt(s, sess)), "device_unknown", "a chain without the binding (pinned before it)");
+  const expired = await bindOn(s, s.chain, { at_ms: NOW - 10 * DAY, not_after_ms: NOW - DAY });
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, expired, { at_ms: NOW - 2 * DAY, not_before_ms: NOW - 2 * DAY, not_after_ms: NOW - DAY }), { chain: expired.chain })), "grant_expired", "an expired binding");
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, b, { not_after_ms: NOW + 7 * DAY + 1 }), { chain: b.chain })), "grant_expired", "a record outliving its binding (B7)");
+  const other = await bindOn(s, b.chain);
+  assert.equal(await code(() => suiteAttempt(s, boundSession(s, { ...b, C: other.C }), { chain: other.chain })), "bad_signature", "another binding's key under this binding's id");
+  // (the root device removed: a second native device, bound, then removed by the first)
+  const D = key(), dId = newId();
+  const add = sealAdd({ kind: "device", id: s.sN.id, alg: "ed25519", key: s.N.key }, { fleet: s.fleet, aud: AUD, seq: b.chain.seq + 1, prev: b.chain.head, op: "add", at_ms: NOW, auth_time_ms: NOW,
+    device: { id: dId, alg: "ed25519", key: b64(D.raw), name: "pc", tier: "native" } }, s.N, D);
+  let c2 = (await apply(b.chain, add, { aud: AUD, fleet: s.fleet })).state;
+  const sD = { kind: "device", id: dId, alg: "ed25519", key: D.key }, CD = key(), bD = newId();
+  c2 = (await apply(c2, seal("sb.device-chain.v1", sD, { fleet: s.fleet, aud: AUD, seq: c2.seq + 1, prev: c2.head, op: "bind", at_ms: NOW - DAY, auth_time_ms: NOW - DAY, binding: bD, device: dId,
+    bound: [{ purpose: "channel-sign", alg: "ed25519", key: b64(CD.raw) }], not_after_ms: NOW + 7 * DAY, request: b64(new Uint8Array(32).fill(n++)) }, D), { aud: AUD, fleet: s.fleet })).state;
+  const dSess = boundSession(s, { bindingId: bD, C: CD });
+  const removed = (await apply(c2, at(c2, { op: "remove", remove: dId, regrants: [] }), { aud: AUD, fleet: s.fleet })).state;
+  assert.equal(await code(() => suiteAttempt(s, dSess, { chain: removed })), "device_removed", "the binding's root device removed");
+  assert.deepEqual(s.store.get().agents, {}, "nothing committed");
+  assert.equal((await suiteAttempt(s, dSess, { chain: c2 })).a.accepted.browser_gen, dSess.body.browser_gen, "the same record, before the removal");
+});
+
+test("§3 B1, review: the responder runs only the suite the relay-authenticated open names; a browser can't make the host run the other suite on its key's transcript", async (t) => {
+  const s = await setup(t);
+  const b = await bindOn(s);
+  const before = readFileSync(join(s.dir, STORE_NAME), "utf8");
+  // (each refusal throws from acceptMessage1: there is no result, so no reply() and no transport frames exist)
+  const refused = async (sess, initSuite, openSuite, chain = b.chain) => {
+    const p = s.prologue(sess);
+    const m1 = initiator({ s: sess.app, rs: s.encKey.raw, prologue: prologueBytes(p), suite: initSuite }).writeMessage1(sess.record);
+    let out = null;
+    const c = await code(async () => { out = await acceptMessage1(m1, s.ctx(p, { suite: openSuite, chain })); });
+    assert.equal(out, null, "no result, so no message 2 and no transport");
+    return c;
+  };
+  assert.equal(await refused(boundSession(s, b, { suite: "chachapoly" }), "chachapoly", "aesgcm"), "bad_signature", "an aesgcm open, a chachapoly message 1");
+  assert.equal(await refused(boundSession(s, b, { suite: "aesgcm" }), "aesgcm", "chachapoly"), "bad_signature", "a chachapoly open, an aesgcm message 1");
+  assert.equal(await refused(s.session({ suite: "aesgcm" }), "aesgcm", "chachapoly", s.chain), "bad_signature", "the same for a device-signed record");
+  assert.equal(await refused(boundSession(s, b, { suite: "chachapoly" }), "aesgcm", "aesgcm"), "bad_form", "an aesgcm open and message 1, a record naming chachapoly");
+  assert.equal(await refused(boundSession(s, b, { suite: null }), "aesgcm", "aesgcm"), "bad_form", "an aesgcm open and message 1, a record naming no suite");
+  assert.equal(await refused(s.session({ suite: "chachapoly" }), "aesgcm", "aesgcm", s.chain), "bad_form", "a device record naming chachapoly over aesgcm");
+  assert.equal(await refused(s.session(), "aesgcm", "aesgcm", s.chain), "bad_form", "a device record naming no suite over aesgcm");
+  assert.equal(readFileSync(join(s.dir, STORE_NAME), "utf8"), before, "nothing committed");
+});
+
+// ---- the session's mode and scope: drive or streams, one agent's or the host's (the person's own kernel, terminal and
+// files, never an agent grant's). The verifier's own rows are the shared fixtures' browser_sessions.
+
+const HOST = { scope: "host", mode: "streams", agent: undefined };
+/** A handshake for a session whose stream names `key` as its agent (the record's agent, or "@host"). */
+async function scoped(s, sess, key, resume_n = 0, extra = {}) {
+  const p = s.prologue(sess, resume_n, { agent: key });
+  const a = await acceptMessage1(s.message1(sess, p).writeMessage1(sess.record), s.ctx(p, extra));
+  if (a.accepted) a.reply();
+  return a;
+}
+
+test("mode and scope: a record as before is a drive session of its agent, its store entry as before; a streams record of an agent is kept as streams", async (t) => {
+  const s = await setup(t);
+  const seen = [];
+  const legacy = s.session({ browser_gen: 2 });
+  const { a } = await handshake(s, legacy, 0, { live: (r, sc) => seen.push(sc) });
+  assert.deepEqual([a.mode, a.scope, a.record.mode, a.record.scope], ["drive", "agent", undefined, undefined], "defaults on the result, the body as signed");
+  assert.deepEqual(seen, [{ mode: "drive", scope: "agent", key: s.agent }, { mode: "drive", scope: "agent", key: s.agent }], "the live checks see the scope, twice");
+  assert.deepEqual(Object.keys(s.store.get().agents[s.agent].live).sort(), ["app_static", "browser_gen", "record_sha256", "resume_n", "session"], "a drive entry, as before");
+  const streams = s.session({ browser_gen: 3, mode: "streams", scope: "agent" });
+  const b = await scoped(s, streams, s.agent);
+  assert.deepEqual([b.mode, b.scope], ["streams", "agent"]);
+  assert.equal(s.store.get().agents[`${s.agent}#streams`].live.mode, "streams");
+  assert.equal((await scoped(s, streams, s.agent, 1)).accepted.resume_n, 1, "a streams session resumes as streams");
+});
+
+test("drive and streams of one agent: two slots (<agent> and <agent>#streams) that coexist, each resuming alone, colliding with nothing", async (t) => {
+  const s = await setup(t);
+  const SLOT = `${s.agent}#streams`;
+  assert.ok(!/[#@]/.test(s.agent) && STREAMS_SLOT_SUFFIX === "#streams", "an agent id ($defs/id: lowercase base32) never contains # or @");
+  assert.ok(SLOT !== HOST_SCOPE_KEY && !/^[a-z2-7]{25}[aeimquy4]$/.test(SLOT), "a streams slot is no agent id, nor @host");
+  const drive = s.session({ browser_gen: 5 });
+  await handshake(s, drive);
+  const before = JSON.stringify(s.store.get().agents[s.agent]);
+  const chat = s.session({ browser_gen: 2, mode: "streams", scope: "agent" });
+  assert.equal((await scoped(s, chat, s.agent)).accepted.browser_gen, 2, "a fresh streams session below the drive session's high: its own slot");
+  const st = () => s.store.get().agents;
+  assert.equal(JSON.stringify(st()[s.agent]), before, "opening a chat stream leaves the drive session as it was");
+  assert.deepEqual([st()[SLOT].high, st()[SLOT].live.session, st()[s.agent].live.session], [2, chat.body.session, drive.body.session], "both live");
+  // each resume touches only its own slot
+  const streamsBefore = JSON.stringify(st()[SLOT]);
+  assert.equal((await handshake(s, drive, 1)).a.accepted.resume_n, 1);
+  assert.deepEqual([st()[s.agent].live.resume_n, JSON.stringify(st()[SLOT])], [1, streamsBefore], "the drive resume");
+  const driveBefore = JSON.stringify(st()[s.agent]);
+  assert.equal((await scoped(s, chat, s.agent, 1)).accepted.resume_n, 1);
+  assert.deepEqual([st()[SLOT].live.resume_n, JSON.stringify(st()[s.agent])], [1, driveBefore], "the streams resume");
+  // and a host-scope session is a third slot
+  await scoped(s, s.session({ browser_gen: 1, scope: "host", mode: "streams", agent: undefined }), HOST_SCOPE_KEY, 0, { currentGrant: () => ({ host_engine: true }) });
+  assert.deepEqual(Object.keys(st()).sort(), [s.agent, SLOT, "@host"].sort());
+});
+
+test("the store accepts exactly the three slot forms, each with its own live shape", async (t) => {
+  const s = await setup(t);
+  await handshake(s, s.session({ browser_gen: 2 }));
+  const live = { session: newId(), browser_gen: 1, app_static: b64(new Uint8Array(32).fill(3)), record_sha256: b64(new Uint8Array(32).fill(4)), resume_n: 0 };
+  const put = (slot, l) => code(() => s.store.commit((st) => { st.agents[slot] = { high: 1, live: l }; }));
+  for (const [slot, l, want, why] of [
+    [`${s.agent}#streams`, { ...live, mode: "streams" }, "ok", "a streams slot"],
+    ["@host", { ...live, mode: "streams" }, "ok", "the host slot"],
+    [`${s.agent}#streams`, live, "bad_form", "a streams slot without its mode"],
+    [s.agent, { ...live, mode: "streams" }, "bad_form", "a drive slot with a mode"],
+    [`${s.agent}#drive`, live, "bad_form", "another suffix"],
+    [`${s.agent}#streams#streams`, { ...live, mode: "streams" }, "bad_form", "the suffix twice"],
+    ["#streams", { ...live, mode: "streams" }, "bad_form", "no agent"],
+    ["@host#streams", { ...live, mode: "streams" }, "bad_form", "@host with the suffix"],
+  ]) assert.equal(await put(slot, l), want, why);
+});
+
+const ON = { currentGrant: () => ({ host_engine: true }) };
+
+test("scope host: no agent, its compare-and-set under @host beside the agent's, never colliding", async (t) => {
+  const s = await setup(t);
+  assert.ok(!/@/.test(s.agent) && HOST_SCOPE_KEY === "@host", "an agent id ($defs/id: lowercase base32) never contains @");
+  await handshake(s, s.session({ browser_gen: 7 }));
+  const seen = [];
+  const h = s.session({ browser_gen: 2, ...HOST });
+  const a = await scoped(s, h, HOST_SCOPE_KEY, 0, { ...ON, live: (r, sc) => seen.push(sc.key) });
+  assert.deepEqual([a.mode, a.scope, a.record.agent, a.accepted.browser_gen], ["streams", "host", undefined, 2], "below the agent's high: its own entry");
+  assert.deepEqual(seen, ["@host", "@host"], "the live checks get no agent to look up a grant for");
+  const st = s.store.get().agents;
+  assert.deepEqual([st["@host"].high, st["@host"].live.session, st["@host"].live.mode, st[s.agent].high], [2, h.body.session, "streams", 7], "two entries, apart");
+  assert.equal(await code(() => scoped(s, s.session({ browser_gen: 3, ...HOST }), s.agent, 0, ON)), "bad_form", "a host record on a stream naming an agent");
+  assert.equal(await code(() => scoped(s, s.session({ browser_gen: 8 }), HOST_SCOPE_KEY, 0, ON)), "bad_form", "an agent's record on the @host stream");
+  assert.equal(await code(() => scoped(s, s.session({ browser_gen: 4, ...HOST, agent: s.agent }), HOST_SCOPE_KEY, 0, ON)), "bad_form", "scope host naming an agent");
+  assert.equal(await code(() => scoped(s, s.session({ browser_gen: 4, ...HOST, mode: "drive" }), HOST_SCOPE_KEY, 0, ON)), "bad_form", "scope host, mode drive");
+});
+
+test("host scope is the current signed grant's host_engine (absent: refused), and the local switch only narrows", async (t) => {
+  const s = await setup(t);
+  const host = () => s.session({ ...HOST });
+  const before = storeText(s);
+  assert.equal(await code(() => scoped(s, host(), HOST_SCOPE_KEY)), "not_granted", "no current grant");
+  assert.equal(await code(() => scoped(s, host(), HOST_SCOPE_KEY, 0, { currentGrant: () => ({}) })), "not_granted", "host_engine absent");
+  assert.equal(await code(() => scoped(s, host(), HOST_SCOPE_KEY, 0, { currentGrant: () => ({ host_engine: false }) })), "not_granted", "host_engine false");
+  assert.equal(await code(() => scoped(s, host(), HOST_SCOPE_KEY, 0, { currentGrant: () => ({}), allowHostScope: true })), "not_granted", "the local switch never widens");
+  assert.equal(await code(() => scoped(s, host(), HOST_SCOPE_KEY, 0, { ...ON, allowHostScope: false })), "not_granted", "the local switch narrows");
+  let calls = 0;
+  const turnedOff = { currentGrant: () => ({ host_engine: ++calls === 1 }) };
+  assert.equal(await code(() => scoped(s, host(), HOST_SCOPE_KEY, 0, turnedOff)), "not_granted", "a grant turning it off before the commit");
+  assert.equal(calls, 2, "read again inside the commit");
+  assert.equal(storeText(s), before, "nothing committed");
+  assert.equal((await scoped(s, host(), HOST_SCOPE_KEY, 0, ON)).scope, "host", "host_engine true: accepted");
+  assert.equal((await scoped(s, s.session({ mode: "streams", scope: "agent" }), s.agent, 0, { allowHostScope: false })).scope, "agent", "neither touches agent scope");
+});
+
+test("a resume keeps its session's mode: a drive session resumed with a streams record of the same session is refused", async (t) => {
+  // (the streams record looks in the agent's streams slot, where that session never was)
+  const s = await setup(t);
+  const drive = s.session({ browser_gen: 5 });
+  await handshake(s, drive);
+  const { session, app_session_pub, at_ms } = drive.body;
+  const as = s.session({ browser_gen: 5, session, app_session_pub, at_ms, mode: "streams", scope: "agent" });
+  as.app = drive.app;
+  const before = storeText(s);
+  assert.equal(await code(() => scoped(s, as, s.agent, 1)), "browser_gen_stale");
+  assert.equal(storeText(s), before, "nothing written");
+  assert.equal((await handshake(s, drive, 1)).a.accepted.resume_n, 1, "the drive session itself resumes");
+});
+
+test("the result's mode is the signed body's alone: a caller's mode or scope is ignored, and a record as before allows no streams", async (t) => {
+  const s = await setup(t);
+  const legacy = s.session();
+  const ctx = { aud: AUD, fleet: s.fleet, chain: s.chain, now: NOW };
+  const env = await openBrowserSession(legacy.record, "chachapoly", { ...ctx, mode: "streams", scope: "host", key: "@host" });
+  assert.deepEqual([env.mode, env.scope, env.key, allowsStreams(env)], ["drive", "agent", s.agent, false]);
+  const st = await openBrowserSession(s.session({ mode: "streams", scope: "agent" }).record, "chachapoly", ctx);
+  assert.equal(allowsStreams(st), true);
+  assert.equal(allowsStreams({ ...env, mode: "streams" }), false, "a mode laid over a drive result doesn't count: the body's does");
+  assert.deepEqual([allowsStreams(null), allowsStreams({ mode: "streams" })], [false, false]);
+});
+
+test("allowsStreams on acceptMessage1's result: true for a signed streams record, false for drive or a record as before", async (t) => {
+  const s = await setup(t);
+  const legacy = (await handshake(s, s.session({ browser_gen: 2 }))).a;
+  const d = await scoped(s, s.session({ browser_gen: 3, mode: "drive", scope: "agent" }), s.agent);
+  const st = await scoped(s, s.session({ browser_gen: 1, mode: "streams", scope: "agent" }), s.agent);
+  assert.deepEqual([allowsStreams(legacy), allowsStreams(d), allowsStreams(st)], [false, false, true]);
+  assert.equal(allowsStreams({ ...legacy, mode: "streams" }), false, "a mode laid over a legacy result doesn't count");
+});
+
+test("the relay's appRecord: the open's agent is the session's key, @host for a host-scope record; mode and scope in the identity", async (t) => {
+  const s = await setup(t);
+  const ctx = { aud: AUD, fleet: s.fleet, chain: s.chain, now: NOW, currentGen: () => 3 };
+  const row = { host: s.host, account: "acct", account_session: "as" };
+  const f = (sess, agent) => ({ role: "app", fleet: s.fleet, session: sess.body.session, agent, browser_gen: sess.body.browser_gen, host_gen: 3, resume_n: 0 });
+  const h = s.session(HOST), legacy = s.session();
+  const he = await openBrowserSession(h.record, "chachapoly", ctx), le = await openBrowserSession(legacy.record, "chachapoly", ctx);
+  const got = appRecord(he, f(h, HOST_SCOPE_KEY), "req", ctx, row);
+  assert.deepEqual([got.agent, got.mode, got.scope], ["@host", "streams", "host"]);
+  assert.equal(await code(() => appRecord(he, f(h, s.agent), "req", ctx, row)), "bad_form", "a host record under an agent's open");
+  assert.deepEqual([appRecord(le, f(legacy, s.agent), "req", ctx, row).mode, appRecord(le, f(legacy, s.agent), "req", ctx, row).scope], ["drive", "agent"]);
+  assert.equal(await code(() => appRecord(le, f(legacy, HOST_SCOPE_KEY), "req", ctx, row)), "bad_form", "an agent's record under the @host open");
 });

@@ -213,7 +213,7 @@ pub fn tree_digest_limited<O: DigestOps>(o: &mut O, a: &DigestArgs, lim: Limits)
     let v = tree::read_expect(o, &root, a.expect)?;
     let f = v.exact(&["epoch", "fsid", "dest", "uids", "gid", "projid"]).ok_or(tree::bad_expect())?;
     let (e_epoch, e_fsid, e_dest) = (tree::epoch_of(f[0])?, tree::fsid_of(f[1])?, obj_of(f[2])?);
-    let uids = f[3].arr().filter(|u| !u.is_empty() && u.len() <= 64).ok_or(tree::bad_expect())?.iter().map(tree::u32_of).collect::<Result<Vec<u32>>>()?;
+    let uids = crate::restore::uids_of(f[3])?;
     let (gid, projid) = (tree::u32_of(f[4])?, tree::u32_of(f[5])?);
     if (n.class != Class::Tag && uids.len() != 1) || !n.projid_ok(projid) || !crate::restore::owners_ok(n.class, &uids, gid) {
         return Err(tree::bad_expect());

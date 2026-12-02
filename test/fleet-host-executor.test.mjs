@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, newId, sha256b64 } from "../lib/fleet/index.mjs";
-import { Supervisor } from "../lib/fleet/host/executor.mjs";
+import { EXECUTOR_LIMITS, Supervisor } from "../lib/fleet/host/executor.mjs";
+import { MAX_CARRIED, MAX_CARRIED_UNREGISTERED } from "../lib/fleet/host/grant.mjs";
+import { SIGNED_MAX } from "../lib/fleet/core/canonical.mjs";
 import { raiseFence } from "../lib/fleet/host/fence.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { planGrant, parseStep } from "../lib/fleet/host/plan.mjs";
@@ -1475,6 +1477,66 @@ for (const listed of [true, false]) {
   });
 }
 
+test("Z02: a plan never carries more than MAX_CARRIED prove steps: past it the grant is refused in_progress and nothing is accepted", async () => {
+  const s = await setup();
+  const ids = Array.from({ length: MAX_CARRIED + 1 }, () => newId()).sort();
+  const real = s.store.grants.pendingProofs.bind(s.store.grants);
+  s.store.grants.pendingProofs = () => ids; // (the carry's count, not the proofs themselves, is what's checked)
+  const r = await s.sup.submit({ kind: "grant", bytes: grant(1, [entry(A)]) });
+  assert.deepEqual([r.status, r.reason, r.carried], ["refused", "in_progress", MAX_CARRIED + 1]);
+  assert.equal(s.store.grants.highwater.gen, 0, "nothing accepted");
+  s.store.grants.pendingProofs = real;
+  assert.equal((await s.sup.submit({ kind: "grant", bytes: grant(1, [entry(A)]) })).status, "applied", "at no carry it applies");
+  await s.close();
+});
+
+test("Z02: a carry of more than MAX_CARRIED_UNREGISTERED unregistered ids is refused (they can each become a pending proof); exactly that many is not", async () => {
+  const s = await setup();
+  const real = s.store.grants.pendingProofs.bind(s.store.grants);
+  const ids = Array.from({ length: MAX_CARRIED_UNREGISTERED + 1 }, () => newId()).sort(); // (none in the registry)
+  s.store.grants.pendingProofs = () => ids;
+  const r = await s.sup.submit({ kind: "grant", bytes: grant(1, [entry(A)]) });
+  assert.deepEqual([r.status, r.reason, r.unregistered, r.max_unregistered], ["refused", "in_progress", MAX_CARRIED_UNREGISTERED + 1, MAX_CARRIED_UNREGISTERED]);
+  assert.ok(r.carried <= MAX_CARRIED, "under the total: the unregistered bound is its own check");
+  assert.equal(s.store.grants.highwater.gen, 0, "nothing accepted");
+  s.store.grants.pendingProofs = () => ids.slice(1);
+  const ok = await s.sup.submit({ kind: "grant", bytes: grant(1, [entry(A)]) });
+  assert.ok(!(ok.status === "refused" && ok.reason === "in_progress" && "unregistered" in ok), JSON.stringify(ok).slice(0, 200));
+  assert.equal(s.store.grants.highwater.gen, 1, "at the bound the grant is accepted");
+  s.store.grants.pendingProofs = real;
+  await s.close();
+});
+
+test("Z02: a supersession whose carry (pending proofs plus the held plan's unfinished agents) passes MAX_CARRIED is refused, naming the way out", async () => {
+  const fx = fakeFx();
+  let g1valid = true;
+  fx.start = async (id) => { fx.u(id).active = true; throw new FleetError("unit_failed", "exited"); };
+  const sysStop = fx.sys.stop, sysCount = fx.sys.procCount;
+  fx.sys.stop = () => { throw new Error("EIO"); };
+  fx.sys.procCount = () => 1;
+  const v = (b) => { const r = verify(b); if (r.body.gen === 1 && !g1valid) throw new FleetError("grant_expired", "expired"); return r; };
+  const s = await setup({ fx });
+  s.sup.verify = v;
+  // grant 1 is held, unfinished, with A and B still to finish
+  assert.notEqual((await s.sup.submit({ kind: "grant", bytes: grant(1, [entry(A), entry(B)]) })).status, "applied");
+  const steps = s.store.grants.steps();
+  const real = s.store.grants.pendingProofs.bind(s.store.grants);
+  const held = real();
+  // other agents' pending proofs bring the carry to one past the bound once A and B are added by the supersession
+  const others = Array.from({ length: MAX_CARRIED - 1 - held.filter((x) => x !== A && x !== B).length }, () => newId());
+  s.store.grants.pendingProofs = () => [...new Set([...real(), ...others])].sort();
+  g1valid = false; // grant 1 expires: grant 2 would supersede the held application
+  const r = await s.sup.submit({ kind: "grant", bytes: grant(2, [entry(C)]) });
+  assert.deepEqual([r.status, r.reason, r.carried, r.max], ["refused", "in_progress", MAX_CARRIED + 1, MAX_CARRIED]);
+  assert.ok(r.unfinished >= 2 && r.pending_proof + r.unfinished >= r.carried, JSON.stringify({ ...r, next: undefined }));
+  assert.match(r.next, /prove the pending agents down/);
+  assert.equal(s.store.grants.highwater.gen, 1, "grant 2 isn't accepted");
+  assert.deepEqual(s.store.grants.steps(), steps, "the held plan is unchanged");
+  s.store.grants.pendingProofs = real;
+  fx.sys.stop = sysStop; fx.sys.procCount = sysCount;
+  await s.close();
+});
+
 test("plan: prove steps parse; the planner itself never makes one", () => {
   assert.deepEqual(parseStep(`prove:${A}`), { kind: "prove", agent: A });
   const p = planGrant({ agents: [entry(A)] }, { agents: [entry(B)] }, { agent: (id) => (id === A ? { state: "running", start_failed: null } : null) });
@@ -2429,4 +2491,58 @@ test("backup-snapshot: the host's op only, with its seam; the real serveSnapshot
   const bad = await setup({ backupSnapshot: { serve: () => { throw new FleetError("limit", "too large"); } } });
   assert.deepEqual(await bad.sup.submit({ kind: "backup-snapshot", authority: "host" }), { status: "failed", reason: "limit" });
   await bad.close();
+});
+
+// ---- Codex Y10 F1: bounded admission (hundreds of agents)
+test("admission: the normal queue refuses past its bound with limit; an urgent job is never refused, and an identical one queued shares its result", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const s = await setup({ backupSnapshot: { serve: () => gate.then(() => ({ status: "idle" })) } });
+  try {
+    const first = s.sup.submit({ kind: "backup-snapshot", authority: "host" }); // (runs, and waits on the gate)
+    await new Promise((r) => setImmediate(r));
+    const queued = [];
+    for (let i = 0; i < EXECUTOR_LIMITS.normalMax; i++) queued.push(s.sup.submit({ kind: "backup-snapshot", authority: "host" }));
+    await rejects(s.sup.submit({ kind: "backup-snapshot", authority: "host" }), "limit");
+    assert.equal(s.sup.refusedFull, 1);
+    // urgent: two identical stop-alls while the queue is full: neither refused, the second shares the first's result
+    const u1 = s.sup.submit({ kind: "stop-all", authority: "local" });
+    const u2 = s.sup.submit({ kind: "stop-all", authority: "local" });
+    assert.equal(s.sup.coalesced, 1);
+    release();
+    const [r1, r2] = await Promise.all([u1, u2]);
+    assert.deepEqual(r1, r2);
+    await first; await Promise.all(queued);
+    // once it has run, an identical urgent job queues anew (it isn't coalesced with a finished one)
+    await s.sup.submit({ kind: "stop-all", authority: "local" });
+    assert.equal(s.sup.coalesced, 1);
+  } finally { s.close(); }
+});
+
+test("admission (SEC, #215): queued grants are bounded by their bytes, whatever the count: distinct SIGNED_MAX grants fill normalBytes, the next is refused with limit, and a started one frees its share", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const s = await setup({ backupSnapshot: { serve: () => gate.then(() => ({ status: "idle" })) } });
+  try {
+    const first = s.sup.submit({ kind: "backup-snapshot", authority: "host" }); // (runs, and waits on the gate)
+    await new Promise((r) => setImmediate(r));
+    const big = (i) => Buffer.alloc(SIGNED_MAX, 97 + i); // (distinct buffers: nothing is shared between them)
+    assert.equal(EXECUTOR_LIMITS.normalBytes, 4 * SIGNED_MAX, "a few grants' worth: four at their most");
+    const n = EXECUTOR_LIMITS.normalBytes / SIGNED_MAX;
+    assert.ok(Number.isInteger(n) && n < EXECUTOR_LIMITS.normalMax, "the byte bound binds long before the count");
+    const queued = Array.from({ length: n }, (_, i) => s.sup.submit({ kind: "grant", bytes: big(i) }).catch((e) => e));
+    // (refused at once, at admission: a deadline, so a missing bound fails here rather than waiting on the gate)
+    const over = await Promise.race([s.sup.submit({ kind: "grant", bytes: big(n) }).then(() => "admitted", (e) => e.code), new Promise((r) => setTimeout(() => r("admitted, still queued"), 2000))]);
+    assert.equal(over, "limit");
+    assert.equal(s.sup.refusedFull, 1);
+    // a small job still fits beside them (the count bound isn't reached), and an urgent one is never refused
+    const small = s.sup.submit({ kind: "backup-snapshot", authority: "host" });
+    const urgent = s.sup.submit({ kind: "stop-all", authority: "local" });
+    release();
+    await first; await urgent; await small; await Promise.all(queued);
+    // drained: the budget is whole again
+    const again = Array.from({ length: n }, (_, i) => s.sup.submit({ kind: "grant", bytes: big(i) }).catch((e) => e));
+    await Promise.all(again);
+    assert.equal(s.sup.refusedFull, 1, "nothing more was refused once the queue drained");
+  } finally { s.close(); }
 });

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { newId } from "../lib/fleet/index.mjs";
 import { Slots, SLOTS, CODES, RelayRefusal } from "../lib/fleet/relay/slots.mjs";
+import { suiteNotice } from "../lib/fleet/core/relay.mjs";
 import { manualClock, FakeWs, ids, facts } from "./fleet-relay-harness.mjs";
 
 function setup(limits = SLOTS) {
@@ -44,6 +45,24 @@ test("a candidate pair passes exactly the handshake's two messages, app then hos
   s.reserve(hf).attach(host);
   host.in("x"); // (no peer yet)
   assert.equal(host.closed.code, CODES.handshake);
+});
+
+test("the suite: an app admitted in aesgcm has the host told so, one text message just before message 1; a chachapoly one has none; whichever side opened first", () => {
+  for (const order of ["host first", "app first"]) {
+    const { slots } = setup(), t = ids();
+    const hf = facts("host", t), af = facts("app", t, { suite: "aesgcm" }), host = new FakeWs(), app = new FakeWs();
+    const sides = order === "host first" ? [[hf, host], [af, app]] : [[af, app], [hf, host]];
+    for (const [f, ws] of sides) slots.reserve(f).attach(ws);
+    assert.deepEqual(host.sent, [], `${order}: nothing before message 1`);
+    app.in("m1");
+    assert.deepEqual(host.sent.map(String), [suiteNotice("aesgcm"), "m1"], order);
+    assert.equal(typeof host.sent[0], "string", `${order}: the notice is a text message`);
+    host.in("m2");
+    assert.deepEqual(app.sent.map(String), ["m2"], `${order}: the app gets message 2 only`);
+  }
+  const c = pair(setup().slots, ids());
+  c.app.in("m1");
+  assert.deepEqual(c.host.sent.map(String), ["m1"], "chachapoly: message 1 alone");
 });
 
 test("the commit switches the named candidate once, by full tuple, resume_n, the signer's host_gen and its two opens; a mismatch or a replay changes nothing", () => {

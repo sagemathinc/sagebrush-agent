@@ -119,7 +119,8 @@ def concat(*parts) -> bytes:
 
 SAFE = 2**53 - 1
 CANON_DEPTH = 32
-SIGNED_MAX = 64 * 1024
+STORE_VALUE_MAX = 2_000_000  # (the Worker store's value bound: canonical.mjs)
+SIGNED_MAX = STORE_VALUE_MAX // 2
 
 
 class _Refused(Exception):

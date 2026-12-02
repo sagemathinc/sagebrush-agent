@@ -206,3 +206,23 @@ test("Codex at cb0c2e5: an open the provider refuses is audited as a refusal, ne
   assert.deepEqual(lines.at(-1), { op: "stream", device: "dev1", host: "h1", scope: "host", type: "kernel", outcome: "refuse", reason: "engine-off" });
   H.stop();
 });
+
+test("SEC at 485d356: a provider whose accept throws, rejects, or answers its own text is audited once, as the refusal the client is sent", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  const H = serveStreams(hub, { providers: providers(runs, {
+    kernel: () => ({ run: echo(runs)().run, accept: () => { throw new Error("boom"); } }),
+    terminal: () => ({ run: echo(runs)().run, accept: async () => { throw new Error("boom"); } }),
+    chat: () => ({ run: echo(runs)().run, accept: () => "provider-private-reason" }),
+  }), agentExists: (a) => a === "a", audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  for (const type of ["kernel", "terminal", "chat"]) {
+    const n = lines.length;
+    const r = code(() => cl.open(type, type === "chat" ? { agent: "a" } : {}));
+    await w.run();
+    assert.equal(await r, "forbidden", type);
+    assert.deepEqual(lines.slice(n), [{ op: "stream", device: "dev1", host: "h1", scope: "host", type, outcome: "refuse", reason: "forbidden" }], `${type}: one line, the wire's reason`);
+  }
+  assert.equal(runs.length, 0, "no handler ran");
+  H.stop();
+});

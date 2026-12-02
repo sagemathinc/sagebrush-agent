@@ -231,12 +231,20 @@ test("a %-escaped relative specifier resolves as Node resolves it (a URL): the d
   assert.ok(c.seccomp.files.has("scripts/ci-gate-probe.mjs"));
 });
 
-test("the slow jobs run when the gate itself fails (only a gate that ran and said false skips one)", () => {
-  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8");
-  for (const k of ["fleet", "backup", "launcher", "seccomp", "python"]) {
-    assert.ok(yml.includes(`if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.${k} == 'true') }}`), k);
+test("each slow job runs unless the gate ran and said false for THAT job (a failed gate or a missing output runs it)", () => {
+  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split("\n");
+  const JOB = { backup: "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
+  const seen = {};
+  let job = null;
+  for (const line of yml) {
+    const head = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
+    if (head) { job = head[1]; continue; }
+    const m = /^    if: (.*)$/.exec(line);
+    if (m && JOB[job]) seen[job] = m[1];
   }
-  assert.ok(!/if: needs\.changes\.outputs\.\w+ == 'true'\s*$/m.test(yml), "no job gated on the output alone");
+  for (const [name, key] of Object.entries(JOB)) {
+    assert.equal(seen[name], `\${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.${key} != 'false') }}`, `${name} is gated on its own output`);
+  }
 });
 
 test("a relative specifier's URL query or fragment names the same file", () => {

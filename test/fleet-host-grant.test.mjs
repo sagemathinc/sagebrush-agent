@@ -1,7 +1,7 @@
 // Host supervisor freeze r3.1 §3.2–§3.4: verifying a signed host grant for this host, and the durable grant state:
 // intent before highwater, the generation rule with byte-identical re-apply, plan steps, recovery and AU07.
 import assert from "node:assert/strict";
-import { mkdtempSync, existsSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -233,7 +233,9 @@ test("AU07: an intent whose state commit never happened reconciles failed_no_eff
 
 const failAt = (step, after = 0) => {
   let dirOpen = false, n = 0;
-  const hit = (k) => k === step && n++ >= after;
+  // (the attach's own directory fsync, its subdirectories' entries, comes first: counted past it)
+  const skip = step === "dirfsync" ? after + 1 : after;
+  const hit = (k) => k === step && n++ >= skip;
   const boom = () => { throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); };
   return {
     ...realIo,
@@ -501,5 +503,56 @@ test("supersede marker: superseding a held applying(1) writes superseded/1 (its 
   assert.equal(existsSync(join(dir, "superseded", "3")), false, "3 finished: its stale marker removed");
   await s.begin(4, g4.bytes, g4.digest, ["map"], okIntent(), { ...E, hash: H(4) });
   assert.equal(s.superseded(3), false);
+  await s.close();
+});
+
+// ---- the Codex hold at 0b7c359
+
+test("hold 1 (0b7c359): existing state with gen 1 applying and no superseded/ yet, then gen 2 superseding it: the superseded/ entry is durable (its parent fsynced) before the state's rename", async () => {
+  const root = fresh();
+  const H = (n) => sha256b64(Buffer.from(`signed ${n}`));
+  const g1 = g(1), g2 = g(2);
+  { const s = await GrantState.open(root); await s.begin(1, g1.bytes, g1.digest, ["map"], okIntent(), { ...E, hash: H(1) }); await s.close(); }
+  const gdir = join(root, "grant");
+  rmSync(join(gdir, "superseded"), { recursive: true, force: true }); // (as a state from before the marker)
+  const log = [], paths = new Map();
+  const io = {
+    ...realIo,
+    open: (p, f, m) => { const fd = realIo.open(p, f, m); paths.set(fd, p); return fd; },
+    fsync: (fd) => { log.push(`fsync ${paths.get(fd)}`); return realIo.fsync(fd); },
+    close: (fd) => { paths.delete(fd); return realIo.close(fd); },
+    rename: (a, b) => { log.push(`rename ${b}`); return realIo.rename(a, b); },
+  };
+  const s = await GrantState.open(root, { io });
+  await s.begin(2, g2.bytes, g2.digest, ["map"], okIntent(), { supersede: true, ...E, hash: H(2) });
+  const renamed = log.indexOf(`rename ${join(gdir, "state.json")}`);
+  assert.ok(renamed >= 0, JSON.stringify(log));
+  assert.ok(log.slice(0, renamed).includes(`fsync ${gdir}`), `the superseded/ entry's parent fsynced before the rename: ${JSON.stringify(log)}`);
+  assert.ok(log.slice(0, renamed).includes(`fsync ${join(gdir, "superseded")}`), "the marker's own entry too");
+  assert.equal(s.superseded(1), true);
+  await s.close();
+});
+
+test("hold 2 (0b7c359): a marker write interrupted (superseded/1 empty, or a prefix of its hash) is completed by the retry, which advances; accepted/1 the same; a marker with other full bytes still refuses", async () => {
+  const H = (n) => sha256b64(Buffer.from(`signed ${n}`));
+  for (const [where, torn] of [["superseded", ""], ["superseded", "prefix"], ["accepted", ""]]) {
+    const root = fresh();
+    const g1 = g(1), g2 = g(2);
+    { const s = await GrantState.open(root); await s.begin(1, g1.bytes, g1.digest, ["map"], okIntent(), { ...E, hash: H(1) }); await s.close(); }
+    const f = join(root, "grant", where, "1");
+    writeFileSync(f, torn === "prefix" ? H(1).slice(0, 10) : "", { mode: 0o600 }); // (as a crash right after the create leaves it)
+    const s = await GrantState.open(root);
+    await s.begin(2, g2.bytes, g2.digest, ["map"], okIntent(), { supersede: true, ...E, hash: H(2) });
+    assert.deepEqual([s.highwater.gen, readFileSync(f, "utf8")], [2, H(1)], `${where} ${torn || "empty"}`);
+    await s.close();
+  }
+  // other full bytes: refused, nothing accepted
+  const root = fresh();
+  const g1 = g(1), g2 = g(2);
+  { const s = await GrantState.open(root); await s.begin(1, g1.bytes, g1.digest, ["map"], okIntent(), { ...E, hash: H(1) }); await s.close(); }
+  writeFileSync(join(root, "grant", "superseded", "1"), H(9), { mode: 0o600 });
+  const s = await GrantState.open(root);
+  await assert.rejects(s.begin(2, g2.bytes, g2.digest, ["map"], okIntent(), { supersede: true, ...E, hash: H(2) }), /EEXIST|different/);
+  assert.equal(s.highwater.gen, 1);
   await s.close();
 });

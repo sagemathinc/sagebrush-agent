@@ -1100,3 +1100,41 @@ test("hold 2 (84802ce), its sibling on the intake's own path: a pair stored and 
   assert.equal(await s.intake.pairOf(x), null);
   assert.equal(s.intake.health().pairs[x], "gen 1 was superseded before it applied");
 });
+
+// ---- the Codex hold at 0b7c359
+
+test("hold 3 (0b7c359): gen 1 interrupted after its pair.store and before its intake terminal; a restart while the service is unavailable (the intent reported), then another restart and a good retry: its kept record and its terminal both name the ORIGINAL intent in reconciles", async () => {
+  const w = world();
+  const x = A();
+  w.add(1, [x], [x]);
+  const s = await setup({ world: w, barrier: async (name) => { if (name === "after_pair_store") throw new Error("crash"); } });
+  assert.equal((await s.intake.cycle()).status, "fault");
+  const original = (await events(s)).find((b) => b.op === "grant.intake" && b.phase === "authorized");
+  await s.stream.close();
+  // (each restart as the daemon's: the executor's recovery closes the recovered intents, and the intake is told of
+  //  the grant.intake ones, then its own recovery runs)
+  const restart = async (world) => {
+    const r = await setup({ root: s.root, world });
+    const reported = [];
+    const ad = auditAdapters(r.stream, { onRecovered: (i) => { if (i.op === "grant.intake" && i.gen) { reported.push(i.gen); r.intake.noteUnresolved(i.gen, { epoch: i.epoch, seq: i.seq }); } } });
+    await ad.openIntents();
+    await r.intake.recover();
+    return { r, reported };
+  };
+  const first = await restart({ read: async () => ({ refused: "unavailable" }) });
+  assert.deepEqual(first.reported, [1], "the first restart reports the intent");
+  assert.equal((await first.r.intake.cycle()).status, "transport");
+  await first.r.stream.close();
+  const second = await restart(w);
+  assert.equal((await second.r.intake.cycle()).status, "applied");
+  const ref = { epoch: original.epoch, seq: original.seq };
+  const ev = await events(second.r);
+  const kept = ev.filter((b) => b.op === "pair.store" && b.detail.pair.action === "kept");
+  const done = ev.filter((b) => b.op === "grant.intake" && b.phase === "succeeded");
+  assert.deepEqual(kept.map((b) => b.detail.reconciles), [ref], "the kept record names the original intent");
+  assert.deepEqual(done.map((b) => b.detail?.reconciles), [ref], "the terminal names it too");
+  // and once resolved, a further restart reports it no more
+  await second.r.stream.close();
+  const third = await setup({ root: s.root, world: w });
+  assert.equal(third.stream.unresolvedIntakes().has(1), false);
+});

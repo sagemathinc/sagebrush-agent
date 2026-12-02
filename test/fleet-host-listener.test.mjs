@@ -282,7 +282,7 @@ test("a browser whose device is removed by a chain replaced in the await gap bef
   assert.equal(s.sessions.length, before, "nothing published");
 });
 
-test("the user mode's listener (startHostListener): a browser is admitted only for an agent whose grant entry carries the browser right, at the grant's generation, active on this host; listen [] starts none", async (t) => {
+test("the user mode's listener (startHostListener): a browser is admitted only for an agent whose grant entry carries the browser right, at the grant's generation, active on this host; listen [] binds nothing but still dials", async (t) => {
   const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
   const s = await setup(t);
   await s.L.close();
@@ -296,7 +296,13 @@ test("the user mode's listener (startHostListener): a browser is admitted only f
   const hub = { handlers: new Set(), sessions: new Set() };
   const events = [];
   const stop = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) }); // (the grant reader: its cycle, current)
-  assert.equal(await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: [] }), null, "listen []: none");
+  // (listen []: a host that only dials out binds nothing, but has the dial path: hub.peers and hub.dial)
+  const D = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: [] });
+  assert.deepEqual(D.addresses(), [], "listen []: no address bound");
+  assert.equal(typeof hub.dial, "function", "listen []: hub.dial all the same");
+  assert.ok(hub.peers, "listen []: hub.peers all the same");
+  await D.close();
+  delete hub.dial;
   const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: ["127.0.0.1:0"], ephemeral: true });
   t.after(() => L.close());
   s.port = L.addresses()[0].port;

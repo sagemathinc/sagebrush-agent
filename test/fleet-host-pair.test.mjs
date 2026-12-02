@@ -1283,16 +1283,24 @@ test("d3r17: the poll waits out a rate refusal's retry_after_s (as the chain rea
 test("--no-tty: the code goes to stdout at once as one JSON line, the words to stderr, nothing is asked; paired as usual; --fleet is required", async () => {
   const h = setup({ pageSize: 2 });
   const stdout = [], stderr = [];
-  let lineBeforeApproval = null;
+  let lineBeforeApproval = null, linesAtFirstPoll = null;
+  const result = h.svc.result;
+  h.svc.result = async (...a) => { linesAtFirstPoll ??= stdout.length; return result(...a); };
   const r = await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], { stdout: (s) => stdout.push(s), stderr: (s) => stderr.push(s),
     onSleep: async () => { lineBeforeApproval ??= stdout.length; await approveSoon(h)(); } });
   assert.deepEqual(r, { code: 0, line: { v: 1, paired: true } });
   assert.equal(await h.state(), "PAIRED");
-  assert.equal(lineBeforeApproval, 1, "the code line is out before the first poll");
+  assert.equal(lineBeforeApproval, 1, "the code line is out before the first sleep");
+  assert.equal(linesAtFirstPoll, 1, "and before the first poll is sent");
+  assert.equal(stdout.length, 1, "exactly one line");
   const rec = h.svc.only();
+  assert.ok(stdout[0].endsWith("\n") && !stdout[0].slice(0, -1).includes("\n"), "one JSON line");
   const j = JSON.parse(stdout[0]);
+  assert.deepEqual(Object.keys(j).sort(), ["pairing", "v"]);
+  assert.equal(j.v, 1);
   assert.deepEqual(Object.keys(j.pairing).sort(), ["code", "expires_ms", "host_fingerprint"]);
   assert.equal(j.pairing.code, `${rec.code.slice(0, 4)}-${rec.code.slice(4)}`);
+  assert.equal(j.pairing.expires_ms, rec.expires, "the service's own expiry");
   assert.match(j.pairing.host_fingerprint, /^[a-z2-7]{4}(-[a-z2-7]{4}){4}$/);
   assert.ok(stderr.join("").includes("Pairing code"), "the words on stderr");
   assert.deepEqual(h.out, [], "the injected terminal is never used");
@@ -1312,4 +1320,20 @@ test("--no-tty on a host already paired (its home restored on a new machine): pa
   assert.deepEqual((await h.run(["--fleet", other, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, refused: "not_granted" }, "another fleet");
   assert.deepEqual((await h.run(undefined, {})).line, { v: 1, refused: "in_progress" }, "interactive: unchanged");
   assert.equal(h.svc.log.length, sent, "nothing sent by any of them");
+});
+
+test("--no-tty after a crash between the identity's commit and the intent's removal, against another service than the default: not_granted on every restart, the intent kept, nothing sent (Codex at 5d3d357)", async () => {
+  if (AUD === AUDIENCES[0]) return; // (the fixtures' service must not be the default for this case)
+  const h = setup();
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  const r = await h.run(undefined, { onSleep: approveSoon(h), pairWrite: async (...a) => { await real(...a); throw new Error("crash"); } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(await h.state(), "PAIRED");
+  assert.ok(h.intentBytes(), "the attempt's intent left behind");
+  h.svc.log.length = 0;
+  const quiet = { stdout: () => {}, stderr: () => {} };
+  for (let i = 0; i < 2; i++) assert.deepEqual((await h.run(["--fleet", FP, "--no-tty"], quiet)).line, { v: 1, refused: "not_granted" }, `restart ${i + 1}`);
+  assert.ok(h.intentBytes(), "kept");
+  assert.deepEqual(h.svc.log, [], "nothing sent");
+  assert.deepEqual((await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, paired: true }, "naming the attempt's service: paired, as before");
 });

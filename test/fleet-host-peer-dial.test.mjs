@@ -57,6 +57,8 @@ const until = async (f, ms = 3000) => { const t0 = Date.now(); while (!f()) { if
 const recv = (s) => new Promise((resolve) => { const off = s.deliver((ct) => { off(); resolve(s.cipher.receive.decrypt(AD, ct)); }); });
 const sendOn = (s, text) => s.sink.write(s.cipher.send.encrypt(AD, enc(text)));
 const dec = (b) => new TextDecoder().decode(b);
+// (the user mode's grant reader, its cycle current: the listener's per-handshake reread, which without one refuses)
+const grantReader = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) });
 
 test("dialPeer: one session on each side, the same handshake hash, the cipher working both ways; the dialer's is dialed, the listener's isn't", async (t) => {
   const F = await fleetOf();
@@ -256,7 +258,7 @@ test("the user mode's hub (startHostListener): accepted peer sessions go through
   const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store, sync: { snapshot: () => F.chain, sync: async () => ({ status: "current" }) } };
   const seen = [];
   const hub = { handlers: new Set([(s) => seen.push(s)]), sessions: new Set() };
-  const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, stop: grantReader, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
   t.after(() => L.close());
   me.url = `ws://127.0.0.1:${L.addresses()[0].port}`;
   const d1 = await other.dial(me);
@@ -344,7 +346,7 @@ test("the accepting side publishes nothing a waiting handshake no longer may: th
   // (shutdown)
   let release, reached;
   const gate = new Promise((r) => { release = r; }), atRefresh = new Promise((r) => { reached = r; });
-  const A = await hostOn(t, F, await F.mkHost(), { freshness: { refresh: async () => { reached(); await gate; return true; }, fresh: () => true } });
+  const A = await hostOn(t, F, await F.mkHost(), { freshness: { admit: async () => { reached(); await gate; return true; }, refresh: async () => true, fresh: () => true } });
   const pending = B.dial(A);
   pending.catch(() => {});
   await atRefresh;
@@ -381,7 +383,7 @@ test("nothing is published once the heads have gone stale or the socket has gone
   // (inbound: the heads go stale while the handshake waits in its re-read, which itself still answered fresh)
   let release, reached, heads = true;
   const gate = new Promise((r) => { release = r; }), atRefresh = new Promise((r) => { reached = r; });
-  const C = await hostOn(t, F, await F.mkHost(), { freshness: { refresh: async () => { reached(); await gate; return true; }, fresh: () => heads } });
+  const C = await hostOn(t, F, await F.mkHost(), { freshness: { admit: async () => { reached(); await gate; return true; }, refresh: async () => true, fresh: () => heads } });
   const pending = B.dial(C);
   pending.catch(() => {});
   await atRefresh;
@@ -436,7 +438,7 @@ test("hub.dial publishes nothing a pending dial no longer may: the peer removed 
       sync: { snapshot: () => chainNow, sync: async () => { await onSync(); return { status: "current" }; } } };
     const seen = [];
     const hub = { handlers: new Set([(s) => seen.push(s)]), sessions: new Set() };
-    const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+    const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, stop: grantReader, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
     return { L, hub, seen };
   };
   // (revocation while message 2 is held: the existing session is closed by the recheck, the pending one never opens)
@@ -666,7 +668,7 @@ test("a wss:// candidate's TLS certificate is verified (kept on as defence in de
   assert.equal(reached, 0, "no Noise message 1 was sent");
 });
 
-test("a dial its dialer closes gracefully while the listener checks the peer never displaces the working session (what arrived while reads were paused is read before publishing); an outbound dial whose heads pass their deadline during the peer check makes no socket (stale_generation)", async (t) => {
+test("a dial its dialer closes gracefully while the listener checks the peer never displaces the working session (reads aren't paused while it waits, so the close is seen and nothing is published); an outbound dial whose heads pass their deadline during the peer check makes no socket (stale_generation)", async (t) => {
   const F = await fleetOf();
   const B = await hostOn(t, F, await F.mkHost());
   // (inbound: a working session, then a newer dial whose dialer sends a normal close while D's peer check is held)
@@ -682,7 +684,7 @@ test("a dial its dialer closes gracefully while the listener checks the peer nev
   const newer = B.dial(D, { WebSocket: Closing });
   newer.catch(() => {});
   await atCheck;
-  await new Promise((r) => setTimeout(r, 150)); // (the close frame is on its way, unread: D's reads are paused)
+  await new Promise((r) => setTimeout(r, 150)); // (the close frame arrives while D's peer check is held)
   free();
   await assert.rejects(newer, (e) => e instanceof PeerUnreachable);
   await new Promise((r) => setTimeout(r, 200));
@@ -697,20 +699,36 @@ test("a dial its dialer closes gracefully while the listener checks the peer nev
   assert.equal(made, 0, "no socket");
 });
 
-test("a re-read that revokes the peer during the turn before publication is caught: the peer is checked again against the chain now, and nothing is published", async (t) => {
+test("a re-read that replaces the chain in the await gap before publication is caught, inbound and outbound: the peer is checked again against the chain now, synchronously with publication, and nothing is published", async (t) => {
   const F = await fleetOf();
   const B = await hostOn(t, F, await F.mkHost());
   const chain0 = F.chain;
   t.after(() => { F.chain = chain0; });
   const revokedIn = new Set();
+  // (a re-read as a microtask: it lands while the awaited check resumes, after the check and before publication)
+  const swap = () => queueMicrotask(() => { const next = { ...F.chain }; revokedIn.add(next); F.chain = next; });
+  // (inbound: the accept's check passes against the chain it began with and schedules the swap)
   let calls = 0;
-  // (the first check passes and schedules a re-read for the next turn: after message 2, before publication)
   const C = await hostOn(t, F, await F.mkHost(), { peerLive: () => {
-    if (calls++ === 0) setImmediate(() => { const next = { ...F.chain }; revokedIn.add(next); F.chain = next; });
+    if (calls++ === 0) swap();
     if (revokedIn.has(F.chain)) throw new FleetError("host_revoked", "revoked in the new chain");
   } });
-  await B.dial(C).then((s) => until(() => s.closed), () => {});
+  await assert.rejects(B.dial(C), (e) => e instanceof PeerUnreachable);
   await new Promise((r) => setTimeout(r, 100));
-  assert.ok(calls >= 2, "checked again after the re-read");
+  assert.equal(calls, 2, "checked again against the new chain");
   assert.equal(C.accepted.length, 0, "nothing published");
+  // (outbound: a dialed session whose adopt check passes and schedules the swap isn't adopted)
+  F.chain = chain0;
+  let armed = false, checks = 0;
+  const A = await hostOn(t, F, await F.mkHost(), { peerLive: () => {
+    if (!armed) return;
+    if (checks++ === 0) swap();
+    if (revokedIn.has(F.chain)) throw new FleetError("host_revoked", "revoked in the new chain");
+  } });
+  const s = await A.dial(B);
+  armed = true;
+  await assert.rejects(A.L.adopt(s), (e) => e.code === "host_revoked");
+  assert.equal(checks, 2, "adopt checked again against the new chain");
+  assert.equal(s.closed, true);
+  assert.equal(A.L.sessions().length, 0, "not adopted");
 });

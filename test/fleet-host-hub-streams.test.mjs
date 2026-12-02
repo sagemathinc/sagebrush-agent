@@ -1,0 +1,182 @@
+// The hub's streams sessions (lib/fleet/host/hub-streams.mjs): dispatch is the gate on every open, before open_ok and
+// any data (SEC's #235 host-wiring conditions); a provider adds conditions but can't skip it; a drive session gets no
+// streams; a resume carries the same streams session; a fresh session under the key supersedes the old one; a fatal
+// close (4001) ends every stream at once.
+import assert from "node:assert/strict";
+import { test } from "./host-linux-only.mjs";
+import { streams } from "../lib/fleet/channel/streams.mjs";
+import { FATAL_CLOSE, refuseReason, serveStreams } from "../lib/fleet/host/hub-streams.mjs";
+import { handshake, manualClock, settle, sink, code } from "./fleet-channel-harness.mjs";
+
+/** A hub as user-mode's, its state set by the row. */
+function hubOf() {
+  const h = { handlers: new Set(), engine: true, owner: true };
+  h.on = (fn) => { h.handlers.add(fn); return () => h.handlers.delete(fn); };
+  h.engineOn = () => h.engine;
+  h.isOwnerLive = (s) => s.closed === false && h.owner;
+  h.admit = (sess) => { for (const fn of h.handlers) fn(sess); };
+  return h;
+}
+
+/** A listener session (the fields the hub reads) over an in-memory transport, and the browser's client end. */
+function world({ clock = manualClock() } = {}) {
+  const w = { clock, toServer: [], toClient: [] };
+  w.session = ({ mode = "streams", scope = "host", agent = "a", session = "s1", browser_gen = 1, resume_n = 0, client } = {}) => {
+    const c = handshake();
+    const listeners = new Set(), closers = new Set();
+    const record = { mode, scope, session, browser_gen, ...(scope === "agent" ? { agent } : {}) };
+    if (mode === "drive") delete record.mode;
+    const s = {
+      kind: "browser", mode, scope, key: scope === "host" ? "@host" : agent, slot: scope === "host" ? "@host" : mode === "streams" ? `${agent}#streams` : agent, record, resume_n, signer: { device: "dev1" }, suspended: false,
+      closed: false, closeCode: null, cipher: c.broker, sink: sink(w.toClient),
+      deliver(fn) { listeners.add(fn); },
+      onClose(fn) { closers.add(fn); },
+      close(code) { if (s.closed) return; s.closed = true; s.closeCode = code; for (const fn of closers) fn(); },
+      drop() { if (s.closed) return; s.closed = true; for (const fn of closers) fn(); },
+      toServer: (ct) => { for (const fn of listeners) fn(ct); },
+    };
+    const cl = client ?? streams({ role: "client", clock });
+    const link = cl.attach({ cipher: c.app, sink: sink(w.toServer) });
+    w.s = s; w.cl = cl; w.clink = link;
+    return { s, cl };
+  };
+  w.run = async (rounds = 50) => {
+    for (let i = 0; i < rounds; i++) {
+      clock.advance(60);
+      const a = w.toServer.splice(0), b = w.toClient.splice(0);
+      for (const ct of a) w.s.toServer(ct);
+      for (const ct of b) w.clink.deliver(ct);
+      await settle(3);
+      if (!a.length && !b.length && !w.toServer.length && !w.toClient.length && clock.pending === 0) break;
+    }
+  };
+  return w;
+}
+
+const echo = (runs) => () => ({ run: async (st, meta) => { runs.push(meta); for await (const m of st) await st.send(m); } });
+const providers = (runs, extra = {}) => new Map(["chat", "files", "kernel", "terminal"].map((t) => [t, extra[t] ?? echo(runs)]));
+
+test("dispatch gates every open before open_ok (audited, every refusal included): kernel/terminal only in host scope with host_engine and a live owner; agent scope only its own agent; an unserved type unknown-type; a provider's accept adds, never skips", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  const kernelAccept = { ok: true };
+  const H = serveStreams(hub, { providers: providers(runs, { kernel: () => ({ run: echo(runs)().run, accept: () => (kernelAccept.ok ? true : "forbidden") }) }),
+    agentExists: (a) => a === "a", audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const open = async (type, meta = {}) => { const r = code(() => cl.open(type, meta)); await w.run(); return r; };
+  assert.equal(await open("kernel"), "ok", "host scope, host_engine, live owner");
+  hub.engine = false;
+  assert.equal(await open("kernel"), "engine-off", "the grant turned it off: this open sees it");
+  assert.equal(await open("terminal"), "engine-off");
+  hub.engine = true; hub.owner = false;
+  assert.equal(await open("terminal"), "no-engine-right", "the owner isn't live");
+  hub.owner = true; kernelAccept.ok = false;
+  assert.equal(await open("kernel"), "forbidden", "the provider's own accept refuses after dispatch admitted");
+  hub.engine = false;
+  const before = lines.length;
+  assert.equal(await open("kernel"), "engine-off", "dispatch first: the provider can't admit what dispatch refused");
+  assert.equal(lines.length, before + 1);
+  hub.engine = true;
+  assert.equal(await open("fleet"), "unknown-type", "no provider serves it");
+  assert.equal(await open("chat", { agent: "nope" }), "forbidden", "host scope: an agent that isn't here");
+  assert.equal(await open("chat", { agent: "a" }), "ok");
+  s.suspended = true;
+  assert.equal(await open("chat", { agent: "a" }), "forbidden", "suspended (R3): nothing opens");
+  assert.ok(lines.every((l) => l.op === "stream" && l.device === "dev1" && l.host === "h1" && l.scope === "host"));
+  // (the audit records no content: an open's meta never reaches it, whatever it holds)
+  s.suspended = false;
+  await open("chat", { agent: "a", text: "SECRET-CONTENT" });
+  await open("chat", { agent: "nope", text: "SECRET-CONTENT" });
+  assert.ok(!JSON.stringify(lines).includes("SECRET"), "no meta in the audit");
+  for (const l of lines) assert.ok(Object.keys(l).every((k) => ["op", "device", "host", "scope", "type", "outcome", "reason"].includes(k)), JSON.stringify(l));
+  assert.deepEqual(lines.filter((l) => l.outcome === "refuse").map((l) => l.reason), ["engine-off", "engine-off", "not-owner", "engine-off", "no-agent", "suspended", "no-agent"]);
+  assert.equal(runs.length, 3, "a handler runs only for an accepted open");
+  H.stop();
+});
+
+test("an agent-scope streams session: its own agent's chat and files only, never kernel or terminal (no-engine-right), whatever the grant says", async () => {
+  const w = world(), hub = hubOf(), runs = [];
+  const H = serveStreams(hub, { providers: providers(runs), agentExists: () => true, streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "agent", agent: "a" });
+  hub.admit(s);
+  const open = async (type, meta = {}) => { const r = code(() => cl.open(type, meta)); await w.run(); return r; };
+  for (const t of ["kernel", "terminal"]) assert.equal(await open(t), "no-engine-right", t);
+  assert.equal(await open("chat", { agent: "b" }), "forbidden", "another agent: not-own");
+  assert.equal(await open("chat", { agent: "a" }), "ok");
+  assert.equal(await open("files", {}), "ok", "its own workspace");
+  H.stop();
+});
+
+test("a drive session, or a peer, gets no streams session: every open goes unanswered by the hub", async () => {
+  const w = world(), hub = hubOf();
+  const H = serveStreams(hub, { providers: providers([]), streamsOpts: { clock: w.clock } });
+  const { s } = w.session({ mode: "drive", scope: "agent" });
+  hub.admit(s);
+  hub.admit({ kind: "peer" });
+  assert.equal(H.live().size, 0);
+  H.stop();
+});
+
+test("a fatal close (4001: revoked, expired, stale, host scope off) ends the streams session and every stream at once; a dropped transport is lost and its resume carries the same streams on", async () => {
+  const w = world(), hub = hubOf(), runs = [];
+  const H = serveStreams(hub, { providers: providers(runs), agentExists: () => true, streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const p = cl.open("chat", { agent: "a" });
+  await w.run();
+  const st = await p;
+  const l = H.live().get("@host");
+  // (a drop: lost, resumable; the resume attaches to the same streams session)
+  s.drop();
+  w.session({ scope: "host", resume_n: 1, client: cl });
+  hub.admit(w.s);
+  assert.equal(H.live().get("@host"), l, "the same streams session");
+  const it = st[Symbol.asyncIterator]();
+  const got = it.next();
+  st.send(new TextEncoder().encode("after the resume"));
+  await w.run();
+  assert.equal(new TextDecoder().decode((await got).value), "after the resume");
+  // (4001: every stream ends at once, and the browser is told)
+  assert.ok(FATAL_CLOSE.includes(4001));
+  w.s.close(4001);
+  await w.run();
+  assert.equal((await st.closed).reason !== undefined, true);
+  assert.equal(H.live().size, 0);
+  assert.notEqual(cl.state, "open", "the browser's session ended too");
+  // (R3: after a fatal close nothing is carried over: the session's next admitted transport gets a NEW streams session,
+  //  and every stream must be opened again, through dispatch)
+  w.session({ scope: "host", resume_n: 2 });
+  hub.admit(w.s);
+  assert.ok(H.live().get("@host") && H.live().get("@host") !== l, "a new streams session, none of the old streams");
+  H.stop();
+});
+
+test("a fresh session under the same key supersedes the old streams session (it ends at once); another key is untouched", async () => {
+  const w = world(), hub = hubOf();
+  const H = serveStreams(hub, { providers: providers([]), agentExists: () => true, streamsOpts: { clock: w.clock } });
+  const first = w.session({ scope: "host", session: "s1", browser_gen: 1 });
+  hub.admit(first.s);
+  const p = first.cl.open("chat", { agent: "a" });
+  await w.run();
+  const st = await p;
+  const old = H.live().get("@host");
+  const w2 = world({ clock: w.clock });
+  const other = w2.session({ scope: "agent", agent: "a" });
+  hub.admit(other.s);
+  const w3 = world({ clock: w.clock });
+  const second = w3.session({ scope: "host", session: "s2", browser_gen: 2 });
+  hub.admit(second.s);
+  assert.notEqual(H.live().get("@host"), old);
+  assert.ok(H.live().has("a#streams"), "the agent-scope session: another slot");
+  await w.run();
+  assert.equal((await st.closed).reason, "peer-closed", "the old session ended, and its browser was told");
+  assert.notEqual(first.cl.state, "open");
+  H.stop();
+});
+
+test("dispatch's reasons as streams refuse reasons", () => {
+  assert.equal(refuseReason("kernel", "engine-off"), "engine-off");
+  assert.equal(refuseReason("kernel", "scope"), "no-engine-right");
+  assert.equal(refuseReason("terminal", "not-owner"), "no-engine-right");
+  for (const r of ["not-own", "no-agent", "mode", "suspended", "scope", "unknown-type"]) assert.equal(refuseReason("chat", r), "forbidden", r);
+});

@@ -524,3 +524,44 @@ test("a character left incomplete at the end of the child's output is flushed to
   assert.ok(logs.join("").includes("a"), logs.join("|"));
   assert.ok(logs.join("").includes("\ufffd"), logs.join("|"));
 });
+
+test("backpressured writes for a long stream leave no listeners behind (no growth per write)", async () => {
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const io = new PassThrough(), status = new PassThrough();
+  let writes = 0;
+  io.write = () => { writes++; setImmediate(() => io.emit("drain")); return false; };
+  const leader = Object.assign(new EventEmitter(), { pid: 919191, stdio: [null, null, null, io, status], stdout: null, stderr: null });
+  const p = kernelProvider({ cmd: ["x"], spawn: () => leader, killGroup: () => {} })({});
+  const s = fakeStream();
+  p.run(s, {});
+  for (let i = 0; i < 2000; i++) s.push(JSON.stringify({ i }));
+  await until(() => writes === 2000, "2000 writes", 20000);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(io.listenerCount("drain") <= 1 && io.listenerCount("close") <= 2, `drain ${io.listenerCount("drain")} close ${io.listenerCount("close")}`);
+  s.end();
+  status.write("exit 0\n");
+  io.emit("end");
+  leader.emit("exit", 0, null);
+});
+
+test("no /bin/sleep or /usr/bin/sleep for the leader: refused in words, nothing spawned (never a PATH lookup)", async () => {
+  let spawned = false;
+  const p = kernelProvider({ cmd: ["x"], leaderSleep: () => null, spawn: () => { spawned = true; throw new Error("x"); }, killGroup: () => {} })({});
+  const s = fakeStream();
+  await p.run(s, {});
+  assert.equal(spawned, false);
+  assert.match(s.closes[0][1], /no \/bin\/sleep or \/usr\/bin\/sleep/);
+});
+
+test("kernel_env's PATH, even empty, is the PATH searched for the default command", async () => {
+  const dir = await tempBin("sagebrush", "#!/bin/sh\nexit 0\n");
+  const oldPath = process.env.PATH;
+  process.env.PATH = dir + ":" + oldPath; // (the parent has one; kernel_env's empty PATH must still win)
+  try {
+    const p = kernelProvider({ env: { PATH: "" }, spawn: () => { throw new Error("must not spawn"); }, killGroup: () => {} })({});
+    const s = fakeStream();
+    await p.run(s, {});
+    assert.deepEqual(s.closes, [["error", "no kernel command: set kernel_cmd in host.json (no sagebrush on PATH)"]]);
+  } finally { process.env.PATH = oldPath; }
+});

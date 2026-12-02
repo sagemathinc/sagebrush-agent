@@ -20,7 +20,7 @@ let n = 140;
 const key = () => keyFromSeed(new Uint8Array(32).fill(n++));
 
 /** A fleet with a native device, two hosts (each a certificate and an X25519 key), an agent, the host's store. */
-async function setup(t, { bounds, live = () => {}, devPageOrigins } = {}) {
+async function setup(t, { bounds, live = () => {}, devPageOrigins, extra = () => ({}) } = {}) {
   const fleet = newId(), agent = newId(), ctx = { aud: AUD, fleet };
   const N = key(), nId = newId(), rec = key();
   const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
@@ -41,7 +41,7 @@ async function setup(t, { bounds, live = () => {}, devPageOrigins } = {}) {
   const grantState = { body: null, allow: true };
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: me.host, aud: AUD, fleet }, encKey: me.encKey, cert: me.cert, chain: () => chain, store,
     live: (r, sc) => live(r, sc), currentGrant: () => grantState.body, allowHostScope: () => grantState.allow, peerLive: (c) => { if (revoked.has(c.body.host)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
-    onSession: (s) => sessions.push(s), log: (e) => events.push(e), ...(bounds ? { bounds } : {}), ...(devPageOrigins ? { devPageOrigins } : {}) });
+    onSession: (s) => sessions.push(s), log: (e) => events.push(e), ...(bounds ? { bounds } : {}), ...(devPageOrigins ? { devPageOrigins } : {}), ...extra(chain) });
   t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const port = L.addresses()[0].port;
   let gen = 1;
@@ -821,4 +821,57 @@ test("SEC B at bc68bb6: host scope turned off (the local switch, or the grant's 
     on();
     assert.ok((await browserOpen(s, host())).ws, `${what} on: admitted (the control)`);
   }
+});
+
+test("Codex at aad2fc6: a handshake that commits, then waits (its recheck) while a newer session of the same slot commits and goes live, is refused (1008) and never displaces the newer one", async (t) => {
+  // (the chain object changes once gen 1 has committed, so its recheck runs, and that recheck waits on a gate)
+  let gate = null, chainNow = null, flip = false;
+  const s = await setup(t, { extra: (chain) => { chainNow = chain; return {
+    chain: () => (flip ? { ...chainNow } : chainNow),
+    recheckRecord: async () => { if (gate) { const g = gate; gate = null; await g.p; } },
+  }; }, live: () => { if (holdNext) { holdNext = false; flip = true; } } });
+  let holdNext = false;
+  const g = {}; g.p = new Promise((r) => { g.release = r; });
+  holdNext = true; gate = g;
+  const s1 = s.session({ mode: "streams", scope: "agent", browser_gen: 10 });
+  const first = browserOpen(s, s1);
+  for (let i = 0; gate && i < 500; i++) await new Promise((r) => setTimeout(r, 10)); // (until gen 10 has committed and waits in its recheck)
+  assert.equal(gate, null, "gen 10 reached its recheck");
+  flip = false;
+  const s2 = s.session({ mode: "streams", scope: "agent", browser_gen: 11 });
+  const second = await browserOpen(s, s2);
+  assert.ok(second.ws, "gen 11 admitted");
+  g.release();
+  const f1 = await first;
+  assert.deepEqual(f1, { closed: 1008 }, "gen 10: refused, no message 2");
+  assert.equal(s.sessions.length, 1, "only gen 11 published");
+  assert.equal(s.sessions[0].record.browser_gen, 11);
+  assert.equal(s.sessions[0].closed, false, "gen 11 still live");
+});
+
+test("Codex at aad2fc6: a startup sweep that fails (the store's write faults) refuses the start and releases the listener and the lock; repaired, the same process starts", async (t) => {
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const { STORE_NAME } = await import("../lib/fleet/channel/accept.mjs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-sweepfault-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const chDir = join(dir, "channels");
+  mkdirSync(chDir, { recursive: true, mode: 0o700 });
+  { // (a slot for an agent the grant no longer has: the startup sweep must retire it, a write)
+    const l = await lockDir(chDir), st = openChannelStore(chDir, l);
+    st.commit((x) => { x.agents[s.agent] = { high: 1, live: null }; });
+    await l.release();
+  }
+  const blocker = join(chDir, `.${STORE_NAME}.${process.pid}.tmp`);
+  mkdirSync(blocker); // (the store's temp path is a directory: the sweep's write fails EISDIR)
+  const agents = new UserAgents(join(dir, "run"));
+  const store = { grants: { currentBytes: () => null, highwater: { gen: 3 } } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  const o = { s: dir, agents, stop: null, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true };
+  await assert.rejects(startHostListener(x, { ...o, hub: makeHub() }), (e) => e?.code === "EISDIR", "the sweep's fault");
+  rmSync(blocker, { recursive: true });
+  const L = await startHostListener(x, { ...o, hub: makeHub() });
+  t.after(() => L.close());
+  assert.ok(L.addresses().length, "the retry listens: the lock was released");
 });

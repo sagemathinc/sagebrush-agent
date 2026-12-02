@@ -24,18 +24,28 @@ verify() {
   [ "$(dpkg-deb -f "$1" Architecture)" = amd64 ] || { echo "pin-binutils: $1: Architecture isn't amd64" >&2; return 1; }
 }
 
+# (a source that timed out or couldn't be reached is skipped for the packages after it, so a stalled source costs one
+#  wait in all, not one per package: at most 4 x 90 s of waiting before every source has been tried or skipped)
+dead=" "
 fetch() {
   pkg=$1 sha=$2
   file=${pkg}_${VER}_amd64.deb
   pool=pool/main/b/binutils/$file
+  i=0
   for u in "$SNAP/$pool" "https://archive.ubuntu.com/ubuntu/$pool" "https://security.ubuntu.com/ubuntu/$pool" \
     "https://launchpad.net/ubuntu/+archive/primary/+files/$file"; do
+    i=$((i + 1))
+    case "$dead" in *" $i "*) continue ;; esac
     rm -f "$work/$file"
-    if curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 -o "$work/$file" "$u" 2>/dev/null; then
+    rc=0
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 90 -o "$work/$file" "$u" 2>/dev/null || rc=$?
+    if [ "$rc" = 0 ]; then
       verify "$work/$file" "$sha" "$pkg" && return 0
       echo "pin-binutils: $u: refused; trying the next source" >&2
     else
-      echo "pin-binutils: $u: no answer; trying the next source" >&2
+      # (6, 7, 28: no name, no connection, timed out: the source is skipped from now on; an HTTP error isn't)
+      case "$rc" in 6 | 7 | 28) dead="$dead$i " ;; esac
+      echo "pin-binutils: $u: no answer (curl $rc); trying the next source" >&2
     fi
   done
   rm -f "$work/$file"

@@ -43,7 +43,10 @@ fn code_of(extra: &[&str], pre: Option<libc::c_int>) -> String {
         }
     }
     let mut c = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    c.stdin.take().unwrap().write_all(br#"{"op":"snapshots"}"#).unwrap();
+    // (a run that refuses before it reads its request may have exited already: a broken pipe here is that, not a failure)
+    if let Err(e) = c.stdin.take().unwrap().write_all(br#"{"op":"snapshots"}"#) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+    }
     let out = c.wait_with_output().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("one JSON line: {}", String::from_utf8_lossy(&out.stdout)));
     if v["ok"] == true { "ok".into() } else { v["error"]["code"].as_str().unwrap_or("").to_string() }

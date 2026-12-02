@@ -305,5 +305,47 @@ test("a missing kernel command: the stream closes in words and the handler settl
   const ran = p.run(s, {});
   const r = await Promise.race([ran.then(() => "settled"), new Promise((r) => setTimeout(() => r("pending"), 8000))]);
   assert.equal(r, "settled");
-  assert.deepEqual(s.closes, [["error", "the kernel command was not found"]]);
+  assert.deepEqual(s.closes, [["error", "the kernel exited (127)"]]);
+});
+
+test("exit statuses are reported as given: 200 is 200, not a signal", async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ die: 200 }));
+  await ran;
+  assert.deepEqual(s.closes, [["error", "the kernel exited (200)"]]);
+});
+
+test("a leader that's gone (unexpectedly) is never signalled again: its group id isn't held any more", async () => {
+  const signals = [];
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const io = new PassThrough(), status = new PassThrough();
+  const leader = Object.assign(new EventEmitter(), { pid: 515151, stdio: [null, null, null, io, status], stdout: null, stderr: null });
+  const p = kernelProvider({ cmd: ["x"], spawn: () => leader, killGroup: (g, sig) => signals.push([g, sig]) })({});
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  await new Promise((r) => setTimeout(r, 50));
+  leader.emit("exit", null, "SIGKILL"); // (killed by someone else)
+  io.emit("end");
+  s.end();
+  await ran;
+  await new Promise((r) => setTimeout(r, 4500));
+  assert.deepEqual(signals, []);
+});
+
+test("the log cap holds at a UTF-8 boundary: never a byte past it, never a partial character", async () => {
+  const { p, logs } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ ascii_then_e: LOG_BYTES - 1 })); // (65,535 ASCII bytes, then a 2-byte character)
+  await new Promise((r) => setTimeout(r, 300));
+  s.push(JSON.stringify({ bye: 1 }));
+  await ran;
+  const payload = logs.filter((l) => !l.includes("dropped")).map((l) => l.replace(/^kernel [^)]*\) (stdout|stderr): /, ""));
+  const bytes = payload.reduce((n, l) => n + Buffer.byteLength(l), 0);
+  assert.ok(bytes <= LOG_BYTES, String(bytes));
+  assert.ok(!payload.join("").includes("\ufffd"), "no partial character");
+  assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
 });

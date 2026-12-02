@@ -271,3 +271,57 @@ test("Codex at e7bf42c: an engine open re-verifies the signer against the chain 
   assert.equal(runs.length, 1, "only the chat handler ran");
   H.stop();
 });
+
+test("Codex at 615a10c (1): a fault in the decision itself (an agent lookup that throws) is refused forbidden with one audit line, and no handler runs", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  const H = serveStreams(hub, { providers: providers(runs), agentExists: () => { throw new Error("lookup fault"); }, audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const r = code(() => cl.open("chat", { agent: "a" }));
+  await w.run();
+  assert.equal(await r, "forbidden");
+  assert.deepEqual(lines, [{ op: "stream", device: "dev1", host: "h1", scope: "host", type: "chat", outcome: "refuse", reason: "error" }]);
+  assert.equal(runs.length, 0);
+  H.stop();
+});
+
+test("Codex at 615a10c (2): a provider's session is the live transport: after a drop and resume it sees the resumed one (open, resume 1), not the closed first", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], seen = [];
+  let sessionOfProvider = null;
+  const H = serveStreams(hub, { providers: providers(runs, {
+    chat: (sess) => { sessionOfProvider = sess; return { run: echo(runs)().run, accept: () => { seen.push([sess.closed, sess.resume_n]); return sess.closed === false ? true : "forbidden"; } }; },
+  }), agentExists: () => true, streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const a = code(() => cl.open("chat", { agent: "a" }));
+  await w.run();
+  assert.notEqual(await a, "forbidden");
+  s.drop();
+  w.session({ scope: "host", resume_n: 1, client: cl });
+  hub.admit(w.s);
+  const b = code(() => cl.open("chat", { agent: "a" }));
+  await w.run();
+  assert.notEqual(await b, "forbidden", "the second open, after the resume, is accepted");
+  assert.deepEqual(seen, [[false, 0], [false, 1]], "the provider saw the live transport each time");
+  assert.equal(sessionOfProvider.resume_n, 1);
+  H.stop();
+});
+
+test("Codex at 615a10c (3): an engine open whose signer is removed while the provider's check is pending gets no-engine-right, and no handler runs", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const H = serveStreams(hub, { providers: providers(runs, { kernel: () => ({ run: echo(runs)().run, accept: async () => { await gate; return true; } }) }),
+    agentExists: () => true, audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const k = code(() => cl.open("kernel", {}));
+  await w.run();
+  hub.chainOwner = false; // (removed while the provider decides; the cached flag still says owner)
+  release();
+  await w.run();
+  assert.equal(await k, "no-engine-right");
+  assert.equal(runs.length, 0);
+  assert.deepEqual(lines.at(-1), { op: "stream", device: "dev1", host: "h1", scope: "host", type: "kernel", outcome: "refuse", reason: "not-owner" });
+  H.stop();
+});

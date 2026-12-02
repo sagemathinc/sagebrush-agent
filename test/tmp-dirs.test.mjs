@@ -4,10 +4,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { leaks, prefixOf } from "../scripts/tmp-guard.mjs";
 
-const helper = fileURLToPath(new URL("./tmp-dirs.mjs", import.meta.url));
+// (a file: URL, not a path: on Windows an absolute path in an import is read as a URL scheme, "d:")
+const helper = new URL("./tmp-dirs.mjs", import.meta.url).href;
 const child = (env = {}) => {
   const src = `import { tmpDir } from ${JSON.stringify(helper)}; import { mkdirSync, writeFileSync, chmodSync } from "node:fs"; import { join } from "node:path";
 const a = tmpDir("sb-tmpdirs-a-"), b = tmpDir("sb-tmpdirs-b-");

@@ -4,13 +4,46 @@
 name: test
 
 on:
+  # (pushes to main only: a pull request's own pushes run once, as the pull_request event, not twice)
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
+# A newer push to the same pull request cancels its older run; main's runs are never cancelled.
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Which slow jobs a pull request can affect (its diff against the base), so each runs only then (scripts/ci-changes.mjs:
+  # a path runs a job unless it is known not to be one of its inputs). Every push to main, any change under .github/,
+  # and any failure to decide runs everything.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backup: ${{ steps.c.outputs.backup }}
+      launcher: ${{ steps.c.outputs.launcher }}
+      seccomp: ${{ steps.c.outputs.seccomp }}
+      fleet: ${{ steps.c.outputs.fleet }}
+      python: ${{ steps.c.outputs.python }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: c
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          MERGE: ${{ github.sha }}
+        # (the runner's own Node, 20 or later: the script has no dependencies; its rows run in the test job)
+        run: node scripts/ci-changes.mjs
+
   test:
     strategy:
       fail-fast: false
@@ -51,6 +84,9 @@ jobs:
   # small-order public key, while Node 24 and 26 refuse it, so only here would a missing library-side check fail
   # the shared vectors (test/fixtures/fleet-fixtures.json). No dependencies needed.
   fleet-node22:
+    needs: changes
+    # (a failed gate, or one that wrote no output, runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.fleet != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -67,6 +103,9 @@ jobs:
   # SHA-256). The restore rows remove CAP_SYS_RESOURCE with `sudo setpriv`, as the launcher's runner will, and one
   # restores with no /proc (`sudo unshare -m`), as the runner's filesystem view has none.
   backup:
+    needs: changes
+    # (a failed gate, or one that wrote no output, runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backup != 'false') }}
     # (a pinned image: the backup binary's C toolchain is part of its pin; scripts/backup-build.sh)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -121,6 +160,9 @@ jobs:
   # the shipped release build. Its Landlock rows need the kernel's ABI 4; SB_TEST_REQUIRE_LANDLOCK makes a runner
   # kernel without it fail the job rather than skip them.
   launcher:
+    needs: changes
+    # (a failed gate, or one that wrote no output, runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.launcher != 'false') }}
     # (a pinned image: it builds the backup binary too, whose C toolchain is part of its pin)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -167,6 +209,9 @@ jobs:
   # Ubuntu 24.04 image with the pinned systemd, and required byte for byte (scripts/seccomp-policy-ci.sh). The network is
   # used only to pull the image by digest and fetch the five hash-pinned .debs, before the run.
   seccomp-policy:
+    needs: changes
+    # (a failed gate, or one that wrote no output, runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.seccomp != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -182,6 +227,9 @@ jobs:
   # checker's result, the RFC 9180 vector, and its own rule rows. Its one dependency, cryptography (with cffi and
   # pycparser), is installed by hash.
   fleet-python:
+    needs: changes
+    # (a failed gate, or one that wrote no output, runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

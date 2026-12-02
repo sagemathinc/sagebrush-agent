@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { lockFile } from "../lib/fleet/host/store.mjs";
 import { flockLockFile, holderPids, killHolder, killHolderNow, lockPathOk } from "./kill-holder.mjs";
@@ -32,9 +32,10 @@ test("fails closed: an empty, missing, relative, root or outside path names no h
   assert.equal(real.length, 2, "the flock and its helper");
   assert.equal(lockPathOk(path), true);
   // (not normalized: a "." or ".." segment, or a doubled slash, could name the temporary root itself or leave it)
-  // (paths outside the root only when it has an outside: under a root of "/" every absolute path is inside)
+  // (paths outside the root, made from the root itself (never a fixed path, which some TMPDIR could contain): its
+  //  sibling, when it has an outside at all; under a root of "/" every absolute path is inside)
   const root = resolve(tmpdir());
-  const outside = root === sep ? [] : ["/etc/passwd", join(dirname(root), "outside.lock")];
+  const outside = root === sep ? [] : [join(dirname(root), "outside.lock"), join(dirname(root), `${basename(root)}x`, "held.lock")];
   for (const bad of [undefined, null, "", "/", "held.lock", "relative/held.lock", tmpdir(), `${tmpdir()}/`, ...outside, `${tmpdir()}/../held.lock`,
     `${tmpdir()}/./held.lock`, `${tmpdir()}//held.lock`, `${tmpdir()}/x/..`, 42]) {
     assert.equal(lockPathOk(bad), false, String(bad));
@@ -189,4 +190,20 @@ test("killHolder signals only this process's flock, never its helper, even when 
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
   assert.equal(alive(String(outer.pid)), false, "the outer flock is dead");
   assert.equal(alive(innerPid), true, "the inner flock, its helper, wasn't signalled");
+});
+
+test("killHolderNow kills everything under the holding flock, so a helper's own child that inherited the lock can't keep it held: a no-wait lock right after succeeds", async (t) => {
+  const path = join(dirFor(), "tree.lock");
+  // (the helper starts a background child and waits: the grandchild holds the lock too; its own process group for the cleanup)
+  const holder = spawn("flock", [path, "sh", "-c", "sleep 30 & wait"], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-holder.pid, "SIGKILL"); } catch { /* gone */ } });
+  const kids = (pid) => readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p) && (() => {
+    try { const st = readFileSync(`/proc/${p}/stat`, "utf8"); return st.slice(st.lastIndexOf(")") + 2).split(" ")[1] === pid; } catch { return false; }
+  })());
+  assert.ok(await until(() => kids(String(holder.pid)).some((sh) => kids(sh).length > 0)), "the helper's child is running");
+  const pids = killHolderNow(path);
+  assert.equal(pids.length, 3, "the flock, its helper and the helper's child");
+  assert.ok(!pids.some(alive));
+  const again = await lockFile(path, { waitMs: 0 });
+  await again.release();
 });

@@ -2,7 +2,7 @@
 // lock stops the operation. Tests share the project's uid with every other process on the machine, so this fails
 // closed: a target is only a flock that is a direct child of this test process, whose lock file (its first operand,
 // not any word of the command it runs) is exactly `path`, and that holds the lock (it has started its helper: a
-// flock still waiting has none), with that helper. `path` must be an absolute, normalized path strictly inside the
+// flock still waiting has none), with everything under it. `path` must be an absolute, normalized path strictly inside the
 // system's temporary directory (where every test makes its own). An empty, missing, relative or outside path, a
 // waiter, a flock that unlocks (-u) or has an option this doesn't know, a flock on another lock, or a flock some
 // other process started, is never a target; there is no scan-and-kill by name alone.
@@ -56,8 +56,9 @@ export function lockPathOk(path) {
 
 /**
  * The holders of `path`: the flocks that are direct children of this process, lock exactly `path` and hold it (they
- * have a helper), then those helpers (the flock's child, which inherited the locked file), all found before anything
- * is killed, since a killed flock's helper is reparented at once and could no longer be found by its parent. [] when
+ * have a helper), then every descendant of those flocks (the helper, and anything the helper started: each inherited
+ * the locked file), all found before anything is killed, since a killed process's children are reparented at once and
+ * could no longer be found by their parent. [] when
  * `path` isn't a test's lock path.
  */
 export function holderPids(path, { self = String(process.pid) } = {}) {
@@ -70,7 +71,10 @@ function holders(path, self = String(process.pid)) {
   const children = (pid) => all.filter((p) => ppidOf(p) === pid);
   const flocks = all.filter((pid) => ppidOf(pid) === self && flockLockFile(argvOf(pid)) === path);
   const held = flocks.filter((pid) => children(pid).length > 0);
-  return { held, helpers: held.flatMap(children) };
+  // (the whole tree under each holding flock: a helper's own children hold the lock too, until they exit)
+  const helpers = [];
+  for (let next = held.flatMap(children); next.length; next = next.flatMap(children)) helpers.push(...next);
+  return { held, helpers };
 }
 
 /**
@@ -84,7 +88,7 @@ export function killHolder(path) {
   return flocks;
 }
 
-/** Kill the flock holding `path` and its helper, and wait (synchronously) until both are dead: the lock is free on return. */
+/** Kill the flock holding `path` and everything under it, and wait (synchronously) until all are dead: the lock is free on return. */
 export function killHolderNow(path) {
   const pids = holderPids(path);
   assert.ok(pids.length > 0, `a holder of ${path} was found`);

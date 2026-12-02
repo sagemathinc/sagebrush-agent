@@ -624,6 +624,13 @@ test("a socket that is no longer OPEN never becomes a session: message 2 and a c
   assert.equal(P.add(closing), live);
   assert.equal(live.closed, false, "the working session isn't evicted (4009)");
   assert.equal(P.get(h), live);
+  // (the held one begins closing: it is weighed as gone; a fresh session takes its place and is not closed)
+  live.open = false;
+  assert.equal(P.get(h), null, "a closing held session isn't answered");
+  const fresh = fakeSession(h, { dialed: true, stamp: 50 }); // (an older stamp: it would lose to a live held one)
+  assert.equal(P.add(fresh), fresh, "kept");
+  assert.equal(fresh.closed, false, "not closed 4009");
+  assert.equal(P.get(h), fresh);
 });
 
 // A test-only self-signed certificate for 127.0.0.1 (not in any trust store; it protects nothing).

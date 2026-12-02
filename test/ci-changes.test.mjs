@@ -177,7 +177,7 @@ test("every script a gated job's steps run (and every script those run) is an in
     if (head) { job = JOB[head[1]] ?? null; continue; }
     // (a step's working-directory would make its bare script names relative to it, which this row doesn't follow:
     //  a gated job that uses one must change this row and the gate together)
-    if (job) assert.ok(!/working-directory\s*:/.test(line), `${job}: a working-directory in a gated job (the gate's inputs need updating)`);
+    if (job) assert.ok(!/working-directory/.test(line), `${job}: a working-directory in a gated job (the gate's inputs need updating)`);
     if (job) for (const s of named(line)) found[job].add(s);
   }
   for (const [job, scripts] of Object.entries(found)) {
@@ -237,4 +237,29 @@ test("the slow jobs run when the gate itself fails (only a gate that ran and sai
     assert.ok(yml.includes(`if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.${k} == 'true') }}`), k);
   }
   assert.ok(!/if: needs\.changes\.outputs\.\w+ == 'true'\s*$/m.test(yml), "no job gated on the output alone");
+});
+
+test("a relative specifier's URL query or fragment names the same file", () => {
+  for (const s of ["./ci-gate-probe.mjs?mode=ci", "./ci-gate-probe.mjs#ci"]) {
+    const c = importClosure(new Map([["scripts/seccomp-policy.mjs", `import "${s}";\n`], ["scripts/ci-gate-probe.mjs", ""]]));
+    assert.ok(c.seccomp.files.has("scripts/ci-gate-probe.mjs"), s);
+  }
+});
+
+test("CLI: a file main renamed that the PR edits counts under main's name too (the base tip to the merge tree)", () => {
+  const r = repo();
+  r.put("scripts/seccomp-policy.mjs", 'import "../lib/helper.mjs";\n');
+  r.put("lib/helper.mjs", "export const y = 1;\n");
+  const base = r.commit();
+  r.git("checkout", "-q", "-b", "pr");
+  r.put("lib/helper.mjs", "export const y = 2;\n");
+  const head = r.commit();
+  r.git("checkout", "-q", "-");
+  r.git("mv", "lib/helper.mjs", "lib/helper2.mjs");
+  r.put("scripts/seccomp-policy.mjs", 'import "../lib/helper2.mjs";\n');
+  const main = r.commit();
+  r.git("-c", "commit.gpgsign=false", "merge", "-q", "--no-edit", "-m", "m", "pr");
+  const merge = r.git("rev-parse", "HEAD");
+  assert.equal(r.git("show", `${merge}:lib/helper2.mjs`), "export const y = 2;", "(git carried the edit to the new name)");
+  assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head, MERGE: merge }).seccomp, true);
 });

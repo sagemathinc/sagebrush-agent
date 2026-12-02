@@ -170,6 +170,8 @@ export function loadsOf(src) {
 function resolveSpec(file, spec) {
   let p;
   // (Node resolves a relative specifier as a URL: %-escapes name the decoded file; an invalid one names nothing)
+  // (and a URL's query or fragment names the same file: "./x.mjs?mode=ci" and "./x.mjs#ci" load ./x.mjs)
+  if (spec.startsWith("./") || spec.startsWith("../")) spec = spec.replace(/[?#].*$/s, "");
   if (spec.includes("%")) { try { spec = decodeURIComponent(spec); } catch { return null; } }
   if (spec.startsWith("./") || spec.startsWith("../")) p = posix.normalize(posix.join(posix.dirname(file), spec));
   else if (/^(lib|bin|test|scripts)\//.test(spec)) p = posix.normalize(spec);
@@ -279,12 +281,16 @@ export function decide({ EVENT, BASE, HEAD, MERGE } = {}) {
   if (EVENT !== "pull_request") return every(true);
   if (!/^[0-9a-f]{40,64}$/.test(BASE ?? "") || !/^[0-9a-f]{40,64}$/.test(HEAD ?? "")) throw new Error("BASE and HEAD must be commit ids");
   const base = git(["merge-base", BASE, HEAD]).toString().trim();
-  const { paths, special } = changedPaths(base, HEAD);
-  if (special) return every(true);
+  const merged = /^[0-9a-f]{40,64}$/.test(MERGE ?? "");
+  // (the PR's own diff, and with MERGE also the base tip to the merge tree: what the jobs see changed, under main's
+  //  names too, e.g. a file main renamed that the PR edits)
+  const own = changedPaths(base, HEAD);
+  const seen = merged ? changedPaths(BASE, MERGE) : { paths: [], special: false };
+  if (own.special || seen.special) return every(true);
+  const paths = [...new Set([...own.paths, ...seen.paths])];
   // (the closure from the tree the jobs test: a pull_request run checks out the merge commit, MERGE; base's new
   //  imports of a changed file count. Without MERGE, the head's)
-  const tree = /^[0-9a-f]{40,64}$/.test(MERGE ?? "") ? MERGE : HEAD;
-  return affected(paths, { importClosure: importClosure(headModules(tree)) });
+  return affected(paths, { importClosure: importClosure(headModules(merged ? MERGE : HEAD)) });
 }
 
 function main() {

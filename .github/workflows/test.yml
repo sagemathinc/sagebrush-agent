@@ -98,6 +98,8 @@ jobs:
       # must produce byte-identical binaries, equal to the pin the root installer and the pinned runner accept
       # (lib/fleet/host/backup.sha256), and checked to name no dynamic loader (the launcher refuses one that does).
       - run: sudo apt-get update && sudo apt-get install -y musl-tools && rustup target add x86_64-unknown-linux-musl
+      # (the builds' pinned binutils, by hash: the runner image has moved past it, #248)
+      - run: sudo scripts/pin-binutils.sh
       - run: cargo fetch --locked --manifest-path backup/Cargo.toml
       - run: |
           for d in "$RUNNER_TEMP/a" "$RUNNER_TEMP/bb/c"; do
@@ -134,6 +136,8 @@ jobs:
       # The shipped build (lease-on r1.7 §2.2): scripts/launcher-build.sh, static musl, run from two different
       # directories, must produce byte-identical binaries (the one a qualified release ships).
       - run: sudo apt-get update && sudo apt-get install -y musl-tools && rustup target add x86_64-unknown-linux-musl
+      # (the builds' pinned binutils, by hash: the runner image has moved past it, #248)
+      - run: sudo scripts/pin-binutils.sh
       - run: cargo fetch --locked --manifest-path launcher/Cargo.toml
       - run: |
           for d in "$RUNNER_TEMP/a" "$RUNNER_TEMP/bb/c"; do

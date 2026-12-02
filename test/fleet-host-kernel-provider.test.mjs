@@ -28,9 +28,16 @@ function fakeStream() {
 }
 
 /** A provider spawning the fake gateway; its signals only reach the children it spawned. */
-function setup(env = {}) {
-  const pids = new Set(), signals = [], logs = [];
+function setup(env = {}, extra = {}) {
+  const pids = new Set(), signals = [], logs = [], killed = [];
+  const allowed = new Set(); // (pids a fake gateway reported: its own subprocesses)
   const p = kernelProvider({
+    ...extra,
+    killPid: (pid, sig) => {
+      assert.ok(allowed.has(pid) || pids.has(pid), `a kill for a pid this test didn't start: ${pid}`);
+      killed.push(pid);
+      try { process.kill(pid, sig); } catch {}
+    },
     cmd: [process.execPath, FAKE],
     log: (l) => logs.push(l),
     spawn: (cmd, args, opts) => { const c = spawn(cmd, args, { ...opts, env: { ...process.env, ...env } }); pids.add(c.pid); return c; },
@@ -40,7 +47,7 @@ function setup(env = {}) {
       try { process.kill(-pid, sig); } catch {}
     },
   })({});
-  return { p, pids, signals, logs };
+  return { p, pids, signals, logs, killed, allowed };
 }
 const until = async (f, what, ms = 10000) => { for (let t = 0; t < ms / 20; t++) { if (f()) return; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`not within ${ms} ms: ${what}`); };
 
@@ -121,4 +128,62 @@ test("the child's output in the log is bounded, then one line that the rest was 
   const text = logs.join("\n");
   assert.ok(text.length < LOG_BYTES + 4096, String(text.length));
   assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
+});
+
+test("a close line read while a reply waits for credit is the child's close, not 'exited'", async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const plain = s.send;
+  s.send = async (b) => { await gate; return plain(b); };
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ burst: 1, then_bye: 1 }));
+  await new Promise((r) => setTimeout(r, 300)); // (the child has written both lines and exited)
+  release();
+  await ran;
+  assert.deepEqual(s.closes, [["done"]]);
+  assert.deepEqual(s.sent, [{ n: 0 }]);
+});
+
+test("fd 3 is read at the stream's pace: one send in flight, never ahead of credit", async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  let inflight = 0, most = 0;
+  const plain = s.send;
+  s.send = async (b) => { inflight++; most = Math.max(most, inflight); await new Promise((r) => setTimeout(r, 5)); inflight--; return plain(b); };
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ burst: 200 }));
+  await until(() => s.sent.length === 200, "200 messages");
+  assert.equal(most, 1);
+  assert.deepEqual(s.sent.map((m) => m.n), Array.from({ length: 200 }, (_, k) => k));
+  s.push(JSON.stringify({ bye: 1 }));
+  await ran;
+});
+
+test("a line from the child over the frame bound is never forwarded: the stream closes in words", async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ big: FRAME + 10 }));
+  await ran;
+  assert.deepEqual(s.sent, []);
+  assert.equal(s.closes[0][0], "error");
+  assert.match(s.closes[0][1], /over the frame bound/);
+});
+
+test("after a child exits on its own, what it left in its group is killed by exact pid (never a group signal after the reap)", async () => {
+  const t = setup();
+  const s = fakeStream();
+  const ran = t.p.run(s, {});
+  s.push(JSON.stringify({ spawn: 1 }));
+  await until(() => s.sent.length === 1, "the grandchild's pid");
+  const grandchild = s.sent[0].child;
+  t.allowed.add(grandchild);
+  s.push(JSON.stringify({ die: 0 }));
+  await ran;
+  assert.deepEqual(s.closes, [["error", "the kernel exited (0)"]]);
+  assert.deepEqual(t.signals, [], "no group signal after the reap");
+  assert.deepEqual(t.killed, [grandchild]);
+  await until(() => { try { process.kill(grandchild, 0); return false; } catch { return true; } }, "the grandchild gone");
 });

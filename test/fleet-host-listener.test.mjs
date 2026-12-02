@@ -227,7 +227,7 @@ test("freshness: a handshake re-reads first and is refused when the heads aren't
   assert.deepEqual(await closedB, { closed: 4001 }, "stale: closed");
 });
 
-test("a browser whose record is revoked in the turn before publication is not published: its live rule is checked again after the session's reads resume", async (t) => {
+test("a browser whose record is revoked in the await gap before publication is not published: its live rule is checked again after the last await, synchronously with publication", async (t) => {
   const s = await setup(t);
   await s.L.close();
   const revokedAgents = new Set();
@@ -235,14 +235,16 @@ test("a browser whose record is revoked in the turn before publication is not pu
   const before = s.sessions.length;
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
     chain: () => s.chain, store: s.store,
-    // (the first check passes and schedules a revocation for the next turn: after message 2, before publication)
-    live: (r) => { if (calls++ === 0) setImmediate(() => revokedAgents.add(r.agent)); if (revokedAgents.has(r.agent)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
+    // (the accept's own checks pass (its first, and its commit-time one) and the commit-time one schedules a revocation
+    //  as a microtask: it lands while the accept's awaits resume, after every check of the accept and before
+    //  publication, so only the listener's final synchronous check sees it)
+    live: (r) => { if (calls++ === 1) queueMicrotask(() => revokedAgents.add(r.agent)); if (revokedAgents.has(r.agent)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
     peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000 });
   t.after(() => L.close());
   s.port = L.addresses()[0].port;
   await browserOpen(s, s.session()).catch(() => {});
   await new Promise((r) => setTimeout(r, 150));
-  assert.ok(calls >= 2, "checked again");
+  assert.equal(calls, 3, "checked once more after the accept's two checks");
   assert.equal(s.sessions.length, before, "nothing published");
 });
 
@@ -259,8 +261,9 @@ test("the user mode's listener (startHostListener): a browser is admitted only f
     sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
   const hub = { handlers: new Set(), sessions: new Set() };
   const events = [];
-  assert.equal(await startHostListener(x, { s: dir, agents, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: [] }), null, "listen []: none");
-  const L = await startHostListener(x, { s: dir, agents, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  const stop = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) }); // (the grant reader: its cycle, current)
+  assert.equal(await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: [] }), null, "listen []: none");
+  const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: ["127.0.0.1:0"], ephemeral: true });
   t.after(() => L.close());
   s.port = L.addresses()[0].port;
   agents.set(s.agent, { active: true });
@@ -315,4 +318,124 @@ test("the session as the frame layer sees it: the verified signer (device, bindi
   assert.deepEqual(await closed, { closed: 4001 });
   await hs.whenClosed;
   assert.deepEqual(calls, [1, 2], "every close callback, once");
+});
+
+/** A promise and its resolve, for holding an awaited step open. */
+const held = () => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; };
+/** Resolves once the listener has logged an event matching pred. */
+const logged = (events, pred) => new Promise((resolve) => { const t = setInterval(() => { if (events.some(pred)) { clearInterval(t); resolve(); } }, 5); });
+
+test("SEC B at b0faba2 (1): a socket that closes while an awaited step is pending (the freshness re-read on the browser path, the peer's live check on the peer path) is never published: no onSession, no live session", async (t) => {
+  const s = await setup(t);
+  await s.L.close();
+  let fresh = held(), entered = held(), peerHold = null, peerEntered = held();
+  const freshness = { admit: () => { entered.resolve(); return fresh.p; }, refresh: async () => true, fresh: () => true };
+  const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
+    chain: () => s.chain, store: s.store, live: () => {}, onSession: (x) => s.sessions.push(x), log: (e) => s.events.push(e), freshness, intervalMs: 3_600_000,
+    peerLive: () => { if (!peerHold) return; peerEntered.resolve(); return peerHold.p; } });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  // the browser: message 1 sent, the re-read held, the client gone and its close seen by the listener, then the re-read answers fresh
+  const sess = s.session();
+  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n: 0 };
+  const o = await open(s.port, `${BROWSER_PATH}?${query(s, sess)}`, { origin: ORIGIN });
+  o.ws.send(initiator({ s: sess.app, rs: s.me.encKey.raw, prologue: prologueBytes(p), suite: "chachapoly" }).writeMessage1(sess.record));
+  await entered.p;
+  o.ws.terminate();
+  await logged(s.events, (e) => e.ended === "browser");
+  fresh.resolve(true);
+  await logged(s.events, (e) => e.refused === "browser" && e.why === "closed");
+  assert.equal(s.sessions.length, 0, "the closed browser candidate never reaches onSession");
+  assert.equal(L.sessions().length, 0);
+  // the peer: the re-read answers at once; its certificate's live check is held while the client goes
+  fresh = { p: Promise.resolve(true) };
+  peerHold = held();
+  const q = await open(s.port, PEER_PATH);
+  q.ws.send(initiator({ s: s.other.encKey, rs: s.me.encKey.raw, prologue: peerPrologue({ fleet: s.fleet, aud: AUD, to: s.me.host }) }).writeMessage1(enc(canonText({ cert: b64(s.other.bytes), at_ms: Date.now() }))));
+  await peerEntered.p;
+  q.ws.terminate();
+  await logged(s.events, (e) => e.ended === "peer");
+  peerHold.resolve();
+  await logged(s.events, (e) => e.refused === "peer" && e.why === "closed");
+  assert.equal(s.sessions.length, 0, "the closed peer candidate never reaches onSession");
+  // (and an open one still is admitted: the same steps, nobody leaving)
+  peerHold = null;
+  const ok = await browserOpen(s, s.session());
+  assert.ok(ok.ws);
+  assert.equal(s.sessions.length, 1);
+  ok.ws.close();
+});
+
+test("SEC B at b0faba2 (2): the per-handshake grant reread is the grant reader's own cycle, nudged and awaited: a browser right revoked at the service but still in the local grant is refused at the next handshake; a reread that fails, stops or can't finish refuses (fail closed)", async (t) => {
+  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const { GrantPoller } = await import("../lib/fleet/host/grant-intake.mjs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-reread-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const agents = new UserAgents(join(dir, "run"));
+  agents.set(s.agent, { active: true });
+  // (the service's grant and the host's local copy: an intake cycle copies the one into the other)
+  let remote = ["browser"], local = ["browser"], cycles = 0, cycle = async () => { cycles++; local = [...remote]; return { status: "applied", gen: 3 }; };
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, agents: [{ agent: s.agent, broker: local }] } })), highwater: { gen: 3 } } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  // (the real poller, its background poll an hour away: only the reread can bring the revocation in)
+  const poller = new GrantPoller({ cycle: () => cycle(), stop() {} }, { pollMs: 3_600_000 });
+  poller.start({ first: 3_600_000 });
+  const stop = Object.assign(async () => { await poller.stop(); }, { nudge: () => poller.nudge(), reread: () => poller.reread() });
+  t.after(() => stop());
+  const hub = { handlers: new Set(), sessions: new Set() };
+  const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true, rereadMs: 300 });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  const a = await browserOpen(s, s.session());
+  assert.ok(a.ws, "the right, current: admitted");
+  assert.equal(cycles, 1, "the handshake ran one grant cycle");
+  a.ws.close();
+  remote = []; // (revoked at the service; the local grant still carries the right)
+  assert.deepEqual(local, ["browser"]);
+  assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "revoked remotely, still cached: the reread brings it in, refused");
+  assert.equal(cycles, 2);
+  assert.deepEqual(local, []);
+  // fail closed: the right back at the service and brought in (admitted, the last good read just now), then a cycle
+  // that can't complete: refused however recent that read, the local grant still carrying the right
+  remote = ["browser"];
+  const back = await browserOpen(s, s.session());
+  assert.ok(back.ws, "the right restored: admitted");
+  back.ws.close();
+  assert.deepEqual(local, ["browser"]);
+  const hung = held();
+  for (const [what, c] of [
+    ["a transport failure", async () => ({ status: "transport", cls: "status_503" })],
+    ["a refusal", async () => ({ status: "refused", why: "service" })],
+    ["a fault", async () => ({ status: "fault", why: "grant_fork" })],
+    ["a cycle that throws (the poller's transport)", async () => { throw new Error("boom"); }],
+    ["a cycle that never ends (past rereadMs)", () => hung.p],
+  ]) {
+    cycle = c;
+    assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, what);
+  }
+  hung.resolve({ status: "current" }); // (the hung cycle let go, so the poller's stop can settle)
+  assert.equal(hub.sessions.size, 0, "no session from any of them");
+});
+
+test("SEC B at b0faba2 (2): no grant reader at all (stop null) refuses every handshake; a stopped reader's reread resolves stopped, which isn't fresh", async (t) => {
+  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const { GrantPoller } = await import("../lib/fleet/host/grant-intake.mjs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-noreader-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const agents = new UserAgents(join(dir, "run"));
+  agents.set(s.agent, { active: true });
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, agents: [{ agent: s.agent, broker: ["browser"] }] } })), highwater: { gen: 3 } } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  const L = await startHostListener(x, { s: dir, agents, stop: null, hub: { handlers: new Set(), sessions: new Set() }, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  assert.deepEqual(await browserOpen(s, s.session()), { closed: 1008 }, "no grant reader: refused");
+  const poller = new GrantPoller({ cycle: async () => ({ status: "current" }), stop() {} }, { pollMs: 3_600_000 });
+  poller.start({ first: 3_600_000 });
+  await poller.stop();
+  assert.deepEqual(await poller.reread(), { status: "stopped" }, "a stopped reader's reread");
 });

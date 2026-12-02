@@ -390,6 +390,8 @@ test("an adapter or command that REJECTS after the abort or the deadline: the pa
   // Each rejects with a plain error (no aborted flag), as a real adapter or runArgv does: on the signal, or after the
   // pass's deadline has passed while it ran (the clock moved past it, then the rejection).
   const onAbort = (sig) => new Promise((_, rej) => sig.addEventListener("abort", () => rej(new Error("killed")), { once: true }));
+  // (a budget far past any real run and inside the 1e7 ms skew: the deadline passes only where the row puts it)
+  const BUDGET = 1_000_000;
   const realNow = Date.now;
   let skew = 0;
   Date.now = () => realNow() + skew;
@@ -409,7 +411,7 @@ test("an adapter or command that REJECTS after the abort or the deadline: the pa
         const dp = mk({ store: t.h, launcher: LAUNCH, mount: "/", fsx: t.fsx, root: t.root, rootUid: 0, ...seams,
           removeNetwork: async () => { effects.push("network"); }, daemonReload: async () => { effects.push("daemon-reload"); }, inPool: () => false });
         skew = 0;
-        const r = await dp.pass(t.A, 10000, ac.signal).then((x) => x, (e) => ({ threw: e.message, aborted: e.aborted }));
+        const r = await dp.pass(t.A, BUDGET, ac.signal).then((x) => x, (e) => ({ threw: e.message, aborted: e.aborted }));
         assert.equal(r.aborted, true, `${seam}, ${how}: ${JSON.stringify(r)}`);
         const done = t.h.deprovision.record(t.A).steps_done;
         if (seam === "run") {

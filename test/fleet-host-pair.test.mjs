@@ -1096,3 +1096,34 @@ test("d3r10: the wait between polls leaves no abort listener behind (the command
   ac.abort();
   await waiting; // (the abort ends the wait at once)
 });
+
+// ---- d3r11: the Codex hold at 62a9676
+
+test("d3r11: the production transport gives a non-200 answer as its status whatever its body (an empty or plain-text 503 is a fault, so the poll stops: no retry); only a 200 that isn't JSON is a bad reply", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const answer = (status, text) => async () => new Response(text, { status });
+  assert.deepEqual(await boundedPost(answer(503, "Service Unavailable"), "https://x.invalid/a", "{}", {}), { status: 503, json: null });
+  assert.deepEqual(await boundedPost(answer(503, ""), "https://x.invalid/a", "{}", {}), { status: 503, json: null });
+  assert.deepEqual(await boundedPost(answer(429, '{"error":"rate"}'), "https://x.invalid/a", "{}", {}), { status: 429, json: { error: "rate" } });
+  assert.deepEqual(await boundedPost(answer(200, "not json"), "https://x.invalid/a", "{}", {}), { cls: "bad_reply" });
+  // (and the poll, given that answer, stops after one poll with the attempt kept)
+  const h = setup();
+  const result = h.svc.result;
+  let polls = 0;
+  h.svc.result = async (...a) => { polls += 1; return polls === 1 ? { status: 503, json: null } : result(...a); };
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(polls, 1);
+  assert.ok(h.intent());
+});
+
+test("d3r11: reset-identity removes a durable write's leftover temporary of the intent (.pairing.json.<pid>.tmp), which first boot doesn't bring back", async () => {
+  const h = setup();
+  mkdirSync(h.p.identity, { recursive: true, mode: 0o700 });
+  fs.chmodSync(h.p.identity, 0o700);
+  writeFileSync(join(h.p.identity, PAIRING), "{}", { mode: 0o600 });
+  writeFileSync(join(h.p.identity, `.${PAIRING}.4242.tmp`), "{}", { mode: 0o600 });
+  const sys = { stopAll: async () => ({ proven: true }), stopBroker: async () => ({ proven: true }) }; // (no real stop)
+  assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
+  firstBoot(h.p, { machineId: machine, brokerUid: UID });
+  assert.deepEqual(fs.readdirSync(h.p.identity).filter((n) => n.includes(PAIRING)), []);
+});

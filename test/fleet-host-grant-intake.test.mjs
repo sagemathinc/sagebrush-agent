@@ -85,6 +85,7 @@ async function setup(o = {}) {
     applied: () => ({ gen: ex.gen, hash: ex.hash }),
     listedSince: (agent) => ex.listed.get(agent) ?? null,
     submit: async (op) => {
+      if (o.submitHold) await o.submitHold();
       log.push("submit");
       const b = JSON.parse(new TextDecoder().decode(op.bytes)).body;
       ex.submits.push(b.gen);
@@ -95,7 +96,7 @@ async function setup(o = {}) {
       return { status: "applied", gen: b.gen };
     },
     stream, files, hint, timers,
-    ...(o.checkPair ? { checkPair: o.checkPair } : {}),
+    ...(o.checkPair ? { checkPair: o.checkPair } : {}), ...(o.superseded ? { superseded: o.superseded } : {}),
     barrier: async (name, info) => { log.push(name); if (o.barrier) await o.barrier(name, info); },
   });
   return { root, stream, w, ex, intake, files, hint, log, adapters };
@@ -1005,4 +1006,97 @@ test("hold 3 (dfa82fa): a cold catch-up to gen 2, stopped (or stopped and starte
     assert.deepEqual([s.files.list(), s.ex.submits], [[], []], `restart ${restart}: nothing written or submitted`);
     assert.ok(!(await events(s)).some((b) => b.op === "grant.intake" || b.op === "pair.store"), `restart ${restart}: no record`);
   }
+});
+
+// ---- the Codex hold at 84802ce
+
+test("hold 1 (84802ce): a catch-up to gen 3 stopped (or stopped and started) while gen 1's submit is pending: when it settles the old cycle ends stopped, reads [newest, 1], the hint not moved, no gen 2 read", async () => {
+  for (const restart of [false, true]) {
+    const w = world();
+    for (let g = 1; g <= 3; g++) w.add(g, [A()]);
+    let release, pending = false;
+    const gate = new Promise((r) => { release = r; });
+    const s = await setup({ world: w, submitHold: async () => { pending = true; await gate; } });
+    const cycling = s.intake.cycle();
+    for (let i = 0; i < 200 && !pending; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(pending, "gen 1's submit pending");
+    s.intake.stop();
+    if (restart) s.intake.start();
+    release();
+    const r = await cycling;
+    assert.equal(r.status, "stopped", `restart ${restart}`);
+    assert.deepEqual(w.reads, [null, 1], `restart ${restart}: no gen 2 read`);
+    assert.equal(s.hint.read().gen, 0, `restart ${restart}: the hint not moved`);
+  }
+});
+
+test("hold 2 (84802ce): gen 1 interrupted after acceptance, expired and superseded by gen 2 (applied), then a restart with a gen-1 pair and no pair.store record: recovery reconciles gen 1 as unknown_effect with no hash, appliedGrantHash(1) is null, the pair isn't kept and pairOf is null", async () => {
+  const x = A();
+  const entry = { agent: x, tags: [], config: { x: 1 } };
+  const g1 = env({ gen: 1, agents: [entry] }), g2 = env({ gen: 2, agents: [entry] });
+  let expired1 = false;
+  const verify = (bytes) => {
+    const b = JSON.parse(new TextDecoder().decode(bytes)).body;
+    if (expired1 && b.gen === 1) throw new FleetError("grant_expired", "expired");
+    return { body: b, hash: hashOf(bytes), digest: hashOf(bytes) };
+  };
+  const bodyOf = (bytes) => JSON.parse(new TextDecoder().decode(bytes)).body;
+  const none = { read: async () => ({ refused: "no_grant" }) };
+  const s = await setup({ world: none });
+  const stateDir = join(s.root, "state"), fenceDir = join(s.root, "fence");
+  fs.mkdirSync(fenceDir);
+  const executor = async (stream, barrier) => {
+    const store = await HostStore.open(stateDir);
+    const ad = auditAdapters(stream, { grantHashAt: (g) => store.grants.hashAt(g) });
+    const fx = executorFx({ appendIntent: ad.appendIntent, audit: ad.audit, openIntents: ad.openIntents });
+    return { store, sup: new Supervisor({ store, fx, verify, bodyOf, fenceDir, ...(barrier ? { barrier } : {}) }) };
+  };
+  // gen 1: accepted, then the crash
+  const e1 = await executor(s.stream, async (n) => { if (n === "after_highwater_persist") throw new Error("crash"); });
+  await assert.rejects(e1.sup.submit({ kind: "grant", bytes: g1 }));
+  e1.store.close(); await s.stream.close();
+  // gen 1 expired; gen 2 supersedes it and applies
+  expired1 = true;
+  const s2 = await setup({ root: s.root, world: none });
+  const e2 = await executor(s2.stream);
+  assert.equal((await e2.sup.submit({ kind: "grant", bytes: g2 })).status, "applied");
+  e2.store.close(); await s2.stream.close();
+  // the restart: recovery, then the intake's pair recovery with a gen-1 pair on disk and no record
+  const s3 = await setup({ root: s.root, world: none });
+  const e3 = await executor(s3.stream);
+  try {
+    await e3.sup.recover();
+    await s3.stream.drain();
+    const phases = (await events(s3)).filter((b) => b.op === "grant.apply" && b.gen === 1).map((b) => b.phase);
+    assert.ok(!phases.includes("reconciled_succeeded"), JSON.stringify(phases));
+    assert.equal(s3.stream.appliedGrantHash(1), null);
+    const pair = { transfer: env({ agent: x, gen: 1, grant: hashOf(g1), to_host: HOST, to_host_key: FP, nonce: newId() }), receipt: env({ agent: x, gen: 1 }) };
+    s3.files.ensure(); s3.files.stage(x, PairFiles.textOf(pair)); s3.files.syncDir();
+    const store = e3.store;
+    const intake = new GrantIntake({
+      read: none.read, host: { id: HOST, fingerprint: FP }, verify,
+      verifyPair: async (p) => ({ transfer: bodyOf(p.transfer), receipt: bodyOf(p.receipt), transferHash: hashOf(p.transfer) }),
+      applied: () => { const h = store.grants.highwater; return { gen: h.gen, hash: store.grants.hashAt(h.gen), applying: store.grants.pending().phase === "applying" }; },
+      listedSince: (a) => store.grants.record(a)?.listed_since ?? null, superseded: (g) => store.grants.superseded(g),
+      submit: async () => ({ status: "refused" }), stream: s3.stream, files: s3.files, hint: s3.hint,
+    });
+    assert.equal(store.grants.record(x).listed_since, 1, "listed since gen 1");
+    assert.deepEqual(await intake.recover(), [], "not kept");
+    assert.equal(await intake.pairOf(x), null);
+    assert.equal(store.grants.superseded?.(1), true, "gen 1's superseded marker");
+    assert.equal(store.grants.superseded(2), false);
+  } finally { e3.store.close(); }
+});
+
+test("hold 2 (84802ce), its sibling on the intake's own path: a pair stored and recorded for gen 1, whose grant the executor then marks superseded before it applied: pairOf is null, health says why", async () => {
+  const w = world();
+  const x = A();
+  w.add(1, [x], [x]);
+  const superseded = new Set();
+  const s = await setup({ world: w, superseded: (g) => superseded.has(g) });
+  await s.intake.cycle();
+  assert.ok(await s.intake.pairOf(x));
+  superseded.add(1);
+  assert.equal(await s.intake.pairOf(x), null);
+  assert.equal(s.intake.health().pairs[x], "gen 1 was superseded before it applied");
 });

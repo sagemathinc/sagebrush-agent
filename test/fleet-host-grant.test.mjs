@@ -481,3 +481,25 @@ test("pending proofs: durable, host-level; finish refuses while any is pending; 
   assert.deepEqual(again.pendingProofs(), []);
   await again.close();
 });
+
+test("supersede marker: superseding a held applying(1) writes superseded/1 (its hash) before 2 is accepted, so superseded(1); an ordinary begin marks nothing; a marker a crash left for the gen still pending doesn't count, and is removed when that gen finishes", async () => {
+  const root = fresh();
+  const s = await GrantState.open(root);
+  const dir = join(root, "grant"), H = (n) => sha256b64(Buffer.from(`signed ${n}`));
+  const g1 = g(1), g2 = g(2), g3 = g(3), g4 = g(4);
+  await s.begin(1, g1.bytes, g1.digest, ["map"], okIntent(), { ...E, hash: H(1) });
+  await s.begin(2, g2.bytes, g2.digest, ["map"], okIntent(), { supersede: true, ...E, hash: H(2) });
+  assert.equal(readFileSync(join(dir, "superseded", "1"), "utf8"), H(1));
+  assert.deepEqual([s.superseded(1), s.superseded(2)], [true, false]);
+  s.done(0); s.finish({ narrowed: false, restarted: [] });
+  await s.begin(3, g3.bytes, g3.digest, ["map"], okIntent(), { ...E, hash: H(3) });
+  assert.equal(s.superseded(2), false, "applied, then an ordinary begin");
+  // (as a crash between the marker and the acceptance of 4 leaves it)
+  writeFileSync(join(dir, "superseded", "3"), H(3));
+  assert.equal(s.superseded(3), false, "3 is still the accepted generation");
+  s.done(0); s.finish({ narrowed: false, restarted: [] });
+  assert.equal(existsSync(join(dir, "superseded", "3")), false, "3 finished: its stale marker removed");
+  await s.begin(4, g4.bytes, g4.digest, ["map"], okIntent(), { ...E, hash: H(4) });
+  assert.equal(s.superseded(3), false);
+  await s.close();
+});

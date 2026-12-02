@@ -146,8 +146,8 @@ test("the generator: every build recipe (scripts/*-build.sh) and every script it
   assert.deepEqual(buildRecipeGaps(EXPLICIT, [["scripts/new-build.sh", "true\n"]]), ["scripts/new-build.sh (a build recipe)"]);
 });
 
-test("the generator: each of the twelve declarations matches exactly one flagged line of this tree", () => {
-  assert.equal(DECLARED.length, 12);
+test("the generator: each of the thirteen declarations matches exactly one flagged line of this tree", () => {
+  assert.equal(DECLARED.length, 13);
   for (const d of DECLARED) {
     const lines = fs.readFileSync(join(REPO, d.file), "utf8").split("\n").map((l) => l.trim());
     assert.equal(lines.filter((l) => l === d.line).length, 1, `${d.file}: ${d.line}`);

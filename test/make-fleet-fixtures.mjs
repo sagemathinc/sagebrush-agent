@@ -729,6 +729,8 @@ export async function build() {
       { name: "lives exactly 10 minutes", bytes: rk(N, nId, rkBody({ not_after_ms: NOW - 1000 + 10 * 60_000 })), key: k33, expect: "ok" },
       { name: "lives past 10 minutes", bytes: rk(N, nId, rkBody({ not_after_ms: NOW - 1000 + 10 * 60_000 + 1 })), key: k33, expect: "bad_form" },
       { name: "expired", bytes: rk(N, nId, rkBody({ at_ms: NOW - 6 * 60_000, not_after_ms: NOW })), key: k33, expect: "grant_expired" },
+      { name: "at_ms exactly 5 minutes ahead", bytes: rk(N, nId, rkBody({ at_ms: NOW + 5 * 60_000, not_after_ms: NOW + 10 * 60_000 })), key: k33, expect: "ok" },
+      { name: "at_ms more than 5 minutes ahead", bytes: rk(N, nId, rkBody({ at_ms: NOW + 5 * 60_000 + 1, not_after_ms: NOW + 10 * 60_000 })), key: k33, expect: "grant_expired" },
       { name: "a chain_seq past the head", bytes: rk(N, nId, rkBody({ chain_seq: repoHeadSeq + 1 })), key: k33, expect: "device_unknown" },
       { name: "signed by the host", bytes: rawSeal("sb.repo-key.v1", RHS, rkBody(), H), key: k33, expect: "bad_signature" },
       { name: "signed with a service key", bytes: rawSeal("sb.repo-key.v1", { kind: "service", id: s1Id, alg: "ed25519", key: S1.key }, rkBody(), S1), key: k33, expect: "bad_signature" },
@@ -746,6 +748,8 @@ export async function build() {
       { name: "signed by a device", bytes: rawSeal("sb.repo-offer.v1", signer(N, nId), roBody(), N), key: k39, expect: "bad_signature" },
       { name: "lives past 10 minutes", bytes: ro(roBody({ not_after_ms: NOW - 1000 + 10 * 60_000 + 1 })), key: k39, expect: "bad_form" },
       { name: "expired", bytes: ro(roBody({ at_ms: NOW - 6 * 60_000, not_after_ms: NOW })), key: k39, expect: "grant_expired" },
+      { name: "at_ms exactly 5 minutes ahead", bytes: ro(roBody({ at_ms: NOW + 5 * 60_000, not_after_ms: NOW + 10 * 60_000 })), key: k39, expect: "ok", bound: false },
+      { name: "at_ms more than 5 minutes ahead", bytes: ro(roBody({ at_ms: NOW + 5 * 60_000 + 1, not_after_ms: NOW + 10 * 60_000 })), key: k39, expect: "grant_expired" },
     ],
   };
   // (the lookups: on the repo chain, on its first two entries, and on the honest chain, which names no repo)

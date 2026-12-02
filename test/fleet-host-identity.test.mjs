@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, lstatSync as lstatReal, renameSync as renameReal, rmdirSync as rmdirReal, statSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import realFsAll from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
@@ -583,4 +584,17 @@ test("a crash at each step after the record: the next start is RESETTING and com
     firstBoot(h.p, { machineId: machineA, brokerUid: UID });
     assert.notDeepEqual((await classify(h.p, opts())).keys.sign.raw, h.keys.sign.raw, at);
   }
+});
+
+test("d3r7: a directory made whole: under umask 0200, a crash right after the keys directory's mkdir (before its mode): the next first boot completes, the directory exactly 0700", async () => {
+  const root = tmp(), p = hostPaths(root);
+  mkdirSync(join(root, "var/lib/sagebrush-broker"), { recursive: true, mode: 0o755 });
+  let n = 0;
+  const fsx = { ...realFsAll, mkdirSync: (q, ...r) => { const out = realFsAll.mkdirSync(q, ...r); if (String(q).endsWith("keys") || String(q).endsWith(".keys.tmp")) { if (++n === 1) throw Object.assign(new Error("crash"), { code: "crash" }); } return out; } };
+  const old = process.umask(0o200);
+  try { assert.throws(() => firstBoot(p, { machineId: machineA, brokerUid: UID, fsx }), (e) => e.code === "crash"); } finally { process.umask(old); }
+  assert.equal((await classify(p, opts(root))).state, "NO_KEYS");
+  firstBoot(p, { machineId: machineA, brokerUid: UID });
+  assert.equal(statSync(p.keys).mode & 0o777, 0o700);
+  assert.equal((await classify(p, opts(root))).state, "FRESH");
 });

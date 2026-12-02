@@ -659,3 +659,64 @@ test("finding 2: a restart after the pair.store records are durable but before t
   const open = s2.stream.recoveredIntents().filter((r) => r.op === "grant.intake");
   assert.deepEqual(open.map((r) => [r.gen, r.seq]), [[1, intent.seq]], "still open after the restart");
 });
+
+// ---- the Codex hold at b30df53
+
+test("the poller: a nudge before start() runs no cycle (the pair recovery comes first); start() then runs one at once, and after it the periodic timer stays armed", async () => {
+  const sets = [];
+  const timers = { set: (ms, fn) => { sets.push({ ms, fn }); return sets.length; }, clear: () => {} };
+  let release, cycles = 0;
+  const intake = { cycle: () => { cycles += 1; return new Promise((r) => { release = () => r({ status: "current" }); }); }, stop: () => {} };
+  const p = new GrantPoller(intake, { timers });
+  p.nudge();
+  assert.equal(sets.length, 0, "nothing armed before start");
+  assert.equal(cycles, 0);
+  p.start({ first: POLL_MS });
+  assert.equal(sets.at(-1).ms, 0, "the early nudge makes the first cycle immediate");
+  sets.shift().fn();
+  assert.equal(cycles, 1);
+  release(); await new Promise((r) => setImmediate(r));
+  assert.equal(sets.length, 1, "the periodic timer is armed");
+  assert.equal(sets[0].ms, POLL_MS);
+  sets.shift().fn();
+  assert.equal(cycles, 2, "and it reads again");
+});
+
+test("the poller: stopped and started again while a cycle is in flight, the new life's cycle waits for it, then runs; the timer stays armed", async () => {
+  const sets = [];
+  const timers = { set: (ms, fn) => { sets.push({ ms, fn }); return sets.length; }, clear: () => {} };
+  let release, cycles = 0;
+  const intake = { cycle: () => { cycles += 1; return new Promise((r) => { release = () => r({ status: "current" }); }); }, stop: () => {} };
+  const p = new GrantPoller(intake, { timers });
+  p.start();
+  sets.shift().fn();
+  const first = release;
+  p.stop();
+  p.start();
+  sets.shift().fn();
+  assert.equal(cycles, 1, "no second cycle while the first is in flight");
+  first(); await new Promise((r) => setImmediate(r));
+  assert.equal(sets.length, 1);
+  assert.equal(sets[0].ms, 0, "the new life's cycle right after");
+  sets.shift().fn();
+  assert.equal(cycles, 2);
+  release(); await new Promise((r) => setImmediate(r));
+  assert.equal(sets.at(-1).ms, POLL_MS, "then the periodic timer");
+});
+
+test("health: a transport timeout clears at the next read that answers; a rate limit and an unavailable service show as transport (health only), and clear the same way", async () => {
+  const w = world();
+  w.add(1, [A()]);
+  const s = await setup({ world: w });
+  assert.equal((await s.intake.cycle()).status, "applied");
+  for (const fail of [{ transport: "timeout" }, { refused: "rate", retryAfterMs: 5000 }, { refused: "unavailable" }]) {
+    w.fail.set("newest", fail);
+    assert.equal((await s.intake.cycle()).status, "transport");
+    const f = s.intake.health().faults.transport;
+    assert.ok(f, `health names it: ${JSON.stringify(fail)}`);
+    assert.equal(f.reason, fail.transport ?? fail.refused);
+    w.fail.delete("newest");
+    assert.equal((await s.intake.cycle()).status, "current");
+    assert.equal(s.intake.health().faults.transport, undefined, "cleared after the read answers");
+  }
+});

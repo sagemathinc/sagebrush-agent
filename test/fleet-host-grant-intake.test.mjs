@@ -78,6 +78,7 @@ async function setup(o = {}) {
     verifyPair: async (pair) => {
       const t = JSON.parse(new TextDecoder().decode(pair.transfer)).body, r = JSON.parse(new TextDecoder().decode(pair.receipt)).body;
       if (t.bad || r.bad) throw new FleetError("bad_signature", "fake pair");
+      if (o.verifyHold) await o.verifyHold();
       if (o.revoked?.has(t.agent)) throw new FleetError("device_removed", "its signer was removed since");
       return { transfer: t, receipt: r, transferHash: hashOf(pair.transfer) };
     },
@@ -917,4 +918,91 @@ test("hold 4, its siblings: a gateway's empty 502 or 504 is unavailable too; a s
   w.fail.delete("newest");
   assert.equal((await s.intake.cycle()).status, "current");
   assert.deepEqual(s.intake.health().faults, {}, "current: the service refusal cleared");
+});
+
+// ---- the Codex hold at dfa82fa
+
+test("hold 1 (dfa82fa): interrupted right after gen 1 is accepted, then a restart after the grant expired: recovery answers not_started, the grant stays applying, its open intent is closed unknown_effect (never reconciled_succeeded), and appliedGrantHash(1) is null", async () => {
+  const x = A();
+  const grant = env({ gen: 1, agents: [{ agent: x, tags: [], config: { x: 1 } }] });
+  let expired = false;
+  const verify = (bytes) => {
+    if (expired) throw new FleetError("grant_expired", "expired");
+    const b = JSON.parse(new TextDecoder().decode(bytes)).body; return { body: b, hash: hashOf(bytes), digest: hashOf(bytes) };
+  };
+  const bodyOf = (bytes) => JSON.parse(new TextDecoder().decode(bytes)).body;
+  const s = await setup({ world: { read: async () => ({ refused: "no_grant" }) } });
+  const stateDir = join(s.root, "state"), fenceDir = join(s.root, "fence");
+  fs.mkdirSync(fenceDir);
+  const executor = async (stream, barrier) => {
+    const store = await HostStore.open(stateDir);
+    const ad = auditAdapters(stream, { grantHashAt: (g) => store.grants.hashAt(g) });
+    const fx = executorFx({ appendIntent: ad.appendIntent, audit: ad.audit, openIntents: ad.openIntents });
+    return { store, sup: new Supervisor({ store, fx, verify, bodyOf, fenceDir, ...(barrier ? { barrier } : {}) }) };
+  };
+  const e1 = await executor(s.stream, async (n) => { if (n === "after_highwater_persist") throw new Error("crash"); });
+  await assert.rejects(e1.sup.submit({ kind: "grant", bytes: grant }));
+  assert.equal(e1.store.grants.pending().phase, "applying");
+  e1.store.close();
+  await s.stream.close();
+  expired = true;
+  const s2 = await setup({ root: s.root, world: { read: async () => ({ refused: "no_grant" }) } });
+  const e2 = await executor(s2.stream);
+  try {
+    const r = await e2.sup.recover();
+    assert.deepEqual([r.status, e2.store.grants.pending().phase], ["not_started", "applying"]);
+    await s2.stream.drain();
+    const phases = (await events(s2)).filter((b) => b.op === "grant.apply" && b.gen === 1).map((b) => b.phase);
+    assert.ok(!phases.includes("reconciled_succeeded"), JSON.stringify(phases));
+    assert.ok(phases.includes("unknown_effect"), JSON.stringify(phases));
+    assert.equal(s2.stream.appliedGrantHash(1), null);
+  } finally { e2.store.close(); }
+});
+
+test("hold 2 (dfa82fa): a durably recorded pair whose verification is in flight when an audit fsync fails with EIO: pairOf is null (the stream failed closed before the answer)", async () => {
+  const w = world();
+  const x = A();
+  w.add(1, [x], [x]);
+  let fsyncFails = false, gate = null;
+  const streamIo = {
+    open: (p, f, m) => fs.promises.open(p, f, m), write: (fh, buf) => fh.write(buf, 0, buf.length, null), close: (fh) => fh.close(),
+    fsync: async (fh) => { if (fsyncFails) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fh.datasync(); },
+  };
+  const s = await setup({ world: w, streamIo, verifyHold: () => gate?.promise });
+  assert.equal((await s.intake.cycle()).status, "applied");
+  assert.ok(await s.intake.pairOf(x), "recorded durably: the pair");
+  let release;
+  gate = { promise: new Promise((r) => { release = r; }) };
+  const asking = s.intake.pairOf(x);
+  try {
+    fsyncFails = true;
+    s.adapters.audit({ kind: "grant.apply", gen: 1, phase: "succeeded" });
+    await s.stream.drain();
+    assert.equal(s.stream.health().state, "fail_closed");
+  } finally { release(); }
+  assert.equal(await asking, null);
+  assert.equal(s.intake.health().pairs[x], "the audit stream failed closed");
+});
+
+test("hold 3 (dfa82fa): a cold catch-up to gen 2, stopped (or stopped and started) while the gen-1 read is pending: when the read returns the old cycle ends, no pair written, no record, no submit", async () => {
+  for (const restart of [false, true]) {
+    const w = world();
+    const [x, y] = [A(), A()];
+    w.add(1, [x], [x]); w.add(2, [x, y], [y]);
+    let release, pending = false;
+    const gate = new Promise((r) => { release = r; });
+    const read = w.read;
+    w.read = async (k) => { if (k === 1) { pending = true; await gate; } return read(k); };
+    const s = await setup({ world: w });
+    const cycling = s.intake.cycle();
+    for (let i = 0; i < 50 && !pending; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(pending, "the gen-1 read pending");
+    s.intake.stop();
+    if (restart) s.intake.start();
+    release();
+    const r = await cycling;
+    assert.equal(r.status, "stopped", `restart ${restart}`);
+    assert.deepEqual([s.files.list(), s.ex.submits], [[], []], `restart ${restart}: nothing written or submitted`);
+    assert.ok(!(await events(s)).some((b) => b.op === "grant.intake" || b.op === "pair.store"), `restart ${restart}: no record`);
+  }
 });

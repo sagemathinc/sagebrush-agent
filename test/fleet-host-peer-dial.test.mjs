@@ -387,7 +387,7 @@ test("nothing is published once the heads have gone stale or the socket has gone
   await atRefresh;
   heads = false;
   release();
-  await assert.rejects(pending, (e) => e instanceof PeerUnreachable);
+  await assert.rejects(pending, (e) => e instanceof PeerUnreachable && /closed the socket/.test(e.message), "refused before message 2: no handshake completes on stale heads");
   assert.equal(C.accepted.length, 0, "nothing published");
   // (inbound: a newer dial whose socket closes while its peer check waits never evicts the working session)
   let hold = null, held;

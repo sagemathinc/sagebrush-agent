@@ -175,6 +175,9 @@ test("every script a gated job's steps run (and every script those run) is an in
   for (const line of yml) {
     const head = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
     if (head) { job = JOB[head[1]] ?? null; continue; }
+    // (a step's working-directory would make its bare script names relative to it, which this row doesn't follow:
+    //  a gated job that uses one must change this row and the gate together)
+    if (job) assert.ok(!/^\s+working-directory:/.test(line), `${job}: a working-directory in a gated job (the gate's inputs need updating)`);
     if (job) for (const s of named(line)) found[job].add(s);
   }
   for (const [job, scripts] of Object.entries(found)) {
@@ -188,4 +191,33 @@ test("every script a gated job's steps run (and every script those run) is an in
     }
     for (const s of scripts) if (fs.existsSync(join(ROOT, s))) assert.equal(decide(s)[job], true, `${s} runs in ${job}, so a change to it must run ${job}`);
   }
+});
+
+test("CLI: the closure is the merge tree's: main adding an import of a script the PR changes runs the job", () => {
+  const r = repo();
+  r.put("test/tags.test.mjs", 'import "../lib/tags.mjs";\n');
+  r.put("lib/tags.mjs", "export const x = 1;\n");
+  r.put("lib/other.mjs", "export const y = 1;\n");
+  const base = r.commit();
+  r.git("checkout", "-q", "-b", "pr");
+  r.put("lib/other.mjs", "export const y = 2;\n");
+  const head = r.commit();
+  r.git("checkout", "-q", "-");
+  r.put("lib/tags.mjs", 'import "./other.mjs";\nexport const x = 1;\n');
+  const main = r.commit();
+  r.git("-c", "commit.gpgsign=false", "merge", "-q", "--no-edit", "-m", "m", "pr");
+  const merge = r.git("rev-parse", "HEAD");
+  assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head }).fleet, false, "(the head's closure alone misses it)");
+  assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head, MERGE: merge }).fleet, true);
+});
+
+test("a .gitattributes anywhere runs everything (export-ignore or a filter changes what the jobs' archives hold)", () => {
+  assert.deepEqual(decide("scripts/.gitattributes"), ALL);
+  assert.deepEqual(decide(".gitattributes"), ALL);
+});
+
+test("the lexer decodes escapes as JavaScript does: an escaped specifier still names its module", () => {
+  assert.deepEqual(loadsOf('import "./seccomp-\\u0070olicy.mjs";').specs, ["./seccomp-policy.mjs"]);
+  assert.deepEqual(loadsOf('import "./a\\x2fb.mjs";').specs, ["./a/b.mjs"]);
+  assert.deepEqual(loadsOf('import "./\\u{63}.mjs";').specs, ["./c.mjs"]);
 });

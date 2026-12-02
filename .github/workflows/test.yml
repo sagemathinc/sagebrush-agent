@@ -40,6 +40,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          MERGE: ${{ github.sha }}
         # (the runner's own Node, 20 or later: the script has no dependencies; its rows run in the test job)
         run: node scripts/ci-changes.mjs
 

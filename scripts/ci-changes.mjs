@@ -100,7 +100,19 @@ export function loadsOf(src) {
       let v = "", k = i + 1, esc = false;
       for (;; k++) {
         if (k >= src.length || src[k] === "\n") fail("an unterminated string");
-        if (src[k] === "\\") { esc = true; v += src[k + 1]; k++; continue; }
+        if (src[k] === "\\") {
+          // (an escape decoded as JavaScript does, so "seccomp-\u0070olicy.mjs" names its module)
+          esc = true;
+          const e = src[k + 1];
+          let m;
+          if (e === "u" && src[k + 2] === "{" && (m = /^\{([0-9a-fA-F]{1,6})\}/.exec(src.slice(k + 2)))) { v += String.fromCodePoint(parseInt(m[1], 16)); k += 1 + m[0].length; continue; }
+          if (e === "u" && (m = /^[0-9a-fA-F]{4}/.exec(src.slice(k + 2)))) { v += String.fromCharCode(parseInt(m[0], 16)); k += 5; continue; }
+          if (e === "x" && (m = /^[0-9a-fA-F]{2}/.exec(src.slice(k + 2)))) { v += String.fromCharCode(parseInt(m[0], 16)); k += 3; continue; }
+          if (e === "\n") { k++; continue; } // (a line continuation)
+          v += { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0" }[e] ?? e;
+          k++;
+          continue;
+        }
         if (src[k] === c) break;
         v += src[k];
       }
@@ -209,7 +221,8 @@ function input(job, p, { files, libWide }) {
 
 /** The decision for a pull request's changed paths: { backup, launcher, seccomp, fleet, python }, each a boolean. */
 export function affected(paths, { importClosure: closure }) {
-  if (paths.some((p) => p.startsWith(".github/") || ALL_PATHS.includes(p))) return every(true);
+  // (a .gitattributes anywhere can change what `git archive` puts in the jobs' trees: export-ignore, filters)
+  if (paths.some((p) => p.startsWith(".github/") || ALL_PATHS.includes(p) || /(^|\/)\.gitattributes$/.test(p))) return every(true);
   return Object.fromEntries(JOBS.map((job) => [job, paths.some((p) => input(job, p, closure[job]))]));
 }
 
@@ -256,13 +269,16 @@ export function headModules(head) {
 }
 
 /** The whole decision from the workflow's environment: every job unless a pull request's diff says otherwise. */
-export function decide({ EVENT, BASE, HEAD } = {}) {
+export function decide({ EVENT, BASE, HEAD, MERGE } = {}) {
   if (EVENT !== "pull_request") return every(true);
   if (!/^[0-9a-f]{40,64}$/.test(BASE ?? "") || !/^[0-9a-f]{40,64}$/.test(HEAD ?? "")) throw new Error("BASE and HEAD must be commit ids");
   const base = git(["merge-base", BASE, HEAD]).toString().trim();
   const { paths, special } = changedPaths(base, HEAD);
   if (special) return every(true);
-  return affected(paths, { importClosure: importClosure(headModules(HEAD)) });
+  // (the closure from the tree the jobs test: a pull_request run checks out the merge commit, MERGE; base's new
+  //  imports of a changed file count. Without MERGE, the head's)
+  const tree = /^[0-9a-f]{40,64}$/.test(MERGE ?? "") ? MERGE : HEAD;
+  return affected(paths, { importClosure: importClosure(headModules(tree)) });
 }
 
 function main() {

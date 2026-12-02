@@ -187,3 +187,18 @@ test("after a child exits on its own, what it left in its group is killed by exa
   assert.deepEqual(t.killed, [grandchild]);
   await until(() => { try { process.kill(grandchild, 0); return false; } catch { return true; } }, "the grandchild gone");
 });
+
+test("kernel_env: the child's environment is this process's with host.json's kernel_env over it (SAGEBRUSH_ENGINE=native and the addon's pin reach the engine)", async () => {
+  let seen = null;
+  const p = kernelProvider({ cmd: ["engine"], env: { SAGEBRUSH_ENGINE: "native", SAGEBRUSH_ADDON: "/opt/a.node" },
+    spawn: (cmd, args, opts) => { seen = opts; throw new Error("not started in this row"); } });
+  const closes = [];
+  await p({}).run({ id: 1, close: (r, d) => closes.push([r, d]), [Symbol.asyncIterator]: async function* () {} }, {});
+  assert.equal(seen.env.SAGEBRUSH_ENGINE, "native");
+  assert.equal(seen.env.SAGEBRUSH_ADDON, "/opt/a.node");
+  assert.equal(seen.env.PATH, process.env.PATH, "the rest inherited");
+  assert.equal(closes[0][0], "error");
+  let plain = null;
+  await kernelProvider({ cmd: ["engine"], spawn: (c, a, o) => { plain = o; throw new Error("x"); } })({}).run({ id: 2, close: () => {}, [Symbol.asyncIterator]: async function* () {} }, {});
+  assert.equal(plain.env, undefined, "no kernel_env: the environment is inherited as is");
+});

@@ -13,12 +13,13 @@ import { fileURLToPath } from "node:url";
 import { test } from "./host-linux-only.mjs";
 import { newId } from "../lib/fleet/index.mjs";
 import { BODY_MAX, Procs, TurnHost, TurnMarks, appendLine, groupCounts, readInbox, sendLocal, validInboxMessage } from "../lib/fleet/host/user-turns.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
 const until = async (f, ms = 10_000) => { const end = Date.now() + ms; while (!(await f())) { if (Date.now() > end) throw new Error("timed out"); await new Promise((r) => { setTimeout(r, 20); }); } };
 
 function setup({ env = {}, clock } = {}) {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-turns-"));
+  const s = tmpDir("sb-user-turns-");
   const procs = new Procs(join(s, "run"));
   const marks = new TurnMarks(join(s, "turns"));
   const homeOf = (a) => { const h = join(s, "agents", a, "home"); fs.mkdirSync(h, { recursive: true }); return h; };
@@ -77,7 +78,7 @@ test("a turn that hangs is stopped: Stop's interrupt, then past its wait the fen
 });
 
 test("groups an earlier host left are killed and proven empty (stopSync); a recorded pid now another process's is never killed", async () => {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-procs-"));
+  const s = tmpDir("sb-user-procs-");
   const A = newId();
   const p = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
   const procs = new Procs(join(s, "run"));
@@ -137,7 +138,7 @@ test("inbox v1's validator: exactly the host's rules, each failure named; readIn
     [{ ...ok, body: "\u0001".repeat(BODY_MAX) }, "size"]]; // (within the body's bytes, but its file over 64 KiB escaped)
   for (const [m, why] of cases) assert.equal(validInboxMessage(m), why, JSON.stringify(m)?.slice(0, 60));
   assert.equal(validInboxMessage(ok, 4), "seq differs from the file's name");
-  const s = mkdtempSync(join(tmpdir(), "sb-user-valid-"));
+  const s = tmpDir("sb-user-valid-");
   const A = newId();
   assert.throws(() => sendLocal(s, A, "x".repeat(BODY_MAX + 1)), (e) => e.code === "bad_form" && /body/.test(e.message));
   fs.mkdirSync(join(s, "inbox", A), { recursive: true });
@@ -147,7 +148,7 @@ test("inbox v1's validator: exactly the host's rules, each failure named; readIn
 });
 
 test("replies.jsonl: each line appended whole by one write on an O_APPEND descriptor; a short write is an error, never a second write", () => {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-append-"));
+  const s = tmpDir("sb-user-append-");
   const p = join(s, "r.jsonl");
   const writes = [];
   const spy = { ...fs, openSync: (path, flags, mode) => { assert.ok(flags & fs.constants.O_APPEND, "O_APPEND"); return fs.openSync(path, flags, mode); },
@@ -163,7 +164,7 @@ test("replies.jsonl: each line appended whole by one write on an O_APPEND descri
 
 test("SEC B at 139f7ef: the SIGTERM drain (userDeps' inputs stop) kills a turn still running and proves its group gone before it resolves; no turn starts after it", async () => {
   const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
-  const s = mkdtempSync(join(tmpdir(), "sb-user-drain-"));
+  const s = tmpDir("sb-user-drain-");
   const spawnFn = (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], { ...o, env: { ...process.env, FAKE_CLAUDE_MODE: "hang" } });
   const d = await userDeps(s, { spawnFn, terminated: new Promise(() => {}), out: () => {} });
   const A = newId();
@@ -188,7 +189,7 @@ test("SEC B at 139f7ef: the SIGTERM drain (userDeps' inputs stop) kills a turn s
 });
 
 test("TurnHost.drain answers the group stop's proof: every agent's groups (null), within the drain's wait; false when unproven", async () => {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-drain-"));
+  const s = tmpDir("sb-user-drain-");
   const calls = [];
   const procs = { stop: async (agent, ms) => { calls.push([agent, ms]); return false; } }; // (a fake: nothing is signalled)
   const turns = new TurnHost({ stateDir: s, procs, marks: new TurnMarks(join(s, "turns")), homeOf: (a) => join(s, "agents", a, "home"), spawnFn: () => { throw new Error("no turn may start"); } });
@@ -198,7 +199,7 @@ test("TurnHost.drain answers the group stop's proof: every agent's groups (null)
 });
 
 test("Codex at 139f7ef: a turn CLI that can't be started (no such binary) delivers nothing: the message stays queued, never marked delivered", async () => {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-nobin-"));
+  const s = tmpDir("sb-user-nobin-");
   const procs = new Procs(join(s, "run"));
   const marks = new TurnMarks(join(s, "turns"));
   const turns = new TurnHost({ stateDir: s, procs, marks, bin: join(s, "no-such-claude"), homeOf: (a) => { const h = join(s, "agents", a, "home"); fs.mkdirSync(h, { recursive: true }); return h; } });
@@ -214,7 +215,7 @@ test("Codex at 139f7ef: a turn CLI that can't be started (no such binary) delive
 });
 
 test("Codex at 139f7ef: sendLocal refuses a message whose FILE (with its real seq and time) is over the inbox bound, writing nothing", () => {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-big-"));
+  const s = tmpDir("sb-user-big-");
   const A = newId();
   // (a body and thread that pass the placeholder check but not the written file: within ~40 bytes of the bound)
   let thread = "t", n = 0;

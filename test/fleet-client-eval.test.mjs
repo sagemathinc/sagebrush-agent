@@ -50,7 +50,7 @@ async function world(t, { hostEngine = true, kernel = {} } = {}) {
       kill: (pid, sig) => { kills.push([pid, sig]); try { process.kill(Math.abs(pid), sig); } catch { /* (gone) */ } }, ...kernel }));
   }
   const out = [];
-  const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: (e) => out.push(e), listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: (e) => out.push(e), listenOverride: ["127.0.0.1:0"], ephemeral: true, kernel: kernel !== null });
   t.after(async () => { await L.close().catch(() => {}); rmSync(dir, { recursive: true, force: true }); });
   const config = join(dir, "client.json");
   writeFileSync(config, JSON.stringify({ aud: AUD, fleet, host, host_enc_key: b64(encKey.raw), host_gen: 3, device: { id: nId, seed: Buffer.from(seed).toString("hex") } }), { mode: 0o600 });

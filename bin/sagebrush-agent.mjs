@@ -11,7 +11,7 @@ import "../lib/node-check.mjs"; // (first: an old Node.js is said before anythin
 
 // (host and fleet modes run through runCommand: a reader that closes stdout or stderr never aborts the command, and it
 //  exits only once both are flushed, so a machine reading our JSON lines through a slow pipe gets all of them)
-const runMode = async (mod) => (await import("../lib/fleet/flush-exit.mjs")).runCommand((await import(mod)).main, process.argv.slice(3));
-if (process.argv[2] === "host") await runMode("../lib/fleet/host/host-main.mjs");
-else if (process.argv[2] === "fleet") await runMode("../lib/fleet/dev-init.mjs");
+//  (literal import paths only: CI's import-closure analysis and the release member list read them statically)
+if (process.argv[2] === "host") await (await import("../lib/fleet/flush-exit.mjs")).runCommand((await import("../lib/fleet/host/host-main.mjs")).main, process.argv.slice(3));
+else if (process.argv[2] === "fleet") await (await import("../lib/fleet/flush-exit.mjs")).runCommand((await import("../lib/fleet/dev-init.mjs")).main, process.argv.slice(3));
 else await import("./sagebrush-agent-chat.mjs");

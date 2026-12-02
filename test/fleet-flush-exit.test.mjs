@@ -103,8 +103,9 @@ test("the bin runs host and fleet modes through runCommand, and never exits on i
   const code = bin.split("\n").filter((l) => !l.trim().startsWith("//")).join("\n");
   assert.doesNotMatch(code, /process\.exit\(/, "no immediate exit");
   assert.match(code, /runCommand\(/);
-  assert.match(code, /=== "host"\) await runMode\("\.\.\/lib\/fleet\/host\/host-main\.mjs"\)/);
-  assert.match(code, /=== "fleet"\) await runMode\("\.\.\/lib\/fleet\/dev-init\.mjs"\)/);
+  assert.match(code, /=== "host"\) await \(await import\("\.\.\/lib\/fleet\/flush-exit\.mjs"\)\)\.runCommand\(\(await import\("\.\.\/lib\/fleet\/host\/host-main\.mjs"\)\)\.main/);
+  assert.match(code, /=== "fleet"\) await \(await import\("\.\.\/lib\/fleet\/flush-exit\.mjs"\)\)\.runCommand\(\(await import\("\.\.\/lib\/fleet\/dev-init\.mjs"\)\)\.main/);
+  assert.doesNotMatch(code, /import\((?!")/, "literal import paths only (CI's closure analysis reads them statically)");
 });
 
 test("runCommand under backpressure: main's 4 MiB and its final JSON line all reach a reader that drains only after main returned (Codex at 90b5032: the wrapper's own exit path)", { skip }, async () => {

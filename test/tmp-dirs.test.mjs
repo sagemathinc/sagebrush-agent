@@ -138,6 +138,30 @@ test("the guard, stopped as it starts (before or just after making its directory
   assert.deepEqual(readdirSync(base).filter((n) => n.startsWith("sb-guard-")), []);
 });
 
+test("the guard, stopped, signals the command's whole process group: a grandchild the command started ends too, and the guard ends as its signal would", { skip: process.platform === "win32" }, async () => {
+  const { spawn } = await import("node:child_process");
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpDir } = await import(helper);
+  const guard = fileURLToPath(new URL("../scripts/tmp-guard.mjs", import.meta.url));
+  const note = join(tmpDir("sb-tmpdirs-group-"), "pid");
+  // (the command: a shell that starts a grandchild, writes its pid, and waits)
+  const g = spawn(process.execPath, [guard, "--", "sh", "-c", `sleep 60 & echo $! > ${JSON.stringify(note)}; wait`], { stdio: "ignore", env: envWith() });
+  const ended = new Promise((res) => g.once("exit", (code) => res(code)));
+  let pid = 0;
+  for (let t = 0; t < 300 && !pid; t++) {
+    try { pid = Number(readFileSync(note, "utf8")); } catch {}
+    if (!pid) await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(pid > 0, "the grandchild started");
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  // (this test's own guard process, by its pid; the grandchild is only probed, with signal 0)
+  g.kill("SIGINT");
+  const code = await Promise.race([ended, new Promise((r) => setTimeout(() => r("timeout"), 10000))]);
+  assert.equal(code, 128 + 2, "the guard ends within 10 s, as SIGINT would");
+  assert.equal(alive(), false, "the grandchild ended with the group");
+});
+
 test("the guard names new sb-* entries by prefix, most first, and none when nothing is new", () => {
   assert.equal(prefixOf("sb-codes-attach-00ErBS"), "sb-codes-attach");
   assert.deepEqual(leaks(["sb-x-aaaaaa"], ["sb-x-aaaaaa", "sb-x-bbbbbb", "sb-x-cccccc", "sb-y-dddddd"]), [["sb-x", 2], ["sb-y", 1]]);

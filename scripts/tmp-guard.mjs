@@ -33,13 +33,16 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).p
   }
   // (the stop signals are taken before the directory is made: a signal before the command has started removes the
   // directory and ends the guard as the signal would; after, it goes to the command's group, below)
-  let own = null, child = null;
+  let own = null, child = null, got = null;
   const stopEarly = (sig) => {
     if (own) removeTree(own);
     process.exit(128 + (osConstants.signals[sig] ?? 0));
   };
-  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => (child ? group("SIGTERM") : stopEarly(sig)));
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => ((got ??= sig), child ? group("SIGTERM") : stopEarly(sig)));
   own = mkdtempSync(join(tmpdir(), "sb-guard-"));
+  // (a turn of the event loop before the command starts: a signal that came while the directory was made is handled
+  // here, and the command never starts)
+  await new Promise((res) => setImmediate(res));
   const list = () => readdirSync(own).filter((n) => n.startsWith("sb-"));
   // (the command runs in a process group of its own, so its test workers are in it too; a SIGTERM, SIGINT or SIGHUP
   // the guard gets goes to the whole group as SIGTERM (node --test dies of a SIGHUP without stopping its workers), and
@@ -83,5 +86,7 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).p
   } else console.log("tmp-guard: no sb-* entries left in the run's temporary directory");
   removeTree(own);
   if (r.error) throw r.error;
-  process.exit(r.signal ? 128 + (osConstants.signals[r.signal] ?? 0) : r.status !== 0 ? (r.status ?? 1) : found.length ? 1 : 0);
+  // (a guard that was stopped ends as its signal would, whatever the command's own status)
+  const stoppedBy = got ?? r.signal;
+  process.exit(stoppedBy ? 128 + (osConstants.signals[stoppedBy] ?? 0) : r.status !== 0 ? (r.status ?? 1) : found.length ? 1 : 0);
 }

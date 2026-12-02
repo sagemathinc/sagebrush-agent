@@ -20,7 +20,8 @@ import { openWebChannel, socketSink } from "../lib/fleet/client/web-channel.mjs"
 const AUD = "https://dev.sagebrush.space";
 /** Every module specifier in `src`: `import … from`, `export … from`, a side-effect `import "x"`, and `import("x")`
  *  (as fleet-channel-noise-noble.test.mjs's walk). */
-const specifiers = (src) => [
+const uncomment = (src) => src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
+const specifiers = (raw, src = uncomment(raw)) => [
   ...src.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
   ...src.matchAll(/^\s*import\s+["']([^"']+)["']/gm),
   ...src.matchAll(/\bimport\s*\(\s*["'`]([^"'`]+)["'`]/g), // (with or without options after it)

@@ -582,3 +582,15 @@ test("a graceful close (done) keeps what arrived before it: the reader takes eve
     assert.equal((await st.closed).reason, reason);
   }
 });
+
+test("a close's detail reaches the peer's closed result; a detail with a lone surrogate (a byte cut through an emoji) is sent well-formed, never left unsent", async () => {
+  for (const [detail, expect] of [["1013 slow", "1013 slow"], ["a".repeat(3) + "\ud83d", "aaa�"]]) {
+    const w = pair();
+    w.server.handle("kernel", async (st) => { st.close("error", detail); }, OPEN);
+    const p = w.client.open("kernel", {});
+    await w.run();
+    const st = await p;
+    await w.run();
+    assert.deepEqual(await st.closed, { reason: "error", detail: expect });
+  }
+});

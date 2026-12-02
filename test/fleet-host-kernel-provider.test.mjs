@@ -349,3 +349,44 @@ test("the log cap holds at a UTF-8 boundary: never a byte past it, never a parti
   assert.ok(!payload.join("").includes("\ufffd"), "no partial character");
   assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
 });
+
+test("page input after the child's close line, while the reply waits for credit, is dropped: the reply is delivered, then done", async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const plain = s.send;
+  s.send = async (b) => { await gate; return plain(b); };
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ reply_then_bye: 263000 }));
+  await new Promise((r) => setTimeout(r, 300)); // (the reply and the close line are in; the child has exited)
+  s.push(JSON.stringify({ echo: "late" })); // (the page sends more before credit returns)
+  setTimeout(release, 500);
+  await ran;
+  assert.equal(s.sent.length, 1);
+  assert.equal(s.sent[0].reply.length, 263000);
+  assert.deepEqual(s.closes, [["done"]]);
+});
+
+test("the log cap holds when a UTF-8 character splits across chunks: never a byte past it", async () => {
+  const logs = [];
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const io = new PassThrough(), status = new PassThrough(), out = new PassThrough();
+  const leader = Object.assign(new EventEmitter(), { pid: 616161, stdio: [null, null, null, io, status], stdout: out, stderr: null });
+  const p = kernelProvider({ cmd: ["x"], spawn: () => leader, killGroup: () => {}, log: (l) => logs.push(l) })({});
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  out.write(Buffer.concat([Buffer.alloc(LOG_BYTES - 1, 0x61), Buffer.from([0xc3])])); // (65,535 ASCII, then é's first byte)
+  out.write(Buffer.from([0xa9, 0x62]));                                            // (é's second byte, then more)
+  await new Promise((r) => setTimeout(r, 50));
+  status.write("exit 0\n");
+  io.end();
+  leader.emit("exit", 0, null);
+  await ran;
+  const payload = logs.filter((l) => !l.includes("dropped")).map((l) => l.replace(/^kernel [^)]*\) (stdout|stderr): /, ""));
+  const bytes = payload.reduce((n, l) => n + Buffer.byteLength(l), 0);
+  assert.ok(bytes <= LOG_BYTES, String(bytes));
+  assert.ok(!payload.join("").includes("\ufffd"));
+  assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
+});

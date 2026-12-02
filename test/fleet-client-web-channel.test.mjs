@@ -9,17 +9,27 @@ import { test } from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { keyFromSeed, newId } from "../lib/fleet/index.mjs";
 import { open } from "../lib/fleet/core/envelope.mjs";
+import { canonText } from "../lib/fleet/core/canonical.mjs";
 import { HOST_SCOPE_KEY } from "../lib/fleet/core/verify.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { prologueBytes } from "../lib/fleet/channel/prologue.mjs";
 import { streams } from "../lib/fleet/channel/streams.mjs";
-import { openWebChannel, streamSocket } from "../lib/fleet/client/web-channel.mjs";
+import { openWebChannel, socketSink, streamSocket } from "../lib/fleet/client/web-channel.mjs";
+
 
 const AUD = "https://dev.sagebrush.space";
+/** Every module specifier in `src`: `import … from`, `export … from`, a side-effect `import "x"`, and `import("x")`
+ *  (as fleet-channel-noise-noble.test.mjs's walk). */
+const uncomment = (src) => src.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
+const specifiers = (raw, src = uncomment(raw)) => [
+  ...src.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
+  ...src.matchAll(/^\s*import\s+["']([^"']+)["']/gm),
+  ...src.matchAll(/\bimport\s*\(\s*["'`]([^"'`]+)["'`]/g), // (with or without options after it)
+].map((m) => m[1]);
 const device = { id: newId(), key: keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i + 7)) };
 
 /** A host that admits one session per socket after checking the open; `onRecord` sees the opened record. */
-function testHost({ refuse = false, stall = false } = {}) {
+function testHost({ refuse = false, stall = false, answer = null } = {}) {
   const hostKey = x25519Generate(), fleet = newId(), host = newId();
   const seen = [];
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
@@ -39,7 +49,9 @@ function testHost({ refuse = false, stall = false } = {}) {
         assert.equal(rec.body.suite ?? "chachapoly", suite, "the record's suite is the query's");
         for (const k of ["fleet", "aud", "session", "host", "browser_gen", "host_gen"]) assert.equal(rec.body[k], prologue[k], k);
         if (refuse) { ws.close(1008); return; }
-        const r2 = R.writeMessage2(new TextEncoder().encode(JSON.stringify({ ok: true })));
+        // (the host's committed values, as acceptMessage1 answers; `answer` replaces them for a row)
+        const committed = { host_gen: prologue.host_gen, browser_gen: prologue.browser_gen, resume_n: prologue.resume_n };
+        const r2 = R.writeMessage2(new TextEncoder().encode(canonText(answer ? answer(committed) : committed)));
         ws.send(r2.message);
         const s = streams({ role: "server" });
         s.handle("kernel", async (st, meta) => {
@@ -61,7 +73,7 @@ for (const suite of ["aesgcm", "chachapoly"]) {
     const h = await testHost();
     try {
       const ch = await openWebChannel(opts(h, { suite }));
-      assert.deepEqual(ch.said, { ok: true });
+      assert.deepEqual(ch.said, { host_gen: 3, browser_gen: h.seen[0].prologue.browser_gen, resume_n: 0 }, "message 2 is the committed values");
       const st = await ch.session.open("kernel", { nb: "n1", entry: "python" });
       await st.send(Uint8Array.of(1, 2, 3));
       const it = st[Symbol.asyncIterator]();
@@ -117,6 +129,56 @@ test("a refusal before message 2 is the socket closing: rejected with code refus
   } finally { h.close(); }
 });
 
+test("message 2 must be this open's: another host_gen, browser_gen or resume_n, another shape, or a resume refusal is refused", async () => {
+  for (const [what, answer, code] of [
+    ["another host_gen", (c) => ({ ...c, host_gen: c.host_gen + 1 }), "bad_form"],
+    ["another browser_gen", (c) => ({ ...c, browser_gen: c.browser_gen - 1 }), "bad_form"],
+    ["another resume_n", (c) => ({ ...c, resume_n: 1 }), "bad_form"],
+    ["an extra key", (c) => ({ ...c, ok: true }), "bad_form"],
+    ["the old { ok } shape", () => ({ ok: true }), "bad_form"],
+    ["a resume_n refusal", (c) => ({ refused: "resume_n", ...c }), "refused"],
+  ]) {
+    const h = await testHost({ answer });
+    try {
+      await assert.rejects(openWebChannel(opts(h)), (e) => e.code === code, what);
+    } finally { h.close(); }
+  }
+});
+
+test("socketSink: a write is done only once its bytes leave the socket's buffer, so a stalled transport stays stalled", async () => {
+  const ws = { readyState: 1, bufferedAmount: 0, sent: 0, send(ct) { this.bufferedAmount += ct.byteLength; this.sent += ct.byteLength; } };
+  const sink = socketSink(ws);
+  const done = [];
+  const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let i = 0; i < 3; i++) sink.write(new Uint8Array(100), (err) => done.push(err ? `err${i}` : i));
+  await tick(60);
+  assert.deepEqual(done, [], "nothing flushed: no write is done");
+  ws.bufferedAmount = 100; // (200 of 300 bytes have left)
+  await tick(60);
+  assert.deepEqual(done, [0, 1], "the writes whose bytes have left are done, in order");
+  ws.bufferedAmount = 0;
+  await tick(60);
+  assert.deepEqual(done, [0, 1, 2]);
+  ws.bufferedAmount = 2 << 20;
+  assert.equal(sink.write(new Uint8Array(1), (err) => done.push(err ? "late-failed" : "late-done")), false, "past the high water the sink says so");
+  ws.readyState = 3;
+  await tick(60);
+  assert.deepEqual(done, [0, 1, 2, "late-failed"], "a write still waiting when the socket closes fails");
+});
+
+test("the url: ws:// or wss:// with a host and a path only; a bad one is bad_form, a socket that can't be made is unreachable", async () => {
+  const base = { connect: () => { throw new Error("no"); }, aud: AUD, fleet: newId(), host: newId(), hostKey: new Uint8Array(32), host_gen: 1, device };
+  for (const url of ["ws://", "wss://", "http://127.0.0.1/x", "ws://127.0.0.1/x?y=1", "ws://127.0.0.1/x#f", "ws://u:p@127.0.0.1/x", "not a url", "ws://127.0.0.1/x?", "ws://127.0.0.1/x#", "ws://@127.0.0.1/x"]) {
+    await assert.rejects(openWebChannel({ ...base, url }), (e) => e.code === "bad_form", url);
+  }
+  const handed = [];
+  await assert.rejects(openWebChannel({ ...base, url: "ws://127.0.0.1:9/fleet/v1/channel", connect: (url) => { handed.push(url); throw new Error("no"); } }), (e) => e.code === "unreachable", "the socket constructor throws");
+  assert.equal(handed.length, 1);
+  assert.ok(handed[0].startsWith("ws://127.0.0.1:9/fleet/v1/channel?"), "the socket's URL is the parsed one, then the open's query");
+  assert.equal(handed[0].split("?").length, 2, "one query, the open's");
+  assert.ok(!handed[0].includes("#"));
+});
+
 test("a host that accepts and never answers message 2: the open is bounded (timeout) and the socket closed", async () => {
   const h = await testHost({ stall: true });
   try {
@@ -133,9 +195,9 @@ test("browser-safe: no node: import, ws or zod reaches web-channel.mjs", () => {
   const walk = (url) => {
     if (seen.has(url.href)) return;
     seen.add(url.href);
-    for (const m of readFileSync(url, "utf8").matchAll(/^\s*(?:import|export)\b[^;]*?from\s+["']([^"']+)["']/gm)) {
-      assert.ok(!m[1].startsWith("node:") && m[1] !== "ws" && m[1] !== "zod", `${url.pathname} imports ${m[1]}`);
-      if (m[1].startsWith(".")) walk(new URL(m[1], url));
+    for (const spec of specifiers(readFileSync(url, "utf8"))) {
+      assert.ok(!spec.startsWith("node:") && spec !== "ws" && spec !== "zod", `${url.pathname} imports ${spec}`);
+      if (spec.startsWith(".")) walk(new URL(spec, url));
     }
   };
   walk(new URL("../lib/fleet/client/web-channel.mjs", import.meta.url));

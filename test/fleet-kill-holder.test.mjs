@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { lockFile } from "../lib/fleet/host/store.mjs";
 import { flockLockFile, holderPids, killHolder, killHolderNow, lockPathOk } from "./kill-holder.mjs";
@@ -32,7 +32,10 @@ test("fails closed: an empty, missing, relative, root or outside path names no h
   assert.equal(real.length, 2, "the flock and its helper");
   assert.equal(lockPathOk(path), true);
   // (not normalized: a "." or ".." segment, or a doubled slash, could name the temporary root itself or leave it)
-  for (const bad of [undefined, null, "", "/", "held.lock", "relative/held.lock", tmpdir(), `${tmpdir()}/`, "/etc/passwd", `${tmpdir()}/../held.lock`,
+  // (paths outside the root only when it has an outside: under a root of "/" every absolute path is inside)
+  const root = resolve(tmpdir());
+  const outside = root === sep ? [] : ["/etc/passwd", join(dirname(root), "outside.lock")];
+  for (const bad of [undefined, null, "", "/", "held.lock", "relative/held.lock", tmpdir(), `${tmpdir()}/`, ...outside, `${tmpdir()}/../held.lock`,
     `${tmpdir()}/./held.lock`, `${tmpdir()}//held.lock`, `${tmpdir()}/x/..`, 42]) {
     assert.equal(lockPathOk(bad), false, String(bad));
     assert.deepEqual(holderPids(bad), [], String(bad));

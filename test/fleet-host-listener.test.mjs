@@ -905,3 +905,36 @@ test("TESTS at 017a47e: user mode's hub.recheckOne (what an engine open asks) re
   assert.equal(sess.ownerLive, false, "and the session's cached flag follows");
   ok.ws.close();
 });
+
+test("Codex at aca1abb: hub.recheckOne answers for the chain as it is when the check settles: a chain replaced (the signer gone) while the signature is being verified is checked again, and the answer is false", async (t) => {
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-recheckrace-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const agents = new UserAgents(join(dir, "run"));
+  agents.set(s.agent, { active: true });
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, agents: [{ agent: s.agent, broker: ["browser"] }] } })), highwater: { gen: 3 } } };
+  // (the chain the host reads: the fixture's, until armed; then the FIRST read gives the old chain, as a read just before a
+  //  re-read lands would, and every later read the new one, whose only device is another)
+  let chainNow = s.chain, armedOld = null;
+  const snapshot = () => { if (armedOld) { const c = armedOld; armedOld = null; return c; } return chainNow; };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot, sync: async () => ({ status: "current" }) } };
+  const hub = makeHub();
+  const stop = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) });
+  const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  const ok = await browserOpen(s, s.session({ mode: "streams", scope: "agent" }));
+  assert.ok(ok.ws, "admitted");
+  const [sess] = [...hub.sessions];
+  const M = keyFromSeed(new Uint8Array(32).fill(224)), mId = newId(), rec2 = keyFromSeed(new Uint8Array(32).fill(225));
+  const sM = { kind: "device", id: mId, alg: "ed25519", key: M.key };
+  const other = (await apply(null, seal("sb.device-chain.v1", sM, { fleet: s.fleet, aud: AUD, seq: 0, prev: "", op: "genesis", at_ms: 1, auth_time_ms: 1,
+    device: { id: mId, alg: "ed25519", key: b64(M.raw), name: "other", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(rec2.raw) } }, M), { aud: AUD, fleet: s.fleet })).state;
+  armedOld = s.chain;
+  chainNow = other;
+  assert.equal(await hub.recheckOne(sess), false, "the old chain passed, but the chain changed meanwhile: checked again, the signer is gone");
+  assert.equal(sess.ownerLive, false);
+  ok.ws.close();
+});

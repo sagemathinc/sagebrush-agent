@@ -1,0 +1,87 @@
+// scripts/pin-binutils.sh's fetch, offline: curl, the clock and the package tools are shims on PATH, so each row is a
+// scenario of sources (served, 404, timed out, slow) with simulated seconds, and the script runs as written up to its
+// install, which is recorded, not done. POSIX only (the script is sh and runs on the Linux CI jobs).
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT = fileURLToPath(new URL("../scripts/pin-binutils.sh", import.meta.url));
+const PKGS = ["binutils", "binutils-common", "binutils-x86-64-linux-gnu", "libbinutils", "libctf0", "libctf-nobfd0", "libgprofng0", "libsframe1"];
+const SOURCES = { snapshot: "snapshot.ubuntu.com", archive: "archive.ubuntu.com", security: "security.ubuntu.com", launchpad: "launchpad.net" };
+const skip = process.platform === "win32" ? "a POSIX shell script" : false;
+
+/**
+ * Run the script with `plan(source, pkg) -> { act: "ok" | "404" | "timeout", s: simulated seconds }`. Resolves
+ * { code, err, requests: [{ source, pkg }], clock, installed }.
+ */
+function run(plan, env = {}) {
+  const d = fs.mkdtempSync(join(tmpdir(), "pin-binutils-"));
+  const bin = join(d, "bin");
+  fs.mkdirSync(bin);
+  const w = (name, body) => fs.writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  fs.writeFileSync(join(bin, "clock"), "1000000");
+  fs.writeFileSync(join(bin, "plan.json"), JSON.stringify(Object.fromEntries(Object.entries(SOURCES).flatMap(([s]) => PKGS.map((p) => [`${s} ${p}`, plan(s, p)])))));
+  w("id", 'echo 0');
+  w("date", '[ "$1" = "+%s" ] && exec cat "$SHIM/clock"; exec /bin/date "$@"');
+  // (curl: the plan's answer for this source and package; its seconds added to the clock; a served file names its package)
+  w("curl", `exec "${process.execPath}" "$SHIM/curl.mjs" "$@"`);
+  fs.writeFileSync(join(bin, "curl.mjs"), `
+    import fs from "node:fs";
+    const a = process.argv.slice(2), url = a.at(-1), out = a[a.indexOf("-o") + 1], S = process.env.SHIM;
+    const src = ${JSON.stringify(SOURCES)};
+    const s = Object.keys(src).find((k) => url.includes(src[k]));
+    const pkg = url.split("/").at(-1).split("_")[0];
+    const p = JSON.parse(fs.readFileSync(S + "/plan.json", "utf8"))[s + " " + pkg];
+    fs.appendFileSync(S + "/requests", s + " " + pkg + "\\n");
+    const t = Number(fs.readFileSync(S + "/clock", "utf8")) + Math.min(p.s ?? 1, 90);
+    fs.writeFileSync(S + "/clock", String(t));
+    if (p.act === "ok" && (p.s ?? 1) <= 90) { fs.writeFileSync(out, "ok:" + pkg); process.exit(0); }
+    process.exit(p.act === "404" ? 22 : 28);
+  `);
+  // (sha256sum -c: a served file passes unless the pin is all zeros, the script's control)
+  w("sha256sum", 'read -r sum f; [ "$sum" != 0000000000000000000000000000000000000000000000000000000000000000 ] && grep -q "^ok:" "$f"');
+  w("dpkg-deb", 'case "$3" in Package) sed "s/^ok://" "$2";; Version) echo 2.42-4ubuntu2.10;; Architecture) echo amd64;; esac');
+  w("dpkg", 'echo "dpkg $*" >> "$SHIM/installed"');
+  w("apt-mark", 'echo "apt-mark $*" >> "$SHIM/installed"');
+  w("dpkg-query", 'echo 2.42-4ubuntu2.10');
+  const r = spawnSync("sh", [SCRIPT], { env: { ...process.env, ...env, PATH: `${bin}:${process.env.PATH}`, SHIM: bin }, encoding: "utf8" });
+  const read = (f) => { try { return fs.readFileSync(join(bin, f), "utf8"); } catch { return ""; } };
+  const out = { code: r.status, err: r.stderr, requests: read("requests").trim().split("\n").filter(Boolean).map((l) => { const [source, pkg] = l.split(" "); return { source, pkg }; }),
+    clock: Number(fs.readFileSync(join(bin, "clock"), "utf8")) - 1000000, installed: read("installed") };
+  fs.rmSync(d, { recursive: true, force: true });
+  return out;
+}
+
+test("one timeout never drops a source: the snapshot times out for binutils (the archive serves it), then serves the seven others the archive doesn't have", { skip }, () => {
+  const r = run((s, p) => (s === "snapshot" ? (p === "binutils" ? { act: "timeout", s: 90 } : { act: "ok" }) : s === "archive" && p === "binutils" ? { act: "ok" } : { act: "404" }));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.installed, /^dpkg -i /m);
+  assert.match(r.installed, /^apt-mark hold binutils /m);
+  assert.equal(new Set(r.requests.filter((q) => q.source === "snapshot").map((q) => q.pkg)).size, 8, "the snapshot is still tried for every package");
+});
+
+test("the source that served last goes first: three sources failing slowly cost their waits once, not once per package", { skip }, () => {
+  const r = run((s) => (s === "launchpad" ? { act: "ok", s: 89 } : { act: "404", s: 89 }));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.requests.length, 4 + 7, "four for the first package, then one each");
+  assert.ok(r.clock < 20 * 60, `simulated fetch time ${r.clock} s`);
+});
+
+test("the whole fetch has a deadline: sources that keep timing out end it in words, well inside the job's limit", { skip }, () => {
+  const r = run(() => ({ act: "timeout", s: 90 }));
+  assert.equal(r.code, 1);
+  assert.match(r.err, /past the fetch deadline \(1200 s\)|no source gave the pinned bytes/);
+  assert.ok(r.clock <= 1200 + 90, `simulated ${r.clock} s`);
+  assert.equal(r.installed, "", "nothing installed");
+});
+
+test("the control still refuses a corrupted pin, and a package no source serves fails before any install", { skip }, () => {
+  const r = run((s, p) => (p === "libsframe1" ? { act: "404" } : { act: "ok" }));
+  assert.equal(r.code, 1);
+  assert.match(r.err, /libsframe1_.*: no source gave the pinned bytes/);
+  assert.equal(r.installed, "");
+});

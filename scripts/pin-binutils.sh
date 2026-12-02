@@ -24,27 +24,37 @@ verify() {
   [ "$(dpkg-deb -f "$1" Architecture)" = amd64 ] || { echo "pin-binutils: $1: Architecture isn't amd64" >&2; return 1; }
 }
 
-# (a source that timed out or couldn't be reached is skipped for the packages after it, so a stalled source costs one
-#  wait in all, not one per package: at most 4 x 90 s of waiting before every source has been tried or skipped)
-dead=" "
+# The sources are tried in an order that learns: the one that gave the last package goes first for the next (so after
+# one success, a package normally costs one request), and one that timed out or couldn't be reached goes last (never
+# dropped: it may still be the only source of a later package). Each request: 10 s to connect, 90 s in all. And the
+# whole fetch has a deadline, FETCH_S, checked before each request, so slow failures can't use up the job.
+FETCH_S=${PIN_BINUTILS_FETCH_S:-1200}
+t0=$(date +%s)
+order="1 2 3 4"
+src() {
+  case "$1" in
+    1) echo "$SNAP/$pool" ;; 2) echo "https://archive.ubuntu.com/ubuntu/$pool" ;; 3) echo "https://security.ubuntu.com/ubuntu/$pool" ;;
+    4) echo "https://launchpad.net/ubuntu/+archive/primary/+files/$file" ;;
+  esac
+}
+first() { order="$1 $(for k in $order; do [ "$k" = "$1" ] || printf '%s ' "$k"; done)"; }
+last() { order="$(for k in $order; do [ "$k" = "$1" ] || printf '%s ' "$k"; done)$1"; }
 fetch() {
   pkg=$1 sha=$2
   file=${pkg}_${VER}_amd64.deb
   pool=pool/main/b/binutils/$file
-  i=0
-  for u in "$SNAP/$pool" "https://archive.ubuntu.com/ubuntu/$pool" "https://security.ubuntu.com/ubuntu/$pool" \
-    "https://launchpad.net/ubuntu/+archive/primary/+files/$file"; do
-    i=$((i + 1))
-    case "$dead" in *" $i "*) continue ;; esac
+  for i in $order; do
+    if [ $(($(date +%s) - t0)) -ge "$FETCH_S" ]; then echo "pin-binutils: past the fetch deadline (${FETCH_S} s)" >&2; return 1; fi
+    u=$(src "$i")
     rm -f "$work/$file"
     rc=0
-    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 90 -o "$work/$file" "$u" 2>/dev/null || rc=$?
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 90 -o "$work/$file" "$u" 2>/dev/null || rc=$?
     if [ "$rc" = 0 ]; then
-      verify "$work/$file" "$sha" "$pkg" && return 0
+      if verify "$work/$file" "$sha" "$pkg"; then first "$i"; return 0; fi
       echo "pin-binutils: $u: refused; trying the next source" >&2
     else
-      # (6, 7, 28: no name, no connection, timed out: the source is skipped from now on; an HTTP error isn't)
-      case "$rc" in 6 | 7 | 28) dead="$dead$i " ;; esac
+      # (6, 7, 28: no name, no connection, timed out: tried last from now on; an HTTP error keeps its place)
+      case "$rc" in 6 | 7 | 28) last "$i" ;; esac
       echo "pin-binutils: $u: no answer (curl $rc); trying the next source" >&2
     fi
   done

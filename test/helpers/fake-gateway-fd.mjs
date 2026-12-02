@@ -35,6 +35,7 @@ io.on("data", (c) => {
     else if (m.big) io.write(JSON.stringify({ big: "x".repeat(m.big) }) + "\n");
     else if (m.reply_then_bye) io.write(JSON.stringify({ reply: "y".repeat(m.reply_then_bye) }) + "\n" + JSON.stringify({ close: 1000, reason: "bye" }) + "\n", () => io.end(() => process.exit(0)));
     else if (m.bigclose) { const line = JSON.stringify({ close: 1000, reason: "z".repeat(m.bigclose) }); io.write(line.slice(0, -1)); setTimeout(() => io.write(line.slice(-1) + "\n"), 50); }
+    else if (m.raw_line) { io.write(m.raw_line + "\n", () => { if (m.then_exit) io.end(() => process.exit(0)); }); }
     else if (m.ascii_then_e) process.stdout.write("a".repeat(m.ascii_then_e) + "\u00e9");
     else if (m.utf8) { process.stdout.write("\u00e9".repeat(m.utf8)); process.stderr.write("\u00e9".repeat(m.utf8)); }
     else if (m.spawn_stubborn) { const s = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000)"], { stdio: "ignore" }); out({ child: s.pid }); }

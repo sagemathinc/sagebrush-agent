@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WebSocketServer } from "ws";
+import { WebSocket as WsClient, WebSocketServer } from "ws";
 import { test } from "./host-linux-only.mjs";
 import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, canonText, enc, FleetError } from "../lib/fleet/index.mjs";
 import { lockDir } from "../lib/fleet/host/store.mjs";
@@ -627,6 +627,7 @@ test("a socket that is no longer OPEN never becomes a session: message 2 and a c
   // (the held one begins closing: it is weighed as gone; a fresh session takes its place and is not closed)
   live.open = false;
   assert.equal(P.get(h), null, "a closing held session isn't answered");
+  assert.deepEqual(P.hosts(), [], "nor listed");
   const fresh = fakeSession(h, { dialed: true, stamp: 50 }); // (an older stamp: it would lose to a live held one)
   assert.equal(P.add(fresh), fresh, "kept");
   assert.equal(fresh.closed, false, "not closed 4009");
@@ -663,4 +664,35 @@ test("a wss:// candidate's TLS certificate is verified (kept on as defence in de
   t.after(() => { wss.close(); srv.close(); });
   await assert.rejects(A.dial({ bytes: B.bytes, url: `wss://127.0.0.1:${srv.address().port}` }), (e) => e instanceof PeerUnreachable);
   assert.equal(reached, 0, "no Noise message 1 was sent");
+});
+
+test("a dial its dialer closes gracefully while the listener checks the peer never displaces the working session (what arrived while reads were paused is read before publishing); an outbound dial whose heads pass their deadline during the peer check makes no socket (stale_generation)", async (t) => {
+  const F = await fleetOf();
+  const B = await hostOn(t, F, await F.mkHost());
+  // (inbound: a working session, then a newer dial whose dialer sends a normal close while D's peer check is held)
+  let hold = null, held;
+  const D = await hostOn(t, F, await F.mkHost(), { peerLive: async () => { if (hold) { const h = hold; hold = null; held(); await h; } } });
+  await B.dial(D);
+  assert.ok(await until(() => D.accepted.length === 1 && D.peers.get(B.host)));
+  const working = D.accepted[0];
+  let free;
+  hold = new Promise((r) => { free = r; });
+  const atCheck = new Promise((r) => { held = r; });
+  const Closing = class extends WsClient { send(d, o, cb) { super.send(d, o, cb); setTimeout(() => this.close(1000), 30); } };
+  const newer = B.dial(D, { WebSocket: Closing });
+  newer.catch(() => {});
+  await atCheck;
+  await new Promise((r) => setTimeout(r, 150)); // (the close frame is on its way, unread: D's reads are paused)
+  free();
+  await assert.rejects(newer, (e) => e instanceof PeerUnreachable);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(D.accepted.length, 1, "nothing published");
+  assert.equal(working.closed, false, "the working session isn't closed (4009)");
+  assert.equal(D.peers.get(B.host), working);
+  // (outbound: fresh at the start, stale by the end of the peer check)
+  let heads = true, made = 0;
+  const A = await hostOn(t, F, await F.mkHost());
+  const Count = class extends EventEmitter { constructor() { super(); made++; } };
+  await assert.rejects(A.dial(B, { freshness: { refresh: async () => true, fresh: () => heads }, peerLive: () => { heads = false; }, WebSocket: Count }), (e) => e.code === "stale_generation");
+  assert.equal(made, 0, "no socket");
 });

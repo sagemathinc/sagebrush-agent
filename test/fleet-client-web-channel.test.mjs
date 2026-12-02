@@ -16,7 +16,7 @@ import { HOST_SCOPE_KEY } from "../lib/fleet/core/verify.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { prologueBytes } from "../lib/fleet/channel/prologue.mjs";
 import { CAPS, streams } from "../lib/fleet/channel/streams.mjs";
-import { closeReason, openWebChannel, socketSink, streamSocket } from "../lib/fleet/client/web-channel.mjs";
+import { closeReason, HELD, openWebChannel, socketSink, streamSocket } from "../lib/fleet/client/web-channel.mjs";
 
 
 const AUD = "https://dev.sagebrush.space";
@@ -251,6 +251,143 @@ test("streamSocket: a send the stream refuses later ends the socket, so the next
   assert.equal(st.sent.length, 1);
   assert.equal(ev.errors, 1);
   assert.deepEqual(ev.closes.map((c) => c.code), [1006]);
+});
+
+test("streamSocket: send(\"a\"); send(\"c\") in one turn, a refused: c is never handed to the stream (no tick between them)", async () => {
+  const st = fakeStream();
+  const { sock, ev } = watched(st);
+  st.sendResult = (b) => (b.length === 1 && b[0] === 0x61 ? Promise.reject(Object.assign(new Error("limit"), { code: "limit" })) : Promise.resolve());
+  sock.send("a");
+  sock.send("c");
+  await tick();
+  assert.deepEqual(st.sent.map((b) => new TextDecoder().decode(b)), ["a"], "the host never sees c without a");
+  assert.equal(st.closedWith, "error");
+  assert.equal(ev.errors, 1);
+  assert.deepEqual(ev.closes.map((c) => c.reason), ["1006 error"]);
+});
+
+test("streamSocket: send(\"aa\"); send(\"c\"); close(1000) in one turn, aa refused: the close can't hide the refusal (error, not done)", async () => {
+  const st = fakeStream();
+  const { sock, ev } = watched(st);
+  st.sendResult = (b) => (b.length === 2 ? Promise.reject(Object.assign(new Error("limit"), { code: "limit" })) : Promise.resolve());
+  sock.send("aa");
+  sock.send("c");
+  sock.close(1000);
+  await tick();
+  assert.deepEqual(st.sent.map((b) => new TextDecoder().decode(b)), ["aa"]);
+  assert.equal(st.closedWith, "error", "the peer sees error, never done");
+  assert.equal(ev.errors, 1);
+  assert.deepEqual(ev.closes.map((c) => c.code), [1006]);
+});
+
+test("streamSocket: a burst in one turn is handed over in order, each after the one before was taken; close(1000) waits for them all", async () => {
+  const st = fakeStream();
+  const { sock, ev } = watched(st);
+  let release;
+  const written = new Promise((r) => { release = r; });
+  st.sendResult = (b) => (new TextDecoder().decode(b) === "m99" ? written : Promise.resolve());
+  for (let i = 0; i < 100; i++) sock.send(`m${i}`);
+  sock.close(1000);
+  assert.equal(sock.readyState, 2);
+  assert.throws(() => sock.send("late"), /ended/);
+  await tick();
+  assert.deepEqual(st.sent.map((b) => new TextDecoder().decode(b)), Array.from({ length: 100 }, (_, i) => `m${i}`), "all of them, in order");
+  assert.equal(st.closedWith, null, "not closed while the last send is still being written");
+  release();
+  await tick();
+  assert.equal(st.closedWith, "done");
+  assert.equal(ev.errors, 0);
+  assert.deepEqual(ev.closes.map((c) => c.reason), ["1000 done"]);
+});
+
+test("streamSocket: close with another code ends the stream cancel at once, dropping what waits", async () => {
+  const st = fakeStream();
+  const { sock, ev } = watched(st);
+  sock.send("a");
+  sock.send("b");
+  sock.close(4000);
+  await tick();
+  assert.deepEqual(st.sent.map((b) => new TextDecoder().decode(b)), ["a"]);
+  assert.equal(st.closedWith, "cancel");
+  assert.equal(ev.errors, 0);
+});
+
+test("streamSocket: past HELD sends waiting in one turn, the next is refused and ends the socket", async () => {
+  const st = fakeStream();
+  const { sock, ev } = watched(st);
+  for (let i = 0; i <= HELD; i++) sock.send("x"); // (one handed, HELD waiting)
+  assert.throws(() => sock.send("x"), /too many sends waiting/);
+  await tick();
+  assert.equal(st.sent.length, 1, "nothing that waited is handed over after the refusal");
+  assert.equal(st.closedWith, "error");
+  assert.equal(ev.errors, 1);
+});
+
+/** A real kernel stream's socket on the test host (the host's handler is `run`), with every handoff recorded. */
+async function realSocket(run) {
+  const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  const hostKey = x25519Generate(), fleet = newId(), host = newId(), seen = { calls: [] };
+  wss.on("connection", (ws, req) => {
+    const q = new URL(req.url, "http://x").searchParams;
+    const prologue = { fleet: q.get("fleet"), aud: q.get("aud"), session: q.get("session"), host: q.get("host"), agent: q.get("agent"),
+      browser_gen: Number(q.get("browser_gen")), host_gen: Number(q.get("host_gen")), resume_n: Number(q.get("resume_n")) };
+    const R = responder({ s: hostKey, prologue: prologueBytes(prologue), suite: q.get("suite") });
+    ws.once("message", (m1) => {
+      R.readMessage1(new Uint8Array(m1));
+      const r2 = R.writeMessage2(new TextEncoder().encode(canonText({ host_gen: prologue.host_gen, browser_gen: prologue.browser_gen, resume_n: prologue.resume_n })));
+      ws.send(r2.message);
+      const s = streams({ role: "server" });
+      s.handle("kernel", (st) => run(st, seen), { accept: () => true });
+      const l = s.attach({ cipher: { send: r2.send, receive: r2.receive }, sink: { write: (ct, cb) => { ws.send(ct, cb); return true; }, once() {}, end: () => ws.close(1000), destroy: () => ws.terminate() } });
+      ws.on("message", (ct) => l.deliver(new Uint8Array(ct)));
+    });
+  });
+  await new Promise((r) => wss.on("listening", r));
+  const ch = await openWebChannel({ url: `ws://127.0.0.1:${wss.address().port}/fleet/v1/channel`, connect: (u) => new WebSocket(u), aud: AUD, fleet, host, hostKey: hostKey.raw, host_gen: 3, device });
+  const real = await ch.session.open("kernel", {});
+  const spy = { type: real.type, closed: real.closed, close: (r) => real.close(r), [Symbol.asyncIterator]: () => real[Symbol.asyncIterator](),
+    send: (b) => { seen.calls.push(b.length); return real.send(b); } };
+  const { sock, ev } = watched(spy);
+  return { sock, ev, seen, done: () => { ch.close(); wss.close(); } };
+}
+
+test("streamSocket on a real stream: with 4 bytes of waiting room left, a refused 4 MiB send and a 1-byte send in one turn: the 1 byte is never handed over", async () => {
+  // (the host never reads: 2 sends fill the stream's queue (QUEUE_BYTES), 4 its waiting room (WAITING_BYTES) less 4 bytes)
+  const r = await realSocket(() => new Promise(() => {}));
+  try {
+    const big = "x".repeat(CAPS.kernel - 1);
+    for (let i = 0; i < 6; i++) { r.sock.send(big); await tick(5); } // (each taken before the next: the stream fills)
+    r.sock.send(big);
+    r.sock.send("c");
+    await tick(200);
+    assert.deepEqual(r.seen.calls, Array(7).fill(CAPS.kernel - 1), "six taken, the seventh refused, and c never handed over");
+    assert.equal(r.ev.errors, 1);
+    assert.deepEqual(r.ev.closes.map((c) => c.reason), ["1006 error"]);
+  } finally { r.done(); }
+});
+
+test("streamSocket on a real stream: the peer's done while a 4 MiB send is pending is a clean close (no onerror), as a WebSocket's", async () => {
+  const r = await realSocket(async (st) => { await tick(50); st.close("done"); });
+  try {
+    r.sock.send("x".repeat(CAPS.kernel - 1));
+    await tick(300);
+    assert.equal(r.ev.errors, 0, "the tunnel would take an onerror for a dropped connection");
+    assert.deepEqual(r.ev.closes, [{ code: 1000, reason: "1000 done" }]);
+  } finally { r.done(); }
+});
+
+test("streamSocket on a real stream: send then close(1000) in one turn: the host gets the message, then done", async () => {
+  const got = [];
+  let hostEnd;
+  const r = await realSocket(async (st) => { for await (const m of st) got.push(new TextDecoder().decode(m)); hostEnd = (await st.closed).reason; });
+  try {
+    r.sock.send("last words");
+    r.sock.close(1000);
+    await tick(200);
+    assert.deepEqual(got, ["last words"]);
+    assert.equal(hostEnd, "done");
+    assert.deepEqual(r.ev.closes.map((c) => c.reason), ["1000 done"]);
+  } finally { r.done(); }
 });
 
 test("streamSocket: bytes that aren't UTF-8, or an onmessage that throws, end the stream with error", async () => {

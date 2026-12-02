@@ -12,6 +12,7 @@ import { b64, canonBytes, hostFingerprint, keyFromSeed, newId, refuse, replayCha
 import { verifyRequest } from "../lib/fleet/request.mjs";
 import { parseChainTarget } from "../lib/fleet/core/chain-service.mjs";
 import { classify, firstBoot, hostPaths } from "../lib/fleet/host/identity.mjs";
+import { realIo } from "../lib/fleet/host/store.mjs";
 import { PAIRING, PAIR_ROUTE, POLL_MS, RESULT_ROUTE, RESUME_HORIZON_MS, addPairing, fleetFp, normalizeFleetFp, pairCommand, readIntent } from "../lib/fleet/host/pair.mjs";
 
 const F = JSON.parse(readFileSync(new URL("./fixtures/fleet-fixtures.json", import.meta.url), "utf8"));
@@ -27,7 +28,7 @@ let FP; // the fixtures' fleet fingerprint, shown form
 /** A fake of the service's pairing contract. `clock.now()`: its wall clock (shared with the host's). */
 function fakeService(clock, { pageSize = 256, fleet = FLEET, entries = ENTRIES } = {}) {
   const byHost = new Map(), nonces = new Set(), log = [];
-  const s = { log, byHost, dropReply: 0, failPair: 0, rateNext: 0 };
+  const s = { log, byHost, dropReply: 0, failPair: 0, rateNext: 0, entries };
   const verify = (header, method, target, body, keyOf) => verifyRequest({ header, method, target, body }, {
     aud: AUD, now: clock.now(), hostKey: keyOf, currentGen: () => 1,
     consumeNonce: (h, n) => (nonces.has(`${h}/${n}`) ? false : (nonces.add(`${h}/${n}`), true)),
@@ -71,8 +72,8 @@ function fakeService(clock, { pageSize = 256, fleet = FLEET, entries = ENTRIES }
     const known = [...byHost.values()].find((r) => r.cert);
     try { verify(header, "GET", target, new Uint8Array(0), (h) => { if (!known || h !== known.host) refuse("unknown_host"); return unb64(known.sign_key, 32); }); } catch { return { cls: "status" }; }
     const after = parseChainTarget(target);
-    const page = entries.slice(after + 1, after + 1 + pageSize).map((e) => Buffer.from(e).toString("utf8"));
-    return { bytes: canonBytes({ entries: page, head: entries.length - 1 }) };
+    const page = s.entries.slice(after + 1, after + 1 + pageSize).map((e) => Buffer.from(e).toString("utf8"));
+    return { bytes: canonBytes({ entries: page, head: s.entries.length - 1 }) };
   };
   /** The app's approval: a certificate for the pairing's host and keys (or `o`'s), sealed by the native device. */
   s.approve = async (host, o = {}) => {
@@ -592,4 +593,153 @@ test("d3r5: the chain's budget, as a whole: entries (the service's head included
   const r = await h.run(undefined, { onSleep: approveSoon(h) });
   assert.deepEqual(r.line, { v: 1, refused: "limit" });
   assert.equal(h.svc.log.filter((x) => x === "chain").length, 1);
+});
+
+// ---- d3r6: a second interruption, a pin rolled back, ownership lost inside the writer, a reply saved unchecked, the
+// anchor checked after a write
+
+/** The real pairWrite with a crash before its k-th filesystem effect (a temporary's creation, a rename, a mkdir, an
+ *  unlink, an rmdir): the process gone at that boundary. `effects` counts them (a run that got past them all). */
+async function crashingWrite(k, effects = { n: 0 }) {
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  return async (paths, data, opts) => {
+    effects.n = 0;
+    const step = () => { if (++effects.n === k) throw Object.assign(new Error("crash"), { code: "crash" }); };
+    const io = { ...realIo, open: (q, f, m) => { if (f === "w") step(); return realIo.open(q, f, m); }, rename: (a, b) => { step(); return realIo.rename(a, b); } };
+    const fsx = { ...fs, mkdirSync: (...a) => { step(); return fs.mkdirSync(...a); }, unlinkSync: (...a) => { step(); return fs.unlinkSync(...a); }, rmdirSync: (...a) => { step(); return fs.rmdirSync(...a); } };
+    return real(paths, data, { ...opts, io, fsx });
+  };
+}
+/** The fixtures' chain and one more entry (seq 6, a policy entry by the native device): a chain grown since. */
+async function longerChain() {
+  const st = await replayChain(ENTRIES, { aud: AUD, fleet: FLEET });
+  const body = { fleet: FLEET, aud: AUD, seq: 6, prev: st.head, op: "policy", at_ms: T0, auth_time_ms: T0, policy: { require_native_for_widening: false } };
+  return [...ENTRIES, seal("sb.device-chain.v1", { kind: "device", id: F.ids.device_native, alg: "ed25519", key: N.key }, body, N)];
+}
+const pinOf = (h) => JSON.parse(readFileSync(join(h.p.identity, "pin"), "utf8"));
+
+test("d3r6: a crash at every boundary of the identity's write: never BROKEN, and the next run completes the same attempt", async () => {
+  let paired = false;
+  for (let k = 1; !paired; k++) {
+    const h = setup();
+    const effects = { n: 0 };
+    const r = await h.run(undefined, { onSleep: approveSoon(h), pairWrite: await crashingWrite(k, effects) });
+    if (r.code === 0) { paired = true; assert.ok(k > ENTRIES.length + 2, "every boundary was crossed"); break; }
+    assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, `k=${k}`);
+    const x = h.intent();
+    assert.ok(x?.pairing, `k=${k}: the attempt kept`);
+    assert.ok(["FRESH", "PAIRING", "PAIRED"].includes(await h.state()), `k=${k}: ${await h.state()}`);
+    const again = await h.run([]);
+    assert.deepEqual(again.line, { v: 1, paired: true }, `k=${k}`);
+    assert.equal(await h.state(), "PAIRED", `k=${k}`);
+    assert.equal(h.intentBytes(), null, `k=${k}: the intent removed`);
+    assert.equal(h.svc.only().host, x.host, `k=${k}: the same attempt`);
+  }
+});
+
+test("d3r6: interrupted after the pin (PAIRING), then the retry interrupted at every boundary of its own write (the same chain, or one grown since): the next run resumes the same approved attempt and pairs", async () => {
+  const longer = await longerChain();
+  for (const grown of [false, true]) {
+    let done = false;
+    for (let k2 = 1; !done; k2++) {
+      const h = setup();
+      // the first run: the pin saved, the certificate not
+      const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+      const noCert = async (paths, data, opts) => real(paths, data, { ...opts, io: { ...realIo, rename: (a, b) => { if (b.endsWith("host-cert")) throw new Error("crash"); return realIo.rename(a, b); } } });
+      assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h), pairWrite: noCert })).line, { v: 1, refused: "outcome_unknown" });
+      assert.equal(await h.state(), "PAIRING");
+      const x = h.intent();
+      if (grown) h.svc.entries = longer;
+      const what = `grown=${grown} k2=${k2}`;
+      const r = await h.run([], { pairWrite: await crashingWrite(k2) });
+      if (r.code === 0) { done = true; assert.equal(await h.state(), "PAIRED", what); break; }
+      assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, what);
+      assert.ok(["PAIRING", "PAIRED"].includes(await h.state()), `${what}: ${await h.state()}`);
+      assert.deepEqual(h.intent(), x, `${what}: the same attempt kept`);
+      const again = await h.run([]);
+      assert.deepEqual(again.line, { v: 1, paired: true }, what);
+      assert.equal(await h.state(), "PAIRED", what);
+      assert.equal(pinOf(h).seq, grown ? 6 : 5, what);
+      assert.equal(h.intentBytes(), null, what);
+    }
+  }
+});
+
+test("d3r6: a saved pin never moves back: a retry whose chain ends below it (a valid chain, the certificate still verifying) is chain_fork, the pin kept at its sequence", async () => {
+  const h = setup({ entries: await longerChain() });
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  const noCert = async (paths, data, opts) => real(paths, data, { ...opts, io: { ...realIo, rename: (a, b) => { if (b.endsWith("host-cert")) throw new Error("crash"); return realIo.rename(a, b); } } });
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h), pairWrite: noCert })).line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(await h.state(), "PAIRING");
+  const saved = readFileSync(join(h.p.identity, "pin"));
+  assert.equal(pinOf(h).seq, 6);
+  h.svc.entries = ENTRIES; // (the service's chain now ends at 5)
+  h.writes.length = 0;
+  // the guard in the writer itself too: its own replay against the pin on disk
+  for (const extra of [{}, { classify: async (pp) => ({ ...(await classify(pp, { machineId: machine, brokerUid: UID, rootUid: UID })), state: "FRESH" }) }]) {
+    const r = await h.run([], extra);
+    assert.deepEqual(r.line, { v: 1, refused: "chain_fork" }, JSON.stringify(Object.keys(extra)));
+    assert.deepEqual(readFileSync(join(h.p.identity, "pin")), saved, "the pin byte-identical, at seq 6");
+    assert.equal(await h.state(), "PAIRING");
+    assert.ok(h.intent(), "the attempt kept");
+  }
+  h.svc.entries = await longerChain();
+  assert.deepEqual((await h.run([])).line, { v: 1, paired: true }, "the chain through the pin pairs");
+  assert.equal(pinOf(h).seq, 6);
+});
+
+test("d3r6: the ownership lock lost while the real writer verifies the chain, before its first write: outcome_unknown, the intent kept, no identity file published; the rerun pairs", async () => {
+  const h = setup();
+  let held = true;
+  const lock = async () => ({ release() {}, held: () => held });
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  // (the writer runs to its first await, the chain's replay; the lock is lost there)
+  const r = await h.run(undefined, { lock, onSleep: approveSoon(h), pairWrite: (...a) => { const p = real(...a); held = false; return p; } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(h.writes.length, 1, "the writer was reached");
+  assert.deepEqual(h.identityFiles(), [PAIRING], "nothing published");
+  assert.equal(await h.state(), "FRESH");
+  assert.ok(h.intent()?.pairing, "the attempt kept");
+  assert.deepEqual((await h.run([])).line, { v: 1, paired: true });
+});
+
+test("d3r6: a 200 create reply with another well-formed pairing id and an invalid state saves nothing: outcome_unknown, the pairing id unset; the valid retry polls and completes", async () => {
+  const h = setup();
+  const pair = h.svc.pair;
+  let n = 0;
+  h.svc.pair = async (...a) => { const r = await pair(...a); return ++n === 1 ? { status: 200, json: { pairing: newId(), state: "bogus" } } : r; };
+  const r = await h.run();
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  const x = h.intent();
+  assert.ok(x, "the attempt kept");
+  assert.equal(Object.hasOwn(x, "pairing"), false, "no pairing id saved");
+  await h.svc.approve(x.host);
+  h.svc.log.length = 0;
+  assert.deepEqual((await h.run([])).line, { v: 1, paired: true });
+  assert.deepEqual(h.svc.log.slice(0, 2), ["pair", "result"], "re-POSTed, then polled");
+  // every other malformed shape with a well-formed id: nothing saved either
+  for (const json of [{ pairing: newId(), state: "approved", extra: 1 }, { pairing: newId(), code: "short", expires_at_ms: 1 }, { pairing: newId(), code: "abcdefgh", expires_at_ms: "1" }, { pairing: newId() }]) {
+    const g = setup();
+    g.svc.pair = async () => ({ status: 200, json });
+    assert.deepEqual((await g.run()).line, { v: 1, refused: "outcome_unknown" }, JSON.stringify(json));
+    assert.equal(Object.hasOwn(g.intent(), "pairing"), false, JSON.stringify(json));
+  }
+});
+
+test("d3r6: the arguments are checked before any filesystem effect: a missing or malformed fleet fingerprint on a fresh host is bad_form, nothing sent, no identity directory made (a malformed --fleet takes no lock); nor with the lock lost before the first intent", async () => {
+  const cases = [[["--fleet", "abc", "--service", AUD], null], [["--service", AUD], null], [["--service", AUD], "not-a-fingerprint"]];
+  for (const [argv, answer] of cases) {
+    const h = setup({ answer });
+    assert.equal(existsSync(h.p.identity), false, "(a fresh host: no identity directory)");
+    let locks = 0;
+    const r = await h.run(argv, { lock: async () => { locks++; return { release() {}, held: () => true }; } });
+    assert.deepEqual(r.line, { v: 1, refused: "bad_form" }, JSON.stringify([argv, answer]));
+    assert.deepEqual(h.svc.log, [], "nothing sent");
+    assert.equal(existsSync(h.p.identity), false, "no identity directory");
+    if (argv[0] === "--fleet") assert.equal(locks, 0, "no lock taken");
+  }
+  const h = setup();
+  const r = await h.run(undefined, { lock: async () => ({ release() {}, held: () => false }) });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(existsSync(h.p.identity), false, "no identity directory without the lock");
 });

@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { kernelProvider, metaError, FRAME, LOG_BYTES } from "../lib/fleet/host/kernel-provider.mjs";
+import { kernelProvider, metaError, closeRecord, FRAME, LOG_BYTES } from "../lib/fleet/host/kernel-provider.mjs";
 
 const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-fd.mjs", import.meta.url));
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -443,4 +443,84 @@ test("behind the real streams layer, every reply before the child's close reache
   await pump;
   assert.deepEqual(closed, { reason: "done" });
   assert.deepEqual(got.map((m) => m.n), [0, 1, 2, 3, 4]);
+});
+
+async function tempBin(name, body) {
+  const { mkdtempSync, writeFileSync, chmodSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(tmpdir() + "/sb-kp-bin-");
+  writeFileSync(dir + "/" + name, body);
+  chmodSync(dir + "/" + name, 0o755);
+  return dir;
+}
+
+test("no kernel_cmd and no sagebrush on PATH: the stream is refused in words, nothing started", async () => {
+  let spawned = false;
+  const p = kernelProvider({ env: { PATH: "/nonexistent-dir" }, spawn: () => { spawned = true; throw new Error("x"); }, killGroup: () => {} })({});
+  const s = fakeStream();
+  await p.run(s, {});
+  assert.equal(spawned, false);
+  assert.deepEqual(s.closes, [["error", "no kernel command: set kernel_cmd in host.json (no sagebrush on PATH)"]]);
+});
+
+test("no kernel_cmd: the sagebrush on PATH is run directly, with fd 3", async () => {
+  const dir = await tempBin("sagebrush", `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`);
+  const pids = new Set();
+  const p = kernelProvider({ env: { PATH: dir + ":/usr/bin:/bin" },
+    spawn: (c, a, o) => { const k = spawn(c, a, o); pids.add(k.pid); return k; },
+    killGroup: (g, sig) => { assert.ok(pids.has(g)); try { process.kill(-g, sig); } catch {} } })({});
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ echo: "via PATH" }));
+  await until(() => s.sent.length === 1, "the echo");
+  assert.deepEqual(s.sent, [{ echoed: "via PATH" }]);
+  s.push(JSON.stringify({ bye: 1 }));
+  await ran;
+  assert.deepEqual(s.closes, [["done"]]);
+});
+
+test("an npx-shaped wrapper (the bin run in a child with only fds 0-2) can't serve: the gateway never gets fd 3", async () => {
+  const dir = await tempBin("npxlike", `#!/bin/sh\nexec "${process.execPath}" -e 'const r=require("child_process").spawnSync(process.argv[1], process.argv.slice(2), {stdio:"inherit"}); process.exit(r.status ?? 1)' "${process.execPath}" "${FAKE}" "$@"\n`);
+  const t = setup();
+  const p = kernelProvider({ cmd: [dir + "/npxlike"], spawn: (c, a, o) => { const k = spawn(c, a, o); t.pids.add(k.pid); return k; },
+    killGroup: (g, sig) => { assert.ok(t.pids.has(g)); try { process.kill(-g, sig); } catch {} } })({});
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  await ran;
+  assert.equal(s.closes[0][0], "error");
+  assert.match(s.closes[0][1], /the kernel exited \(\d+\)/);
+  assert.deepEqual(s.sent, []);
+});
+
+test("a close record is any JSON object with exactly close (and reason), in any key order and spacing; never forwarded", async () => {
+  assert.deepEqual(closeRecord('{"close":1000}'), { close: 1000 });
+  assert.deepEqual(closeRecord(' { "reason" : "bye", "close" : 1000 } '), { reason: "bye", close: 1000 });
+  for (const no of ['{"close":"1000"}', '{"close":1000,"x":1}', '{"echoed":"close"}', '[1000]', '{"close":1000,"reason":5}']) assert.equal(closeRecord(no), null, no);
+  const { p } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ raw_line: ' { "reason": "bye",  "close": 1000 }', then_exit: 1 }));
+  await ran;
+  assert.deepEqual(s.sent, []);
+  assert.deepEqual(s.closes, [["done"]]);
+});
+
+test("a character left incomplete at the end of the child's output is flushed to the log (U+FFFD), within the cap", async () => {
+  const logs = [];
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const io = new PassThrough(), status = new PassThrough(), out = new PassThrough();
+  const leader = Object.assign(new EventEmitter(), { pid: 818181, stdio: [null, null, null, io, status], stdout: out, stderr: null });
+  const p = kernelProvider({ cmd: ["x"], spawn: () => leader, killGroup: () => {}, log: (l) => logs.push(l) })({});
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  out.write(Buffer.from([0x61, 0xc3]));
+  out.end();
+  await new Promise((r) => setTimeout(r, 50));
+  status.write("exit 0\n");
+  io.end();
+  leader.emit("exit", 0, null);
+  await ran;
+  assert.ok(logs.join("").includes("a"), logs.join("|"));
+  assert.ok(logs.join("").includes("\ufffd"), logs.join("|"));
 });

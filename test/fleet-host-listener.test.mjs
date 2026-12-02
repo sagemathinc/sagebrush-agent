@@ -437,11 +437,13 @@ test("DEV ONLY dev_page_origins: only exact loopback http origins, at most 4, an
   const { parseDevPageOrigins, startListener } = await import("../lib/fleet/host/listener.mjs");
   assert.deepEqual(parseDevPageOrigins(undefined, AUD), []);
   assert.deepEqual(parseDevPageOrigins(["http://127.0.0.1:7783", "http://localhost:1"], AUD), ["http://127.0.0.1:7783", "http://localhost:1"]);
-  for (const bad of ["https://127.0.0.1:7783", "http://127.0.0.1", "http://127.0.0.2:7783", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:7783/", "http://evil.example:80", "*", 7783]) {
+  for (const bad of ["http://127.0.0.1:80", "http://localhost:80", "https://127.0.0.1:7783", "http://127.0.0.1", "http://127.0.0.2:7783", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:7783/", "http://evil.example:80", "*", 7783]) {
     assert.throws(() => parseDevPageOrigins([bad], AUD), (e) => e.code === "bad_form", String(bad));
   }
   assert.throws(() => parseDevPageOrigins("http://127.0.0.1:7783", AUD), (e) => e.code === "bad_form");
   assert.throws(() => parseDevPageOrigins(Array.from({ length: 5 }, (_, i) => `http://127.0.0.1:${7780 + i}`), AUD), (e) => e.code === "bad_form");
   assert.throws(() => parseDevPageOrigins(["http://127.0.0.1:7783"], "https://sagebrush.space"), (e) => e.code === "bad_form", "PROD");
   await assert.rejects(startListener({ listen: [], self: { host: newId(), aud: "https://sagebrush.space", fleet: newId() }, devPageOrigins: ["http://127.0.0.1:7783"] }), (e) => e.code === "bad_form", "the listener refuses it for PROD too");
+  // (no audience at all, with an explicit channel origin: still refused, the dev audience must be named)
+  await assert.rejects(startListener({ listen: [], origin: "https://channel-dev.sagebrush.space", self: { host: newId(), fleet: newId() }, devPageOrigins: ["http://127.0.0.1:7783"] }), (e) => e.code === "bad_form", "no audience");
 });

@@ -20,7 +20,7 @@ let n = 140;
 const key = () => keyFromSeed(new Uint8Array(32).fill(n++));
 
 /** A fleet with a native device, two hosts (each a certificate and an X25519 key), an agent, the host's store. */
-async function setup(t, { bounds } = {}) {
+async function setup(t, { bounds, devPageOrigins } = {}) {
   const fleet = newId(), agent = newId(), ctx = { aud: AUD, fleet };
   const N = key(), nId = newId(), rec = key();
   const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
@@ -40,7 +40,7 @@ async function setup(t, { bounds } = {}) {
   const revoked = new Set();
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: me.host, aud: AUD, fleet }, encKey: me.encKey, cert: me.cert, chain: () => chain, store,
     live: () => {}, peerLive: (c) => { if (revoked.has(c.body.host)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
-    onSession: (s) => sessions.push(s), log: (e) => events.push(e), ...(bounds ? { bounds } : {}) });
+    onSession: (s) => sessions.push(s), log: (e) => events.push(e), ...(bounds ? { bounds } : {}), ...(devPageOrigins ? { devPageOrigins } : {}) });
   t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const port = L.addresses()[0].port;
   let gen = 1;
@@ -296,4 +296,31 @@ test("the session as the frame layer sees it: the verified signer (device, bindi
   assert.deepEqual(await closed, { closed: 4001 });
   await hs.whenClosed;
   assert.deepEqual(calls, [1, 2], "every close callback, once");
+});
+
+test("DEV ONLY dev_page_origins: a dev host given a loopback page origin admits a browser from it (and still the channel origin); without it the same Origin is refused before the upgrade", async (t) => {
+  const PAGE = "http://127.0.0.1:7783";
+  const s = await setup(t, { devPageOrigins: [PAGE] });
+  const a = await browserOpen(s, s.session(), { origin: PAGE });
+  assert.ok(a.ws, JSON.stringify(a));
+  const b = await browserOpen(s, s.session(), { origin: ORIGIN });
+  assert.ok(b.ws, "the channel origin as before");
+  a.ws.close(); b.ws.close();
+  // (another loopback port, or https, is still refused)
+  for (const origin of ["http://127.0.0.1:7784", "https://127.0.0.1:7783"]) assert.deepEqual(await browserOpen(s, s.session(), { origin }), { status: 404 }, origin);
+  const plain = await setup(t);
+  assert.deepEqual(await browserOpen(plain, plain.session(), { origin: PAGE }), { status: 404 }, "off by default");
+});
+
+test("DEV ONLY dev_page_origins: only exact loopback http origins, at most 4, and only on the dev audience (refused for PROD, by the parser and by the listener itself)", async () => {
+  const { parseDevPageOrigins, startListener } = await import("../lib/fleet/host/listener.mjs");
+  assert.deepEqual(parseDevPageOrigins(undefined, AUD), []);
+  assert.deepEqual(parseDevPageOrigins(["http://127.0.0.1:7783", "http://localhost:1"], AUD), ["http://127.0.0.1:7783", "http://localhost:1"]);
+  for (const bad of ["https://127.0.0.1:7783", "http://127.0.0.1", "http://127.0.0.2:7783", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:7783/", "http://evil.example:80", "*", 7783]) {
+    assert.throws(() => parseDevPageOrigins([bad], AUD), (e) => e.code === "bad_form", String(bad));
+  }
+  assert.throws(() => parseDevPageOrigins("http://127.0.0.1:7783", AUD), (e) => e.code === "bad_form");
+  assert.throws(() => parseDevPageOrigins(Array.from({ length: 5 }, (_, i) => `http://127.0.0.1:${7780 + i}`), AUD), (e) => e.code === "bad_form");
+  assert.throws(() => parseDevPageOrigins(["http://127.0.0.1:7783"], "https://sagebrush.space"), (e) => e.code === "bad_form", "PROD");
+  await assert.rejects(startListener({ listen: [], self: { host: newId(), aud: "https://sagebrush.space", fleet: newId() }, devPageOrigins: ["http://127.0.0.1:7783"] }), (e) => e.code === "bad_form", "the listener refuses it for PROD too");
 });

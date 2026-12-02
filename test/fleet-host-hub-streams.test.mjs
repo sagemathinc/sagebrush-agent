@@ -89,7 +89,7 @@ test("dispatch gates every open before open_ok (audited, every refusal included)
   await open("chat", { agent: "nope", text: "SECRET-CONTENT" });
   assert.ok(!JSON.stringify(lines).includes("SECRET"), "no meta in the audit");
   for (const l of lines) assert.ok(Object.keys(l).every((k) => ["op", "device", "host", "scope", "type", "outcome", "reason"].includes(k)), JSON.stringify(l));
-  assert.deepEqual(lines.filter((l) => l.outcome === "refuse").map((l) => l.reason), ["engine-off", "engine-off", "not-owner", "engine-off", "no-agent", "suspended", "no-agent"]);
+  assert.deepEqual(lines.filter((l) => l.outcome === "refuse").map((l) => l.reason), ["engine-off", "engine-off", "not-owner", "forbidden", "engine-off", "no-agent", "suspended", "no-agent"]);
   assert.equal(runs.length, 3, "a handler runs only for an accepted open");
   H.stop();
 });
@@ -179,4 +179,30 @@ test("dispatch's reasons as streams refuse reasons", () => {
   assert.equal(refuseReason("kernel", "scope"), "no-engine-right");
   assert.equal(refuseReason("terminal", "not-owner"), "no-engine-right");
   for (const r of ["not-own", "no-agent", "mode", "suspended", "scope", "unknown-type"]) assert.equal(refuseReason("chat", r), "forbidden", r);
+});
+
+test("Codex at cb0c2e5: an open the provider refuses is audited as a refusal, never 'open'; a provider check that outlives host_engine turning off ends in engine-off, the handler never run", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const H = serveStreams(hub, { providers: providers(runs, {
+    kernel: () => ({ run: echo(runs)().run, accept: async () => { await gate; return true; } }),
+    terminal: () => ({ run: echo(runs)().run, accept: () => "forbidden" }),
+  }), agentExists: (a) => a === "a", audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const t = code(() => cl.open("terminal", {}));
+  await w.run();
+  assert.equal(await t, "forbidden");
+  assert.deepEqual(lines.map((l) => [l.type, l.outcome, l.reason ?? null]), [["terminal", "refuse", "forbidden"]], "one line, the refusal");
+  // (the kernel's provider check is still pending when the grant turns host_engine off)
+  const k = code(() => cl.open("kernel", {}));
+  await w.run();
+  hub.engine = false;
+  release();
+  await w.run();
+  assert.equal(await k, "engine-off");
+  assert.equal(runs.length, 0, "no handler ran");
+  assert.deepEqual(lines.at(-1), { op: "stream", device: "dev1", host: "h1", scope: "host", type: "kernel", outcome: "refuse", reason: "engine-off" });
+  H.stop();
 });

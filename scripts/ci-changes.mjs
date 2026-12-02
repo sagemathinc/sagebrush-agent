@@ -7,7 +7,8 @@
 //
 // Every job runs on any event but pull_request, any git failure, a change under .github/ or to ALL_PATHS, and a
 // link or submodule anywhere (the launcher job installs the whole tree, whose checker refuses any link). Otherwise,
-// per job, a changed path is NOT an input only when it is:
+// per job (fleet-node22 aside: its tests read files across the tree, so only the top-level docs skip it), a changed
+// path is NOT an input only when it is:
 //   - a top-level doc (*.md, LICENSE-*, .mailmap);
 //   - under backup/, launcher/, python/ or scripts/ and not one of the job's own files (OWN) or Node closure;
 //   - a module under lib/ or bin/, or a top-level test/<name>.mjs, outside the job's Node closure (the static import
@@ -168,6 +169,8 @@ export function loadsOf(src) {
 /** A specifier from `file`, as a repo path: relative ones from the file, lib/ bin/ test/ scripts/ ones from the root. */
 function resolveSpec(file, spec) {
   let p;
+  // (Node resolves a relative specifier as a URL: %-escapes name the decoded file; an invalid one names nothing)
+  if (spec.includes("%")) { try { spec = decodeURIComponent(spec); } catch { return null; } }
   if (spec.startsWith("./") || spec.startsWith("../")) p = posix.normalize(posix.join(posix.dirname(file), spec));
   else if (/^(lib|bin|test|scripts)\//.test(spec)) p = posix.normalize(spec);
   else return null; // (a builtin or a package: package.json runs everything)
@@ -212,6 +215,9 @@ const every = (v) => Object.fromEntries(JOBS.map((k) => [k, v]));
 function input(job, p, { files, libWide }) {
   if (OWN[job].some((r) => r.test(p)) || files.has(p)) return true;
   if (/^[^/]+\.md$/.test(p) || /^LICENSE-[^/]*$/.test(p) || p === ".mailmap") return false;
+  // (fleet-node22's tests read files across the tree: backup's shared cases, the launcher's sources for a census, the
+  //  build scripts they run. So for it only the top-level docs above are known not to be inputs)
+  if (job === "fleet") return true;
   if (/^(backup|launcher|python|scripts)\//.test(p)) return false;
   if (/^(lib|bin)\//.test(p) && CODE.test(p)) return libWide;
   if (/^test\/[^/]+$/.test(p) && CODE.test(p)) return false;

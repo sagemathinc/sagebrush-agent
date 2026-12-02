@@ -86,13 +86,13 @@ test("a docs-only change runs no slow job; an unknown path runs every one", () =
 });
 
 test("each job's own files, and a test module none imports", () => {
-  assert.deepEqual(decide("launcher/src/main.rs"), only("launcher"));
-  assert.deepEqual(decide("backup/src/main.rs"), only("backup", "launcher"));
-  assert.deepEqual(decide("python/tests/test_rules.py"), only("python"));
-  assert.deepEqual(decide("scripts/seccomp-policy-ci.sh"), only("seccomp", "launcher")); // (the launcher's scripts name it)
+  assert.deepEqual(decide("launcher/src/main.rs"), only("launcher", "fleet"));
+  assert.deepEqual(decide("backup/src/main.rs"), only("backup", "launcher", "fleet"));
+  assert.deepEqual(decide("python/tests/test_rules.py"), only("python", "fleet"));
+  assert.deepEqual(decide("scripts/seccomp-policy-ci.sh"), only("seccomp", "launcher", "fleet")); // (the launcher's scripts name it)
   assert.deepEqual(decide("schema/fleet/agent-seccomp-policy.json"), ALL);
   assert.deepEqual(decide("lib/claude-pin.json"), only("backup", "launcher", "seccomp", "fleet"));
-  assert.deepEqual(decide("test/agent-log.test.mjs"), only());
+  assert.deepEqual(decide("test/agent-log.test.mjs"), only("fleet")); // (fleet-node22 counts everything but the top-level docs)
   assert.deepEqual(decide("test/fleet-new.test.mjs"), only("fleet"));
 });
 
@@ -134,9 +134,9 @@ test("CLI: a rename out of backup/ counts the deleted path; a non-ASCII path is 
   fs.mkdirSync(join(r.dir, "python"));
   r.git("mv", "backup/sample.rs", "python/sample.rs");
   const head = r.commit();
-  assert.deepEqual(cli(r.dir, { EVENT: "pull_request", BASE: base, HEAD: head }), only("backup", "launcher", "python"));
+  assert.deepEqual(cli(r.dir, { EVENT: "pull_request", BASE: base, HEAD: head }), only("backup", "launcher", "python", "fleet"));
   r.put("python/café.txt");
-  assert.deepEqual(cli(r.dir, { EVENT: "pull_request", BASE: head, HEAD: r.commit() }), only("python"));
+  assert.deepEqual(cli(r.dir, { EVENT: "pull_request", BASE: head, HEAD: r.commit() }), only("python", "fleet"));
   r.put(".github/café.yml");
   const h3 = r.commit();
   assert.deepEqual(cli(r.dir, { EVENT: "pull_request", BASE: base, HEAD: h3 }), ALL);
@@ -177,7 +177,7 @@ test("every script a gated job's steps run (and every script those run) is an in
     if (head) { job = JOB[head[1]] ?? null; continue; }
     // (a step's working-directory would make its bare script names relative to it, which this row doesn't follow:
     //  a gated job that uses one must change this row and the gate together)
-    if (job) assert.ok(!/^\s+working-directory:/.test(line), `${job}: a working-directory in a gated job (the gate's inputs need updating)`);
+    if (job) assert.ok(!/working-directory\s*:/.test(line), `${job}: a working-directory in a gated job (the gate's inputs need updating)`);
     if (job) for (const s of named(line)) found[job].add(s);
   }
   for (const [job, scripts] of Object.entries(found)) {
@@ -193,22 +193,21 @@ test("every script a gated job's steps run (and every script those run) is an in
   }
 });
 
-test("CLI: the closure is the merge tree's: main adding an import of a script the PR changes runs the job", () => {
+test("CLI: the closure is the merge tree's: main adding an import of a file the PR changes runs the job", () => {
   const r = repo();
-  r.put("test/tags.test.mjs", 'import "../lib/tags.mjs";\n');
-  r.put("lib/tags.mjs", "export const x = 1;\n");
+  r.put("scripts/seccomp-policy.mjs", "export const x = 1;\n");
   r.put("lib/other.mjs", "export const y = 1;\n");
   const base = r.commit();
   r.git("checkout", "-q", "-b", "pr");
   r.put("lib/other.mjs", "export const y = 2;\n");
   const head = r.commit();
   r.git("checkout", "-q", "-");
-  r.put("lib/tags.mjs", 'import "./other.mjs";\nexport const x = 1;\n');
+  r.put("scripts/seccomp-policy.mjs", 'import "../lib/other.mjs";\nexport const x = 1;\n');
   const main = r.commit();
   r.git("-c", "commit.gpgsign=false", "merge", "-q", "--no-edit", "-m", "m", "pr");
   const merge = r.git("rev-parse", "HEAD");
-  assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head }).fleet, false, "(the head's closure alone misses it)");
-  assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head, MERGE: merge }).fleet, true);
+  assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head }).seccomp, false, "(the head's closure alone misses it)");
+  assert.equal(cli(r.dir, { EVENT: "pull_request", BASE: main, HEAD: head, MERGE: merge }).seccomp, true);
 });
 
 test("a .gitattributes anywhere runs everything (export-ignore or a filter changes what the jobs' archives hold)", () => {
@@ -220,4 +219,22 @@ test("the lexer decodes escapes as JavaScript does: an escaped specifier still n
   assert.deepEqual(loadsOf('import "./seccomp-\\u0070olicy.mjs";').specs, ["./seccomp-policy.mjs"]);
   assert.deepEqual(loadsOf('import "./a\\x2fb.mjs";').specs, ["./a/b.mjs"]);
   assert.deepEqual(loadsOf('import "./\\u{63}.mjs";').specs, ["./c.mjs"]);
+});
+
+test("fleet-node22's tests read files across the tree: a change under backup/, launcher/ or scripts/ runs it", () => {
+  for (const p of ["backup/tests/gen-tmp-cases.json", "launcher/src/digest.rs", "scripts/backup-build.sh"]) assert.equal(decide(p).fleet, true, p);
+  assert.equal(decide("README.md").fleet, false);
+});
+
+test("a %-escaped relative specifier resolves as Node resolves it (a URL): the decoded file is in the closure", () => {
+  const c = importClosure(new Map([["scripts/seccomp-policy.mjs", 'import "./ci%2Dgate-probe.mjs";\n'], ["scripts/ci-gate-probe.mjs", ""]]));
+  assert.ok(c.seccomp.files.has("scripts/ci-gate-probe.mjs"));
+});
+
+test("the slow jobs run when the gate itself fails (only a gate that ran and said false skips one)", () => {
+  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8");
+  for (const k of ["fleet", "backup", "launcher", "seccomp", "python"]) {
+    assert.ok(yml.includes(`if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.${k} == 'true') }}`), k);
+  }
+  assert.ok(!/if: needs\.changes\.outputs\.\w+ == 'true'\s*$/m.test(yml), "no job gated on the output alone");
 });

@@ -85,7 +85,8 @@ jobs:
   # the shared vectors (test/fixtures/fleet-fixtures.json). No dependencies needed.
   fleet-node22:
     needs: changes
-    if: needs.changes.outputs.fleet == 'true'
+    # (a failed gate runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.fleet == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -103,7 +104,8 @@ jobs:
   # restores with no /proc (`sudo unshare -m`), as the runner's filesystem view has none.
   backup:
     needs: changes
-    if: needs.changes.outputs.backup == 'true'
+    # (a failed gate runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backup == 'true') }}
     # (a pinned image: the backup binary's C toolchain is part of its pin; scripts/backup-build.sh)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -157,7 +159,8 @@ jobs:
   # kernel without it fail the job rather than skip them.
   launcher:
     needs: changes
-    if: needs.changes.outputs.launcher == 'true'
+    # (a failed gate runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.launcher == 'true') }}
     # (a pinned image: it builds the backup binary too, whose C toolchain is part of its pin)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -203,7 +206,8 @@ jobs:
   # used only to pull the image by digest and fetch the five hash-pinned .debs, before the run.
   seccomp-policy:
     needs: changes
-    if: needs.changes.outputs.seccomp == 'true'
+    # (a failed gate runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.seccomp == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -220,7 +224,8 @@ jobs:
   # pycparser), is installed by hash.
   fleet-python:
     needs: changes
-    if: needs.changes.outputs.python == 'true'
+    # (a failed gate runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

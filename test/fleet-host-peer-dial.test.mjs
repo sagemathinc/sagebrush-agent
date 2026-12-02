@@ -706,16 +706,19 @@ test("a re-read that replaces the chain in the await gap before publication is c
   t.after(() => { F.chain = chain0; });
   const revokedIn = new Set();
   // (a re-read as a microtask: it lands while the awaited check resumes, after the check and before publication)
-  const swap = () => queueMicrotask(() => { const next = { ...F.chain }; revokedIn.add(next); F.chain = next; });
-  // (inbound: the accept's check passes against the chain it began with and schedules the swap)
+  const swap = (revoke = true) => queueMicrotask(() => { const next = { ...F.chain }; if (revoke) revokedIn.add(next); F.chain = next; });
+  // (inbound: the accept's check passes against the chain it began with and schedules a swap that still admits the
+  //  peer; that recheck passes and schedules one that revokes it, so only a recheck repeated while the chain changes
+  //  sees it)
   let calls = 0;
   const C = await hostOn(t, F, await F.mkHost(), { peerLive: () => {
-    if (calls++ === 0) swap();
+    const n = calls++;
+    if (n < 2) swap(n === 1);
     if (revokedIn.has(F.chain)) throw new FleetError("host_revoked", "revoked in the new chain");
   } });
   await assert.rejects(B.dial(C), (e) => e instanceof PeerUnreachable);
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(calls, 2, "checked again against the new chain");
+  assert.equal(calls, 3, "checked again against each new chain");
   assert.equal(C.accepted.length, 0, "nothing published");
   // (outbound: a dialed session whose adopt check passes and schedules the swap isn't adopted)
   F.chain = chain0;

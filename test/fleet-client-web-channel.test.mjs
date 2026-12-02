@@ -135,10 +135,15 @@ test("socketSink: a write is done only once its bytes leave the socket's buffer,
 
 test("the url: ws:// or wss:// with a host and a path only; a bad one is bad_form, a socket that can't be made is unreachable", async () => {
   const base = { connect: () => { throw new Error("no"); }, aud: AUD, fleet: newId(), host: newId(), hostKey: new Uint8Array(32), host_gen: 1, device };
-  for (const url of ["ws://", "wss://", "http://127.0.0.1/x", "ws://127.0.0.1/x?y=1", "ws://127.0.0.1/x#f", "ws://u:p@127.0.0.1/x", "not a url"]) {
+  for (const url of ["ws://", "wss://", "http://127.0.0.1/x", "ws://127.0.0.1/x?y=1", "ws://127.0.0.1/x#f", "ws://u:p@127.0.0.1/x", "not a url", "ws://127.0.0.1/x?", "ws://127.0.0.1/x#", "ws://@127.0.0.1/x"]) {
     await assert.rejects(openWebChannel({ ...base, url }), (e) => e.code === "bad_form", url);
   }
-  await assert.rejects(openWebChannel({ ...base, url: "ws://127.0.0.1:9/fleet/v1/channel" }), (e) => e.code === "unreachable", "the socket constructor throws");
+  const handed = [];
+  await assert.rejects(openWebChannel({ ...base, url: "ws://127.0.0.1:9/fleet/v1/channel", connect: (url) => { handed.push(url); throw new Error("no"); } }), (e) => e.code === "unreachable", "the socket constructor throws");
+  assert.equal(handed.length, 1);
+  assert.ok(handed[0].startsWith("ws://127.0.0.1:9/fleet/v1/channel?"), "the socket's URL is the parsed one, then the open's query");
+  assert.equal(handed[0].split("?").length, 2, "one query, the open's");
+  assert.ok(!handed[0].includes("#"));
 });
 
 test("a host that accepts and never answers message 2: the open is bounded (timeout) and the socket closed", async () => {

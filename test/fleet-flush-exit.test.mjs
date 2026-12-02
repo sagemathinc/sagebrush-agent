@@ -35,3 +35,34 @@ test("the control: process.exit right after the writes loses the queued output (
   const r = await child("exit");
   assert.ok(!r.out.endsWith('{"v":1,"paired":true}\n'), `lost: got ${r.out.length} of ${N + 23} bytes`);
 });
+
+/** A child that writes N bytes and a final line, then flushAndExit(3, { ms }); the parent controls how it reads. */
+function child3(read, { ms = 1500 } = {}) {
+  const src = `import { flushAndExit } from ${JSON.stringify(FLUSH)};
+    process.stdout.write("x".repeat(${N}) + "\\n");
+    process.stdout.write(JSON.stringify({ v: 1, paired: true }) + "\\n");
+    await flushAndExit(3, { ms: ${ms} });`;
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const ch = spawn(process.execPath, ["--input-type=module", "-e", src], { stdio: ["ignore", "pipe", "pipe"] });
+    let err = "";
+    ch.stderr.on("data", (d) => { err += d; });
+    read(ch.stdout);
+    const guard = setTimeout(() => ch.kill("SIGKILL"), 10_000); // (a child that never exits fails the row, it doesn't hang it)
+    ch.on("exit", (code) => { clearTimeout(guard); resolve({ code, err, ms: Date.now() - t0 }); });
+  });
+}
+
+test("a reader that closes early (head -c 10): the command's own exit code stands, with no unhandled EPIPE trace", { skip }, async () => {
+  const r = await child3((out) => { out.once("data", () => out.destroy()); });
+  assert.equal(r.code, 3, r.err);
+  assert.doesNotMatch(r.err, /EPIPE|Unhandled|Error/);
+});
+
+test("a reader that keeps the pipe open but never reads: the process still exits, at the flush bound, with its code", { skip }, async () => {
+  let keep = null;
+  const r = await child3((out) => { out.pause(); keep = out; }, { ms: 1500 });
+  assert.equal(r.code, 3);
+  assert.ok(r.ms >= 1400 && r.ms < 10_000, `exited after ${r.ms} ms`);
+  keep.destroy();
+});

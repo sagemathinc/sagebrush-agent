@@ -1,0 +1,124 @@
+// UNREVIEWED (tech debt, tracked in sagemathinc/sagebrush#3404): the host's kernel provider (lib/fleet/host/
+// kernel-provider.mjs) against a stand-in gateway child (test/helpers/fake-gateway-fd.mjs) and a fake stream.  Every
+// signal goes through a killGroup that only passes the pid of a child this test spawned (the shared uid: never a
+// sweep, never another process).
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { kernelProvider, metaError, FRAME, LOG_BYTES } from "../lib/fleet/host/kernel-provider.mjs";
+
+const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-fd.mjs", import.meta.url));
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+function fakeStream() {
+  const q = [], waiters = [];
+  let done = false;
+  const s = {
+    id: 7, sent: [], closes: [],
+    push(m) { const b = typeof m === "string" ? enc.encode(m) : m; if (waiters.length) waiters.shift()({ value: b, done: false }); else q.push(b); },
+    end() { done = true; while (waiters.length) waiters.shift()({ value: undefined, done: true }); },
+    send(bytes) { s.sent.push(JSON.parse(dec.decode(bytes))); return Promise.resolve(); },
+    close(reason, detail) { s.closes.push(detail === undefined ? [reason] : [reason, detail]); s.end(); },
+    [Symbol.asyncIterator]() {
+      return { next: () => q.length ? Promise.resolve({ value: q.shift(), done: false }) : done ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => waiters.push(r)) };
+    },
+  };
+  return s;
+}
+
+/** A provider spawning the fake gateway; its signals only reach the children it spawned. */
+function setup(env = {}) {
+  const pids = new Set(), signals = [], logs = [];
+  const p = kernelProvider({
+    cmd: [process.execPath, FAKE],
+    log: (l) => logs.push(l),
+    spawn: (cmd, args, opts) => { const c = spawn(cmd, args, { ...opts, env: { ...process.env, ...env } }); pids.add(c.pid); return c; },
+    killGroup: (pid, sig) => {
+      assert.ok(pids.has(pid), `a signal for a pid this test didn't spawn: ${pid}`);
+      signals.push(sig);
+      try { process.kill(-pid, sig); } catch {}
+    },
+  })({});
+  return { p, pids, signals, logs };
+}
+const until = async (f, what, ms = 10000) => { for (let t = 0; t < ms / 20; t++) { if (f()) return; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`not within ${ms} ms: ${what}`); };
+
+test("meta: at most {lang}, one of the four modes; anything else refused", () => {
+  for (const ok of [undefined, null, {}, { lang: "sage" }, { lang: "matlab" }]) assert.equal(metaError(ok), null, JSON.stringify(ok));
+  for (const bad of [[], "x", { lang: "r" }, { lang: "python", x: 1 }]) assert.ok(metaError(bad), JSON.stringify(bad));
+  const { p } = setup();
+  assert.equal(p.accept({ lang: "r" }), "forbidden");
+  assert.equal(p.accept({ lang: "magma" }), true);
+});
+
+test("one message per line both ways; the child's close 1000 ends the stream done", async () => {
+  const { p, logs } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ echo: "2+3" }));
+  s.push(JSON.stringify({ echo: { nested: [1, 2] } }));
+  await until(() => s.sent.length === 2, "two echoes");
+  assert.deepEqual(s.sent, [{ echoed: "2+3" }, { echoed: { nested: [1, 2] } }]);
+  s.push(JSON.stringify({ bye: 1 }));
+  await ran;
+  assert.deepEqual(s.closes, [["done"]]);
+  assert.ok(logs.some((l) => l.includes("fake gateway up")), "stdout to the host log");
+});
+
+test("the child's other closes, and an exit without a close line, end the stream with an error", async () => {
+  {
+    const { p } = setup();
+    const s = fakeStream();
+    const ran = p.run(s, {});
+    s.push(JSON.stringify({ fail: 1 }));
+    await ran;
+    assert.deepEqual(s.closes, [["error", "1013 slow"]]);
+  }
+  {
+    const { p } = setup();
+    const s = fakeStream();
+    const ran = p.run(s, {});
+    s.push(JSON.stringify({ die: 3 }));
+    await ran;
+    assert.deepEqual(s.closes, [["error", "the kernel exited (3)"]]);
+  }
+});
+
+test("refused in words: a message with a newline, and one over the frame bound", async () => {
+  for (const [msg, why] of [['{"echo":\n1}', /no newline/], ["{" + " ".repeat(FRAME) + "}", /at most/]]) {
+    const { p } = setup();
+    const s = fakeStream();
+    const ran = p.run(s, {});
+    s.push(msg);
+    await ran;
+    assert.equal(s.closes[0][0], "error");
+    assert.match(s.closes[0][1], why);
+  }
+});
+
+test("the stream's end: input closed, then SIGTERM and SIGKILL to the child's group; nothing it started survives", async () => {
+  const { p, signals } = setup({ FAKE_GW_IGNORE_END: "1", FAKE_GW_IGNORE_TERM: "1" });
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ spawn: 1 }));
+  await until(() => s.sent.length === 1, "the grandchild's pid");
+  const grandchild = s.sent[0].child;
+  s.end(); // the page closed the stream
+  await ran;
+  assert.deepEqual(signals.slice(0, 2), ["SIGTERM", "SIGKILL"]);
+  await until(() => { try { process.kill(grandchild, 0); return false; } catch { return true; } }, "the grandchild gone");
+});
+
+test("the child's output in the log is bounded, then one line that the rest was dropped", async () => {
+  const { p, logs } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ loud: LOG_BYTES }));
+  s.push(JSON.stringify({ loud: LOG_BYTES }));
+  s.push(JSON.stringify({ bye: 1 }));
+  await ran;
+  const text = logs.join("\n");
+  assert.ok(text.length < LOG_BYTES + 4096, String(text.length));
+  assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
+});

@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { kernelProvider, metaError, closeRecord, FRAME, LOG_BYTES } from "../lib/fleet/host/kernel-provider.mjs";
+import { kernelProvider, metaError, closeRecord, capBytes, FRAME, LOG_BYTES } from "../lib/fleet/host/kernel-provider.mjs";
 
 const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-fd.mjs", import.meta.url));
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -412,7 +412,9 @@ test("invalid UTF-8 can't inflate the log: 64 KiB of 0xff logs at most 64 KiB (U
   assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
 });
 
-test("behind the real streams layer, every reply before the child's close reaches the page, then done", async () => {
+/** The provider behind the real streams layer (a client and a server over a handshake): sends `first` on a kernel
+ * stream and returns what the page read and its closed result. */
+async function viaStreams(first) {
   const { streams } = await import("../lib/fleet/channel/streams.mjs");
   const { handshake, manualClock, settle, sink } = await import("./fleet-channel-harness.mjs");
   const clock = manualClock();
@@ -436,13 +438,47 @@ test("behind the real streams layer, every reply before the child's close reache
   const st = await client.open("kernel", {});
   const got = [];
   const reading = (async () => { for await (const m of st) got.push(JSON.parse(new TextDecoder().decode(m))); })();
-  await st.send(new TextEncoder().encode(JSON.stringify({ burst: 5, then_bye: 1 })));
+  await st.send(new TextEncoder().encode(JSON.stringify(first)));
   const closed = await Promise.race([st.closed, new Promise((r) => setTimeout(() => r({ reason: "timeout" }), 15000))]);
   await reading.catch(() => {});
   stop = true;
   await pump;
+  return { got, closed };
+}
+
+test("behind the real streams layer, every reply before the child's close reaches the page, then done", async () => {
+  const { got, closed } = await viaStreams({ burst: 5, then_bye: 1 });
   assert.deepEqual(closed, { reason: "done" });
   assert.deepEqual(got.map((m) => m.n), [0, 1, 2, 3, 4]);
+});
+
+test("behind the real streams layer, the child's close reason and its exit status reach the page's closed.detail", async () => {
+  assert.deepEqual((await viaStreams({ fail: 1 })).closed, { reason: "error", detail: "1013 slow" });
+  assert.deepEqual((await viaStreams({ die: 127 })).closed, { reason: "error", detail: "the kernel exited (127)" });
+});
+
+test("a close detail is at most 120 bytes of UTF-8, cut on a code point and well-formed (61 é, emoji, a lone surrogate)", async () => {
+  const B = (x) => Buffer.byteLength(x);
+  for (const [s, want] of [["é".repeat(61), "é".repeat(60)], ["😀".repeat(40), "😀".repeat(30)], ["a".repeat(119) + "😀", "a".repeat(119)],
+                           ["x\uD83D".repeat(50), "x\uFFFD".repeat(30)], ["short", "short"]]) {
+    const c = capBytes(s);
+    assert.equal(c, want);
+    assert.ok(B(c) <= 120 && c.isWellFormed());
+  }
+  // the child's close with an emoji reason: an error whose detail is well-formed and at most 120 bytes, at the provider
+  // and through the real streams layer to the page
+  const raw_line = JSON.stringify({ close: 4000, reason: "😀".repeat(40) });
+  const want = "4000 " + "😀".repeat(28);
+  {
+    const { p } = setup();
+    const s = fakeStream();
+    const ran = p.run(s, {});
+    s.push(JSON.stringify({ raw_line, then_exit: 1 }));
+    await ran;
+    assert.deepEqual(s.closes, [["error", want]]);
+    assert.ok(B(s.closes[0][1]) <= 120 && s.closes[0][1].isWellFormed());
+  }
+  assert.deepEqual((await viaStreams({ raw_line, then_exit: 1 })).closed, { reason: "error", detail: want });
 });
 
 async function tempBin(name, body) {

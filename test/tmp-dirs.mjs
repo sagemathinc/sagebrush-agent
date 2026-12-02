@@ -7,15 +7,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const made = [];
+let armed = false;
 
 export function tmpDir(prefix) {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  if (made.push(dir) === 1) {
+  // (the handlers are in place before the first directory is made: a signal that comes while it is made is handled
+  // once it is recorded, in the same turn)
+  if (!armed) {
+    armed = true;
     process.on("exit", removeAll);
     // (a test file the runner stops, at its timeout or on Ctrl-C, gets a signal and no "exit": removed, then the
     // same signal again with its default action, so the process still ends as it would have)
     for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(sig, () => (removeAll(), process.kill(process.pid, sig)));
   }
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  made.push(dir);
   return dir;
 }
 

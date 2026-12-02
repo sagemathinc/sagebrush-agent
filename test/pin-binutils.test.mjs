@@ -43,7 +43,8 @@ function run(plan, env = {}) {
     process.exit(p.act === "404" ? 22 : 28);
   `);
   // (sha256sum -c: a served file passes unless the pin is all zeros, the script's control)
-  w("sha256sum", 'read -r sum f; [ "$sum" != 0000000000000000000000000000000000000000000000000000000000000000 ] && grep -q "^ok:" "$f"');
+  // (ACCEPT_ANY=1: a verifier that accepts every hash, so the script's own control must catch it)
+  w("sha256sum", 'read -r sum f; [ -n "$ACCEPT_ANY" ] && exit 0; [ "$sum" != 0000000000000000000000000000000000000000000000000000000000000000 ] && grep -q "^ok:" "$f"');
   w("dpkg-deb", 'case "$3" in Package) sed "s/^ok://" "$2";; Version) echo 2.42-4ubuntu2.10;; Architecture) echo amd64;; esac');
   w("dpkg", 'echo "dpkg $*" >> "$SHIM/installed"');
   w("apt-mark", 'echo "apt-mark $*" >> "$SHIM/installed"');
@@ -71,15 +72,23 @@ test("the source that served last goes first: three sources failing slowly cost 
   assert.ok(r.clock < 20 * 60, `simulated fetch time ${r.clock} s`);
 });
 
-test("the whole fetch has a deadline: sources that keep timing out end it in words, well inside the job's limit", { skip }, () => {
-  const r = run(() => ({ act: "timeout", s: 90 }));
+test("the whole fetch has a deadline: slow sources that do serve are cut off at it, in words, before the next request and before any install", { skip }, () => {
+  const r = run(() => ({ act: "ok", s: 89 }), { PIN_BINUTILS_FETCH_S: "300" });
   assert.equal(r.code, 1);
-  assert.match(r.err, /past the fetch deadline \(1200 s\)|no source gave the pinned bytes/);
-  assert.ok(r.clock <= 1200 + 90, `simulated ${r.clock} s`);
+  assert.match(r.err, /past the fetch deadline \(300 s\)/);
+  assert.equal(r.requests.length, 4, "three packages served by 267 s, then 356 s >= 300: the fourth request is the last");
   assert.equal(r.installed, "", "nothing installed");
 });
 
-test("the control still refuses a corrupted pin, and a package no source serves fails before any install", { skip }, () => {
+test("the control: with every package fetched and a verifier that accepts anything, the corrupted-hash check refuses before any install", { skip }, () => {
+  const r = run(() => ({ act: "ok" }), { ACCEPT_ANY: "1" });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /control: a corrupted hash was accepted/);
+  assert.equal(r.requests.length, 8);
+  assert.equal(r.installed, "");
+});
+
+test("a package no source serves fails before any install", { skip }, () => {
   const r = run((s, p) => (p === "libsframe1" ? { act: "404" } : { act: "ok" }));
   assert.equal(r.code, 1);
   assert.match(r.err, /libsframe1_.*: no source gave the pinned bytes/);

@@ -33,7 +33,7 @@ async function setup() {
   const audits = [];
   const adapters = { appendIntent: async () => {}, openIntents: async () => [], audit: (r) => { audits.push(r); } };
   const fenceDir = join(s, "fence");
-  const fx = userEffects({ store, adapters, agents, procs, turns, fenceDir, s });
+  const fx = userEffects({ store, adapters, agents, procs, turns, fenceDir, s, caCheck: () => true }); // (the fake CLIs: no CA bundle needed)
   const sup = new Supervisor({ store, fx, verify, bodyOf, fenceDir, restoreState: () => null });
   const replies = (a) => { try { return readFileSync(join(s, "agents", a, "replies.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); } catch { return []; } };
   return { s, store, sup, fx, procs, agents, turns, audits, fenceDir, replies, close: async () => { turns.stop(); await sup.close(); await store.close(); } };

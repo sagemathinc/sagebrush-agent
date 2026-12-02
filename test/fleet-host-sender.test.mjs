@@ -340,3 +340,28 @@ test("the outbox keeps any text it accepted across a reopen, even 32 KiB of cont
   assert.equal(ob2.outcome(ids[0]), null, "the oldest went");
   assert.equal(ob2.outcome(ids.at(-1)).status, "delivered", "the newest kept");
 });
+
+test("a lookup naming another host's certificate: the dial authenticates THAT host, its session is never used for this one, no frame is sent, and its receipt can't finish the message", async () => {
+  const A = newId(), B = newId();
+  let sB = null;
+  const r = rig({
+    resolve: async (h) => (h === A ? { certBytes: new Uint8Array([2]), urls: ["ws://10.0.0.1:7780", "ws://10.0.0.2:7780"] } : null),
+    // (the dial verifies the certificate it was given, B's, and answers a session with B)
+    dial: async () => { sB = fakeSession(B); r.sessions.set(B, sB); return sB; },
+  });
+  const m = put(r, A);
+  r.snd.kick(A); await settle();
+  assert.equal(sB.frames.length, 0, "nothing sent on B's session");
+  assert.ok(r.events.some((e) => e.dial_failed === A && e.code === "peer_mismatch"));
+  r.snd.onReceipt(sB, { v: 1, op: "receipt", id: m.id, status: "delivered" }); await settle();
+  assert.equal(r.outbox.outcome(m.id).status, "pending", "B's receipt finishes nothing");
+  assert.deepEqual(r.timers.delays(), [BACKOFF_MIN_MS]);
+  // (and a session held under A's name that is somehow another host's: refused before the frame too)
+  const r2 = rig();
+  const wrong = fakeSession(B);
+  r2.sessions.set(A, wrong);
+  const m2 = put(r2, A);
+  r2.snd.kick(A); await settle();
+  assert.equal(wrong.frames.length, 0, "no frame on a session that isn't A's");
+  assert.equal(r2.outbox.outcome(m2.id).status, "pending");
+});

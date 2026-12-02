@@ -43,12 +43,9 @@ fn code_of(extra: &[&str], pre: Option<libc::c_int>) -> String {
         }
     }
     let mut c = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // A refusal before any work (usage, parent_gone) can exit before reading stdin, closing the pipe first: the write
-    // then fails EPIPE, which is that refusal's own effect, never the row's failure. Any other write error is.
-    match c.stdin.take().unwrap().write_all(br#"{"op":"snapshots"}"#) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-        Err(e) => panic!("writing the request: {e}"),
+    // (a run that refuses before it reads its request may have exited already: a broken pipe here is that, not a failure)
+    if let Err(e) = c.stdin.take().unwrap().write_all(br#"{"op":"snapshots"}"#) {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
     }
     let out = c.wait_with_output().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("one JSON line: {}", String::from_utf8_lossy(&out.stdout)));

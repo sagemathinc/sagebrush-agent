@@ -24,7 +24,8 @@ const ENTRIES = F.objects.chain.map(enc);
 const UID = process.getuid?.() ?? -1;
 const machine = () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
 const T0 = 1_800_000_000_000;
-let FP; // the fixtures' fleet fingerprint, shown form
+// the fixtures' fleet fingerprint, shown form (at load, so any row runs alone under --test-name-pattern)
+const FP = (await import("../lib/fleet/index.mjs")).showFingerprint(await (await import("../lib/fleet/index.mjs")).fleetFingerprint(FLEET, ENTRIES[0]));
 
 /** A fake of the service's pairing contract. `clock.now()`: its wall clock (shared with the host's). */
 function fakeService(clock, { pageSize = 256, fleet = FLEET, entries = ENTRIES, chainRate = null } = {}) {
@@ -125,7 +126,6 @@ function setup(o = {}) {
 const approveSoon = (h) => async () => { const r = [...h.svc.byHost.values()].at(-1); if (r && !r.cert) await h.svc.approve(r.host); };
 
 test("the fixtures' fleet fingerprint, normalized: any case, dashes and spaces; anything else is no fingerprint", async () => {
-  FP = (await import("../lib/fleet/index.mjs")).showFingerprint(await (await import("../lib/fleet/index.mjs")).fleetFingerprint(FLEET, ENTRIES[0]));
   assert.equal(await fleetFp(FLEET, ENTRIES[0]), FP.replace(/-/g, ""));
   assert.equal(normalizeFleetFp(FP.toUpperCase().replace(/-/g, " ")), FP.replace(/-/g, ""));
   for (const bad of ["", "abc", `${FP}a`, FP.replace(/^./, "1"), null, undefined, 7]) assert.equal(normalizeFleetFp(bad), null, String(bad));
@@ -1223,4 +1223,38 @@ test("d3r15: the poll's retry rule, pinned: a network failure polls again (and p
     assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, expect, cls);
     assert.equal(n, polls, cls);
   }
+});
+
+// ---- d3r16: Codex at acc1a6c
+
+test("d3r16: a redirect through Node's real fetch is a redirect, not a network failure: the poll stops after one (outcome_unknown, the attempt kept)", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const { createServer } = await import("node:http");
+  const srv = createServer((req, res) => { req.resume(); res.writeHead(302, { location: "http://127.0.0.1:1/elsewhere" }); res.end(); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const url = `http://127.0.0.1:${srv.address().port}/a`;
+    assert.deepEqual(await boundedPost(globalThis.fetch, url, "{}", {}), { cls: "redirect" });
+    const h = setup();
+    const result = h.svc.result;
+    let polls = 0;
+    h.svc.result = async (...a) => { polls += 1; return polls === 1 ? boundedPost(globalThis.fetch, url, "{}", {}) : result(...a); };
+    assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" });
+    assert.equal(polls, 1);
+    assert.ok(h.intent(), "the attempt kept");
+  } finally { srv.close(); }
+});
+
+test("d3r16: a refusal passes as itself only under its registered status: a 400 pairing_expired (host-local) or a 400 not_found (registered 404) is outcome_unknown, the attempt kept", async () => {
+  for (const error of ["pairing_expired", "not_found"]) {
+    const h = setup();
+    let polls = 0;
+    h.svc.result = async () => { polls += 1; return { status: 400, json: { error } }; };
+    assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" }, error);
+    assert.equal(polls, 1, error);
+    assert.ok(h.intent(), `${error}: the attempt kept`);
+  }
+  const k = setup();
+  k.svc.pair = async () => ({ status: 400, json: { error: "not_found" } });
+  assert.deepEqual((await k.run()).line, { v: 1, refused: "outcome_unknown" }, "the create too");
 });

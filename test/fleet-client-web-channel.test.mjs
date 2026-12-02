@@ -14,7 +14,7 @@ import { HOST_SCOPE_KEY } from "../lib/fleet/core/verify.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { prologueBytes } from "../lib/fleet/channel/prologue.mjs";
 import { streams } from "../lib/fleet/channel/streams.mjs";
-import { openWebChannel } from "../lib/fleet/client/web-channel.mjs";
+import { openWebChannel, socketSink } from "../lib/fleet/client/web-channel.mjs";
 
 
 const AUD = "https://dev.sagebrush.space";
@@ -23,7 +23,7 @@ const AUD = "https://dev.sagebrush.space";
 const specifiers = (src) => [
   ...src.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
   ...src.matchAll(/^\s*import\s+["']([^"']+)["']/gm),
-  ...src.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g),
+  ...src.matchAll(/\bimport\s*\(\s*["'`]([^"'`]+)["'`]/g), // (with or without options after it)
 ].map((m) => m[1]);
 const device = { id: newId(), key: keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i + 7)) };
 
@@ -110,6 +110,35 @@ test("message 2 must be this open's: another host_gen, browser_gen or resume_n, 
       await assert.rejects(openWebChannel(opts(h)), (e) => e.code === code, what);
     } finally { h.close(); }
   }
+});
+
+test("socketSink: a write is done only once its bytes leave the socket's buffer, so a stalled transport stays stalled", async () => {
+  const ws = { readyState: 1, bufferedAmount: 0, sent: 0, send(ct) { this.bufferedAmount += ct.byteLength; this.sent += ct.byteLength; } };
+  const sink = socketSink(ws);
+  const done = [];
+  const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let i = 0; i < 3; i++) sink.write(new Uint8Array(100), (err) => done.push(err ? `err${i}` : i));
+  await tick(60);
+  assert.deepEqual(done, [], "nothing flushed: no write is done");
+  ws.bufferedAmount = 100; // (200 of 300 bytes have left)
+  await tick(60);
+  assert.deepEqual(done, [0, 1], "the writes whose bytes have left are done, in order");
+  ws.bufferedAmount = 0;
+  await tick(60);
+  assert.deepEqual(done, [0, 1, 2]);
+  ws.bufferedAmount = 2 << 20;
+  assert.equal(sink.write(new Uint8Array(1), (err) => done.push(err ? "late-failed" : "late-done")), false, "past the high water the sink says so");
+  ws.readyState = 3;
+  await tick(60);
+  assert.deepEqual(done, [0, 1, 2, "late-failed"], "a write still waiting when the socket closes fails");
+});
+
+test("the url: ws:// or wss:// with a host and a path only; a bad one is bad_form, a socket that can't be made is unreachable", async () => {
+  const base = { connect: () => { throw new Error("no"); }, aud: AUD, fleet: newId(), host: newId(), hostKey: new Uint8Array(32), host_gen: 1, device };
+  for (const url of ["ws://", "wss://", "http://127.0.0.1/x", "ws://127.0.0.1/x?y=1", "ws://127.0.0.1/x#f", "ws://u:p@127.0.0.1/x", "not a url"]) {
+    await assert.rejects(openWebChannel({ ...base, url }), (e) => e.code === "bad_form", url);
+  }
+  await assert.rejects(openWebChannel({ ...base, url: "ws://127.0.0.1:9/fleet/v1/channel" }), (e) => e.code === "unreachable", "the socket constructor throws");
 });
 
 test("a host that accepts and never answers message 2: the open is bounded (timeout) and the socket closed", async () => {

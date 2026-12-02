@@ -587,3 +587,19 @@ test("a graceful close keeps what came before it: messages not yet read are stil
     assert.deepEqual(await st.closed, { reason });
   }
 });
+
+test("only the peer's per-stream done keeps unread messages: the session's own end discards them, whatever its reason", async () => {
+  const w = pair();
+  let server;
+  w.server.handle("chat", async (st) => { server = st; }, OPEN);
+  const p = w.client.open("chat", {});
+  await w.run();
+  const st = await p;
+  const sent = ["one", "two"].map((m) => server.send(text(m)));
+  await w.run();
+  await Promise.all(sent);
+  w.client.close("done"); // (a session end named "done" is still a session end)
+  const got = [];
+  for await (const m of st) got.push(read(m));
+  assert.deepEqual(got, []);
+});

@@ -404,6 +404,41 @@ test("streamSocket on a real stream: the host's three messages and its done in o
   } finally { r.done(); }
 });
 
+test("streamSocket on a real stream: a fault while draining what a done left (bad UTF-8, or a throwing onmessage) is an error end: onerror once, 1006, the rest not delivered", async () => {
+  const enc = new TextEncoder();
+  for (const how of ["utf8", "throw"]) {
+    const r = await realSocket(async (st) => {
+      const second = how === "utf8" ? Uint8Array.of(0xff, 0xfe) : enc.encode("boom");
+      await Promise.all([enc.encode("ok"), second, enc.encode("after")].map((b) => st.send(b)));
+      st.close("done");
+    });
+    try {
+      if (how === "throw") { const keep = r.sock.onmessage; r.sock.onmessage = (e) => { keep(e); if (e.data === "boom") throw new Error("the page's handler failed"); }; }
+      await tick(200);
+      assert.deepEqual(r.ev.messages, how === "utf8" ? ["ok"] : ["ok", "boom"], how);
+      assert.equal(r.ev.errors, 1, `${how}: onerror once`);
+      assert.deepEqual(r.ev.closes, [{ code: 1006, reason: "1006 error" }], `${how}: never a clean 1000`);
+    } finally { r.done(); }
+  }
+});
+
+test("streamSocket on a real stream: a reply sent while draining what a done left is no fault (the end's, as a WebSocket's): no onerror, 1000", async () => {
+  const enc = new TextEncoder();
+  const r = await realSocket(async (st) => {
+    await Promise.all(["one", "two", "three"].map((m) => st.send(enc.encode(m))));
+    st.close("done");
+  });
+  try {
+    const keep = r.sock.onmessage;
+    const thrown = [];
+    r.sock.onmessage = (e) => { keep(e); if (e.data !== "one") try { r.sock.send(`re: ${e.data}`); } catch (x) { thrown.push(x.message); } };
+    await tick(200);
+    assert.deepEqual(r.ev.messages, ["one", "two", "three"]);
+    assert.equal(r.ev.errors, 0);
+    assert.deepEqual(r.ev.closes, [{ code: 1000, reason: "1000 done" }]);
+  } finally { r.done(); }
+});
+
 test("streamSocket on a real stream: three sends then close(1000) in one turn, the host reading slowly: it gets all three, then done", async () => {
   const got = [];
   let hostEnd;

@@ -31,14 +31,22 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).p
     console.error("usage: node scripts/tmp-guard.mjs -- COMMAND [ARGS...]");
     process.exit(2);
   }
-  const own = mkdtempSync(join(tmpdir(), "sb-guard-"));
+  // (the stop signals are taken before the directory is made: a signal before the command has started removes the
+  // directory and ends the guard as the signal would; after, it goes to the command's group, below)
+  let own = null, child = null;
+  const stopEarly = (sig) => {
+    if (own) removeTree(own);
+    process.exit(128 + (osConstants.signals[sig] ?? 0));
+  };
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => (child ? group("SIGTERM") : stopEarly(sig)));
+  own = mkdtempSync(join(tmpdir(), "sb-guard-"));
   const list = () => readdirSync(own).filter((n) => n.startsWith("sb-"));
   // (the command runs in a process group of its own, so its test workers are in it too; a SIGTERM, SIGINT or SIGHUP
   // the guard gets goes to the whole group as SIGTERM (node --test dies of a SIGHUP without stopping its workers), and
   // the guard checks only once every process of the group has ended: a runner can exit before its workers, which go
   // on cleaning up, or writing)
   const posix = process.platform !== "win32";
-  const child = spawn(process.argv[i + 1], process.argv.slice(i + 2), {
+  child = spawn(process.argv[i + 1], process.argv.slice(i + 2), {
     stdio: "inherit",
     detached: posix,
     env: { ...process.env, TMPDIR: own, TMP: own, TEMP: own },
@@ -49,7 +57,6 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).p
       else child.kill(sig);
     } catch {}
   };
-  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => group("SIGTERM"));
   const r = await new Promise((res) => {
     child.once("error", (error) => res({ error }));
     child.once("exit", (status, signal) => res({ status, signal }));

@@ -116,6 +116,28 @@ test("the guard fails a command that leaves an sb-* directory, naming its prefix
   }
 });
 
+test("the guard, stopped as it starts (before or just after making its directory), leaves no directory of its own", { skip: process.platform === "win32" }, async () => {
+  const { spawn, spawnSync: run } = await import("node:child_process");
+  const { readdirSync } = await import("node:fs");
+  const { tmpDir } = await import(helper);
+  const guard = fileURLToPath(new URL("../scripts/tmp-guard.mjs", import.meta.url));
+  // (the guards' temporary directory is this test's own, so only theirs are counted; a Node that ignores TMPDIR can't
+  // show it)
+  const base = tmpDir("sb-tmpdirs-start-");
+  const env = { ...envWith(), TMPDIR: base };
+  if (run(process.execPath, ["-e", "process.stdout.write(require('os').tmpdir())"], { encoding: "utf8", env }).stdout !== base) return;
+  for (let i = 0; i < 20; i++) {
+    // (this test's own guard process, by its pid: no other process is signalled)
+    const g = spawn(process.execPath, [guard, "--", process.execPath, "-e", "setTimeout(() => {}, 5000)"], { stdio: "ignore", env });
+    const ended = new Promise((res) => g.once("exit", res));
+    // (as soon as its directory appears, or at once: before it is made)
+    for (let t = 0; i % 4 && t < 4000 && !readdirSync(base).some((n) => n.startsWith("sb-guard-")); t++) await new Promise((r) => setImmediate(r));
+    g.kill(["SIGTERM", "SIGINT", "SIGHUP"][i % 3]);
+    await ended;
+  }
+  assert.deepEqual(readdirSync(base).filter((n) => n.startsWith("sb-guard-")), []);
+});
+
 test("the guard names new sb-* entries by prefix, most first, and none when nothing is new", () => {
   assert.equal(prefixOf("sb-codes-attach-00ErBS"), "sb-codes-attach");
   assert.deepEqual(leaks(["sb-x-aaaaaa"], ["sb-x-aaaaaa", "sb-x-bbbbbb", "sb-x-cccccc", "sb-y-dddddd"]), [["sb-x", 2], ["sb-y", 1]]);

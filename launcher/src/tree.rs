@@ -16,7 +16,8 @@ use std::os::fd::OwnedFd;
 pub const MAX_OBJECTS: usize = 2_000_000;
 pub const MAX_DEPTH: usize = 256;
 pub const MAX_GENERATIONS: usize = 16;
-const MAX_EXPECT: usize = 64 * 1024;
+/// An expectation file's bytes: room for `uids` at restore::MAX_UIDS u32 values (at most 11 bytes each) and the rest.
+const MAX_EXPECT: usize = 128 * 1024;
 const MAX_CURRENT: u64 = 64;
 const SRV: &str = "/srv/sagebrush";
 /// One getdents64 call's buffer: a directory is read in batches of at most this many bytes, so memory is
@@ -418,7 +419,7 @@ pub(crate) fn fsid_of(v: &Value) -> Result<u64> {
 pub(crate) fn read_expect<O: Ops>(o: &mut O, root: &O::H, path: &str) -> Result<Value> {
     let rel = crate::args::rel(path).ok_or(err(Fail::Usage, "bad arguments"))?;
     let raw = o.read(root, rel, MAX_EXPECT).map_err(|_| err(Fail::Contract, "the expected identity can't be read"))?;
-    json::parse(&raw).ok_or(bad_expect())
+    json::parse_items(&raw, crate::restore::MAX_UIDS).ok_or(bad_expect())
 }
 
 // ---- identify (A1 §2)

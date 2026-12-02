@@ -6,9 +6,10 @@ import { readFileSync } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
 import { test } from "node:test";
 import { FleetError } from "../lib/fleet/index.mjs";
-import { PROTOCOL, MAX_MESSAGE, atNonce, initiator, responder, x25519Key, x25519KeyFromPrivate, x25519Generate } from "../lib/fleet/channel/noise.mjs";
+import { PROTOCOL, SUITES, MAX_MESSAGE, atNonce, initiator, responder, x25519Key, x25519KeyFromPrivate, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 
 const V = JSON.parse(readFileSync(new URL("./fixtures/noise-ik-25519-chachapoly-sha256.json", import.meta.url), "utf8")).vectors;
+const VA = JSON.parse(readFileSync(new URL("./fixtures/noise-ik-25519-aesgcm-sha256.json", import.meta.url), "utf8")).vectors;
 const hx = (h) => Uint8Array.from(Buffer.from(h, "hex")), toHex = (b) => Buffer.from(b).toString("hex");
 const code = (fn) => { try { fn(); } catch (e) { if (e instanceof FleetError) return e.code; throw e; } return "ok"; };
 const EMPTY = new Uint8Array(0), P = new TextEncoder().encode("prologue");
@@ -37,6 +38,54 @@ test("known answers: cacophony's and snow's vectors for exactly this protocol, e
       assert.equal(toHex(rx.decrypt(EMPTY, ct)), m[j].payload);
     }
   }
+});
+
+test("AESGCM: cacophony's and snow's vectors for Noise_IK_25519_AESGCM_SHA256, every message, both roles, and the handshake hash", () => {
+  assert.deepEqual(VA.map((v) => v.source), ["cacophony", "snow"]);
+  for (const v of VA) {
+    assert.equal(v.protocol_name, SUITES.aesgcm);
+    const I = initiator({ suite: "aesgcm", s: x25519KeyFromPrivate(hx(v.init_static)), rs: hx(v.init_remote_static), prologue: hx(v.init_prologue), ephemeral: x25519KeyFromPrivate(hx(v.init_ephemeral)) });
+    const R = responder({ suite: "aesgcm", s: x25519KeyFromPrivate(hx(v.resp_static)), prologue: hx(v.resp_prologue), ephemeral: x25519KeyFromPrivate(hx(v.resp_ephemeral)) });
+    const m = v.messages;
+    const m1 = I.writeMessage1(hx(m[0].payload));
+    assert.equal(toHex(m1), m[0].ciphertext, `${v.source}: message 1`);
+    assert.equal(toHex(R.readMessage1(m1).payload), m[0].payload);
+    const r2 = R.writeMessage2(hx(m[1].payload));
+    assert.equal(toHex(r2.message), m[1].ciphertext, `${v.source}: message 2`);
+    const i2 = I.readMessage2(r2.message);
+    assert.equal(toHex(i2.payload), m[1].payload);
+    if (v.handshake_hash) assert.deepEqual([toHex(i2.handshakeHash), toHex(r2.handshakeHash)], [v.handshake_hash, v.handshake_hash]);
+    for (let j = 2; j < m.length; j++) {
+      const [tx, rx] = j % 2 === 0 ? [i2.send, r2.receive] : [r2.send, i2.receive];
+      const ct = tx.encrypt(EMPTY, hx(m[j].payload));
+      assert.equal(toHex(ct), m[j].ciphertext, `${v.source}: transport ${j}`);
+      assert.equal(toHex(rx.decrypt(EMPTY, ct)), m[j].payload);
+    }
+  }
+});
+
+test("suites never cross: an AESGCM initiator and a ChaChaPoly responder (and the reverse) fail at message 1; an unknown suite is refused", () => {
+  for (const [a, b] of [["aesgcm", "chachapoly"], ["chachapoly", "aesgcm"]]) {
+    const si = x25519Generate(), sr = x25519Generate();
+    const I = initiator({ suite: a, s: si, rs: sr.raw, prologue: P });
+    const R = responder({ suite: b, s: sr, prologue: P });
+    assert.equal(code(() => R.readMessage1(I.writeMessage1(EMPTY))), "bad_signature", `${a} to ${b}`);
+  }
+  const sr = x25519Generate();
+  for (const suite of ["AESGCM", "chacha", "", null, 1, "constructor", "__proto__"])
+    assert.equal(code(() => responder({ suite, s: sr, prologue: P })), "bad_form", `responder suite ${String(suite)}`);
+  assert.equal(code(() => initiator({ suite: "aes", s: x25519Generate(), rs: sr.raw, prologue: P })), "bad_form");
+});
+
+test("AESGCM's nonce is big-endian: the transport halves at nonce 2^32 encrypt as AES-256-GCM with 00000000 || counter big-endian", async () => {
+  const { createCipheriv } = await import("node:crypto");
+  const k = Uint8Array.from({ length: 32 }, (_, i) => i), pt = Uint8Array.of(7, 8, 9), n = 2 ** 32 + 5;
+  const ct = atNonce.sender(k, n, "aesgcm").encrypt(EMPTY, pt);
+  const nonce = Buffer.alloc(12); nonce.writeBigUInt64BE(BigInt(n), 4);
+  const c = createCipheriv("aes-256-gcm", k, nonce, { authTagLength: 16 }); c.setAAD(EMPTY);
+  assert.equal(toHex(ct), toHex(Buffer.concat([c.update(pt), c.final(), c.getAuthTag()])));
+  assert.deepEqual(atNonce.receiver(k, n, "aesgcm").decrypt(EMPTY, ct), pt);
+  assert.equal(code(() => atNonce.receiver(k, n, "chachapoly").decrypt(EMPTY, ct)), "bad_signature");
 });
 
 function pair(extra = {}) {

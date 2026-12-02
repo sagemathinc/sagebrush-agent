@@ -17,6 +17,11 @@ import { DECLARED, EXPLICIT, ROOTS, leaseManifest, lex, loadsOf } from "../lib/f
 import { RECORD, argvOf, leaseQualified } from "../lib/fleet/host/lease-qualified.mjs";
 import { SUBCASES } from "../lib/fleet/host/lease-qual-subcases.mjs";
 
+// The fixtures here are made with the default modes, and the code under test refuses anything group- or
+// world-writable, as it must. So the file's own umask is fixed (a host's services run with 022): the rows then
+// mean the same under a login shell's 002.
+process.umask(0o022);
+
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const UID = process.getuid?.() ?? 0;
 const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -141,8 +146,8 @@ test("the generator: every build recipe (scripts/*-build.sh) and every script it
   assert.deepEqual(buildRecipeGaps(EXPLICIT, [["scripts/new-build.sh", "true\n"]]), ["scripts/new-build.sh (a build recipe)"]);
 });
 
-test("the generator: each of the ten declarations matches exactly one flagged line of this tree", () => {
-  assert.equal(DECLARED.length, 10);
+test("the generator: each of the eleven declarations matches exactly one flagged line of this tree", () => {
+  assert.equal(DECLARED.length, 11);
   for (const d of DECLARED) {
     const lines = fs.readFileSync(join(REPO, d.file), "utf8").split("\n").map((l) => l.trim());
     assert.equal(lines.filter((l) => l === d.line).length, 1, `${d.file}: ${d.line}`);

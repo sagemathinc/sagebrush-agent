@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { b64, hostFingerprint, keyFromSeed, refuse, replayChain, seal } from "../lib/fleet/index.mjs";
 import { classify, completeReset, contain, dropOrphans, firstBoot, hostPaths, pairWrite, resetIdentity, takeOwnership } from "../lib/fleet/host/identity.mjs";
+import { CHAIN_ENTRY_MAX } from "../lib/fleet/core/chain-service.mjs";
 
 const F = JSON.parse(readFileSync(new URL("./fixtures/fleet-fixtures.json", import.meta.url), "utf8"));
 const enc = (s) => new TextEncoder().encode(s);
@@ -172,6 +173,21 @@ test("states: every broken combination and file is BROKEN, never another state",
   mkdirSync(join(f.root, "var/lib/sagebrush"), { recursive: true });
   symlinkSync(join(f.root, "elsewhere"), flink);
   assert.equal((await classify({ ...f.p, identity: flink }, opts())).state, "BROKEN");
+});
+test("the chain-entry read is bounded by its type (SEC C1, #215): CHAIN_ENTRY_MAX bytes is read, one more is refused before replay", async () => {
+  // (one more: refused as too long, by its size, before anything replays; exactly the bound: read, then fails replay
+  //  for its content, a different refusal, which shows the read itself took it)
+  const over = await host("cert");
+  writeFileSync(join(over.p.identity, "chain", "3"), Buffer.alloc(CHAIN_ENTRY_MAX + 1, 0x61), { mode: 0o600 });
+  const o = await classify(over.p, opts());
+  assert.equal(o.state, "BROKEN");
+  assert.match(o.why, /3 is longer than it can be/);
+  const at = await host("cert");
+  writeFileSync(join(at.p.identity, "chain", "3"), Buffer.alloc(CHAIN_ENTRY_MAX, 0x61), { mode: 0o600 });
+  const a = await classify(at.p, opts());
+  assert.equal(a.state, "BROKEN");
+  assert.doesNotMatch(a.why, /longer than it can be/);
+  assert.match(a.why, /doesn't replay/);
 });
 function spawnSyncMkfifo(path) { assert.equal(spawnSync("mkfifo", ["-m", "600", path]).status, 0); }
 

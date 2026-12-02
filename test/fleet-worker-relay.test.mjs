@@ -80,13 +80,13 @@ async function world() {
     const value = await verifyControlAnswer({ header: r.headers["sagebrush-relay-answer"], status: r.status, body: r.body }, { key: KEY, call: verified, answer: target === ADMIT_ROUTE ? "admit" : "epochs" });
     return { status: 200, value, headers: r.headers };
   };
-  const appAdmit = async (s, token, request, c, resume_n = 0) =>
-    call("POST", ADMIT_ROUTE, { v: 1, kind: "app", target: openTarget(fields(s, "app", resume_n)), record: b64(s.record), request, token }, c);
+  const appAdmit = async (s, token, request, c, resume_n = 0, extra = {}) =>
+    call("POST", ADMIT_ROUTE, { v: 1, kind: "app", target: openTarget(fields(s, "app", resume_n)), record: b64(s.record), request, token, ...extra }, c);
   const hostSig = (target, method = "GET", body = new Uint8Array(0), gen = 3) => signRequest({ aud: AUD, method, target, body, host, key: H, fields: { gen, ts: st.now, nonce: nonce() } });
-  const hostAdmit = async (s, c, gen) => { const t = openTarget(fields(s, "host")); return call("POST", ADMIT_ROUTE, { v: 1, kind: "host", target: t, sig: hostSig(t, "GET", undefined, gen) }, c); };
-  const commitAdmit = async (s, c) => {
+  const hostAdmit = async (s, c, gen, extra = {}) => { const t = openTarget(fields(s, "host")); return call("POST", ADMIT_ROUTE, { v: 1, kind: "host", target: t, sig: hostSig(t, "GET", undefined, gen), ...extra }, c); };
+  const commitAdmit = async (s, c, extra = {}) => {
     const b = commitBody({ fleet, session: s.body.session, agent, browser_gen: 1, resume_n: 0, host_nonce: nonce(), app_request: nonce() });
-    return call("POST", ADMIT_ROUTE, { v: 1, kind: "commit", target: COMMIT_ROUTE, sig: hostSig(COMMIT_ROUTE, "POST", b), body: b64(b) }, c);
+    return call("POST", ADMIT_ROUTE, { v: 1, kind: "commit", target: COMMIT_ROUTE, sig: hostSig(COMMIT_ROUTE, "POST", b), body: b64(b), ...extra }, c);
   };
   return { fleet, host, agent, account, accountSession, st, ctx, session, issue, call, appAdmit, hostAdmit, commitAdmit };
 }
@@ -195,9 +195,9 @@ test("admit, app: issue then admit, the answer's facts; the token taken once; lo
   const a = await w.appAdmit(s, token, request);
   assert.equal(a.status, 200);
   const { call, call_sha256, v, ...facts } = a.value;
-  assert.deepEqual(Object.keys(facts).sort(), ["account", "account_session", "account_session_expires_ms", "agent", "answer", "browser_gen", "chain_seq", "epochs", "fleet", "host", "host_gen", "request", "result", "resume_n", "role", "session", "signer"].concat("not_after_ms").sort());
-  assert.deepEqual([facts.result, facts.role, facts.host, facts.request, facts.account, facts.account_session, facts.account_session_expires_ms, facts.not_after_ms],
-    ["ok", "app", w.host, request, w.account, w.accountSession, NOW + 3_600_000, NOW + 600_000]);
+  assert.deepEqual(Object.keys(facts).sort(), ["account", "account_session", "account_session_expires_ms", "agent", "answer", "browser_gen", "chain_seq", "epochs", "fleet", "host", "host_gen", "request", "result", "resume_n", "role", "session", "signer", "suite"].concat("not_after_ms").sort());
+  assert.deepEqual([facts.result, facts.role, facts.host, facts.request, facts.account, facts.account_session, facts.account_session_expires_ms, facts.not_after_ms, facts.suite],
+    ["ok", "app", w.host, request, w.account, w.accountSession, NOW + 3_600_000, NOW + 600_000, "chachapoly"]);
   const again = await w.appAdmit(s, token, request);
   assert.deepEqual([again.value.result, again.value.code], ["refused", "unauthenticated"], "the token again, in a new call");
 
@@ -222,6 +222,33 @@ test("admit, app: issue then admit, the answer's facts; the token taken once; lo
   await issuedThen("the token past its expiry", "unauthenticated", () => { w.st.now = NOW + APP_TOKEN_MS; }, () => { w.st.now = NOW; });
   const unknown = await w.appAdmit(s, `rt1.${b64(randomBytes(32))}`, nonce());
   assert.deepEqual([unknown.value.result, unknown.value.code], ["refused", "unauthenticated"], "a token never issued");
+});
+
+test("admit, app: the Noise suite the browser names (sagebrush-browser-suite, carried as suite): checked against the record's, and the answer names it", async () => {
+  const w = await world();
+  const admit = async (s, extra) => {
+    const request = nonce();
+    const { token } = JSON.parse(text((await w.issue(s, request)).body));
+    const r = await w.appAdmit(s, token, request, undefined, 0, extra);
+    return r.value.result === "ok" ? r.value : r.value.code;
+  };
+  const aes = w.session({ suite: "aesgcm" }), plain = w.session(), chacha = w.session({ suite: "chachapoly" });
+  assert.equal((await admit(aes, { suite: "aesgcm" })).suite, "aesgcm", "an aesgcm open of an aesgcm record: admitted, the answer says aesgcm");
+  assert.equal((await admit(plain, {})).suite, "chachapoly", "no suite, a record naming none: chachapoly");
+  assert.equal((await admit(chacha, {})).suite, "chachapoly", "no suite, a record naming chachapoly");
+  assert.equal((await admit(plain, { suite: "chachapoly" })).suite, "chachapoly", "chachapoly named, a record naming none");
+  assert.equal(await admit(chacha, { suite: "aesgcm" }), "bad_form", "an aesgcm open of a chachapoly record");
+  assert.equal(await admit(plain, { suite: "aesgcm" }), "bad_form", "an aesgcm open of a record naming no suite");
+  assert.equal(await admit(aes, {}), "bad_form", "no suite (chachapoly), an aesgcm record");
+  assert.equal(await admit(aes, { suite: "chachapoly" }), "bad_form", "chachapoly named, an aesgcm record");
+  for (const bad of ["aes", "AESGCM", "", null, 1, ["aesgcm"]])
+    assert.equal(await admit(aes, { suite: bad }), "bad_form", `an unknown suite: ${JSON.stringify(bad)}`);
+  const code = (r) => (r.value.result === "ok" ? "ok" : r.value.code);
+  for (const suite of ["aesgcm", "chachapoly"]) {
+    assert.equal(code(await w.hostAdmit(plain, w.ctx(), undefined, { suite })), "bad_form", `a host open naming ${suite}`);
+    assert.equal(code(await w.commitAdmit(plain, w.ctx(), { suite })), "bad_form", `a commit naming ${suite}`);
+  }
+  assert.deepEqual([code(await w.hostAdmit(plain)), code(await w.commitAdmit(plain))], ["ok", "ok"], "the controls: the same, without suite");
 });
 
 test("admit, app: the token is spent before the Worker reads its chain or host: a read that fails or finds nothing burns it", async () => {

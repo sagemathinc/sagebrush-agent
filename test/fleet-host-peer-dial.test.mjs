@@ -696,3 +696,21 @@ test("a dial its dialer closes gracefully while the listener checks the peer nev
   await assert.rejects(A.dial(B, { freshness: { refresh: async () => true, fresh: () => heads }, peerLive: () => { heads = false; }, WebSocket: Count }), (e) => e.code === "stale_generation");
   assert.equal(made, 0, "no socket");
 });
+
+test("a re-read that revokes the peer during the turn before publication is caught: the peer is checked again against the chain now, and nothing is published", async (t) => {
+  const F = await fleetOf();
+  const B = await hostOn(t, F, await F.mkHost());
+  const chain0 = F.chain;
+  t.after(() => { F.chain = chain0; });
+  const revokedIn = new Set();
+  let calls = 0;
+  // (the first check passes and schedules a re-read for the next turn: after message 2, before publication)
+  const C = await hostOn(t, F, await F.mkHost(), { peerLive: () => {
+    if (calls++ === 0) setImmediate(() => { const next = { ...F.chain }; revokedIn.add(next); F.chain = next; });
+    if (revokedIn.has(F.chain)) throw new FleetError("host_revoked", "revoked in the new chain");
+  } });
+  await B.dial(C).then((s) => until(() => s.closed), () => {});
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(calls >= 2, "checked again after the re-read");
+  assert.equal(C.accepted.length, 0, "nothing published");
+});

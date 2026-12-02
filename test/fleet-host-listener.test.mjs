@@ -227,6 +227,25 @@ test("freshness: a handshake re-reads first and is refused when the heads aren't
   assert.deepEqual(await closedB, { closed: 4001 }, "stale: closed");
 });
 
+test("a browser whose record is revoked in the turn before publication is not published: its live rule is checked again after the session's reads resume", async (t) => {
+  const s = await setup(t);
+  await s.L.close();
+  const revokedAgents = new Set();
+  let calls = 0;
+  const before = s.sessions.length;
+  const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
+    chain: () => s.chain, store: s.store,
+    // (the first check passes and schedules a revocation for the next turn: after message 2, before publication)
+    live: (r) => { if (calls++ === 0) setImmediate(() => revokedAgents.add(r.agent)); if (revokedAgents.has(r.agent)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
+    peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000 });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  await browserOpen(s, s.session()).catch(() => {});
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(calls >= 2, "checked again");
+  assert.equal(s.sessions.length, before, "nothing published");
+});
+
 test("the user mode's listener (startHostListener): a browser is admitted only for an agent whose grant entry carries the browser right, at the grant's generation, active on this host; listen [] starts none", async (t) => {
   const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
   const s = await setup(t);

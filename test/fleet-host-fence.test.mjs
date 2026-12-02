@@ -233,8 +233,10 @@ test("while another holds the fence lock, a stop still kills but is not durable;
   try {
     const a = newId();
     const sys = fakeSystemd(dir, { units: { [unitOf(a)]: { active: true, procs: 1 } } });
-    // (A budget that leaves room for the lock wait, a third of it, even on a loaded machine.)
-    const r = await stop({ all: true }, "all", { sys, dir, deadlineMs: 3000 });
+    // (The stop's own clock is frozen, so on a loaded machine no step after the lock wait can run out of budget: the
+    //  lock wait, a third of the budget, is the only real wait, and the row checks what follows it. A real clock with a
+    //  3 s budget once ran out under full-suite load.)
+    const r = await stop({ all: true }, "all", { sys, dir, deadlineMs: 600, now: () => 0 });
     assert.equal(sys.units[unitOf(a)].active, false, "the kill ran");
     assert.deepEqual([r.status, r.reason, r.fenced], ["killed, not durable", "fence", false]);
     await rejects(lowerFence("all", null, "resume-all", { dir, waitMs: 100 }), "in_progress");

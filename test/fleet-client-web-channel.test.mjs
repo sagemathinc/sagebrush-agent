@@ -19,11 +19,13 @@ const AUD = "https://dev.sagebrush.space";
 const device = { id: newId(), key: keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i + 7)) };
 
 /** A host that admits one session per socket after checking the open; `onRecord` sees the opened record. */
-function testHost({ refuse = false } = {}) {
+function testHost({ refuse = false, stall = false } = {}) {
   const hostKey = x25519Generate(), fleet = newId(), host = newId();
   const seen = [];
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  const stalled = [];
   wss.on("connection", (ws, req) => {
+    if (stall) { stalled.push(new Promise((r) => ws.on("close", () => r("closed")))); ws.on("message", () => {}); return; } // (accepts, reads, never answers)
     const q = new URL(req.url, "http://x").searchParams;
     const suite = q.get("suite");
     const prologue = { fleet: q.get("fleet"), aud: q.get("aud"), session: q.get("session"), host: q.get("host"), agent: q.get("agent"),
@@ -49,7 +51,7 @@ function testHost({ refuse = false } = {}) {
       } catch (e) { seen.push({ error: e.message }); ws.close(1008); }
     });
   });
-  return new Promise((r) => wss.on("listening", () => r({ url: `ws://127.0.0.1:${wss.address().port}/fleet/v1/channel`, hostKey: hostKey.raw, fleet, host, seen, close: () => wss.close() })));
+  return new Promise((r) => wss.on("listening", () => r({ url: `ws://127.0.0.1:${wss.address().port}/fleet/v1/channel`, hostKey: hostKey.raw, fleet, host, seen, stalled, close: () => wss.close() })));
 }
 
 const opts = (h, more = {}) => ({ url: h.url, connect: (u) => new WebSocket(u), aud: AUD, fleet: h.fleet, host: h.host, hostKey: h.hostKey, host_gen: 3, device, ...more });
@@ -112,6 +114,17 @@ test("a refusal before message 2 is the socket closing: rejected with code refus
     await assert.rejects(openWebChannel(opts(h, { url: "http://x" })), (e) => e.code === "bad_form");
     await assert.rejects(openWebChannel(opts(h, { hostKey: new Uint8Array(31) })), (e) => e.code === "bad_form");
     await assert.rejects(openWebChannel(opts(h, { scope: "agent" })), (e) => e.code === "bad_form", "agent scope names its agent");
+  } finally { h.close(); }
+});
+
+test("a host that accepts and never answers message 2: the open is bounded (timeout) and the socket closed", async () => {
+  const h = await testHost({ stall: true });
+  try {
+    const t0 = Date.now();
+    await assert.rejects(openWebChannel(opts(h, { handshakeMs: 300 })), (e) => e.code === "timeout");
+    assert.ok(Date.now() - t0 < 5000, "rejected at the deadline, not left pending");
+    assert.equal(h.stalled.length, 1);
+    assert.equal(await h.stalled[0], "closed", "the page closed its socket");
   } finally { h.close(); }
 });
 

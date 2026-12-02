@@ -11,7 +11,7 @@ import { test } from "./host-linux-only.mjs";
 import { b64, canonBytes, hostFingerprint, keyFromSeed, newId, refuse, replayChain, seal, unb64 } from "../lib/fleet/index.mjs";
 import { verifyRequest } from "../lib/fleet/request.mjs";
 import { parseChainTarget } from "../lib/fleet/core/chain-service.mjs";
-import { classify, firstBoot, hostPaths } from "../lib/fleet/host/identity.mjs";
+import { classify, firstBoot, hostPaths, resetIdentity } from "../lib/fleet/host/identity.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import * as PAIR from "../lib/fleet/host/pair.mjs";
 import { PAIRING, PAIR_ROUTE, realService, POLL_MS, RESULT_ROUTE, RESUME_HORIZON_MS, addPairing, fleetFp, normalizeFleetFp, pairCommand, readIntent } from "../lib/fleet/host/pair.mjs";
@@ -901,4 +901,120 @@ test("d3r7: with the production lock, a fresh host without a lock file, no --fle
   const r = await h.run(["--service", AUD], { lock: undefined, onSleep: approveSoon(h) });
   assert.deepEqual(r.line, { v: 1, paired: true });
   assert.ok(existsSync(h.p.lock), "(the production lock was taken)");
+});
+
+// ---- d3r8: a PAIRED reconcile only for the attempt named; every request through one gate (the lock, the signal);
+// the chain's deadline after each page; the reset removes the intent; only registered reasons out
+
+test("d3r8: the identity committed, the intent left: a rerun with a different --fleet (or service) is not_granted, the intent kept, nothing sent; an intent whose anchor isn't the pinned fleet's is not_granted too; the right one reports paired", async () => {
+  const h = setup();
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  await h.run(undefined, { onSleep: approveSoon(h), pairWrite: async (...a) => { await real(...a); throw new Error("crash"); } });
+  assert.equal(await h.state(), "PAIRED");
+  const bytes = h.intentBytes();
+  const x = h.intent();
+  h.svc.log.length = 0;
+  for (const argv of [["--fleet", "aaaa-aaaa-aaaa-aaaa-aaaa"], ["--fleet", FP, "--service", "https://sagebrush.space"]]) {
+    assert.deepEqual((await h.run(argv)).line, { v: 1, refused: "not_granted" }, JSON.stringify(argv));
+    assert.deepEqual(h.intentBytes(), bytes, "the intent kept");
+  }
+  // an intent naming the certificate's host but another anchor than the pinned fleet's genesis
+  writeFileSync(join(h.p.identity, PAIRING), JSON.stringify({ ...x, fleet_fp: "a".repeat(20) }) + "\n", { mode: 0o600 });
+  assert.deepEqual((await h.run([])).line, { v: 1, refused: "not_granted" });
+  assert.ok(h.intentBytes(), "kept");
+  writeFileSync(join(h.p.identity, PAIRING), bytes, { mode: 0o600 });
+  assert.deepEqual(h.svc.log, [], "nothing sent");
+  assert.deepEqual((await h.run(["--fleet", FP])).line, { v: 1, paired: true });
+  assert.equal(h.intentBytes(), null);
+});
+
+test("d3r8: no request by a run that lost the lock: lost in the directory sync before the first POST, in a poll's wait, or during a chain page: outcome_unknown, the intent kept, no request after the loss", async () => {
+  // in the parent's sync, right before the first POST
+  const h = setup();
+  let held = true;
+  const lock = async () => ({ release() {}, held: () => held });
+  const parent = join(h.root, "var/lib/sagebrush");
+  const fsx = { ...fs, openSync: (q, ...r) => { if (String(q) === parent && existsSync(join(h.p.identity, PAIRING))) held = false; return fs.openSync(q, ...r); } };
+  assert.deepEqual((await h.run(undefined, { lock, fsx })).line, { v: 1, refused: "outcome_unknown" });
+  assert.deepEqual(h.svc.log, [], "no POST");
+  assert.ok(h.intent(), "the intent kept");
+  // in a poll's wait: no further poll
+  const g = setup();
+  let held2 = true;
+  const r2 = await g.run(undefined, { lock: async () => ({ release() {}, held: () => held2 }), onSleep: () => { held2 = false; } });
+  assert.deepEqual(r2.line, { v: 1, refused: "outcome_unknown" });
+  assert.deepEqual(g.svc.log, ["pair", "result"], "no poll after the loss");
+  // during a chain page: its reply not used, no further page
+  const c = setup({ pageSize: 1 });
+  let held3 = true;
+  const page = c.svc.chainPage;
+  c.svc.chainPage = async (...a) => { const r = await page(...a); held3 = false; return r; };
+  const r3 = await c.run(undefined, { lock: async () => ({ release() {}, held: () => held3 }), onSleep: approveSoon(c) });
+  assert.deepEqual(r3.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(c.svc.log.filter((x) => x === "chain").length, 1, "one page, no more");
+  assert.equal(c.writes.length, 0);
+});
+
+test("d3r8: the chain's deadline after each page: a valid final page arriving 1,800,001 ms after the read began (after rate waits) is never committed; at exactly the deadline it is", async () => {
+  const deadline = PAIR.CHAIN_DEADLINE_MS ?? 30 * 60_000;
+  for (const [dt, want] of [[deadline + 1, { v: 1, refused: "outcome_unknown" }], [deadline, { v: 1, paired: true }]]) {
+    const h = setup({ pageSize: 1, chainRate: { limit: 2, windowMs: 60_000 } });
+    const page = h.svc.chainPage;
+    let first = null;
+    h.svc.chainPage = async (o, target, hd) => {
+      if (first === null) first = h.clock.now();
+      const r = await page(o, target, hd);
+      if (r.bytes && target.endsWith(`after=${ENTRIES.length - 2}`)) h.clock.t = first + dt; // (the final page, slow to arrive)
+      return r;
+    };
+    const r = await h.run(undefined, { onSleep: approveSoon(h) });
+    assert.deepEqual(r.line, want, `dt=${dt}`);
+    assert.ok(h.svc.log.includes("rate"), "after rate waits");
+    if (want.refused) {
+      assert.equal(h.writes.length, 0);
+      assert.equal(existsSync(join(h.p.identity, "pin")), false);
+      assert.equal(existsSync(join(h.p.identity, "host-cert")), false);
+    }
+  }
+});
+
+test("d3r8: reset-identity removes a malformed intent (durably, under its lock); a pair before it refuses bad_form and says to run reset-identity; after it and a first boot, a new attempt pairs", async () => {
+  const h = setup();
+  mkdirSync(h.p.identity, { recursive: true, mode: 0o700 });
+  fs.chmodSync(h.p.identity, 0o700);
+  writeFileSync(join(h.p.identity, PAIRING), "{\"v\":1,", { mode: 0o600 });
+  const r = await h.run();
+  assert.deepEqual(r.line, { v: 1, refused: "bad_form" });
+  assert.deepEqual(h.svc.log, []);
+  const said = h.out.join("");
+  const sys = { stopAll: async () => ({ proven: true }), stopBroker: async () => ({ proven: true }) }; // (no real stop)
+  assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
+  assert.equal(h.intentBytes(), null, "the intent removed by the reset");
+  firstBoot(h.p, { machineId: machine, brokerUid: UID });
+  const again = await h.run(undefined, { onSleep: approveSoon(h) });
+  assert.deepEqual(again.line, { v: 1, paired: true });
+  assert.match(said, /reset-identity/, "the way out, in words");
+});
+
+test("d3r8: only registered reasons reach the line: a create or a poll refused with an unregistered reason is outcome_unknown; a registered one passes as itself", async () => {
+  const h = setup();
+  h.svc.pair = async () => ({ status: 400, json: { error: "unregistered_reason" } });
+  assert.deepEqual((await h.run()).line, { v: 1, refused: "outcome_unknown" });
+  const g = setup();
+  g.svc.result = async () => ({ status: 400, json: { error: "unregistered_reason" } });
+  assert.deepEqual((await g.run()).line, { v: 1, refused: "outcome_unknown" });
+  const k = setup();
+  k.svc.pair = async () => ({ status: 409, json: { error: "stale_generation" } });
+  assert.deepEqual((await k.run()).line, { v: 1, refused: "stale_generation" });
+});
+
+test("d3r8: the poll is bounded by the attempt's resume horizon, whatever the service answers: a service pending forever ends the run (outcome_unknown, no request past the horizon); the rerun reports pairing_expired", async () => {
+  const h = setup();
+  const ac = new AbortController(); // (a backstop: an unbounded poll fails the row instead of hanging it)
+  h.svc.result = async () => { h.svc.log.push("result"); if (h.svc.log.length > 20) ac.abort(); return { status: 200, json: { state: "pending" } }; };
+  const r = await h.run(undefined, { signal: ac.signal, onSleep: () => { h.clock.t += 24 * 60 * 60 * 1000; } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.ok(h.svc.log.filter((x) => x === "result").length <= 8, "no poll past the horizon");
+  assert.ok(h.intent(), "the attempt kept");
+  assert.deepEqual((await h.run([])).line, { v: 1, refused: "pairing_expired" });
 });

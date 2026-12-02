@@ -460,8 +460,12 @@ test("chain file names are canonical safe integers only", async () => {
 test("first boot discards identity files left behind (keys gone, a pin and a certificate still there)", async () => {
   const h = await host("cert");
   for (const f of ["sign", "enc", "first-boot"]) unlinkSync(join(h.p.keys, f));
+  writeFileSync(join(h.p.identity, "pairing.json"), "{\"v\":1,", { mode: 0o600 }); // (an attempt of the keys gone, malformed)
+  writeFileSync(join(h.p.identity, ".pairing.json.tmp"), "x", { mode: 0o600 });
   assert.equal((await classify(h.p, opts())).state, "NO_KEYS");
   firstBoot(h.p, { machineId: machineA, brokerUid: UID });
+  assert.equal(existsSync(join(h.p.identity, "pairing.json")), false, "the old attempt's intent discarded");
+  assert.equal(existsSync(join(h.p.identity, ".pairing.json.tmp")), false);
   assert.equal(existsSync(join(h.p.identity, "pin")), false);
   assert.equal(existsSync(join(h.p.identity, "host-cert")), false);
   assert.equal((await classify(h.p, opts())).state, "FRESH");

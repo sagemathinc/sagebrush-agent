@@ -73,22 +73,25 @@ test("an unknown type is refused with unknown-type; a 17th stream with limit", a
   assert.equal(await code(() => w.client.open("chat", {})), "limit");
 });
 
-test("a kernel message of 4 MiB flows within a 256 KiB window and arrives whole", async () => {
+for (const type of ["kernel", "browser"]) test(`a ${type} message of 4 MiB flows within a 256 KiB window and arrives whole`, async () => {
+  assert.equal(CAPS[type], 4 * 1024 * 1024);
   const w = pair();
-  let got = null;
-  w.server.handle("kernel", async (st) => { for await (const m of st) { got = m; } }, OPEN);
-  const p = w.client.open("kernel", { nb: "n1", entry: "python" });
+  const all = [];
+  w.server.handle(type, async (st) => { for await (const m of st) all.push(m); }, OPEN);
+  const p = w.client.open(type, type === "kernel" ? { nb: "n1", entry: "python" } : {});
   await w.run();
   const st = await p;
-  const big = new Uint8Array(CAPS.kernel);
+  const big = new Uint8Array(CAPS[type]);
   for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
   const done = st.send(big);
   await w.run(400);
   await done;
+  await w.run();
+  assert.equal(all.length, 1, "exactly one delivery per send");
+  const got = all[0];
   assert.equal(got.length, big.length);
-  assert.deepEqual(got.subarray(0, 1000), big.subarray(0, 1000));
-  assert.equal(got[big.length - 1], big[big.length - 1]);
-  assert.equal(await code(() => st.send(new Uint8Array(CAPS.kernel + 1))), "limit");
+  assert.ok(Buffer.from(got.buffer, got.byteOffset, got.byteLength).equals(Buffer.from(big.buffer)), "every byte arrives, in order");
+  assert.equal(await code(() => st.send(new Uint8Array(CAPS[type] + 1))), "limit");
 });
 
 test("round-robin: a terminal keystroke is not held behind a kernel flood", async () => {
@@ -372,6 +375,26 @@ test("sends wait for room uncopied, and at most WAITING wait per stream", async 
   assert.deepEqual(codes, ["limit"]);
 });
 
+test("at most WAITING sends wait per stream, by count alone (zero-byte sends behind one waiting send)", async () => {
+  const w = pair();
+  w.server.handle("kernel", async () => {}, OPEN); // (reads nothing)
+  const p = w.client.open("kernel", {});
+  await w.run();
+  const s = await p;
+  const big = new Uint8Array(CAPS.kernel);
+  const settled = [];
+  const track = (p, i) => p.then(() => settled.push(i), (e) => settled.push(`${i}:${e.code}`));
+  for (let i = 0; i < 3; i++) track(s.send(big), i); // (the queue holds two; the third waits)
+  for (let i = 3; i < WAITING + 2; i++) track(s.send(new Uint8Array(0)), i); // (WAITING wait, far under WAITING_BYTES)
+  await w.run();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(settled.filter((x) => typeof x === "string"), [], "no send up to the WAITINGth waiter is refused early");
+  const over = await Promise.race([code(() => s.send(new Uint8Array(0))), new Promise((r) => setTimeout(() => r("waits"), 50))]);
+  assert.equal(over, "limit", "the WAITING+1th send is refused, not queued");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(settled.filter((x) => x !== 0 && x !== 1), [], "the WAITING waiters still wait (only the two queued sends may settle)");
+});
+
 test("resume after a large backlog: the replay is paced under the link's queue and arrives whole", async () => {
   const w = pair();
   const got = [];
@@ -557,5 +580,17 @@ test("a graceful close (done) keeps what arrived before it: the reader takes eve
     for await (const m of st) got.push(read(m));
     assert.deepEqual(got, expect, reason);
     assert.equal((await st.closed).reason, reason);
+  }
+});
+
+test("a close's detail reaches the peer's closed result; a detail with a lone surrogate (a byte cut through an emoji) is sent well-formed, never left unsent", async () => {
+  for (const [detail, expect] of [["1013 slow", "1013 slow"], ["a".repeat(3) + "\ud83d", "aaa�"]]) {
+    const w = pair();
+    w.server.handle("kernel", async (st) => { st.close("error", detail); }, OPEN);
+    const p = w.client.open("kernel", {});
+    await w.run();
+    const st = await p;
+    await w.run();
+    assert.deepEqual(await st.closed, { reason: "error", detail: expect });
   }
 });

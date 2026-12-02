@@ -1146,3 +1146,28 @@ test("d3r12: a non-empty directory where the intent belongs doesn't strand reset
   assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
   assert.equal(existsSync(join(h.p.identity, PAIRING)), false);
 });
+
+// ---- d3r13: the Codex hold at 959575a
+
+test("d3r13: a 503 whose body stalls past the deadline is that 503, not a timeout (the poll stops after one)", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const stalled = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); } }); // (never closes)
+  assert.deepEqual(await boundedPost(async () => new Response(stalled, { status: 503 }), "https://x.invalid/a", "{}", {}, { ms: 200 }), { status: 503, json: null });
+  // (and a request with no answer at all is still a timeout)
+  assert.deepEqual(await boundedPost(() => new Promise(() => {}), "https://x.invalid/a", "{}", {}, { ms: 100 }), { cls: "timeout" });
+});
+
+test("d3r13: a saved intent whose fleet fingerprint isn't a string (an array holding one) is malformed: bad_form, no request, the intent unchanged", async () => {
+  const h = setup();
+  const ac = new AbortController(); // (the first run stops before its request: only the intent is written)
+  h.svc.pair = async () => { ac.abort(); return { status: 503, json: null }; };
+  await h.run(undefined, { signal: ac.signal });
+  const x = JSON.parse(h.intentBytes());
+  x.fleet_fp = [x.fleet_fp];
+  writeFileSync(join(h.p.identity, PAIRING), JSON.stringify(x), { mode: 0o600 });
+  const before = h.intentBytes();
+  h.svc.log.length = 0;
+  assert.deepEqual((await h.run([])).line, { v: 1, refused: "bad_form" });
+  assert.deepEqual(h.svc.log, []);
+  assert.deepEqual(h.intentBytes(), before);
+});

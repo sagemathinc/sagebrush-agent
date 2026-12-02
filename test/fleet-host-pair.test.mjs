@@ -874,9 +874,9 @@ test("d3r7: a create reply whose code expiry isn't a sane time (-1, 0, a fractio
     const h = setup();
     const pair = h.svc.pair;
     let n = 0;
-    const ac = new AbortController(); // (interrupted before the poll)
-    h.svc.pair = async (...a) => { const r = await pair(...a); if (++n > 1) return r; ac.abort(); return { status: 200, json: { pairing: newId(), code: "abcdefgh", expires_at_ms: e } }; };
-    const r = await h.run(undefined, { signal: ac.signal });
+    // (no interruption: the reply's own validation must refuse it; a weakened check would save the stray id and poll it)
+    h.svc.pair = async (...a) => { const r = await pair(...a); if (++n > 1) return r; return { status: 200, json: { pairing: newId(), code: "abcdefgh", expires_at_ms: e } }; };
+    const r = await h.run(undefined);
     assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, String(e));
     assert.equal(Object.hasOwn(h.intent(), "pairing"), false, `${e}: no pairing id saved`);
     await h.svc.approve(h.intent().host);
@@ -1055,4 +1055,44 @@ test("d3r9: a chain retry that wakes past the read's deadline sends nothing more
   assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
   assert.equal(pages, 1, "no request after the deadline");
   assert.equal(await h.state(), "FRESH");
+});
+
+// ---- d3r10: the Codex hold at 1704188 (findings 1, 2 and 5 fixed, 6 a test fix; 3 and 4 are backlog, #3420)
+
+test("d3r10: an empty directory where the intent belongs doesn't strand reset-identity: NO_KEYS, the marker cleared, and a new attempt pairs after first boot", async () => {
+  const h = setup();
+  mkdirSync(h.p.identity, { recursive: true, mode: 0o700 });
+  fs.chmodSync(h.p.identity, 0o700);
+  mkdirSync(join(h.p.identity, PAIRING));
+  const sys = { stopAll: async () => ({ proven: true }), stopBroker: async () => ({ proven: true }) }; // (no real stop)
+  assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
+  assert.equal(existsSync(join(h.p.identity, PAIRING)), false);
+  firstBoot(h.p, { machineId: machine, brokerUid: UID });
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, paired: true });
+});
+
+test("d3r10: a poll answered 503, with a rate body or a plain one, is a fault, not the registered 429: outcome_unknown after one poll, the attempt kept", async () => {
+  for (const json of [{ error: "rate" }, null]) {
+    const h = setup();
+    const result = h.svc.result;
+    let polls = 0;
+    h.svc.result = async (...a) => { polls += 1; if (polls === 1) return { status: 503, json }; return result(...a); };
+    const r = await h.run(undefined, { onSleep: approveSoon(h) });
+    assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, JSON.stringify(json));
+    assert.equal(polls, 1);
+    assert.ok(h.intent(), "the attempt kept");
+  }
+});
+
+test("d3r10: the wait between polls leaves no abort listener behind (the command's default sleep)", async () => {
+  const { abortableSleep } = await import("../lib/fleet/host/pair.mjs");
+  const { getEventListeners } = await import("node:events");
+  const ac = new AbortController();
+  const sleep = abortableSleep(ac.signal);
+  for (let i = 0; i < 11; i++) await sleep(1);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+  const waiting = sleep(60_000);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 1, "(one while waiting)");
+  ac.abort();
+  await waiting; // (the abort ends the wait at once)
 });

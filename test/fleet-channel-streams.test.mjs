@@ -603,3 +603,25 @@ test("only the peer's per-stream done keeps unread messages: the session's own e
   for await (const m of st) got.push(read(m));
   assert.deepEqual(got, []);
 });
+
+test("a session end discards what a peer's done kept: before any read nothing is delivered; during a read, nothing past it", async () => {
+  for (const readFirst of [0, 1]) {
+    const w = pair();
+    let server;
+    w.server.handle("chat", async (st) => { server = st; }, OPEN);
+    const p = w.client.open("chat", {});
+    await w.run();
+    const st = await p;
+    const sent = ["authorized-before-done", "two", "three"].map((m) => server.send(text(m)));
+    await w.run();
+    await Promise.all(sent);
+    server.close("done");
+    await w.run(); // (the peer's done has arrived: the client's stream is draining)
+    const it = st[Symbol.asyncIterator]();
+    const got = [];
+    for (let i = 0; i < readFirst; i++) got.push(read((await it.next()).value));
+    w.client.close("engine-off"); // (the session ends: the grant gone)
+    for (let r = await it.next(); !r.done; r = await it.next()) got.push(read(r.value));
+    assert.deepEqual(got, readFirst ? ["authorized-before-done"] : [], `${readFirst} read before the session end`);
+  }
+});

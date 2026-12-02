@@ -30,9 +30,10 @@ export const ALL_PATHS = Object.freeze(["package.json", "package-lock.json", "np
 
 /** Each job's own non-Node inputs: its crates and the scripts its steps run (read the workflow and the scripts). */
 export const OWN = Object.freeze({
-  backup: [/^backup\//, /^scripts\/backup-/, /^scripts\/fetch-test-s3\.sh$/, /^scripts\/pin-binutils\.sh$/],
-  // (it builds both binaries; release-trust-test runs the installer and the checker, and generates the lease manifest)
-  launcher: [/^launcher\//, /^backup\//, /^scripts\/(launcher-build|backup-build|backup-static-check|release-trust-test|release-trust|release-install|pin-binutils)\.sh$/],
+  backup: [/^backup\//, /^scripts\/backup-/, /^scripts\/fetch-test-s3\.sh$/, /^scripts\/pin-binutils\.sh$/, /^scripts\/launcher-build\.sh$/],
+  // (it builds both binaries; release-trust-test runs the installer and the checker, and generates the lease manifest;
+  //  its scripts name the seccomp policy's. test/ci-changes.test.mjs checks OWN against test.yml's steps, transitively)
+  launcher: [/^launcher\//, /^backup\//, /^scripts\/(launcher-build|backup-build|backup-static-check|release-trust-test|release-trust|release-install|pin-binutils)\.sh$/, /^scripts\/seccomp-policy(-ci\.sh|\.mjs)$/],
   seccomp: [/^scripts\/seccomp-policy-ci\.sh$/],
   // (node --test "test/fleet-*.test.mjs" test/tags.test.mjs test/canon.test.mjs: matched by name, so a deleted one counts)
   fleet: [/^test\/fleet-[^/]*\.test\.mjs$/, /^test\/(tags|canon)\.test\.mjs$/],

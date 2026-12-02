@@ -89,7 +89,7 @@ test("each job's own files, and a test module none imports", () => {
   assert.deepEqual(decide("launcher/src/main.rs"), only("launcher"));
   assert.deepEqual(decide("backup/src/main.rs"), only("backup", "launcher"));
   assert.deepEqual(decide("python/tests/test_rules.py"), only("python"));
-  assert.deepEqual(decide("scripts/seccomp-policy-ci.sh"), only("seccomp"));
+  assert.deepEqual(decide("scripts/seccomp-policy-ci.sh"), only("seccomp", "launcher")); // (the launcher's scripts name it)
   assert.deepEqual(decide("schema/fleet/agent-seccomp-policy.json"), ALL);
   assert.deepEqual(decide("lib/claude-pin.json"), only("backup", "launcher", "seccomp", "fleet"));
   assert.deepEqual(decide("test/agent-log.test.mjs"), only());
@@ -164,4 +164,28 @@ test("CLI: a push, a git failure, or a missing commit runs everything", () => {
   assert.deepEqual(cli(tmp(), { EVENT: "pull_request", BASE: base, HEAD: base }), ALL);
   assert.deepEqual(cli(r.dir, { EVENT: "pull_request", BASE: "", HEAD: "" }), ALL);
   assert.deepEqual(cli(r.dir, { EVENT: "pull_request", BASE: base, HEAD: base }), only());
+});
+
+test("every script a gated job's steps run (and every script those run) is an input of that job: OWN or its closure agrees with test.yml", () => {
+  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split("\n");
+  const JOB = { backup: "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
+  const named = (text) => [...text.matchAll(/scripts\/[A-Za-z0-9._-]+/g)].map((m) => m[0]);
+  let job = null;
+  const found = Object.fromEntries(Object.values(JOB).map((k) => [k, new Set()]));
+  for (const line of yml) {
+    const head = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
+    if (head) { job = JOB[head[1]] ?? null; continue; }
+    if (job) for (const s of named(line)) found[job].add(s);
+  }
+  for (const [job, scripts] of Object.entries(found)) {
+    assert.ok(!["backup", "launcher", "seccomp"].includes(job) || scripts.size > 0, `${job}: test.yml names no script (the parse is off)`);
+    // (and what those scripts run, transitively: a shell script's scripts/<name>)
+    const queue = [...scripts];
+    while (queue.length) {
+      const s = queue.shift();
+      if (!fs.existsSync(join(ROOT, s))) continue;
+      for (const t of named(fs.readFileSync(join(ROOT, s), "utf8"))) if (!scripts.has(t)) { scripts.add(t); queue.push(t); }
+    }
+    for (const s of scripts) if (fs.existsSync(join(ROOT, s))) assert.equal(decide(s)[job], true, `${s} runs in ${job}, so a change to it must run ${job}`);
+  }
 });

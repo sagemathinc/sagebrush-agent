@@ -44,19 +44,21 @@ function run(plan, env = {}) {
     fs.writeFileSync(S + "/clock", String(Number(fs.readFileSync(S + "/clock", "utf8")) + (took === Infinity ? 1e9 : took)));
     if (s > mt) process.exit(28);
     if (p.act === "ok") { fs.writeFileSync(out, "ok:" + pkg); process.exit(0); }
+    if (p.act === "bad") { fs.writeFileSync(out, "bad:" + pkg); process.exit(0); } // (served, but not the pinned bytes)
     process.exit(22);
   `);
   // (sha256sum -c: a served file passes unless the pin is all zeros, the script's control)
   // (ACCEPT_ANY=1: a verifier that accepts every hash, so the script's own control must catch it)
   w("sha256sum", 'read -r sum f; [ -n "$ACCEPT_ANY" ] && exit 0; [ "$sum" != 0000000000000000000000000000000000000000000000000000000000000000 ] && grep -q "^ok:" "$f"');
-  w("dpkg-deb", 'case "$3" in Package) sed "s/^ok://" "$2";; Version) echo 2.42-4ubuntu2.10;; Architecture) echo amd64;; esac');
+  // (every metadata read is logged with the file's content, so a row can see what was read from a rejected candidate)
+  w("dpkg-deb", 'echo "$3 $(cat "$2")" >> "$SHIM/meta-reads"; case "$3" in Package) sed "s/^[a-z]*://" "$2";; Version) echo 2.42-4ubuntu2.10;; Architecture) echo amd64;; esac');
   w("dpkg", 'echo "dpkg $*" >> "$SHIM/installed"');
   w("apt-mark", 'echo "apt-mark $*" >> "$SHIM/installed"');
   w("dpkg-query", 'echo 2.42-4ubuntu2.10');
   const r = spawnSync("sh", [SCRIPT], { env: { ...process.env, ...env, PATH: `${bin}:${process.env.PATH}`, SHIM: bin }, encoding: "utf8" });
   const read = (f) => { try { return fs.readFileSync(join(bin, f), "utf8"); } catch { return ""; } };
   const out = { code: r.status, err: r.stderr, requests: read("requests").trim().split("\n").filter(Boolean).map((l) => { const [source, pkg] = l.split(" "); return { source, pkg }; }),
-    clock: Number(fs.readFileSync(join(bin, "clock"), "utf8")) - 1000000, installed: read("installed") };
+    clock: Number(fs.readFileSync(join(bin, "clock"), "utf8")) - 1000000, installed: read("installed"), metaReads: read("meta-reads") };
   fs.rmSync(d, { recursive: true, force: true });
   return out;
 }
@@ -96,6 +98,14 @@ test("each request is bounded by curl's --max-time: a snapshot that would take a
   const r = run((s) => (s === "snapshot" ? { act: "ok", s: 3600 } : s === "archive" ? { act: "ok", s: 1 } : { act: "404" }));
   assert.equal(r.code, 0, r.err);
   assert.equal(r.clock, 90 + 8, "one 90 s wait, then eight 1 s fetches");
+  assert.match(r.installed, /^apt-mark hold /m);
+});
+
+test("the hash is checked before anything reads the file: a wrong-hash candidate has none of its metadata read, and the verified fallback is used", { skip }, () => {
+  const r = run((s) => (s === "snapshot" ? { act: "bad" } : s === "archive" ? { act: "ok" } : { act: "404" }));
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.metaReads, / bad:/, "no Package, Version or Architecture read from a rejected candidate");
+  assert.match(r.metaReads, /^Package ok:binutils$/m);
   assert.match(r.installed, /^apt-mark hold /m);
 });
 

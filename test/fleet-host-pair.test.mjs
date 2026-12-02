@@ -1276,3 +1276,37 @@ test("d3r17: the poll waits out a rate refusal's retry_after_s (as the chain rea
     assert.equal(waits[0], expect, `retry_after_s ${after}`);
   }
 });
+
+// ---- --no-tty: a machine runs the command (a pod's PID-1 agent), at every start
+
+test("--no-tty: the code goes to stdout at once as one JSON line, the words to stderr, nothing is asked; paired as usual; --fleet is required", async () => {
+  const h = setup({ pageSize: 2 });
+  const stdout = [], stderr = [];
+  let lineBeforeApproval = null;
+  const r = await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], { stdout: (s) => stdout.push(s), stderr: (s) => stderr.push(s),
+    onSleep: async () => { lineBeforeApproval ??= stdout.length; await approveSoon(h)(); } });
+  assert.deepEqual(r, { code: 0, line: { v: 1, paired: true } });
+  assert.equal(await h.state(), "PAIRED");
+  assert.equal(lineBeforeApproval, 1, "the code line is out before the first poll");
+  const rec = h.svc.only();
+  const j = JSON.parse(stdout[0]);
+  assert.deepEqual(Object.keys(j.pairing).sort(), ["code", "expires_ms", "host_fingerprint"]);
+  assert.equal(j.pairing.code, `${rec.code.slice(0, 4)}-${rec.code.slice(4)}`);
+  assert.match(j.pairing.host_fingerprint, /^[a-z2-7]{4}(-[a-z2-7]{4}){4}$/);
+  assert.ok(stderr.join("").includes("Pairing code"), "the words on stderr");
+  assert.deepEqual(h.out, [], "the injected terminal is never used");
+  for (const argv of [["--no-tty"], ["--service", AUD, "--no-tty"], ["--fleet", FP, "--no-tty", "--no-tty"]]) assert.equal((await pairCommand(argv, {})).code, 2, JSON.stringify(argv));
+});
+
+test("--no-tty on a host already paired (its home restored on a new machine): paired at once, nothing sent; another fleet or service is not_granted; without --no-tty it stays in_progress", async () => {
+  const h = setup();
+  assert.equal((await h.run(undefined, { onSleep: approveSoon(h) })).code, 0);
+  const sent = h.svc.log.length;
+  const quiet = { stdout: () => {}, stderr: () => {} };
+  assert.deepEqual((await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, paired: true });
+  assert.deepEqual((await h.run(["--fleet", FP, "--no-tty"], quiet)).line, { v: 1, paired: true }, "the service defaults to the pin's");
+  const other = FP.replace(/^(.)(.)/, (m, a, b) => `${a}${b === "a" ? "b" : "a"}`);
+  assert.deepEqual((await h.run(["--fleet", other, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, refused: "not_granted" }, "another fleet");
+  assert.deepEqual((await h.run(undefined, {})).line, { v: 1, refused: "in_progress" }, "interactive: unchanged");
+  assert.equal(h.svc.log.length, sent, "nothing sent by any of them");
+});

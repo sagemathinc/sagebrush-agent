@@ -112,12 +112,12 @@ test("@noble keys: a private key is 32 bytes and copied (wiping the caller's buf
 export const specifiers = (src) => [
   ...src.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
   ...src.matchAll(/^\s*import\s+["']([^"']+)["']/gm),
-  ...src.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g),
+  ...src.matchAll(/\bimport\s*\(\s*["'`]([^"'`]+)["'`]/g), // (with or without options after it)
 ].map((m) => m[1]);
 
-test("the import walk sees every form of import: from, a side-effect import, and a dynamic import()", () => {
-  assert.deepEqual(specifiers('import { a } from "./a.mjs";\nimport "node:path";\nexport { b } from "./b.mjs";\nconst c = await import("node:fs");\n').sort(),
-    ["./a.mjs", "./b.mjs", "node:fs", "node:path"]);
+test("the import walk sees every form of import: from, a side-effect import, and a dynamic import() (with options, or a template literal)", () => {
+  assert.deepEqual(specifiers('import { a } from "./a.mjs";\nimport "node:path";\nexport { b } from "./b.mjs";\nconst c = await import("node:fs");\nawait import("node:os", {});\nawait import(`node:url`);\n').sort(),
+    ["./a.mjs", "./b.mjs", "node:fs", "node:os", "node:path", "node:url"]);
 });
 
 test("browser-safe: noise-core.mjs and crypto-noble.mjs import nothing from node: (directly or through their imports)", () => {

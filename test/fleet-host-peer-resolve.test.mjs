@@ -29,6 +29,9 @@ test("peers.json: a known host's certificate bytes and urls in order (urls the d
   assert.equal(await resolve(b), null, "a host not in the file: null");
   assert.equal(await resolve("not-an-id"), null);
   assert.equal(await resolve("__proto__"), null);
+  // (a url of the dial's form whose port no dial takes is dropped too, so the working one behind it is tried)
+  write(dir, { v: 1, peers: { [a]: { cert: b64(cert(4)), urls: ["ws://10.0.0.5:99999", "ws://10.0.0.5:7780"] } } });
+  assert.deepEqual((await resolve(a)).urls, ["ws://10.0.0.5:7780"]);
   write(dir, { v: 1, peers: { [a]: { cert: b64(cert(2)), urls: [] }, [b]: { cert: b64(cert(3)), urls: ["ws://10.0.0.6:7780"] } } });
   assert.deepEqual([...(await resolve(a)).certBytes], [...cert(2)], "read afresh: the edit");
   assert.deepEqual((await resolve(a)).urls, [], "no usable url: the entry, with none");

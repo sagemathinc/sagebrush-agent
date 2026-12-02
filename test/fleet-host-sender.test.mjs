@@ -3,7 +3,7 @@
 // wait is one the row fires. The real two-host path is in fleet-host-peer-send.test.mjs.
 import assert from "node:assert/strict";
 import { test } from "./host-linux-only.mjs";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import fs, { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FleetError, enc, newId, unb64, MESSAGE_LIFE_MS, MESSAGE_TEXT_MAX } from "../lib/fleet/index.mjs";
 import { frameReader } from "../lib/fleet/host/peer-messages.mjs";
@@ -50,11 +50,11 @@ function fakeSession(host) {
 }
 
 /** The sender over an outbox with a stand-in hub; sign() encodes the body (the real signature is the core's rows). */
-function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest: "D".repeat(43) }, sign = null } = {}) {
+function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest: "D".repeat(43) }, sign = null, fsx = undefined } = {}) {
   const dir = dirFor();
   let t = 1_000_000;
   const now = () => t;
-  const outbox = new Outbox(dir, { self: SELF.host, now });
+  const outbox = new Outbox(dir, { self: SELF.host, now, ...(fsx ? { fsx } : {}) });
   const sessions = new Map();
   const grantsSent = [];
   const hub = {
@@ -364,4 +364,49 @@ test("a lookup naming another host's certificate: the dial authenticates THAT ho
   r2.snd.kick(A); await settle();
   assert.equal(wrong.frames.length, 0, "no frame on a session that isn't A's");
   assert.equal(r2.outbox.outcome(m2.id).status, "pending");
+});
+
+test("an outcome durably recorded stays recorded when the cleanup after it fails: the message isn't pending, and it isn't sent again", async () => {
+  let failNext = false;
+  // (the real filesystem, but the next directory fsync fails once when armed: the pending directory's, after the outcome)
+  const fsx = { ...fs, fsyncSync: (fd) => { if (failNext) { failNext = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); } return fs.fsyncSync(fd); } };
+  const r = rig({ fsx });
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const m = put(r, H);
+  r.snd.kick(H); await settle();
+  failNext = true;
+  await r.answer(s, s.frames[0], "delivered");
+  assert.equal(failNext, false, "the cleanup's fsync failed");
+  assert.equal(r.outbox.outcome(m.id).status, "delivered");
+  assert.deepEqual(r.outbox.pending(), []);
+  r.snd.kick(H); await settle();
+  assert.equal(s.frames.length, 1, "sent once");
+  assert.deepEqual(new Outbox(r.dir, { self: SELF.host }).pending(), [], "and not after a reopen either");
+});
+
+test("a new message for a host waiting on a receiver's retry_after_ms waits too: no early resend, the wait stays as asked", async () => {
+  const r = rig();
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  put(r, H);
+  r.snd.kick(H); await settle();
+  await r.answer(s, s.frames[0], "retry", { reason: "rate", retry_after_ms: 60_000 });
+  r.advance(1);
+  put(r, H);
+  r.snd.kick(H); await settle();
+  assert.equal(s.frames.length, 1, "nothing sent early");
+  assert.deepEqual(r.timers.delays(), [60_000]);
+});
+
+test("a stop after a grant_first receipt, before the worker resumes: no grant is sent", async () => {
+  const r = rig();
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  put(r, H);
+  r.snd.kick(H); await settle();
+  r.snd.onReceipt(s, { v: 1, op: "receipt", id: s.frames[0].id, status: "retry", reason: "grant_first" });
+  r.snd.stop();
+  await settle();
+  assert.deepEqual(r.grantsSent, []);
 });

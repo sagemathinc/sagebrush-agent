@@ -9,6 +9,7 @@ import { test } from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { keyFromSeed, newId } from "../lib/fleet/index.mjs";
 import { open } from "../lib/fleet/core/envelope.mjs";
+import { canonText } from "../lib/fleet/core/canonical.mjs";
 import { HOST_SCOPE_KEY } from "../lib/fleet/core/verify.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { prologueBytes } from "../lib/fleet/channel/prologue.mjs";
@@ -27,7 +28,7 @@ const specifiers = (src) => [
 const device = { id: newId(), key: keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i + 7)) };
 
 /** A host that admits one session per socket after checking the open; `onRecord` sees the opened record. */
-function testHost({ refuse = false, stall = false } = {}) {
+function testHost({ refuse = false, stall = false, answer = null } = {}) {
   const hostKey = x25519Generate(), fleet = newId(), host = newId();
   const seen = [];
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
@@ -47,7 +48,9 @@ function testHost({ refuse = false, stall = false } = {}) {
         assert.equal(rec.body.suite ?? "chachapoly", suite, "the record's suite is the query's");
         for (const k of ["fleet", "aud", "session", "host", "browser_gen", "host_gen"]) assert.equal(rec.body[k], prologue[k], k);
         if (refuse) { ws.close(1008); return; }
-        const r2 = R.writeMessage2(new TextEncoder().encode(JSON.stringify({ ok: true })));
+        // (the host's committed values, as acceptMessage1 answers; `answer` replaces them for a row)
+        const committed = { host_gen: prologue.host_gen, browser_gen: prologue.browser_gen, resume_n: prologue.resume_n };
+        const r2 = R.writeMessage2(new TextEncoder().encode(canonText(answer ? answer(committed) : committed)));
         ws.send(r2.message);
         const s = streams({ role: "server" });
         s.handle("kernel", async (st) => { for await (const m of st) st.send(Uint8Array.from([...m].reverse())); }, { accept: () => true });
@@ -66,7 +69,7 @@ for (const suite of ["aesgcm", "chachapoly"]) {
     const h = await testHost();
     try {
       const ch = await openWebChannel(opts(h, { suite }));
-      assert.deepEqual(ch.said, { ok: true });
+      assert.deepEqual(ch.said, { host_gen: 3, browser_gen: h.seen[0].prologue.browser_gen, resume_n: 0 }, "message 2 is the committed values");
       const st = await ch.session.open("kernel", { nb: "n1", entry: "python" });
       await st.send(Uint8Array.of(1, 2, 3));
       const it = st[Symbol.asyncIterator]();
@@ -91,6 +94,22 @@ test("a refusal before message 2 is the socket closing: rejected with code refus
     await assert.rejects(openWebChannel(opts(h, { hostKey: new Uint8Array(31) })), (e) => e.code === "bad_form");
     await assert.rejects(openWebChannel(opts(h, { scope: "agent" })), (e) => e.code === "bad_form", "agent scope names its agent");
   } finally { h.close(); }
+});
+
+test("message 2 must be this open's: another host_gen, browser_gen or resume_n, another shape, or a resume refusal is refused", async () => {
+  for (const [what, answer, code] of [
+    ["another host_gen", (c) => ({ ...c, host_gen: c.host_gen + 1 }), "bad_form"],
+    ["another browser_gen", (c) => ({ ...c, browser_gen: c.browser_gen - 1 }), "bad_form"],
+    ["another resume_n", (c) => ({ ...c, resume_n: 1 }), "bad_form"],
+    ["an extra key", (c) => ({ ...c, ok: true }), "bad_form"],
+    ["the old { ok } shape", () => ({ ok: true }), "bad_form"],
+    ["a resume_n refusal", (c) => ({ refused: "resume_n", ...c }), "refused"],
+  ]) {
+    const h = await testHost({ answer });
+    try {
+      await assert.rejects(openWebChannel(opts(h)), (e) => e.code === code, what);
+    } finally { h.close(); }
+  }
 });
 
 test("a host that accepts and never answers message 2: the open is bounded (timeout) and the socket closed", async () => {

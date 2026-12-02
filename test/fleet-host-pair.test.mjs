@@ -15,6 +15,7 @@ import { classify, firstBoot, hostPaths, resetIdentity } from "../lib/fleet/host
 import { realIo } from "../lib/fleet/host/store.mjs";
 import * as PAIR from "../lib/fleet/host/pair.mjs";
 import { PAIRING, PAIR_ROUTE, realService, POLL_MS, RESULT_ROUTE, RESUME_HORIZON_MS, addPairing, fleetFp, normalizeFleetFp, pairCommand, readIntent } from "../lib/fleet/host/pair.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = JSON.parse(readFileSync(new URL("./fixtures/fleet-fixtures.json", import.meta.url), "utf8"));
 const enc = (s) => new TextEncoder().encode(s);
@@ -98,7 +99,7 @@ function fakeService(clock, { pageSize = 256, fleet = FLEET, entries = ENTRIES, 
 
 /** A FRESH host on a temporary root, and a run of `host pair` against `svc`. */
 function setup(o = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-pair-"));
+  const root = tmpDir("sb-pair-");
   mkdirSync(join(root, "var/lib/sagebrush"), { recursive: true, mode: 0o755 });
   const p = hostPaths(root);
   firstBoot(p, { machineId: machine, brokerUid: UID });

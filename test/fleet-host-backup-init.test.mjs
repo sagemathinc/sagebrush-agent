@@ -13,6 +13,7 @@ import { FleetError } from "../lib/fleet/index.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import { backupEnabled, backupUnits } from "../lib/fleet/host/backup-scheduler.mjs";
 import { CODE_KEY, DEST, HANDLE, HOST_KEY, JOURNAL, SWAP_KEY, backupInitCommand, checkInput, groupsOf, init, newCode, parseInput, realUnits } from "../lib/fleet/host/backup-init.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const RELEASE = "/opt/sagebrush-agent";
@@ -867,7 +868,6 @@ test("a signal that lands as the answer is typed: nothing after it (no confirmed
 const stdinDriver = (repoUrl, which) => `import * as fs from "node:fs";
 import { join } from "node:path";
 import { installCommandSignals } from "${repoUrl}lib/fleet/host/backup-binary.mjs";
-import { tmpDir } from "./tmp-dirs.mjs";
 const base = process.argv[2], uid = process.getuid();
 installCommandSignals(new AbortController());
 const binary = async (req) => { fs.appendFileSync(join(base, "calls"), req.op + "\\n"); return { ok: false, code: "destination_unavailable" }; };

@@ -12,6 +12,7 @@ import { cfUserTextEncoding, TaskRunner } from "../lib/task-runner.mjs";
 import { TaskStore } from "../lib/tasks.mjs";
 import { checkRequest } from "../lib/tasks-schema.mjs";
 import { platformKey } from "../lib/codex-fetch.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const DENO = process.env.SAGEBRUSH_RUNNER_DENO, ENGINE = process.env.SAGEBRUSH_RUNNER_ENGINE;
 const missing = !DENO || !ENGINE || !existsSync(DENO) || !existsSync(ENGINE) ? "needs SAGEBRUSH_RUNNER_DENO and SAGEBRUSH_RUNNER_ENGINE (the pinned deno, a built engine with --confine)" : null;
@@ -146,7 +147,6 @@ import { TaskStore } from "${lib}tasks.mjs";
 import { TaskRunner } from "${lib}task-runner.mjs";
 import { RUNNER_PIN } from "${lib}runner-fetch.mjs";
 import { platformKey } from "${lib}codex-fetch.mjs";
-import { tmpDir } from "./tmp-dirs.mjs";
 const store = new TaskStore({ root: ${JSON.stringify(h.store.root)}, scope: "install-1", transcripts: ${JSON.stringify(join(h.dir, "projects"))} }).init();
 const runner = new TaskRunner({ store, enabled: true, pin: { ...RUNNER_PIN, engine: { version: "local", entry: "engine", files: {} } }, platform: platformKey(), runPlatforms: [platformKey()], ensure: async () => ({ deno: ${JSON.stringify(DENO)}, engine: ${JSON.stringify(ENGINE)} }) });
 // (a store that loads a working task marks it interrupted, as after any restart: resumed, as the person would)

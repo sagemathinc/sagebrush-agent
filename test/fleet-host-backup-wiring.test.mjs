@@ -18,6 +18,7 @@ import { readRequest, readResult, runSnapshot, takeSnapshot } from "../lib/fleet
 import { parseManifest } from "../lib/fleet/host/backup-manifest.mjs";
 import { chooseManifest, listManifests } from "../lib/fleet/host/restore-plan.mjs";
 import { withExclusion } from "../lib/fleet/host/restore-begin.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const T0 = Date.parse("2026-11-26T03:00:00Z");
@@ -499,7 +500,6 @@ import { HostStore } from "${repo}lib/fleet/host/host-store.mjs";
 import { Supervisor } from "${repo}lib/fleet/host/executor.mjs";
 import { serveSnapshot, snapshotPending } from "${repo}lib/fleet/host/backup-snapshot.mjs";
 import { snapshotTicker } from "${repo}lib/fleet/host/host-main.mjs";
-import { tmpDir } from "./tmp-dirs.mjs";
 const [root, dir, slow] = process.argv.slice(2);
 const uid = process.getuid();
 const store = await HostStore.open(root);

@@ -8,6 +8,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/pin-binutils.sh", import.meta.url));
 const PKGS = ["binutils", "binutils-common", "binutils-x86-64-linux-gnu", "libbinutils", "libctf0", "libctf-nobfd0", "libgprofng0", "libsframe1"];
@@ -19,7 +20,7 @@ const skip = process.platform === "win32" ? "a POSIX shell script" : false;
  * { code, err, requests: [{ source, pkg }], clock, installed }.
  */
 function run(plan, env = {}) {
-  const d = fs.mkdtempSync(join(tmpdir(), "pin-binutils-"));
+  const d = tmpDir("pin-binutils-");
   const bin = join(d, "bin");
   fs.mkdirSync(bin);
   const w = (name, body) => fs.writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });

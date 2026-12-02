@@ -1127,3 +1127,22 @@ test("d3r11: reset-identity removes a durable write's leftover temporary of the 
   firstBoot(h.p, { machineId: machine, brokerUid: UID });
   assert.deepEqual(fs.readdirSync(h.p.identity).filter((n) => n.includes(PAIRING)), []);
 });
+
+// ---- d3r12: the Codex hold at ac21db9
+
+test("d3r12: a 503 is its status even with no body, or a body that errors mid-stream: the poll stops after one", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const broken = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); c.error(new Error("reset")); } });
+  assert.deepEqual(await boundedPost(async () => new Response(null, { status: 503 }), "https://x.invalid/a", "{}", {}), { status: 503, json: null });
+  assert.deepEqual(await boundedPost(async () => new Response(broken, { status: 503 }), "https://x.invalid/a", "{}", {}), { status: 503, json: null });
+});
+
+test("d3r12: a non-empty directory where the intent belongs doesn't strand reset-identity either", async () => {
+  const h = setup();
+  mkdirSync(join(h.p.identity, PAIRING), { recursive: true });
+  writeFileSync(join(h.p.identity, PAIRING, "x"), "");
+  fs.chmodSync(h.p.identity, 0o700);
+  const sys = { stopAll: async () => ({ proven: true }), stopBroker: async () => ({ proven: true }) }; // (no real stop)
+  assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
+  assert.equal(existsSync(join(h.p.identity, PAIRING)), false);
+});

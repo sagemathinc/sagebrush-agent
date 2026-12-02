@@ -9,6 +9,7 @@ import { test } from "./host-linux-only.mjs";
 import { newId, keyFromSeed, b64, refuse } from "../lib/fleet/index.mjs";
 import { seal } from "../lib/fleet/envelope.mjs";
 import { AUDIT_LIMITS, UNANCHORED, auditAdapters, auditHealth, isNarrowing, openAuditStream } from "../lib/fleet/host/audit-stream.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const key = keyFromSeed(new Uint8Array(32).fill(7));
 const other = keyFromSeed(new Uint8Array(32).fill(8));
@@ -18,7 +19,7 @@ const ident = (o = {}) => ({ fleet: FLEET, aud: "https://dev.sagebrush.space", h
   keyFor: (c) => (c === CERT ? key.raw : refuse("bad_signature", "another certificate")), ...o });
 const FLEET = newId(), HOST = newId();
 const SMALL = { reserve: 4096, cap: 64 * 1024 };
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-audit-")), "audit");
+const fresh = () => join(tmpDir("sb-audit-"), "audit");
 const lines = (dir, e) => readFileSync(join(dir, `epoch-${e}.log`), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 const open = (dir, o = {}) => openAuditStream(ident(o.id), { dir, limits: SMALL, ...o });
 

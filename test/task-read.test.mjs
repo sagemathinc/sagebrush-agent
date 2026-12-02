@@ -11,6 +11,7 @@ import { TaskStore } from "../lib/tasks.mjs";
 import { TaskTurns } from "../lib/task-turns.mjs";
 import { checkRequest } from "../lib/tasks-schema.mjs";
 import { notebookRead, ipynbDoc } from "../lib/notebook-read.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 const until = async (f, ms = 10000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error("timed out"); await new Promise((r) => setTimeout(r, 20)); } };
@@ -25,7 +26,7 @@ const NB = JSON.stringify({
 
 // (a turn whose model makes the given reads, in order, and keeps what each returned)
 async function reads(docs, calls, limits) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-task-read-"));
+  const dir = tmpDir("sb-task-read-");
   const got = [];
   const query = ({ options }) => (async function* () {
     const tools = options.mcpServers.sagebrush_task.handlers;

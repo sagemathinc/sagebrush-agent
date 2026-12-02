@@ -10,6 +10,7 @@ import { fakeCreateServer } from "../lib/fake.mjs";
 import { TaskStore } from "../lib/tasks.mjs";
 import { TaskTurns } from "../lib/task-turns.mjs";
 import { checkRequest } from "../lib/tasks-schema.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 const PNG = Buffer.alloc(9000, 3).toString("base64");
@@ -73,7 +74,7 @@ test("editIpynb: what isn't allowed is refused, and nothing changes", () => {
 });
 
 test("workspace_edit_notebook in a task: by cell, outputs kept; the proposal changes that notebook only", WIN_DELEGATE, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-task-edit-"));
+  const dir = tmpDir("sb-task-edit-");
   const got = [];
   const until = async (f, ms = 10000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error("timed out"); await new Promise((r) => setTimeout(r, 20)); } };
   const query = ({ options }) => (async function* () {

@@ -8,6 +8,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { profileForbiddenRoots } from "../lib/fleet/host/profile-life.mjs";
 import { FIXED_FORBIDDEN, backupSources, checkExcludes, checkForbidden, realOrSelf, unchanged, walkSources, within } from "../lib/fleet/host/backup-sources.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const SRV = "/srv/sagebrush";
@@ -70,7 +71,7 @@ test("the profiles root is profile-life.mjs's own: every root it names is forbid
 });
 
 test("forbidden roots are checked as resolved too: a symlink can't bring one into a source", () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-bsrc-"));
+  const root = tmpDir("sb-bsrc-");
   mkdirSync(join(root, "profiles", "p1"), { recursive: true });
   mkdirSync(join(root, "home"));
   symlinkSync(join(root, "profiles"), join(root, "home", "linked"));
@@ -81,7 +82,7 @@ test("forbidden roots are checked as resolved too: a symlink can't bring one int
 });
 
 test("a missing tail behind a symlink is resolved through the link, in both directions and for several missing parts", () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-btail-"));
+  const root = tmpDir("sb-btail-");
   const forbidden = join(root, "forbidden"), safe = join(root, "safe"), home = join(root, "home");
   for (const d of [forbidden, safe, home]) mkdirSync(d);
   symlinkSync(forbidden, join(safe, "link"));
@@ -99,7 +100,7 @@ test("a missing tail behind a symlink is resolved through the link, in both dire
 });
 
 test("the walk: owners not allowed are counted and listed, links aren't followed, a missing source is reported", () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-bwalk-"));
+  const root = tmpDir("sb-bwalk-");
   const home = join(root, "home");
   mkdirSync(join(home, "d"), { recursive: true });
   writeFileSync(join(home, "a.txt"), "hello");
@@ -120,7 +121,7 @@ test("the walk: owners not allowed are counted and listed, links aren't followed
 });
 
 test("the fingerprint changes on a write even when size and mtime are put back (ctime), and on a delete", async () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-bfp-"));
+  const root = tmpDir("sb-bfp-");
   const home = join(root, "home");
   mkdirSync(home);
   writeFileSync(join(home, "f"), "aaaa");

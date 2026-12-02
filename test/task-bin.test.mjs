@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { DEFAULT_ORIGINS } from "../lib/server.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 // (Delegate is refused on Windows in this version: its rows here are declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 
@@ -45,7 +46,7 @@ async function pairOnce(env) {
 }
 
 test("fake model: Delegate on only in SAGEBRUSH_TASKS_HOME (private store made there), off without it; the home is never touched", WIN_DELEGATE, async () => {
-  const base = mkdtempSync(join(tmpdir(), "sb-taskbin-"));
+  const base = tmpDir("sb-taskbin-");
   try {
     const home = join(base, "home"), tasks = join(base, "tasks");
     const on = await pairOnce({ HOME: home, SAGEBRUSH_TASKS_HOME: tasks });

@@ -12,6 +12,7 @@ import { test } from "./host-linux-only.mjs";
 import { b64, hostFingerprint, keyFromSeed, refuse, replayChain, seal } from "../lib/fleet/index.mjs";
 import { classify, completeReset, contain, dropOrphans, firstBoot, hostPaths, pairWrite, resetIdentity, takeOwnership } from "../lib/fleet/host/identity.mjs";
 import { CHAIN_ENTRY_MAX } from "../lib/fleet/core/chain-service.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = JSON.parse(readFileSync(new URL("./fixtures/fleet-fixtures.json", import.meta.url), "utf8"));
 const enc = (s) => new TextEncoder().encode(s);
@@ -21,7 +22,7 @@ const ENTRIES = F.objects.chain.map(enc);
 // process.getuid doesn't exist off POSIX; there every test here is skipped (host-linux-only), so UID is never used.
 const UID = process.getuid?.() ?? -1;
 // A host root with the package's /var/lib/sagebrush (0755, the test's own uid standing for root): nothing creates it.
-const tmp = () => { const r = mkdtempSync(join(tmpdir(), "sb-ident-")); mkdirSync(join(r, "var/lib/sagebrush"), { recursive: true, mode: 0o755 }); return r; };
+const tmp = () => { const r = tmpDir("sb-ident-"); mkdirSync(join(r, "var/lib/sagebrush"), { recursive: true, mode: 0o755 }); return r; };
 const R = { rootUid: UID };
 const owned = () => {}; // (pairWrite's ownership check: the lock still held)
 const machineA = () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", machineB = () => "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";

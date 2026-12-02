@@ -10,6 +10,7 @@ import { FleetError } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { QUALIFIED_MAJOR, hostSystemdPreflight } from "../lib/fleet/host/host-preflight.mjs";
 import { Qualification, checkQualification } from "../lib/fleet/host/qualification.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const badForm = (e) => e instanceof FleetError && e.code === "bad_form";
 const V255 = "systemd 255 (255.4-1ubuntu8.19)\n+PAM +AUDIT +SELINUX\ndefault-hierarchy=unified\n";
@@ -60,7 +61,7 @@ test("preflight: bounded; past its time the signal aborts and the answer is a re
 });
 
 test("qualification: starts qualified; an invalidation latches, durably, keeping its first time", async () => {
-  const root = join(mkdtempSync(join(tmpdir(), "sb-qual-")), "state");
+  const root = join(tmpDir("sb-qual-"), "state");
   let store = await HostStore.open(root);
   const q = store.qualification;
   assert.deepEqual([q.state, q.latched], ["qualified", false]);

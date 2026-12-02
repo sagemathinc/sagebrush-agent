@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cliQuery } from "../lib/claude-cli.mjs";
 import { CLAUDE_PATH_REASONS, ClaudePathError, minimalEnv } from "../lib/claude-path.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const AGENT = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 // (the chat CLI, where --claude-path is parsed: the entry above only dispatches to it)
@@ -22,7 +23,7 @@ const ENV = { PATH: process.env.PATH, HOME: process.env.HOME };
 const ORIGIN = "http://127.0.0.1:5";
 const PAIR = JSON.stringify({ v: 1, pair: "A".repeat(42) + "A" }) + "\n";
 
-function base() { const b = mkdtempSync(join(tmpdir(), "sb-cpw-")); chmodSync(b, 0o700); return b; }
+function base() { const b = tmpDir("sb-cpw-"); chmodSync(b, 0o700); return b; }
 function exe(dir, name, body) { const p = join(dir, name); writeFileSync(p, body); chmodSync(p, 0o755); return p; }
 const run = (args, opts = {}) => spawnSync(process.execPath, [AGENT, ...args], { env: ENV, encoding: "utf8", timeout: 20_000, input: opts.input ?? "", ...opts });
 

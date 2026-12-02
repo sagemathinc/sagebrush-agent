@@ -13,6 +13,7 @@ import { buildManifest, canonical, sha256 } from "../lib/fleet/host/backup-manif
 import { PLAN, checkPlan, chooseManifest, createPlan, expectedOf, listManifests, newPlan, readPlan, replanSet, updatePlan, withRestoreLock } from "../lib/fleet/host/restore-plan.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import { CLASSES, newRecord, newRestoreRun, restoreReady, retryRecord, runTime, step, writeRecord } from "../lib/fleet/host/restore-record.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
@@ -24,7 +25,7 @@ const zeros = () => Buffer.alloc(6);
 /** A restore run at T0 + `ms`. */
 const rrun = (ms, rand = zeros) => newRestoreRun(T0 + ms, rand);
 const RRUN = rrun(0), RRUN2 = rrun(3600000);
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-plan-")), "restore");
+const fresh = () => join(tmpDir("sb-plan-"), "restore");
 
 /**
  * One host's committed backup in a fake store: its set snapshots, its host store snapshot and its manifest snapshot,

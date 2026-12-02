@@ -20,6 +20,7 @@ import { chmodSync, symlinkSync } from "node:fs";
 import * as fsReal from "node:fs";
 import { fenced, lowerFence, raiseFence, stop } from "../lib/fleet/host/fence.mjs";
 import { lockFile } from "../lib/fleet/host/store.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // The fixtures here are made with the default modes, and the code under test refuses anything group- or
 // world-writable, as it must. So the file's own umask is fixed (a host's services run with 022): the rows then
@@ -31,7 +32,7 @@ const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError &
 const rejects = (p, code) => assert.rejects(p, (e) => (code === "lease_unverified" || e instanceof FleetError) && e.code === code, code);
 
 function env() {
-  const root = mkdtempSync(join(tmpdir(), "sb-lease-"));
+  const root = tmpDir("sb-lease-");
   const dir = join(root, "run"), fenceDir = join(root, "fence", "lease"), slice = join(root, "cg", `sagebrush-agents-${A}.slice`);
   return { root, dir, fenceDir, slice, fence: join(fenceDir, A) };
 }

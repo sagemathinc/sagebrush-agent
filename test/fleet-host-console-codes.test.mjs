@@ -11,6 +11,7 @@ import { test } from "./host-linux-only.mjs";
 import { CODES, CONSOLE_CODES, LOCAL_CODES } from "../lib/fleet/host/backup-binary.mjs";
 import { backupInitCommand, groupsOf } from "../lib/fleet/host/backup-init.mjs";
 import { backupAttachCommand } from "../lib/fleet/host/backup-attach.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const REASONS = new Set(JSON.parse(readFileSync(fileURLToPath(new URL("../schema/fleet/reasons.json", import.meta.url)), "utf8")).reasons.map((r) => r.name));
@@ -25,7 +26,7 @@ const ANSWERS = [...CODES, ...LOCAL_CODES, "throw"];
  * or a raw throw), as a failed call would; every other call answers as the repository would.
  */
 function world(which) {
-  const base = mkdtempSync(join(tmpdir(), `sb-codes-${which}-`));
+  const base = tmpDir(`sb-codes-${which}-`);
   const state = join(base, "backup", "state"), secrets = join(base, "host-secrets");
   if (which === "attach") { mkdirSync(join(base, "backup"), { mode: 0o700 }); chmodSync(join(base, "backup"), 0o700); }
   const repo = { exists: which === "attach", slots: which === "attach" ? [CODE] : [], n: 0, fault: null };
@@ -101,7 +102,7 @@ test("the console set: exactly the binary's codes and its local failures, withou
 
 test("restore's lines: list answering every binary code, and a raw throw from list, begin or close, each refuse with a registered reason or a console code", async () => {
   const { restoreCommand } = await import("../lib/fleet/host/restore-cli.mjs");
-  const base = mkdtempSync(join(tmpdir(), "sb-codes-restore-"));
+  const base = tmpDir("sb-codes-restore-");
   const deps = { uid: () => UID, rootUid: UID, dir: join(base, "restore"), fenceDir: join(base, "fence"), exclusion: { path: join(base, "x.lock"), uid: UID, waitMs: 0 } };
   const check = (out, what) => {
     assert.equal(out.code, 1, what);

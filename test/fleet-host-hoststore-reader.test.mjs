@@ -9,13 +9,14 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { copyReader } from "../lib/fleet/host/hoststore-reader.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 
 /** A copy as the backup writes it: { registry/registry.json, audit/{1.log, old/0.log} }, dirs 0700, files 0600. */
 function copy() {
-  const c = join(mkdtempSync(join(tmpdir(), "sb-hsr-")), "copy");
+  const c = join(tmpDir("sb-hsr-"), "copy");
   for (const d of [c, join(c, "registry"), join(c, "audit"), join(c, "audit", "old")]) { mkdirSync(d, { recursive: true }); chmodSync(d, 0o700); }
   for (const [f, t] of [["registry/registry.json", "{}\n"], ["audit/1.log", "one\n"], ["audit/old/0.log", "zero\n"]]) { writeFileSync(join(c, f), t); chmodSync(join(c, f), 0o600); }
   return c;

@@ -12,13 +12,14 @@ import { join } from "node:path";
 import { TaskStore, canonical } from "../lib/tasks.mjs";
 import { checkRequest } from "../lib/tasks-schema.mjs";
 import * as git from "../lib/task-git.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 // (Delegate is refused on Windows in this version: its rows here are declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 
 let clock = 1_800_000_000_000;
 const open = (root, scope = "probe") => new TaskStore({ root, scope, now: () => (clock += 1000) }).init();
 function fresh() {
-  const dir = mkdtempSync(join(tmpdir(), "sb-rec-")), root = join(dir, "tasks");
+  const dir = tmpDir("sb-rec-"), root = join(dir, "tasks");
   const s = open(root);
   const { task } = s.start(checkRequest("tasks.start", { title: "test", prompt: "", target: "local", run: false, docs: [{ path: "a.txt", kind: "file", content: "base" }] }));
   return { dir, root, s, task, tdir: s.dir(task), state: join(s.dir(task), "task.json"), log: join(s.dir(task), "log.jsonl") };
@@ -170,7 +171,7 @@ test("H2 quota: a broken task's storage still counts, measured from disk; a task
   const big = "x".repeat(1100 * 1024);
   const startBig = (s) => s.start(checkRequest("tasks.start", { title: "t", prompt: "", target: "local", run: false, docs: [{ path: "a.txt", kind: "file", content: big }] }));
   // (one task, then its task.json made unreadable: reopened, it is broken, yet its folder still counts)
-  { const dir = mkdtempSync(join(tmpdir(), "sb-rec-")), root = join(dir, "tasks");
+  { const dir = tmpDir("sb-rec-"), root = join(dir, "tasks");
     let s = new TaskStore({ root, scope: "probe", budget }).init();
     const { task } = startBig(s);
     writeFileSync(join(s.dir(task), "task.json"), "{");
@@ -179,7 +180,7 @@ test("H2 quota: a broken task's storage still counts, measured from disk; a task
     assert.throws(() => startBig(s), (e) => e.code === "busy");
     rmSync(dir, { recursive: true, force: true }); }
   // (a kept task whose folder can't be read: its use is unknown, so nothing new is admitted)
-  { const dir = mkdtempSync(join(tmpdir(), "sb-rec-")), root = join(dir, "tasks");
+  { const dir = tmpDir("sb-rec-"), root = join(dir, "tasks");
     let s = new TaskStore({ root, scope: "probe", budget }).init();
     const { task } = s.start(checkRequest("tasks.start", { title: "t", prompt: "", target: "local", run: false, docs: [{ path: "a.txt", kind: "file", content: "a" }] }));
     fs.chmodSync(join(s.dir(task), "work"), 0o000);
@@ -252,7 +253,7 @@ test("a task failed while its records were checked stays failed and unserved aft
 
 test("H2 quota, one live store: a task's copy grown after its start is counted at the next admission, not a stale size", WIN_DELEGATE, () => {
   const budget = { task: 512 * 2 ** 20, work: 256 * 2 ** 20, files: 2000, log: 16 * 2 ** 20, event: 256 * 1024, tasks: 64, total: 3 * 2 ** 20, reserve: 2 ** 20 };
-  const dir = mkdtempSync(join(tmpdir(), "sb-rec-")), root = join(dir, "tasks");
+  const dir = tmpDir("sb-rec-"), root = join(dir, "tasks");
   const s = new TaskStore({ root, scope: "probe", budget }).init();
   const tiny = (name) => s.start(checkRequest("tasks.start", { title: "t", prompt: "", target: "local", run: false, docs: [{ path: `${name}.txt`, kind: "file", content: "x" }] }));
   const a = tiny("a").task;

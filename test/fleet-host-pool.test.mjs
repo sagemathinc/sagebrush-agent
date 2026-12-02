@@ -11,9 +11,10 @@ import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { MAX_BINDINGS, MAX_CAPACITY, MAX_LABEL, MAX_POOL_BYTES, MAX_SUBSCRIPTIONS, POOL_CAP, checkBindings, checkPool } from "../lib/fleet/host/pool.mjs";
 import { HOST_MAX_AGENTS } from "../lib/fleet/core/agent-bounds.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code = "bad_form") => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-pool-")), "state");
+const fresh = () => join(tmpDir("sb-pool-"), "state");
 const disk = (root) => JSON.parse(readFileSync(join(root, "pool", "pool.json"), "utf8"));
 const open = async (root) => { const h = await HostStore.open(root); const p = h.pool; p.close = () => h.close(); return p; };
 const A = newId(), B = newId(), C = newId();

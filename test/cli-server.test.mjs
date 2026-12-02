@@ -12,13 +12,14 @@ import { AgentServer, SERVER } from "../lib/server.mjs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
 import { claudeBinary, cliCreateServer, cliQuery } from "../lib/claude-cli.mjs";
 import { fakeAnthropic, toolResults } from "./fake-anthropic.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = 64 * 1024;
 const BIN = claudeBinary();
 const skip = !BIN || process.platform === "win32" ? "no pinned Claude Code binary here" : false;
 
 function inproc({ query, createServer = fakeCreateServer, resolver }) {
-  const scratch = mkdtempSync(join(tmpdir(), "runner-cwd-"));
+  const scratch = tmpDir("runner-cwd-");
   const server = new AgentServer({ query, log: () => {}, stdio: true, resolver, runnerCwd: scratch, client: "claude-code" });
   server.createServer = createServer;
   server.mcpSource = "dynamic";
@@ -91,7 +92,7 @@ test("cli server: a Pair turn with the real pinned Claude Code: the hello says c
     if (toolResults(body).length) return [{ type: "text", text: `read: ${toolResults(body)[0].text.slice(0, 200)}` }];
     return (body.tools ?? []).some((t) => t.name === `mcp__${SERVER}__workspace_read`) ? [{ type: "tool_use", name: `mcp__${SERVER}__workspace_read`, input: { path: "/a.txt" } }] : [{ type: "text", text: "ok" }];
   });
-  const home = mkdtempSync(join(tmpdir(), "sb-cli-home-"));
+  const home = tmpDir("sb-cli-home-");
   const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, ".claude"), ANTHROPIC_API_KEY: "test-key-not-a-credential", ANTHROPIC_BASE_URL: api.url, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
   const h = inproc({ query: (args) => cliQuery(args, { bin: BIN, env }), createServer: cliCreateServer });
   try {

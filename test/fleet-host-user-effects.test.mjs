@@ -16,6 +16,7 @@ import { Supervisor } from "../lib/fleet/host/executor.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { raiseFence } from "../lib/fleet/host/fence.mjs";
 import { Procs, TurnHost, TurnMarks, UserAgents, sendLocal, userContainSys, userEffects } from "../lib/fleet/host/user-mode.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
 const until = async (f, ms = 10_000) => { const end = Date.now() + ms; while (!(await f())) { if (Date.now() > end) throw new Error("timed out"); await new Promise((r) => { setTimeout(r, 20); }); } };
@@ -25,7 +26,7 @@ const bodyOf = (bytes) => JSON.parse(String(bytes));
 const entry = (agent, client = "claude") => ({ agent, client, tags: [], config: { x: 1 } });
 
 async function setup() {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-fx-"));
+  const s = tmpDir("sb-user-fx-");
   const store = await HostStore.open(join(s, "state"));
   const procs = new Procs(join(s, "run")), agents = new UserAgents(join(s, "run"));
   const turns = new TurnHost({ stateDir: s, procs, marks: new TurnMarks(join(s, "turns")), homeOf: (a) => join(s, "agents", a, "home"),
@@ -103,7 +104,7 @@ test("the qualification check passes on the user mode's version form; the state 
   const { hostSystemdPreflight } = await import("../lib/fleet/host/host-preflight.mjs");
   const { NO_SYSTEMD_VERSION, stateDir, userMachineId, userPaths } = await import("../lib/fleet/host/user-mode.mjs");
   assert.equal(await hostSystemdPreflight(async () => NO_SYSTEMD_VERSION, 1000), null);
-  const home = mkdtempSync(join(tmpdir(), "sb-user-home-"));
+  const home = tmpDir("sb-user-home-");
   const s = stateDir({ XDG_STATE_HOME: join(home, "xdg") }, { home });
   assert.equal(s, join(home, "xdg", "sagebrush"));
   assert.equal(fs.statSync(s).mode & 0o777, 0o700);

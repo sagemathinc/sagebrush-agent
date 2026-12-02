@@ -18,6 +18,7 @@ import { INPUTS, readInput, writeInput } from "../lib/fleet/host/restore-inputs.
 import {
   WORKER_SLICE, admitBind, dispatchOnce, holdSets, readIntent, runWorker, setLockPath, stopWorker, workerArgv, workerLive, workerScope,
 } from "../lib/fleet/host/restore-worker.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
@@ -38,7 +39,7 @@ const EXACT = { dev: String(8 * 2 ** 20 + 1), ino: "4242", ...PROV };
 
 /** A restore directory: begin.json (`state`), the plan of `sets` (key → run), each set's request (unless `noRequest`). */
 function host({ sets, state = "done", noRequest = [], noInput = [], closed = false } = {}) {
-  const base = mkdtempSync(join(tmpdir(), "sb-worker-"));
+  const base = tmpDir("sb-worker-");
   const dir = join(base, "restore");
   mkdirSync(dir, { mode: 0o700 });
   writeFileSync(join(dir, BEGIN), JSON.stringify({ v: 1, snapshot: SNAP, manifest_sha256: hex("2"), run: RUN, state }) + "\n", { mode: 0o600 });
@@ -333,7 +334,7 @@ test("dispatch: only a begun, open restore with the gate open; one worker per ho
     ({ out, started } = await run(hh, over));
     assert.deepEqual([out, started], [{ dispatched: null, why }, []], why);
   }
-  const empty = mkdtempSync(join(tmpdir(), "sb-worker-none-"));
+  const empty = tmpDir("sb-worker-none-");
   out = await dispatchOnce({ gateOpen: async () => true, anyWorker: async () => false }, { dir: empty, uid: UID });
   assert.deepEqual(out, { dispatched: null, why: "no_restore" });
   // A live worker for any set: none started.

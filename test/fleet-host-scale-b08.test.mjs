@@ -17,13 +17,14 @@ import { DurableState } from "../lib/fleet/host/store.mjs";
 import { DeprovisionRecords } from "../lib/fleet/host/deprovision-record.mjs";
 import { GrantState } from "../lib/fleet/host/grant.mjs";
 import { ProvisionedRecords } from "../lib/fleet/host/provisioned.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const id = (n) => { const b = new Uint8Array(16); new DataView(b.buffer).setUint32(12, n); return idOfBytes(b); };
 const held = () => ({ closed: false, held: () => true });
 
 /** A registry of `lifetime` records, the first `listed` running and the rest deleted tombstones. */
 function registryOf(listed, lifetime, lock = held()) {
-  const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+  const dir = tmpDir("fleet-b08-");
   const state = { v: 1, next_uid: 70000 + lifetime, next_gid: 80000, tags: {}, agents: {} };
   for (let i = 0; i < lifetime; i++) state.agents[id(i + 1)] = { uid: 70000 + i, state: i < listed ? "running" : "deleted", life: 0, gen: 1, tags: [], start_failed: null };
   writeFileSync(join(dir, "registry.json"), `${JSON.stringify(state)}\n`);
@@ -101,7 +102,7 @@ test("a lookup is still a detached copy: changing what it returned changes nothi
 
 test("pick is refused exactly as get is: a lost lock, a closed store", () => {
   for (const [name, lock, code] of [["a lost lock", { closed: false, held: () => false }, "outcome_unknown"], ["a closed store", { closed: true, held: () => true }, "in_progress"]]) {
-    const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+    const dir = tmpDir("fleet-b08-");
     try {
       let up = true;
       const s = DurableState.attach(dir, "x.json", { check: () => {}, initial: () => ({ a: { b: 1 } }), lock: { get closed() { return up ? false : lock.closed; }, held: () => (up ? true : lock.held()) } });
@@ -119,7 +120,7 @@ test("pick is refused exactly as get is: a lost lock, a closed store", () => {
  * replicated under `n` ids in its state file, and the store attached again (its own check validates the whole file).
  */
 function replicated(file, attach, makeOne, n) {
-  const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+  const dir = tmpDir("fleet-b08-");
   makeOne(attach(dir));
   const st = JSON.parse(readFileSync(join(dir, file), "utf8"));
   const [one] = Object.values(st.agents ?? st.records);
@@ -157,7 +158,7 @@ test("the deprovision and provisioned records at the registry's bound: a per-age
 });
 
 test("the grant state at the host's agent bound: record(agent), steps() and the other per-call readers copy no whole state", () => {
-  const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+  const dir = tmpDir("fleet-b08-");
   try {
     GrantState.attach(dir, held());
     const st = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
@@ -184,7 +185,7 @@ test("the grant state at the host's agent bound: record(agent), steps() and the 
 
 test("a selector can't change the committed state: not in the call, not through a reference it keeps, not after the lock is lost or the store closes (#216 SEC hold)", () => {
   for (const [name, end] of [["a lost lock", (l) => { l.held = () => false; }], ["a closed store", (l) => { l.closed = true; }]]) {
-    const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+    const dir = tmpDir("fleet-b08-");
     try {
       const lock = { closed: false, held: () => true };
       const s = DurableState.attach(dir, "x.json", { check: () => {}, initial: () => ({ n: 0, deep: { list: [1] } }), lock });
@@ -230,7 +231,7 @@ test("a reloaded state is frozen too, and the registry's own lookups still retur
 });
 
 test("what a commit publishes is what it wrote: a grafted shallow-frozen object, a Date or a Map leaves no mutable reference into the committed state (#217 SEC)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+  const dir = tmpDir("fleet-b08-");
   try {
     const lock = { closed: false, held: () => true };
     const s = DurableState.attach(dir, "x.json", { check: () => {}, initial: () => ({ n: 0 }), lock });
@@ -252,7 +253,7 @@ test("what a commit publishes is what it wrote: a grafted shallow-frozen object,
     assert.equal(s.pick((st) => st.when instanceof Date || st.map instanceof Map), false);
     // (3) the shape check sees what will be stored, not the caller's object: a check that wants a string `when`
     // accepts a Date (stored as its ISO string), and one that wants a number refuses it
-    const dir2 = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+    const dir2 = tmpDir("fleet-b08-");
     try {
       const want = (type) => (st) => { if (Object.hasOwn(st, "when") && typeof st.when !== type) throw new FleetError("bad_form", "y: when"); };
       const t = DurableState.attach(dir2, "y.json", { check: want("string"), initial: () => ({ n: 0 }), lock });
@@ -273,7 +274,7 @@ test("what a commit publishes is what it wrote: a grafted shallow-frozen object,
 });
 
 test("an existing file's state is frozen when it's loaded: at attach (every restart) and at reload (#217 TESTS)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "fleet-b08-"));
+  const dir = tmpDir("fleet-b08-");
   try {
     const lock = { closed: false, held: () => true };
     const opts = { check: () => {}, initial: () => ({ n: 0, deep: { list: [1] } }), lock };

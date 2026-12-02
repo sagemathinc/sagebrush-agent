@@ -16,6 +16,7 @@ import {
   ROOT_RESERVE, backupEnabled, backupUnits, buildStatus, cacheEffects, emptyState, failClosedLease, newRunId, planRun,
   readState, recoverLeftover, runOnce, setKey, trimPlan, withRunLock, writeState,
 } from "../lib/fleet/host/backup-scheduler.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
@@ -24,7 +25,7 @@ const hex = (n) => n.toString(16).padStart(64, "0");
 const me = typeof process.getuid === "function" ? process.getuid() : -1;
 
 function setupDir() {
-  const dir = join(mkdtempSync(join(tmpdir(), "sb-sched-")), "backup");
+  const dir = join(tmpDir("sb-sched-"), "backup");
   mkdirSync(dir, { mode: 0o700 }); chmodSync(dir, 0o700);
   // (dest.json in the binary's state directory, backup/state; the enabled flag in backup/ itself)
   mkdirSync(join(dir, "state"), { mode: 0o700 }); chmodSync(join(dir, "state"), 0o700);
@@ -282,7 +283,7 @@ test("the turn-lease stand-in fails closed", async () => {
 });
 
 test("a left-over run: recovered in order (scoped to it), its warm snapshot forgotten, its record cleared", async () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-left-"));
+  const root = tmpDir("sb-left-");
   const dir = join(root, "backup"), fenceDir = join(root, "fence");
   mkdirSync(dir, { mode: 0o700 }); mkdirSync(fenceDir, { mode: 0o700 });
   const a = newId(), run = "20261124T020000Z-abcdefgh";
@@ -302,7 +303,7 @@ test("a left-over run: recovered in order (scoped to it), its warm snapshot forg
 });
 
 test("a left-over run that can't be recovered, an unreadable journal, or a warm forget that fails: refused, nothing cleared", async () => {
-  const mk = () => { const root = mkdtempSync(join(tmpdir(), "sb-left-")); const dir = join(root, "backup"), fenceDir = join(root, "fence"); mkdirSync(dir, { mode: 0o700 }); mkdirSync(fenceDir, { mode: 0o700 }); return { dir, fenceDir }; };
+  const mk = () => { const root = tmpDir("sb-left-"); const dir = join(root, "backup"), fenceDir = join(root, "fence"); mkdirSync(dir, { mode: 0o700 }); mkdirSync(fenceDir, { mode: 0o700 }); return { dir, fenceDir }; };
   const clock = () => { let t = 0; return { now: () => t, sleep: async (ms) => { t += ms; } }; };
   {
     const { dir, fenceDir } = mk(); const a = newId();
@@ -325,7 +326,7 @@ test("a left-over run that can't be recovered, an unreadable journal, or a warm 
 });
 
 test("the cache image: created sparse and formatted once, mounted nosuid,nodev,noexec; trimmed least recently used first", async () => {
-  const root = mkdtempSync(join(tmpdir(), "sb-cache-"));
+  const root = tmpDir("sb-cache-");
   const image = join(root, "cache.img"), mountpoint = join(root, "cache");
   const calls = [];
   let mounted = false;
@@ -352,7 +353,7 @@ test("the cache image: created sparse and formatted once, mounted nosuid,nodev,n
 });
 
 test("one run at a time: a second run while one holds the run lock is refused", async () => {
-  const dir = join(mkdtempSync(join(tmpdir(), "sb-runlock-")), "run");
+  const dir = join(tmpDir("sb-runlock-"), "run");
   let second;
   await withRunLock(async () => { second = withRunLock(async () => "ran", { dir }); await assert.rejects(second, (e) => e.code === "in_progress"); }, { dir });
   assert.equal(await withRunLock(async () => "ran", { dir }), "ran", "free again afterwards");
@@ -423,7 +424,7 @@ test("A1: every set's backupSet gets the run's guard (the live sets' and the hos
 test("A1 in a left-over run's recovery: the run's lock lost right after ANY cgroup proof (the last thaw proof included): no fence comes down and no journal write follows", async () => {
   let points = 0;
   for (let k = 1; ; k += 1) {
-    const root = mkdtempSync(join(tmpdir(), "sb-left-"));
+    const root = tmpDir("sb-left-");
     const dir = join(root, "backup"), fenceDir = join(root, "fence");
     mkdirSync(dir, { mode: 0o700 }); mkdirSync(fenceDir, { mode: 0o700 });
     const a = newId(), run = "20261124T020000Z-abcdefgh";

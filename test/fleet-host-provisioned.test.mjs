@@ -9,9 +9,10 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { checkProvisioned } from "../lib/fleet/host/provisioned.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn) => assert.throws(fn, (e) => e instanceof FleetError && e.code === "bad_form");
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-provd-")), "state");
+const fresh = () => join(tmpDir("sb-provd-"), "state");
 const open = async (root) => { const h = await HostStore.open(root); const p = h.provisioned; p.close = () => h.close(); return p; };
 const UID = 70001, BOOT = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", BOOT2 = "11111111-2222-3333-4444-555555555555";
 const o = (x = {}) => ({ type: "dir", mode: 0o700, uid: UID, gid: UID, dev: [8, 1], ino: 12, gen: 7, mnt_id: 30, projid: UID, inherit: true, ...x });

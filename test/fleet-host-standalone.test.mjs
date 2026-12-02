@@ -7,6 +7,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const url = (p) => new URL(p, import.meta.url).href;
 
@@ -28,7 +29,7 @@ for (const [name, body] of [
      console.log("result", "closed");`],
 ]) {
   test(`standalone: top-level await ${name} prints its result and exits 0`, () => {
-    const dir = join(mkdtempSync(join(tmpdir(), "sb-standalone-")), "d");
+    const dir = join(tmpDir("sb-standalone-"), "d");
     const r = spawnSync(process.execPath, ["--input-type=module", "-e", body, dir], { encoding: "utf8", timeout: 30000 });
     assert.equal(r.status, 0, `exit ${r.status}; stderr: ${r.stderr}`);
     assert.match(r.stdout, /^result /m);

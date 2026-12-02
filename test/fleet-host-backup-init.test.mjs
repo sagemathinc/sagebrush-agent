@@ -13,6 +13,7 @@ import { FleetError } from "../lib/fleet/index.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import { backupEnabled, backupUnits } from "../lib/fleet/host/backup-scheduler.mjs";
 import { CODE_KEY, DEST, HANDLE, HOST_KEY, JOURNAL, SWAP_KEY, backupInitCommand, checkInput, groupsOf, init, newCode, parseInput, realUnits } from "../lib/fleet/host/backup-init.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const RELEASE = "/opt/sagebrush-agent";
@@ -50,7 +51,7 @@ function fakeTty() {
  * queue of results) override its answers in order; `lose[op]` makes the next such op commit, then report failure.
  */
 function world() {
-  const base = mkdtempSync(join(tmpdir(), "sb-init-"));
+  const base = tmpDir("sb-init-");
   const backup = join(base, "backup"), state = join(backup, "state"), secrets = join(base, "host-secrets"), unitDir = join(base, "units");
   mkdirSync(unitDir);
   const repo = { exists: false, slots: [], calls: [], faults: { init: [], snapshots: [], "add-key": [] }, lose: {} };
@@ -685,8 +686,8 @@ process.exitCode = out.code;
 `;
 
 test("row 10, through a real pseudo-terminal: the code only on the terminal, a Ctrl-C at the prompt aborts (shown kept), the next run shows the same code and confirms", { skip: spawnSync("python3", ["-c", "import pty"]).status !== 0 }, () => {
-  const base = mkdtempSync(join(tmpdir(), "sb-init-pty-"));
-  const helpers = mkdtempSync(join(tmpdir(), "sb-init-pty-helpers-"));
+  const base = tmpDir("sb-init-pty-");
+  const helpers = tmpDir("sb-init-pty-helpers-");
   mkdirSync(join(base, "units"));
   writeFileSync(join(helpers, "pty.py"), PTY);
   writeFileSync(join(helpers, "driver.mjs"), driver(pathToFileURL(fileURLToPath(new URL("..", import.meta.url))).href.replace(/\/?$/, "/")));
@@ -739,7 +740,7 @@ test("the units' guard, each layer alone: lost after the service file is written
   const lostError = () => new FleetError("outcome_unknown", "lost");
   const u = backupUnits(RELEASE);
   for (const after of ["service written", "timer written", "inside reload"]) {
-    const dir = mkdtempSync(join(tmpdir(), "sb-units-"));
+    const dir = tmpDir("sb-units-");
     const calls = [];
     let isLost = false;
     const guard = () => { if (isLost) throw lostError(); };
@@ -753,7 +754,7 @@ test("the units' guard, each layer alone: lost after the service file is written
     assert.deepEqual(calls, after === "inside reload" ? ["daemon-reload"] : [], after);
   }
   // The control: with the lock held throughout, both files and both calls.
-  const dir = mkdtempSync(join(tmpdir(), "sb-units-"));
+  const dir = tmpDir("sb-units-");
   const calls = [];
   await realUnits({ dir, rootUid: UID, run: async (argv) => { calls.push(argv[1]); return { code: 0 }; } })(u, { guard: () => {} });
   assert.deepEqual(calls, ["daemon-reload", "enable"]);
@@ -772,7 +773,7 @@ test("the units' guard, each layer alone: lost after the service file is written
 test("an existing unit is skipped only when proven: a regular root 0644 file, byte-equal; same bytes with another mode, a link, or another owner never stays", async () => {
   const u = backupUnits(RELEASE);
   const setUp = () => {
-    const dir = mkdtempSync(join(tmpdir(), "sb-units-"));
+    const dir = tmpDir("sb-units-");
     const calls = [];
     return { dir, calls, run: async (argv) => { calls.push(argv[1]); return { code: 0 }; } };
   };
@@ -787,7 +788,7 @@ test("an existing unit is skipped only when proven: a regular root 0644 file, by
   // A link to a byte-equal file elsewhere: the link itself is replaced by a regular file; its target is untouched.
   {
     const x = setUp();
-    const outside = join(mkdtempSync(join(tmpdir(), "sb-units-outside-")), "service");
+    const outside = join(tmpDir("sb-units-outside-"), "service");
     writeFileSync(outside, u.service, { mode: 0o644 });
     chmodSync(outside, 0o644);
     symlinkSync(outside, join(x.dir, u.names.service));
@@ -882,8 +883,8 @@ process.exit(out.code);
 for (const which of ["init", "attach"]) {
   test(`N1, ${which}: stdin held open, a SIGTERM ends the wait at once (a registered refusal, nothing read or written)`, async () => {
     const { spawn } = await import("node:child_process");
-    const base = mkdtempSync(join(tmpdir(), "sb-stdin-"));
-    const helpers = mkdtempSync(join(tmpdir(), "sb-stdin-helpers-"));
+    const base = tmpDir("sb-stdin-");
+    const helpers = tmpDir("sb-stdin-helpers-");
     writeFileSync(join(helpers, "driver.mjs"), stdinDriver(pathToFileURL(fileURLToPath(new URL("..", import.meta.url))).href.replace(/\/?$/, "/"), which));
     const child = spawn(process.execPath, [join(helpers, "driver.mjs"), base], { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";

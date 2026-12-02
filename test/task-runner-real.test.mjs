@@ -12,6 +12,7 @@ import { cfUserTextEncoding, TaskRunner } from "../lib/task-runner.mjs";
 import { TaskStore } from "../lib/tasks.mjs";
 import { checkRequest } from "../lib/tasks-schema.mjs";
 import { platformKey } from "../lib/codex-fetch.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const DENO = process.env.SAGEBRUSH_RUNNER_DENO, ENGINE = process.env.SAGEBRUSH_RUNNER_ENGINE;
 const missing = !DENO || !ENGINE || !existsSync(DENO) || !existsSync(ENGINE) ? "needs SAGEBRUSH_RUNNER_DENO and SAGEBRUSH_RUNNER_ENGINE (the pinned deno, a built engine with --confine)" : null;
@@ -22,7 +23,7 @@ const PIN = { ...RUNNER_PIN, engine: { version: "local", entry: "engine", files:
 
 const nb = (cells) => JSON.stringify({ cells: cells.map((src, i) => ({ cell_type: "code", id: `c${i}`, metadata: {}, source: src, outputs: [], execution_count: null })), metadata: { kernelspec: { name: "python3", language: "python", display_name: "Python 3" } }, nbformat: 4, nbformat_minor: 5 });
 function setup(cells, { root, extra = [] } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-runner-real-"));
+  const dir = tmpDir("sb-runner-real-");
   const store = new TaskStore({ root: root ?? join(dir, "tasks"), scope: "install-1", transcripts: join(dir, "projects") }).init();
   // (this computer's platform taken as one where runs are on: the rows are the evidence that decides RUN_PLATFORMS, so
 //  they run on macOS too, before macOS is turned on)
@@ -116,7 +117,7 @@ test("Stop kills the interpreter mid-cell, the exit is waited for, and the run's
 });
 
 test("planted config, import maps and lock files in the copy and above it change nothing; a folder with a space in its path works", T, async () => {
-  const base = mkdtempSync(join(tmpdir(), "sb runner space-"));
+  const base = tmpDir("sb runner space-");
   const h = setup(["print('ran')"], { root: join(base, "tasks dir"), extra: [
     { path: "deno.json", kind: "file", content: JSON.stringify({ imports: { "node:fs": "./evil.js" }, lock: "deno.lock", nodeModulesDir: "auto" }) },
     { path: "nb/deno.jsonc", kind: "file", content: "{\"importMap\": \"./map.json\"}" },

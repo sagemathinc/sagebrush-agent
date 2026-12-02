@@ -9,13 +9,14 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SETUP_TEXT, claudeBinary, claudeSignedIn, cliQuery } from "../lib/claude-cli.mjs";
 import { Turn } from "../lib/turns.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 // (imported by its file URL: a bare Windows path like C:\\... isn't a module specifier)
 const NODE_CHECK = pathToFileURL(fileURLToPath(new URL("../lib/node-check.mjs", import.meta.url))).href;
 const CLAUDE = claudeBinary();
 const posix = process.platform === "win32" ? "POSIX stand-ins" : false;
-const stand = (body) => { const d = mkdtempSync(join(tmpdir(), "sb-pre-")); const p = join(d, "claude"); writeFileSync(p, `#!/bin/sh\n${body}\n`); chmodSync(p, 0o700); return p; };
+const stand = (body) => { const d = tmpDir("sb-pre-"); const p = join(d, "claude"); writeFileSync(p, `#!/bin/sh\n${body}\n`); chmodSync(p, 0o700); return p; };
 
 test("prereq: a Node.js older than 20 is said first, with nodejs.org, and nothing else runs", () => {
   for (const v of ["18.20.0", "16.0.0"]) {
@@ -39,14 +40,14 @@ test("prereq: the sign-in check reads only the pinned Claude Code's own loggedIn
   assert.equal(claudeSignedIn(null), null);
   assert.equal(claudeSignedIn("/nonexistent/claude"), null);
   // (it asks with exactly these arguments: `auth status --json`, never a login)
-  const d = mkdtempSync(join(tmpdir(), "sb-args-"));
+  const d = tmpDir("sb-args-");
   const argsFile = join(d, "args");
   claudeSignedIn(stand(`echo "$@" > ${JSON.stringify(argsFile)}; echo '{"loggedIn":true}'`));
   assert.equal(spawnSync("cat", [argsFile], { encoding: "utf8" }).stdout.trim(), "auth status --json");
 });
 
 test("prereq: in a terminal, the pinned Claude Code not signed in is said at start with Anthropic's page and `claude auth login`, and nothing listens", { skip: !CLAUDE || posix ? "the pinned Claude Code and POSIX" : false, timeout: 60_000 }, () => {
-  const home = mkdtempSync(join(tmpdir(), "sb-home-"));
+  const home = tmpDir("sb-home-");
   const r = spawnSync(process.execPath, [BIN], { env: { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, ".claude") }, encoding: "utf8", timeout: 50_000 });
   assert.equal(r.status, 3);
   assert.equal(r.stderr.trim(), SETUP_TEXT.notSignedIn);
@@ -56,7 +57,7 @@ test("prereq: in a terminal, the pinned Claude Code not signed in is said at sta
 });
 
 test("prereq: with an API key (SDK mode) the sign-in check is skipped and the agent starts", { skip: posix, timeout: 60_000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), "sb-home-"));
+  const home = tmpDir("sb-home-");
   const p = spawn(process.execPath, [BIN, "--port", "0"], { env: { PATH: process.env.PATH, HOME: home, ANTHROPIC_API_KEY: "test-key-not-a-credential" }, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   p.stdout.on("data", (d) => { out += d; });

@@ -18,6 +18,7 @@ import { readRequest, readResult, runSnapshot, takeSnapshot } from "../lib/fleet
 import { parseManifest } from "../lib/fleet/host/backup-manifest.mjs";
 import { chooseManifest, listManifests } from "../lib/fleet/host/restore-plan.mjs";
 import { withExclusion } from "../lib/fleet/host/restore-begin.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const T0 = Date.parse("2026-11-26T03:00:00Z");
@@ -73,7 +74,7 @@ function fakeStore(file) {
  * space faked: no loop image or 5 GiB in CI).
  */
 function host() {
-  const base = mkdtempSync(join(tmpdir(), "sb-wiring-"));
+  const base = tmpDir("sb-wiring-");
   const dir = private_(join(base, "backup"));
   private_(join(dir, "state"));
   writeFileSync(join(dir, "state", "dest.json"), "{}\n", { mode: 0o600 });
@@ -313,12 +314,12 @@ test("the snapshot's files: root's 0600 regular files, read no-follow, closed-sh
 // ---- the install's backup host id (r0.4 §4, amended) ----
 
 test("the host id: made once (local- and 26 base32, root 0600, exclusive), then reused; a link, another mode or other content refuses; a lost guard writes nothing", () => {
-  const d = private_(mkdtempSync(join(tmpdir(), "sb-hostid-")));
+  const d = private_(tmpDir("sb-hostid-"));
   const id = backupHostId({ dir: d, uid: UID });
   assert.match(id, /^local-[a-z2-7]{26}$/);
   assert.equal(lstatSync(join(d, "host-id")).mode & 0o7777, 0o600);
   assert.equal(backupHostId({ dir: d, uid: UID }), id);
-  assert.notEqual(backupHostId({ dir: private_(mkdtempSync(join(tmpdir(), "sb-hostid-"))), uid: UID }), id, "random per install");
+  assert.notEqual(backupHostId({ dir: private_(tmpDir("sb-hostid-")), uid: UID }), id, "random per install");
   chmodSync(join(d, "host-id"), 0o644);
   refused(() => backupHostId({ dir: d, uid: UID }), "not_granted");
   fs.unlinkSync(join(d, "host-id"));
@@ -446,7 +447,7 @@ for (const seam of ["after the lock", "after the debt", "after the commit"]) {
   test(`a crash ${seam}: the exclusion is free within 2 s (its holder exits with the run), and the next run completes`, async () => {
     const h = host();
     const repo = pathToFileURL(fileURLToPath(new URL("..", import.meta.url))).href.replace(/\/?$/, "/");
-    const helpers = mkdtempSync(join(tmpdir(), "sb-wiring-crash-"));
+    const helpers = tmpDir("sb-wiring-crash-");
     writeFileSync(join(h.base, "cfg.json"), JSON.stringify({ dir: h.dir, storeRoot: h.storeRoot, exclusion: h.exclusion, restoreDir: h.restoreDir, fenceDir: join(h.base, "fence") }));
     writeFileSync(join(h.base, "store.mjs"), `import * as fs from "node:fs";\nimport { existsSync, readFileSync } from "node:fs";\nimport { join } from "node:path";\nimport { createHash } from "node:crypto";\nconst T0 = ${T0};\nconst hex = (s) => createHash("sha256").update(String(s)).digest("hex");\nexport ${fakeStore.toString().replace("function fakeStore", "function fakeStoreModule")}\n`);
     writeFileSync(join(helpers, "driver.mjs"), crashDriver(repo, seam));
@@ -514,7 +515,7 @@ process.stdout.write("ready\\n");
 async function owner(h, slow = "") {
   const { spawn } = await import("node:child_process");
   const repo = pathToFileURL(fileURLToPath(new URL("..", import.meta.url))).href.replace(/\/?$/, "/");
-  const helpers = mkdtempSync(join(tmpdir(), "sb-owner-"));
+  const helpers = tmpDir("sb-owner-");
   writeFileSync(join(helpers, "owner.mjs"), ownerScript(repo));
   const child = spawn(process.execPath, [join(helpers, "owner.mjs"), h.storeRoot, join(h.dir, "snapshot"), slow], { stdio: ["pipe", "pipe", "pipe"] });
   let out = "", err = "";
@@ -645,7 +646,7 @@ test("A1 in the cache's real effects: the exclusion's holder dies during findmnt
 
 test("A1 in the cache trim: lost after the first removal, nothing more is removed", async () => {
   const { cacheEffects } = await import("../lib/fleet/host/backup-scheduler.mjs");
-  const mountpoint = mkdtempSync(join(tmpdir(), "sb-trim-"));
+  const mountpoint = tmpDir("sb-trim-");
   for (let i = 0; i < 4; i += 1) writeFileSync(join(mountpoint, `f${i}`), Buffer.alloc(100));
   let removed = 0;
   const fsx = { ...fs, unlinkSync: (p) => { fs.unlinkSync(p); removed += 1; } };

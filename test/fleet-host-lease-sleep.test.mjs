@@ -15,6 +15,7 @@ import {
 } from "../lib/fleet/host/lease.mjs";
 import { withGateHealth } from "../lib/fleet/host/host-state.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const MAX = 2 ** 53 - 1;
 const A = newId(), B = newId(), C = newId();
@@ -23,7 +24,7 @@ const R = (gen) => JSON.stringify({ gen });
 const read = (t) => (t === null ? { state: "missing" } : { state: "ok", text: t });
 
 function world() {
-  const root = mkdtempSync(join(tmpdir(), "sb-sleep-"));
+  const root = tmpDir("sb-sleep-");
   const t = {
     root, dir: join(root, "run"), fenceDir: join(root, "fence", "lease"), unitDir: join(root, "units"),
     agentsCgroup: join(root, "cg"), restore: join(root, "restore"), logs: [],

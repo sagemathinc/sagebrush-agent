@@ -10,6 +10,7 @@ import { FleetError } from "../lib/fleet/index.mjs";
 import { BINDS, UNIT_DIR, launcherExit, realEffects, runArgv, stagingPlan } from "../lib/fleet/host/effects.mjs";
 import { UNIT_DIRS_ABOVE_MASK } from "../lib/fleet/host/names.mjs";
 import { CONTRACT, launcherContract, renderUnit } from "../lib/fleet/host/unit.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // The fixtures here are made with the default modes, and the code under test refuses anything group- or
 // world-writable, as it must. So the file's own umask is fixed (a host's services run with 022): the rows then
@@ -33,11 +34,9 @@ const HOST = { release: "/opt/sagebrush/1.2.3", cliPath: { claude: "/opt/sagebru
 const typed = (code) => (e) => e instanceof FleetError && e.code === code;
 const host = (e) => !(e instanceof FleetError) && e.code === "effect_failed";
 
-let seq = 0;
 /** A temporary root with the host directories the effects write under. */
 function tmpRoot() {
-  const root = join(os.tmpdir(), `sb-effects-${process.pid}-${seq++}`);
-  fs.rmSync(root, { recursive: true, force: true });
+  const root = tmpDir("sb-effects-");
   for (const d of ["/run/sagebrush", UNIT_DIR, "/var/lib/sagebrush/contract"]) fs.mkdirSync(join(root, d), { recursive: true, mode: 0o755 });
   for (const d of ["/run", "/run/sagebrush"]) fs.chmodSync(join(root, d), 0o755);
   return root;

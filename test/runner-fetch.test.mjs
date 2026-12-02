@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { ensureEntry, ensureRunner, pinProblem, RUNNER_PIN, RunnerFetchError, runnerCacheRoot } from "../lib/runner-fetch.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 function header(name, size, { type = "0", mode = 0o644 } = {}) {
@@ -38,7 +39,7 @@ function server(routes) {
   f.calls = [];
   return f;
 }
-const scratch = () => mkdtempSync(join(tmpdir(), "sb-runner-cache-"));
+const scratch = () => tmpDir("sb-runner-cache-");
 
 test("the pins: Deno 2.9.6 for the four M1 platforms from npm only; the engine sagebrush 0.10.3 from npm, run as dist/sagebrush.cjs; the zone data pinned file by file", () => {
   assert.equal(RUNNER_PIN.deno.version, "2.9.6");

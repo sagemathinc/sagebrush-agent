@@ -250,3 +250,24 @@ test("Codex at 5c6e335: a turn KILLed by the drain doesn't wake the next queued 
   assert.equal(h.procs.of(null).length, 0, "no CLI started during or after the drain");
   assert.ok(readInbox(h.s, A).some((m) => m.seq === second), `the second message is still queued: ${JSON.stringify({ inbox: readInbox(h.s, A).map((m) => m.seq), second, replies: h.replies(A).map((r) => r.type) })}`);
 });
+
+test("Codex at 93ef53e: deactivating an agent (its grant removed) with a lingering CLI and a queued message starts no new turn; the message stays queued", async () => {
+  let t = 0;
+  const clock = { mono: () => t, utcMs: () => Date.now() };
+  const h = setup({ env: { FAKE_CLAUDE_MODE: "linger" }, clock });
+  const A = newId();
+  h.turns.activate(A);
+  sendLocal(h.s, A, "first");
+  h.turns.poll();
+  await until(() => h.procs.of(A).length === 1 && h.replies(A).some((r) => r.type === "reply"));
+  after(() => { for (const x of h.procs.of(null)) { try { process.kill(-x.pgid, "SIGKILL"); } catch {} } });
+  const second = sendLocal(h.s, A, "second");
+  h.turns.poll();
+  t += 60_000;
+  h.turns.deactivate(A);
+  assert.equal(await h.procs.stop(A, 10_000), true, "the agent's group proven gone");
+  await new Promise((r) => { setTimeout(r, 300); });
+  h.turns.poll();
+  assert.equal(h.procs.of(null).length, 0, "no CLI started for the removed agent");
+  assert.ok(readInbox(h.s, A).some((m) => m.seq === second), "the second message is still queued");
+});

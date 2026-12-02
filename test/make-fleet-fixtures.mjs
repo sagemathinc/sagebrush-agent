@@ -676,6 +676,10 @@ export async function build() {
   pushNext(B, bId, "repo", repoAt(RM1, 3, fpA2, { replaces: fpA }));
   const repoChain = [...entries];
   const repoHeadSeq = seq - 1;
+  // (and a re-key of machine a: the same repo, a new key, replacing fpA2)
+  pushNext(N, nId, "repo", repoAt(RM1, 3, repoFp(RP, RM1, repoKeyBytes(37)), { replaces: fpA2 }));
+  const repoRekeyed = [...entries];
+  entries.length -= 1; seq -= 1; head = sha256b64(signedBytes("sb.device-chain.v1", JSON.parse(repoChain.at(-1)).signer, JSON.parse(repoChain.at(-1)).body));
   const onRepo = (name, by, byId, extra, expect, kind) => ({ name, entries: repoChain, append: next(by, byId, "repo", extra, kind), expect });
   chain.push(
     { name: "repo: the repo chain replays (two machines of one project, one replaced)", entries: repoChain, expect: "ok" },
@@ -754,7 +758,7 @@ export async function build() {
   };
   // (the lookups: on the repo chain, on its first two entries, and on the honest chain, which names no repo)
   const repo_bindings = {
-    chains: { honest, first: repoChainFirst, repo: repoChain },
+    chains: { honest, first: repoChainFirst, repo: repoChain, rekeyed: repoRekeyed },
     project: RP,
     lookups: [
       { name: "a bound machine, the live repo and key", chain: "repo", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "ok", answer: "bound" },
@@ -767,6 +771,8 @@ export async function build() {
       { name: "the honest chain names no repo", chain: "honest", machine: RM1, offer: null, expect: "ok", answer: "unbound" },
       { name: "before the replacement, the first key", chain: "first", machine: RM1, offer: { repo_id: repoId(1), key_fp: fpA }, expect: "ok", answer: "bound" },
       { name: "before the replacement, the later key", chain: "first", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "not_granted" },
+      { name: "after a re-key, the live repo with the replaced key_fp", chain: "rekeyed", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "not_granted" },
+      { name: "after a re-key, the live repo with the new key_fp", chain: "rekeyed", machine: RM1, offer: { repo_id: repoId(3), key_fp: repoFp(RP, RM1, repoKeyBytes(37)) }, expect: "ok", answer: "bound" },
       { name: "a machine id with a slash", chain: "repo", machine: "machine-a/x", offer: null, expect: "bad_form" },
       { name: "an empty machine id", chain: "repo", machine: "", offer: null, expect: "bad_form" },
     ],

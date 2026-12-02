@@ -60,6 +60,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.23.5
+      # (the host listener and its rows import ws, a dependency the lockfile pins)
+      - run: npm ci --ignore-scripts
       - run: node --test "test/fleet-*.test.mjs" test/tags.test.mjs test/canon.test.mjs
 
   # The user-mode host in a plain container (scripts/host-user-docker.sh): a non-root uid, no systemd, no network, no
@@ -71,6 +73,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.21.0
+      # (the container has no network: its copy of the tree brings node_modules, which the listener's ws comes from)
+      - run: npm ci --ignore-scripts
       - run: scripts/host-user-docker.sh
 
   # The backup binary (backup/): its licenses and sources (cargo-deny, backup/deny.toml), its third-party list, its

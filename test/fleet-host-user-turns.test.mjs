@@ -228,3 +228,25 @@ test("Codex at 139f7ef: sendLocal refuses a message whose FILE (with its real se
   assert.deepEqual(readInbox(s, A), []);
   assert.deepEqual(fs.existsSync(join(s, "inbox", A)) ? fs.readdirSync(join(s, "inbox", A)) : [], []);
 });
+
+test("Codex at 5c6e335: a turn KILLed by the drain doesn't wake the next queued message: no new CLI, the message stays queued", async () => {
+  let t = 0;
+  const clock = { mono: () => t, utcMs: () => Date.now() };
+  const h = setup({ env: { FAKE_CLAUDE_MODE: "linger" }, clock });
+  const A = newId();
+  h.turns.activate(A);
+  sendLocal(h.s, A, "first");
+  h.turns.poll();
+  // (the turn answers and ends its input, but its CLI lingers: the turn is still running)
+  await until(() => h.procs.of(A).length === 1 && h.replies(A).some((r) => r.type === "reply"));
+  const [g] = h.procs.of(A);
+  // (this row's own groups, whatever happens: a regression's second CLI lingers too and must not outlive the row)
+  after(() => { for (const x of [g, ...h.procs.of(null)]) { try { process.kill(-x.pgid, "SIGKILL"); } catch {} } });
+  const second = sendLocal(h.s, A, "second");
+  h.turns.poll(); // (delivered to the runner, pending: the running turn no longer accepts)
+  t += 60_000; // (past the wake spacing: only the drain may keep the second from waking a turn)
+  assert.equal(await h.turns.drain(10_000), true);
+  await new Promise((r) => { setTimeout(r, 300); });
+  assert.equal(h.procs.of(null).length, 0, "no CLI started during or after the drain");
+  assert.ok(readInbox(h.s, A).some((m) => m.seq === second), `the second message is still queued: ${JSON.stringify({ inbox: readInbox(h.s, A).map((m) => m.seq), second, replies: h.replies(A).map((r) => r.type) })}`);
+});

@@ -1432,3 +1432,10 @@ test("Codex at 139f7ef: user mode is the default path: its commands run by anyon
   // (the root console's own commands stay root mode)
   for (const cmd of ["restore", "backup"]) assert.equal(hostMode([cmd], { uid: 1000, env: {} }), "root", cmd);
 });
+
+test("Codex at 5c6e335: only the mode flag is --user; `send <agent> --user` keeps the text (root, it isn't user mode by that operand)", async () => {
+  const { hostMode } = await import("../lib/fleet/host/host-main.mjs");
+  assert.equal(hostMode(["--user", "send", "a", "--user"], { uid: 0, env: {} }), "user");
+  assert.equal(hostMode(["send", "a", "--user"], { uid: 0, env: {} }), "root", "an operand, not the flag");
+  assert.equal(hostMode(["send", "a", "--user"], { uid: 1000, env: {} }), "user", "unprivileged: the default");
+});

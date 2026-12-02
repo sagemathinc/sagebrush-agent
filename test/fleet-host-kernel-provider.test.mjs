@@ -29,13 +29,14 @@ function fakeStream() {
 
 /** A provider spawning the fake gateway; its signals only reach the children it spawned. */
 function setup(env = {}, extra = {}) {
-  const pids = new Set(), signals = [], logs = [], killed = [];
+  const pids = new Set(), signals = [], logs = [], killed = [], kills = [];
   const allowed = new Set(); // (pids a fake gateway reported: its own subprocesses)
   const p = kernelProvider({
     ...extra,
     killPid: (pid, sig) => {
       assert.ok(allowed.has(pid) || pids.has(pid), `a kill for a pid this test didn't start: ${pid}`);
       killed.push(pid);
+      kills.push([pid, sig, Date.now()]);
       try { process.kill(pid, sig); } catch {}
     },
     cmd: [process.execPath, FAKE],
@@ -47,7 +48,7 @@ function setup(env = {}, extra = {}) {
       try { process.kill(-pid, sig); } catch {}
     },
   })({});
-  return { p, pids, signals, logs, killed, allowed };
+  return { p, pids, signals, logs, killed, kills, allowed };
 }
 const until = async (f, what, ms = 10000) => { for (let t = 0; t < ms / 20; t++) { if (f()) return; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`not within ${ms} ms: ${what}`); };
 
@@ -183,8 +184,9 @@ test("after a child exits on its own, what it left in its group is killed by exa
   s.push(JSON.stringify({ die: 0 }));
   await ran;
   assert.deepEqual(s.closes, [["error", "the kernel exited (0)"]]);
+  // (with the same grace as a stream's end: SIGTERM at 2 s, to that pid only)
+  await until(() => t.killed.includes(grandchild), "the grandchild signalled", 6000);
   assert.deepEqual(t.signals, [], "no group signal after the reap");
-  assert.deepEqual(t.killed, [grandchild]);
   await until(() => { try { process.kill(grandchild, 0); return false; } catch { return true; } }, "the grandchild gone");
 });
 
@@ -201,4 +203,115 @@ test("kernel_env: the child's environment is this process's with host.json's ker
   let plain = null;
   await kernelProvider({ cmd: ["engine"], spawn: (c, a, o) => { plain = o; throw new Error("x"); } })({}).run({ id: 2, close: () => {}, [Symbol.asyncIterator]: async function* () {} }, {});
   assert.equal(plain.env, undefined, "no kernel_env: the environment is inherited as is");
+});
+
+test("grace: a leader that exits on SIGTERM doesn't shorten its group's: a member that ignores it gets SIGKILL at 4 s, not 2 s", async () => {
+  const t = setup({ FAKE_GW_IGNORE_END: "1" });
+  const s = fakeStream();
+  const ran = t.p.run(s, {});
+  s.push(JSON.stringify({ spawn_stubborn: 1 }));
+  await until(() => s.sent.length === 1, "the stubborn member's pid");
+  const member = s.sent[0].child;
+  t.allowed.add(member);
+  s.push(JSON.stringify({ exit_on_term: 1 }));
+  await until(() => s.sent.length === 2, "exit_on_term set");
+  const t0 = Date.now();
+  s.end(); // the stream's end: the leader exits at the group's SIGTERM, 2 s in
+  await ran;
+  await until(() => { try { process.kill(member, 0); return false; } catch { return true; } }, "the member gone", 8000);
+  const k = t.kills.find(([pid, sig]) => pid === member && sig === "SIGKILL");
+  assert.ok(k, JSON.stringify(t.kills));
+  assert.ok(k[2] - t0 >= 3900, `SIGKILL ${k[2] - t0} ms after the end`);
+});
+
+test("a pid recycled after the reap's scan is never signalled: each member is re-checked (group and start time) first", async () => {
+  const signalled = [];
+  let real;
+  const p = kernelProvider({
+    cmd: [process.execPath, FAKE],
+    spawn: (c, a, o) => (real = spawn(c, a, o)),
+    killGroup: () => {},
+    groupMembers: () => [{ pid: 999999, start: "100" }],
+    stillMember: (m) => m.start === "200", // (the table now says another process holds that pid)
+    killPid: (pid, sig) => signalled.push([pid, sig]),
+  })({});
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ die: 0 }));
+  await ran;
+  await new Promise((r) => setTimeout(r, 4500));
+  assert.deepEqual(signalled, []);
+});
+
+test("a big reply and the close line, then exit 0, while credit comes back after 2 s: the whole reply, then done", async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const plain = s.send;
+  s.send = async (b) => { await gate; return plain(b); };
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ reply_then_bye: 263000 }));
+  setTimeout(release, 2100);
+  await ran;
+  assert.equal(s.sent.length, 1);
+  assert.equal(s.sent[0].reply.length, 263000);
+  assert.deepEqual(s.closes, [["done"]]);
+});
+
+test("a close record over the frame bound (its newline in a later chunk) is refused in words, not taken", async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ bigclose: FRAME + 10 }));
+  await ran;
+  assert.equal(s.closes[0][0], "error");
+  assert.match(s.closes[0][1], /over the frame bound/);
+});
+
+test("fd 3 that doesn't drain: the next stream message waits for room", async () => {
+  const writes = [];
+  // (a fake child whose fd 3 never drains: write returns false, so only the first message is taken)
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const io = new PassThrough();
+  io.write = (b) => { writes.push(Buffer.from(b).toString()); return false; };
+  const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: null, signalCode: null, stdio: [null, null, null, io], stdout: null, stderr: null });
+  const p = kernelProvider({ cmd: ["x"], spawn: () => child, killGroup: () => {}, groupMembers: () => [], killPid: () => {} })({});
+  const s = fakeStream();
+  p.run(s, {});
+  s.push('{"a":1}');
+  s.push('{"a":2}');
+  s.push('{"a":3}');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(writes, ['{"a":1}\n']);
+  io.emit("drain");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(writes, ['{"a":1}\n', '{"a":2}\n']);
+  child.exitCode = 0;
+  child.emit("exit", 0, null);
+  io.emit("end");
+  s.end();
+});
+
+test("a missing executable: the stream closes in words and the handler settles", async () => {
+  const p = kernelProvider({ cmd: ["/nonexistent/sagebrush-kernel"], killGroup: () => {}, killPid: () => {} })({});
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  const r = await Promise.race([ran.then(() => "settled"), new Promise((r) => setTimeout(() => r("pending"), 5000))]);
+  assert.equal(r, "settled");
+  assert.deepEqual(s.closes, [["error", "the kernel could not start"]]);
+});
+
+test("the log cap counts bytes, not characters: multibyte output past it gives one notice", async () => {
+  const { p, logs } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ utf8: LOG_BYTES / 4 + 1 })); // (2 bytes each, on stdout and stderr: LOG_BYTES + 4 bytes in all)
+  await new Promise((r) => setTimeout(r, 300));
+  s.push(JSON.stringify({ bye: 1 }));
+  await ran;
+  const bytes = logs.filter((l) => !l.includes("dropped")).reduce((n, l) => n + Buffer.byteLength(l.replace(/^kernel [^)]*\) (stdout|stderr): /, "")), 0);
+  assert.ok(bytes <= LOG_BYTES, String(bytes));
+  assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
 });

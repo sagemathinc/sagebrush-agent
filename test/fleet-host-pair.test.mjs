@@ -1191,3 +1191,35 @@ test("d3r14: a poll answered 200 with a body that isn't JSON, or is over its cap
     assert.ok(h.intent(), cls);
   }
 });
+
+// ---- d3r15: SEC B and TESTS at 0da7cac
+
+test("d3r15: a 200 with no body is a bad reply, not a network failure (the poll stops: outcome_unknown, the attempt kept)", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  assert.deepEqual(await boundedPost(async () => new Response(null, { status: 200 }), "https://x.invalid/a", "{}", {}), { cls: "bad_reply" });
+});
+
+test("d3r15: a 404 whose headers arrive in time but whose body completes past the deadline is the status alone (no reason): the poll keeps the attempt", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const slow = new ReadableStream({ async pull(c) { await new Promise((r) => setTimeout(r, 120)); c.enqueue(new TextEncoder().encode('{"error":"not_found"}')); c.close(); } });
+  const r = await boundedPost(async () => new Response(slow, { status: 404 }), "https://x.invalid/a", "{}", {}, { ms: 50 });
+  assert.deepEqual(r, { status: 404, json: null });
+  const h = setup();
+  const result = h.svc.result;
+  let polls = 0;
+  h.svc.result = async (...a) => { polls += 1; return polls === 1 ? r : result(...a); };
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(polls, 1);
+  assert.ok(h.intent(), "the attempt kept");
+});
+
+test("d3r15: the poll's retry rule, pinned: a network failure polls again (and pairs); a redirect is a fault (outcome_unknown after one poll, the attempt kept)", async () => {
+  for (const [cls, expect, polls] of [["network", { v: 1, paired: true }, 2], ["redirect", { v: 1, refused: "outcome_unknown" }, 1]]) {
+    const h = setup();
+    const result = h.svc.result;
+    let n = 0;
+    h.svc.result = async (...a) => { n += 1; return n === 1 ? { cls } : result(...a); };
+    assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, expect, cls);
+    assert.equal(n, polls, cls);
+  }
+});

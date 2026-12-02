@@ -5,6 +5,8 @@
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { keyFromSeed, newId } from "../lib/fleet/index.mjs";
@@ -33,8 +35,9 @@ function testHost({ refuse = false, stall = false, answer = null } = {}) {
   const hostKey = x25519Generate(), fleet = newId(), host = newId();
   const seen = [];
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
-  const stalled = [];
+  const stalled = [], closes = [];
   wss.on("connection", (ws, req) => {
+    closes.push(new Promise((r) => ws.on("close", () => r("closed"))));
     if (stall) { stalled.push(new Promise((r) => ws.on("close", () => r("closed")))); ws.on("message", () => {}); return; } // (accepts, reads, never answers)
     const q = new URL(req.url, "http://x").searchParams;
     const suite = q.get("suite");
@@ -63,7 +66,7 @@ function testHost({ refuse = false, stall = false, answer = null } = {}) {
       } catch (e) { seen.push({ error: e.message }); ws.close(1008); }
     });
   });
-  return new Promise((r) => wss.on("listening", () => r({ url: `ws://127.0.0.1:${wss.address().port}/fleet/v1/channel`, hostKey: hostKey.raw, fleet, host, seen, stalled, close: () => wss.close() })));
+  return new Promise((r) => wss.on("listening", () => r({ url: `ws://127.0.0.1:${wss.address().port}/fleet/v1/channel`, hostKey: hostKey.raw, fleet, host, seen, stalled, closes, close: () => wss.close() })));
 }
 
 const opts = (h, more = {}) => ({ url: h.url, connect: (u) => new WebSocket(u), aud: AUD, fleet: h.fleet, host: h.host, hostKey: h.hostKey, host_gen: 3, device, ...more });
@@ -188,6 +191,47 @@ test("a host that accepts and never answers message 2: the open is bounded (time
     assert.equal(h.stalled.length, 1);
     assert.equal(await h.stalled[0], "closed", "the page closed its socket");
   } finally { h.close(); }
+});
+
+test("the deadline ends with the open: a session that opened outlives handshakeMs (the timer is cleared)", async () => {
+  const h = await testHost();
+  try {
+    const ch = await openWebChannel(opts(h, { handshakeMs: 200 }));
+    await new Promise((r) => setTimeout(r, 450));
+    const st = await ch.session.open("kernel", {});
+    await st.send(Uint8Array.of(1, 2));
+    assert.deepEqual([...(await st[Symbol.asyncIterator]().next()).value], [2, 1], "still open past the deadline");
+    ch.close();
+  } finally { h.close(); }
+});
+
+test("a failure before the session is up closes the socket (the host sees it close)", async () => {
+  const h = await testHost({ answer: (c) => ({ ...c, host_gen: c.host_gen + 1 }) });
+  try {
+    await assert.rejects(openWebChannel(opts(h)), (e) => e.code === "bad_form");
+    assert.equal(h.closes.length, 1);
+    assert.equal(await Promise.race([h.closes[0], new Promise((r) => setTimeout(() => r("open"), 2000))]), "closed");
+  } finally { h.close(); }
+});
+
+test("an upgrade that never completes (a TCP peer that says nothing) is bounded by the same deadline", async () => {
+  const sockets = [];
+  const srv = createServer((c) => { sockets.push(c); }); // (accepts, never answers the upgrade)
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const t0 = Date.now();
+    await assert.rejects(openWebChannel(opts({ url: `ws://127.0.0.1:${srv.address().port}/fleet/v1/channel`, fleet: newId(), host: newId(), hostKey: new Uint8Array(32).fill(9) }, { handshakeMs: 300 })), (e) => e.code === "timeout");
+    assert.ok(Date.now() - t0 < 5000);
+  } finally { for (const c of sockets) c.destroy(); srv.close(); }
+});
+
+test("browser-safe at run time: a fresh Node process loads web-channel.mjs with node:, ws and zod imports from lib/ refused", () => {
+  const hook = `data:text/javascript,${encodeURIComponent('export async function resolve(s, c, n) { if ((s.startsWith("node:") || s === "ws" || s === "zod") && String(c.parentURL ?? "").includes("/lib/fleet/")) throw new Error("BROWSER-UNSAFE " + s + " from " + c.parentURL); return n(s, c); }')}`;
+  const reg = `data:text/javascript,${encodeURIComponent(`import { register } from "node:module"; register(${JSON.stringify(hook)});`)}`;
+  const r = spawnSync(process.execPath, ["--import", reg, "--input-type=module", "-e", 'await import("./lib/fleet/client/web-channel.mjs"); console.log("loaded");'],
+    { cwd: new URL("..", import.meta.url), encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "loaded");
 });
 
 test("browser-safe: no node: import, ws or zod reaches web-channel.mjs", () => {

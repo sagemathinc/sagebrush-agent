@@ -3,7 +3,7 @@
 // accepted; a peer host admitted by its certificate in the same fleet, with no Origin; everything else refused before
 // any session exists, looking the same (404 before the upgrade, 1008 after it); the pre-auth bounds.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
@@ -783,4 +783,24 @@ test("DEV ONLY dev_page_origins: only exact loopback http origins, at most 4, an
   await assert.rejects(startListener({ listen: [], self: { host: newId(), aud: "https://sagebrush.space", fleet: newId() }, devPageOrigins: ["http://127.0.0.1:7783"] }), (e) => e.code === "bad_form", "the listener refuses it for PROD too");
   // (no audience at all, with an explicit channel origin: still refused, the dev audience must be named)
   await assert.rejects(startListener({ listen: [], origin: "https://channel-dev.sagebrush.space", self: { host: newId(), fleet: newId() }, devPageOrigins: ["http://127.0.0.1:7783"] }), (e) => e.code === "bad_form", "no audience");
+});
+
+test("Codex at 02cd069: a channel store that can't be read refuses the start and leaves the lock free, so the repaired store starts in the same process", async (t) => {
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const { STORE_NAME } = await import("../lib/fleet/channel/accept.mjs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-badstore-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const agents = new UserAgents(join(dir, "run"));
+  const store = { grants: { currentBytes: () => null, highwater: { gen: 3 } } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  const o = { s: dir, agents, stop: null, hub: makeHub(), uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true };
+  mkdirSync(join(dir, "channels"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "channels", STORE_NAME), "{ not json", { mode: 0o600 });
+  await assert.rejects(startHostListener(x, o), (e) => e?.code === "bad_form", "the unreadable store");
+  rmSync(join(dir, "channels", STORE_NAME));
+  const L = await startHostListener(x, { ...o, hub: makeHub() });
+  t.after(() => L.close());
+  assert.ok(L.addresses().length, "the retry listens");
 });

@@ -226,3 +226,23 @@ test("SEC at 485d356: a provider whose accept throws, rejects, or answers its ow
   assert.equal(runs.length, 0, "no handler ran");
   H.stop();
 });
+
+test("Codex at 02cd069: a kernel open whose provider check outlives its streams session (superseded meanwhile) is audited as a refusal, never 'open', and runs no handler", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const H = serveStreams(hub, { providers: providers(runs, { kernel: () => ({ run: echo(runs)().run, accept: async () => { await gate; return true; } }) }),
+    agentExists: () => true, audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const first = w.session({ scope: "host", session: "s1", browser_gen: 1 });
+  hub.admit(first.s);
+  const k = code(() => first.cl.open("kernel", {}));
+  await w.run();
+  const w3 = world({ clock: w.clock });
+  hub.admit(w3.session({ scope: "host", session: "s2", browser_gen: 2 }).s);
+  release();
+  await w.run();
+  assert.equal(await k, "peer-closed");
+  assert.equal(runs.length, 0, "no handler ran");
+  assert.deepEqual(lines.map((l) => [l.type, l.outcome, l.reason ?? null]), [["kernel", "refuse", "closed"]], "one line, the refusal");
+  H.stop();
+});

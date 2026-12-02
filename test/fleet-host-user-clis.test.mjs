@@ -14,6 +14,7 @@ import { newId } from "../lib/fleet/index.mjs";
 import { argvOf, runtimeOf, validRuntime } from "../lib/fleet/host/user-clis.mjs";
 import { Procs, TurnHost, TurnMarks, groupCounts, sendLocal } from "../lib/fleet/host/user-turns.mjs";
 import { runUserHost } from "./fixtures/host-user/fixture-fleet.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const fake = (n) => fileURLToPath(new URL(`./fixtures/host-user/fake-${n}.mjs`, import.meta.url));
 const FAKES = { claude: fake("claude"), codex: fake("codex"), opencode: fake("opencode") };
@@ -21,7 +22,7 @@ const until = async (f, ms = 10_000) => { const end = Date.now() + ms; while (!(
 const spawnFake = (env = {}) => (bin, argv, o) => spawn(process.execPath, [FAKES[bin], ...argv], { ...o, env: { ...process.env, ...env } });
 
 function setup({ env, clock } = {}) {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-clis-"));
+  const s = tmpDir("sb-user-clis-");
   const procs = new Procs(join(s, "run"));
   const marks = new TurnMarks(join(s, "turns"));
   const homeOf = (a) => { const h = join(s, "agents", a, "home"); fs.mkdirSync(h, { recursive: true }); return h; };
@@ -31,7 +32,7 @@ function setup({ env, clock } = {}) {
 }
 
 test("the runtime: the agent's own entry, else runtimes.json's default, else the grant's client; anything not a runtime refuses (null)", () => {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-rt-"));
+  const s = tmpDir("sb-user-rt-");
   const A = newId(), B = newId();
   assert.deepEqual(runtimeOf(s, A, "codex"), { cli: "codex", model: null, args: [] }, "no file: the grant's client");
   writeFileSync(join(s, "runtimes.json"), JSON.stringify({ default: { cli: "opencode", model: "ollama/qwen2.5:3b" }, [A]: { cli: "claude", model: "claude-sonnet-5-5", args: ["--permission-mode", "acceptEdits"] } }));
@@ -115,7 +116,7 @@ test("codex: a message arriving during a turn waits for the next turn (one promp
 
 for (const [cli, client, runtime] of [["codex", "codex", null], ["opencode", "claude", { cli: "opencode", model: "ollama/qwen2.5:3b" }]]) {
   test(`the whole user-mode path with ${cli}: pair, run, a grant, the person's message answered, the drain`, async () => {
-    const s = mkdtempSync(join(tmpdir(), `sb-user-${cli}-`));
+    const s = tmpDir(`sb-user-${cli}-`);
     const r = await runUserHost({ s, client, runtime, message: `hello ${cli}`, spawnFn: spawnFake() });
     assert.deepEqual(r.paired, { v: 1, paired: true });
     assert.match(r.replies.find((x) => x.type === "reply").text, new RegExp(`^echo: hello ${cli} `));
@@ -127,7 +128,7 @@ for (const [cli, client, runtime] of [["codex", "codex", null], ["opencode", "cl
 test("codex without system CA certificates: its start is refused with the plain hint (recorded for the person); its own 'workspace routing discovery failed' becomes that hint; with a bundle (SSL_CERT_FILE) it's found", async () => {
   const { CA_HINT, hasCaBundle, normalize } = await import("../lib/fleet/host/user-clis.mjs");
   const { userEffects, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
-  const s = mkdtempSync(join(tmpdir(), "sb-user-ca-"));
+  const s = tmpDir("sb-user-ca-");
   const A = newId();
   const agents = new UserAgents(join(s, "run"));
   agents.set(A, { config: { agent: A, client: "codex" } });
@@ -148,7 +149,7 @@ test("codex without system CA certificates: its start is refused with the plain 
 test("codex and opencode: a CLI that can't be started (no such binary) acks nothing: the message stays in the inbox", async () => {
   const { readInbox } = await import("../lib/fleet/host/user-turns.mjs");
   for (const cli of ["codex", "opencode"]) {
-    const s = mkdtempSync(join(tmpdir(), "sb-user-clis-nobin-"));
+    const s = tmpDir("sb-user-clis-nobin-");
     const turns = new TurnHost({ stateDir: s, procs: new Procs(join(s, "run")), marks: new TurnMarks(join(s, "turns")), bins: { [cli]: join(s, `no-such-${cli}`) },
       homeOf: (a) => { const h = join(s, "agents", a, "home"); fs.mkdirSync(h, { recursive: true }); return h; } });
     const A = newId();

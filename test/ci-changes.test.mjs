@@ -188,7 +188,10 @@ test("every script a gated job's steps run (and every script those run) is an in
     while (queue.length) {
       const s = queue.shift();
       if (!fs.existsSync(join(ROOT, s))) continue;
-      for (const t of named(fs.readFileSync(join(ROOT, s), "utf8"))) if (!scripts.has(t)) { scripts.add(t); queue.push(t); }
+      // (a shell script's comment lines name no script it runs: they're dropped before the scan)
+      const src = fs.readFileSync(join(ROOT, s), "utf8");
+      const body = /\.sh$/.test(s) ? src.split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join("\n") : src;
+      for (const t of named(body)) if (!scripts.has(t)) { scripts.add(t); queue.push(t); }
     }
     for (const s of scripts) if (fs.existsSync(join(ROOT, s))) assert.equal(decide(s)[job], true, `${s} runs in ${job}, so a change to it must run ${job}`);
   }

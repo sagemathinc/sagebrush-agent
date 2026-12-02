@@ -41,5 +41,16 @@ io.on("data", (c) => {
   }
 });
 io.on("end", () => { if (process.env.FAKE_GW_IGNORE_END !== "1") process.exit(0); });
-process.on("SIGTERM", () => { if (process.env.FAKE_GW_IGNORE_TERM !== "1") process.exit(143); });
+process.on("SIGTERM", () => {
+  // (FAKE_GW_FORK_ON_TERM: a subprocess forked after the SIGTERM, in the group, its pid in FAKE_GW_FORK_FILE)
+  if (process.env.FAKE_GW_FORK_ON_TERM === "1") {
+    const s = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000)"], { stdio: "ignore" });
+    if (process.env.FAKE_GW_FORK_FILE) require_fs().writeFileSync(process.env.FAKE_GW_FORK_FILE, String(s.pid));
+    return;
+  }
+  if (process.env.FAKE_GW_IGNORE_TERM !== "1") process.exit(143);
+});
+import * as fsmod from "node:fs";
+function require_fs() { return fsmod; }
 if (process.env.FAKE_GW_IGNORE_TERM === "1") setInterval(() => {}, 1000); // (stays up until SIGKILL)
+if (process.env.FAKE_GW_IGNORE_END === "1") setInterval(() => {}, 1000); // (stays up after its input ends, as an engine busy with a run would)

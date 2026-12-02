@@ -1201,7 +1201,8 @@ test("d3r15: a 200 with no body is a bad reply, not a network failure (the poll 
 
 test("d3r15: a 404 whose headers arrive in time but whose body completes past the deadline is the status alone (no reason): the poll keeps the attempt", async () => {
   const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
-  const slow = new ReadableStream({ async pull(c) { await new Promise((r) => setTimeout(r, 120)); c.enqueue(new TextEncoder().encode('{"error":"not_found"}')); c.close(); } });
+  // (the body completes past the deadline before the deadline's timer can run: the clock must decide, not the timer's turn)
+  const slow = new ReadableStream({ pull(c) { const t0 = performance.now(); while (performance.now() - t0 < 80) { /* (block) */ } c.enqueue(new TextEncoder().encode('{"error":"not_found"}')); c.close(); } }, { highWaterMark: 0 }); // (pulled only when read: after the headers)
   const r = await boundedPost(async () => new Response(slow, { status: 404 }), "https://x.invalid/a", "{}", {}, { ms: 50 });
   assert.deepEqual(r, { status: 404, json: null });
   const h = setup();

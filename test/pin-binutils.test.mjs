@@ -33,14 +33,18 @@ function run(plan, env = {}) {
     import fs from "node:fs";
     const a = process.argv.slice(2), url = a.at(-1), out = a[a.indexOf("-o") + 1], S = process.env.SHIM;
     const src = ${JSON.stringify(SOURCES)};
-    const s = Object.keys(src).find((k) => url.includes(src[k]));
+    const from = Object.keys(src).find((k) => url.includes(src[k]));
     const pkg = url.split("/").at(-1).split("_")[0];
-    const p = JSON.parse(fs.readFileSync(S + "/plan.json", "utf8"))[s + " " + pkg];
-    fs.appendFileSync(S + "/requests", s + " " + pkg + "\\n");
-    const t = Number(fs.readFileSync(S + "/clock", "utf8")) + Math.min(p.s ?? 1, 90);
-    fs.writeFileSync(S + "/clock", String(t));
-    if (p.act === "ok" && (p.s ?? 1) <= 90) { fs.writeFileSync(out, "ok:" + pkg); process.exit(0); }
-    process.exit(p.act === "404" ? 22 : 28);
+    const p = JSON.parse(fs.readFileSync(S + "/plan.json", "utf8"))[from + " " + pkg];
+    fs.appendFileSync(S + "/requests", from + " " + pkg + "\\n");
+    // (curl's own --max-time, as the script passes it: a request longer than that times out at it; none, never)
+    const mt = a.includes("--max-time") ? Number(a[a.indexOf("--max-time") + 1]) : Infinity;
+    const s = p.act === "timeout" ? Infinity : (p.s ?? 1);
+    const took = Math.min(s, mt);
+    fs.writeFileSync(S + "/clock", String(Number(fs.readFileSync(S + "/clock", "utf8")) + (took === Infinity ? 1e9 : took)));
+    if (s > mt) process.exit(28);
+    if (p.act === "ok") { fs.writeFileSync(out, "ok:" + pkg); process.exit(0); }
+    process.exit(22);
   `);
   // (sha256sum -c: a served file passes unless the pin is all zeros, the script's control)
   // (ACCEPT_ANY=1: a verifier that accepts every hash, so the script's own control must catch it)
@@ -86,6 +90,13 @@ test("the control: with every package fetched and a verifier that accepts anythi
   assert.match(r.err, /control: a corrupted hash was accepted/);
   assert.equal(r.requests.length, 8);
   assert.equal(r.installed, "");
+});
+
+test("each request is bounded by curl's --max-time: a snapshot that would take an hour is left at 90 s for the next source", { skip }, () => {
+  const r = run((s) => (s === "snapshot" ? { act: "ok", s: 3600 } : s === "archive" ? { act: "ok", s: 1 } : { act: "404" }));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.clock, 90 + 8, "one 90 s wait, then eight 1 s fetches");
+  assert.match(r.installed, /^apt-mark hold /m);
 });
 
 test("a package no source serves fails before any install", { skip }, () => {

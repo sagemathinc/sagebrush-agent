@@ -12,7 +12,7 @@
 // that only calls itself flock, or a flock some other process started, is never a target; there is no scan-and-kill
 // by name alone.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 
@@ -41,11 +41,15 @@ const lockedBy = (ino) => {
   return pids;
 };
 const inodeOf = (path) => { try { return statSync(path).ino; } catch { return null; } };
-/** A path with every symlink resolved; for a path not (all) there yet, its nearest existing ancestor's, plus the rest. */
+/**
+ * A path with every symlink resolved; for a path not (all) there yet, its nearest existing ancestor's, plus the rest.
+ * null when a name on the way is there but can't be resolved (a dangling symlink: where it leads isn't known yet).
+ */
 const realOf = (path) => {
   const rest = [];
   for (let p = path; ; p = dirname(p)) {
-    try { return join(realpathSync(p), ...rest.reverse()); } catch { /* not there yet */ }
+    try { return join(realpathSync(p), ...rest.reverse()); } catch { /* not there yet, or a link that leads nowhere */ }
+    try { lstatSync(p); return null; } catch { /* not there at all */ }
     if (dirname(p) === p) return null;
     rest.push(basename(p));
   }
@@ -142,16 +146,21 @@ export function killHolderNow(path) {
   const frozen = new Set();
   const until = Date.now() + 5000;
   for (;;) {
-    const tree = [...held, ...descendants(held)];
-    const fresh = tree.filter((pid) => !frozen.has(pid));
-    if (fresh.length === 0 && [...frozen].every((pid) => "tTZX".includes(stateOf(pid)))) break;
+    // (every process frozen so far confirmed stopped BEFORE the tree is read: a process still running while it was
+    //  read could have started a child just after; once all are stopped, a reading with nothing new is the whole tree)
+    const stopped = [...frozen].every((pid) => "tTZX".includes(stateOf(pid)));
+    const fresh = [...held, ...descendants(held)].filter((pid) => !frozen.has(pid));
+    if (stopped && fresh.length === 0) break;
     for (const pid of fresh) { try { process.kill(Number(pid), "SIGSTOP"); } catch { /* gone */ } frozen.add(pid); }
     if (Date.now() > until) assert.fail("the holder's tree didn't stop");
   }
   const pids = [...frozen];
   for (const pid of pids) { try { process.kill(Number(pid), "SIGKILL"); } catch { /* gone */ } }
   while (!pids.every(dead)) if (Date.now() > until) assert.fail("the holder didn't die");
-  // (a process the tree lost before it was frozen, reparented away, could still hold the lock: never return then)
-  assert.equal(lockedBy(ino).size, 0, `the lock on ${path} is free`);
+  // (a process the tree lost before it was frozen, reparented away, could still hold the lock: never return then. A
+  //  holder this test process started itself, such as a waiter that took the lock once it was free, is no such process)
+  const self = String(process.pid);
+  const strays = [...lockedBy(ino)].filter((pid) => ppidOf(pid) !== self);
+  assert.deepEqual(strays, [], `no process the holder's tree lost holds ${path}`);
   return pids;
 }

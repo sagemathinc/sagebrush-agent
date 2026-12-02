@@ -238,6 +238,9 @@ test("a lock path inside the temporary directory that a symlink leads out of it 
   assert.equal(lockPathOk(join(root, "link", "target.lock")), false, "an existing file through it");
   assert.equal(lockPathOk(join(root, "file.lock")), false, "the lock file itself a link leading out");
   assert.deepEqual(holderPids(join(root, "link", "target.lock")), []);
+  // (a dangling link to a file not there yet outside the root: flock would follow it and create that file)
+  symlinkSync(join(outside, "not-yet.lock"), join(root, "dangling.lock"));
+  assert.equal(lockPathOk(join(root, "dangling.lock")), false, "a dangling link leading out");
 });
 
 test("a process that only calls itself flock (its argv[0]) is never a target, even holding the lock on exactly that path", { skip: spawnSync("/usr/bin/python3", ["-c", "0"]).status !== 0 && "no /usr/bin/python3" }, async (t) => {
@@ -268,4 +271,20 @@ test("a real flock whose helper released the lock holds nothing: it isn't a targ
   assert.deepEqual(holderPids(path), []);
   assert.throws(() => killHolder(path), /a holder of/);
   assert.equal(alive(String(holder.pid)), true);
+});
+
+test("only the flock naming exactly this path: a second flock holding the same file through a hard link, whose command merely names this path, is untouched", async (t) => {
+  const { linkSync } = await import("node:fs");
+  const dir = dirFor();
+  const path = join(dir, "a.lock"), other = join(dir, "b.lock");
+  writeFileSync(path, "");
+  linkSync(path, other); // (one file, two names: both flocks hold the same inode)
+  const first = spawn("flock", ["-s", path, "sh", "-c", "sleep 30"], { detached: true, stdio: "ignore" });
+  const second = spawn("flock", ["-s", other, "sh", "-c", 'sleep 30 # "$1"', "sh", path], { detached: true, stdio: "ignore" });
+  t.after(() => { for (const p of [first, second]) { try { process.kill(-p.pid, "SIGKILL"); } catch { /* gone */ } } });
+  assert.ok(await until(() => hasChild(String(first.pid)) && hasChild(String(second.pid))), "both hold the file");
+  const pids = killHolderNow(path);
+  assert.ok(pids.includes(String(first.pid)));
+  assert.ok(!pids.includes(String(second.pid)), "not the flock naming the other name");
+  assert.equal(alive(String(second.pid)), true, "it still holds the file");
 });

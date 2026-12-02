@@ -390,3 +390,57 @@ test("the log cap holds when a UTF-8 character splits across chunks: never a byt
   assert.ok(!payload.join("").includes("\ufffd"));
   assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
 });
+
+test("invalid UTF-8 can't inflate the log: 64 KiB of 0xff logs at most 64 KiB (U+FFFD counted as written), one notice", async () => {
+  const logs = [];
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const io = new PassThrough(), status = new PassThrough(), out = new PassThrough();
+  const leader = Object.assign(new EventEmitter(), { pid: 717171, stdio: [null, null, null, io, status], stdout: out, stderr: null });
+  const p = kernelProvider({ cmd: ["x"], spawn: () => leader, killGroup: () => {}, log: (l) => logs.push(l) })({});
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  out.write(Buffer.alloc(LOG_BYTES, 0xff));
+  await new Promise((r) => setTimeout(r, 50));
+  status.write("exit 0\n");
+  io.end();
+  leader.emit("exit", 0, null);
+  await ran;
+  const payload = logs.filter((l) => !l.includes("dropped")).map((l) => l.replace(/^kernel [^)]*\) (stdout|stderr): /, ""));
+  const bytes = payload.reduce((n, l) => n + Buffer.byteLength(l), 0);
+  assert.ok(bytes <= LOG_BYTES, String(bytes));
+  assert.equal(logs.filter((l) => l.includes("dropped")).length, 1);
+});
+
+test("behind the real streams layer, every reply before the child's close reaches the page, then done", async () => {
+  const { streams } = await import("../lib/fleet/channel/streams.mjs");
+  const { handshake, manualClock, settle, sink } = await import("./fleet-channel-harness.mjs");
+  const clock = manualClock();
+  const client = streams({ role: "client", clock }), server = streams({ role: "server", clock });
+  const toServer = [], toClient = [];
+  const c = handshake();
+  const cl = client.attach({ cipher: c.app, sink: sink(toServer) });
+  const sl = server.attach({ cipher: c.broker, sink: sink(toClient) });
+  const { p } = setup();
+  server.handle("kernel", (st, meta) => p.run(st, meta), { accept: () => true });
+  let stop = false;
+  const pump = (async () => {
+    while (!stop) {
+      clock.advance(60);
+      for (const ct of toServer.splice(0)) sl.deliver(ct);
+      for (const ct of toClient.splice(0)) cl.deliver(ct);
+      await settle(3);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  })();
+  const st = await client.open("kernel", {});
+  const got = [];
+  const reading = (async () => { for await (const m of st) got.push(JSON.parse(new TextDecoder().decode(m))); })();
+  await st.send(new TextEncoder().encode(JSON.stringify({ burst: 5, then_bye: 1 })));
+  const closed = await Promise.race([st.closed, new Promise((r) => setTimeout(() => r({ reason: "timeout" }), 15000))]);
+  await reading.catch(() => {});
+  stop = true;
+  await pump;
+  assert.deepEqual(closed, { reason: "done" });
+  assert.deepEqual(got.map((m) => m.n), [0, 1, 2, 3, 4]);
+});

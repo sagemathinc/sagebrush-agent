@@ -17,6 +17,8 @@ import { EventEmitter } from "node:events";
 import { EARLY_FRAMES_MAX, PEER_RACE_MS, PeerUnreachable, SUPERSEDED, dialPeer, liveSession, peerPrologue, peerSessions, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
+// (these rows admit no browser: a browser record reaching the recheck is refused)
+const noBrowsers = () => { throw new FleetError("bad_form", "no browser in these rows"); };
 let n = 60;
 const key = () => keyFromSeed(new Uint8Array(32).fill(n++));
 const AD = new Uint8Array(0);
@@ -46,7 +48,7 @@ async function hostOn(t, F, h, { revoked = new Set(), freshness = null, peerLive
   const peerLive = live ?? ((c) => { if (revoked.has(c.body.host)) throw new FleetError("host_revoked", "revoked"); });
   const peers = peerSessions({ self });
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self, encKey: h.encKey, cert: h.cert, chain: () => F.chain, store: openChannelStore(dir, lock),
-    live: () => {}, peerLive, onSession: (s) => { accepted.push(s); peers.add(s); }, log: (e) => events.push(e), freshness, intervalMs: 3_600_000 });
+    live: () => {}, peerLive, recheckRecord: noBrowsers, onSession: (s) => { accepted.push(s); peers.add(s); }, log: (e) => events.push(e), freshness, intervalMs: 3_600_000 });
   t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const url = `ws://127.0.0.1:${L.addresses()[0].port}`;
   const dial = (to, extra = {}) => dialPeer({ self, encKey: h.encKey, certBytes: h.bytes, target: { certBytes: to.bytes, url: to.url }, chain: F.chain, peerLive, freshness, handshakeMs: 2000, ...extra });

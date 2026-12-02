@@ -17,6 +17,8 @@ import { BACKLOG_MAX, CHUNK, ENV_MAX, DeliveryLedger, PeerGrants, FRAMES_PER_MIN
 import { BODY_MAX, INBOX_MAX } from "../lib/fleet/host/user-turns.mjs";
 
 const AUD = "https://dev.sagebrush.space";
+// (these rows admit no browser: a browser record reaching the recheck is refused)
+const noBrowsers = () => { throw new FleetError("bad_form", "no browser in these rows"); };
 let n = 90;
 const key = () => keyFromSeed(new Uint8Array(32).fill(n++ % 250));
 const AD = new Uint8Array(0);
@@ -85,7 +87,7 @@ async function pair(t, { aGen = 1 } = {}) {
   const ldir = mkdtempSync(join(tmpdir(), "fleet-peermsg-l-"));
   const lock = await lockDir(ldir);
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: B.host, aud: AUD, fleet: F.fleet }, encKey: B.encKey, cert: B.cert, chain: () => F.chain,
-    store: openChannelStore(ldir, lock), live: () => {}, peerLive: () => {}, onSession: (s) => PM.handler(s), intervalMs: 3_600_000 });
+    store: openChannelStore(ldir, lock), live: () => {}, peerLive: () => {}, recheckRecord: noBrowsers, onSession: (s) => PM.handler(s), intervalMs: 3_600_000 });
   t.after(async () => { await L.close(); await lock.release(); rmSync(ldir, { recursive: true, force: true }); });
   const url = `ws://127.0.0.1:${L.addresses()[0].port}`;
   /** A session dialed to B as host certificate h (A's, or another of A's), signing as h, and its helpers. */

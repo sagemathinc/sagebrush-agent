@@ -43,6 +43,15 @@ test("fleet-node22: the data its tests read and the modules they import run it",
   assert.equal(decide("test/canon-fixtures.json").fleet, true);
   assert.equal(decide("lib/tags.mjs").fleet, true);
   assert.equal(decide("lib/canon.mjs").fleet, true);
+  // (the TESTS review's gap (a): the scripts its tests import)
+  assert.equal(decide("scripts/fleet-browser-permissions.mjs").fleet, true);
+  assert.equal(decide("scripts/seccomp-policy.mjs").fleet, true);
+});
+
+test("the binutils pin (scripts/pin-binutils.sh) runs backup and launcher, whose steps install it", () => {
+  const r = decide("scripts/pin-binutils.sh");
+  assert.equal(r.backup, true);
+  assert.equal(r.launcher, true);
 });
 
 test("a rename is a delete and an add: out of backup/ runs backup and launcher; out of .github/ runs everything", () => {

@@ -4,6 +4,7 @@
 // (Stop's interrupt, then the fenced kill) and its group proven gone; groups left by an earlier host are killed; a
 // message for another agent or a file that isn't one is never delivered.
 import assert from "node:assert/strict";
+import { after } from "node:test";
 import fs, { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -158,4 +159,120 @@ test("replies.jsonl: each line appended whole by one write on an O_APPEND descri
   assert.equal(fs.statSync(p).mode & 0o777, 0o600);
   const short = { ...fs, writeSync: (fd, b, o, l) => fs.writeSync(fd, b, o, l - 1) };
   assert.throws(() => appendLine(p, '{"c":3}\n', short), (e) => e.code === "EIO");
+});
+
+/** The second message's fate after a drain or deactivate: still queued, or written into the first (still running)
+ *  turn before its result arrived (the runner accepts until then); either way never lost and never a new turn. */
+const keptOrWritten = (h, A, seq, body) => readInbox(h.s, A).some((m) => m.seq === seq)
+  || (() => { try { return readFileSync(join(h.s, "agents", A, "home", ".frames"), "utf8").includes(body); } catch { return false; } })();
+
+test("SEC B at 139f7ef: the SIGTERM drain (userDeps' inputs stop) kills a turn still running and proves its group gone before it resolves; no turn starts after it", async () => {
+  const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
+  const s = mkdtempSync(join(tmpdir(), "sb-user-drain-"));
+  const spawnFn = (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], { ...o, env: { ...process.env, FAKE_CLAUDE_MODE: "hang" } });
+  const d = await userDeps(s, { spawnFn, terminated: new Promise(() => {}), out: () => {} });
+  const A = newId();
+  fs.mkdirSync(join(s, "agents", A, "home"), { recursive: true });
+  d.turns.activate(A);
+  const stop = d.inputs({}); // (no audit stream: no grant reader, the turn host alone)
+  sendLocal(s, A, "work");
+  d.turns.poll();
+  await until(() => d.procs.of(A).length === 1);
+  const [g] = d.procs.of(A);
+  // (whatever the outcome, this row's own group is gone after it: a failing drain must not leave the hanging CLI)
+  after(() => { try { process.kill(-g.pgid, "SIGKILL"); } catch {} });
+  assert.equal(groupCounts([g.pgid]).get(g.pgid), 1, "the turn's CLI is running");
+  assert.deepEqual(await stop(), { proven: true });
+  assert.equal(groupCounts([g.pgid]).get(g.pgid), 0, "the group is gone when the drain resolves");
+  assert.equal(d.procs.of(null).length, 0);
+  // (after the drain nothing starts: a new message and a poll leave no group)
+  sendLocal(s, A, "again");
+  d.turns.poll();
+  await new Promise((r) => { setTimeout(r, 200); });
+  assert.equal(d.procs.of(null).length, 0);
+});
+
+test("TurnHost.drain answers the group stop's proof: every agent's groups (null), within the drain's wait; false when unproven", async () => {
+  const s = mkdtempSync(join(tmpdir(), "sb-user-drain-"));
+  const calls = [];
+  const procs = { stop: async (agent, ms) => { calls.push([agent, ms]); return false; } }; // (a fake: nothing is signalled)
+  const turns = new TurnHost({ stateDir: s, procs, marks: new TurnMarks(join(s, "turns")), homeOf: (a) => join(s, "agents", a, "home"), spawnFn: () => { throw new Error("no turn may start"); } });
+  turns.start();
+  assert.equal(await turns.drain(1234), false);
+  assert.deepEqual(calls, [[null, 1234]]);
+});
+
+test("Codex at 139f7ef: a turn CLI that can't be started (no such binary) delivers nothing: the message stays queued, never marked delivered", async () => {
+  const s = mkdtempSync(join(tmpdir(), "sb-user-nobin-"));
+  const procs = new Procs(join(s, "run"));
+  const marks = new TurnMarks(join(s, "turns"));
+  const turns = new TurnHost({ stateDir: s, procs, marks, bins: { claude: join(s, "no-such-claude") }, homeOf: (a) => { const h = join(s, "agents", a, "home"); fs.mkdirSync(h, { recursive: true }); return h; } });
+  const A = newId();
+  turns.activate(A);
+  const seq = sendLocal(s, A, "hello");
+  turns.poll();
+  await new Promise((r) => { setTimeout(r, 300); });
+  turns.poll();
+  assert.deepEqual(readInbox(s, A).map((m) => m.seq), [seq], "still queued");
+  assert.equal(marks.delivered?.(A)?.includes?.(seq) ?? false, false);
+  await turns.drain(1000);
+});
+
+test("Codex at 139f7ef: sendLocal refuses a message whose FILE (with its real seq and time) is over the inbox bound, writing nothing", () => {
+  const s = mkdtempSync(join(tmpdir(), "sb-user-big-"));
+  const A = newId();
+  // (a body and thread that pass the placeholder check but not the written file: within ~40 bytes of the bound)
+  let thread = "t", n = 0;
+  for (;;) {
+    const m = { seq: 0, at: "", thread, body: "x" };
+    if (validInboxMessage(m) !== "ok") { thread = thread.slice(0, -1); break; }
+    thread += "a"; if (++n > 70_000) break;
+  }
+  assert.equal(validInboxMessage({ seq: 0, at: "", thread, body: "x" }), "ok", "the placeholder check alone would pass it");
+  assert.throws(() => sendLocal(s, A, "x", { thread }), (e) => e.code === "bad_form");
+  assert.deepEqual(readInbox(s, A), []);
+  assert.deepEqual(fs.existsSync(join(s, "inbox", A)) ? fs.readdirSync(join(s, "inbox", A)) : [], []);
+});
+
+test("Codex at 5c6e335: a turn KILLed by the drain doesn't wake the next queued message: no new CLI, the message stays queued", async () => {
+  let t = 0;
+  const clock = { mono: () => t, utcMs: () => Date.now() };
+  const h = setup({ env: { FAKE_CLAUDE_MODE: "linger" }, clock });
+  const A = newId();
+  h.turns.activate(A);
+  sendLocal(h.s, A, "first");
+  h.turns.poll();
+  // (the turn answers and ends its input, but its CLI lingers: the turn is still running)
+  await until(() => h.procs.of(A).length === 1 && h.replies(A).some((r) => r.type === "reply"));
+  const [g] = h.procs.of(A);
+  // (this row's own groups, whatever happens: a regression's second CLI lingers too and must not outlive the row)
+  after(() => { for (const x of [g, ...h.procs.of(null)]) { try { process.kill(-x.pgid, "SIGKILL"); } catch {} } });
+  const second = sendLocal(h.s, A, "second");
+  h.turns.poll(); // (delivered to the runner, pending: the running turn no longer accepts)
+  t += 60_000; // (past the wake spacing: only the drain may keep the second from waking a turn)
+  assert.equal(await h.turns.drain(10_000), true);
+  await new Promise((r) => { setTimeout(r, 300); });
+  assert.equal(h.procs.of(null).length, 0, "no CLI started during or after the drain");
+  assert.ok(keptOrWritten(h, A, second, "second"), `the second message is kept (queued, or in the first turn): ${JSON.stringify({ inbox: readInbox(h.s, A).map((m) => m.seq), second, replies: h.replies(A).map((r) => r.type) })}`);
+});
+
+test("Codex at 93ef53e: deactivating an agent (its grant removed) with a lingering CLI and a queued message starts no new turn; the message stays queued", async () => {
+  let t = 0;
+  const clock = { mono: () => t, utcMs: () => Date.now() };
+  const h = setup({ env: { FAKE_CLAUDE_MODE: "linger" }, clock });
+  const A = newId();
+  h.turns.activate(A);
+  sendLocal(h.s, A, "first");
+  h.turns.poll();
+  await until(() => h.procs.of(A).length === 1 && h.replies(A).some((r) => r.type === "reply"));
+  after(() => { for (const x of h.procs.of(null)) { try { process.kill(-x.pgid, "SIGKILL"); } catch {} } });
+  const second = sendLocal(h.s, A, "second");
+  h.turns.poll();
+  t += 60_000;
+  h.turns.deactivate(A);
+  assert.equal(await h.procs.stop(A, 10_000), true, "the agent's group proven gone");
+  await new Promise((r) => { setTimeout(r, 300); });
+  h.turns.poll();
+  assert.equal(h.procs.of(null).length, 0, "no CLI started for the removed agent");
+  assert.ok(keptOrWritten(h, A, second, "second"), "the second message is kept (queued, or in the first turn)");
 });

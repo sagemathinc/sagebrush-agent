@@ -875,3 +875,33 @@ test("Codex at aad2fc6: a startup sweep that fails (the store's write faults) re
   t.after(() => L.close());
   assert.ok(L.addresses().length, "the retry listens: the lock was released");
 });
+
+test("TESTS at 017a47e: user mode's hub.recheckOne (what an engine open asks) re-verifies the session against the chain NOW: true for a live device, false (ownerLive cleared) once the chain no longer has the signer", async (t) => {
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-recheckone-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const agents = new UserAgents(join(dir, "run"));
+  agents.set(s.agent, { active: true });
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, agents: [{ agent: s.agent, broker: ["browser"] }] } })), highwater: { gen: 3 } } };
+  // (the chain the host reads now: first the fixture's; then one of the same fleet whose only device is another one)
+  let chainNow = s.chain;
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => chainNow, sync: async () => ({ status: "current" }) } };
+  const hub = makeHub();
+  const stop = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) });
+  const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  t.after(() => L.close());
+  s.port = L.addresses()[0].port;
+  const ok = await browserOpen(s, s.session({ mode: "streams", scope: "agent" }));
+  assert.ok(ok.ws, "admitted");
+  const [sess] = [...hub.sessions];
+  assert.equal(await hub.recheckOne(sess), true, "a live device: the engine may open (the hook is installed, not the default)");
+  const M = keyFromSeed(new Uint8Array(32).fill(222)), mId = newId(), rec2 = keyFromSeed(new Uint8Array(32).fill(223));
+  const sM = { kind: "device", id: mId, alg: "ed25519", key: M.key };
+  chainNow = (await apply(null, seal("sb.device-chain.v1", sM, { fleet: s.fleet, aud: AUD, seq: 0, prev: "", op: "genesis", at_ms: 1, auth_time_ms: 1,
+    device: { id: mId, alg: "ed25519", key: b64(M.raw), name: "other", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(rec2.raw) } }, M), { aud: AUD, fleet: s.fleet })).state;
+  assert.equal(await hub.recheckOne(sess), false, "the signer is gone from the chain now: no engine");
+  assert.equal(sess.ownerLive, false, "and the session's cached flag follows");
+  ok.ws.close();
+});

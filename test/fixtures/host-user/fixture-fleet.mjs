@@ -5,7 +5,7 @@
 // - `host run --user` (hostRun with userDeps) against a fake fetch serving the fixtures' chain and a grant for this host
 //   listing one claude agent, signed by that device;
 // - the person's message to the agent (the inbox), its reply awaited, then SIGTERM's drain.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { b64, canonBytes, fleetFingerprint, hostFingerprint, keyFromSeed, newId, replayChain, seal, showFingerprint, unb64 } from "../../../lib/fleet/index.mjs";
 import { parseChainTarget } from "../../../lib/fleet/core/chain-service.mjs";
@@ -57,10 +57,12 @@ function daemonFetch(grantText) {
 }
 
 /**
- * Pair, run, grant one agent, send it `message`, await its turn's end. `s`: an empty state directory; `spawnFn` and
- * `bin`: the agent's CLI (userDeps'). Resolves { paired, lines, replies, code, agent } after SIGTERM's drain.
+ * Pair, run, grant one agent, send it `message`, await its turn's end. `s`: an empty state directory; `client`: the
+ * grant's (claude or codex); `runtime`: the host's runtimes.json "default" entry, if any (user-clis.mjs); `spawnFn`
+ * and `bins`: the agent's CLI (userDeps'). Resolves { paired, lines, replies, code, agent } after SIGTERM's drain.
  */
-export async function runUserHost({ s, spawnFn, bin = "claude", message = "hello", turnMs = 20_000, log = () => {} }) {
+export async function runUserHost({ s, spawnFn, bins = {}, client = "claude", runtime = null, message = "hello", turnMs = 20_000, log = () => {} }) {
+  if (runtime !== null) writeFileSync(join(s, "runtimes.json"), JSON.stringify({ default: runtime }), { mode: 0o600 });
   const tty = { write: (t) => log(t.trim()), ask: async () => null, close: () => {} };
   const FP = showFingerprint(await fleetFingerprint(FLEET, ENTRIES[0]));
   const paired = await pairCommand(["--fleet", FP, "--service", AUD], { ...userPairDeps(s), tty, service: pairService(), sleep: async () => {}, signal: new AbortController().signal });
@@ -70,14 +72,16 @@ export async function runUserHost({ s, spawnFn, bin = "claude", message = "hello
   const agent = newId(), now = Date.now();
   const chain = await replayChain(ENTRIES, { aud: AUD, fleet: FLEET });
   const grant = Buffer.from(seal("sb.host-grant.v1", NATIVE, {
-    agents: [{ agent, broker: [], client: "claude", config: CONFIG, config_schema: 1, name: "worker", root: false, spend_cap_cents: 0, tags: [], workspace: [{ access: "write", path: "/work" }] }],
+    agents: [{ agent, broker: [], client, config: CONFIG, config_schema: 1, name: "worker", root: false, spend_cap_cents: 0, tags: [], workspace: [{ access: "write", path: "/work" }] }],
     at_ms: now - 2000, aud: AUD, auth_time_ms: now - 1000, cert: id.cert.hash, chain_seq: chain.seq, fleet: FLEET, gen: 1, host: id.cert.body.host,
     not_after_ms: now + 3_600_000, not_before_ms: now - 2000, offline: { horizon_s: 3600, revocation_check_s: 900 }, subscriptions: [], tags: [],
   }, N)).toString("utf8");
   let term;
   const terminated = new Promise((r) => { term = r; });
   const lines = [];
-  const d = await userDeps(s, { fetch: daemonFetch(grant), terminated, out: (l) => { log(l); lines.push(JSON.parse(l)); }, bin, ...(spawnFn ? { spawnFn } : {}) });
+  const d = await userDeps(s, { fetch: daemonFetch(grant), terminated, out: (l) => { log(l); lines.push(JSON.parse(l)); }, bins, ...(spawnFn ? { spawnFn } : {}),
+    // (the fake CLIs need no CA bundle; a plain container has none, and codex's start would be refused for it)
+    caCheck: () => true });
   d.sleep = (ms) => new Promise((r) => { setTimeout(r, Math.min(ms, 50)); });
   const run = hostRun(d);
   const replies = () => { try { return readFileSync(join(s, "agents", agent, "replies.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); } catch { return []; } };

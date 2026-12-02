@@ -1,7 +1,8 @@
 // The user-mode effects (user-mode.mjs userEffects) under the real executor (executor.mjs Supervisor) and HostStore:
 // a grant listing a claude agent applies with no systemd and no root, the agent active and acknowledged as restarted;
 // a message to it gets a reply from its turn (the fake CLI); a grant without it stops it, its turns' groups proven
-// empty; a codex agent's start fails preflight_missing (no turn runner for it); a fence keeps an agent from starting;
+// empty; an agent whose runtime isn't valid (runtimes.json) fails its start preflight_missing, and a codex agent
+// starts; a fence keeps an agent from starting;
 // a masked agent refuses its start; containment kills every recorded group and raises no fence.
 import assert from "node:assert/strict";
 import fs, { existsSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
@@ -33,7 +34,7 @@ async function setup() {
   const audits = [];
   const adapters = { appendIntent: async () => {}, openIntents: async () => [], audit: (r) => { audits.push(r); } };
   const fenceDir = join(s, "fence");
-  const fx = userEffects({ store, adapters, agents, procs, turns, fenceDir, s });
+  const fx = userEffects({ store, adapters, agents, procs, turns, fenceDir, s, caCheck: () => true }); // (the fake CLIs: no CA bundle needed)
   const sup = new Supervisor({ store, fx, verify, bodyOf, fenceDir, restoreState: () => null });
   const replies = (a) => { try { return readFileSync(join(s, "agents", a, "replies.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); } catch { return []; } };
   return { s, store, sup, fx, procs, agents, turns, audits, fenceDir, replies, close: async () => { turns.stop(); await sup.close(); await store.close(); } };
@@ -60,14 +61,15 @@ test("a grant with a claude agent applies with no systemd and no root: active, a
   await h.close();
 });
 
-test("a codex agent's start fails preflight_missing (no turn runner for it): recorded on the agent, the grant still applies", async () => {
+test("an agent whose runtime isn't valid (runtimes.json names an unknown CLI) fails its start preflight_missing, recorded on the agent, the grant still applies; a codex agent starts", async () => {
   const h = await setup();
-  const C = newId();
-  const r = await h.sup.submit({ kind: "grant", bytes: bytesOf({ gen: 1, agents: [entry(C, "codex")] }) });
+  const [C, X] = [newId(), newId()];
+  fs.writeFileSync(join(h.s, "runtimes.json"), JSON.stringify({ [X]: { cli: "gemini" } }));
+  const r = await h.sup.submit({ kind: "grant", bytes: bytesOf({ gen: 1, agents: [entry(C, "codex"), entry(X)] }) });
   assert.equal(r.status, "applied", JSON.stringify(r));
-  assert.deepEqual(r.ack.restarted, []);
-  assert.equal(h.store.registry.agent(C).start_failed, "preflight_missing");
-  assert.ok(!h.agents.get(C).active);
+  assert.deepEqual(r.ack.restarted, [C]);
+  assert.equal(h.store.registry.agent(X).start_failed, "preflight_missing");
+  assert.ok(!h.agents.get(X).active && h.agents.get(C).active);
   await h.close();
 });
 

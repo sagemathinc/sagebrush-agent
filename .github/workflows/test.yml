@@ -4,13 +4,57 @@
 name: test
 
 on:
+  # (pushes to main only: a pull request's own pushes run once, as the pull_request event, not twice)
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
+# A newer push to the same pull request cancels its older run; main's runs are never cancelled.
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Which areas a pull request touches (its diff against the base), so the slow jobs run only when they can be
+  # affected. Every push to main, and any change under .github/, runs everything.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backup: ${{ steps.c.outputs.backup }}
+      launcher: ${{ steps.c.outputs.launcher }}
+      seccomp: ${{ steps.c.outputs.seccomp }}
+      fleet: ${{ steps.c.outputs.fleet }}
+      python: ${{ steps.c.outputs.python }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: c
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          all() { for k in backup launcher seccomp fleet python; do echo "$k=true" >> "$GITHUB_OUTPUT"; done; exit 0; }
+          [ "$EVENT" = pull_request ] || all
+          files="$(git diff --name-only "$(git merge-base "$BASE" "$HEAD")" "$HEAD")" || all
+          printf '%s\n' "$files" | grep -q '^\.github/' && all
+          has() { printf '%s\n' "$files" | grep -Eq "$1" && echo true || echo false; }
+          {
+            echo "backup=$(has '^(backup/|scripts/backup-|scripts/fetch-test-s3\.sh|lib/fleet/host/backup\.sha256)')"
+            # (the launcher job builds both binaries and runs the release trust test against the host's installer)
+            echo "launcher=$(has '^(launcher/|backup/|scripts/|lib/fleet/host/)')"
+            echo "seccomp=$(has '^(schema/fleet/agent-seccomp-policy\.json|scripts/seccomp-)')"
+            echo "fleet=$(has '^(lib/fleet/|test/fleet-|test/fixtures/|test/helpers/|test/tags\.test|test/canon\.test|schema/|package\.json|package-lock\.json|npm-shrinkwrap\.json)')"
+            echo "python=$(has '^(python/|test/fixtures/|schema/)')"
+          } >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
   test:
     strategy:
       fail-fast: false
@@ -51,6 +95,8 @@ jobs:
   # small-order public key, while Node 24 and 26 refuse it, so only here would a missing library-side check fail
   # the shared vectors (test/fixtures/fleet-fixtures.json). No dependencies needed.
   fleet-node22:
+    needs: changes
+    if: needs.changes.outputs.fleet == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -67,6 +113,8 @@ jobs:
   # SHA-256). The restore rows remove CAP_SYS_RESOURCE with `sudo setpriv`, as the launcher's runner will, and one
   # restores with no /proc (`sudo unshare -m`), as the runner's filesystem view has none.
   backup:
+    needs: changes
+    if: needs.changes.outputs.backup == 'true'
     # (a pinned image: the backup binary's C toolchain is part of its pin; scripts/backup-build.sh)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -119,6 +167,8 @@ jobs:
   # the shipped release build. Its Landlock rows need the kernel's ABI 4; SB_TEST_REQUIRE_LANDLOCK makes a runner
   # kernel without it fail the job rather than skip them.
   launcher:
+    needs: changes
+    if: needs.changes.outputs.launcher == 'true'
     # (a pinned image: it builds the backup binary too, whose C toolchain is part of its pin)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -163,6 +213,8 @@ jobs:
   # Ubuntu 24.04 image with the pinned systemd, and required byte for byte (scripts/seccomp-policy-ci.sh). The network is
   # used only to pull the image by digest and fetch the five hash-pinned .debs, before the run.
   seccomp-policy:
+    needs: changes
+    if: needs.changes.outputs.seccomp == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -178,6 +230,8 @@ jobs:
   # checker's result, the RFC 9180 vector, and its own rule rows. Its one dependency, cryptography (with cffi and
   # pycparser), is installed by hash.
   fleet-python:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

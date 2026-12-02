@@ -990,7 +990,8 @@ test("the bin hands `host` over before ANY chat-agent module is loaded: with ANT
   assert.notEqual(c1.status, 0);
   assert.match(c1.stderr, /CHAT GRAPH: \.\/sagebrush-agent-chat\.mjs/, "the control trips for the chat agent");
   if (UID !== 0) {
-    const b = spawnSync(process.execPath, [bin, "host", "run"], { env, encoding: "utf8", timeout: 30_000 });
+    // (root mode asked for by name: unprivileged, user mode is the default path and would start a user host)
+    const b = spawnSync(process.execPath, [bin, "host", "run"], { env: { ...env, SAGEBRUSH_HOST_MODE: "root" }, encoding: "utf8", timeout: 30_000 });
     assert.equal(b.status, 3);
     assert.equal(b.stderr.trim(), '{"v":1,"refused":"preflight_missing"}');
     capture("stderr", b.stderr);
@@ -1404,4 +1405,38 @@ test("the snapshot ticker coalesces: while one backup-snapshot op is queued or r
   tick();
   await new Promise((r) => { setTimeout(r, 10); });
   assert.equal(submitted.length, 2, "the next after it settled");
+});
+
+test("SEC B at 139f7ef: an input's drain that can't prove its processes gone (user mode's turns) ends the daemon unproven, exit 3; a proven one exits 0", async () => {
+  for (const [proven, code] of [[false, 3], [true, 0]]) {
+    const { id } = await paired();
+    const h = harness({ id, adapters: Object.fromEntries(BROKER_SIDE.map((k) => [k, () => {}])), openAudit: fakeAudit,
+      inputsStop: (ev) => { ev("inputsStop"); return Promise.resolve({ proven }); } });
+    const run = hostRun(h.d);
+    await until(() => h.lines.some((l) => l.serving));
+    h.term();
+    const out = await run;
+    assert.equal(out.code, code, `proven ${proven}`);
+    assert.equal(h.lines.some((l) => l.containment === "unproven"), !proven, `proven ${proven}`);
+  }
+});
+
+test("Codex at 139f7ef: user mode is the default path: its commands run by anyone but root are user mode; root mode only as root or by SAGEBRUSH_HOST_MODE=root", async () => {
+  const { hostMode } = await import("../lib/fleet/host/host-main.mjs");
+  for (const cmd of ["run", "pair", "send", "reset-identity"]) {
+    assert.equal(hostMode([cmd], { uid: 1000, env: {} }), "user", cmd);
+    assert.equal(hostMode([cmd], { uid: 0, env: {} }), "root", cmd);
+    assert.equal(hostMode([cmd], { uid: 1000, env: { SAGEBRUSH_HOST_MODE: "root" } }), "root", cmd);
+    assert.equal(hostMode([cmd, "--user"], { uid: 0, env: {} }), "user", cmd);
+    assert.equal(hostMode([cmd], { uid: 0, env: { SAGEBRUSH_HOST_MODE: "user" } }), "user", cmd);
+  }
+  // (the root console's own commands stay root mode)
+  for (const cmd of ["restore", "backup"]) assert.equal(hostMode([cmd], { uid: 1000, env: {} }), "root", cmd);
+});
+
+test("Codex at 5c6e335: only the mode flag is --user; `send <agent> --user` keeps the text (root, it isn't user mode by that operand)", async () => {
+  const { hostMode } = await import("../lib/fleet/host/host-main.mjs");
+  assert.equal(hostMode(["--user", "send", "a", "--user"], { uid: 0, env: {} }), "user");
+  assert.equal(hostMode(["send", "a", "--user"], { uid: 0, env: {} }), "root", "an operand, not the flag");
+  assert.equal(hostMode(["send", "a", "--user"], { uid: 1000, env: {} }), "user", "unprivileged: the default");
 });

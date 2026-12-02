@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { makeNoise, SUITES } from "../lib/fleet/channel/noise-core.mjs";
@@ -89,6 +90,13 @@ test("@noble adapter: a forged transport message is refused and the half is dead
   assert.equal(code(() => J.writeMessage1(EMPTY)), "bad_signature");
 });
 
+test("a Node process that imports only noise.mjs has the fleet core's crypto backend, as before the split", () => {
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e",
+    'await import("./lib/fleet/channel/noise.mjs"); const { sha256 } = await import("./lib/fleet/core/bytes.mjs"); const h = await sha256(new Uint8Array(0)); console.log(Buffer.from(h).toString("hex"));'], { cwd: new URL("..", import.meta.url), encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+});
+
 test("@noble keys: a private key is 32 bytes and copied (wiping the caller's buffer changes nothing); generated keys differ", () => {
   assert.throws(() => x25519KeyFromPrivateNoble(new Uint8Array(31)));
   const sk = Uint8Array.from({ length: 32 }, (_, i) => i + 1), peer = x25519GenerateNoble();
@@ -100,14 +108,24 @@ test("@noble keys: a private key is 32 bytes and copied (wiping the caller's buf
   assert.notEqual(toHex(x25519GenerateNoble().raw), toHex(x25519GenerateNoble().raw));
 });
 
+/** Every module specifier in `src`: static `import … from`, `export … from`, side-effect `import "x"`, and `import("x")`. */
+export const specifiers = (src) => [
+  ...src.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
+  ...src.matchAll(/^\s*import\s+["']([^"']+)["']/gm),
+  ...src.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g),
+].map((m) => m[1]);
+
+test("the import walk sees every form of import: from, a side-effect import, and a dynamic import()", () => {
+  assert.deepEqual(specifiers('import { a } from "./a.mjs";\nimport "node:path";\nexport { b } from "./b.mjs";\nconst c = await import("node:fs");\n').sort(),
+    ["./a.mjs", "./b.mjs", "node:fs", "node:path"]);
+});
+
 test("browser-safe: noise-core.mjs and crypto-noble.mjs import nothing from node: (directly or through their imports)", () => {
   const seen = new Set();
   const walk = (url) => {
     if (seen.has(url.href)) return;
     seen.add(url.href);
-    const src = readFileSync(url, "utf8");
-    for (const m of src.matchAll(/^\s*(?:import|export)\b[^;]*?from\s+["']([^"']+)["']/gm)) {
-      const spec = m[1];
+    for (const spec of specifiers(readFileSync(url, "utf8"))) {
       assert.ok(!spec.startsWith("node:"), `${url.pathname} imports ${spec}`);
       if (spec.startsWith(".")) walk(new URL(spec, url));
     }

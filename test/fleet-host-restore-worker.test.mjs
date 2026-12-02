@@ -18,6 +18,7 @@ import { INPUTS, readInput, writeInput } from "../lib/fleet/host/restore-inputs.
 import {
   WORKER_SLICE, admitBind, dispatchOnce, holdSets, readIntent, runWorker, setLockPath, stopWorker, workerArgv, workerLive, workerScope,
 } from "../lib/fleet/host/restore-worker.mjs";
+import { killHolder } from "./kill-holder.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
@@ -82,15 +83,6 @@ const filesValidated = (kind, id) => {
   r = step(step(r, "staged"), "filling", { dest: r.dest });
   return step(step(r, "published"), "files_validated");
 };
-function killHolder(path) {
-  let n = 0;
-  for (const pid of readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p))) {
-    let cmd;
-    try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { continue; }
-    if (cmd[0].endsWith("flock") && cmd.includes(path)) { process.kill(Number(pid), "SIGKILL"); n += 1; }
-  }
-  assert.ok(n > 0, `a holder of ${path} was found`);
-}
 /** A plan's config hashes for its agent sets (the manifest's, R4-d2b). */
 const withConfig = (p) => ({ ...p, config: Object.fromEntries(Object.keys(p.sets).filter((k) => k.startsWith("agent-")).map((k) => [k.slice(6), "5".repeat(64)])) });
 

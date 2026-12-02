@@ -12,6 +12,7 @@ import { CLASSES, newRecord, newRestoreRun, readRecord, step, writeRecord } from
 import { attestationName, attestationText, intentName } from "../lib/fleet/host/restore-sidecars.mjs";
 import { PLAN, closePlan, newPlan, readPlan, replanSet, updatePlan } from "../lib/fleet/host/restore-plan.mjs";
 import { ABANDON, BEGIN, CLOSED, REQUESTS, begin, close, closeBlockers, readBegin, removeBeneath, restoreOpen, withExclusion } from "../lib/fleet/host/restore-begin.mjs";
+import { killHolder } from "./kill-holder.mjs";
 
 // The fixtures here are made with the default modes, and the code under test refuses anything group- or
 // world-writable, as it must. So the file's own umask is fixed (a host's services run with 022): the rows then
@@ -462,16 +463,6 @@ test("close never follows a link: at closed/, at an archived entry, at abandon/,
 
 // ---- The locks: losing either holder stops the operation at once; nothing more is done -----------------------------
 
-/** Kill the real flock holding `path` (its child process), as an OOM kill or a crash would. */
-function killHolder(path) {
-  let n = 0;
-  for (const pid of readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p))) {
-    let cmd;
-    try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { continue; }
-    if (cmd[0].endsWith("flock") && cmd.includes(path)) { process.kill(Number(pid), "SIGKILL"); n += 1; }
-  }
-  assert.ok(n > 0, `a holder of ${path} was found`);
-}
 const settle = () => new Promise((r) => setTimeout(r, 200));
 
 test("begin: the exclusion's or the restore lock's holder killed at each step: outcome_unknown, nothing more done, a backup can't overlap", async () => {

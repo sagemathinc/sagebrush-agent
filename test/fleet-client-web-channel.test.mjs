@@ -15,7 +15,15 @@ import { prologueBytes } from "../lib/fleet/channel/prologue.mjs";
 import { streams } from "../lib/fleet/channel/streams.mjs";
 import { openWebChannel } from "../lib/fleet/client/web-channel.mjs";
 
+
 const AUD = "https://dev.sagebrush.space";
+/** Every module specifier in `src`: `import … from`, `export … from`, a side-effect `import "x"`, and `import("x")`
+ *  (as fleet-channel-noise-noble.test.mjs's walk). */
+const specifiers = (src) => [
+  ...src.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
+  ...src.matchAll(/^\s*import\s+["']([^"']+)["']/gm),
+  ...src.matchAll(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g),
+].map((m) => m[1]);
 const device = { id: newId(), key: keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i + 7)) };
 
 /** A host that admits one session per socket after checking the open; `onRecord` sees the opened record. */
@@ -101,9 +109,9 @@ test("browser-safe: no node: import, ws or zod reaches web-channel.mjs", () => {
   const walk = (url) => {
     if (seen.has(url.href)) return;
     seen.add(url.href);
-    for (const m of readFileSync(url, "utf8").matchAll(/^\s*(?:import|export)\b[^;]*?from\s+["']([^"']+)["']/gm)) {
-      assert.ok(!m[1].startsWith("node:") && m[1] !== "ws" && m[1] !== "zod", `${url.pathname} imports ${m[1]}`);
-      if (m[1].startsWith(".")) walk(new URL(m[1], url));
+    for (const spec of specifiers(readFileSync(url, "utf8"))) {
+      assert.ok(!spec.startsWith("node:") && spec !== "ws" && spec !== "zod", `${url.pathname} imports ${spec}`);
+      if (spec.startsWith(".")) walk(new URL(spec, url));
     }
   };
   walk(new URL("../lib/fleet/client/web-channel.mjs", import.meta.url));

@@ -57,6 +57,7 @@
   "lib/fleet/core/verify.mjs",
   "lib/fleet/ed25519.mjs",
   "lib/fleet/envelope.mjs",
+  "lib/fleet/flush-exit.mjs",
   "lib/fleet/host/agent-config.mjs",
   "lib/fleet/host/audit-stream.mjs",
   "lib/fleet/host/backup-attach.mjs",

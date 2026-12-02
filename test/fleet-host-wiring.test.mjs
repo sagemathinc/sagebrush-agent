@@ -9,6 +9,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { planNetwork } from "../lib/fleet/host/net.mjs";
 import { hostEffects, storeLookup } from "../lib/fleet/host/wiring.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const A = "abcdefghijklmnopqrstuvwxya", B = "bbbbbbbbbbbbbbbbbbbbbbbbbe", T1 = "tagtagtagtagtagtagtagtagaa";
 const host = (e) => !(e instanceof FleetError) && e.code === "effect_failed";
@@ -51,8 +52,7 @@ test("the assembled fx has every effect the executor calls", () => {
 });
 
 test("provisioning through the wiring takes each tag's gid from the registry; a tag without one is host-side", async () => {
-  const root = join(os.tmpdir(), `sb-wire-${process.pid}`);
-  fs.rmSync(root, { recursive: true, force: true });
+  const root = tmpDir("sb-wire-");
   fs.mkdirSync(join(root, "srv"), { recursive: true });
   const calls = [];
   const tree = (t) => JSON.stringify({ tree: t }); // the launcher's output is passed through to the record, parsed
@@ -92,8 +92,7 @@ test("provisioning through the wiring takes each tag's gid from the registry; a 
 });
 
 test("the deprovision pass through the wiring: the executor's cgroup count, the whole-host uid proof under the same root; no broker adapter is host-side", async () => {
-  const root = join(os.tmpdir(), `sb-wire-dp-${process.pid}`);
-  fs.rmSync(root, { recursive: true, force: true });
+  const root = tmpDir("sb-wire-dp-");
   fs.mkdirSync(root, { recursive: true });
   const reg = { uid: 70007, gid: 70007, life: 1, gen: 3, state: "deleted" };
   const rec = { life: 1, gen: 3, uid: 70007, gid: 70007, policy: "archive", steps_done: [], identities: {}, done: false };

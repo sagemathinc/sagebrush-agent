@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { controlClient, httpsTransport, CONTROL, ControlError } from "../lib/fleet/relay/control.mjs";
 import { controlKey, ANSWER_MAX, AUTH_HEADER } from "../lib/fleet/core/control.mjs";
 import { FakeWorker, ids, KEY_TEXT, rid } from "./fleet-relay-harness.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const KEY = controlKey(KEY_TEXT());
 const rejects = (p, code, what) => assert.rejects(p, (e) => e instanceof ControlError && e.code === code, what);
@@ -63,7 +64,7 @@ test("the Worker consumes each service call id once: a replayed call is refused 
 
 function tlsMaterial() {
   try { execFileSync("openssl", ["version"], { stdio: "ignore" }); } catch { return null; }
-  const dir = mkdtempSync(join(tmpdir(), "relay-tls-"));
+  const dir = tmpDir("relay-tls-");
   try {
     execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", join(dir, "k.pem"), "-out", join(dir, "c.pem"),
       "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], { stdio: "ignore" });

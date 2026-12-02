@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { b64, keyFromSeed, newId, refuse } from "../lib/fleet/index.mjs";
 import { auditAdapters, openAuditStream } from "../lib/fleet/host/audit-stream.mjs";
 import { planGrant } from "../lib/fleet/host/plan.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // ---- F1: the audit stream's queue is bounded before the pump
 const key = keyFromSeed(new Uint8Array(32).fill(7));
@@ -18,7 +19,7 @@ const ident = () => ({ fleet: newId(), aud: "https://dev.sagebrush.space", host:
   keyFor: (c) => (c === CERT ? key.raw : refuse("bad_signature", "another certificate")) });
 
 hostTest("F1: with the writer paused, the queue stays at its budget; narrowing overflow is held (bounded), widening overflow counted lost", async () => {
-  const dir = join(mkdtempSync(join(tmpdir(), "sb-audit-y10-")), "audit");
+  const dir = join(tmpDir("sb-audit-y10-"), "audit");
   let hang = false; const hung = [];
   const io = {
     open: (p, f, m) => import("node:fs").then((fs) => fs.promises.open(p, f, m)),

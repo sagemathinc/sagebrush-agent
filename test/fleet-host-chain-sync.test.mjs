@@ -15,6 +15,7 @@ import { ChainSync, SYNC_EVERY_MS, boundedGet, buildCandidate, chainAdopter } fr
 import { Supervisor } from "../lib/fleet/host/executor.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { fenced } from "../lib/fleet/host/fence.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = JSON.parse(readFileSync(new URL("./fixtures/fleet-fixtures.json", import.meta.url), "utf8"));
 const enc = (s) => new TextEncoder().encode(s);
@@ -25,7 +26,7 @@ const HONEST = F.objects.chain.map(enc); // seq 0..5
 const LEASED = F.leases.chain.map(enc); // the same 0..5, then 6..8 (lease keys and a policy)
 // process.getuid doesn't exist off POSIX; there every test here is skipped (host-linux-only), so UID is never used.
 const UID = process.getuid?.() ?? -1;
-const tmp = () => mkdtempSync(join(tmpdir(), "sb-sync-"));
+const tmp = () => tmpDir("sb-sync-");
 /** A host root with the package's /var/lib/sagebrush (0755; the test's uid stands for root). */
 const hostRoot = () => { const r = tmp(); mkdirSync(join(r, "var/lib/sagebrush"), { recursive: true, mode: 0o755 }); return r; };
 const machine = () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";

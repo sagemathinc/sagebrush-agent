@@ -16,13 +16,14 @@ import { AgentServer } from "../lib/server.mjs";
 import { CodexBackend, CODEX_TEXT, CODEX_VERSION } from "../lib/codex.mjs";
 import { CodexFetchError } from "../lib/codex-fetch.mjs";
 import { fakeCreateServer } from "../lib/fake.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = 64 * 1024;
 const FAKE = fileURLToPath(new URL("../lib/fake-codex.mjs", import.meta.url));
 const SCHEMA = fileURLToPath(new URL("./fixtures/codex-schema-0.163.0.json", import.meta.url));
 
 function harness(locate, { generate = null, fakeEnv = {} } = {}) {
-  const scratch = mkdtempSync(join(tmpdir(), "pinned-"));
+  const scratch = tmpDir("pinned-");
   // (the "pinned" Codex: an executable that runs the fake app-server; and a `codex` first on PATH that must never run)
   const pinned = join(scratch, "pinned-codex");
   // (with `generate`: the schema probe runs that shell body instead, with $PIDFILE and $MARK)

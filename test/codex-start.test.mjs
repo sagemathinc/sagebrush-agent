@@ -13,6 +13,7 @@ import { PassThrough, Writable } from "node:stream";
 import { AgentServer } from "../lib/server.mjs";
 import { CodexBackend, CODEX_TEXT, CODEX_VERSION } from "../lib/codex.mjs";
 import { fakeCreateServer } from "../lib/fake.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const F = 64 * 1024;
 
@@ -72,7 +73,7 @@ function defaultAnswer(m) {
 }
 
 function harness({ children, spawnErr, selfTest = async () => [] } = {}) {
-  const scratch = mkdtempSync(join(tmpdir(), "runner-cwd-"));
+  const scratch = tmpDir("runner-cwd-");
   const logs = [];
   const server = new AgentServer({ log: (s) => logs.push(s), stdio: true, runnerCwd: scratch, name: "Codex", client: "codex-app-server" });
   server.createServer = fakeCreateServer;

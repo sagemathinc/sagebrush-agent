@@ -15,11 +15,12 @@ import { controlKey } from "../lib/fleet/core/control.mjs";
 import { Slots, CODES } from "../lib/fleet/relay/slots.mjs";
 import { Feed, FEED } from "../lib/fleet/relay/feed.mjs";
 import { manualClock, run, FakeWs, FakeWorker, ids, facts, settle, KEY_TEXT } from "./fleet-relay-harness.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const KEY = controlKey(KEY_TEXT());
 
 test("the store: an id is consumed once, by kind, and stays consumed across a reopen until its window passes; the cursor only moves forward, survives a reopen, and resets only on purpose", () => {
-  const dir = mkdtempSync(join(tmpdir(), "relay-store-")), path = join(dir, "relay.sqlite");
+  const dir = tmpDir("relay-store-"), path = join(dir, "relay.sqlite");
   try {
     let s = openStore(path);
     assert.equal(s.consume("host", "n1", 1000), true);
@@ -196,7 +197,7 @@ test("a call held across the 30 s mark: aborted at its own 3 s deadline, everyth
 });
 
 test("a restart never rolls the cursor back: an answer behind the committed cursor isn't a success", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "relay-cursor-")), path = join(dir, "r.sqlite");
+  const dir = tmpDir("relay-cursor-"), path = join(dir, "r.sqlite");
   try {
     let s = openStore(path);
     s.advance(100); s.close();

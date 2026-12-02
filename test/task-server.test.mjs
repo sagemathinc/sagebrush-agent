@@ -12,6 +12,7 @@ import { AgentServer } from "../lib/server.mjs";
 import { TaskStore } from "../lib/tasks.mjs";
 import { TaskTurns, TASK_SERVER } from "../lib/task-turns.mjs";
 import { TaskRpc } from "../lib/task-rpc.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 // (Delegate is refused on Windows in this version: its rows here are declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 
@@ -36,7 +37,7 @@ function taskModel(gate) {
 }
 
 async function setup({ gate } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-tsrv-"));
+  const dir = tmpDir("sb-tsrv-");
   const server = new AgentServer({ query: fakeQuery, log: () => {} });
   server.createServer = fakeCreateServer;
   const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
@@ -160,7 +161,7 @@ test("task.event goes only to a page holding the switch; stop and revoke act on 
 });
 
 test("over the runner's stdio there are no tasks: no delegate.1, and requests are refused unavailable", WIN_DELEGATE, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-tsrv-"));
+  const dir = tmpDir("sb-tsrv-");
   const server = new AgentServer({ query: fakeQuery, log: () => {}, stdio: true });
   const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1" }).init();
   const turns = new TaskTurns({ store, query: taskModel(), createServer: fakeCreateServer });
@@ -290,7 +291,7 @@ test("delegate.run: offered only where a task's notebooks can run here (runs on,
   const { RUN_FEATURE } = await import("../lib/server.mjs");
   const { taskSystem } = await import("../lib/task-turns.mjs");
   assert.equal(RUN_FEATURE, "delegate.run");
-  const dir = mkdtempSync(join(tmpdir(), "sb-tsrv-"));
+  const dir = tmpDir("sb-tsrv-");
   const offer = (runner, stdio = false) => {
     const server = new AgentServer({ query: fakeQuery, log: () => {}, stdio });
     const store = new TaskStore({ root: join(dir, `tasks-${Math.random().toString(36).slice(2)}`), scope: "install-1" }).init();

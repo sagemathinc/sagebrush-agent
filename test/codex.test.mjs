@@ -14,6 +14,7 @@ import { permissionDigest } from "../lib/canon.mjs";
 import { CODEX_TEXT, CODEX_VERSION, codexVersion } from "../lib/codex.mjs";
 import { PIN } from "../lib/codex-fetch.mjs";
 import { HINTS } from "../lib/codex-turns.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 // (the schema the fake Codex gives the self-test: real Codex 0.163.0 output, test/fixtures)
@@ -21,7 +22,7 @@ const SCHEMA = fileURLToPath(new URL("./fixtures/codex-schema-0.163.0.json", imp
 const F = 64 * 1024;
 
 function agent(fakeEnv = {}) {
-  const runnerCwd = realpathSync(mkdtempSync(join(tmpdir(), "runner-cwd-")));
+  const runnerCwd = realpathSync(tmpDir("runner-cwd-"));
   const record = join(runnerCwd, ".record.jsonl");
   const env = { ...process.env, SAGEBRUSH_AGENT_FAKE: "1", FAKE_CODEX_RECORD: record, FAKE_CODEX_SCHEMA: SCHEMA, ...fakeEnv };
   const p = spawn(process.execPath, [BIN, "--codex", "--stdio"], { cwd: runnerCwd, env, stdio: ["pipe", "pipe", "pipe"] });

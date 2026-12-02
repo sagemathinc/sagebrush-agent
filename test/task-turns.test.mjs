@@ -11,6 +11,7 @@ import { checkRequest } from "../lib/tasks-schema.mjs";
 import { blobId, readCommit } from "../lib/task-git.mjs";
 import { TaskRpc } from "../lib/task-rpc.mjs";
 import { fakeCreateServer } from "../lib/fake.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 // (Delegate is refused on Windows in this version: its rows here are declared skips there, never silent passes)
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 
@@ -42,7 +43,7 @@ function scripted(steps, seen = []) {
   };
 }
 function setup({ steps, limits, free } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-turns-"));
+  const dir = tmpDir("sb-turns-");
   const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1", transcripts: join(dir, "projects") }).init();
   const seen = [];
   const turns = new TaskTurns({ store, query: scripted(steps ?? [], seen), createServer: fakeCreateServer, ...(limits ? { limits } : {}), ...(free ? { free } : {}) });
@@ -371,7 +372,7 @@ const proposes = (gate = null) => (o) => (async function* () {
   yield { type: "result", subtype: "success", is_error: false, result: "ok", usage: { input_tokens: 1, output_tokens: 1 } };
 })();
 function hostWith(query, limits = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-turns-"));
+  const dir = tmpDir("sb-turns-");
   const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1", transcripts: join(dir, "projects") }).init();
   const turns = new TaskTurns({ store, query, createServer: fakeCreateServer, free: () => 1e12, limits: { pollMs: 10, stopMs: 50, ...limits } });
   const rpc = new TaskRpc({ store, turns });
@@ -534,7 +535,7 @@ test("every way a turn ends closes the SDK's query: after a proposal its cleanup
 
 test("the installation id: made once, private, kept; a file that isn't one is refused", WIN_DELEGATE, async () => {
   const { installationId } = await import("../lib/installation.mjs");
-  const home = mkdtempSync(join(tmpdir(), "sb-inst-"));
+  const home = tmpDir("sb-inst-");
   const a = installationId(home), b = installationId(home);
   assert.match(a, /^[0-9a-f]{32}$/);
   assert.equal(a, b);

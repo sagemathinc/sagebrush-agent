@@ -9,12 +9,13 @@ import { join } from "node:path";
 import { z } from "zod";
 import { CLAUDE_PIN, claudeBinary, claudeVersionProblem, cliCreateServer, cliQuery } from "../lib/claude-cli.mjs";
 import { fakeAnthropic, toolResults } from "./fake-anthropic.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BIN = claudeBinary();
 const skip = !BIN || process.platform === "win32" ? "no pinned Claude Code binary here" : false;
 
 function freshEnv(api) {
-  const home = mkdtempSync(join(tmpdir(), "sb-cli-home-"));
+  const home = tmpDir("sb-cli-home-");
   return {
     home,
     env: {
@@ -59,7 +60,7 @@ const baseOptions = (extra = {}) => ({ includePartialMessages: true, settingSour
 test("cli: the pinned binary is the SDK's own Claude Code release, and says so", { skip }, () => {
   const sdkPkg = JSON.parse(readFileSync(new URL("../node_modules/@anthropic-ai/claude-agent-sdk/package.json", import.meta.url), "utf8"));
   assert.equal(CLAUDE_PIN, sdkPkg.claudeCodeVersion);
-  assert.equal(claudeVersionProblem(BIN, { env: { PATH: process.env.PATH, HOME: mkdtempSync(join(tmpdir(), "sb-v-")) } }), null);
+  assert.equal(claudeVersionProblem(BIN, { env: { PATH: process.env.PATH, HOME: tmpDir("sb-v-") } }), null);
 });
 
 test("cli: a turn calls our tool after an Allow; ours is the dynamic server; the permission tool is hidden; the launch is closed; the config is gone before the first request; no token in argv", { skip, timeout: 90_000 }, async () => {
@@ -238,7 +239,7 @@ test("cli: options CLI mode can't honor are refused before anything starts: hook
 //  leader has already exited on its own, the whole group is gone once the run's iterator has returned)
 test("cli: a Stop, or a leader that already exited, ends every process of the child's group, a TERM-ignoring descendant included", { skip: process.platform === "win32" ? "POSIX process groups" : false, timeout: 60_000 }, async () => {
   const { writeFileSync, chmodSync } = await import("node:fs");
-  const dir = mkdtempSync(join(tmpdir(), "sb-grp-"));
+  const dir = tmpDir("sb-grp-");
   const pidFile = join(dir, "pids");
   const make = (name, tail) => {
     const p = join(dir, name);
@@ -311,7 +312,7 @@ test("cli: the real Claude Code shown a duplicated tool_use id (same or differen
 
 test("cli: a whole line over the bound ends the run, even when it ends with its newline (T2)", { skip: process.platform === "win32" ? "a shell stand-in" : false, timeout: 30_000 }, async () => {
   const { writeFileSync, chmodSync } = await import("node:fs");
-  const dir = mkdtempSync(join(tmpdir(), "sb-line-"));
+  const dir = tmpDir("sb-line-");
   const bin = join(dir, "big");
   writeFileSync(bin, `#!/bin/sh\nprintf '{"type":"result","subtype":"success","pad":"%s"}\\n' "$(head -c 2048 /dev/zero | tr '\\0' a)"\nexec sleep 30\n`);
   chmodSync(bin, 0o700);
@@ -353,7 +354,7 @@ test("cli: retained state is bounded in bytes: id and name formats closed at 64 
   assert.deepEqual({ pendingMax: CLI_LIMITS.pendingMax, seenMax: CLI_LIMITS.seenMax, heldInputBytes: CLI_LIMITS.heldInputBytes, lineMax: CLI_LIMITS.lineMax, bodyMax: CLI_LIMITS.bodyMax, queueMax: CLI_LIMITS.queueMax, queueBytesMax: CLI_LIMITS.queueBytesMax }, { pendingMax: 64, seenMax: 65536, heldInputBytes: 64 * 1024 * 1024, lineMax: 16 * 1024 * 1024, bodyMax: 32 * 1024 * 1024, queueMax: 256, queueBytesMax: 32 * 1024 * 1024 });
   // (a stand-in that only waits: the run's own state is driven directly)
   const { writeFileSync, chmodSync } = await import("node:fs");
-  const sleeper = join(mkdtempSync(join(tmpdir(), "sb-sleep-")), "wait");
+  const sleeper = join(tmpDir("sb-sleep-"), "wait");
   writeFileSync(sleeper, "#!/bin/sh\nexec sleep 600\n");
   chmodSync(sleeper, 0o700);
   // (every run is ended in the end, also when a row fails: a failed row never leaves a child or a listener behind)
@@ -432,7 +433,7 @@ test("cli: a Stop returns promptly whatever the prompt's producer does: blocked 
 
 test("cli: a run that ends while it is still being set up starts no process and leaves no listener", { skip: process.platform === "win32" ? "a shell stand-in" : false, timeout: 30_000 }, async () => {
   const { writeFileSync, chmodSync } = await import("node:fs");
-  const dir = mkdtempSync(join(tmpdir(), "sb-early-"));
+  const dir = tmpDir("sb-early-");
   const mark = join(dir, "started");
   const bin = join(dir, "wait");
   writeFileSync(bin, `#!/bin/sh\ntouch ${JSON.stringify(mark)}\nexec sleep 600\n`);
@@ -451,7 +452,7 @@ test("cli: a run that ends while it is still being set up starts no process and 
 
 test("cli: the held-input budget counts canonical UTF-8 bytes, and an Allow's changed input is checked against it with every other held input", { timeout: 30_000 }, async () => {
   const { writeFileSync, chmodSync } = await import("node:fs");
-  const sleeper = join(mkdtempSync(join(tmpdir(), "sb-sleep-")), "wait");
+  const sleeper = join(tmpDir("sb-sleep-"), "wait");
   writeFileSync(sleeper, "#!/bin/sh\nexec sleep 600\n");
   chmodSync(sleeper, 0o700);
   const use = (q, id, input) => q.line(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name: "mcp__s__t", input }] } }));
@@ -481,7 +482,7 @@ test("cli: the held-input budget counts canonical UTF-8 bytes, and an Allow's ch
 // (TESTS T6: the queue's caps hold within one chunk of output: parsing stops, not only the stream)
 test("cli: a burst of 1500 frames in one chunk, multibyte ones included, waits within the queue's count and byte caps; a slow consumer gets them all in order; a Stop while paused returns", { skip: process.platform === "win32" ? "a node stand-in" : false, timeout: 60_000 }, async () => {
   const { writeFileSync, chmodSync } = await import("node:fs");
-  const dir = mkdtempSync(join(tmpdir(), "sb-burst-"));
+  const dir = tmpDir("sb-burst-");
   const bin = join(dir, "burst");
   writeFileSync(bin, `#!${process.execPath}\nconst lines = [];\nfor (let i = 0; i < 1500; i++) lines.push(JSON.stringify({ type: "stream_event", n: i, t: i % 3 ? "plain" : "é€😀".repeat(10) }));\nprocess.stdout.write(lines.join("\\n") + "\\n");\nsetTimeout(() => {}, 600000);\n`);
   chmodSync(bin, 0o700);
@@ -516,7 +517,7 @@ test("cli: a burst of 1500 frames in one chunk, multibyte ones included, waits w
 //  result are delivered, and the run ends as a success, not "stopped")
 test("cli: a child that exits while its output waits unparsed: all 1500 frames and the result are delivered, then a clean end; a Stop in that state still returns promptly", { skip: process.platform === "win32" ? "a node stand-in" : false, timeout: 60_000 }, async () => {
   const { writeFileSync, chmodSync } = await import("node:fs");
-  const dir = mkdtempSync(join(tmpdir(), "sb-exitp-"));
+  const dir = tmpDir("sb-exitp-");
   const bin = join(dir, "burst-exit");
   writeFileSync(bin, `#!${process.execPath}\nconst lines = [];\nfor (let i = 0; i < 1500; i++) lines.push(JSON.stringify({ type: "stream_event", n: i, t: i % 3 ? "plain" : "é€😀".repeat(10) }));\nlines.push(JSON.stringify({ type: "result", subtype: "success", is_error: false }));\nprocess.stdout.write(lines.join("\\n") + "\\n", () => process.exit(0));\n`);
   chmodSync(bin, 0o700);
@@ -546,7 +547,7 @@ test("cli: a child that exits while its output waits unparsed: all 1500 frames a
 test("cli: output held open after exit by a group that outlives its KILLs: the run settles, return() rejects with the reap failure, no timer is left", { skip: process.platform === "win32" ? "POSIX groups" : false, timeout: 60_000 }, async () => {
   const { writeFileSync, chmodSync } = await import("node:fs");
   const proc = await import("../lib/proc-start.mjs");
-  const dir = mkdtempSync(join(tmpdir(), "sb-h5-"));
+  const dir = tmpDir("sb-h5-");
   const bin = join(dir, "held");
   writeFileSync(bin, "#!/bin/sh\n(trap '' TERM; while :; do sleep 1; done) &\nsleep 0.2\nexit 3\n");
   chmodSync(bin, 0o700);

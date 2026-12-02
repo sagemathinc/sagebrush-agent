@@ -14,6 +14,7 @@ import { TaskTurns } from "../lib/task-turns.mjs";
 import { checkRequest } from "../lib/tasks-schema.mjs";
 import { blobId } from "../lib/task-git.mjs";
 import { removeTaskPath, UnsafePath } from "../lib/task-paths.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const WIN_DELEGATE = process.platform === "win32" ? { skip: "Delegate refused on win32 in this version" } : {};
 const until = async (f, ms = 10000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) throw new Error("timed out"); await new Promise((r) => setTimeout(r, 20)); } };
@@ -40,7 +41,7 @@ async function runTask(dir, docs, steps) {
 }
 
 test("workspace_delete: consolidate tmp1.py and tmp2.py into lib.py; both starting documents deleted, the base keeps them, Merge records it", WIN_DELEGATE, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-task-delete-"));
+  const dir = tmpDir("sb-task-delete-");
   try {
     const T1 = "def one():\n    return 1\n", T2 = "def two():\n    return 2\n";
     const { store, task, got, deletes } = await runTask(dir, [{ path: "tmp1.py", kind: "file", content: T1 }, { path: "tmp2.py", kind: "file", content: T2 }, { path: "a.ipynb", kind: "notebook", content: NB }], async (run) => {
@@ -75,7 +76,7 @@ test("workspace_delete: consolidate tmp1.py and tmp2.py into lib.py; both starti
 });
 
 test("workspace_delete: a folder goes with everything in it, starting documents and new files; nothing outside it", WIN_DELEGATE, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-task-delete-"));
+  const dir = tmpDir("sb-task-delete-");
   try {
     const { store, task, deletes } = await runTask(dir, [{ path: "a.ipynb", kind: "notebook", content: NB }, { path: "docs/b.md", kind: "file", content: "b" }, { path: "docs/deep/c.md", kind: "file", content: "c" }, { path: "keep/d.md", kind: "file", content: "d" }], async (run) => {
       await run("workspace_write", { path: "docs/deep/new.md", text: "n" });
@@ -94,7 +95,7 @@ test("workspace_delete: a folder goes with everything in it, starting documents 
 });
 
 test("workspace_delete: a missing path, an escape and a bad path are refused; nothing outside the copy is touched", WIN_DELEGATE, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-task-delete-"));
+  const dir = tmpDir("sb-task-delete-");
   try {
     writeFileSync(join(dir, "outside.md"), "keep");
     const { deletes } = await runTask(dir, [{ path: "a.ipynb", kind: "notebook", content: NB }], async (run) => {
@@ -109,7 +110,7 @@ test("workspace_delete: a missing path, an escape and a bad path are refused; no
 });
 
 test("deleteWork: a link, a path through a link, a hard-linked file and a folder holding a link are refused, nothing removed", WIN_DELEGATE, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-task-delete-"));
+  const dir = tmpDir("sb-task-delete-");
   try {
     const out = join(dir, "outside");
     mkdirSync(out);
@@ -137,7 +138,7 @@ test("deleteWork: a link, a path through a link, a hard-linked file and a folder
 });
 
 test("removeTaskPath: a folder over the entry bound is refused whole, before anything is removed", { skip: process.platform === "win32" ? "POSIX rows" : false }, () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-task-delete-"));
+  const dir = tmpDir("sb-task-delete-");
   try {
     mkdirSync(join(dir, "big", "sub"), { recursive: true });
     for (const n of ["1", "2", "3"]) writeFileSync(join(dir, "big", "sub", n), n);

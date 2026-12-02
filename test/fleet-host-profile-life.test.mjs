@@ -13,6 +13,7 @@ import { newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { PROFILES_ROOT, PROFILE_QUOTA_INODES, PROFILE_QUOTA_KB, profileDir, profileForbiddenRoots, profileLifecycle } from "../lib/fleet/host/profile-life.mjs";
 import { STORAGE_UID_RANGE } from "../lib/fleet/host/profiles.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // process.getuid doesn't exist off POSIX; there every test here is skipped (host-linux-only), so ME is never used.
 const ME = process.getuid?.() ?? -1;
@@ -21,7 +22,7 @@ const BOOT = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 /** A fake host. `h.calls` logs every command and adapter call in order. */
 async function host({ continuity = ["projects"], quota = { mount: "/srv" }, seed = null } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-prof-"));
+  const root = tmpDir("sb-prof-");
   fs.mkdirSync(join(root, "srv/sagebrush"), { recursive: true });
   const owners = new Map(), labels = new Map(), limits = new Map(), inos = new Map();
   let nextIno = 100;

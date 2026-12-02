@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { aclVerdict, daclState, powershellEnv, powershellPath, TRUSTED, windowsPrivateProblem } from "../lib/win-acl.mjs";
 import { cacheRoot, CodexFetchError, platformKey, privateDirs as codexPrivateDirs, treeMatches } from "../lib/codex-fetch.mjs";
 import { privateDirs as runnerPrivateDirs, runnerCacheRoot } from "../lib/runner-fetch.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const ME = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 const OTHER = "S-1-5-21-1111111111-2222222222-3333333333-1002";
@@ -110,7 +111,7 @@ test("codex-fetch on Windows: win32-x64 is a platform, the cache under %LOCALAPP
   assert.equal(cacheRoot({ LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" }, "win32", "C:\\Users\\u"), "C:\\Users\\u\\AppData\\Local\\sagebrush-agent\\codex");
   assert.equal(cacheRoot({ LOCALAPPDATA: "relative\\x" }, "win32", "C:\\Users\\u"), "C:\\Users\\u\\AppData\\Local\\sagebrush-agent\\codex");
   assert.equal(runnerCacheRoot({ LOCALAPPDATA: "E:\\L" }, "win32", "C:\\Users\\u"), "E:\\L\\sagebrush-agent\\runner");
-  const d = mkdtempSync(join(tmpdir(), "sb-winacl-"));
+  const d = tmpDir("sb-winacl-");
   try {
     for (const [name, check, Err] of [["codex", codexPrivateDirs, CodexFetchError], ["runner", runnerPrivateDirs, Error]]) {
       const root = join(d, name, "sagebrush-agent", "cache");
@@ -130,7 +131,7 @@ test("codex-fetch on Windows: win32-x64 is a platform, the cache under %LOCALAPP
 });
 
 test("treeMatches on Windows: sizes, sha256, kinds and nothing extra, without the POSIX modes; every folder and file private by its own access list", () => {
-  const d = mkdtempSync(join(tmpdir(), "sb-wintree-"));
+  const d = tmpDir("sb-wintree-");
   try {
     mkdirSync(join(d, "bin", "res"), { recursive: true, mode: 0o755 });
     writeFileSync(join(d, "bin", "codex.exe"), "MZ");

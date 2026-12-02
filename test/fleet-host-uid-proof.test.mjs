@@ -9,13 +9,14 @@ import { test } from "./host-linux-only.mjs";
 import { newId } from "../lib/fleet/index.mjs";
 import { statusUids, uidEmpty , storageUidEmpty } from "../lib/fleet/host/uid-proof.mjs";
 import { STORAGE_UID_RANGE } from "../lib/fleet/host/profiles.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = 70001;
 const A = newId();
 const status = (r, e, s, f) => `Name:\tx\nUid:\t${r}\t${e}\t${s}\t${f}\nGid:\t0\t0\t0\t0\n`;
 
 function host({ procs = { 1: [0, 0, 0, 0] }, mgr = "inactive", linger = false, sessions = "" } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-uidproof-"));
+  const root = tmpDir("sb-uidproof-");
   for (const [pid, u] of Object.entries(procs)) {
     mkdirSync(join(root, "proc", pid), { recursive: true });
     if (u !== null) writeFileSync(join(root, "proc", pid, "status"), status(...u));

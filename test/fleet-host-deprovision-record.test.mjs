@@ -10,9 +10,10 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { STEPS, bindingMatches, checkRecords, sameDurable } from "../lib/fleet/host/deprovision-record.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code = "bad_form") => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-deprov-")), "state");
+const fresh = () => join(tmpDir("sb-deprov-"), "state");
 const disk = (root) => JSON.parse(readFileSync(join(root, "deprovision", "deprovision.json"), "utf8"));
 const open = async (root) => { const h = await HostStore.open(root); const d = h.deprovision; d.close = () => h.close(); return d; };
 const UID = 70001;

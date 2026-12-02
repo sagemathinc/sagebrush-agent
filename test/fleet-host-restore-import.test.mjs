@@ -20,13 +20,14 @@ import { newPlan } from "../lib/fleet/host/restore-plan.mjs";
 import { newRestoreRun } from "../lib/fleet/host/restore-record.mjs";
 import { BY_RULE, DISPOSITION, NOT_RESTORED, PER_HOST, copyReadOnly, importHostStore } from "../lib/fleet/host/restore-import.mjs";
 import { copyReader } from "../lib/fleet/host/hoststore-reader.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
 let n = 0;
 const hex = () => (++n).toString(16).padStart(64, "0");
 const RUN = "20261124T030000Z-abcdefgh", RRUN = newRestoreRun(1795500000000, () => Buffer.alloc(6)); // a backup run; a restore run
-const tmp = () => mkdtempSync(join(tmpdir(), "sb-import-"));
+const tmp = () => tmpDir("sb-import-");
 
 /** An old host's registry: two live agents (one with a start failure), a tombstone, a tag; and its manifest and plan. */
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)

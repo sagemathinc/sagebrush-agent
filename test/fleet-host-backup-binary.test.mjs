@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { CODES, checkRequest, parseResult, runBackupOp } from "../lib/fleet/host/backup-binary.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const SNAP = "a".repeat(64);
@@ -28,7 +29,7 @@ async function gone(pid, ms = 5000) {
 
 /** A fake binary: `body` is the JavaScript it runs; it sees the request on stdin. Returns { ctx, dir }. */
 function fake(body) {
-  const dir = mkdtempSync(join(tmpdir(), "sb-bbin-"));
+  const dir = tmpDir("sb-bbin-");
   const bin = join(dir, "sagebrush-agent-backup");
   writeFileSync(bin, `#!${process.execPath}\nconst fs = require("node:fs");\nconst dir = ${JSON.stringify(dir)};\nconst input = fs.readFileSync(0, "utf8");\n${body}\n`);
   chmodSync(bin, 0o755);
@@ -206,7 +207,7 @@ test("requests match the binary's own rules: host 1-64 of [A-Za-z0-9-], tags 1-1
 
 /** With SB_TEST_BACKUP_BIN set to a built binary, the real one answers through this client with a closed error. */
 test("the real binary (when SB_TEST_BACKUP_BIN is set): a closed error through the client", { skip: !process.env.SB_TEST_BACKUP_BIN && "SB_TEST_BACKUP_BIN is not set" }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), "sb-bbin-real-"));
+  const dir = tmpDir("sb-bbin-real-");
   const ctx = { bin: process.env.SB_TEST_BACKUP_BIN, state: join(dir, "state"), secrets: join(dir, "secrets"), cache: join(dir, "cache") };
   const r = await runBackupOp({ op: "snapshots" }, ctx, { ms: 30000 });
   assert.equal(r.ok, false); assert.ok(CODES.includes(r.code), r.code);
@@ -233,7 +234,7 @@ test("the console command's signals (init/run d3 §5.2): the first aborts the ca
   const { mkdtempSync, writeFileSync, chmodSync, readFileSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const d = mkdtempSync(join(tmpdir(), "sb-sig-"));
+  const d = tmpDir("sb-sig-");
   const bin = join(d, "bin");
   // A binary that records its pid, then a grandchild in its own group (as the real one may fork), and waits.
   writeFileSync(bin, `#!/bin/sh\necho $$ > ${d}/pid\nsleep 60 &\necho $! > ${d}/child\nwait\n`);

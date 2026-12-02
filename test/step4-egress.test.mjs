@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isPublicAddress, canonicalUrl, displayPath, displayReason, safeGet, asText, htmlToText, EgressError } from "../lib/egress.mjs";
 import { repoTarget, CardlessBudget, CARDLESS_CALLS, netVerbs, DOCS_PATHS } from "../lib/netverbs.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 let dir, cert, key, server, port;
 // (the throwaway certificate comes from openssl; where there is none (Windows, by default), the rows that need the local
@@ -20,7 +21,7 @@ const routes = new Map(); // path -> (req, res) => void
 const seen = []; // {host, path} of every request the server got
 before(async () => {
   if (!OPENSSL) return;
-  dir = mkdtempSync(join(tmpdir(), "step4-tls-"));
+  dir = tmpDir("step4-tls-");
   execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2", "-subj", "/CN=example.test", "-addext", "subjectAltName=DNS:example.test", "-keyout", join(dir, "k.pem"), "-out", join(dir, "c.pem")], { stdio: "ignore" });
   cert = readFileSync(join(dir, "c.pem"));
   key = readFileSync(join(dir, "k.pem"));

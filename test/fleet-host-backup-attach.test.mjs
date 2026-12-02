@@ -12,6 +12,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import { CODE_KEY, DEST, HANDLE, HOST_KEY, JOURNAL, NEW_KEY, attach, backupAttachCommand, checkInput, parseInput } from "../lib/fleet/host/backup-attach.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const CODE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -28,7 +29,7 @@ const NEW = `${Buffer.alloc(32, 7).toString("base64url")}\n`;
  * `commitThenFail` makes the next add-key commit the slot, then report failure (a lost response).
  */
 function world() {
-  const base = mkdtempSync(join(tmpdir(), "sb-attach-"));
+  const base = tmpDir("sb-attach-");
   mkdirSync(join(base, "backup"), { mode: 0o700 });
   chmodSync(join(base, "backup"), 0o700);
   const state = join(base, "backup", "state");

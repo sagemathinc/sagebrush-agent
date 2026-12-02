@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JOBS, affected, importClosure, loadsOf } from "../scripts/ci-changes.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SCRIPT = fileURLToPath(new URL("../scripts/ci-changes.mjs", import.meta.url));
@@ -107,7 +108,7 @@ test("the closure lexer: comments and strings aren't imports; a non-literal impo
 
 // ---- the CLI, against a throwaway repository -----------------------------------------------------------------------
 
-const tmp = () => fs.mkdtempSync(join(tmpdir(), "sb-ci-changes-"));
+const tmp = () => tmpDir("sb-ci-changes-");
 function repo() {
   const dir = tmp();
   const cfg = join(tmp(), "gitconfig"); // (no user or system config: no signing, no hooks, no default branch noise)

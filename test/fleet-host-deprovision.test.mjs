@@ -13,6 +13,7 @@ import { newId } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { STEPS } from "../lib/fleet/host/deprovision-record.mjs";
 import { deprovisioner } from "../lib/fleet/host/deprovision.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const BOOT = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", FSID = "0000abcd00001234";
 const LAUNCH = "/opt/sagebrush/1/bin/sagebrush-agent-launch";
@@ -20,7 +21,7 @@ const obj = (x = {}) => ({ type: "dir", mode: 0o700, uid: 0, gid: 0, dev: [8, 1]
 
 /** The fake host: a store with a deleted agent, a provisioned record, and a launcher over a small object model. */
 async function setup({ procs = 0, uidEmpty = true, pool = false } = {}) {
-  const root = mkdtempSync(join(tmpdir(), "sb-deprov-"));
+  const root = tmpDir("sb-deprov-");
   const h = await HostStore.open(join(root, "state"));
   const A = newId();
   const uid = h.registry.addAgent(A, 1);

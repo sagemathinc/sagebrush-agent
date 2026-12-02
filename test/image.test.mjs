@@ -14,6 +14,7 @@ import { fakeAnthropic } from "./fake-anthropic.mjs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
 import { IMAGE_AREA_MAX, IMAGE_BYTES_MAX, IMAGE_REASONS, IMAGE_REJECTED_TEXT, checkImage, imageHeader, imageRejected } from "../lib/image.mjs";
 import { AgentServer, FEATURES } from "../lib/server.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const u32be = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
 const u16be = (n) => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b; };
@@ -184,7 +185,7 @@ test("cli: the pinned Claude Code gives our tool's image to the model as an imag
     if (result) { seen.push(result.content); return [{ type: "text", text: "a picture" }]; }
     return (body.tools ?? []).some((t) => t.name === "mcp__sagebrush__view") ? [{ type: "tool_use", name: "mcp__sagebrush__view", input: { path: "/a.png" } }] : [{ type: "text", text: "ok" }];
   });
-  const home = mkdtempSync(join(tmpdir(), "sb-img-home-"));
+  const home = tmpDir("sb-img-home-");
   const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, ".claude"), ANTHROPIC_API_KEY: "test-key-not-a-credential", ANTHROPIC_BASE_URL: api.url, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
   const server = cliCreateServer({ name: "sagebrush", version: "1", tools: [["view", "View an image", { path: z.string() }, async () => ({ content: [{ type: "image", data, mimeType: "image/png" }, { type: "text", text: "/a.png: PNG image, 64x48 pixels, rev 1" }] })]] });
   const q = cliQuery({ prompt: "look", options: { includePartialMessages: true, settingSources: [], strictMcpConfig: true, tools: [], permissionMode: "default", persistSession: false, cwd: home, mcpServers: { sagebrush: server }, canUseTool: async (_n, input) => ({ behavior: "allow", updatedInput: input }) } }, { env, bin: claudeBinary() });
@@ -265,7 +266,7 @@ test("cli: after the API refuses an image, Claude Code drops it and the turn goe
     });
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-  const home = mkdtempSync(join(tmpdir(), "sb-img-rej-"));
+  const home = tmpDir("sb-img-rej-");
   const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: join(home, ".claude"), ANTHROPIC_API_KEY: "test-key-not-a-credential", ANTHROPIC_BASE_URL: `http://127.0.0.1:${srv.address().port}`, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_MAX_RETRIES: "0" };
   const server = () => cliCreateServer({ name: "sagebrush", version: "1", tools: [["view", "View an image", { path: z.string() }, async () => ({ content: [{ type: "image", data: pic.toString("base64"), mimeType: "image/png" }] })]] });
   const opts = (extra) => ({ includePartialMessages: false, settingSources: [], strictMcpConfig: true, tools: [], permissionMode: "default", persistSession: true, cwd: home, mcpServers: { sagebrush: server() }, canUseTool: async (_n, input) => ({ behavior: "allow", updatedInput: input }), ...extra });

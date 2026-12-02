@@ -11,6 +11,7 @@ import { LIMITS as TAR, portable, sourceTarSink } from "../lib/source-tar.mjs";
 import { SourceCache } from "../lib/source-cache.mjs";
 import { LIMITS, searchPool, sourcePath, sourceVerbs } from "../lib/source.mjs";
 import { CardlessBudget } from "../lib/netverbs.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 // (node:sqlite is Node 22.13 or later; on Node 20 only the refusal row below runs for the cache and the tool)
 const NO_SQLITE = process.platform === "win32" ? "the source tool isn't available on Windows in v1" : await import("node:sqlite").then((m) => typeof m.DatabaseSync !== "function", () => true) && "needs node:sqlite (Node 22.13 or later)";
@@ -52,7 +53,7 @@ function tarOf(parts, { sha = SHA, global = true } = {}) {
 }
 const small = (sha = SHA) => tarOf([ent(`${ROOT(sha)}/`, "", "5"), ent(`${ROOT(sha)}/README.md`, "# hi\nline two\n"), ent(`${ROOT(sha)}/engine/`, "", "5"), ent(`${ROOT(sha)}/engine/lib.rs`, "fn gcd(a: u64) {}\nfn lcm() {}\n")], { sha });
 
-const tmp = () => mkdtempSync(join(tmpdir(), "sb-src-test-"));
+const tmp = () => tmpDir("sb-src-test-");
 const unseal = (d) => { try { chmodSync(d, 0o700); } catch {} let names = []; try { names = readdirSync(d); } catch {} for (const n of names) { const p = join(d, n); try { if (lstatSync(p).isDirectory()) unseal(p); } catch {} } };
 const cleanup = (d) => { unseal(d); rmSync(d, { recursive: true, force: true }); };
 function sink(buf, sha = SHA, limits) {

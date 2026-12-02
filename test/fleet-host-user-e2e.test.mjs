@@ -11,11 +11,12 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./host-linux-only.mjs";
 import { runUserHost } from "./fixtures/host-user/fixture-fleet.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
 
 test("user mode end to end: pair on a keyless state directory, run, receive a grant, start the agent, answer a message, drain on SIGTERM", async () => {
-  const s = mkdtempSync(join(tmpdir(), "sb-user-e2e-"));
+  const s = tmpDir("sb-user-e2e-");
   const said = [];
   const r = await runUserHost({ s, message: "hello from the person", log: (l) => said.push(l), spawnFn: (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], o) });
   assert.deepEqual(r.paired, { v: 1, paired: true });

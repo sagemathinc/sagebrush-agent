@@ -12,10 +12,11 @@ import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { UID_RANGE, GID_RANGE } from "../lib/fleet/host/registry.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
-const fresh = () => join(mkdtempSync(join(tmpdir(), "sb-registry-")), "state");
+const fresh = () => join(tmpDir("sb-registry-"), "state");
 const disk = (root) => JSON.parse(readFileSync(join(root, "registry", "registry.json"), "utf8"));
 const regFile = (root) => join(root, "registry", "registry.json");
 /** Open the host store and return its registry view, with close() closing the store. */

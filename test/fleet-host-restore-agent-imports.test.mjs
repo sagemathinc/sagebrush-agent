@@ -16,6 +16,7 @@ import { closePlan, createPlan } from "../lib/fleet/host/restore-plan.mjs";
 import { newRecord, newRestoreRun, readRecord, stagingDir, stagingName, step, writeRecord } from "../lib/fleet/host/restore-record.mjs";
 import { holdSets, setLockPath, workerLive } from "../lib/fleet/host/restore-worker.mjs";
 import { EMPTY_CONTEXT, IMPORTER_MISSING, configExpected, expectedHash, harnessRecordsOf, importAgentSet, importOnce } from "../lib/fleet/host/restore-agent-imports.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
 const hex = (c) => c.repeat(64);
@@ -64,7 +65,7 @@ function snapshot(root) {
 
 /** The staged config's hash as the manifest records it: the hash of its current generation's listing (or empty). */
 function hashOfStaged(gens, current) {
-  const t = join(mkdtempSync(join(tmpdir(), "sb-aih-")), "t");
+  const t = join(tmpDir("sb-aih-"), "t");
   writeTree(t, gens, current);
   return configHash(readConfigTree(t, { uid: UID }));
 }
@@ -75,7 +76,7 @@ function hashOfStaged(gens, current) {
  * name unless `marker`), the live tree (`live`), the host store copy (`harness`: { dir: [names] }).
  */
 function world({ staged = { gens: { 1: GEN1, 2: GEN2 }, current: "2" }, live = { gens: {}, current: null }, config, marker, harness = {}, others = [] } = {}) {
-  const base = private_(mkdtempSync(join(tmpdir(), "sb-aimp-")));
+  const base = private_(tmpDir("sb-aimp-"));
   const dir = private_(join(base, "restore")), staging = private_(join(base, "staging"));
   const id = newId(), key = `agent-${id}`;
   writeFileSync(join(dir, BEGIN), JSON.stringify({ v: 1, snapshot: hex("1"), manifest_sha256: hex("2"), run: RUN, state: "done" }) + "\n", { mode: 0o600 });

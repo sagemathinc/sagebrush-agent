@@ -8,6 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { alertText, nightly, runNightly } from "../scripts/codex-nightly.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const defs = () => JSON.parse(readFileSync(new URL("./fixtures/codex-schema-0.163.0.json", import.meta.url), "utf8")).definitions;
 const broken = () => { const d = defs(); delete d.ThreadStartResponse; return d; };
@@ -42,7 +43,7 @@ test("a check that can't run (the registry fails) is red, never silent", T, asyn
 test("a red alerts (the command gets the message file); a green writes its report and alerts nobody; nothing shipped changes", { ...T, ...(process.platform === "win32" ? { skip: "the nightly is a maintainer's POSIX job: its alert is a /bin/sh command line with the message file as $1" } : {}) }, async () => {
   const before = shipped();
   for (const [schema, red] of [[broken, true], [defs, false]]) {
-    const out = mkdtempSync(join(tmpdir(), "nightly-"));
+    const out = tmpDir("nightly-");
     try {
       const marker = join(out, "ALERTED");
       const r = await runNightly({ out, pinned: "0.159.2", alert: `cp "$1" "${marker}"`, deps: deps("0.170.0", schema) });

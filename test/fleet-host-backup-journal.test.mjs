@@ -11,6 +11,7 @@ import { FleetError, newId } from "../lib/fleet/index.mjs";
 import { CAUSES, fenced, lowerFence, raiseFence, stop } from "../lib/fleet/host/fence.mjs";
 import { BACKUP_SLICE_CGROUP, agentSliceCgroup, backupScopeCgroup, fenceFiles } from "../lib/fleet/host/names.mjs";
 import { STATES, advance, checkJournal, clearJournal, newJournal, readJournal, recoverBackup, withJournalLock, writeJournal } from "../lib/fleet/host/backup-journal.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
 const rejects = (p, code) => assert.rejects(p, (e) => e instanceof FleetError && e.code === code, code);
@@ -18,7 +19,7 @@ const RUN = "20261124T013000Z-abcdefgh";
 const SCOPE = `sagebrush-backup-${RUN}.scope`;
 
 function dirs() {
-  const root = mkdtempSync(join(tmpdir(), "sb-backup-"));
+  const root = tmpDir("sb-backup-");
   const dir = join(root, "backup"), fenceDir = join(root, "fence");
   mkdirSync(dir, { mode: 0o700 }); mkdirSync(fenceDir, { mode: 0o700 });
   return { dir, fenceDir };

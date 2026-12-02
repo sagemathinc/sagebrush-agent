@@ -50,7 +50,7 @@ function fakeSession(host) {
 }
 
 /** The sender over an outbox with a stand-in hub; sign() encodes the body (the real signature is the core's rows). */
-function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest: "D".repeat(43) } } = {}) {
+function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest: "D".repeat(43) }, sign = null } = {}) {
   const dir = dirFor();
   let t = 1_000_000;
   const now = () => t;
@@ -64,7 +64,7 @@ function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest
   const timers = fakeTimers();
   const events = [];
   const chain = { seq: 4, hashes: ["h0", "h1", "h2", "h3", "h4"] };
-  const snd = sender({ self: SELF, outbox, resolve, hub, sign: async (body) => enc(JSON.stringify(body)), chain: () => chain,
+  const snd = sender({ self: SELF, outbox, resolve, hub, sign: sign ?? (async (body) => enc(JSON.stringify(body))), chain: () => chain,
     ownGrant: () => grant, now, timers, log: (e) => events.push(e) });
   const body = (f) => JSON.parse(new TextDecoder().decode(unb64(f.env)));
   const answer = async (s, f, status, extra = {}) => { snd.onReceipt(s, { v: 1, op: "receipt", id: f.id, status, ...extra }); await settle(); };
@@ -268,4 +268,75 @@ test("the outbox: durable across a reopen; an outcome recorded before a crash re
   }
   new Outbox(dir, { self: SELF.host });
   assert.equal(readdirSync(join(dir, "outbox", "done")).length, DONE_KEEP);
+});
+
+/** A promise the row releases. */
+const held = () => { let release; const p = new Promise((r) => { release = r; }); return { p, release }; };
+
+test("a stop while the message is being signed, or while its peer is being dialed: nothing is sent once the wait ends", async () => {
+  const gate = held();
+  const r = rig({ sign: async (body) => { await gate.p; return enc(JSON.stringify(body)); } });
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const m = put(r, H);
+  r.snd.kick(H); await settle();
+  r.snd.stop();
+  gate.release(); await settle();
+  assert.equal(s.frames.length, 0, "stopped while signing: no frame");
+  assert.equal(r.outbox.outcome(m.id).status, "pending", "kept for the next start");
+  const dialGate = held();
+  let s2 = null;
+  const r2 = rig({ resolve: async () => ({ certBytes: new Uint8Array([1]), urls: ["ws://10.0.0.1:7780"] }),
+    dial: async () => { await dialGate.p; s2 = fakeSession(H); r2.sessions.set(H, s2); return s2; } });
+  put(r2, H);
+  r2.snd.kick(H); await settle();
+  r2.snd.stop();
+  dialGate.release(); await settle();
+  assert.equal(s2.frames.length, 0, "stopped while dialing: no frame");
+});
+
+test("a message whose end passes while it is being signed, or while its peer is dialed, is finished expired and never sent", async () => {
+  const gate = held();
+  const r = rig({ sign: async (body) => { await gate.p; return enc(JSON.stringify(body)); } });
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const m = put(r, H, { life_ms: 1000 });
+  r.snd.kick(H); await settle();
+  r.advance(1000);
+  gate.release(); await settle();
+  assert.equal(s.frames.length, 0, "past its end while signing: no frame");
+  assert.equal(r.outbox.outcome(m.id).status, "expired");
+  const dialGate = held();
+  let s2 = null;
+  const r2 = rig({ resolve: async () => ({ certBytes: new Uint8Array([1]), urls: ["ws://10.0.0.1:7780"] }),
+    dial: async () => { await dialGate.p; s2 = fakeSession(H); r2.sessions.set(H, s2); return s2; } });
+  const m2 = put(r2, H, { life_ms: 1000 });
+  r2.snd.kick(H); await settle();
+  r2.advance(1000);
+  dialGate.release(); await settle();
+  assert.equal(s2.frames.length, 0, "past its end while dialing: no frame");
+  assert.equal(r2.outbox.outcome(m2.id).status, "expired");
+});
+
+test("the outbox keeps any text it accepted across a reopen, even 32 KiB of control characters (six bytes each in JSON); the outcomes stay bounded without a reopen", async () => {
+  const dir = dirFor();
+  const ob = new Outbox(dir, { self: SELF.host });
+  const H = newId(), a = newId();
+  const text = "\u0001".repeat(MESSAGE_TEXT_MAX);
+  const m = ob.enqueue({ from_agent: a, to_host: H, to_agent: newId(), text });
+  const re = new Outbox(dir, { self: SELF.host });
+  assert.deepEqual(re.pending().map((x) => x.id), [m.id], "still pending after a reopen");
+  assert.equal(re.pending()[0].text, text, "its text whole");
+  // (DONE_KEEP + 3 outcomes recorded in one run: the newest DONE_KEEP are kept as they go)
+  let t = 0;
+  const ob2 = new Outbox(dirFor(), { self: SELF.host, now: () => ++t });
+  const ids = [];
+  for (let i = 0; i < DONE_KEEP + 3; i++) {
+    const x = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" });
+    ob2.finish(x.id, "delivered");
+    ids.push(x.id);
+  }
+  assert.equal(readdirSync(ob2.doneDir).length, DONE_KEEP);
+  assert.equal(ob2.outcome(ids[0]), null, "the oldest went");
+  assert.equal(ob2.outcome(ids.at(-1)).status, "delivered", "the newest kept");
 });

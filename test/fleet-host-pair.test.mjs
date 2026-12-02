@@ -1258,3 +1258,20 @@ test("d3r16: a refusal passes as itself only under its registered status: a 400 
   k.svc.pair = async () => ({ status: 400, json: { error: "not_found" } });
   assert.deepEqual((await k.run()).line, { v: 1, refused: "outcome_unknown" }, "the create too");
 });
+
+// ---- d3r17: Codex at 6bd349d
+
+test("d3r17: the poll waits out a rate refusal's retry_after_s (as the chain read does), at least POLL_MS and at most POLL_WAIT_MAX_MS", async () => {
+  const { POLL_WAIT_MAX_MS } = await import("../lib/fleet/host/pair.mjs");
+  for (const [after, expect] of [[60, 60_000], [0, POLL_MS], [3600, POLL_WAIT_MAX_MS], [undefined, POLL_MS]]) {
+    const h = setup();
+    const result = h.svc.result;
+    let n = 0;
+    h.svc.result = async (...a) => { n += 1; return n === 1 ? { status: 429, json: after === undefined ? { error: "rate" } : { error: "rate", retry_after_s: after } } : result(...a); };
+    const waits = [];
+    const onSleep = approveSoon(h);
+    const r = await h.run(undefined, { sleep: async (ms) => { waits.push(ms); h.clock.t += ms; await onSleep(); } });
+    assert.deepEqual(r.line, { v: 1, paired: true }, String(after));
+    assert.equal(waits[0], expect, `retry_after_s ${after}`);
+  }
+});

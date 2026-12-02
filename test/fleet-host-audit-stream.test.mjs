@@ -516,3 +516,21 @@ test("H6: a record dropped past heldMax keeps health out of ok after the disk re
   assert.equal(s2.health().state, "ok");
   await s2.close();
 });
+
+test("appendAll (slice B's pair.store set): the second of three writes held past the group-commit interval, still ONE fsync covers all three", async () => {
+  let fsyncs = 0, armed = false, n = 0;
+  const io = {
+    open: (p, f, m) => import("node:fs").then((fs) => fs.promises.open(p, f, m)),
+    write: (fh, b) => fh.write(b, 0, b.length, null),
+    fsync: (fh) => { if (armed) fsyncs += 1; return fh.datasync(); },
+    close: (fh) => fh.close(),
+  };
+  const barrier = async (name) => { if (armed && name === "before_append" && ++n === 2) await new Promise((r) => setTimeout(r, 150)); };
+  const s = await open(fresh(), { io, barrier, limits: { ...SMALL, commitMs: 50 } });
+  armed = true;
+  const rec = (i) => ({ op: "pair.store", op_id: b64(new Uint8Array(16).fill(i)), phase: "succeeded", gen: 1, agent: newId(), detail: { pair: { action: "written", receipt_digest: D32(i), transfer_digest: D32(i + 1), replaces: null } } });
+  await s.appendAll([rec(1), rec(3), rec(5)]);
+  assert.equal(fsyncs, 1);
+  armed = false;
+  await s.close();
+});

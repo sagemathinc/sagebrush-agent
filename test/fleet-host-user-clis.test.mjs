@@ -144,3 +144,20 @@ test("codex without system CA certificates: its start is refused with the plain 
   assert.equal(hasCaBundle({ SSL_CERT_FILE: bundle }, { statSync: (p) => (p === bundle ? fs.statSync(p) : (() => { throw new Error("none"); })()) }), true);
   assert.equal(hasCaBundle({}, { statSync: () => { throw new Error("none"); } }), false, "no bundle anywhere");
 });
+
+test("codex and opencode: a CLI that can't be started (no such binary) acks nothing: the message stays in the inbox", async () => {
+  const { readInbox } = await import("../lib/fleet/host/user-turns.mjs");
+  for (const cli of ["codex", "opencode"]) {
+    const s = mkdtempSync(join(tmpdir(), "sb-user-clis-nobin-"));
+    const turns = new TurnHost({ stateDir: s, procs: new Procs(join(s, "run")), marks: new TurnMarks(join(s, "turns")), bins: { [cli]: join(s, `no-such-${cli}`) },
+      homeOf: (a) => { const h = join(s, "agents", a, "home"); fs.mkdirSync(h, { recursive: true }); return h; } });
+    const A = newId();
+    turns.activate(A, { cli, model: null, args: [] });
+    const seq = sendLocal(s, A, "hello");
+    turns.poll();
+    await new Promise((r) => { setTimeout(r, 300); });
+    turns.poll();
+    assert.deepEqual(readInbox(s, A).map((m) => m.seq), [seq], `${cli}: still queued`);
+    await turns.drain(1000);
+  }
+});

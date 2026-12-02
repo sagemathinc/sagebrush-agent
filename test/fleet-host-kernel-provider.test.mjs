@@ -525,7 +525,7 @@ test("a character left incomplete at the end of the child's output is flushed to
   assert.ok(logs.join("").includes("\ufffd"), logs.join("|"));
 });
 
-test("backpressured writes for a long stream leave no listeners behind (no growth per write)", async () => {
+test("backpressured writes for a long stream subscribe to the stream's close once, not once per write", async () => {
   const { PassThrough } = await import("node:stream");
   const { EventEmitter } = await import("node:events");
   const io = new PassThrough(), status = new PassThrough();
@@ -534,10 +534,15 @@ test("backpressured writes for a long stream leave no listeners behind (no growt
   const leader = Object.assign(new EventEmitter(), { pid: 919191, stdio: [null, null, null, io, status], stdout: null, stderr: null });
   const p = kernelProvider({ cmd: ["x"], spawn: () => leader, killGroup: () => {} })({});
   const s = fakeStream();
+  // (count the registrations on the stream's close promise: a race per write added one per write)
+  let closedThens = 0;
+  const realClosed = s.closed;
+  s.closed = { then: (a, b) => { closedThens++; return realClosed.then(a, b); } };
   p.run(s, {});
   for (let i = 0; i < 2000; i++) s.push(JSON.stringify({ i }));
   await until(() => writes === 2000, "2000 writes", 20000);
   await new Promise((r) => setTimeout(r, 20));
+  assert.ok(closedThens <= 2, `stream.closed subscribed ${closedThens} times`);
   assert.ok(io.listenerCount("drain") <= 1 && io.listenerCount("close") <= 2, `drain ${io.listenerCount("drain")} close ${io.listenerCount("close")}`);
   s.end();
   status.write("exit 0\n");

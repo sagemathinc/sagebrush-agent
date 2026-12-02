@@ -8,12 +8,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { lockFile } from "../lib/fleet/host/store.mjs";
-import { holderPids, killHolder, killHolderNow, lockPathOk } from "./kill-holder.mjs";
+import { flockLockFile, holderPids, killHolder, killHolderNow, lockPathOk } from "./kill-holder.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const dirFor = () => tmpDir("sb-killholder-"); // (removed at exit: tmp-dirs.mjs)
 const alive = (pid) => { try { return !/\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
 const until = async (f, ms = 5000) => { const t0 = Date.now(); while (!f()) { if (Date.now() - t0 > ms) return false; await new Promise((r) => setTimeout(r, 10)); } return true; };
+/** Whether `pid` has a child process (a flock that holds its lock has started its command). */
+const hasChild = (pid) => readdirSync("/proc").some((p) => {
+  if (!/^[0-9]+$/.test(p)) return false;
+  try { const st = readFileSync(`/proc/${p}/stat`, "utf8"); return st.slice(st.lastIndexOf(")") + 2).split(" ")[1] === pid; } catch { return false; }
+});
 /** Every flock naming `path`, whoever started it (read only: this never kills). */
 const flocksNaming = (path) => readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p)).filter((pid) => {
   try { const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); return argv[0].endsWith("flock") && argv.includes(path); } catch { return false; }
@@ -25,7 +30,10 @@ test("fails closed: an empty, missing, relative, root or outside path names no h
   t.after(() => lock.release());
   const real = holderPids(path);
   assert.equal(real.length, 2, "the flock and its helper");
-  for (const bad of [undefined, null, "", "/", "held.lock", "relative/held.lock", tmpdir(), `${tmpdir()}/`, "/etc/passwd", `${tmpdir()}/../held.lock`, 42]) {
+  assert.equal(lockPathOk(path), true);
+  // (not normalized: a "." or ".." segment, or a doubled slash, could name the temporary root itself or leave it)
+  for (const bad of [undefined, null, "", "/", "held.lock", "relative/held.lock", tmpdir(), `${tmpdir()}/`, "/etc/passwd", `${tmpdir()}/../held.lock`,
+    `${tmpdir()}/./held.lock`, `${tmpdir()}//held.lock`, `${tmpdir()}/x/..`, 42]) {
     assert.equal(lockPathOk(bad), false, String(bad));
     assert.deepEqual(holderPids(bad), [], String(bad));
     assert.throws(() => killHolderNow(bad), /a holder of/, String(bad));
@@ -40,7 +48,8 @@ test("fails closed: an empty, missing, relative, root or outside path names no h
 test("only this process's own flock: a holder of the same path that another process started (a shell between) is never a target", async (t) => {
   const path = join(dirFor(), "theirs.lock");
   // (its own process group, so the cleanup ends exactly the group this test made)
-  const other = spawn("sh", ["-c", `flock '${path}' sleep 30; true`], { detached: true, stdio: "ignore" });
+  // (the path as a positional argument: no quoting of it in the script, whatever the temporary directory's name holds)
+  const other = spawn("sh", ["-c", 'flock "$1" sleep 30; true', "sh", path], { detached: true, stdio: "ignore" });
   t.after(() => { try { process.kill(-other.pid, "SIGKILL"); } catch { /* gone */ } });
   assert.ok(await until(() => flocksNaming(path).length === 1), "the other holder started");
   const [theirs] = flocksNaming(path);
@@ -70,8 +79,69 @@ test("killHolder kills only the flock (a crash of the holder); its helper ends o
   t.after(() => lock.release());
   const [flock, helper] = holderPids(path);
   assert.deepEqual(killHolder(path), [flock]);
+  // (the helper isn't signalled: it ends only once this process sees the flock go and closes its stdin, which can't
+  //  happen while this waits synchronously, so it is still alive after the wait)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  assert.equal(alive(flock), false, "the flock is dead");
+  assert.equal(alive(helper), true, "the helper wasn't signalled");
   assert.ok(await until(() => !alive(flock) && !alive(helper)), "both gone");
   assert.equal(lock.held(), false);
   const again = await lockFile(path, { waitMs: 0 });
   await again.release();
+});
+
+test("flockLockFile: the lock file is flock's first operand, after its options (a valued option's value is never it); anything else is null", () => {
+  assert.equal(flockLockFile(["flock", "-n", "-E", "75", "/t/a.lock", "sh", "-c", "x"]), "/t/a.lock");
+  assert.equal(flockLockFile(["/usr/bin/flock", "-w", "5.000", "-s", "-E", "75", "/t/b.lock", "sh"]), "/t/b.lock");
+  assert.equal(flockLockFile(["flock", "--", "-odd.lock", "true"]), "-odd.lock");
+  assert.equal(flockLockFile(["flock", "/t/a.lock", "sh", "-c", "echo /t/b.lock"]), "/t/a.lock");
+  assert.equal(flockLockFile(["sh", "-c", "flock /t/a.lock true"]), null);
+  assert.equal(flockLockFile(["notflock", "/t/a.lock"]), null);
+  assert.equal(flockLockFile(null), null);
+});
+
+test("a waiter on the same path is not a holder: it isn't killed, and acquires the lock once the holder is gone", async (t) => {
+  const path = join(dirFor(), "waited.lock");
+  const lock = await lockFile(path);
+  t.after(() => lock.release());
+  const waiter = spawn("flock", [path, "true"], { stdio: "ignore" });
+  const exited = new Promise((r) => waiter.once("exit", (code, signal) => r({ code, signal })));
+  t.after(() => { try { waiter.kill("SIGKILL"); } catch { /* gone */ } });
+  assert.ok(await until(() => flocksNaming(path).length === 2), "the waiter started");
+  const pids = killHolderNow(path);
+  assert.equal(pids.length, 2, "the holding flock and its helper only");
+  assert.ok(!pids.includes(String(waiter.pid)), "not the waiter");
+  assert.deepEqual(await exited, { code: 0, signal: null }, "the waiter acquired the lock and exited normally");
+});
+
+test("only the flock of this lock: a flock of this process on another lock, whose command merely names the path, and a second lock of this process are untouched", async (t) => {
+  const dir = dirFor();
+  const path = join(dir, "target.lock"), other = join(dir, "other.lock"), second = join(dir, "second.lock");
+  const lock = await lockFile(path);
+  const lock2 = await lockFile(second);
+  t.after(() => { lock.release(); lock2.release(); });
+  // (a direct child holding `other`, the target path only an argument of the command it runs; its own process group)
+  const mentions = spawn("flock", [other, "sh", "-c", 'sleep 30 # "$1"', "sh", path], { detached: true, stdio: "ignore" });
+  t.after(() => { try { process.kill(-mentions.pid, "SIGKILL"); } catch { /* gone */ } });
+  assert.ok(await until(() => hasChild(String(mentions.pid))), "the other flock holds its lock (its command has started)");
+  const secondHolders = holderPids(second);
+  assert.equal(secondHolders.length, 2);
+  const pids = killHolderNow(path);
+  assert.ok(!pids.includes(String(mentions.pid)), "not the flock of the other lock");
+  assert.equal(alive(String(mentions.pid)), true);
+  await assert.rejects(lockFile(other, { waitMs: 0 }), (e) => e.code === "in_progress", "the other lock is still held");
+  assert.ok(secondHolders.every(alive), "the second lock's holders are alive");
+  assert.equal(lock2.held(), true);
+});
+
+test("lockPathOk under an unusual TMPDIR: a root spelled with a trailing /. still admits its normalized paths; a relative TMPDIR admits no relative path", (t) => {
+  const was = process.env.TMPDIR;
+  t.after(() => { if (was === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = was; });
+  const root = tmpdir();
+  process.env.TMPDIR = `${root}/.`;
+  assert.equal(lockPathOk(join(root, "sb-x", "a.lock")), true, "the normalized path under the aliased root");
+  assert.equal(lockPathOk(`${root}/./sb-x/a.lock`), false, "the unnormalized spelling");
+  process.env.TMPDIR = "reltmp";
+  assert.equal(lockPathOk("reltmp/sb-x/a.lock"), false, "a relative path under a relative TMPDIR");
+  assert.equal(lockPathOk("reltmp"), false);
 });

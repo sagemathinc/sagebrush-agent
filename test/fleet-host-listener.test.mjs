@@ -804,3 +804,21 @@ test("Codex at 02cd069: a channel store that can't be read refuses the start and
   t.after(() => L.close());
   assert.ok(L.addresses().length, "the retry listens");
 });
+
+test("SEC B at bc68bb6: host scope turned off (the local switch, or the grant's host_engine) while a host-scope handshake awaits is refused before message 2, and nothing is published", async (t) => {
+  let s, flip = null;
+  s = await setup(t, { live: (r, sc) => { if (sc.scope === "host" && flip) { flip(); flip = null; } } });
+  const host = () => s.session({ mode: "streams", scope: "host" });
+  for (const [what, off, on] of [
+    ["the local switch", () => { s.grantState.allow = false; }, () => { s.grantState.allow = true; s.grantState.body = { gen: 3, host_engine: true }; }],
+    ["the grant's host_engine", () => { s.grantState.body = { gen: 3 }; }, () => { s.grantState.body = { gen: 3, host_engine: true }; }],
+  ]) {
+    on();
+    const n = s.sessions.length;
+    flip = off; // (inside acceptMessage1, after it sampled the grant and the switch)
+    assert.deepEqual(await browserOpen(s, host()), { closed: 1008 }, `${what} off in the await gap: refused`);
+    assert.equal(s.sessions.length, n, `${what}: nothing published`);
+    on();
+    assert.ok((await browserOpen(s, host())).ws, `${what} on: admitted (the control)`);
+  }
+});

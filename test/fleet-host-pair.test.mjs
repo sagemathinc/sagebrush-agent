@@ -11,8 +11,10 @@ import { test } from "./host-linux-only.mjs";
 import { b64, canonBytes, hostFingerprint, keyFromSeed, newId, refuse, replayChain, seal, unb64 } from "../lib/fleet/index.mjs";
 import { verifyRequest } from "../lib/fleet/request.mjs";
 import { parseChainTarget } from "../lib/fleet/core/chain-service.mjs";
-import { classify, firstBoot, hostPaths } from "../lib/fleet/host/identity.mjs";
-import { PAIRING, PAIR_ROUTE, POLL_MS, RESULT_ROUTE, RESUME_HORIZON_MS, addPairing, fleetFp, normalizeFleetFp, pairCommand, readIntent } from "../lib/fleet/host/pair.mjs";
+import { classify, firstBoot, hostPaths, resetIdentity } from "../lib/fleet/host/identity.mjs";
+import { realIo } from "../lib/fleet/host/store.mjs";
+import * as PAIR from "../lib/fleet/host/pair.mjs";
+import { PAIRING, PAIR_ROUTE, realService, POLL_MS, RESULT_ROUTE, RESUME_HORIZON_MS, addPairing, fleetFp, normalizeFleetFp, pairCommand, readIntent } from "../lib/fleet/host/pair.mjs";
 
 const F = JSON.parse(readFileSync(new URL("./fixtures/fleet-fixtures.json", import.meta.url), "utf8"));
 const enc = (s) => new TextEncoder().encode(s);
@@ -22,12 +24,13 @@ const ENTRIES = F.objects.chain.map(enc);
 const UID = process.getuid?.() ?? -1;
 const machine = () => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
 const T0 = 1_800_000_000_000;
-let FP; // the fixtures' fleet fingerprint, shown form
+// the fixtures' fleet fingerprint, shown form (at load, so any row runs alone under --test-name-pattern)
+const FP = (await import("../lib/fleet/index.mjs")).showFingerprint(await (await import("../lib/fleet/index.mjs")).fleetFingerprint(FLEET, ENTRIES[0]));
 
 /** A fake of the service's pairing contract. `clock.now()`: its wall clock (shared with the host's). */
-function fakeService(clock, { pageSize = 256, fleet = FLEET, entries = ENTRIES } = {}) {
+function fakeService(clock, { pageSize = 256, fleet = FLEET, entries = ENTRIES, chainRate = null } = {}) {
   const byHost = new Map(), nonces = new Set(), log = [];
-  const s = { log, byHost, dropReply: 0, failPair: 0, rateNext: 0 };
+  const s = { log, byHost, dropReply: 0, failPair: 0, rateNext: 0, entries };
   const verify = (header, method, target, body, keyOf) => verifyRequest({ header, method, target, body }, {
     aud: AUD, now: clock.now(), hostKey: keyOf, currentGen: () => 1,
     consumeNonce: (h, n) => (nonces.has(`${h}/${n}`) ? false : (nonces.add(`${h}/${n}`), true)),
@@ -66,13 +69,19 @@ function fakeService(clock, { pageSize = 256, fleet = FLEET, entries = ENTRIES }
     if (r.expired || clock.now() > r.expires) return ok({ state: "expired" });
     return ok({ state: "pending" });
   };
+  const served = []; // (the chain route's rate bucket, as the service's: `chainRate.limit` pages per window, then 429 rate)
   s.chainPage = async (origin, target, header) => {
     log.push("chain");
     const known = [...byHost.values()].find((r) => r.cert);
     try { verify(header, "GET", target, new Uint8Array(0), (h) => { if (!known || h !== known.host) refuse("unknown_host"); return unb64(known.sign_key, 32); }); } catch { return { cls: "status" }; }
+    if (chainRate) {
+      while (served.length && served[0] <= clock.now() - chainRate.windowMs) served.shift();
+      if (served.length >= chainRate.limit) { log.push("rate"); return { status: 429, json: { error: "rate", retry_after_s: chainRate.retryAfterS ?? Math.ceil(chainRate.windowMs / 1000) } }; }
+      served.push(clock.now());
+    }
     const after = parseChainTarget(target);
-    const page = entries.slice(after + 1, after + 1 + pageSize).map((e) => Buffer.from(e).toString("utf8"));
-    return { bytes: canonBytes({ entries: page, head: entries.length - 1 }) };
+    const page = s.entries.slice(after + 1, after + 1 + pageSize).map((e) => Buffer.from(e).toString("utf8"));
+    return { bytes: canonBytes({ entries: page, head: s.entries.length - 1 }) };
   };
   /** The app's approval: a certificate for the pairing's host and keys (or `o`'s), sealed by the native device. */
   s.approve = async (host, o = {}) => {
@@ -117,7 +126,6 @@ function setup(o = {}) {
 const approveSoon = (h) => async () => { const r = [...h.svc.byHost.values()].at(-1); if (r && !r.cert) await h.svc.approve(r.host); };
 
 test("the fixtures' fleet fingerprint, normalized: any case, dashes and spaces; anything else is no fingerprint", async () => {
-  FP = (await import("../lib/fleet/index.mjs")).showFingerprint(await (await import("../lib/fleet/index.mjs")).fleetFingerprint(FLEET, ENTRIES[0]));
   assert.equal(await fleetFp(FLEET, ENTRIES[0]), FP.replace(/-/g, ""));
   assert.equal(normalizeFleetFp(FP.toUpperCase().replace(/-/g, " ")), FP.replace(/-/g, ""));
   for (const bad of ["", "abc", `${FP}a`, FP.replace(/^./, "1"), null, undefined, 7]) assert.equal(normalizeFleetFp(bad), null, String(bad));
@@ -592,4 +600,678 @@ test("d3r5: the chain's budget, as a whole: entries (the service's head included
   const r = await h.run(undefined, { onSleep: approveSoon(h) });
   assert.deepEqual(r.line, { v: 1, refused: "limit" });
   assert.equal(h.svc.log.filter((x) => x === "chain").length, 1);
+});
+
+// ---- d3r6: a second interruption, a pin rolled back, ownership lost inside the writer, a reply saved unchecked, the
+// anchor checked after a write
+
+/** The real pairWrite with a crash before its k-th filesystem effect (a temporary's creation, a rename, a mkdir, an
+ *  unlink, an rmdir): the process gone at that boundary. `effects` counts them (a run that got past them all). */
+async function crashingWrite(k, effects = { n: 0 }) {
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  return async (paths, data, opts) => {
+    effects.n = 0;
+    const step = () => { if (++effects.n === k) throw Object.assign(new Error("crash"), { code: "crash" }); };
+    const io = { ...realIo, open: (q, f, m) => { if (f === "w") step(); return realIo.open(q, f, m); }, rename: (a, b) => { step(); return realIo.rename(a, b); } };
+    const fsx = { ...fs, mkdirSync: (...a) => { step(); return fs.mkdirSync(...a); }, unlinkSync: (...a) => { step(); return fs.unlinkSync(...a); }, rmdirSync: (...a) => { step(); return fs.rmdirSync(...a); } };
+    return real(paths, data, { ...opts, io, fsx });
+  };
+}
+/** The fixtures' chain and one more entry (seq 6, a policy entry by the native device): a chain grown since. */
+async function longerChain() {
+  const st = await replayChain(ENTRIES, { aud: AUD, fleet: FLEET });
+  const body = { fleet: FLEET, aud: AUD, seq: 6, prev: st.head, op: "policy", at_ms: T0, auth_time_ms: T0, policy: { require_native_for_widening: false } };
+  return [...ENTRIES, seal("sb.device-chain.v1", { kind: "device", id: F.ids.device_native, alg: "ed25519", key: N.key }, body, N)];
+}
+const pinOf = (h) => JSON.parse(readFileSync(join(h.p.identity, "pin"), "utf8"));
+
+test("d3r6: a crash at every boundary of the identity's write: never BROKEN, and the next run completes the same attempt", async () => {
+  let paired = false;
+  for (let k = 1; !paired; k++) {
+    const h = setup();
+    const effects = { n: 0 };
+    const r = await h.run(undefined, { onSleep: approveSoon(h), pairWrite: await crashingWrite(k, effects) });
+    if (r.code === 0) { paired = true; assert.ok(k > ENTRIES.length + 2, "every boundary was crossed"); break; }
+    assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, `k=${k}`);
+    const x = h.intent();
+    assert.ok(x?.pairing, `k=${k}: the attempt kept`);
+    assert.ok(["FRESH", "PAIRING", "PAIRED"].includes(await h.state()), `k=${k}: ${await h.state()}`);
+    const again = await h.run([]);
+    assert.deepEqual(again.line, { v: 1, paired: true }, `k=${k}`);
+    assert.equal(await h.state(), "PAIRED", `k=${k}`);
+    assert.equal(h.intentBytes(), null, `k=${k}: the intent removed`);
+    assert.equal(h.svc.only().host, x.host, `k=${k}: the same attempt`);
+  }
+});
+
+test("d3r6: interrupted after the pin (PAIRING), then the retry interrupted at every boundary of its own write (the same chain, or one grown since): the next run resumes the same approved attempt and pairs", async () => {
+  const longer = await longerChain();
+  for (const grown of [false, true]) {
+    let done = false;
+    for (let k2 = 1; !done; k2++) {
+      const h = setup();
+      // the first run: the pin saved, the certificate not
+      const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+      const noCert = async (paths, data, opts) => real(paths, data, { ...opts, io: { ...realIo, rename: (a, b) => { if (b.endsWith("host-cert")) throw new Error("crash"); return realIo.rename(a, b); } } });
+      assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h), pairWrite: noCert })).line, { v: 1, refused: "outcome_unknown" });
+      assert.equal(await h.state(), "PAIRING");
+      const x = h.intent();
+      if (grown) h.svc.entries = longer;
+      const what = `grown=${grown} k2=${k2}`;
+      const r = await h.run([], { pairWrite: await crashingWrite(k2) });
+      if (r.code === 0) { done = true; assert.equal(await h.state(), "PAIRED", what); break; }
+      assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, what);
+      assert.ok(["PAIRING", "PAIRED"].includes(await h.state()), `${what}: ${await h.state()}`);
+      assert.deepEqual(h.intent(), x, `${what}: the same attempt kept`);
+      const again = await h.run([]);
+      assert.deepEqual(again.line, { v: 1, paired: true }, what);
+      assert.equal(await h.state(), "PAIRED", what);
+      assert.equal(pinOf(h).seq, grown ? 6 : 5, what);
+      assert.equal(h.intentBytes(), null, what);
+    }
+  }
+});
+
+test("d3r6: a saved pin never moves back: a retry whose chain ends below it (a valid chain, the certificate still verifying) is chain_fork, the pin kept at its sequence", async () => {
+  const h = setup({ entries: await longerChain() });
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  const noCert = async (paths, data, opts) => real(paths, data, { ...opts, io: { ...realIo, rename: (a, b) => { if (b.endsWith("host-cert")) throw new Error("crash"); return realIo.rename(a, b); } } });
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h), pairWrite: noCert })).line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(await h.state(), "PAIRING");
+  const saved = readFileSync(join(h.p.identity, "pin"));
+  assert.equal(pinOf(h).seq, 6);
+  h.svc.entries = ENTRIES; // (the service's chain now ends at 5)
+  h.writes.length = 0;
+  // the guard in the writer itself too: its own replay against the pin on disk
+  for (const extra of [{}, { classify: async (pp) => ({ ...(await classify(pp, { machineId: machine, brokerUid: UID, rootUid: UID })), state: "FRESH" }) }]) {
+    const r = await h.run([], extra);
+    assert.deepEqual(r.line, { v: 1, refused: "chain_fork" }, JSON.stringify(Object.keys(extra)));
+    assert.deepEqual(readFileSync(join(h.p.identity, "pin")), saved, "the pin byte-identical, at seq 6");
+    assert.equal(await h.state(), "PAIRING");
+    assert.ok(h.intent(), "the attempt kept");
+  }
+  h.svc.entries = await longerChain();
+  assert.deepEqual((await h.run([])).line, { v: 1, paired: true }, "the chain through the pin pairs");
+  assert.equal(pinOf(h).seq, 6);
+});
+
+test("d3r6: the ownership lock lost while the real writer verifies the chain, before its first write: outcome_unknown, the intent kept, no identity file published; the rerun pairs", async () => {
+  const h = setup();
+  let held = true;
+  const lock = async () => ({ release() {}, held: () => held });
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  // (the writer runs to its first await, the chain's replay; the lock is lost there)
+  const r = await h.run(undefined, { lock, onSleep: approveSoon(h), pairWrite: (...a) => { const p = real(...a); held = false; return p; } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(h.writes.length, 1, "the writer was reached");
+  assert.deepEqual(h.identityFiles(), [PAIRING], "nothing published");
+  assert.equal(await h.state(), "FRESH");
+  assert.ok(h.intent()?.pairing, "the attempt kept");
+  assert.deepEqual((await h.run([])).line, { v: 1, paired: true });
+});
+
+test("d3r6: a 200 create reply with another well-formed pairing id and an invalid state saves nothing: outcome_unknown, the pairing id unset; the valid retry polls and completes", async () => {
+  const h = setup();
+  const pair = h.svc.pair;
+  let n = 0;
+  h.svc.pair = async (...a) => { const r = await pair(...a); return ++n === 1 ? { status: 200, json: { pairing: newId(), state: "bogus" } } : r; };
+  const r = await h.run();
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  const x = h.intent();
+  assert.ok(x, "the attempt kept");
+  assert.equal(Object.hasOwn(x, "pairing"), false, "no pairing id saved");
+  await h.svc.approve(x.host);
+  h.svc.log.length = 0;
+  assert.deepEqual((await h.run([])).line, { v: 1, paired: true });
+  assert.deepEqual(h.svc.log.slice(0, 2), ["pair", "result"], "re-POSTed, then polled");
+  // every other malformed shape with a well-formed id: nothing saved either
+  for (const json of [{ pairing: newId(), state: "approved", extra: 1 }, { pairing: newId(), code: "short", expires_at_ms: 1 }, { pairing: newId(), code: "abcdefgh", expires_at_ms: "1" }, { pairing: newId() }]) {
+    const g = setup();
+    g.svc.pair = async () => ({ status: 200, json });
+    assert.deepEqual((await g.run()).line, { v: 1, refused: "outcome_unknown" }, JSON.stringify(json));
+    assert.equal(Object.hasOwn(g.intent(), "pairing"), false, JSON.stringify(json));
+  }
+});
+
+test("d3r6: the arguments are checked before any filesystem effect: a missing or malformed fleet fingerprint on a fresh host is bad_form, nothing sent, no identity directory made (a malformed --fleet takes no lock); nor with the lock lost before the first intent", async () => {
+  const cases = [[["--fleet", "abc", "--service", AUD], null], [["--service", AUD], null], [["--service", AUD], "not-a-fingerprint"]];
+  for (const [argv, answer] of cases) {
+    const h = setup({ answer });
+    assert.equal(existsSync(h.p.identity), false, "(a fresh host: no identity directory)");
+    let locks = 0;
+    const r = await h.run(argv, { lock: async () => { locks++; return { release() {}, held: () => true }; } });
+    assert.deepEqual(r.line, { v: 1, refused: "bad_form" }, JSON.stringify([argv, answer]));
+    assert.deepEqual(h.svc.log, [], "nothing sent");
+    assert.equal(existsSync(h.p.identity), false, "no identity directory");
+    if (argv[0] === "--fleet") assert.equal(locks, 0, "no lock taken");
+  }
+  const h = setup();
+  const r = await h.run(undefined, { lock: async () => ({ release() {}, held: () => false }) });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(existsSync(h.p.identity), false, "no identity directory without the lock");
+});
+
+// ---- d3r7: the intent durable (with its directory entries) before any request; directories made whole; the chain read
+// through a rate limit; a head that goes back; a code's expiry checked; a prompted anchor asked before the lock
+
+/** io and fsx that log each fsync by its path, each directory's creation and each link, into `ev`. */
+function syncLog(ev, { failFsync = () => false } = {}) {
+  const paths = new Map();
+  const io = {
+    ...realIo,
+    open: (q, f, m) => { const fd = realIo.open(q, f, m); paths.set(fd, String(q)); return fd; },
+    fsync: (fd) => { const q = paths.get(fd); if (q !== undefined && failFsync(q)) throw Object.assign(new Error("fsync"), { code: "EIO" }); realIo.fsync(fd); if (q !== undefined) ev.push(`fsync ${q}`); },
+    rename: (a, b) => { realIo.rename(a, b); ev.push(`made ${b}`); },
+  };
+  const fsx = {
+    ...fs,
+    openSync: (q, ...r) => { const fd = fs.openSync(q, ...r); paths.set(fd, String(q)); return fd; },
+    mkdirSync: (q, ...r) => { const had = existsSync(q); const out = fs.mkdirSync(q, ...r); if (!had) ev.push(`made ${q}`); return out; },
+    linkSync: (a, b) => { fs.linkSync(a, b); ev.push(`made ${b}`); },
+  };
+  return { io, fsx };
+}
+/** Before the first POST in `ev`: was `dir` fsynced after the last entry made in it? */
+const durableBefore = (ev, dir) => {
+  const post = ev.indexOf("POST");
+  assert.ok(post >= 0, "a POST was sent");
+  const made = ev.slice(0, post).map((e, i) => (e.startsWith("made ") && e.slice(5).startsWith(`${dir}/`) && !e.slice(5 + dir.length + 1).includes("/") ? i : -1)).filter((i) => i >= 0);
+  const synced = ev.slice(0, post).map((e, i) => (e === `fsync ${dir}` ? i : -1)).filter((i) => i >= 0);
+  return synced.length > 0 && (made.length === 0 || synced.at(-1) > made.at(-1));
+};
+
+test("d3r7: the first POST only once the intent and every directory entry reaching it are durable: the identity directory and, for a new one, its parent; a retry after the intent's directory fsync failed syncs again before any request", async () => {
+  // a new identity directory
+  const h = setup();
+  const ev = [];
+  const pair = h.svc.pair;
+  h.svc.pair = async (...a) => { ev.push("POST"); return pair(...a); };
+  const { root } = h;
+  const parent = join(root, "var/lib/sagebrush");
+  assert.equal((await h.run(undefined, { ...syncLog(ev), onSleep: approveSoon(h) })).code, 0);
+  assert.ok(durableBefore(ev, h.p.identity), "the intent's directory fsynced after the intent, before the POST");
+  assert.ok(durableBefore(ev, parent), "the parent fsynced after the identity directory's entry, before the POST");
+});
+
+test("d3r7: the intent published, then its directory's fsync failed: nothing sent; the retry fsyncs the directory and its parent before any request", async () => {
+  const g = setup();
+  const ev2 = [];
+  const pair2 = g.svc.pair;
+  g.svc.pair = async (...a) => { ev2.push("POST"); return pair2(...a); };
+  let once = true;
+  const failing = syncLog([], { failFsync: (q) => { if (q === g.p.identity && once && existsSync(join(g.p.identity, PAIRING))) { once = false; return true; } return false; } });
+  const r = await g.run(undefined, failing);
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(ev2.length, 0, "nothing sent");
+  assert.ok(g.intent(), "the intent published");
+  assert.equal((await g.run([], { ...syncLog(ev2), onSleep: approveSoon(g) })).code, 0);
+  assert.ok(durableBefore(ev2, g.p.identity), "the retry fsynced the intent's directory before its POST");
+  assert.ok(durableBefore(ev2, join(g.root, "var/lib/sagebrush")), "and its parent");
+});
+
+test("d3r7: under umask 0200, a crash right after any directory's mkdir (before its mode is set): the next run, under the usual umask, pairs", async () => {
+  let done = false;
+  for (let k = 1; !done; k++) {
+    const h = setup();
+    let n = 0;
+    const fsx = { ...fs, mkdirSync: (...a) => { const out = fs.mkdirSync(...a); if (++n === k) throw Object.assign(new Error("crash"), { code: "crash" }); return out; } };
+    const old = process.umask(0o200);
+    let r;
+    try { r = await h.run(undefined, { fsx, onSleep: approveSoon(h) }); } finally { process.umask(old); }
+    if (r.code === 0) { done = true; assert.ok(k > 2, "the identity and chain directories were both made"); break; }
+    assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, `k=${k}`);
+    const again = await h.run(undefined, { onSleep: approveSoon(h) });
+    assert.deepEqual(again.line, { v: 1, paired: true }, `k=${k}`);
+    assert.equal(await h.state(), "PAIRED", `k=${k}`);
+    for (const d of [h.p.identity, join(h.p.identity, "chain")]) assert.equal(fs.statSync(d).mode & 0o777, 0o700, `k=${k}: ${d}`);
+  }
+});
+
+test("d3r7: the chain read through the service's rate limit: a 429 rate waits its retry_after_s and reads the same page again, and pairs; a transport failure is retried too; a wait past the read's deadline, or a signal in it, refuses with nothing written", async () => {
+  const h = setup({ pageSize: 1, chainRate: { limit: 2, windowMs: 60_000 } });
+  let timeouts = 1;
+  const page = h.svc.chainPage;
+  h.svc.chainPage = async (...a) => (h.svc.log.filter((x) => x === "chain").length === 4 && timeouts-- > 0 ? (h.svc.log.push("chain"), { cls: "timeout" }) : page(...a));
+  const r = await h.run(undefined, { onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, paired: true });
+  assert.ok(h.svc.log.filter((x) => x === "rate").length >= 2, "rate-limited more than once");
+  assert.equal(await h.state(), "PAIRED");
+  // a retry_after past the deadline
+  const g = setup({ pageSize: 1, chainRate: { limit: 2, windowMs: 60_000, retryAfterS: (PAIR.CHAIN_DEADLINE_MS ?? 30 * 60_000) / 1000 } });
+  assert.deepEqual((await g.run(undefined, { onSleep: approveSoon(g) })).line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(g.writes.length, 0);
+  // a signal while waiting
+  const s = setup({ pageSize: 1, chainRate: { limit: 2, windowMs: 60_000 } });
+  const ac = new AbortController();
+  const r3 = await s.run(undefined, { signal: ac.signal, onSleep: async () => { await approveSoon(s)(); if (s.svc.log.includes("rate")) ac.abort(); } });
+  assert.deepEqual(r3.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(s.writes.length, 0);
+  assert.ok(s.intent(), "the attempt kept");
+  // the real transport surfaces the refusal's status and body (retry_after_s)
+  const svc = realService({ fetch: async () => new Response(JSON.stringify({ error: "rate", retry_after_s: 60 }), { status: 429 }) });
+  assert.deepEqual(await svc.chainPage("https://x.invalid", "/api/fleet/v1/host/chain", "sig"), { status: 429, json: { error: "rate", retry_after_s: 60 } });
+});
+
+test("d3r7: a paged chain read whose advertised head goes back (6, then 5, 5) is refused: no pin, no certificate", async () => {
+  const h = setup({ pageSize: 2 });
+  const heads = [6, 5, 5];
+  const page = h.svc.chainPage;
+  h.svc.chainPage = async (...a) => {
+    const r = await page(...a);
+    const v = JSON.parse(Buffer.from(r.bytes).toString("utf8"));
+    return { bytes: canonBytes({ ...v, head: heads.shift() ?? v.head }) };
+  };
+  const r = await h.run(undefined, { onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(h.writes.length, 0, "the writer never reached");
+  assert.equal(existsSync(join(h.p.identity, "pin")), false);
+  assert.equal(existsSync(join(h.p.identity, "host-cert")), false);
+  assert.ok(h.intent(), "the attempt kept");
+});
+
+test("d3r7: a create reply whose code expiry isn't a sane time (-1, 0, a fraction, years away, days past) is malformed: outcome_unknown, nothing saved; the valid retry completes", async () => {
+  for (const e of [-1, 0, 1.5, T0 + 10 * 365 * 86_400_000, T0 - 2 * 86_400_000, Number.MAX_SAFE_INTEGER + 2]) {
+    const h = setup();
+    const pair = h.svc.pair;
+    let n = 0;
+    // (no interruption: the reply's own validation must refuse it; a weakened check would save the stray id and poll it)
+    h.svc.pair = async (...a) => { const r = await pair(...a); if (++n > 1) return r; return { status: 200, json: { pairing: newId(), code: "abcdefgh", expires_at_ms: e } }; };
+    const r = await h.run(undefined);
+    assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, String(e));
+    assert.equal(Object.hasOwn(h.intent(), "pairing"), false, `${e}: no pairing id saved`);
+    await h.svc.approve(h.intent().host);
+    h.svc.log.length = 0;
+    assert.deepEqual((await h.run([])).line, { v: 1, paired: true }, String(e));
+    assert.deepEqual(h.svc.log.slice(0, 2), ["pair", "result"], `${e}: re-POSTed, then polled`);
+  }
+});
+
+test("d3r7: with the production lock, a fresh host without a lock file, no --fleet and no fingerprint typed: bad_form, nothing sent, nothing written (no lock file either); a fingerprint typed pairs under that lock", async () => {
+  const tree = (d) => fs.readdirSync(d, { recursive: true }).sort();
+  for (const answer of [null, "not-a-fingerprint"]) {
+    const h = setup({ answer });
+    assert.equal(existsSync(h.p.lock), false, "(no lock file yet)");
+    const before = tree(h.root);
+    const r = await h.run(["--service", AUD], { lock: undefined });
+    assert.deepEqual(r.line, { v: 1, refused: "bad_form" }, String(answer));
+    assert.deepEqual(h.svc.log, []);
+    assert.deepEqual(tree(h.root), before, "no file made");
+  }
+  const h = setup({ answer: FP });
+  const r = await h.run(["--service", AUD], { lock: undefined, onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, paired: true });
+  assert.ok(existsSync(h.p.lock), "(the production lock was taken)");
+});
+
+// ---- d3r8: a PAIRED reconcile only for the attempt named; every request through one gate (the lock, the signal);
+// the chain's deadline after each page; the reset removes the intent; only registered reasons out
+
+test("d3r8: the identity committed, the intent left: a rerun with a different --fleet (or service) is not_granted, the intent kept, nothing sent; an intent whose anchor isn't the pinned fleet's is not_granted too; the right one reports paired", async () => {
+  const h = setup();
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  await h.run(undefined, { onSleep: approveSoon(h), pairWrite: async (...a) => { await real(...a); throw new Error("crash"); } });
+  assert.equal(await h.state(), "PAIRED");
+  const bytes = h.intentBytes();
+  const x = h.intent();
+  h.svc.log.length = 0;
+  for (const argv of [["--fleet", "aaaa-aaaa-aaaa-aaaa-aaaa"], ["--fleet", FP, "--service", "https://sagebrush.space"]]) {
+    assert.deepEqual((await h.run(argv)).line, { v: 1, refused: "not_granted" }, JSON.stringify(argv));
+    assert.deepEqual(h.intentBytes(), bytes, "the intent kept");
+  }
+  // an intent naming the certificate's host but another anchor than the pinned fleet's genesis
+  writeFileSync(join(h.p.identity, PAIRING), JSON.stringify({ ...x, fleet_fp: "a".repeat(20) }) + "\n", { mode: 0o600 });
+  assert.deepEqual((await h.run([])).line, { v: 1, refused: "not_granted" });
+  assert.ok(h.intentBytes(), "kept");
+  writeFileSync(join(h.p.identity, PAIRING), bytes, { mode: 0o600 });
+  assert.deepEqual(h.svc.log, [], "nothing sent");
+  assert.deepEqual((await h.run(["--fleet", FP])).line, { v: 1, paired: true });
+  assert.equal(h.intentBytes(), null);
+});
+
+test("d3r8: no request by a run that lost the lock: lost in the directory sync before the first POST, in a poll's wait, or during a chain page: outcome_unknown, the intent kept, no request after the loss", async () => {
+  // in the parent's sync, right before the first POST
+  const h = setup();
+  let held = true;
+  const lock = async () => ({ release() {}, held: () => held });
+  const parent = join(h.root, "var/lib/sagebrush");
+  const fsx = { ...fs, openSync: (q, ...r) => { if (String(q) === parent && existsSync(join(h.p.identity, PAIRING))) held = false; return fs.openSync(q, ...r); } };
+  assert.deepEqual((await h.run(undefined, { lock, fsx })).line, { v: 1, refused: "outcome_unknown" });
+  assert.deepEqual(h.svc.log, [], "no POST");
+  assert.ok(h.intent(), "the intent kept");
+  // in a poll's wait: no further poll
+  const g = setup();
+  let held2 = true;
+  const r2 = await g.run(undefined, { lock: async () => ({ release() {}, held: () => held2 }), onSleep: () => { held2 = false; } });
+  assert.deepEqual(r2.line, { v: 1, refused: "outcome_unknown" });
+  assert.deepEqual(g.svc.log, ["pair", "result"], "no poll after the loss");
+  // during a chain page: its reply not used, no further page
+  const c = setup({ pageSize: 1 });
+  let held3 = true;
+  const page = c.svc.chainPage;
+  c.svc.chainPage = async (...a) => { const r = await page(...a); held3 = false; return r; };
+  const r3 = await c.run(undefined, { lock: async () => ({ release() {}, held: () => held3 }), onSleep: approveSoon(c) });
+  assert.deepEqual(r3.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(c.svc.log.filter((x) => x === "chain").length, 1, "one page, no more");
+  assert.equal(c.writes.length, 0);
+});
+
+test("d3r8: the chain's deadline after each page: a valid final page arriving 1,800,001 ms after the read began (after rate waits) is never committed; at exactly the deadline it is", async () => {
+  const deadline = PAIR.CHAIN_DEADLINE_MS ?? 30 * 60_000;
+  for (const [dt, want] of [[deadline + 1, { v: 1, refused: "outcome_unknown" }], [deadline, { v: 1, paired: true }]]) {
+    const h = setup({ pageSize: 1, chainRate: { limit: 2, windowMs: 60_000 } });
+    const page = h.svc.chainPage;
+    let first = null;
+    h.svc.chainPage = async (o, target, hd) => {
+      if (first === null) first = h.clock.now();
+      const r = await page(o, target, hd);
+      if (r.bytes && target.endsWith(`after=${ENTRIES.length - 2}`)) h.clock.t = first + dt; // (the final page, slow to arrive)
+      return r;
+    };
+    const r = await h.run(undefined, { onSleep: approveSoon(h) });
+    assert.deepEqual(r.line, want, `dt=${dt}`);
+    assert.ok(h.svc.log.includes("rate"), "after rate waits");
+    if (want.refused) {
+      assert.equal(h.writes.length, 0);
+      assert.equal(existsSync(join(h.p.identity, "pin")), false);
+      assert.equal(existsSync(join(h.p.identity, "host-cert")), false);
+    }
+  }
+});
+
+test("d3r8: reset-identity removes a malformed intent (durably, under its lock); a pair before it refuses bad_form and says to run reset-identity; after it and a first boot, a new attempt pairs", async () => {
+  const h = setup();
+  mkdirSync(h.p.identity, { recursive: true, mode: 0o700 });
+  fs.chmodSync(h.p.identity, 0o700);
+  writeFileSync(join(h.p.identity, PAIRING), "{\"v\":1,", { mode: 0o600 });
+  const r = await h.run();
+  assert.deepEqual(r.line, { v: 1, refused: "bad_form" });
+  assert.deepEqual(h.svc.log, []);
+  const said = h.out.join("");
+  const sys = { stopAll: async () => ({ proven: true }), stopBroker: async () => ({ proven: true }) }; // (no real stop)
+  assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
+  assert.equal(h.intentBytes(), null, "the intent removed by the reset");
+  firstBoot(h.p, { machineId: machine, brokerUid: UID });
+  const again = await h.run(undefined, { onSleep: approveSoon(h) });
+  assert.deepEqual(again.line, { v: 1, paired: true });
+  assert.match(said, /reset-identity/, "the way out, in words");
+});
+
+test("d3r8: only registered reasons reach the line: a create or a poll refused with an unregistered reason is outcome_unknown; a registered one passes as itself", async () => {
+  const h = setup();
+  h.svc.pair = async () => ({ status: 400, json: { error: "unregistered_reason" } });
+  assert.deepEqual((await h.run()).line, { v: 1, refused: "outcome_unknown" });
+  const g = setup();
+  g.svc.result = async () => ({ status: 400, json: { error: "unregistered_reason" } });
+  assert.deepEqual((await g.run()).line, { v: 1, refused: "outcome_unknown" });
+  const k = setup();
+  k.svc.pair = async () => ({ status: 409, json: { error: "stale_generation" } });
+  assert.deepEqual((await k.run()).line, { v: 1, refused: "stale_generation" });
+});
+
+test("d3r8: the poll is bounded by the attempt's resume horizon, whatever the service answers: a service pending forever ends the run (outcome_unknown, no request past the horizon); the rerun reports pairing_expired", async () => {
+  const h = setup();
+  const ac = new AbortController(); // (a backstop: an unbounded poll fails the row instead of hanging it)
+  h.svc.result = async () => { h.svc.log.push("result"); if (h.svc.log.length > 20) ac.abort(); return { status: 200, json: { state: "pending" } }; };
+  const r = await h.run(undefined, { signal: ac.signal, onSleep: () => { h.clock.t += 24 * 60 * 60 * 1000; } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.ok(h.svc.log.filter((x) => x === "result").length <= 8, "no poll past the horizon");
+  assert.ok(h.intent(), "the attempt kept");
+  assert.deepEqual((await h.run([])).line, { v: 1, refused: "pairing_expired" });
+});
+
+// ---- d3r9: the Codex hold at 1c39f27 (findings 2, 3 and 5; 1 and 4 are backlog, see the PR's classification table)
+
+test("d3r9: a poll answered 503 with a not_found body is a fault, not the registered 404: outcome_unknown, the attempt kept; the rerun polls the same pairing and pairs", async () => {
+  const h = setup();
+  const result = h.svc.result;
+  let once = true;
+  h.svc.result = async (...a) => { if (once) { once = false; return { status: 503, json: { error: "not_found" } }; } return result(...a); };
+  assert.deepEqual((await h.run()).line, { v: 1, refused: "outcome_unknown" });
+  const kept = h.intent();
+  assert.ok(kept?.pairing, "the attempt and its pairing kept");
+  const r = await h.run(undefined, { onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, paired: true });
+  assert.equal(h.svc.byHost.size, 1, "one attempt at the service, not two (the rerun resumed the same pairing)");
+});
+
+test("d3r9: a lock file a crash left 0400 (between its create and its fchmod, under a narrow umask) is finished by the next run, which pairs; a wider or foreign one still refuses", async () => {
+  const h = setup();
+  fs.writeFileSync(h.p.lock, "", { mode: 0o400 });
+  fs.chmodSync(h.p.lock, 0o400);
+  const r = await h.run(undefined, { lock: undefined, onSleep: approveSoon(h) });
+  assert.deepEqual(r.line, { v: 1, paired: true });
+  assert.equal(fs.statSync(h.p.lock).mode & 0o777, 0o600);
+  const g = setup();
+  fs.writeFileSync(g.p.lock, "", { mode: 0o644 });
+  fs.chmodSync(g.p.lock, 0o644);
+  assert.deepEqual((await g.run(undefined, { lock: undefined })).line, { v: 1, refused: "bad_form" });
+});
+
+test("d3r9: a chain retry that wakes past the read's deadline sends nothing more: outcome_unknown, one chain request, no identity written", async () => {
+  const h = setup();
+  let pages = 0, chain = false;
+  h.svc.chainPage = async () => { chain = true; pages += 1; return { status: 429, json: { error: "rate", retry_after_s: 1799 } }; };
+  const r = await h.run(undefined, { onSleep: async () => { if (chain) h.clock.t += 1001; else await approveSoon(h)(); } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(pages, 1, "no request after the deadline");
+  assert.equal(await h.state(), "FRESH");
+});
+
+// ---- d3r10: the Codex hold at 1704188 (findings 1, 2 and 5 fixed, 6 a test fix; 3 and 4 are backlog, #3420)
+
+test("d3r10: an empty directory where the intent belongs doesn't strand reset-identity: NO_KEYS, the marker cleared, and a new attempt pairs after first boot", async () => {
+  const h = setup();
+  mkdirSync(h.p.identity, { recursive: true, mode: 0o700 });
+  fs.chmodSync(h.p.identity, 0o700);
+  mkdirSync(join(h.p.identity, PAIRING));
+  const sys = { stopAll: async () => ({ proven: true }), stopBroker: async () => ({ proven: true }) }; // (no real stop)
+  assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
+  assert.equal(existsSync(join(h.p.identity, PAIRING)), false);
+  firstBoot(h.p, { machineId: machine, brokerUid: UID });
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, paired: true });
+});
+
+test("d3r10: a poll answered 503, with a rate body or a plain one, is a fault, not the registered 429: outcome_unknown after one poll, the attempt kept", async () => {
+  for (const json of [{ error: "rate" }, null]) {
+    const h = setup();
+    const result = h.svc.result;
+    let polls = 0;
+    h.svc.result = async (...a) => { polls += 1; if (polls === 1) return { status: 503, json }; return result(...a); };
+    const r = await h.run(undefined, { onSleep: approveSoon(h) });
+    assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" }, JSON.stringify(json));
+    assert.equal(polls, 1);
+    assert.ok(h.intent(), "the attempt kept");
+  }
+});
+
+test("d3r10: the wait between polls leaves no abort listener behind (the command's default sleep)", async () => {
+  const { abortableSleep } = await import("../lib/fleet/host/pair.mjs");
+  const { getEventListeners } = await import("node:events");
+  const ac = new AbortController();
+  const sleep = abortableSleep(ac.signal);
+  for (let i = 0; i < 11; i++) await sleep(1);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 0);
+  const waiting = sleep(60_000);
+  assert.equal(getEventListeners(ac.signal, "abort").length, 1, "(one while waiting)");
+  ac.abort();
+  await waiting; // (the abort ends the wait at once)
+});
+
+// ---- d3r11: the Codex hold at 62a9676
+
+test("d3r11: the production transport gives a non-200 answer as its status whatever its body (an empty or plain-text 503 is a fault, so the poll stops: no retry); only a 200 that isn't JSON is a bad reply", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const answer = (status, text) => async () => new Response(text, { status });
+  assert.deepEqual(await boundedPost(answer(503, "Service Unavailable"), "https://x.invalid/a", "{}", {}), { status: 503, json: null });
+  assert.deepEqual(await boundedPost(answer(503, ""), "https://x.invalid/a", "{}", {}), { status: 503, json: null });
+  assert.deepEqual(await boundedPost(answer(429, '{"error":"rate"}'), "https://x.invalid/a", "{}", {}), { status: 429, json: { error: "rate" } });
+  assert.deepEqual(await boundedPost(answer(200, "not json"), "https://x.invalid/a", "{}", {}), { cls: "bad_reply" });
+  // (and the poll, given that answer, stops after one poll with the attempt kept)
+  const h = setup();
+  const result = h.svc.result;
+  let polls = 0;
+  h.svc.result = async (...a) => { polls += 1; return polls === 1 ? { status: 503, json: null } : result(...a); };
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(polls, 1);
+  assert.ok(h.intent());
+});
+
+test("d3r11: reset-identity removes a durable write's leftover temporary of the intent (.pairing.json.<pid>.tmp), which first boot doesn't bring back", async () => {
+  const h = setup();
+  mkdirSync(h.p.identity, { recursive: true, mode: 0o700 });
+  fs.chmodSync(h.p.identity, 0o700);
+  writeFileSync(join(h.p.identity, PAIRING), "{}", { mode: 0o600 });
+  writeFileSync(join(h.p.identity, `.${PAIRING}.4242.tmp`), "{}", { mode: 0o600 });
+  const sys = { stopAll: async () => ({ proven: true }), stopBroker: async () => ({ proven: true }) }; // (no real stop)
+  assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
+  firstBoot(h.p, { machineId: machine, brokerUid: UID });
+  assert.deepEqual(fs.readdirSync(h.p.identity).filter((n) => n.includes(PAIRING)), []);
+});
+
+// ---- d3r12: the Codex hold at ac21db9
+
+test("d3r12: a 503 is its status even with no body, or a body that errors mid-stream: the poll stops after one", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const broken = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); c.error(new Error("reset")); } });
+  assert.deepEqual(await boundedPost(async () => new Response(null, { status: 503 }), "https://x.invalid/a", "{}", {}), { status: 503, json: null });
+  assert.deepEqual(await boundedPost(async () => new Response(broken, { status: 503 }), "https://x.invalid/a", "{}", {}), { status: 503, json: null });
+});
+
+test("d3r12: a non-empty directory where the intent belongs doesn't strand reset-identity either", async () => {
+  const h = setup();
+  mkdirSync(join(h.p.identity, PAIRING), { recursive: true });
+  writeFileSync(join(h.p.identity, PAIRING, "x"), "");
+  fs.chmodSync(h.p.identity, 0o700);
+  const sys = { stopAll: async () => ({ proven: true }), stopBroker: async () => ({ proven: true }) }; // (no real stop)
+  assert.deepEqual(await resetIdentity(h.p, sys, { rootUid: UID }), { state: "NO_KEYS" });
+  assert.equal(existsSync(join(h.p.identity, PAIRING)), false);
+});
+
+// ---- d3r13: the Codex hold at 959575a
+
+test("d3r13: a 503 whose body stalls past the deadline is that 503, not a timeout (the poll stops after one)", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const stalled = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("{")); } }); // (never closes)
+  assert.deepEqual(await boundedPost(async () => new Response(stalled, { status: 503 }), "https://x.invalid/a", "{}", {}, { ms: 200 }), { status: 503, json: null });
+  // (and a request with no answer at all is still a timeout)
+  assert.deepEqual(await boundedPost(() => new Promise(() => {}), "https://x.invalid/a", "{}", {}, { ms: 100 }), { cls: "timeout" });
+});
+
+test("d3r13: a saved intent whose fleet fingerprint isn't a string (an array holding one) is malformed: bad_form, no request, the intent unchanged", async () => {
+  const h = setup();
+  const ac = new AbortController(); // (the first run stops before its request: only the intent is written)
+  h.svc.pair = async () => { ac.abort(); return { status: 503, json: null }; };
+  await h.run(undefined, { signal: ac.signal });
+  const x = JSON.parse(h.intentBytes());
+  x.fleet_fp = [x.fleet_fp];
+  writeFileSync(join(h.p.identity, PAIRING), JSON.stringify(x), { mode: 0o600 });
+  const before = h.intentBytes();
+  h.svc.log.length = 0;
+  assert.deepEqual((await h.run([])).line, { v: 1, refused: "bad_form" });
+  assert.deepEqual(h.svc.log, []);
+  assert.deepEqual(h.intentBytes(), before);
+});
+
+// ---- d3r14: the Codex hold at 99d8214
+
+test("d3r14: an answer first seen at or past the request's deadline is a timeout, whatever its status (a late 404 never drops the attempt)", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const late = () => new Promise((r) => { const t0 = performance.now(); while (performance.now() - t0 < 60) { /* (block past the deadline, so the timer can't run first) */ } r(new Response('{"error":"not_found"}', { status: 404 })); });
+  assert.deepEqual(await boundedPost(late, "https://x.invalid/a", "{}", {}, { ms: 50 }), { cls: "timeout" });
+});
+
+test("d3r14: a poll answered 200 with a body that isn't JSON, or is over its cap, is a fault: outcome_unknown after one poll, the attempt kept", async () => {
+  for (const cls of ["bad_reply", "oversize"]) {
+    const h = setup();
+    const result = h.svc.result;
+    let polls = 0;
+    h.svc.result = async (...a) => { polls += 1; return polls === 1 ? { cls } : result(...a); };
+    assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" }, cls);
+    assert.equal(polls, 1, cls);
+    assert.ok(h.intent(), cls);
+  }
+});
+
+// ---- d3r15: SEC B and TESTS at 0da7cac
+
+test("d3r15: a 200 with no body is a bad reply, not a network failure (the poll stops: outcome_unknown, the attempt kept)", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  assert.deepEqual(await boundedPost(async () => new Response(null, { status: 200 }), "https://x.invalid/a", "{}", {}), { cls: "bad_reply" });
+});
+
+test("d3r15: a 404 whose headers arrive in time but whose body completes past the deadline is the status alone (no reason): the poll keeps the attempt", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  // (the body completes past the deadline before the deadline's timer can run: the clock must decide, not the timer's turn)
+  const slow = new ReadableStream({ pull(c) { const t0 = performance.now(); while (performance.now() - t0 < 80) { /* (block) */ } c.enqueue(new TextEncoder().encode('{"error":"not_found"}')); c.close(); } }, { highWaterMark: 0 }); // (pulled only when read: after the headers)
+  const r = await boundedPost(async () => new Response(slow, { status: 404 }), "https://x.invalid/a", "{}", {}, { ms: 50 });
+  assert.deepEqual(r, { status: 404, json: null });
+  const h = setup();
+  const result = h.svc.result;
+  let polls = 0;
+  h.svc.result = async (...a) => { polls += 1; return polls === 1 ? r : result(...a); };
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(polls, 1);
+  assert.ok(h.intent(), "the attempt kept");
+});
+
+test("d3r15: the poll's retry rule, pinned: a network failure polls again (and pairs); a redirect is a fault (outcome_unknown after one poll, the attempt kept)", async () => {
+  for (const [cls, expect, polls] of [["network", { v: 1, paired: true }, 2], ["redirect", { v: 1, refused: "outcome_unknown" }, 1]]) {
+    const h = setup();
+    const result = h.svc.result;
+    let n = 0;
+    h.svc.result = async (...a) => { n += 1; return n === 1 ? { cls } : result(...a); };
+    assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, expect, cls);
+    assert.equal(n, polls, cls);
+  }
+});
+
+// ---- d3r16: Codex at acc1a6c
+
+test("d3r16: a redirect through Node's real fetch is a redirect, not a network failure: the poll stops after one (outcome_unknown, the attempt kept)", async () => {
+  const { boundedPost } = await import("../lib/fleet/host/pair.mjs");
+  const { createServer } = await import("node:http");
+  const srv = createServer((req, res) => { req.resume(); res.writeHead(302, { location: "http://127.0.0.1:1/elsewhere" }); res.end(); });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const url = `http://127.0.0.1:${srv.address().port}/a`;
+    assert.deepEqual(await boundedPost(globalThis.fetch, url, "{}", {}), { cls: "redirect" });
+    const h = setup();
+    const result = h.svc.result;
+    let polls = 0;
+    h.svc.result = async (...a) => { polls += 1; return polls === 1 ? boundedPost(globalThis.fetch, url, "{}", {}) : result(...a); };
+    assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" });
+    assert.equal(polls, 1);
+    assert.ok(h.intent(), "the attempt kept");
+  } finally { srv.close(); }
+});
+
+test("d3r16: a refusal passes as itself only under its registered status: a 400 pairing_expired (host-local) or a 400 not_found (registered 404) is outcome_unknown, the attempt kept", async () => {
+  for (const error of ["pairing_expired", "not_found"]) {
+    const h = setup();
+    let polls = 0;
+    h.svc.result = async () => { polls += 1; return { status: 400, json: { error } }; };
+    assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "outcome_unknown" }, error);
+    assert.equal(polls, 1, error);
+    assert.ok(h.intent(), `${error}: the attempt kept`);
+  }
+  const k = setup();
+  k.svc.pair = async () => ({ status: 400, json: { error: "not_found" } });
+  assert.deepEqual((await k.run()).line, { v: 1, refused: "outcome_unknown" }, "the create too");
+});
+
+// ---- d3r17: Codex at 6bd349d
+
+test("d3r17: the poll waits out a rate refusal's retry_after_s (as the chain read does), at least POLL_MS and at most POLL_WAIT_MAX_MS", async () => {
+  const { POLL_WAIT_MAX_MS } = await import("../lib/fleet/host/pair.mjs");
+  for (const [after, expect] of [[60, 60_000], [0, POLL_MS], [3600, POLL_WAIT_MAX_MS], [undefined, POLL_MS]]) {
+    const h = setup();
+    const result = h.svc.result;
+    let n = 0;
+    h.svc.result = async (...a) => { n += 1; return n === 1 ? { status: 429, json: after === undefined ? { error: "rate" } : { error: "rate", retry_after_s: after } } : result(...a); };
+    const waits = [];
+    const onSleep = approveSoon(h);
+    const r = await h.run(undefined, { sleep: async (ms) => { waits.push(ms); h.clock.t += ms; await onSleep(); } });
+    assert.deepEqual(r.line, { v: 1, paired: true }, String(after));
+    assert.equal(waits[0], expect, `retry_after_s ${after}`);
+  }
 });

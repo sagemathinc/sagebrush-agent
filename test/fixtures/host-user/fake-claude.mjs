@@ -2,7 +2,8 @@
 // A stand-in for `claude -p --input-format stream-json --output-format stream-json`, for the user-mode host's rows and
 // its container check: it prints system/init with a session id (the one --resume names, else a new one), then for each
 // user line an assistant line "echo: <the frame's body>" and a result, and exits when its input ends. FAKE_CLAUDE_MODE:
-// "hang" (never answers; an interrupt control request is ignored), "exit" (exits at once, before any output).
+// "hang" (never answers; an interrupt control request is ignored), "exit" (exits at once, before any output), "linger"
+// (answers, then stays alive after its input ends, ignoring TERM: a CLI still running after its result).
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
@@ -23,4 +24,4 @@ createInterface({ input: process.stdin }).on("line", (l) => {
   const text = body ? JSON.parse(body) : "";
   say({ type: "assistant", session_id: session, message: { role: "assistant", content: [{ type: "text", text: `echo: ${text} (session ${session}, resumed ${i > 0})` }] } });
   say({ type: "result", subtype: "success", session_id: session });
-}).on("close", () => process.exit(0));
+}).on("close", () => { if (mode === "linger") { process.on("SIGTERM", () => {}); setInterval(() => {}, 1 << 30); } else process.exit(0); });

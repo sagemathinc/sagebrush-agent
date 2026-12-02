@@ -1337,3 +1337,16 @@ test("--no-tty after a crash between the identity's commit and the intent's remo
   assert.deepEqual(h.svc.log, [], "nothing sent");
   assert.deepEqual((await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, paired: true }, "naming the attempt's service: paired, as before");
 });
+
+test("--no-tty with no --service and a PENDING attempt (not committed) of another service than the default: not_granted, the intent kept, nothing sent, never a poll (SEC review at 979e4d8, R1)", async () => {
+  if (AUD === AUDIENCES[0]) return; // (the fixtures' service must not be the default for this case)
+  const h = setup();
+  const x = await leftAttempt(h); // (an attempt of AUD with its pairing id saved, the run killed as its code was shown)
+  assert.equal(x.origin, AUD);
+  const before = h.intentBytes();
+  h.svc.log.length = 0;
+  const r = await h.run(["--fleet", FP, "--no-tty"], { stdout: () => {}, stderr: () => {} });
+  assert.deepEqual(r.line, { v: 1, refused: "not_granted" });
+  assert.ok(h.intentBytes()?.equals(before), "the intent kept, unchanged");
+  assert.deepEqual(h.svc.log, [], "nothing sent: no re-POST, no poll");
+});

@@ -1,11 +1,9 @@
 // The host's terminal provider (lib/fleet/host/terminal-provider.mjs) with the real bun helper and a real shell under
 // the real leader, and a fake stream.  Every signal goes through a killGroup that only passes the group of a leader
 // this test spawned (never a kill or a sweep on the shared uid).
-import nodeTest from "node:test";
-// (POSIX only: process groups and a pseudo-terminal; on Windows every row is skipped)
-const test = process.platform === "win32"
-  ? (name, ...rest) => nodeTest(name, { skip: "POSIX process groups" }, () => {})
-  : nodeTest;
+// (Linux only, as the host is: process groups, a pseudo-terminal and a shell leader)
+import { test } from "./host-linux-only.mjs";
+import { after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
@@ -41,13 +39,21 @@ function fakeStream() {
   return s;
 }
 
+// (every leader this file starts, killed and proved gone when the file ends: the provider's TERM and KILL are timers,
+//  which die with the test process under --test-force-exit, and the leader traps TERM)
+const allPids = new Set();
+after(async () => {
+  for (const pid of allPids) { try { process.kill(-pid, "SIGKILL"); } catch {} }
+  for (const pid of allPids) await until(() => { try { process.kill(-pid, 0); return false; } catch { return true; } }, `group ${pid} gone`);
+});
+
 function setup(extra = {}, session = {}) {
   const pids = new Set(), signals = [], logs = [];
   const p = terminalProvider({
     cmd: ["/bin/bash", "--norc", "--noprofile", "-i"],
     ...extra,
     log: (l) => logs.push(l),
-    spawn: (cmd, args, opts) => { const c = spawn(cmd, args, opts); pids.add(c.pid); return c; },
+    spawn: (cmd, args, opts) => { const c = spawn(cmd, args, opts); pids.add(c.pid); allPids.add(c.pid); return c; },
     killGroup: (pgid, sig) => {
       assert.ok(pids.has(pgid), `a signal for a group this test didn't start: ${pgid}`);
       signals.push(sig);

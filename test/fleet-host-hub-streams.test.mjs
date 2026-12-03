@@ -348,3 +348,42 @@ test("Codex at 27e94ae (1): a superseded streams session's provider keeps its ow
   assert.equal(held[1].closed, false);
   H.stop();
 });
+
+test("Codex at 541f10f: a chat open whose session ends after the decision but before the open commits is audited refuse/closed, never 'open': no open_ok, no handler", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  // (the session ends in the last step of the decision (the re-check's agent lookup): streams.mjs drops the open at commit,
+  //  and the hub's own entry for the session is cleared only a turn later, so the decision itself still answers true)
+  let calls = 0, endNow = false;
+  const agentExists = (a) => { calls++; if (endNow && calls === 2) w.s.close(4001); return a === "a"; };
+  const H = serveStreams(hub, { providers: providers(runs), agentExists, audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  endNow = true;
+  const c = code(() => cl.open("chat", { agent: "a" }));
+  await w.run();
+  assert.equal(calls, 2, "the decision and its re-check");
+  assert.ok(s.closed);
+  assert.notEqual(await c, "ok");
+  assert.equal(runs.length, 0, "no handler ran");
+  assert.deepEqual(lines.map((l) => [l.type, l.outcome, l.reason ?? null]), [["chat", "refuse", "closed"]], "one line, the refusal");
+  H.stop();
+});
+
+test("Codex at 541f10f: an accepted open is audited 'open' exactly once, when it commits (open_ok sent, its handler run)", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const chat = () => ({ run: echo(runs)().run, accept: async () => { await gate; return true; } });
+  const H = serveStreams(hub, { providers: providers(runs, { chat }), agentExists: () => true, audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const c = code(() => cl.open("chat", { agent: "a" }));
+  await w.run();
+  assert.deepEqual(lines, [], "nothing yet: the decision is pending");
+  release();
+  await w.run();
+  assert.equal(await c, "ok");
+  assert.equal(runs.length, 1);
+  assert.deepEqual(lines, [{ op: "stream", device: "dev1", host: "h1", scope: "host", type: "chat", outcome: "open" }]);
+  H.stop();
+});

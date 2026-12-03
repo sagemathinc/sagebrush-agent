@@ -37,10 +37,18 @@ test("write, stat, read, list, rename, remove: the verbs over a directory, with 
   assert.equal(err(() => call("workspace.rename", { from: "/d", to: "/d/e/x" })), "bad_form", "into itself");
   assert.equal(call("workspace.rename", { from: "/t.txt", to: "/d/t.txt" }).path, "/d/t.txt");
   const r = call("workspace.remove", { path: "/d" });
-  assert.match(r.trashed, /^\/\.Trash\/1000-d$/);
+  assert.match(r.trashed, /^\/\.Trash\/1000-[0-9a-f]{8}\/d$/);
+  const slot = r.trashed.split("/")[2];
   assert.deepEqual(call("workspace.list", { folder: "/" }).entries.map((x) => x.path), ["/n.txt"], "the trash is not listed at the root");
-  assert.deepEqual(call("workspace.list", { folder: "/.Trash" }).entries.map((x) => x.path), ["/.Trash/1000-d"], "only when listed itself");
-  assert.ok(fs.existsSync(join(root, ".Trash", "1000-d", "e", "f")), "nothing of its contents removed");
+  assert.deepEqual(call("workspace.list", { folder: "/.Trash" }).entries.map((x) => x.path), [`/.Trash/${slot}`], "only when listed itself");
+  assert.ok(fs.existsSync(join(root, ".Trash", slot, "d", "e", "f")), "nothing of its contents removed");
+  // (tests at 6a82aad: the same path removed twice in the same millisecond keeps both, each in its own folder)
+  call("workspace.write", { path: "/twice.txt", content: { text: "first" } });
+  const a = call("workspace.remove", { path: "/twice.txt" });
+  call("workspace.write", { path: "/twice.txt", content: { text: "second" } });
+  const b = call("workspace.remove", { path: "/twice.txt" });
+  assert.notEqual(a.trashed, b.trashed);
+  assert.deepEqual([a.trashed, b.trashed].map((x) => call("workspace.read", { path: x }).content), [{ text: "first" }, { text: "second" }], "both kept");
   assert.equal(err(() => call("workspace.bogus", {})), "bad_form");
   assert.equal(err(() => call("workspace.stat", { path: "/x", extra: 1 })), "bad_form", "closed params");
 });

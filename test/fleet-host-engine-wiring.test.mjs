@@ -106,3 +106,36 @@ test("the drain goes on when the listener's close or the table's stop throws", a
   assert.deepEqual(order, ["listener", "kernel", "turns"]);
   assert.deepEqual(r, { proven: false });
 });
+
+// (an engine that ignores the end of fd 3 and traps TERM: only the group's SIGKILL ends it)
+const STUBBORN = "process.on('SIGTERM', () => {}); require('fs').createReadStream(null, { fd: 3 }).on('data', () => {}).on('end', () => {}); setInterval(() => {}, 1 << 30);";
+const groupGone = (pgid) => { try { process.kill(-pgid, 0); return false; } catch { return true; } };
+
+test("SEC C1: the drain waits until every engine's group is gone, a named session's and a private kernel's that ignore EOF", async (t) => {
+  const d = await deps(state(t, { kernel_cmd: [process.execPath, "-e", STUBBORN] }), { terminated: new Promise(() => {}), out: noOut });
+  const p = d.hub.providers.get("kernel")({ scope: "host", record: {} });
+  const named = fakeStream(), priv = fakeStream();
+  const ranNamed = p.run(named, { session: KEY });
+  const ranPriv = p.run(priv, {});
+  await until(() => d.engineLeaders.size === 2, "two engine leaders");
+  const pgid = d.kernelTable._sessions.get(KEY).child.pgid;
+  assert.ok(Number.isSafeInteger(pgid) && !groupGone(pgid));
+  const t0 = Date.now();
+  const r = await drainHost({
+    // (the listener's close ends every stream, as served.stop does: the private kernel's end starts here)
+    listening: Promise.resolve({ close: async () => { priv.end(); } }),
+    kernelTable: d.kernelTable, leaders: d.engineLeaders,
+    turns: { drain: async () => true }, stop: null,
+  });
+  assert.deepEqual(r, { proven: true });
+  assert.ok(groupGone(pgid), "the named session's group is gone when the drain returns");
+  assert.equal(d.engineLeaders.size, 0, "every engine leader gone");
+  assert.ok(Date.now() - t0 >= 3500, "it took the TERM and the KILL (a stubborn engine)");
+  await within(Promise.all([ranNamed, ranPriv]), "both runs ended");
+});
+
+test("SEC C1: an engine group not gone within the bound: the drain still returns, unproven", async () => {
+  const never = new Promise(() => {});
+  const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders: new Set([never]), turns: { drain: async () => true }, stop: null, engineMs: 200 });
+  assert.deepEqual(r, { proven: false });
+});

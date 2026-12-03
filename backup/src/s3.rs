@@ -246,7 +246,7 @@ impl S3Backend {
         let context = OperationContext::new().with_http_transport(HttpTransporter::new(ReqwestTransport::new(client)));
         // A typed builder, not a string-keyed option map: nothing from the person's config reaches OpenDAL except
         // these values, and the AWS environment, config files and instance metadata are never consulted.
-        let builder = opendal::services::S3::default()
+        let mut builder = opendal::services::S3::default()
             .bucket(&d.bucket)
             .root(&format!("/{}", d.prefix))
             .endpoint(&d.endpoint)
@@ -255,6 +255,10 @@ impl S3Backend {
             .secret_access_key(&d.secret_access_key)
             .disable_config_load()
             .disable_ec2_metadata();
+        // (a temporary credential's token, signed into every request: without it, every request is refused)
+        if let Some(t) = &d.session_token {
+            builder = builder.session_token(t);
+        }
         let op = opendal::Operator::new(builder)
             .map_err(|e| Fail::new("destination_refused", format!("couldn't configure the S3 destination: {}", e.kind())))?
             .with_context(context)

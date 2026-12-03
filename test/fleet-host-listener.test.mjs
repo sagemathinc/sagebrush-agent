@@ -196,16 +196,93 @@ test("SEC P1 (pre-auth): the default deadline for message 1 is a few seconds (4 
   assert.equal(BOUNDS.handshakeMs, 4_000);
 });
 
-test("SEC P1 (pre-auth): with every place held by connections that have sent message 1 (in verification), the next open is refused, not evicted", async (t) => {
+/** A browser's open with a valid message 1 sent and nothing awaited: { ws, closed } (closed: its close code, when it comes). */
+async function sendMessage1(s, sess) {
+  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n: 0 };
+  const o = await open(s.port, `${BROWSER_PATH}?${query(s, sess, 0, "chachapoly")}`, { origin: ORIGIN });
+  if (o.status !== 101) return { status: o.status };
+  const closed = next(o.ws);
+  o.ws.send(initiator({ s: sess.app, rs: s.me.encKey.raw, prologue: prologueBytes(p), suite: "chachapoly" }).writeMessage1(sess.record));
+  return { ws: o.ws, closed };
+}
+
+test("SEC P1 (pre-auth): with every place held by valid handshakes in verification (a stalled freshness re-read), the next open is refused, not evicted", async (t) => {
   let hold;
   const held = new Promise((r) => (hold = r));
-  const s = await setup(t, { bounds: { pending: 2, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: () => held.then(() => true) } }) });
-  const path = `${BROWSER_PATH}?${query(s, s.session())}`;
-  const a = await open(s.port, path, { origin: ORIGIN }), b = await open(s.port, path, { origin: ORIGIN });
-  a.ws.send(new Uint8Array(8)); b.ws.send(new Uint8Array(8)); // (message 1 sent: both now in verification)
-  await new Promise((r) => setTimeout(r, 100));
-  assert.equal((await open(s.port, path, { origin: ORIGIN })).status, 404, "none idle: refused");
+  const s = await setup(t, { bounds: { pending: 2, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: () => held.then(() => true), fresh: () => true, refresh: async () => true } }) });
+  const a = await sendMessage1(s, s.session()), b = await sendMessage1(s, s.session());
+  await new Promise((r) => setTimeout(r, 150)); // (both past the local checks, waiting on the re-read)
+  assert.equal((await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN })).status, 404, "none idle: refused");
   hold();
+  for (const x of [a, b]) x.ws?.terminate();
+});
+
+test("SEC P1 (pre-auth, round 1 C1): junk message 1 is refused by the local checks before any freshness re-read: it never calls admit", async (t) => {
+  let admits = 0;
+  const s = await setup(t, { bounds: { pending: 4, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: async () => { admits++; return true; }, fresh: () => true, refresh: async () => true } }) });
+  const path = `${BROWSER_PATH}?${query(s, s.session())}`;
+  for (let i = 0; i < 5; i++) {
+    const o = await open(s.port, path, { origin: ORIGIN });
+    const closed = next(o.ws);
+    o.ws.send(new Uint8Array(96).fill(i + 1));
+    assert.deepEqual(await closed, { closed: 1008 });
+  }
+  assert.equal(admits, 0, "junk never reached the re-read");
+  const r = await browserOpen(s, s.session());
+  assert.ok(r.ws, "an honest one still gets in");
+  assert.equal(admits, 1, "and it alone is re-read");
+  r.ws.close();
+});
+
+test("SEC P1 (pre-auth, round 1 C1): junk message 1 on the peer path is refused by the local checks too, before any freshness re-read", async (t) => {
+  let admits = 0;
+  const s = await setup(t, { bounds: { pending: 4, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: async () => { admits++; return true; }, fresh: () => true, refresh: async () => true } }) });
+  for (let i = 0; i < 3; i++) {
+    const o = await open(s.port, PEER_PATH);
+    assert.equal(o.status, 101);
+    const closed = next(o.ws);
+    o.ws.send(new Uint8Array(96).fill(i + 9));
+    assert.deepEqual(await closed, { closed: 1008 });
+  }
+  assert.equal(admits, 0, "junk never reached the re-read");
+});
+
+test("SEC P1 (pre-auth, round 1 C1): a handshake that sends a valid message 1 but never gets to message 2 (the re-read stalls) is closed (1008) at verifyMs, and its place freed", async (t) => {
+  const s = await setup(t, { bounds: { pending: 1, handshakeMs: 2000, verifyMs: 300 }, extra: () => ({ freshness: { admit: () => new Promise(() => {}), fresh: () => true, refresh: async () => true } }) });
+  const a = await sendMessage1(s, s.session());
+  assert.equal((await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN })).status, 404, "its place held while it verifies");
+  const bounded = await Promise.race([a.closed, new Promise((r) => setTimeout(() => r("not closed within 3 s"), 3000))]);
+  assert.deepEqual(bounded, { closed: 1008 }, "closed at the deadline");
+  const c = await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN });
+  assert.equal(c.status, 101, "its place freed");
+  c.ws.terminate();
+  assert.ok(s.events.some((e) => e.why === "verify_timeout"));
+});
+
+test("SEC P1 (pre-auth, round 1 C1): a flood of junk message 1 (with a 2 s freshness re-read for honest ones) never starves an honest handshake: a retry completes in under 15 s", async (t) => {
+  const s = await setup(t, { bounds: { pending: 4, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: () => new Promise((r) => setTimeout(() => r(true), 2000)), fresh: () => true, refresh: async () => true } }) });
+  const sess = s.session();
+  const path = `${BROWSER_PATH}?${query(s, sess)}`;
+  let flooding = true, sent = 0;
+  const flood = Promise.all(Array.from({ length: 4 }, async () => {
+    while (flooding) {
+      const o = await open(s.port, path, { origin: ORIGIN });
+      if (o.ws) { try { o.ws.send(new Uint8Array(96).fill(7)); sent++; } catch { /* (closed) */ } await next(o.ws); }
+      else await new Promise((r) => setTimeout(r, 5));
+    }
+  }));
+  await new Promise((r) => setTimeout(r, 300));
+  const t0 = Date.now();
+  let got = null;
+  while (!got && Date.now() - t0 < 15_000) {
+    const r = await browserOpen(s, sess);
+    if (r.ws) got = r; else await new Promise((res) => setTimeout(res, 50 + Math.random() * 100));
+  }
+  flooding = false;
+  await flood;
+  assert.ok(got, `the honest handshake completed under the junk flood (${sent} junk message 1s)`);
+  assert.ok(sent > 20, "the flood really ran");
+  got.ws.close();
 });
 
 test("SEC P1 (pre-auth): a flood of idle connections never starves an honest handshake: a retry completes in under 15 s while the flood goes on", async (t) => {

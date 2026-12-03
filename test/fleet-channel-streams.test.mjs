@@ -857,3 +857,17 @@ test("packedQueue: take-one-push-one at steady state keeps its allocation bounde
   while (q.length) q.shift();
   assert.ok(q.allocated() <= 64 * 4, `allocated ${q.allocated()} bytes once empty`);
 });
+
+test("packedQueue's growth with fewer than half taken (push 64, take 10, push 60, take all): every message comes back in order (#286)", async () => {
+  const { packedQueue } = await import("../lib/fleet/channel/streams.mjs");
+  const q = packedQueue(), ref = [];
+  const msg = (i) => new Uint8Array([i & 255, i >> 8, 7]).subarray(0, 1 + (i % 3));
+  let i = 0;
+  for (; i < 64; i++) { q.push(msg(i)); ref.push(msg(i)); }
+  for (let k = 0; k < 10; k++) assert.deepEqual(q.shift(), ref.shift());
+  for (; i < 124; i++) { q.push(msg(i)); ref.push(msg(i)); } // (the lengths array is full with 10 taken: it grows)
+  let wrong = 0;
+  while (ref.length) { const a = q.shift(), b = ref.shift(); if (a.length !== b.length || a.some((v, j) => v !== b[j])) wrong++; }
+  assert.equal(wrong, 0);
+  assert.equal(q.length, 0);
+});

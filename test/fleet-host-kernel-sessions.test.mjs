@@ -505,6 +505,51 @@ test("an exited session that ended frees its place: eight more keys open after i
   t.sessions.stop();
 });
 
+test("stop() while a page's exit message waits for credit: error, the host is stopping, and no exit after (Codex cb2cc2b1 2)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.hold();
+  a.s.push({ slow: 1 }); // (the child closes the page 1013: its exit message waits in the held send)
+  await until(() => !attachmentOf(t, a.s), "a ended by the child");
+  await new Promise((r) => setTimeout(r, 50));
+  t.sessions.stop();
+  assert.deepEqual(a.s.closes, [["error", "the host is stopping"]]);
+  a.s.release();
+  await within(a.ran, "a's end");
+  assert.ok(!a.s.sent.some((m) => m.exit), "no exit message after the stop");
+});
+
+test("after the engine's exit, a page's message is never written to fd 3 (Codex cb2cc2b1 4)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  const old = t.sessions._sessions.get(KEY);
+  const io = old.child.io, write = io.write.bind(io);
+  let written = 0;
+  io.write = (...args) => { if (old.exited) written++; return write(...args); };
+  a.s.push({ late_die: 1000 });
+  await until(() => old.exited, "the exit known");
+  a.s.push({ echo: "after the exit" });
+  await within(a.ran, "a's end");
+  assert.equal(written, 0);
+  t.sessions.stop();
+});
+
+test("a page's next message is taken only once fd 3 has room again: one message read ahead at most (Codex cb2cc2b1 3)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.push({ deaf: 1 });
+  await until(() => a.s.sent.some((m) => m.deaf), "the child stopped reading");
+  const pad = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 5; i++) a.s.push({ echo: pad, i });
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(a.s.unread(), 4, "only the first message taken while fd 3 is full");
+  t.sessions.stop();
+  await within(a.ran, "a's end");
+});
+
 test("stop() also closes pages the child ended that still wait for credit: error, the host is stopping (Codex 9d756941 3)", async () => {
   const t = setup();
   const a = openPerson(t);

@@ -30,13 +30,17 @@ impl Log for Capture {
             CACHE_FULL.store(true, Ordering::Relaxed);
         }
         if LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES {
-            // (no destination secret in the log, removed before the line is cut: redact.rs)
-            let line: String = crate::redact::scrub(&text).chars().take(400).collect();
-            let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), line);
+            let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), line_of(&text));
         }
     }
 
     fn flush(&self) {}
+}
+
+/// A log line as written: no destination secret (redact.rs), removed before the line is cut to 400 characters, so a
+/// cut can't leave part of one.
+fn line_of(text: &str) -> String {
+    crate::redact::scrub(text).chars().take(400).collect()
 }
 
 pub fn init() {
@@ -54,4 +58,20 @@ pub fn mark_cache_full() {
 
 pub fn cache_full() -> bool {
     CACHE_FULL.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_log_line_holds_no_destination_secret_even_where_the_cut_falls_inside_one() {
+        crate::redact::register("LOGsecret-0123456789");
+        assert_eq!(line_of("retry: 403 x-amz-security-token: LOGsecret-0123456789"), "retry: 403 x-amz-security-token: [redacted]");
+        // (the secret straddles character 400: redacted whole first, so no prefix of it survives the cut)
+        let text = format!("{}LOGsecret-0123456789 tail", "a".repeat(392));
+        let line = line_of(&text);
+        assert!(!line.contains("LOGsecret"), "{line}");
+        assert_eq!(line.chars().count(), 400);
+    }
 }

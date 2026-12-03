@@ -5,7 +5,8 @@
 //   {"die": n}   -> exit n with no close line
 //   {"spawn": 1} -> starts a `sleep 600` in its group and says {"child": pid}
 //   {"loud": n}  -> n bytes on stdout
-//   {"burst": n, "then_bye"?: 1} -> n messages {"n": k} in one write (then the close line and exit 0)
+//   {"burst": n, "then_bye"?: 1, "then_fail"?: 1} -> n messages {"n": k} in one write (then the close line and exit 0,
+//                    or close 1013 "slow" and exit 1)
 //   {"big": n}   -> one line of about n bytes
 //   {"reply_then_bye": n} -> one n-byte reply and the close line in one write, then exit 0
 //   {"bigclose": n} -> a close record of about n bytes, its newline in a later write
@@ -31,7 +32,7 @@ io.on("data", (c) => {
     else if ("die" in m) process.exit(m.die);
     else if (m.spawn) { const s = spawn("sleep", ["600"], { stdio: "ignore" }); out({ child: s.pid }); }
     else if (m.loud) process.stdout.write("x".repeat(m.loud) + "\n");
-    else if (m.burst) io.write(Array.from({ length: m.burst }, (_, k) => JSON.stringify({ n: k }) + "\n").join("") + (m.then_bye ? JSON.stringify({ close: 1000, reason: "bye" }) + "\n" : ""), () => { if (m.then_bye) io.end(() => process.exit(0)); });
+    else if (m.burst) io.write(Array.from({ length: m.burst }, (_, k) => JSON.stringify({ n: k }) + "\n").join("") + (m.then_bye ? JSON.stringify({ close: 1000, reason: "bye" }) + "\n" : m.then_fail ? JSON.stringify({ close: 1013, reason: "slow" }) + "\n" : ""), () => { if (m.then_bye || m.then_fail) io.end(() => process.exit(m.then_fail ? 1 : 0)); });
     else if (m.big) io.write(JSON.stringify({ big: "x".repeat(m.big) }) + "\n");
     else if (m.reply_then_bye) io.write(JSON.stringify({ reply: "y".repeat(m.reply_then_bye) }) + "\n" + JSON.stringify({ close: 1000, reason: "bye" }) + "\n", () => io.end(() => process.exit(0)));
     else if (m.bigclose) { const line = JSON.stringify({ close: 1000, reason: "z".repeat(m.bigclose) }); io.write(line.slice(0, -1)); setTimeout(() => io.write(line.slice(-1) + "\n"), 50); }

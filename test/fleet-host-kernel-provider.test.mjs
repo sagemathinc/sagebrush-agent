@@ -70,14 +70,14 @@ test("one message per line both ways; the child's close 1000 ends the stream don
   assert.ok(logs.some((l) => l.includes("fake gateway up")), "stdout to the host log");
 });
 
-test("the child's other closes, and an exit without a close line, end the stream with an error", async () => {
+test("the child's other closes, and an exit without a close line, are data: one exit message, then done (#283)", async () => {
   {
     const { p } = setup();
     const s = fakeStream();
     const ran = p.run(s, {});
     s.push(JSON.stringify({ fail: 1 }));
     await ran;
-    assert.deepEqual(s.closes, [["error", "1013 slow"]]);
+    assert.deepEqual(s.closes, [["done"]]); assert.deepEqual(s.sent.at(-1), { exit: { code: 1013, reason: "slow" } });
   }
   {
     const { p } = setup();
@@ -85,7 +85,7 @@ test("the child's other closes, and an exit without a close line, end the stream
     const ran = p.run(s, {});
     s.push(JSON.stringify({ die: 3 }));
     await ran;
-    assert.deepEqual(s.closes, [["error", "the kernel exited (3)"]]);
+    assert.deepEqual(s.closes, [["done"]]); assert.deepEqual(s.sent.at(-1), { exit: { code: 3, reason: "the kernel exited" } });
   }
 });
 
@@ -247,7 +247,7 @@ test("after the engine exits on its own, what it left in its group gets the same
   const sub = s.sent[0].child;
   s.push(JSON.stringify({ die: 0 }));
   await ran;
-  assert.deepEqual(s.closes, [["error", "the kernel exited (0)"]]);
+  assert.deepEqual(s.closes, [["done"]]); assert.deepEqual(s.sent.at(-1), { exit: { code: 0, reason: "the kernel exited" } });
   await until(() => t.signals.includes("SIGKILL"), "the group's SIGKILL", 6000);
   assert.deepEqual(t.signals, ["SIGTERM", "SIGKILL"]);
   await until(() => gone(sub), "the subprocess gone");
@@ -320,7 +320,7 @@ test("a missing kernel command: the stream closes in words and the handler settl
   const ran = p.run(s, {});
   const r = await Promise.race([ran.then(() => "settled"), new Promise((r) => setTimeout(() => r("pending"), 8000))]);
   assert.equal(r, "settled");
-  assert.deepEqual(s.closes, [["error", "the kernel exited (127)"]]);
+  assert.deepEqual(s.closes, [["done"]]); assert.deepEqual(s.sent.at(-1), { exit: { code: 127, reason: "the kernel exited" } });
 });
 
 test("exit statuses are reported as given: 200 is 200, not a signal", async () => {
@@ -329,7 +329,7 @@ test("exit statuses are reported as given: 200 is 200, not a signal", async () =
   const ran = p.run(s, {});
   s.push(JSON.stringify({ die: 200 }));
   await ran;
-  assert.deepEqual(s.closes, [["error", "the kernel exited (200)"]]);
+  assert.deepEqual(s.closes, [["done"]]); assert.deepEqual(s.sent.at(-1), { exit: { code: 200, reason: "the kernel exited" } });
 });
 
 test("a leader that's gone (unexpectedly) is never signalled again: its group id isn't held any more", async () => {
@@ -467,9 +467,12 @@ test("behind the real streams layer, every reply before the child's close reache
   assert.deepEqual(got.map((m) => m.n), [0, 1, 2, 3, 4]);
 });
 
-test("behind the real streams layer, the child's close reason and its exit status reach the page's closed.detail", async () => {
-  assert.deepEqual((await viaStreams({ fail: 1 })).closed, { reason: "error", detail: "1013 slow" });
-  assert.deepEqual((await viaStreams({ die: 127 })).closed, { reason: "error", detail: "the kernel exited (127)" });
+test("behind the real streams layer, the child's error close and its exit status reach the page as its last message, then done (#283)", async () => {
+  { const r = await viaStreams({ fail: 1 }); assert.deepEqual(r.closed, { reason: "done" }); assert.deepEqual(r.got.at(-1), { exit: { code: 1013, reason: "slow" } }); }
+  // (#283's case: replies, then an error close in the same write; every reply is read, then the exit, then done)
+  { const r = await viaStreams({ burst: 3, then_fail: 1 }); assert.deepEqual(r.got, [{ n: 0 }, { n: 1 }, { n: 2 }, { exit: { code: 1013, reason: "slow" } }]); assert.deepEqual(r.closed, { reason: "done" }); }
+  { const r = await viaStreams({ die: 127 }); assert.deepEqual(r.closed, { reason: "done" }); assert.deepEqual(r.got.at(-1), { exit: { code: 127, reason: "the kernel exited" } }); }
+
 });
 
 test("a close detail is at most 120 bytes of UTF-8, cut on a code point and well-formed (61 é, emoji, a lone surrogate)", async () => {
@@ -483,17 +486,18 @@ test("a close detail is at most 120 bytes of UTF-8, cut on a code point and well
   // the child's close with an emoji reason: an error whose detail is well-formed and at most 120 bytes, at the provider
   // and through the real streams layer to the page
   const raw_line = JSON.stringify({ close: 4000, reason: "😀".repeat(40) });
-  const want = "4000 " + "😀".repeat(28);
+  const want = "😀".repeat(30);
   {
     const { p } = setup();
     const s = fakeStream();
     const ran = p.run(s, {});
     s.push(JSON.stringify({ raw_line, then_exit: 1 }));
     await ran;
-    assert.deepEqual(s.closes, [["error", want]]);
-    assert.ok(B(s.closes[0][1]) <= 120 && s.closes[0][1].isWellFormed());
+    assert.deepEqual(s.closes, [["done"]]);
+    assert.deepEqual(s.sent.at(-1), { exit: { code: 4000, reason: want } });
+    assert.ok(B(want) <= 120 && want.isWellFormed());
   }
-  assert.deepEqual((await viaStreams({ raw_line, then_exit: 1 })).closed, { reason: "error", detail: want });
+  assert.deepEqual((await viaStreams({ raw_line, then_exit: 1 })).got.at(-1), { exit: { code: 4000, reason: want } });
 });
 
 async function tempBin(name, body) {
@@ -537,9 +541,9 @@ test("an npx-shaped wrapper (the bin run in a child with only fds 0-2) can't ser
   const s = fakeStream();
   const ran = p.run(s, {});
   await ran;
-  assert.equal(s.closes[0][0], "error");
-  assert.match(s.closes[0][1], /the kernel exited \(\d+\)/);
-  assert.deepEqual(s.sent, []);
+  assert.deepEqual(s.closes, [["done"]]);
+  assert.equal(s.sent.length, 1, "nothing but the exit message");
+  assert.equal(s.sent[0].exit.reason, "the kernel exited");
 });
 
 test("a close record is any JSON object with exactly close (and reason), in any key order and spacing; never forwarded", async () => {

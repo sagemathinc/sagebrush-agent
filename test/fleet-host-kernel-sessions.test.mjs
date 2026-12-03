@@ -289,6 +289,22 @@ test("fd 3 that doesn't take a page's input: the next message waits for room, so
   await within(a.ran, "the page's end");
 });
 
+test("fd 3 that fills and drains again and again: its drain and close listeners never pile up", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  const io = t.sessions._sessions.get(KEY).child.io;
+  const base = io.listenerCount("close");
+  a.s.push({ sip: 1 });
+  await until(() => a.s.sent.some((m) => m.sip), "the child reads in bursts");
+  const pad = "x".repeat(512 * 1024);
+  for (let i = 0; i < 40; i++) a.s.push({ echo: pad, i });
+  await until(() => a.s.unread() === 0 && !t.sessions._sessions.get(KEY).full, "every message written", 30000);
+  assert.ok(io.listenerCount("close") <= base + 1 && io.listenerCount("drain") <= 1, `close ${io.listenerCount("close")} (was ${base}), drain ${io.listenerCount("drain")}`);
+  t.sessions.stop();
+  await within(a.ran, "the page's end");
+});
+
 test("a valid page message that grows past the line bound once re-serialized closes only that page (fleet2 3)", async () => {
   const t = setup();
   const a = openPerson(t), b = openPerson(t);

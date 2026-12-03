@@ -9,6 +9,7 @@
 //   {p, m: {late_die: ms}}  -> a process holding fd 3 writes {p, m: {late: true}} after ms; this one exits 5 at once
 //   {p, m: {endall: 1}}     -> {close: 1000, reason: "bye"}, exit 0
 //   {p, m: {deaf: 1}}       -> {p, m: {deaf: true}}, then fd 3 is never read again
+//   {p, m: {sip: 1}}        -> {p, m: {sip: true}}, then fd 3 is read in short bursts, paused between them
 //   {p, close: {reason}}    -> remembered (in seen)
 import { Socket } from "node:net";
 import { spawn } from "node:child_process";
@@ -42,6 +43,7 @@ io.on("data", (c) => {
       process.exit(5);
     }
     else if (m.endall) { out({ close: 1000, reason: "bye" }); io.end(() => process.exit(0)); }
+    else if (m.sip) { out({ p, m: { sip: true } }); setInterval(() => { io.resume(); setTimeout(() => io.pause(), 2); }, 25); io.pause(); }
     else if (m.deaf) { out({ p, m: { deaf: true } }); io.pause(); io.removeAllListeners("data"); setInterval(() => {}, 1 << 30); return; }
   }
 });

@@ -210,6 +210,21 @@ test("a close record over the frame bound (its newline in a later chunk) is refu
   assert.match(s.closes[0][1], /over the frame bound/);
 });
 
+test("a close record is one at any length and in any JSON spelling: a 4,097-byte close 1000, an escaped key, padding", async () => {
+  assert.deepEqual(closeRecord(JSON.stringify({ close: 1000, reason: "r".repeat(5000) })), { close: 1000, reason: "r".repeat(5000) });
+  assert.deepEqual(closeRecord('{"\\u0063lose":1000}'), { close: 1000 });
+  assert.deepEqual(closeRecord('  {"close" : 1000 , "reason":"x"}  '), { close: 1000, reason: "x" });
+  assert.equal(closeRecord('{"reply":"close"}'), null);
+  // (end to end: a 4,097-byte close-1000 record from an engine that stays up: no reply forwarded, the stream done)
+  const { p } = setup();
+  const s = fakeStream();
+  const ran = p.run(s, {});
+  s.push(JSON.stringify({ bigclose: 4097 }));
+  await ran;
+  assert.equal(s.sent.length, 0, "the close record isn't a reply");
+  assert.deepEqual(s.closes, [["done"]]);
+});
+
 test("the log cap counts bytes, not characters: multibyte output past it gives one notice", async () => {
   const { p, logs } = setup();
   const s = fakeStream();

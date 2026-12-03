@@ -655,3 +655,18 @@ test("the exit message's code is always an integer: a leader killed by a signal 
   assert.equal(last.exit.code, 137);
   assert.deepEqual(s.closes, [["done"]]);
 });
+
+test("a 1 GB file the kernel writes in kernel_workdir stays there: the stream carries only the run's reply (William, Dec 2: pod files never reach project storage)", async () => {
+  const { statSync, readdirSync } = await import("node:fs");
+  const workdir = tmpDir("sb-kp-work-");
+  const t = setup({}, { workdir });
+  const s = fakeStream();
+  const run = t.p.run(s);
+  s.push(JSON.stringify({ write_file: "weights.bin", bytes: 1024 ** 3 }));
+  s.push(JSON.stringify({ bye: 1 }));
+  await run;
+  assert.equal(statSync(workdir + "/weights.bin").size, 1024 ** 3, "the file is on the host, in the kernel's working directory");
+  assert.deepEqual(readdirSync(workdir), ["weights.bin"]);
+  assert.deepEqual(s.sent, [{ wrote: 1024 ** 3 }], "the stream carried the reply and nothing of the file");
+  assert.ok(JSON.stringify(s.sent).length < 100);
+});

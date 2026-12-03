@@ -126,7 +126,10 @@ function assertInitialized(w) {
 
 test("the input's closed shape and the code's: attach's input without the code; 26 characters of [A-Z2-7] in groups of 5,5,5,5,6", () => {
   assert.deepEqual(checkInput(input()), input());
-  for (const f of [(x) => { x.backup_code = CODE; }, (x) => { x.v = 2; }, (x) => { delete x.credential; }, (x) => { x.dest.endpoint = "http://x"; }, (x) => { x.credential.extra = 1; }]) {
+  for (const f of [(x) => { x.backup_code = CODE; }, (x) => { x.v = 2; }, (x) => { delete x.credential; }, (x) => { x.dest.endpoint = "http://x"; }, (x) => { x.credential.extra = 1; },
+    // (keys are visible ASCII: a non-ASCII character, a space or a newline is refused, so every echo form is redactable)
+    (x) => { x.credential.secret_access_key = "s3cr\u00e9t"; }, (x) => { x.credential.secret_access_key = "s3cr t"; },
+    (x) => { x.credential.secret_access_key = "s3cr\nt"; }, (x) => { x.credential.access_key_id = "AKID\u2603"; }]) {
     const x = input(); f(x); refused(() => checkInput(x), "bad_form");
   }
   refused(() => parseInput(Buffer.from("[")), "bad_form");

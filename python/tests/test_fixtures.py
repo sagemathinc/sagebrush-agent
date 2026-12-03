@@ -19,13 +19,13 @@ from sagebrush_fleet import (  # noqa: E402
     verify_package, verify_strict, verify_transfer_receipt, check_transfer_for_host, open_browser_session, open_by_bound, open_host_candidates, usable_candidates,
 )
 from sagebrush_fleet.candidates import FLEET_LISTEN_PORT, dial_allowed, parse_ip  # noqa: E402
-from sagebrush_fleet.host_message import check_agent_message, verify_host_message  # noqa: E402
+from sagebrush_fleet.host_message import check_agent_message, pair_allowed, verify_host_message  # noqa: E402
 from sagebrush_fleet.fleet_head import FRESHNESS_CONTROL_EVENTS, FRESHNESS_DEADLINE_MS, finalize_fleet_head, fresh_init, freshness, verify_fleet_head  # noqa: E402
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 579, "hpke": 34}
+COUNTS = {"fleet": 639, "hpke": 34}
 
 
 def load(name):
@@ -299,6 +299,59 @@ class FleetFixtures(Cases):
 
         self.each("host_messages", ((c["name"], run(c), c["outcome"] if c["expect"] == "ok" else c["expect"]) for c in M["cases"]))
 
+    def test_pair_allowed_plain_types_only(self):
+        # (the hub's fields are a built-in dict's own entries, built-in strings, each an id: a subclass that invents
+        #  entries through get/__len__/__getitem__, or a string that compares equal to anything, admits nothing)
+        p = self.F["host_messages"]["pairs"][0]
+        H, A, B, T = p["from"]["host"], p["from"]["agent"], p["to"]["agent"], p["tag"]
+        frm, to = {"host": H, "agent": A}, {"host": H, "agent": B}
+
+        def g(hub, d=dict):
+            return {"tags": [d(tag=T, name="n", topology="star", hub=hub)]}
+
+        self.assertTrue(pair_allowed(T, frm, to, [g({"host": H, "agent": A})]), "the control: a plain hub")
+
+        class Invent(dict):
+            def get(self, k, default=None):
+                return {"host": H, "agent": A}.get(k, default)
+
+            def __getitem__(self, k):
+                return {"host": H, "agent": A}[k]
+
+            def __len__(self):
+                return 2
+
+        self.assertFalse(pair_allowed(T, frm, to, [g(Invent())]), "an empty dict subclass inventing its fields")
+
+        class Anything(str):
+            def __eq__(self, other):
+                return True
+
+            __hash__ = str.__hash__
+
+        self.assertFalse(pair_allowed(T, frm, to, [g({"host": Anything(H), "agent": Anything(B)})]), "a str subclass equal to any id")
+        self.assertFalse(pair_allowed(T, frm, to, [g({"host": H, "agent": A}, d=Invent)]), "a definition that is a subclass")
+
+    def test_host_message_ctx_as_given(self):
+        # (check_agent_message hands the receiver's own ctx to the rights half, never a copy: a ctx whose callbacks come
+        #  from its class, here a dict subclass's __missing__, still delivers)
+        M = self.F["host_messages"]
+        chain = replay([enc(x) for x in M["chain"]], self.ctx)
+        cert = verify_host_cert(enc(M["host_cert"]), {**self.ctx, "chain": chain})
+        c = next(c for c in M["cases"] if c["name"] == "a message")
+        body = verify_host_message(enc(c["bytes"]), {**self.ctx, "cert": cert, "host_revoked": lambda _: False})["body"]
+
+        class Ctx(dict):
+            def __missing__(self, k):
+                if k == "active":
+                    return lambda agent: any(a["agent"] == agent for a in self["recipient_grant"]["body"]["agents"])
+                raise KeyError(k)
+
+        ctx = Ctx(host=M["host"], channel=M["channel"], chain=chain, sender_grant=M["grants"]["sender"], recipient_grant=M["grants"]["recipient"],
+                  now=self.F["now_ms"], seen=lambda frm, i: False, sent_in_window=lambda _: 0)
+        self.assertEqual(check_agent_message(body, ctx), {"deliver": True, "op": "message.send"})
+        self.each("network_pairs", ((c["name"], pair_allowed(c["tag"], c["from"], c["to"], c["grants"]), c["allowed"]) for c in M["pairs"]))
+
     def test_fleet_heads(self):
         FH = self.F["fleet_heads"]
         chain = replay([enc(x) for x in FH["chain"]], self.ctx)
@@ -366,7 +419,7 @@ class FleetFixtures(Cases):
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts", "bound_records", "browser_sessions", "host_candidates", "usable_candidates", "dial_allowed", "host_messages", "fleet_heads", "freshness"]
+                  "transfer_receipts", "transfer_hosts", "bound_records", "browser_sessions", "host_candidates", "usable_candidates", "dial_allowed", "host_messages", "network_pairs", "fleet_heads", "freshness"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

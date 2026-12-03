@@ -824,6 +824,8 @@ test("legitimate traffic never reaches the session cap: 16 kernel streams each h
     await w.run(400);
     assert.equal(w.server.state, "open", `${kind}: the session holds ${w.server.inboxBytes} bytes`);
     assert.ok(w.server.inboxBytes <= INBOX_BYTES);
+    // (every message held, none dropped: the exact count)
+    assert.equal(w.server.inboxBytes, kind === "big" ? STREAMS * (CAPS.kernel + 4) : STREAMS * 64 * 4);
     w.client.close(); w.server.close();
   }
 });
@@ -856,6 +858,12 @@ test("packedQueue: take-one-push-one at steady state keeps its allocation bounde
   assert.ok(Date.now() - t0 < 5000, "linear, not quadratic");
   while (q.length) q.shift();
   assert.ok(q.allocated() <= 64 * 4, `allocated ${q.allocated()} bytes once empty`);
+  // (a large backlog at steady state compacts once per half-array taken, never per push)
+  const big = packedQueue();
+  for (let i = 0; i < 131_072; i++) big.push(new Uint8Array(1));
+  const c0 = big.compactions;
+  for (let i = 0; i < 256; i++) { big.shift(); big.push(new Uint8Array(1)); }
+  assert.ok(big.compactions - c0 <= 1, `${big.compactions - c0} compactions in 256 take-one-push-one steps`);
 });
 
 test("packedQueue's growth with fewer than half taken (push 64, take 10, push 60, take all): every message comes back in order (#286)", async () => {
@@ -870,4 +878,19 @@ test("packedQueue's growth with fewer than half taken (push 64, take 10, push 60
   while (ref.length) { const a = q.shift(), b = ref.shift(); if (a.length !== b.length || a.some((v, j) => v !== b[j])) wrong++; }
   assert.equal(wrong, 0);
   assert.equal(q.length, 0);
+});
+
+test("packedQueue: a one-message backlog that refills never allocates a whole block per refill; a consumed large message isn't held by an empty one behind it (#286)", async () => {
+  const { packedQueue, BLOCK } = await import("../lib/fleet/channel/streams.mjs");
+  const q = packedQueue();
+  let peak = 0;
+  for (let i = 0; i < 10_000; i++) { q.push(new Uint8Array([i & 255])); peak = Math.max(peak, q.allocated()); q.shift(); }
+  assert.ok(peak < 1024, `peak allocation ${peak} bytes for a one-message backlog`);
+  const q2 = packedQueue();
+  q2.push(new Uint8Array(4 * 1024 * 1024));
+  q2.push(new Uint8Array(0));
+  assert.equal(q2.shift().length, 4 * 1024 * 1024);
+  assert.ok(q2.allocated() < BLOCK, `allocated ${q2.allocated()} bytes with only an empty message left`);
+  assert.equal(q2.memory(), 4);
+  assert.equal(q2.shift().length, 0);
 });

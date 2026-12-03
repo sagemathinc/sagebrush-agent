@@ -992,6 +992,8 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
     // (the same hub agent on another host, and another agent on the same host: hub-host and hub-agent mismatches)
     recipient_star_recipient_other_host: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st({ host: id(162), agent: toAgent })) },
     recipient_star_other_agent: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st({ host: to, agent: id(160) })) },
+    sender_star_hub_extra: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, st({ ...hubSender, role: "master" })) },
+    recipient_star_hub_extra: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st({ ...hubSender, role: "master" })) },
     sender_full_said: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, { [tag]: { topology: "full" } }) },
     sender_full_with_hub: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, { [tag]: { topology: "full", hub: hubSender } }) },
     recipient_full_with_hub: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, { [tag]: { topology: "full", hub: hubSender } }) },
@@ -1052,6 +1054,7 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
   add("a hub-host mismatch (the same hub agent, another host)", m0, "not_granted", { sender: "sender_star_recipient", recipient: "recipient_star_recipient_other_host" });
   add("a hub-agent mismatch (the same hub host, another agent)", m0, "not_granted", { sender: "sender_star_recipient", recipient: "recipient_star_other_agent" });
   add("a topology mismatch with the same hub named (a star on the sender's host, full naming that hub on the recipient's)", m0, "not_granted", { sender: "sender_star_sender", recipient: "recipient_full_with_hub" });
+  add("a star whose hub carries another key (both hosts): admits nothing", m0, "not_granted", { sender: "sender_star_hub_extra", recipient: "recipient_star_hub_extra" });
   add("a full network naming a hub (both hosts): admits nothing", m0, "not_granted", { sender: "sender_full_with_hub", recipient: "recipient_full_with_hub" });
   add("a topology this code doesn't know (both hosts): admits nothing", m0, "not_granted", { sender: "sender_unknown_topology", recipient: "recipient_unknown_topology" });
   add("the sender's grant not listing the network its agent carries", m0, "not_granted", { sender: "sender_no_networks" });

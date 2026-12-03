@@ -43,7 +43,7 @@ def _entry(grant, agent):
 def network_def(d):
     """A network definition's own form (networkDef): ("full", None), ("star", (host, agent)), or None when malformed.
     "full" only when the topology is absent or said, and then no hub at all; "star" with a hub object of a string host
-    and agent; anything else is malformed."""
+    and agent and no other key; anything else is malformed."""
     if not isinstance(d, dict):
         return None
     topology = d["topology"] if "topology" in d else "full"
@@ -53,6 +53,9 @@ def network_def(d):
         return None
     h = d.get("hub")
     if not isinstance(h, dict) or not isinstance(h.get("host"), str) or not isinstance(h.get("agent"), str):
+        return None
+    # (closed, as the schema's: a hub with any other key is malformed)
+    if len(h) != 2:
         return None
     return ("star", (h["host"], h["agent"]))
 

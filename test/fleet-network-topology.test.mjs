@@ -56,6 +56,7 @@ test("pairAllowed: a side is the hub by host AND agent; every grant must list th
   assert.equal(pairAllowed(t, a, b, [G({ topology: "ring", hub: a })]), false, "an unknown topology");
   assert.equal(pairAllowed(t, a, b, [G({ topology: "star" })]), false, "a star without a hub");
   assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: a.agent })]), false, "a bare agent id as hub");
+  assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: { ...a, role: "master" } })]), false, "a hub with another key");
   assert.equal(pairAllowed(t, a, b, [G({ hub: a })]), false, "a full network naming a hub");
   assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: a }), G({ hub: a })]), false, "a topology mismatch naming the same hub");
   assert.equal(pairAllowed(t, a, b, []), false, "no grant");
@@ -70,7 +71,27 @@ const rel = (p) => relative(REPO, p).split(sep).join("/");
  * Source text without its comments (block and line comments in JS, `#` comments in Python), for a census that must see
  * live calls only. Simple on purpose: the bodies it reads have no comment markers inside string literals.
  */
-const code = (text, py) => (py ? text.replace(/#.*$/gm, "") : text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""));
+/**
+ * Source text as live code only: comments and string literals blanked (a call written in either is no call). JS: line
+ * and block comments, '...', "..." and `...` strings (a template's ${} blanked with it: a call there fails the census,
+ * never passes it). Python: # comments, '...', "...", and triple-quoted strings.
+ */
+function code(text, py) {
+  let out = "";
+  for (let i = 0; i < text.length;) {
+    const c = text[i], two = text.slice(i, i + 2), three = text.slice(i, i + 3);
+    if (py ? c === "#" : two === "//") { while (i < text.length && text[i] !== "\n") i++; continue; }
+    if (!py && two === "/*") { const j = text.indexOf("*/", i + 2); i = j < 0 ? text.length : j + 2; out += " "; continue; }
+    if (py && (three === '"""' || three === "'''")) { const j = text.indexOf(three, i + 3); i = j < 0 ? text.length : j + 3; out += '""'; continue; }
+    if (c === '"' || c === "'" || (!py && c === "`")) {
+      let j = i + 1;
+      while (j < text.length && text[j] !== c && !(c !== "`" && text[j] === "\n")) j += text[j] === "\\" ? 2 : 1;
+      i = j + 1; out += '""'; continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
 
 const walk = (dir, ext) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name), ext) : e.name.endsWith(ext) ? [join(dir, e.name)] : []));
 
@@ -120,6 +141,10 @@ test("the census: every grant verifier runs the network rules (checkNetworks, ch
   assert.doesNotMatch(code("  // checkNetworks(g);\n  /* checkNetworks(g); */\n  x(); // then checkNetworks(g)\n", false), /\bcheckNetworks\(/);
   assert.doesNotMatch(code("    # check_networks(g)\n    x()  # check_networks(g)\n", true), /\bcheck_networks\(/);
   assert.match(code("  checkNetworks(g); // checked\n", false), /\bcheckNetworks\(/);
+  // (nor does one written in a string literal)
+  for (const lit of ['"checkNetworks(g)"', "'checkNetworks(g)'", "`checkNetworks(g)`"]) assert.doesNotMatch(code(`  const s = ${lit};\n`, false), /\bcheckNetworks\(/, lit);
+  for (const lit of ['"check_networks(g)"', "'check_networks(g)'", '"""check_networks(g)"""', "'''\ncheck_networks(g)\n'''"]) assert.doesNotMatch(code(`    s = ${lit}\n`, true), /\bcheck_networks\(/, lit);
+  assert.match(code('  x("a // b"); checkNetworks(g);\n', false), /\bcheckNetworks\(/, "a // inside a string isn't a comment");
   // (and no other grant verifier exists to miss it)
   const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py")];
   const defs = files.flatMap((p) => (readFileSync(p, "utf8").match(/(export (async )?function verifyGrant\(|def verify_grant\()/g) ?? []).map(() => rel(p)));

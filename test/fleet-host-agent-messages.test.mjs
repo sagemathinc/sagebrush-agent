@@ -12,7 +12,7 @@ import { FleetError, newId, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs"
 import { CONNS_MAX, LINE_MAX, SUN_PATH_MAX, agentEndpoints, socketPath } from "../lib/fleet/host/agent-endpoint.mjs";
 import { agentSend, parseAddress } from "../lib/fleet/host/agent-send.mjs";
 import { TOOLS, callTool, serveMcp } from "../lib/fleet/host/agent-mcp.mjs";
-import { MCP_NAME, argvOf, toolArgs } from "../lib/fleet/host/user-clis.mjs";
+import { MCP_NAME, argvOf, cliAdapter, toolArgs, toolEnv } from "../lib/fleet/host/user-clis.mjs";
 import { Outbox } from "../lib/fleet/host/outbox.mjs";
 import { sender } from "../lib/fleet/host/sender.mjs";
 import { peerMessages } from "../lib/fleet/host/peer-messages.mjs";
@@ -308,7 +308,7 @@ test("the agent's MCP server: initialize, tools/list (message_send, message_stat
   assert.deepEqual(TOOLS.map((x) => x.inputSchema.required), [["to", "text"], ["id"]]);
 });
 
-test("a turn's CLI is given the agent's tools: claude's --mcp-config and --allowedTools (each one value), codex's config overrides before its subcommand, opencode nothing; no tools, no change", () => {
+test("a turn's CLI is given the agent's tools: claude's --mcp-config and --allowedTools (each one value), codex's config overrides before its subcommand, opencode's inline config in its environment (never over the person's); no tools, no change", () => {
   const tools = { command: "/usr/bin/node", args: ["/opt/sb/bin/sagebrush-agent.mjs", "host", "--user", "mcp", "--socket", "/s/agents/A/run/host.sock"] };
   const claude = argvOf({ cli: "claude", model: null, args: ["--x"] }, "sid", tools);
   const cfg = claude.find((x) => x.startsWith("--mcp-config="));
@@ -319,6 +319,17 @@ test("a turn's CLI is given the agent's tools: claude's --mcp-config and --allow
   assert.deepEqual(codex.slice(0, 5), ["-c", `mcp_servers.sagebrush.command="/usr/bin/node"`, "-c", `mcp_servers.sagebrush.args=${JSON.stringify(tools.args)}`, "exec"]);
   assert.deepEqual(argvOf({ cli: "opencode", model: null, args: [] }, null, tools), argvOf({ cli: "opencode", model: null, args: [] }, null));
   assert.deepEqual(toolArgs("claude", null), []);
+  // (opencode: an inline config layer in its environment, the released v1 shape; never over the person's own)
+  const base = { PATH: "/usr/bin" };
+  const oc = toolEnv("opencode", tools, base);
+  assert.deepEqual(JSON.parse(oc.env.OPENCODE_CONFIG_CONTENT), { mcp: { sagebrush: { type: "local", command: [tools.command, ...tools.args], enabled: true } } });
+  assert.equal(oc.env.PATH, "/usr/bin");
+  assert.equal(base.OPENCODE_CONFIG_CONTENT, undefined, "the host's environment isn't changed");
+  const mine = toolEnv("opencode", tools, { OPENCODE_CONFIG_CONTENT: "{\"theme\":\"x\"}" });
+  assert.equal(mine.env.OPENCODE_CONFIG_CONTENT, "{\"theme\":\"x\"}");
+  assert.match(mine.note, /OPENCODE_CONFIG_CONTENT is already set/);
+  for (const cli of ["claude", "codex"]) assert.deepEqual(toolEnv(cli, tools, base), { env: base });
+  assert.deepEqual(toolEnv("opencode", null, base), { env: base });
   assert.deepEqual(argvOf({ cli: "claude", model: null, args: [] }, null), ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
 });
 
@@ -346,4 +357,35 @@ test("the agent's endpoint follows its runner: opened at activate (the turn's CL
   await th.drain(1000);
   assert.equal(ep.has(a), false);
   assert.equal(existsSync(socketPath(s, a)), false);
+});
+
+test("an opencode turn is spawned with its tools in OPENCODE_CONFIG_CONTENT (and the person's own variable kept, noted once); its argv is unchanged", () => {
+  const tools = { command: "/n", args: ["mcp", "/s/host.sock"] };
+  const spawned = [], notes = [];
+  const fakeProc = () => ({ pid: undefined, stdout: new PassThrough(), on() { return this; } });
+  const spawnFn = (bin, argv, opts) => { spawned.push({ argv, env: opts.env }); return fakeProc(); };
+  const s = tmpDir("sb-oc-");
+  for (const env of [{ PATH: "/usr/bin" }, { PATH: "/usr/bin", OPENCODE_CONFIG_CONTENT: "{}" }]) {
+    const cli = cliAdapter({ runtime: { cli: "opencode", model: null, args: [] }, cwd: s, env, tools: () => tools, spawnFn, onEvent: () => {}, onExit: () => {}, onNote: (n) => notes.push(n) });
+    for (let i = 0; i < 2; i++) { try { cli.spawn().write(JSON.stringify({ type: "user", message: { role: "user", content: "hi" } })); } catch { /* (no pid: EPIPE) */ } }
+  }
+  assert.equal(spawned.length, 4);
+  assert.deepEqual(JSON.parse(spawned[0].env.OPENCODE_CONFIG_CONTENT).mcp.sagebrush.command, ["/n", "mcp", "/s/host.sock"]);
+  assert.deepEqual(spawned[0].argv, argvOf({ cli: "opencode", model: null, args: [] }, null));
+  assert.equal(spawned[2].env.OPENCODE_CONFIG_CONTENT, "{}", "the person's own kept");
+  assert.equal(notes.filter((n) => /OPENCODE_CONFIG_CONTENT/.test(n)).length, 1, "noted once for that agent's CLI");
+});
+
+test("a retirement closes an endpoint this host never opened (a crashed host's socket at its path): unlinked, so a client finds nothing", async (t) => {
+  const s = tmpDir("sb-ep-");
+  const a = newId();
+  mkdirSync(join(s, "agents", a, "run"), { recursive: true, mode: 0o700 });
+  // (a socket left by a host that crashed: bound by another server, its file still there once that one is gone)
+  const old = net.createServer();
+  await new Promise((r) => old.listen(socketPath(s, a), r));
+  const ep = agentEndpoints({ stateDir: s, api: () => null });
+  t.after(() => { ep.closeAll(); old.close(); });
+  assert.equal(ep.has(a), false);
+  ep.close(a);
+  assert.equal(existsSync(socketPath(s, a)), false, "unlinked");
 });

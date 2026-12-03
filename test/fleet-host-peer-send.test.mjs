@@ -3,7 +3,7 @@
 // on B. Then A's dialed session is rechecked and closed once B's certificate no longer verifies against A's chain, and
 // a dial after A's close publishes nothing.
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert } from "../lib/fleet/index.mjs";
@@ -141,4 +141,32 @@ test("an agent's tools end to end: message_send over its endpoint reaches an age
   await ha.hub.retire(aAgent, "revoked");
   assert.equal(existsSync(sock), false);
   assert.match((await callTool(sock, "message_send", { to: aPeer, text: "x" })).content[0].text, /^refused: unavailable/);
+});
+
+test("a recipient retired here (fenced transferred, no browser slot) receives nothing: the sweep closes its endpoint, and a message to it, from this host or another, is refused not_granted with nothing in its inbox", async (t) => {
+  const F = await fleetOf();
+  const A = await F.mkHost(), B = await F.mkHost();
+  const tag = newId(), sender = newId(), gone = newId(), far = newId();
+  const gA = await F.grant(A, [{ agent: sender, broker: ["messages"], tags: [tag] }, { agent: gone, broker: ["messages"], tags: [tag] }]);
+  const gB = await F.grant(B, [{ agent: far, broker: ["messages"], tags: [tag] }]);
+  const ha = await hostOn(t, F, A, gA, { listen: ["127.0.0.1:0"], active: [sender, gone] });
+  const hb = await hostOn(t, F, B, gB, { listen: [], active: [far] });
+  writeFileSync(join(hb.dir, PEERS_FILE), JSON.stringify({ v: 1, peers: { [A.host]: { cert: b64(A.bytes), urls: [`ws://127.0.0.1:${ha.L.addresses()[0].port}`] } } }), { mode: 0o600 });
+  await ha.endpoints.open(sender); await ha.endpoints.open(gone); await hb.endpoints.open(far);
+  // (the recipient is transferred away: its fence, then the sweep)
+  mkdirSync(join(ha.dir, "fence", "transferred"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(ha.dir, "fence", "transferred", gone), "", { mode: 0o600 });
+  await ha.hub.sweep();
+  assert.equal(ha.endpoints.has(gone), false, "its endpoint closed");
+  assert.equal(existsSync(socketPath(ha.dir, gone)), false);
+  assert.ok(ha.endpoints.has(sender), "another agent's stays");
+  const call = async (h, agent, args) => { const r = await callTool(socketPath(h.dir, agent), "message_send", args); assert.ok(!r.isError, r.content[0].text); return r.structuredContent.id; };
+  const near = await call(ha, sender, { to: gone, text: "same host" });
+  const away = await call(hb, far, { to: `${gone}@${A.host}`, text: "from another host" });
+  for (const [h, agent, id] of [[ha, sender, near], [hb, far, away]]) {
+    assert.ok(await until(() => h.hub.outbox.outcome(id, agent)?.status === "refused"), `refused (${JSON.stringify(h.hub.outbox.outcome(id, agent))})`);
+    assert.equal(h.hub.outbox.outcome(id, agent).reason, "not_granted");
+  }
+  const inbox = join(ha.dir, "inbox", gone);
+  assert.equal(existsSync(inbox) ? readdirSync(inbox).filter((x) => x.endsWith(".json")).length : 0, 0, "nothing delivered");
 });

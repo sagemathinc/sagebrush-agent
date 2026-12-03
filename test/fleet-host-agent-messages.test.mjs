@@ -395,3 +395,119 @@ test("a retirement closes an endpoint this host never opened (a crashed host's s
   ep.close(a);
   assert.equal(existsSync(socketPath(s, a)), false, "unlinked");
 });
+
+// ---- the review's rows (each a case that once went wrong) ---------------------------------------------------------------
+
+test("closing an endpoint never reaches through a symlink: an agent's run/ or its own directory linked to another agent's leaves that agent's socket in place", async (t) => {
+  const s = tmpDir("sb-ep-");
+  const ep = agentEndpoints({ stateDir: s, api: () => null });
+  t.after(() => ep.closeAll());
+  const victim = newId();
+  await ep.open(victim);
+  const vs = socketPath(s, victim);
+  // (run/ a symlink to the victim's run/)
+  const a = newId();
+  mkdirSync(join(s, "agents", a), { mode: 0o700 });
+  symlinkSync(join(s, "agents", victim, "run"), join(s, "agents", a, "run"));
+  ep.close(a);
+  assert.ok(lstatSync(vs).isSocket(), "run/ linked: the victim's socket stays");
+  // (the agent's own directory a symlink to the victim's)
+  const b = newId();
+  symlinkSync(join(s, "agents", victim), join(s, "agents", b));
+  ep.close(b);
+  assert.ok(lstatSync(vs).isSocket(), "agents/<b> linked: the victim's socket stays");
+  await assert.rejects(ep.open(b), (e) => e.code === "bad_form", "and opening through it is refused");
+  assert.ok(lstatSync(vs).isSocket());
+  assert.equal((await ask(vs, { id: 1, op: "status", message: "x" })).code, "unavailable", "the victim still answers");
+});
+
+test("an endpoint closed while it was still opening: that open settles, and a reopen serves", async (t) => {
+  const s = tmpDir("sb-ep-");
+  const ep = agentEndpoints({ stateDir: s, api: () => ({ send: () => ({}), status: () => ({ status: "unknown" }) }) });
+  t.after(() => ep.closeAll());
+  const a = newId();
+  let settled = false;
+  const first = ep.open(a).then(() => { settled = true; }, () => { settled = true; });
+  ep.close(a);
+  await ep.open(a);
+  assert.ok(await until(() => settled, 150), "the first open settled");
+  await first;
+  assert.ok(ep.has(a));
+  assert.deepEqual((await ask(socketPath(s, a), { id: 1, op: "status", message: "x" })).result, { status: "unknown" }, "the reopened endpoint serves");
+});
+
+test("text that isn't well-formed Unicode (a lone surrogate) is refused at the send, bad_form, whichever route it would take; supplementary characters are fine", () => {
+  const s = tmpDir("sb-send-");
+  const outbox = new Outbox(s, { self: SELF.host });
+  const a = newId();
+  const api = agentSend({ self: SELF.host, outbox, sender: { kick: () => {} }, grantEntry: () => ({ agent: a, broker: ["messages"], tags: [] }), active: () => true });
+  for (const to of [newId(), `${newId()}@${newId()}`]) {
+    assert.throws(() => api.send(a, { to, text: "half \ud800 a pair" }), (e) => e.code === "bad_form", to);
+    assert.throws(() => api.send(a, { to, text: "\udc00" }), (e) => e.code === "bad_form", to);
+    assert.ok(api.send(a, { to, text: "a pair 😀 is fine" }).id);
+  }
+  assert.equal(outbox.pending().length, 2, "only the well-formed ones are queued");
+});
+
+test("a message to this host's own agent delivered just before a crash, its outcome unrecorded, is delivered after a restart at or past its deadline, never expired", async (t) => {
+  const s = tmpDir("sb-local-");
+  const tag = newId(), a = newId(), b = newId();
+  const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
+  grant.tags = [{ tag, name: "n" }];
+  let clock = Date.now();
+  const now = () => clock;
+  const build = () => {
+    const outbox = new Outbox(s, { self: SELF.host, now });
+    const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+      active: () => true, marks: { isDelivered: () => false }, now, keepLocal: (id) => outbox.outcome(id)?.status === "pending" });
+    const snd = sender({ self: SELF, outbox, now, local: (m) => pm.local(m), localDelivered: (id) => pm.localDelivered(id), resolve: async () => null, hub: { peers: new Map() },
+      sign: async () => { throw new Error("never signed"); }, chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+    t.after(() => snd.stop());
+    return { outbox, pm, snd };
+  };
+  for (const late of [0, 1, 3_600_000]) {
+    const h = build();
+    const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: `run ${late}`, life_ms: 60_000 });
+    // (delivered into the inbox and the ledger, then the crash: the outbox never hears of it)
+    assert.equal(h.pm.local(m).status, "delivered");
+    clock = m.not_after_ms + late;
+    const r = build();
+    r.snd.kick(SELF.host);
+    await r.snd.idle();
+    assert.equal(r.outbox.outcome(m.id, a)?.status, "delivered", `restarted ${late} ms past the deadline`);
+    clock = Date.now();
+  }
+  const inbox = readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json"));
+  assert.equal(inbox.length, 3, "each delivered once");
+});
+
+test("the MCP server answers a request that isn't a request object with -32600 and goes on; it negotiates a version it speaks; a call whose arguments its schema refuses is -32602, never sent to the host", async (t) => {
+  const s = tmpDir("sb-mcp-");
+  const calls = [];
+  const ep = agentEndpoints({ stateDir: s, api: () => ({ send: (agent, req) => { calls.push(req); return { id: "M" }; }, status: (_a, id) => { calls.push({ id }); return { status: "unknown" }; } }) });
+  t.after(() => ep.closeAll());
+  const a = newId();
+  await ep.open(a);
+  const input = new PassThrough(), output = new PassThrough();
+  const lines = [];
+  output.setEncoding("utf8");
+  let obuf = "";
+  output.on("data", (d) => { obuf += d; let i; while ((i = obuf.indexOf("\n")) >= 0) { lines.push(JSON.parse(obuf.slice(0, i))); obuf = obuf.slice(i + 1); } });
+  const done = serveMcp({ socket: socketPath(s, a), input, output });
+  const raw = async (text, pick) => { const n = lines.length; input.write(`${text}\n`); assert.ok(await until(() => lines.length > n)); return pick ? lines.find(pick) : lines.at(-1); };
+  const rpc = (id, method, params) => raw(JSON.stringify({ jsonrpc: "2.0", id, method, params }), (l) => l.id === id);
+  assert.equal((await rpc(1, "initialize", { protocolVersion: "1900-01-01" })).result.protocolVersion, "2025-06-18", "an unknown version: our newest");
+  assert.equal((await rpc(2, "initialize", { protocolVersion: "2025-03-26" })).result.protocolVersion, "2025-03-26", "a version we speak: kept");
+  for (const bad of ['"just a string"', "42", "null", "[1,2]", '{"jsonrpc":"2.0","id":7}']) {
+    const r = await raw(bad);
+    assert.equal(r.error.code, -32600, bad);
+  }
+  assert.deepEqual((await rpc(3, "ping")).result, {}, "and the server goes on");
+  for (const [name, args] of [["message_status", { id: "M", label: "x" }], ["message_status", {}], ["message_status", { id: 5 }], ["message_send", { to: "B" }], ["message_send", { to: "B", text: "x", from: "C" }], ["message_send", null]]) {
+    assert.equal((await rpc(`c-${name}-${JSON.stringify(args)}`, "tools/call", { name, arguments: args })).error.code, -32602, `${name} ${JSON.stringify(args)}`);
+  }
+  assert.deepEqual(calls, [], "none reached the host");
+  assert.deepEqual((await rpc(4, "tools/call", { name: "message_status", arguments: { id: "M" } })).result.structuredContent, { status: "unknown" });
+  input.end();
+  await done;
+});

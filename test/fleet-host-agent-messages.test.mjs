@@ -953,3 +953,97 @@ test("an id held by a pending entry for one recipient is never finished for anot
   assert.deepEqual([r.status, r.reason], ["refused", "not_granted"]);
   assert.deepEqual(files(A), []);
 });
+
+test("two messages with the same content at one seq stay two: a delivered entry keeps its claim on its seq past its own deadline (while another could still name that seq), so the other, restarted twice between their deadlines, never confirms against the first one's file", () => {
+  const s = tmpDir("sb-claim-"), pdir = join(s, "peer"), host = newId(), agent = newId(), A = newId(), B = newId();
+  const S = 9_000_000, m = { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: "the same", from: { kind: "agent", name: "x@h" } };
+  mkdirSync(pdir, { recursive: true });
+  mkdirSync(join(s, "inbox", agent), { recursive: true });
+  writeFileSync(join(s, "inbox", agent, `${S}.json`), JSON.stringify({ seq: S, ...m }));
+  // (A delivered at S; B, the same content, recorded at S too, its move to the next seq never recorded; A's deadline first)
+  const P = (id, notAfter) => JSON.stringify({ k: "pending", from_host: host, id, agent, seq: S, not_after_ms: notAfter, m });
+  writeFileSync(join(pdir, "delivered.jsonl"), [P(A, S + 1000), JSON.stringify({ k: "done", from_host: host, id: A }), P(B, S + 3_000_000)].join("\n") + "\n");
+  const open = () => new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S + 2000, keep: (_h, id) => id === B });
+  open();
+  const L = open(); // (twice: the first compaction's rewrite is what a lost claim would not survive)
+  assert.equal(L.state(host, B), "pending", "B isn't A's file");
+  assert.equal(L.settle(host, B), "pending");
+  assert.equal(L.deliver({ from_host: host, id: B, agent, not_after_ms: S + 3_000_000, m }), S + 1, "B gets a file of its own");
+  assert.equal(readdirSync(join(s, "inbox", agent)).filter((x) => x.endsWith(".json")).length, 2);
+});
+
+test("a confirmed delivery is durable first: while the inbox directory can't be synced, a file already there is not recorded done (the outcome stays unknown, nothing reported delivered); once it syncs, delivered, one copy", async (t) => {
+  const s = tmpDir("sb-durable-");
+  const tag = newId(), a = newId(), b = newId();
+  const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
+  const inbox = join(s, "inbox", b);
+  let failSync = true;
+  const dirs = new Map();
+  const fsx = new Proxy(fs, { get: (o, k) => {
+    if (k === "openSync") return (p, ...r) => { const fd = o.openSync(p, ...r); dirs.set(fd, String(p)); return fd; };
+    if (k === "closeSync") return (fd) => { dirs.delete(fd); return o.closeSync(fd); };
+    if (k === "fsyncSync") return (fd) => { if (failSync && dirs.get(fd) === inbox) throw Object.assign(new Error("EIO"), { code: "EIO" }); return o.fsyncSync(fd); };
+    return o[k];
+  } });
+  const outbox = new Outbox(s, { self: SELF.host });
+  const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: () => true, marks: { isDelivered: () => false }, fsx, keepLocal: (id) => outbox.keeps(id) });
+  const wakes = [];
+  const snd = sender({ self: SELF, outbox, timers: { set: (fn) => { wakes.push(fn); return wakes.length; }, clear: () => {} }, local: (m) => pm.local(m),
+    localDelivered: (id) => pm.localDelivered(id), resolve: async () => null, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); },
+    chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+  t.after(() => snd.stop());
+  const m = outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: "durable first", life_ms: 60_000 });
+  snd.kick(SELF.host);
+  await snd.idle();
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 1, "its file linked");
+  assert.equal(outbox.outcome(m.id, a)?.status, "pending", "the sync failed: unknown");
+  wakes.at(-1)();
+  await snd.idle();
+  assert.equal(outbox.outcome(m.id, a)?.status, "pending", "a retry finds the file but can't make it durable: still unknown");
+  assert.equal(pm.ledger.state(SELF.host, m.id), "pending", "never recorded done");
+  failSync = false;
+  wakes.at(-1)();
+  await snd.idle();
+  assert.equal(outbox.outcome(m.id, a)?.status, "delivered");
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 1, "one copy");
+});
+
+test("a retry of a delivered id with other text is refused bad_form, never answered delivered: with its done recorded, and with the done lost", async () => {
+  for (const doneLost of [false, true]) {
+    const s = tmpDir("sb-retext-"), tag = newId(), a = newId(), b = newId();
+    const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
+    const build = () => peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+      active: () => true, marks: { isDelivered: () => false }, keepLocal: () => true });
+    const id = newId(), not_after_ms = Date.now() + 60_000;
+    assert.equal(build().local({ id, from_agent: a, to_host: SELF.host, to_agent: b, text: "the original", not_after_ms }).status, "delivered");
+    const ledgerPath = join(s, "peer", "delivered.jsonl");
+    if (doneLost) writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").split("\n").filter((l) => !l.includes('"k":"done"')).join("\n"));
+    const pm = build();
+    const r = pm.local({ id, from_agent: a, to_host: SELF.host, to_agent: b, text: "changed text", not_after_ms });
+    assert.deepEqual([r.status, r.reason], ["refused", "bad_form"], `done lost: ${doneLost}`);
+    assert.equal(pm.local({ id, from_agent: a, to_host: SELF.host, to_agent: b, text: "the original", not_after_ms }).status, "delivered", "the message itself still is");
+    const files = readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json"));
+    assert.deepEqual(files.map((x) => JSON.parse(readFileSync(join(s, "inbox", b, x), "utf8")).body), ["the original"]);
+  }
+});
+
+test("a tools/call without a tool name, or with a non-string one, is invalid params (-32602), never a tool's result; the next request is served", async (t) => {
+  const s = tmpDir("sb-mcp-name-");
+  const ep = agentEndpoints({ stateDir: s, api: () => ({ send: () => ({ id: "M" }), status: () => ({ status: "unknown" }) }) });
+  t.after(() => ep.closeAll());
+  const a = newId();
+  await ep.open(a);
+  const input = new PassThrough(), output = new PassThrough(), lines = [];
+  output.setEncoding("utf8");
+  let buf = "";
+  output.on("data", (d) => { buf += d; let i; while ((i = buf.indexOf("\n")) >= 0) { lines.push(JSON.parse(buf.slice(0, i))); buf = buf.slice(i + 1); } });
+  serveMcp({ socket: socketPath(s, a), input, output });
+  const rpc = async (id, method, params) => { input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`); assert.ok(await until(() => lines.some((l) => l.id === id))); return lines.find((l) => l.id === id); };
+  for (const [i, params] of [{}, { name: 42 }, { name: null, arguments: {} }].entries()) {
+    const r = await rpc(`n${i}`, "tools/call", params);
+    assert.equal(r.error?.code, -32602, JSON.stringify(params));
+    assert.deepEqual((await rpc(`p${i}`, "ping", {})).result, {});
+  }
+  input.end();
+});

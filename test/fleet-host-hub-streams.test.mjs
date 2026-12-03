@@ -435,7 +435,10 @@ test("every browser streams session the hub serves sends the host's encrypted ke
   assert.equal(w.cl.state, "open");
 });
 
-test("user mode runs the listener's WebSocket keepalive on browser sessions too (half-open detection), as on peers", async () => {
-  const { KEEPALIVE_KINDS } = await import("../lib/fleet/host/user-mode.mjs");
+test("user mode runs the listener's WebSocket keepalive on peers (with its deadline) and browser sessions (pings only, no deadline)", async () => {
+  const { KEEPALIVE_KINDS, keepAliveFor } = await import("../lib/fleet/host/user-mode.mjs");
   assert.deepEqual([...KEEPALIVE_KINDS].sort(), ["browser", "peer"]);
+  const calls = [];
+  for (const kind of ["peer", "browser", "drive"]) keepAliveFor({ kind, keepalive: (...a) => calls.push([kind, ...a]) });
+  assert.deepEqual(calls, [["peer"], ["browser", undefined, 0]]);
 });

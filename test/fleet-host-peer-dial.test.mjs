@@ -615,6 +615,18 @@ test("keepalive: pings a peer that answers keep the session open; a peer gone si
   assert.equal(ws2.pings, 0);
 });
 
+test("keepalive with deadMs 0 (a browser page's): pings, but a session silent past any deadline is never ended by it", async () => {
+  const ws = fakeWs();
+  ws.pings = 0;
+  ws.ping = () => { ws.pings++; }; // (no pong, no frame: an idle page behind a proxy that drops pongs)
+  const s = liveSession(ws, { kind: "browser", reply: fakeReply(), at: 0 });
+  s.keepalive(10, 0);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(s.closed, false);
+  assert.ok(ws.pings >= 5);
+  s.close(1000);
+});
+
 test("keepalive: a peer whose pongs never arrive (a proxy drops them) but who keeps sending frames is not cut; once it is silent too, it is", async () => {
   const ws = fakeWs();
   ws.ping = () => {}; // (no pong, ever)

@@ -139,6 +139,10 @@ mod tests {
         // (an overlap through an encoded byte: the second copy starts inside the first's escape-free part)
         assert_eq!(scrub("<abcd%4FVefg>"), "<[redacted]>");
         assert_eq!(scrub("apart: abcdOV, dOVefg."), "apart: [redacted], [redacted].");
+        // (at one offset the longest copy wins: a shorter secret that is a prefix of a longer one mustn't end the span)
+        register("PRE");
+        register("PREfix-long");
+        assert_eq!(scrub("<PREfix-long>"), "<[redacted]>");
     }
 
     #[test]

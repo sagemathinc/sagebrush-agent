@@ -941,6 +941,12 @@ test("an id held by a pending entry for one recipient is never finished for anot
   }
   assert.deepEqual([files(A), files(B)], [[], []], "nothing written at A or B");
   assert.equal(pm.ledger.state(SELF.host, id), "pending", "A's entry still waits (for its own sender's retry, under A's rights)");
+  // (the same id to A itself, A now active, with other text: still another message, refused, nothing written)
+  const pm2 = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: () => true, marks: { isDelivered: () => false }, now: () => now, keepLocal: () => true });
+  const other = pm2.local({ id, from_agent: a, to_host: SELF.host, to_agent: A, text: "not what A's entry holds", not_after_ms: now + 60_000 });
+  assert.deepEqual([other.status, other.reason], ["refused", "bad_form"]);
+  assert.deepEqual([files(A), files(B)], [[], []], "nothing written for the other text");
   // (and A's own retry, A inactive, is refused by the rights before anything is written)
   const r = pm.local({ id, from_agent: a, to_host: SELF.host, to_agent: A, text: "for A", not_after_ms: now + 60_000 });
   assert.deepEqual([r.status, r.reason], ["refused", "not_granted"]);

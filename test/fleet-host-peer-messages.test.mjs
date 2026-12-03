@@ -59,7 +59,7 @@ async function fleetOf() {
  * B listens, runs peerMessages; A dials B. Returns helpers: send(frame) from A, the receipts A got, B's inbox.
  * opts: { bAgents, aAgents (grants' entries), active (B's active agents), skipGrant }.
  */
-async function pair(t, { aGen = 1 } = {}) {
+async function pair(t, { aGen = 1, fsx } = {}) {
   const F = await fleetOf();
   const A = await F.mkHost(), B = await F.mkHost();
   const tag = newId(), aAgent = newId(), bAgent = newId(), bOther = newId(), bQuiet = newId();
@@ -83,7 +83,7 @@ async function pair(t, { aGen = 1 } = {}) {
     if (revoked.has(c.hash) || revokedIn.get(ch)?.has(c.hash)) throw new FleetError("host_revoked", "revoked");
   };
   const PM = peerMessages({ self: { host: B.host, aud: AUD, fleet: F.fleet }, stateDir, chain: () => chainState, peerLive, ownGrant: () => ({ gen: gB.body.gen, body: gB.body }),
-    ownGrantBytes: () => gB.bytes, active: (a) => active.has(a), marks: { isDelivered: () => false }, syncChain: () => syncs.push(1), audit: (l) => audits.push(l) });
+    ownGrantBytes: () => gB.bytes, active: (a) => active.has(a), marks: { isDelivered: () => false }, syncChain: () => syncs.push(1), audit: (l) => audits.push(l), fsx });
   const ldir = mkdtempSync(join(tmpdir(), "fleet-peermsg-l-"));
   const lock = await lockDir(ldir);
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: B.host, aud: AUD, fleet: F.fleet }, encKey: B.encKey, cert: B.cert, chain: () => F.chain,
@@ -256,6 +256,24 @@ test("checkAgentMessage's refusals reach the sender as final receipts: no messag
   const r = P.got.filter((f) => f.op === "receipt").at(-1);
   assert.deepEqual([r.id, r.status, r.reason], [otherId, "refused", "bad_form"]);
   assert.equal(P.inbox().length, 0, "nothing delivered by any of these");
+});
+
+test("a peer's message whose file landed but whose `done` append failed stays delivered on the resend after its recipient retired: the disk is asked before the rights, and nothing is written again", async (t) => {
+  let failDone = true;
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "writeSync" ? (fd, buf, ...r) => {
+    if (failDone && String(buf).includes('"k":"done"')) { failDone = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); }
+    return o.writeSync(fd, buf, ...r);
+  } : o[k]) });
+  const P = await pair(t, { fsx });
+  await P.sendGrant();
+  const m = P.msg({ grant_digest: P.digestOf() });
+  const first = await P.sendMsg(m);
+  assert.deepEqual([first.status, first.reason], ["retry", "outcome_unknown"], "the done append failed: unknown to the sender");
+  assert.equal(P.inbox().length, 1, "its file landed");
+  P.active.delete(P.bAgent);
+  const again = await P.sendMsg(m);
+  assert.equal(again.status, "delivered");
+  assert.equal(P.inbox().length, 1, "one copy");
 });
 
 test("transient outcomes are retries: past MESSAGE_RATE_PER_MIN from one sending agent -> retry rate with retry_after_ms; a chain ahead of this host's -> retry chain_first, and a chain sync is asked for", async (t) => {

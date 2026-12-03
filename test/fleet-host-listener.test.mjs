@@ -12,6 +12,7 @@ import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprin
 import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore, prologueBytes } from "../lib/fleet/channel/accept.mjs";
 import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
+import { openBrowserSession } from "../lib/fleet/core/verify.mjs";
 import { BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
@@ -41,6 +42,7 @@ async function setup(t, { bounds, live = () => {}, devPageOrigins, extra = () =>
   const grantState = { body: null, allow: true };
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: me.host, aud: AUD, fleet }, encKey: me.encKey, cert: me.cert, chain: () => chain, store,
     live: (r, sc) => live(r, sc), currentGrant: () => grantState.body, allowHostScope: () => grantState.allow, peerLive: (c) => { if (revoked.has(c.body.host)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
+    recheckRecord: (x) => openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet, chain, now: Date.now() }),
     onSession: (s) => sessions.push(s), log: (e) => events.push(e), ...(bounds ? { bounds } : {}), ...(devPageOrigins ? { devPageOrigins } : {}), ...extra(chain) });
   t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const port = L.addresses()[0].port;
@@ -208,6 +210,7 @@ test("freshness: a handshake re-reads first and is refused when the heads aren't
   const revokedAgents = new Set();
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
     chain: () => s.chain, store: s.store, live: (r) => { if (revokedAgents.has(r.agent)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
+    recheckRecord: (x) => openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: s.fleet, chain: s.chain, now: Date.now() }),
     peerLive: () => {}, onSession: (x) => s.sessions.push(x), freshness: fr, intervalMs: 3_600_000 });
   t.after(() => L.close());
   s.port = L.addresses()[0].port;
@@ -253,6 +256,7 @@ test("a browser whose record is revoked in the await gap before publication is n
     //  as a microtask: it lands while the accept's awaits resume, after every check of the accept and before
     //  publication, so only the listener's final synchronous check sees it)
     live: (r) => { if (calls++ === 1) queueMicrotask(() => revokedAgents.add(r.agent)); if (revokedAgents.has(r.agent)) throw Object.assign(new Error("revoked"), { code: "revoked" }); },
+    recheckRecord: (x) => openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: s.fleet, chain: s.chain, now: Date.now() }),
     peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000 });
   t.after(() => L.close());
   s.port = L.addresses()[0].port;
@@ -292,7 +296,7 @@ test("a browser whose device is removed by a chain replaced in the await gap bef
   assert.equal(s.sessions.length, before, "nothing published");
 });
 
-test("the user mode's listener (startHostListener): a browser is admitted only for an agent whose grant entry carries the browser right, at the grant's generation, active on this host; listen [] starts none", async (t) => {
+test("the user mode's listener (startHostListener): a browser is admitted only for an agent whose grant entry carries the browser right, at the grant's generation, active on this host; listen [] binds nothing but still dials", async (t) => {
   const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
   const s = await setup(t);
   await s.L.close();
@@ -306,7 +310,13 @@ test("the user mode's listener (startHostListener): a browser is admitted only f
   const hub = { handlers: new Set(), sessions: new Set(), providers: new Map(), on(fn) { this.handlers.add(fn); return () => this.handlers.delete(fn); } };
   const events = [];
   const stop = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) }); // (the grant reader: its cycle, current)
-  assert.equal(await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: [] }), null, "listen []: none");
+  // (listen []: a host that only dials out binds nothing, but has the dial path: hub.peers and hub.dial)
+  const D = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: [] });
+  assert.deepEqual(D.addresses(), [], "listen []: no address bound");
+  assert.equal(typeof hub.dial, "function", "listen []: hub.dial all the same");
+  assert.ok(hub.peers, "listen []: hub.peers all the same");
+  await D.close();
+  delete hub.dial;
   const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: ["127.0.0.1:0"], ephemeral: true });
   t.after(() => L.close());
   s.port = L.addresses()[0].port;
@@ -337,7 +347,6 @@ test("the session as the frame layer sees it: the verified signer (device, bindi
   const s = await setup(t);
   await s.L.close();
   let removed = false;
-  const { openBrowserSession } = await import("../lib/fleet/core/verify.mjs");
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
     chain: () => s.chain, store: s.store, live: () => {}, peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000,
     recheckRecord: async (x) => { if (removed) throw Object.assign(new Error("removed"), { code: "device_unknown" }); await openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: s.fleet, chain: s.chain, now: Date.now() }); } });
@@ -378,6 +387,7 @@ test("SEC B at b0faba2 (1): a socket that closes while an awaited step is pendin
   const freshness = { admit: () => { entered.resolve(); return fresh.p; }, refresh: async () => true, fresh: () => true };
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
     chain: () => s.chain, store: s.store, live: () => {}, onSession: (x) => s.sessions.push(x), log: (e) => s.events.push(e), freshness, intervalMs: 3_600_000,
+    recheckRecord: (x) => openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: s.fleet, chain: s.chain, now: Date.now() }),
     peerLive: () => { if (!peerHold) return; peerEntered.resolve(); return peerHold.p; } });
   t.after(() => L.close());
   s.port = L.addresses()[0].port;
@@ -562,7 +572,8 @@ test("the recheck ends a session past its record's not_after_ms too (4001), what
   await s.L.close();
   let clock = Date.now();
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: s.me.host, aud: AUD, fleet: s.fleet }, encKey: s.me.encKey, cert: s.me.cert,
-    chain: () => s.chain, store: s.store, live: () => {}, peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000, now: () => clock });
+    chain: () => s.chain, store: s.store, live: () => {}, peerLive: () => {}, onSession: (x) => s.sessions.push(x), intervalMs: 3_600_000, now: () => clock,
+    recheckRecord: (x) => openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: s.fleet, chain: s.chain, now: clock }) });
   t.after(() => L.close());
   s.port = L.addresses()[0].port;
   const r = await browserOpen(s, s.session());
@@ -783,6 +794,14 @@ test("DEV ONLY dev_page_origins: only exact loopback http origins, at most 4, an
   await assert.rejects(startListener({ listen: [], self: { host: newId(), aud: "https://sagebrush.space", fleet: newId() }, devPageOrigins: ["http://127.0.0.1:7783"] }), (e) => e.code === "bad_form", "the listener refuses it for PROD too");
   // (no audience at all, with an explicit channel origin: still refused, the dev audience must be named)
   await assert.rejects(startListener({ listen: [], origin: "https://channel-dev.sagebrush.space", self: { host: newId(), fleet: newId() }, devPageOrigins: ["http://127.0.0.1:7783"] }), (e) => e.code === "bad_form", "no audience");
+});
+
+test("the listener requires recheckRecord: without it (or with a non-function) it refuses to start, so a browser session can't outlive its device", async () => {
+  const self = { host: newId(), aud: "https://dev.sagebrush.space", fleet: newId() };
+  for (const recheckRecord of [undefined, null, true, {}]) {
+    await assert.rejects(startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self, live: () => {}, peerLive: () => {}, recheckRecord }),
+      (e) => e.code === "bad_form" && /recheckRecord/.test(e.message), String(recheckRecord));
+  }
 });
 
 test("Codex at 02cd069: a channel store that can't be read refuses the start and leaves the lock free, so the repaired store starts in the same process", async (t) => {

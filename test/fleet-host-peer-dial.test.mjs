@@ -17,6 +17,8 @@ import { EventEmitter } from "node:events";
 import { EARLY_FRAMES_MAX, PEER_RACE_MS, PeerUnreachable, SUPERSEDED, dialPeer, liveSession, peerPrologue, peerSessions, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
+// (these rows admit no browser: a browser record reaching the recheck is refused)
+const noBrowsers = () => { throw new FleetError("bad_form", "no browser in these rows"); };
 let n = 60;
 const key = () => keyFromSeed(new Uint8Array(32).fill(n++));
 const AD = new Uint8Array(0);
@@ -46,7 +48,7 @@ async function hostOn(t, F, h, { revoked = new Set(), freshness = null, peerLive
   const peerLive = live ?? ((c) => { if (revoked.has(c.body.host)) throw new FleetError("host_revoked", "revoked"); });
   const peers = peerSessions({ self });
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self, encKey: h.encKey, cert: h.cert, chain: () => F.chain, store: openChannelStore(dir, lock),
-    live: () => {}, peerLive, onSession: (s) => { accepted.push(s); peers.add(s); }, log: (e) => events.push(e), freshness, intervalMs: 3_600_000 });
+    live: () => {}, peerLive, recheckRecord: noBrowsers, onSession: (s) => { accepted.push(s); peers.add(s); }, log: (e) => events.push(e), freshness, intervalMs: 3_600_000 });
   t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const url = `ws://127.0.0.1:${L.addresses()[0].port}`;
   const dial = (to, extra = {}) => dialPeer({ self, encKey: h.encKey, certBytes: h.bytes, target: { certBytes: to.bytes, url: to.url }, chain: F.chain, peerLive, freshness, handshakeMs: 2000, ...extra });
@@ -569,6 +571,48 @@ test("the handoff's backlog is bounded too (deterministic, no socket timing): a 
   liveSession(late, { kind: "peer", reply: fakeReply(), at: 0, early: frames(EARLY_FRAMES_MAX) });
   late.emit("message", enc("one more"));
   assert.equal(late.closedWith, 1008, "one more arrival on a full backlog closes it");
+});
+
+test("keepalive: pings a peer that answers keep the session open; a peer gone silent (no pong for deadMs) has its socket ended and the session closed; no ping after the close, and a second keepalive adds none", async () => {
+  const pinged = (answer) => {
+    const ws = fakeWs();
+    ws.pings = 0;
+    ws.ping = () => { ws.pings++; if (answer()) queueMicrotask(() => ws.emit("pong")); };
+    return ws;
+  };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  let answering = true;
+  const ws = pinged(() => answering);
+  const s = liveSession(ws, { kind: "peer", reply: fakeReply(), at: 0 });
+  const closes = [];
+  s.onClose(() => closes.push("closed"));
+  s.keepalive(10, 60);
+  s.keepalive(10, 60); // (a second call: no second timer)
+  await wait(150);
+  assert.equal(s.closed, false, "answered: open");
+  assert.ok(ws.pings >= 5 && ws.pings <= 16, `one timer's pings (${ws.pings})`);
+  answering = false;
+  await wait(150);
+  assert.equal(s.closed, true, "silent past deadMs: closed");
+  assert.equal(ws.closedWith, 1006, "the socket terminated, not a close handshake with a gone peer");
+  await wait(5);
+  assert.deepEqual(closes, ["closed"]);
+  const after = ws.pings;
+  await wait(60);
+  assert.equal(ws.pings, after, "no ping after the close");
+  // (the deadline is its own: with pings far apart, a silent peer is ended deadMs after the start, not at a later tick)
+  const ws3 = pinged(() => false);
+  const s3 = liveSession(ws3, { kind: "peer", reply: fakeReply(), at: 0 });
+  s3.keepalive(400, 40);
+  await wait(150);
+  assert.equal(s3.closed, true, "ended at its deadline, before the first ping tick");
+  // (a session already closed starts none)
+  const ws2 = pinged(() => true);
+  const s2 = liveSession(ws2, { kind: "peer", reply: fakeReply(), at: 0 });
+  s2.close(1000);
+  s2.keepalive(10, 60);
+  await wait(50);
+  assert.equal(ws2.pings, 0);
 });
 
 test("dialPeer's own collection is bounded (deterministic): message 2 and EARLY_FRAMES_MAX + 1 frames in one synchronous burst, before the handoff can run, refuse the dial (limit) and end the socket; exactly the bound is handed over", async (t) => {

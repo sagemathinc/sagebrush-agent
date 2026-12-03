@@ -142,6 +142,9 @@ test("closed requests: each op's exact fields; restore is never one; refused bef
     { op: "backup", sources: ["/srv/sagebrush/agents/x/home"], host: "h1" },
     { op: "backup", sources: ["/a"], host: "h1", tags: ["sb-state=warm", "sb-run=r1"], parent: SNAP, excludes: ["*.tmp"] },
     { op: "backup", sources: ["/a"], host: "h1", parent: null },
+    { op: "backup", sources: ["/a"], host: "h1", uploads: 1, deadline_ms: 1 },
+    { op: "backup", sources: ["/a"], host: "h1", uploads: 32, deadline_ms: 7 * 24 * 3600 * 1000 },
+    { op: "backup", sources: ["/a"], host: "h1", inflight_mib: 64 }, { op: "backup", sources: ["/a"], host: "h1", inflight_mib: 1024 },
     { op: "readback", snapshot: SNAP }, { op: "check-data", part: 3, of: 30 },
     { op: "dump", snapshot: SNAP, path: "manifest.json" }, { op: "forget", snapshots: [SNAP] },
     { op: "add-key", password_file: "/run/sagebrush/pw" },
@@ -152,6 +155,9 @@ test("closed requests: each op's exact fields; restore is never one; refused bef
     { op: "backup", sources: [], host: "h" }, { op: "backup", sources: ["rel"], host: "h" }, { op: "backup", sources: ["/a/../b"], host: "h" },
     { op: "backup", sources: ["/a"], host: "" }, { op: "backup", sources: ["/a"], host: "h", tags: ["a,b=c"] },
     { op: "backup", sources: ["/a"], host: "h", parent: "abc" }, { op: "backup", sources: ["/a"], host: "h", ignore_ctime: true },
+    { op: "backup", sources: ["/a"], host: "h", uploads: 0 }, { op: "backup", sources: ["/a"], host: "h", uploads: 33 }, { op: "backup", sources: ["/a"], host: "h", uploads: 2.5 },
+    { op: "backup", sources: ["/a"], host: "h", inflight_mib: 63 }, { op: "backup", sources: ["/a"], host: "h", inflight_mib: 1025 },
+    { op: "backup", sources: ["/a"], host: "h", deadline_ms: 0 }, { op: "backup", sources: ["/a"], host: "h", deadline_ms: 7 * 24 * 3600 * 1000 + 1 },
     { op: "readback", snapshot: "ABC" }, { op: "check-data", part: 0, of: 30 }, { op: "check-data", part: 31, of: 30 },
     { op: "dump", snapshot: SNAP, path: "/abs" }, { op: "dump", snapshot: SNAP, path: "a/../b" },
     { op: "forget", snapshots: [] }, { op: "forget", snapshots: [SNAP, SNAP] }, { op: "prune", instant: true },
@@ -172,7 +178,7 @@ test("parseResult on its own: closed errors only, and the codes list matches the
 test("success is each op's exact shape, bound to the op asked: extra fields, an error beside ok, another op's shape are bad_result", () => {
   const snap = { id: SNAP, time: "2026-11-24T03:00:00Z", tree: "b".repeat(64), host: "h1", paths: ["/a"], tags: ["sb-state=good"], summary: null };
   const ok = (op, v) => parseResult(JSON.stringify({ ok: true, ...v }) + "\n", 0, null, "", op);
-  assert.equal(ok("backup", { snapshot: snap, cache_full: false }).ok, true);
+  assert.equal(ok("backup", { snapshot: snap, cache_full: false, uploaded_bytes: 7, uploads_peak: 3 }).ok, true);
   assert.equal(ok("readback", { snapshot: snap, findings: 0 }).ok, true);
   assert.equal(ok("snapshots", { snapshots: [snap, { ...snap, summary: { files_new: 1, files_changed: 0, files_unmodified: 2, total_files_processed: 3, total_bytes_processed: 10, data_added_packed: 5 } }] }).ok, true);
   for (const [op, v] of [
@@ -180,8 +186,13 @@ test("success is each op's exact shape, bound to the op asked: extra fields, an 
     ["forget", { forgotten: 1, unexpected: true }],
     ["snapshots", { forgotten: 1 }],
     ["forget", { snapshots: [] }],
-    ["backup", { snapshot: { ...snap, id: "short" }, cache_full: false }],
-    ["backup", { snapshot: { ...snap, extra: 1 }, cache_full: false }],
+    ["backup", { snapshot: { ...snap, id: "short" }, cache_full: false, uploaded_bytes: 0, uploads_peak: 0 }],
+    ["backup", { snapshot: { ...snap, extra: 1 }, cache_full: false, uploaded_bytes: 0, uploads_peak: 0 }],
+    // (the parallel uploader's counters: both there, whole and in range)
+    ["backup", { snapshot: snap, cache_full: false }],
+    ["backup", { snapshot: snap, cache_full: false, uploaded_bytes: -1, uploads_peak: 0 }],
+    ["backup", { snapshot: snap, cache_full: false, uploaded_bytes: 0.5, uploads_peak: 0 }],
+    ["backup", { snapshot: snap, cache_full: false, uploaded_bytes: 0, uploads_peak: 33 }],
     ["backup", { snapshot: snap }],
     ["readback", { snapshot: snap, findings: -1 }],
     ["snapshots", { snapshots: [{ ...snap, summary: { files_new: 1 } }] }],

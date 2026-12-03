@@ -1457,3 +1457,75 @@ fn restore_an_empty_source() {
     assert_eq!(code(&r), "restore_failed", "{r}");
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
 }
+
+/// `n` incompressible bytes (xorshift64*), so the save makes several full packs.
+#[cfg(feature = "test-upload-hooks")]
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        out.extend_from_slice(&x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// Parallel pack uploads (the security review's rows): several packs in flight, never more than the plan's; one failed pack or a
+/// passed deadline means no snapshot (the previous one stays the newest) and the next save still works; the bytes
+/// stored are counted.
+#[cfg(feature = "test-upload-hooks")]
+#[test]
+fn parallel_pack_uploads() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "parallel");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let src = tmpdir("parallel-src");
+    const MB: usize = 1 << 20;
+    fs::write(src.join("one"), noise(1, 160 * MB)).unwrap();
+
+    // --- the request's plan is checked ---
+    for (k, v) in [("uploads", json!(0)), ("uploads", json!(33)), ("inflight_mib", json!(63)), ("inflight_mib", json!(1025)), ("deadline_ms", json!(0)), ("deadline_ms", json!(8u64 * 24 * 3600 * 1000)), ("uploads", Value::Null), ("inflight_mib", Value::Null), ("deadline_ms", Value::Null)] {
+        let mut req = json!({ "op": "backup", "sources": [src], "host": "h1" });
+        req[k] = v.clone();
+        assert_eq!(code(&run(&h, req)), "request_invalid", "{k}={v}");
+    }
+
+    // --- several packs in flight, at most the plan's 3; every byte stored and read back ---
+    let s1 = run_env(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "uploads": 3 }), &[("SB_TEST_PUT_DELAY_MS", "400")]);
+    assert_eq!(s1["ok"], true, "{s1}");
+    let peak = s1["uploads_peak"].as_u64().unwrap();
+    assert!((2..=3).contains(&peak), "in flight at once: {peak}");
+    assert!(s1["uploaded_bytes"].as_u64().unwrap() >= 160 * MB as u64, "{s1}");
+    let first = snapshot_id(&s1);
+    assert_eq!(run(&h, json!({ "op": "readback", "snapshot": first }))["ok"], true);
+    assert_eq!(snapshot_ids(&h), vec![first.clone()]);
+
+    // --- one failed pack: no snapshot, the previous one stays the newest ---
+    fs::write(src.join("two"), noise(2, 120 * MB)).unwrap();
+    let bad = run_env(&h, json!({ "op": "backup", "sources": [src], "host": "h1" }), &[("SB_TEST_FAIL_PACK", "2"), ("SB_TEST_PUT_DELAY_MS", "100")]);
+    assert_eq!(code(&bad), "backup_failed", "{bad}");
+    assert_eq!(snapshot_ids(&h), vec![first.clone()], "no snapshot from the failed save");
+
+    // --- a save that runs past its deadline: no snapshot either ---
+    let late = run_env(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "deadline_ms": 300 }), &[("SB_TEST_PUT_DELAY_MS", "2000")]);
+    assert_eq!(code(&late), "backup_failed", "{late}");
+    assert_eq!(snapshot_ids(&h), vec![first.clone()], "no snapshot from the late save");
+
+    // --- the next save works (the failed saves' stored packs are only unreferenced data) and reads back ---
+    let s2 = run(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "parent": first }));
+    assert_eq!(s2["ok"], true, "{s2}");
+    let second = snapshot_id(&s2);
+    assert_eq!(run(&h, json!({ "op": "readback", "snapshot": second }))["ok"], true);
+    let mut both = vec![first, second];
+    both.sort();
+    assert_eq!(snapshot_ids(&h), both);
+    // --- an unchanged save (no pack to send) whose deadline has passed: no snapshot either ---
+    let expired = run(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "parent": both[0].clone(), "deadline_ms": 1 }));
+    assert_eq!(code(&expired), "backup_failed", "{expired}");
+    assert_eq!(snapshot_ids(&h), both, "no snapshot from the expired save");
+    let _ = fs::remove_dir_all(&src);
+}

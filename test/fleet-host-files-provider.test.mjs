@@ -130,3 +130,28 @@ test("user mode serves files: userDeps registers the provider", { skip }, async 
   const d = await userDeps(s, { terminated: new Promise(() => {}), out: () => {} });
   assert.ok(d.hub.providers.has("files"));
 });
+
+test("SEC at 6a82aad (N1): a read of a FIFO or a device never waits and is refused not_a_file; the host goes on serving", { skip }, async (t) => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const home = tmp(t);
+  execFileSync("mkfifo", [join(home, "pipe")]);
+  // (in a child process: a blocking open would freeze this process's event loop, and no timer here could report it)
+  const mod = new URL("../lib/fleet/host/files-provider.mjs", import.meta.url).href;
+  const script = `
+    const { filesProvider } = await import(${JSON.stringify(mod)});
+    const home = ${JSON.stringify(home)};
+    const sent = [];
+    const reqs = [{ id: 1, verb: "workspace.read", params: { path: "/pipe" } }, { id: 2, verb: "workspace.read", params: { path: "/pipe", offset: 0, length: 10 } }, { id: 3, verb: "workspace.stat", params: { path: "/" } }];
+    const st = { async *[Symbol.asyncIterator]() { for (const r of reqs) yield new TextEncoder().encode(JSON.stringify(r)); },
+      async send(b) { sent.push(JSON.parse(new TextDecoder().decode(b))); }, close() {} };
+    await filesProvider({ root: () => home, agentRoot: () => home, agentExists: () => false })({ scope: "host", record: {} }).run(st, {});
+    process.stdout.write(JSON.stringify(sent.map((m) => [m.id, m.ok, m.error ?? null])));`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 5000 });
+  assert.equal(r.signal, null, "no wait on the FIFO (no writer): the read returned within 5 s");
+  assert.deepEqual(JSON.parse(r.stdout), [[1, false, "not_a_file"], [2, false, "not_a_file"], [3, true, null]], r.stderr);
+  // (a character device: /dev/null, read through a root at /dev)
+  const d = filesProvider({ root: () => "/dev", agentRoot: () => "/dev", agentExists: () => false });
+  const s2 = fakeStream([{ id: 1, verb: "workspace.read", params: { path: "/null" } }]);
+  await d({ scope: "host", record: {} }).run(s2, {});
+  assert.deepEqual([s2.sent[0].ok, s2.sent[0].error], [false, "not_a_file"]);
+});

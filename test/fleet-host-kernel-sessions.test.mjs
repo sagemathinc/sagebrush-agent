@@ -18,16 +18,20 @@ const KEY = "a".repeat(52), KEY2 = "b".repeat(52);
 function fakeStream() {
   const q = [], waiters = [];
   let done = false, closedRes;
+  const closedP = new Promise((r) => (closedRes = r));
   const s = {
-    id: 7, sent: [], closes: [], closed: new Promise((r) => (closedRes = r)),
+    // (closed resolves {reason}, as the channel's does; its subscriptions are counted)
+    id: 7, sent: [], closes: [], closedThens: 0, closed: { then: (f, r) => { s.closedThens++; return closedP.then(f, r); } },
     push(m) { const b = typeof m === "string" ? enc.encode(m) : enc.encode(JSON.stringify(m)); if (waiters.length) waiters.shift()({ value: b, done: false }); else q.push(b); },
-    end() { done = true; closedRes(); while (waiters.length) waiters.shift()({ value: undefined, done: true }); },
+    // (end(): the page cancels, its unread messages dropped; endDone(): the page's "done", its unread messages still read)
+    end(reason = "cancel") { if (reason !== "done") q.length = 0; done = true; closedRes({ reason }); while (waiters.length) waiters.shift()({ value: undefined, done: true }); },
+    endDone() { s.end("done"); },
     // (hold(): sends wait, as a stream with no credit does, until release())
     gate: null, opening: null, unread: () => q.length,
     hold() { s.gate = new Promise((r) => (s.opening = r)); },
     release() { s.gate = null; s.opening?.(); },
     async send(bytes) { const v = JSON.parse(dec.decode(bytes)); while (s.gate) await s.gate; s.sent.push(v); },
-    close(reason, detail) { s.closes.push(detail === undefined ? [reason] : [reason, detail]); s.end(); },
+    close(reason, detail) { s.closes.push(detail === undefined ? [reason] : [reason, detail]); s.end(reason); },
     [Symbol.asyncIterator]() {
       return { next: () => q.length ? Promise.resolve({ value: q.shift(), done: false }) : done ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => waiters.push(r)) };
     },
@@ -307,6 +311,7 @@ test("fd 3 that fills and drains again and again: its drain and close listeners 
   for (let i = 0; i < 40; i++) a.s.push({ echo: pad, i });
   await until(() => a.s.unread() === 0 && !t.sessions._sessions.get(KEY).full, "every message written", 30000);
   assert.ok(io.listenerCount("close") <= base + 1 && io.listenerCount("drain") <= 1, `close ${io.listenerCount("close")} (was ${base}), drain ${io.listenerCount("drain")}`);
+  assert.ok(a.s.closedThens <= 1, `the page's closed subscribed ${a.s.closedThens} times, not once`);
   t.sessions.stop();
   await within(a.ran, "the page's end");
 });
@@ -367,6 +372,74 @@ test("the same key opened after the engine exited, while fd 3 still drains: a ne
   assert.ok(!b.s.sent.some((m) => m.exit) && b.s.closes.length === 0, "b never saw the old engine's exit");
   t.sessions.stop();
   await within(b.ran, "b's end");
+});
+
+test("in the engine's exit window (fd 3 still held): stop() closes its pages at once, and Stop sharing still revokes (fleet2 cb2cc2b1 1, 2)", async () => {
+  {
+    const t = setup();
+    const a = openPerson(t);
+    await until(() => a.s.sent.some((m) => m.opened), "opened");
+    const old = t.sessions._sessions.get(KEY);
+    a.s.push({ late_die: 1000 });
+    await until(() => old.exited, "the exit known");
+    t.sessions.stop();
+    assert.deepEqual(a.s.closes, [["error", "the host is stopping"]]);
+    await within(a.ran, "a's end");
+    await new Promise((r) => setTimeout(r, 1200));
+    assert.ok(!a.s.sent.some((m) => m.late || m.exit), "nothing after the stop");
+    assert.equal(t.longTimers(), 0);
+  }
+  {
+    const t = setup();
+    const a = openPerson(t);
+    await until(() => a.s.sent.some((m) => m.opened), "opened");
+    t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+    const ag = fakeStream();
+    const agRan = t.sessions.attachAgent({ key: KEY, agent: "a1", stream: ag });
+    await until(() => ag.sent.some((m) => m.opened), "the agent attached");
+    const old = t.sessions._sessions.get(KEY);
+    a.s.push({ late_die: 1000 });
+    await until(() => old.exited, "the exit known");
+    assert.equal(t.sessions.unshare({ key: KEY, agent: "a1" }).revoked, true);
+    assert.deepEqual(ag.closes, [["error", "revoked: stop sharing"]]);
+    await within(agRan, "the agent's end");
+    await within(a.ran, "a's end");
+    assert.ok(!ag.sent.some((m) => m.late || m.exit), "the agent got nothing of the old engine's end");
+    t.sessions.stop();
+  }
+});
+
+test("a page's done close keeps its unread messages: the child still gets them all (fleet2 cb2cc2b1 3)", async () => {
+  const t = setup();
+  const a = openPerson(t), b = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened) && b.s.sent.some((m) => m.opened), "opened");
+  b.s.push({ sip: 1 }); // (fd 3 read in short bursts: a's messages wait for room, so its done close comes before they're written)
+  await until(() => b.s.sent.some((m) => m.sip), "the child reads in bursts");
+  const pad = "x".repeat(64 * 1024); // (the child's seen list echoes these back: under the line bound in all)
+  for (let i = 0; i < 10; i++) a.s.push({ echo: pad, i });
+  await until(() => t.sessions._sessions.get(KEY).full, "fd 3 full");
+  for (const k of ["k1", "k2", "k3"]) a.s.push({ echo: k });
+  a.s.endDone();
+  await within(a.ran, "a's feed reads its kept messages, then ends", 20000);
+  const seen = await seenBy(b.s);
+  assert.deepEqual(seen.filter((x) => typeof x.m?.echo === "string" && /^k/.test(x.m.echo)).map((x) => x.m.echo), ["k1", "k2", "k3"]);
+  t.sessions.stop();
+});
+
+test("an old child that exits after its key was reopened never touches the new session", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.push({ endall: 1 }); // (its close line ends the session; its exit follows)
+  await within(a.ran, "a's end");
+  const b = openPerson(t);
+  await until(() => b.s.sent.some((m) => m.opened), "b opened on a new child");
+  await new Promise((r) => setTimeout(r, 500)); // (the old child's exit lands)
+  assert.ok(t.sessions._sessions.has(KEY), "the new session is still the key's");
+  b.s.push({ echo: "still" });
+  await until(() => b.s.sent.some((m) => m.echoed), "b served");
+  assert.equal(b.s.closes.length, 0);
+  t.sessions.stop();
 });
 
 test("stop() also closes pages the child ended that still wait for credit: error, the host is stopping (Codex 9d756941 3)", async () => {

@@ -64,4 +64,12 @@ mod tests {
         register("");
         assert_eq!(scrub("an empty secret matches nothing"), "an empty secret matches nothing");
     }
+
+    #[test]
+    fn a_secret_inside_a_longer_one_doesn_t_leave_the_longer_one_s_ends() {
+        // (the longer is replaced first: a shorter-first order would leave "x[redacted]y", the longer one's ends)
+        register("Qab");
+        register("xQaby");
+        assert_eq!(scrub("xQaby"), "[redacted]");
+    }
 }

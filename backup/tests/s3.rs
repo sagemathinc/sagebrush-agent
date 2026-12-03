@@ -845,7 +845,8 @@ fn recording_endpoint_with(echo: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
                 let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 continue;
             }
-            let body = if echo { got.clone() } else { Vec::new() };
+            // (the echo also gives the token's percent-encodings in lowercase and mixed-case hex: the same bytes)
+            let body = if echo { [got.clone(), b"\nencoded: jwt%2fECHOtoken.Zz9%2bq%3d jwt%2FECHOtoken.Zz9%2bq%3D\n".to_vec()].concat() } else { Vec::new() };
             let _ = write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             let _ = s.write_all(&body);
         }
@@ -937,8 +938,9 @@ fn an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr
     let msg = v["error"]["message"].as_str().unwrap();
     assert!(msg.to_ascii_lowercase().contains("x-amz-security-token"), "the echoed request reached the message (else this row tests nothing): {msg}");
     assert!(msg.contains("[redacted]"), "{msg}");
+    assert!(msg.contains("encoded: [redacted] [redacted]"), "both encoded copies reached the message, and were redacted: {msg}");
     for (what, text) in [("the result", stdout.as_ref()), ("stderr", stderr.as_ref())] {
-        for secret in [TOKEN, SECRET, "jwt%2FECHOtoken.Zz9%2Bq%3D"] {
+        for secret in [TOKEN, SECRET, "jwt%2FECHOtoken.Zz9%2Bq%3D", "jwt%2fECHOtoken.Zz9%2bq%3d", "jwt%2FECHOtoken.Zz9%2bq%3D", "ECHOtoken.Zz9"] {
             assert!(!text.contains(secret), "{what} holds a secret ({secret}): {text}");
         }
     }

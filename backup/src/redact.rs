@@ -33,20 +33,31 @@ pub fn scrub(text: &str) -> String {
     out
 }
 
-/// The length of a copy of `secret` at the start of `t`, each byte either itself or `%` and two hex digits for it.
+/// The length of a copy of `secret` at the start of `t`, each byte either itself or `%` and two hex digits for it; the
+/// longest, when there are several. Every way is followed, not just the first: a secret's own `%` may be written raw or
+/// as `%25`, and taking the raw `%` must not shut out `%25` (the offsets reachable after each byte, a small set; no
+/// recursion, so a long secret can't exhaust the stack).
 fn match_at(t: &[u8], secret: &[u8]) -> Option<usize> {
     let hex = |c: Option<&u8>| c.and_then(|&c| (c as char).to_digit(16));
-    let mut i = 0;
+    let mut at = vec![0usize];
     for &b in secret {
-        if t.get(i) == Some(&b) {
-            i += 1;
-        } else if t.get(i) == Some(&b'%') && matches!((hex(t.get(i + 1)), hex(t.get(i + 2))), (Some(h), Some(l)) if h * 16 + l == u32::from(b)) {
-            i += 3;
-        } else {
+        let mut next = Vec::with_capacity(at.len() * 2);
+        for &i in &at {
+            if t.get(i) == Some(&b) {
+                next.push(i + 1);
+            }
+            if t.get(i) == Some(&b'%') && matches!((hex(t.get(i + 1)), hex(t.get(i + 2))), (Some(h), Some(l)) if h * 16 + l == u32::from(b)) {
+                next.push(i + 3);
+            }
+        }
+        next.sort_unstable();
+        next.dedup();
+        if next.is_empty() {
             return None;
         }
+        at = next;
     }
-    Some(i)
+    at.last().copied()
 }
 
 /// `text` with every copy of `secret` (match_at) replaced by `[redacted]`. A copy starts and ends on a character
@@ -93,6 +104,22 @@ mod tests {
         assert_eq!(scrub("nothing secret here"), "nothing secret here");
         register("");
         assert_eq!(scrub("an empty secret matches nothing"), "an empty secret matches nothing");
+    }
+
+    #[test]
+    fn a_secret_with_its_own_percent_is_caught_raw_as_25_and_mixed() {
+        // (a raw `%` in the text matches the secret's `%` and so does `%25`: both ways are followed)
+        register("dummy%Sample%2F");
+        assert_eq!(scrub("raw dummy%Sample%2F."), "raw [redacted].");
+        assert_eq!(scrub("encoded dummy%25Sample%252F."), "encoded [redacted].");
+        assert_eq!(scrub("mixed dummy%Sample%252F."), "mixed [redacted].");
+        assert_eq!(scrub("mixed dummy%25Sample%2F."), "mixed [redacted].");
+        assert_eq!(scrub("all %64%75%6d%6d%79%25%53ample%25%32%46."), "all [redacted].");
+        assert_eq!(scrub("not it: dummy%2Sample%2F dummy%Sample/"), "not it: dummy%2Sample%2F dummy%Sample/");
+        // (a long run of `%`s doesn't blow up: the reachable offsets stay few)
+        let long = "%".repeat(5000);
+        register(&long);
+        assert_eq!(scrub(&"%25".repeat(5000)), "[redacted]");
     }
 
     #[test]

@@ -23,14 +23,38 @@ pub fn register(secret: &str) {
 
 /// `text` with every registered secret replaced by `[redacted]`: each of its bytes as written or percent-encoded, the
 /// two hex digits in either case (RFC 3986 §2.1: `%2f` and `%2F` are the same byte), so a raw, an encoded, a
-/// lowercase-encoded or a partly encoded copy are all caught.
+/// lowercase-encoded or a partly encoded copy are all caught. Every copy of every secret is found first, at every
+/// offset, and copies that overlap or touch are merged into one span, replaced once: replacing one copy before finding
+/// the next would cut an overlapping copy short and leave its tail showing (`abcd` and `defg` in `abcdefg`; `xyx` twice
+/// in `xyxyx`).
 pub fn scrub(text: &str) -> String {
     let s = SECRETS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = text.to_string();
-    for secret in s.iter() {
-        out = replace_all(&out, secret.as_bytes());
+    let t = text.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for i in 0..t.len() {
+        let end = s.iter().filter_map(|secret| match_at(&t[i..], secret.as_bytes())).max();
+        if let Some(n) = end {
+            spans.push((i, i + n));
+        }
     }
-    out
+    // (spans come in order of their start; each one that overlaps or touches the last merged span extends it)
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let mut out = Vec::with_capacity(t.len());
+    let mut i = 0;
+    for (a, b) in merged {
+        out.extend_from_slice(&t[i..a]);
+        out.extend_from_slice(b"[redacted]");
+        i = b;
+    }
+    out.extend_from_slice(&t[i..]);
+    // (a span starts and ends on a character boundary: a secret is UTF-8, and an encoded byte is ASCII text)
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// The length of a copy of `secret` at the start of `t`, each byte either itself or `%` and two hex digits for it; the
@@ -58,27 +82,6 @@ fn match_at(t: &[u8], secret: &[u8]) -> Option<usize> {
         at = next;
     }
     at.last().copied()
-}
-
-/// `text` with every copy of `secret` (match_at) replaced by `[redacted]`. A copy starts and ends on a character
-/// boundary (the secret is UTF-8, and an encoded byte is ASCII text), so the result is UTF-8 too.
-fn replace_all(text: &str, secret: &[u8]) -> String {
-    let t = text.as_bytes();
-    let mut out = Vec::with_capacity(t.len());
-    let mut i = 0;
-    while i < t.len() {
-        match match_at(&t[i..], secret) {
-            Some(n) => {
-                out.extend_from_slice(b"[redacted]");
-                i += n;
-            }
-            None => {
-                out.push(t[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 #[cfg(test)]
@@ -120,6 +123,22 @@ mod tests {
         let long = "%".repeat(5000);
         register(&long);
         assert_eq!(scrub(&"%25".repeat(5000)), "[redacted]");
+    }
+
+    #[test]
+    fn overlapping_copies_are_redacted_as_one_span_and_leave_no_tail() {
+        // (two secrets overlapping, one secret overlapping itself, and copies that only touch)
+        register("abcdOV");
+        register("dOVefg");
+        assert_eq!(scrub("<abcdOVefg>"), "<[redacted]>");
+        register("xQyx");
+        assert_eq!(scrub("<xQyxQyx>"), "<[redacted]>");
+        register("TOUCH1");
+        register("TOUCH2");
+        assert_eq!(scrub("<TOUCH1TOUCH2>"), "<[redacted]>");
+        // (an overlap through an encoded byte: the second copy starts inside the first's escape-free part)
+        assert_eq!(scrub("<abcd%4FVefg>"), "<[redacted]>");
+        assert_eq!(scrub("apart: abcdOV, dOVefg."), "apart: [redacted], [redacted].");
     }
 
     #[test]

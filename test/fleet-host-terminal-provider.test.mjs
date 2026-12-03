@@ -105,7 +105,8 @@ test("a session: resize, input, output, and the exit control then close done 'ex
 });
 
 test("a bad tag, an oversize data message or a bad control closes error 'protocol', and the terminal ends", { skip: !BUN && "no bun" }, async () => {
-  for (const bad of [new Uint8Array([7, 1, 2]), new Uint8Array(0), new Uint8Array(64 * 1024 + 2), ctrl({ t: "resize", cols: 0, rows: 1 }), ctrl({ t: "kill" })]) {
+  const padded = new Uint8Array([1, ...enc.encode('{"t":"resize","cols":80,"rows":24}' + " ".repeat(300))]); // (valid JSON, over CTRL_MAX)
+  for (const bad of [new Uint8Array([7, 1, 2]), new Uint8Array(0), new Uint8Array(64 * 1024 + 2), ctrl({ t: "resize", cols: 0, rows: 1 }), ctrl({ t: "kill" }), padded]) {
     const { p, pids } = setup();
     const s = fakeStream();
     s.push(bad);
@@ -192,6 +193,13 @@ test("the helper's output past HOLD_MAX unsent is dropped, not held, and said on
   send(Buffer.from("d")); send(Buffer.from("e"));
   const bodies = writes.map((w) => w.subarray(5).toString());
   assert.deepEqual(bodies, ["a", "\r\n[output dropped: the page fell behind]\r\n", "d", "e"]);
+  // (a drop at the very end, with no output after it: said by last(), before the exit frame)
+  const w2 = [];
+  const chan2 = { writableLength: HOLD_MAX + 1, destroyed: false, write: (b) => w2.push(Buffer.from(b)) };
+  const send2 = outputSender(chan2);
+  send2(Buffer.from("x"));
+  send2.last(); send2.last();
+  assert.deepEqual(w2.map((w) => w.subarray(5).toString()), ["\r\n[output dropped: the page fell behind]\r\n"]);
 });
 
 test("input after the helper is gone (a slow page, the shell printed and exited): the exit still arrives, then done, and run ends", { skip: !BUN && "no bun" }, async () => {

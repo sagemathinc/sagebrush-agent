@@ -186,41 +186,41 @@ impl Uploads {
         Ok(())
     }
 
-    /// One upload as it runs on the runtime: refused unsent if the deadline has passed by the time it is first polled
-    /// (a queued task can start late), and otherwise bounded by what is left of the budget.
+    /// One upload as it runs on the runtime (`gated`): its result, or the deadline's error.
     async fn guarded<F>(self: Arc<Self>, put: F) -> std::result::Result<u64, String>
     where
         F: Future<Output = std::result::Result<u64, String>>,
     {
+        self.gated("a pack upload", put).await.and_then(|r| r)
+    }
+
+    /// One request (with its retries) under the save's deadline: refused unsent if the deadline has passed by the time
+    /// it is first polled (a queued task can start late), never polled again once it has passed (tokio's timeout polls
+    /// its future before its timer, and a poll can be where a retry's request goes out), bounded by what is left of the
+    /// budget, and a failure if it completes after the deadline, whatever its result (a pack's bytes then uncounted).
+    async fn gated<F: Future>(self: Arc<Self>, what: &str, f: F) -> std::result::Result<F::Output, String> {
         if self.past_deadline() {
-            return Err("the save's deadline passed before the pack upload started".to_string());
+            return Err(format!("the save's deadline passed before {what} started"));
         }
-        // (the upload is never polled again once the deadline has passed: tokio's timeout polls its future before its
-        //  timer, and a poll can be where a retry's request goes out, so the deadline is checked before each poll)
         let me = self.clone();
-        let mut put = Box::pin(put);
-        let gated = std::future::poll_fn(move |cx| {
+        let mut f = Box::pin(f);
+        let gate = std::future::poll_fn(move |cx| {
             if me.past_deadline() {
-                return std::task::Poll::Ready(Err("a pack upload ran past the save's deadline".to_string()));
+                return std::task::Poll::Ready(None);
             }
-            put.as_mut().poll(cx)
+            f.as_mut().poll(cx).map(Some)
         });
-        let r = match tokio::time::timeout(self.budget(), gated).await {
-            Ok(r) => r,
-            Err(_) => Err("a pack upload ran past the save's deadline".to_string()),
-        };
-        // (tokio's timeout polls the upload before its timer, so an upload that finishes on a poll after the deadline
-        //  would still count; it doesn't: whatever completes after the deadline is a failure, and its bytes uncounted)
-        match r {
-            Ok(_) if self.past_deadline() => Err("a pack upload finished after the save's deadline".to_string()),
-            r => r,
+        match tokio::time::timeout(self.budget(), gate).await {
+            Ok(Some(_)) if self.past_deadline() => Err(format!("{what} finished after the save's deadline")),
+            Ok(Some(r)) => Ok(r),
+            Ok(None) | Err(_) => Err(format!("{what} ran past the save's deadline")),
         }
     }
 
-    /// The deadline, if it has passed: no index, snapshot or other write is made after it (an unchanged save that sends
-    /// no pack meets this check, and only this one).
-    fn check_deadline(&self) -> std::result::Result<(), String> {
-        if self.past_deadline() { Err("the save's deadline passed".to_string()) } else { Ok(()) }
+    /// A write or delete other than a pack's (an index, a snapshot, a key, the config), after the barrier: run now, under
+    /// the same deadline as the packs (an unchanged save that sends no pack meets only this one).
+    fn now<F: Future>(self: &Arc<Self>, what: &str, f: F) -> std::result::Result<F::Output, String> {
+        runtime().block_on(self.clone().gated(what, f))
     }
 }
 
@@ -382,20 +382,24 @@ impl WriteBackend for S3Backend {
                 })
                 .map_err(|why| upload_err("Writing", &path, why));
         }
-        // (an index, a snapshot, a key or the config: only after every pack before it is stored, and never once the save's
-        //  deadline has passed. These writes are small and run as before, under the client's per-request timeout and
-        //  the bounded retries: the host's own kill at its deadline bounds one already started)
+        // (an index, a snapshot, a key or the config: only after every pack before it is stored, and like a pack never
+        //  started or retried once the save's deadline has passed)
         self.uploads.drain().map_err(|why| upload_err("Writing", &path, why))?;
-        self.uploads.check_deadline().map_err(|why| upload_err("Writing", &path, why))?;
-        _ = self.operator.write(&path, content.into_vec()).map_err(|e| backend_err("Writing", &path, e))?;
+        _ = self
+            .uploads
+            .now("a write", self.put.write(&path, content.into_vec()))
+            .map_err(|why| upload_err("Writing", &path, why))?
+            .map_err(|e| backend_err("Writing", &path, e))?;
         Ok(())
     }
 
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
         let path = Self::path(tpe, id);
         self.uploads.drain().map_err(|why| upload_err("Deleting", &path, why))?;
-        self.uploads.check_deadline().map_err(|why| upload_err("Deleting", &path, why))?;
-        self.operator.delete(&path).map_err(|e| backend_err("Deleting", &path, e))?;
+        self.uploads
+            .now("a delete", self.put.delete(&path))
+            .map_err(|why| upload_err("Deleting", &path, why))?
+            .map_err(|e| backend_err("Deleting", &path, e))?;
         Ok(())
     }
 }
@@ -592,13 +596,59 @@ mod tests {
     }
 
     #[test]
+    fn a_poll_that_starts_before_the_deadline_and_returns_success_after_it_is_a_failure() {
+        // (one poll, begun before the deadline, that returns Ok after it: the gate before the poll passed, so only the
+        //  check on completion catches it)
+        let up = Arc::new(Uploads::new(plan(2, Some(100))));
+        up.acquire(10).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        let slow = std::future::poll_fn(move |_| {
+            p.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+            std::task::Poll::Ready(Ok(10u64))
+        });
+        let r = runtime().block_on(up.clone().guarded(slow));
+        up.finish(10, r.clone());
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(r.unwrap_err().contains("deadline"));
+        assert!(up.drain().is_err());
+        assert_eq!(up.done_bytes(), 0);
+    }
+
+    #[test]
     fn after_the_deadline_no_index_or_snapshot_write_is_made_even_with_nothing_in_flight() {
-        let up = Uploads::new(plan(2, Some(20)));
-        assert!(up.check_deadline().is_ok());
+        let up = Arc::new(Uploads::new(plan(2, Some(20))));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let s = sent.clone();
+        assert_eq!(up.now("a write", async { 1 }), Ok(1), "before the deadline: made");
         std::thread::sleep(Duration::from_millis(40));
         assert!(up.drain().is_ok(), "nothing in flight, nothing failed");
-        assert!(up.check_deadline().is_err(), "but the deadline has passed");
-        assert!(Uploads::new(plan(2, None)).check_deadline().is_ok(), "no deadline: always fine");
+        let r = up.now("a write", async move { s.fetch_add(1, Ordering::SeqCst) });
+        assert!(r.unwrap_err().contains("deadline"), "but the deadline has passed");
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "never sent");
+        assert_eq!(Arc::new(Uploads::new(plan(2, None))).now("a write", async { 2 }), Ok(2), "no deadline: always made");
+    }
+
+    #[test]
+    fn a_snapshot_write_whose_request_failed_before_the_deadline_is_not_retried_after_it() {
+        // (the first request fails at 0 ms and the retry is due at 130 ms, past the 100 ms deadline: the retry's poll,
+        //  where its request would go out, never happens, and the write fails)
+        let up = Arc::new(Uploads::new(plan(2, Some(100))));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        let retrying = std::future::poll_fn(move |cx| {
+            if p.fetch_add(1, Ordering::SeqCst) == 0 {
+                let w = cx.waker().clone();
+                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(130)); w.wake(); });
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok::<(), String>(()))
+            }
+        });
+        let r = up.now("a write", retrying);
+        assert_eq!(polls.load(Ordering::SeqCst), 1, "one attempt, none after the deadline");
+        assert!(r.unwrap_err().contains("deadline"));
     }
 
     #[test]

@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
+import net from "node:net";
 import { test } from "./host-linux-only.mjs";
 import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, canonText, enc } from "../lib/fleet/index.mjs";
 import { lockDir } from "../lib/fleet/host/store.mjs";
@@ -196,6 +197,27 @@ test("the pre-auth bounds: past `pending` handshakes in flight, the oldest that 
   assert.deepEqual(await eb, { closed: 1008 }, "the handshake deadline");
   assert.deepEqual(await ec, { closed: 1008 }, "a text message 1 is refused");
   assert.ok(s.events.some((e) => e.why === "evicted"), "the eviction is logged");
+});
+
+test("Codex r1 3 (pre-auth): at capacity, an upgrade the WebSocket server rejects (a bad Sec-WebSocket-Key) evicts no one; a valid open still evicts the oldest", async (t) => {
+  const s = await setup(t, { bounds: { pending: 2, handshakeMs: 3000 } });
+  const path = `${BROWSER_PATH}?${query(s, s.session())}`;
+  const a = await open(s.port, path, { origin: ORIGIN }), b = await open(s.port, path, { origin: ORIGIN });
+  const [ea, eb] = [next(a.ws, 4000), next(b.ws, 4000)];
+  const status = await new Promise((resolve) => {
+    const c = net.connect(s.port, "127.0.0.1", () => c.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: ${ORIGIN}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: not-a-key\r\n\r\n`));
+    let buf = "";
+    c.on("data", (d) => { buf += d; });
+    c.on("close", () => resolve(Number(/^HTTP\/1\.1 (\d+)/.exec(buf)?.[1] ?? 0)));
+    c.on("error", () => resolve(0));
+  });
+  assert.equal(status, 400, "the WebSocket server's own refusal");
+  const early = await Promise.race([ea.then(() => "a closed"), eb.then(() => "b closed"), new Promise((r) => setTimeout(() => r("none"), 300))]);
+  assert.equal(early, "none", "no incumbent was evicted for it");
+  const c = await open(s.port, path, { origin: ORIGIN });
+  assert.equal(c.status, 101, "a valid open still gets in");
+  assert.deepEqual(await ea, { closed: 1008 }, "by evicting the oldest");
+  for (const w of [b.ws, c.ws]) w.terminate();
 });
 
 test("SEC P1 (pre-auth): the default deadline for message 1 is a few seconds (4 s), not 10", () => {

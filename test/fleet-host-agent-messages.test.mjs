@@ -3,7 +3,7 @@
 // (user-clis.mjs), and delivery to an agent on the same host (peer-messages.mjs local, sender.mjs): refused exactly as
 // a peer host refuses, delivered into the same inbox record. No process is killed anywhere.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -502,6 +502,54 @@ test("a message to this host's own agent delivered just before a crash (its outc
   await r.snd.idle();
   assert.equal(r.outbox.outcome(m.id, a)?.status, "expired");
   assert.equal(readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json")).length, 5, "not written late");
+});
+
+test("a restart at the deadline that can't read the inbox (EIO) keeps the delivery's evidence and never concludes expired: the message waits, and is delivered once the inbox reads again; the journal still names it after a second restart", async (t) => {
+  const s = tmpDir("sb-local-eio-");
+  const tag = newId(), a = newId(), b = newId();
+  const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
+  grant.tags = [{ tag, name: "n" }];
+  let clock = Date.now(), eio = false;
+  const now = () => clock;
+  const inbox = join(s, "inbox", b);
+  // (the inbox's message files unreadable while `eio`; everything else, the journal included, as it is)
+  const fsx = { ...fs, readFileSync: (p, ...r) => { if (eio && String(p).startsWith(inbox)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fs.readFileSync(p, ...r); } };
+  const wakes = [];
+  const timers = { set: (fn) => { wakes.push(fn); return wakes.length; }, clear: () => {} }; // (a backoff's wake-up, fired by the row)
+  const build = () => {
+    const outbox = new Outbox(s, { self: SELF.host, now });
+    const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+      active: () => true, marks: { isDelivered: () => false }, now, fsx, keepLocal: (id) => outbox.outcome(id)?.status === "pending" });
+    const snd = sender({ self: SELF, outbox, now, timers, local: (m) => pm.local(m), localDelivered: (id) => pm.localDelivered(id), resolve: async () => null, hub: { peers: new Map() },
+      sign: async () => { throw new Error("never signed"); }, chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+    t.after(() => snd.stop());
+    return { outbox, pm, snd };
+  };
+  const ledgerPath = join(s, "peer", "delivered.jsonl");
+  const h = build();
+  const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: "delivered, then EIO", life_ms: 60_000 });
+  assert.equal(h.pm.local(m).status, "delivered");
+  // (the crash came after the file, before `done`: the journal's done dropped; the restart is exactly at the deadline)
+  writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").split("\n").filter((l) => !(l.includes('"k":"done"') && l.includes(m.id))).join("\n"));
+  clock = m.not_after_ms;
+  eio = true;
+  const r = build();
+  assert.ok(readFileSync(ledgerPath, "utf8").includes(m.id), "the pending record survives the restart's compaction");
+  r.snd.kick(SELF.host);
+  await r.snd.idle();
+  assert.equal(r.outbox.outcome(m.id, a)?.status, "pending", "unknown: neither expired nor delivered");
+  // (another restart, the inbox still unreadable: the evidence is still kept)
+  const r2 = build();
+  r2.snd.kick(SELF.host);
+  await r2.snd.idle();
+  assert.equal(r2.outbox.outcome(m.id, a)?.status, "pending");
+  assert.ok(readFileSync(ledgerPath, "utf8").includes(m.id));
+  // (the inbox reads again: delivered, and nothing written a second time)
+  eio = false;
+  wakes.at(-1)();
+  await r2.snd.idle();
+  assert.equal(r2.outbox.outcome(m.id, a)?.status, "delivered");
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 1, "delivered once");
 });
 
 test("the MCP server answers anything but a JSON-RPC 2.0 request (another version, an id neither string nor integer, a non-object) with -32600 and goes on; a batch gets its answers in order; it negotiates a version it speaks; a call whose arguments its schema refuses is -32602, never sent to the host", async (t) => {

@@ -70,8 +70,6 @@ mod tests {
         assert_eq!(line_of("retry: 403 x-amz-security-token: LOGsecret-0123456789"), "retry: 403 x-amz-security-token: [redacted]");
         // (the secret straddles character 400: redacted whole first, so no prefix of it survives the cut)
         let text = format!("{}LOGsecret-0123456789 tail", "a".repeat(392));
-        let line = line_of(&text);
-        assert!(!line.contains("LOGsecret"), "{line}");
-        assert_eq!(line.chars().count(), 400);
+        assert_eq!(line_of(&text), format!("{}[redacte", "a".repeat(392)), "exactly: no character of the secret survives");
     }
 }

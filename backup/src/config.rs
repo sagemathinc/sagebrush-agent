@@ -218,6 +218,28 @@ fn check_prefix(v: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// A destination loaded through `State::destination()` registers both of its secrets for redaction.
+    #[test]
+    fn reading_a_destination_registers_its_secret_key_and_session_token_for_redaction() {
+        let base = std::env::temp_dir().join(format!("sb-backup-config-{}-{}", std::process::id(), line!()));
+        let (dir, secrets) = (base.join("state"), base.join("secrets"));
+        for d in [&dir, &secrets] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let private = |p: &Path, text: &str| {
+            fs::write(p, text).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        private(&dir.join("dest.json"), r#"{"type":"s3","endpoint":"https://s3.example.com","bucket":"qual","prefix":"p","region":"auto","credential":{"secret":"d"}}"#);
+        private(&secrets.join("d"), r#"{"access_key_id":"AKID-n1","secret_access_key":"SK-registered-n1","session_token":"jwt/TOK-registered-n1"}"#);
+        let d = State::new(&dir, &secrets).destination().unwrap();
+        assert_eq!(d.session_token.as_deref(), Some("jwt/TOK-registered-n1"));
+        assert_eq!(crate::redact::scrub("SK-registered-n1"), "[redacted]", "the secret access key");
+        assert_eq!(crate::redact::scrub("jwt/TOK-registered-n1"), "[redacted]", "the session token");
+        assert_eq!(crate::redact::scrub("AKID-n1"), "AKID-n1", "the key id is not a secret");
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn endpoints() {
         assert!(!check_endpoint("https://s3.example.com").unwrap());

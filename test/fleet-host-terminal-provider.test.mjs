@@ -9,7 +9,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "./tmp-dirs.mjs";
-import { terminalProvider, parseControl, loginShell, OUT_MAX, PER_SESSION } from "../lib/fleet/host/terminal-provider.mjs";
+import { terminalProvider, parseControl, loginShell, killSessionDefault, OUT_MAX, PER_SESSION } from "../lib/fleet/host/terminal-provider.mjs";
+import { outputSender, HOLD_MAX } from "../lib/fleet/host/terminal-helper.mjs";
 import { findOnPath } from "../lib/fleet/host/kernel-provider.mjs";
 
 const BUN = findOnPath("bun");
@@ -21,12 +22,15 @@ function fakeStream() {
   const q = [], waiters = [];
   let done = false, closedRes;
   const s = {
-    id: 9, out: "", ctrls: [], closes: [], sizes: [], closed: new Promise((r) => (closedRes = r)), credit: Infinity, held: [],
+    id: 9, out: "", ctrls: [], closes: [], sizes: [], closed: new Promise((r) => (closedRes = r)), credit: Infinity, held: [], inFlight: 0, maxInFlight: 0,
     push(m) { if (waiters.length) waiters.shift()({ value: m, done: false }); else q.push(m); },
     end() { done = true; closedRes(); while (waiters.length) waiters.shift()({ value: undefined, done: true }); },
+    // (a send waits for credit, as the channel's does; maxInFlight counts sends not yet settled, which a provider that
+    //  awaits each send keeps at 1)
     async send(bytes) {
       s.sizes.push(bytes.length);
-      while (s.credit <= 0) await new Promise((r) => s.held.push(r));
+      s.inFlight++; s.maxInFlight = Math.max(s.maxInFlight, s.inFlight);
+      try { while (s.credit <= 0) await new Promise((r) => s.held.push(r)); } finally { s.inFlight--; }
       s.credit--;
       if (bytes[0] === 0) s.out += dec.decode(bytes.subarray(1)); else s.ctrls.push(JSON.parse(dec.decode(bytes.subarray(1))));
     },
@@ -41,14 +45,15 @@ function fakeStream() {
 
 // (every leader this file starts, killed and proved gone when the file ends: the provider's TERM and KILL are timers,
 //  which die with the test process under --test-force-exit, and the leader traps TERM)
-const allPids = new Set();
+const allPids = new Set(), allSids = new Set();
 after(async () => {
+  for (const sid of allSids) { try { process.kill(-sid, "SIGKILL"); } catch {} }
   for (const pid of allPids) { try { process.kill(-pid, "SIGKILL"); } catch {} }
   for (const pid of allPids) await until(() => { try { process.kill(-pid, 0); return false; } catch { return true; } }, `group ${pid} gone`);
 });
 
 function setup(extra = {}, session = {}) {
-  const pids = new Set(), signals = [], logs = [];
+  const pids = new Set(), signals = [], logs = [], sids = [];
   const p = terminalProvider({
     cmd: ["/bin/bash", "--norc", "--noprofile", "-i"],
     ...extra,
@@ -59,9 +64,13 @@ function setup(extra = {}, session = {}) {
       signals.push(sig);
       try { process.kill(-pgid, sig); } catch {}
     },
+    // (the PTY session the helper reported: recorded, and signalled only if it still has a process)
+    killSession: (sid, sig) => { sids.push([sid, sig]); allSids.add(sid); killSessionDefault(sid, sig); },
   });
-  return { p: p(session), provide: p, pids, signals, logs };
+  return { p: p(session), provide: p, pids, signals, logs, sids };
 }
+/** A promise settled within ms, else a failure (a hang fails the row instead of the file). */
+const within = (p, what, ms = 20000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`not within ${ms} ms: ${what}`)), ms).unref())]);
 const until = async (f, what, ms = 15000) => { for (let t = 0; t < ms / 20; t++) { if (f()) return; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`not within ${ms} ms: ${what}`); };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -87,7 +96,7 @@ test("a session: resize, input, output, and the exit control then close done 'ex
   const s = fakeStream();
   s.push(ctrl({ t: "resize", cols: 100, rows: 30 }));
   s.push(data("stty size; echo hi-$((40+2)); exit 3\n"));
-  await p.run(s);
+  await within(p.run(s), "the run");
   assert.match(s.out, /30 100/);
   assert.match(s.out, /hi-42/);
   assert.deepEqual(s.ctrls, [{ t: "exit", code: 3, signal: null }]);
@@ -100,7 +109,7 @@ test("a bad tag, an oversize data message or a bad control closes error 'protoco
     const { p, pids } = setup();
     const s = fakeStream();
     s.push(bad);
-    await p.run(s);
+    await within(p.run(s), "the run");
     assert.deepEqual(s.closes[0], ["error", "protocol"], `${bad[0]} len ${bad.length}`);
     for (const pid of pids) await until(() => !alive(pid), "the leader ends");
   }
@@ -115,7 +124,7 @@ test("the page's close: the shell and a job that ignores HUP are gone (the tree 
   const bg = Number(/bg=(\d+)/.exec(s.out)[1]);
   assert.ok(alive(bg));
   s.end(); // (the page closes the stream)
-  await run;
+  await within(run, "the run");
   await until(() => !alive(bg), "the job that traps HUP and TERM is killed");
   for (const pid of pids) await until(() => !alive(pid), "the leader ends");
 });
@@ -130,11 +139,12 @@ test("output goes at the stream's credit: with none, the backlog is bounded (dro
   const n = s.out.length;
   assert.ok(n < 200000, `held at the credit: ${n}`);
   s.give(Infinity);
-  await run;
+  await within(run, "the run");
   assert.match(s.out, /END/);
   // (either way is bounded: the helper's fd 3 writes block it, so the PTY fills and the command waits, or, past
   //  HOLD_MAX of backlog, output is dropped and said once)
   assert.ok(/x{1000}/.test(s.out));
+  assert.equal(s.maxInFlight, 1, "each send awaited before the next (credit)");
   assert.deepEqual(s.closes, [["done", "exited 0"]]);
 });
 
@@ -143,7 +153,7 @@ test("no bun: refused in words", async () => {
   const s = fakeStream();
   const saved = process.env.PATH;
   process.env.PATH = "/nonexistent";
-  try { await p.run(s); } finally { process.env.PATH = saved; }
+  try { await within(p.run(s), "the run"); } finally { process.env.PATH = saved; }
   assert.deepEqual(s.closes, [["error", "no terminal: set terminal_bun in host.json (no bun on PATH)"]]);
 });
 
@@ -161,12 +171,79 @@ test("at most 4 terminals per host session: a fifth is refused 'limit', another 
   assert.equal(provide(sess).accept({}), "limit", "the fifth");
   // (two opens that both passed accept: run checks again)
   const late = fakeStream();
-  await provide(sess).run(late, {});
+  await within(provide(sess).run(late, {}), "the late open's refusal");
   assert.deepEqual(late.closes, [["error", "limit"]]);
   assert.equal(provide(other).accept({}), true, "another session has its own four");
   streams[0].push(data("exit 0\n"));
-  await runs[0];
+  await within(runs[0], "the first terminal's end");
   assert.equal(provide(sess).accept({}), true, "a closed terminal frees its place");
   for (const s of streams.slice(1)) s.end();
-  await Promise.all(runs);
+  await within(Promise.all(runs), "every terminal's end");
+});
+
+test("the helper's output past HOLD_MAX unsent is dropped, not held, and said once when the page catches up", () => {
+  const writes = [];
+  const chan = { writableLength: 0, destroyed: false, write: (b) => writes.push(Buffer.from(b)) };
+  const send = outputSender(chan);
+  send(Buffer.from("a"));
+  chan.writableLength = HOLD_MAX + 1; // (the page stopped taking: fd 3 backed up)
+  send(Buffer.from("b")); send(Buffer.from("c"));
+  chan.writableLength = 0; // (caught up)
+  send(Buffer.from("d")); send(Buffer.from("e"));
+  const bodies = writes.map((w) => w.subarray(5).toString());
+  assert.deepEqual(bodies, ["a", "\r\n[output dropped: the page fell behind]\r\n", "d", "e"]);
+});
+
+test("input after the helper is gone (a slow page, the shell printed and exited): the exit still arrives, then done, and run ends", { skip: !BUN && "no bun" }, async () => {
+  const { p, pids } = setup();
+  const s = fakeStream();
+  s.credit = 1;
+  s.push(data("head -c 150000 /dev/zero | tr '\\0' z; exit 4\n"));
+  const run = p.run(s);
+  await new Promise((r) => setTimeout(r, 2000)); // (the helper has written everything and exited; the page took one message)
+  for (let i = 0; i < 3; i++) { s.push(data("k")); s.push(ctrl({ t: "resize", cols: 90, rows: 30 })); }
+  await new Promise((r) => setTimeout(r, 300));
+  s.give(Infinity);
+  await within(run, "the run");
+  assert.ok((s.out.match(/z/g) ?? []).length >= 150000, "every byte of output (plus the command's echo)");
+  assert.deepEqual(s.ctrls.at(-1), { t: "exit", code: 4, signal: null });
+  assert.deepEqual(s.closes, [["done", "exited 4"]]);
+  for (const pid of pids) await until(() => !alive(pid), "the leader ends");
+});
+
+test("a kernel_workdir that doesn't exist: the open fails in words, run ends, and no slot is held (a fifth open is still accepted)", { skip: !BUN && "no bun" }, async () => {
+  const sess = {};
+  const { provide } = setup({ workdir: "/nonexistent/sb-terminal-workdir" }, sess);
+  for (let i = 0; i < 5; i++) {
+    const p = provide(sess);
+    assert.equal(p.accept({}), true, `open ${i + 1}`);
+    const s = fakeStream();
+    await within(p.run(s, {}), `open ${i + 1}'s end`);
+    assert.deepEqual(s.closes, [["error", "the terminal could not start"]]);
+  }
+});
+
+test("a terminal_bun or a shell that isn't an executable file: refused in words before anything starts", async () => {
+  for (const [extra, want] of [[{ bun: "/nonexistent/bun" }, "no terminal: terminal_bun in host.json is not an executable file"],
+    [{ cmd: ["/nonexistent/shell"] }, "no terminal: /nonexistent/shell is not an executable file"]]) {
+    const { p, pids } = setup(extra);
+    const s = fakeStream();
+    await within(p.run(s), "the refusal");
+    assert.deepEqual(s.closes, [["error", want]]);
+    assert.equal(pids.size, 0, "nothing spawned");
+  }
+});
+
+test("the helper killed before its own end (OOM, a crash): the run ends 'without an exit', and the provider ends the PTY session itself", { skip: !BUN && "no bun" }, async () => {
+  const { p, pids, sids } = setup();
+  const s = fakeStream();
+  s.push(data("trap '' HUP TERM; (trap '' HUP TERM; sleep 300) & echo bg=$!\n"));
+  const run = p.run(s);
+  await until(() => /bg=\d+/.test(s.out), "the job started");
+  const bg = Number(/bg=(\d+)/.exec(s.out)[1]);
+  for (const pid of pids) process.kill(-pid, "SIGKILL"); // (the leader's group: bun and the leader, never the PTY session)
+  await within(run, "the run");
+  assert.deepEqual(s.closes, [["error", "the terminal ended without an exit"]]);
+  await until(() => !alive(bg), "the PTY session's job, which traps HUP and TERM, is killed");
+  assert.ok(sids.some(([, sig]) => sig === "SIGKILL"), "the session was signalled");
 });

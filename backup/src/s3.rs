@@ -30,10 +30,13 @@ use crate::error::{Fail, Result};
 /// One request (a pack can be large) may take this long.
 const TIMEOUT: Duration = Duration::from_secs(600);
 const RETRIES: usize = 5;
-/// Pack uploads in flight at once, by default, and at most: each holds one pack (rustic's packs are at most about
-/// 33 MiB here), so a save keeps at most this many packs' bytes in flight whatever the home's size.
+/// Pack uploads in flight at once, by default, and at most.
 pub const UPLOADS_DEFAULT: usize = 8;
 pub const UPLOADS_MAX: usize = 32;
+/// The packs' bytes in flight at once, at most, whatever the home's size: rustic's data packs grow with the repository
+/// (32 MiB + 32 x sqrt(repository bytes): about 33 MiB for 1 GiB, 64 MiB for 1 TiB, 133 MiB for 10 TiB), so a count
+/// alone wouldn't bound them. A pack larger than this still goes, alone.
+pub const IN_FLIGHT_BYTES: u64 = 256 << 20;
 
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -74,6 +77,7 @@ pub struct Uploads {
     st: Mutex<UpState>,
     cv: Condvar,
     max: usize,
+    max_bytes: u64,
     deadline: Option<Instant>,
     done: AtomicU64,
 }
@@ -81,13 +85,14 @@ pub struct Uploads {
 #[derive(Debug, Default)]
 struct UpState {
     in_flight: usize,
+    bytes: u64,
     peak: usize,
     failed: Option<String>,
 }
 
 impl Uploads {
     pub fn new(plan: UploadPlan) -> Self {
-        Self { st: Mutex::new(UpState::default()), cv: Condvar::new(), max: plan.uploads.clamp(1, UPLOADS_MAX), deadline: plan.deadline, done: AtomicU64::new(0) }
+        Self { st: Mutex::new(UpState::default()), cv: Condvar::new(), max: plan.uploads.clamp(1, UPLOADS_MAX), max_bytes: IN_FLIGHT_BYTES, deadline: plan.deadline, done: AtomicU64::new(0) }
     }
 
     /// The bytes of the packs stored so far: only ever grows (a pack counts once its PUT succeeded).
@@ -112,8 +117,9 @@ impl Uploads {
         }
     }
 
-    /// Wait for a slot; an error once any upload has failed or the deadline has passed (nothing more is sent).
-    fn acquire(&self) -> std::result::Result<(), String> {
+    /// Wait for a slot for `n` bytes (a free count, and room under the byte bound unless nothing is in flight); an
+    /// error once any upload has failed or the deadline has passed (nothing more is sent).
+    fn acquire(&self, n: u64) -> std::result::Result<(), String> {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(f) = &st.failed {
@@ -122,8 +128,9 @@ impl Uploads {
             if self.past_deadline() {
                 return Err("the save's deadline passed".to_string());
             }
-            if st.in_flight < self.max {
+            if st.in_flight == 0 || (st.in_flight < self.max && st.bytes + n <= self.max_bytes) {
                 st.in_flight += 1;
+                st.bytes += n;
                 st.peak = st.peak.max(st.in_flight);
                 return Ok(());
             }
@@ -134,9 +141,10 @@ impl Uploads {
         }
     }
 
-    fn finish(&self, r: std::result::Result<u64, String>) {
+    fn finish(&self, n: u64, r: std::result::Result<u64, String>) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         st.in_flight -= 1;
+        st.bytes -= n;
         match r {
             Ok(n) => {
                 self.done.fetch_add(n, Ordering::SeqCst);
@@ -157,12 +165,13 @@ impl Uploads {
         st.failed.clone().map_or(Ok(()), Err)
     }
 
-    /// Start one upload (after a slot): `put` resolves to its byte count, or fails; it's bounded by the budget.
-    fn start<F>(self: &Arc<Self>, put: F) -> std::result::Result<(), String>
+    /// Start one upload of `n` bytes (after a slot): `put` resolves to its byte count, or fails; it's bounded by the
+    /// budget.
+    fn start<F>(self: &Arc<Self>, n: u64, put: F) -> std::result::Result<(), String>
     where
         F: Future<Output = std::result::Result<u64, String>> + Send + 'static,
     {
-        self.acquire()?;
+        self.acquire(n)?;
         let me = self.clone();
         let budget = self.budget();
         runtime().spawn(async move {
@@ -170,7 +179,7 @@ impl Uploads {
                 Ok(r) => r,
                 Err(_) => Err("a pack upload ran past the save's deadline".to_string()),
             };
-            me.finish(r);
+            me.finish(n, r);
         });
         Ok(())
     }
@@ -322,7 +331,7 @@ impl WriteBackend for S3Backend {
             let (fail, delay) = test_hooks::next_pack();
             return self
                 .uploads
-                .start(async move {
+                .start(n, async move {
                     #[cfg(feature = "test-upload-hooks")]
                     {
                         tokio::time::sleep(delay).await;
@@ -334,7 +343,9 @@ impl WriteBackend for S3Backend {
                 })
                 .map_err(|why| upload_err("Writing", &path, why));
         }
-        // (an index, a snapshot, a key or the config: only after every pack before it is stored)
+        // (an index, a snapshot, a key or the config: only after every pack before it is stored. These writes are small
+        //  and run as before, under the client's per-request timeout and the bounded retries, not the save's deadline:
+        //  the host's own kill at its deadline bounds them, and a snapshot cut off there is simply not written)
         self.uploads.drain().map_err(|why| upload_err("Writing", &path, why))?;
         _ = self.operator.write(&path, content.into_vec()).map_err(|e| backend_err("Writing", &path, e))?;
         Ok(())
@@ -396,13 +407,35 @@ mod tests {
         let up = Arc::new(Uploads::new(plan(4, None)));
         let (live, most) = counters();
         for _ in 0..20 {
-            up.start(put(&live, &most, 1000, 30, false)).unwrap();
+            up.start(1000, put(&live, &most, 1000, 30, false)).unwrap();
         }
         up.drain().unwrap();
         assert_eq!(live.load(Ordering::SeqCst), 0, "drain returned with nothing in flight");
         assert_eq!(up.done_bytes(), 20_000, "every pack's bytes, once");
         assert_eq!(up.peak(), 4, "4 at once, never more");
         assert!(most.load(Ordering::SeqCst) <= 4);
+    }
+
+    #[test]
+    fn the_bytes_in_flight_stay_under_the_bound_whatever_the_pack_size_and_an_oversized_pack_goes_alone() {
+        const MIB: u64 = 1 << 20;
+        // (1 TiB repository's packs: about 64 MiB each; the count would allow 8, the bytes allow 4)
+        let up = Arc::new(Uploads::new(plan(8, None)));
+        let (live, most) = counters();
+        for _ in 0..12 {
+            up.start(64 * MIB, put(&live, &most, 64 * MIB, 20, false)).unwrap();
+        }
+        up.drain().unwrap();
+        assert_eq!(up.peak(), 4, "256 MiB / 64 MiB");
+        // (a pack over the bound: one at a time)
+        let up = Arc::new(Uploads::new(plan(8, None)));
+        let (live, most) = counters();
+        for _ in 0..3 {
+            up.start(300 * MIB, put(&live, &most, 300 * MIB, 20, false)).unwrap();
+        }
+        up.drain().unwrap();
+        assert_eq!(up.peak(), 1);
+        assert_eq!(up.done_bytes(), 900 * MIB);
     }
 
     #[test]
@@ -415,10 +448,10 @@ mod tests {
     fn one_failed_upload_fails_every_later_write_and_the_drain_and_counts_no_bytes() {
         let up = Arc::new(Uploads::new(plan(2, None)));
         let (live, most) = counters();
-        up.start(put(&live, &most, 10, 5, false)).unwrap();
-        up.start(put(&live, &most, 20, 5, true)).unwrap();
+        up.start(10, put(&live, &most, 10, 5, false)).unwrap();
+        up.start(20, put(&live, &most, 20, 5, true)).unwrap();
         assert!(up.drain().is_err(), "the drain (before an index or snapshot) reports the failure");
-        assert!(up.start(put(&live, &most, 30, 5, false)).is_err(), "no pack is sent after a failure");
+        assert!(up.start(30, put(&live, &most, 30, 5, false)).is_err(), "no pack is sent after a failure");
         assert!(up.drain().is_err(), "and every later write is refused");
         assert_eq!(up.done_bytes(), 10, "only the stored pack counts");
     }
@@ -427,9 +460,9 @@ mod tests {
     fn a_failure_while_the_packer_waits_for_a_slot_stops_it_there() {
         let up = Arc::new(Uploads::new(plan(1, None)));
         let (live, most) = counters();
-        up.start(put(&live, &most, 10, 50, true)).unwrap();
+        up.start(10, put(&live, &most, 10, 50, true)).unwrap();
         // (the one slot is taken: this waits, then finds the failure)
-        assert!(up.start(put(&live, &most, 10, 5, false)).is_err());
+        assert!(up.start(10, put(&live, &most, 10, 5, false)).is_err());
         assert_eq!(up.done_bytes(), 0);
     }
 
@@ -438,11 +471,11 @@ mod tests {
         let up = Arc::new(Uploads::new(plan(2, Some(100))));
         let (live, most) = counters();
         let t0 = Instant::now();
-        up.start(put(&live, &most, 10, 5_000, false)).unwrap();
+        up.start(10, put(&live, &most, 10, 5_000, false)).unwrap();
         let e = up.drain().unwrap_err();
         assert!(t0.elapsed() < Duration::from_secs(2), "stopped at the deadline, not after the PUT's 5 s");
         assert!(e.contains("deadline"), "{e}");
-        assert!(up.start(put(&live, &most, 10, 5, false)).is_err());
+        assert!(up.start(10, put(&live, &most, 10, 5, false)).is_err());
         assert_eq!(up.done_bytes(), 0);
     }
 
@@ -450,9 +483,9 @@ mod tests {
     fn a_packer_waiting_for_a_slot_stops_at_the_deadline() {
         let up = Arc::new(Uploads::new(plan(1, Some(100))));
         let (live, most) = counters();
-        up.start(put(&live, &most, 10, 5_000, false)).unwrap();
+        up.start(10, put(&live, &most, 10, 5_000, false)).unwrap();
         let t0 = Instant::now();
-        assert!(up.start(put(&live, &most, 10, 5, false)).is_err());
+        assert!(up.start(10, put(&live, &most, 10, 5, false)).is_err());
         assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
@@ -473,7 +506,7 @@ mod tests {
             })
         };
         for i in 0..40 {
-            up.start(put(&live, &most, 100, 3 + (i % 5), i == 39)).unwrap();
+            up.start(100, put(&live, &most, 100, 3 + (i % 5), i == 39)).unwrap();
         }
         let _ = up.drain();
         watcher.join().unwrap();

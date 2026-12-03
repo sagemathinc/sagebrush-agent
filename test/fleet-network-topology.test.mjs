@@ -86,35 +86,40 @@ const KNOWN = [
   ["lib/fleet/host/backup-sources.mjs", "const members = live.filter(([, a]) => a.tags.includes(tag)).map(([id]) => id).sort();"],
   ["lib/fleet/host/restore-fill.mjs", `const uids = Object.values(registry.agents).filter((a) => a.state !== "deleted" && a.tags.includes(id)).map((a) => a.uid).sort((x, y) => x - y);`],
   ["lib/fleet/host/restore-inputs.mjs", `members = Object.entries(registry.agents).filter(([, a]) => a.state !== "deleted" && a.tags.includes(id))`],
+  ["python/sagebrush_fleet/host_message.py", `tags = g.get("tags") if isinstance(g, dict) else None`],
+  ["python/sagebrush_fleet/verify.py", `if p is None or a["client"] != p["client"] or a.get("model") != p.get("model") or (a.get("root") and not p.get("root")) or not sub(a["tags"], p["tags"]) or not sub(a["broker"], p["broker"]):`],
   ["python/sagebrush_fleet/verify.py", `if h is not None and h["host"] == g["host"] and not any(a["agent"] == h["agent"] and t["tag"] in a["tags"] for a in g["agents"]):`],
 ];
 
 /**
- * Every tag-membership test that doesn't go through the network rule, reported at the line where it ends: JavaScript's
- * `.tags.includes(` (or `?.includes(`), Python's `in <x>["tags"]` or `in <x>.get("tags")` (not a `for <y> in`, which
- * iterates; a `for` clause's own condition is still a test), each matched across line breaks. One goes through the
- * rule only in exactly the rule's shape, the membership of a tag variable conjoined at once with the rule's call on
- * that same variable (`.tags.includes(t) && pairAllowed(t`, `t in <x>["tags"] and pair_allowed(t`); otherwise it
- * must be one of KNOWN. No
- * grouping and no parsing: nothing written anywhere else, in any syntax (a regex, a string, a comment, another
- * statement on the same line), can clear one. Other idioms (indexOf, a Set's has, set intersection) are outside it: the
- * library uses none for tags.
+ * Every tag-membership test that doesn't go through the network rule, reported at the line where it ends.
+ * - Python: EVERY reference to a grant entry's tags (`["tags"]`, `.get("tags"`), whatever receiver it has (a wrapped
+ *   subscript, a call, an alias's source), is one, unless it is the iterable of a plain `for <name> in <name>["tags"]`
+ *   (iterating, never a membership test).
+ * - JavaScript: every `includes(` called on a tags value: `<x>.tags.includes(`, a destructured `tags.includes(`,
+ *   `<x>["tags"].includes(`, each with `?.` too. (A tags value under another name, `const ts = x.tags; ts.includes(t)`,
+ *   is outside it: the library has 200-odd references to tags, too many to list, and pairs agents only in
+ *   checkAgentRights, whose behaviour the shared fixtures pin.)
+ * Each is matched across line breaks. One goes through the rule only in exactly the rule's shape, the membership of a
+ * tag variable conjoined at once with the rule's call on that same variable (`tags.includes(t) && pairAllowed(t`,
+ * `t in <name>["tags"] and pair_allowed(t`); otherwise it must be one of KNOWN. No grouping and no parsing: nothing
+ * written anywhere else, in any syntax (a regex, a string, a comment, another statement on the same line), can clear
+ * one.
  */
 function census(files, known = KNOWN) {
   const out = [];
   for (const [path, text] of files) {
     const py = path.endsWith(".py");
-    const test = py ? /(?<!\bfor[ \t]+(?:(?!\bin\b)[\w \t,()])+)\bin\s+[A-Za-z_][\w.]*(?:\[[^\]\n]*\])*(?:\[\s*["']tags["']\s*\]|\.get\(\s*["']tags["'])/g
-      : /\.tags\s*\??\.\s*includes\s*\(/g;
-    const ruled = py ? /^(\w+)\s+in\s+[A-Za-z_][\w.]*(?:\[[^\]\n]*\])*\[\s*["']tags["']\s*\]\s+and\s+pair_allowed\(\s*(\w+)\b/
-      : /^\.tags\s*\??\.\s*includes\s*\(\s*(\w+)\s*\)\s*&&\s*pairAllowed\(\s*(\w+)\b/;
+    const ref = py ? /\[\s*["']tags["']\s*\]|\.get\(\s*["']tags["']/g : /(?:\btags|\[\s*["']tags["']\s*\])\s*\??\.\s*includes\s*\(/g;
     const lines = text.split("\n");
-    for (const m of text.matchAll(test)) {
-      // (the rule's shape, read from where the match starts: Python's tag variable is the word just before `in`)
-      const from = py ? text.slice(0, m.index).match(/(\w+)\s+$/)?.index ?? m.index : m.index;
-      const r = text.slice(from).match(ruled);
-      if (r && r[1] === r[2]) continue;
-      const n = text.slice(0, m.index + m[0].length).split("\n").length;
+    for (const m of text.matchAll(ref)) {
+      const before = text.slice(0, m.index), after = text.slice(m.index + m[0].length);
+      if (py && /\bfor\s+\w+\s+in\s+\w+$/.test(before)) continue; // (iterated, never tested)
+      // (the rule's shape: the tag variable tested, then at once the rule's call on it)
+      const [t, u] = py ? [m[0].startsWith("[") ? before.match(/\b(\w+)\s+in\s+\w+$/)?.[1] : undefined, after.match(/^\s+and\s+pair_allowed\(\s*(\w+)\b/)?.[1]]
+        : (after.match(/^\s*(\w+)\s*\)\s*&&\s*pairAllowed\(\s*(\w+)\b/) ?? []).slice(1);
+      if (t !== undefined && t === u) continue;
+      const n = before.split("\n").length + m[0].split("\n").length - 1;
       if (known.some(([f, line]) => f === rel(path) && line === lines[n - 1].trim())) continue;
       out.push(`${rel(path)}:${n}`);
     }
@@ -156,9 +161,20 @@ test("the census: every tag-membership test in the library goes through the netw
   assert.deepEqual(py('    if not any(\n        t in to["tags"]\n        for t in frm["tags"]\n    ):\n        refuse()'), ["python/x.py:2"]);
   assert.deepEqual(py('    if not any(t in\n        to["tags"] for t in frm["tags"]): refuse()'), ["python/x.py:2"]);
   assert.deepEqual(py('    if not any(t in to.get("tags", []) for t in frm["tags"]): refuse()'), ["python/x.py:1"]);
+  // (Python: every reference to the tags is one, whatever its receiver: a wrapped subscript, a call, an alias's source)
+  assert.deepEqual(py('    ok = t in agents[\n        i\n    ]["tags"]'), ["python/x.py:3"]);
+  assert.deepEqual(py('    ok = t in agents[i]["tags"] and pair_allowed(t, a, b, g)'), ["python/x.py:1"], "the rule's shape names a plain receiver");
+  assert.deepEqual(py('    ok = t in entry(g)["tags"]'), ["python/x.py:1"]);
+  assert.deepEqual(py('    ts = to["tags"]\n    ok = t in ts'), ["python/x.py:1"]);
+  assert.deepEqual(py('    ok = t in to [\n "tags" ]'), ["python/x.py:2"]);
+  // (JavaScript: a destructured tags, or one by subscript)
+  assert.deepEqual(js("  const { tags } = to;\n  if (from.tags.some((t) => tags.includes(t))) ok();"), ["lib/x.mjs:2"]);
+  assert.deepEqual(js('  if (from.tags.some((t) => to["tags"].includes(t))) ok();'), ["lib/x.mjs:1"]);
+  assert.deepEqual(js("  if (from.tags.some((t) => tags.includes(t) && pairAllowed(t, a, b, g))) ok();"), []);
   // (iterating is no membership test; a listed line passes only exactly as listed)
   assert.deepEqual(py('    ok = any(x for x in frm["tags"] if t in to["tags"])'), ["python/x.py:1"], "a membership test in a for clause's condition");
-  assert.deepEqual(py('    for t in frm["tags"]:\n        for x, y in g["tags"]:'), []);
+  assert.deepEqual(py('    for t in frm["tags"]:\n        x = [u for u in g["tags"]]'), []);
+  assert.deepEqual(py('    for x, y in g["tags"]:'), ["python/x.py:1"], "only a plain name's iteration is passed over");
   const line = "if (!want.every((t) => r.tags.includes(t))) return null;";
   assert.deepEqual(js(`  ${line}`, [["lib/x.mjs", line]]), []);
   assert.deepEqual(js(`  ${line.replace("null", "false")}`, [["lib/x.mjs", line]]), ["lib/x.mjs:1"]);

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpDir, removeTree } from "./tmp-dirs.mjs";
 import { userDeps, drainHost, HOST_JSON_EXTRA } from "../lib/fleet/host/user-mode.mjs";
-import { groupEnded } from "../lib/fleet/host/kernel-provider.mjs";
+import { groupEnded, trackLeader } from "../lib/fleet/host/kernel-provider.mjs";
 import { spawn } from "node:child_process";
 
 const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-pages.mjs", import.meta.url));
@@ -195,4 +195,27 @@ test("TESTS C1 (2): a group still alive at groupEnded's bound is not proven gone
   const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders: new Set([groupEnded(pgid, 300)]),
     turns: { drain: async () => true }, stop: null });
   assert.deepEqual(r, { proven: false });
+});
+
+test("Codex final: a leader's wait that timed out before the drain is not lost: the tracker keeps its group, and the drain is unproven while it's present", async () => {
+  const { pgid, leaderExit } = orphanedGroup(30);
+  await leaderExit;
+  const leaders = new Set();
+  trackLeader(leaders, groupEnded(pgid, 200), pgid);
+  await until(() => leaders.size === 0, "the wait settled (false) and left the set");
+  assert.ok(leaders.stale?.has(pgid), "its group kept as stale");
+  const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders, turns: { drain: async () => true }, stop: null, engineMs: 300 });
+  assert.deepEqual(r, { proven: false });
+});
+
+test("Codex final: a stale group that ended before the drain counts as gone, and leaves the stale set", async () => {
+  const { pgid, leaderExit } = orphanedGroup(1);
+  await leaderExit;
+  const leaders = new Set();
+  trackLeader(leaders, groupEnded(pgid, 100), pgid);
+  await until(() => leaders.stale?.has(pgid), "kept as stale");
+  await until(() => groupGone(pgid), "the member ended on its own", 5000);
+  const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders, turns: { drain: async () => true }, stop: null, engineMs: 300 });
+  assert.deepEqual(r, { proven: true });
+  assert.equal(leaders.stale.size, 0);
 });

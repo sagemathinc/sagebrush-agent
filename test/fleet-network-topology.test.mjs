@@ -5,7 +5,7 @@
 // intersection.
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { checkAgentRights, newId, pairAllowed } from "../lib/fleet/index.mjs";
@@ -63,6 +63,9 @@ test("pairAllowed: a side is the hub by host AND agent; every grant must list th
 
 // ---- the census ------------------------------------------------------------------------------------------------------
 
+/** A path relative to the repository, with `/` on every platform. */
+const rel = (p) => relative(REPO, p).split(sep).join("/");
+
 const walk = (dir, ext) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name), ext) : e.name.endsWith(ext) ? [join(dir, e.name)] : []));
 
 /**
@@ -77,7 +80,7 @@ function census(files) {
     text.split("\n").forEach((line, i) => {
       const pairs = py ? (line.match(/\[["']tags["']\]/g) ?? []).length >= 2 && /(?<!for\s)\b\w+\s+in\s+\w+\[["']tags["']\]/.test(line)
         : /\.tags\.(some|every|filter|find)\(/.test(line) && /\.tags\.includes\(/.test(line);
-      if (pairs && !(py ? /\bpair_allowed\(/ : /\bpairAllowed\(/).test(line)) out.push(`${relative(REPO, path)}:${i + 1}`);
+      if (pairs && !(py ? /\bpair_allowed\(/ : /\bpairAllowed\(/).test(line)) out.push(`${rel(path)}:${i + 1}`);
     });
   }
   return out;
@@ -87,7 +90,7 @@ test("the census: every place that pairs two agents by their tags goes through t
   const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py")].map((p) => [p, readFileSync(p, "utf8")]);
   assert.deepEqual(census(files), []);
   // (the callers of the predicate, outside its own definition)
-  const callers = files.flatMap(([p, text]) => text.split("\n").flatMap((line) => (/\b(pairAllowed|pair_allowed)\(/.test(line) && !/^\s*(export function|def) /.test(line) ? [relative(REPO, p)] : [])));
+  const callers = files.flatMap(([p, text]) => text.split("\n").flatMap((line) => (/\b(pairAllowed|pair_allowed)\(/.test(line) && !/^\s*(export function|def) /.test(line) ? [rel(p)] : [])));
   assert.deepEqual(callers.sort(), ["lib/fleet/core/host-message.mjs", "python/sagebrush_fleet/host_message.py"]);
   // (the census finds a bare intersection, in either language)
   assert.deepEqual(census([[join(REPO, "lib/x.mjs"), "  if (!from.tags.some((t) => to.tags.includes(t))) refuse();"]]), ["lib/x.mjs:1"]);
@@ -108,6 +111,6 @@ test("the census: every grant verifier runs the network rules (checkNetworks, ch
   for (const [file, start, call] of verifiers) assert.match(body(src(file), start), call, file);
   // (and no other grant verifier exists to miss it)
   const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py")];
-  const defs = files.flatMap((p) => (readFileSync(p, "utf8").match(/(export (async )?function verifyGrant\(|def verify_grant\()/g) ?? []).map(() => relative(REPO, p)));
+  const defs = files.flatMap((p) => (readFileSync(p, "utf8").match(/(export (async )?function verifyGrant\(|def verify_grant\()/g) ?? []).map(() => rel(p)));
   assert.deepEqual(defs.sort(), verifiers.map((v) => v[0]).sort());
 });

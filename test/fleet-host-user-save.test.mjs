@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { test } from "./host-linux-only.mjs";
 import { DEFAULT_STOP_MS, SAVE_PROGRESS_MS, failWord, parseCredential, parseStop, stopSave } from "../lib/fleet/host/user-save.mjs";
-import { untilSigtermKept } from "../lib/fleet/host/user-mode.mjs";
+import { untilSigtermKept, userBackupEngine } from "../lib/fleet/host/user-mode.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
 const NOW = 1_800_000_000_000;
@@ -174,4 +174,35 @@ test("SIGTERM: the first resolves the stop; a second during the save is caught (
   proc.emit("SIGTERM");
   await new Promise((r) => setImmediate(r));
   assert.equal(resolved, 1);
+});
+
+test("end to end through the engine runner: the engine sees its three directories, the files, and an empty environment", async () => {
+  const env = setup({ stop: { v: 1, stop: { deadline_at_ms: Date.now() + 600_000 } }, cred: { ...CRED, expires_at: Date.now() + 3_600_000 } });
+  const dir = mkdtempSync(join(tmpdir(), "user-save-bin-"));
+  const bin = join(dir, "sagebrush-agent-backup");
+  // (a stand-in engine: it records what it was given, reports progress, and answers one backup)
+  writeFileSync(bin, `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path");
+const req = JSON.parse(fs.readFileSync(0, "utf8"));
+const a = process.argv.slice(2), at = (k) => a[a.indexOf(k) + 1];
+fs.writeFileSync(${JSON.stringify(join(dir, "seen.json"))}, JSON.stringify({ req, argv: a, env: Object.keys(process.env).filter((k) => !k.startsWith("NODE_") && !["PWD", "SHLVL", "_"].includes(k)),
+  dest: JSON.parse(fs.readFileSync(path.join(at("--state"), "dest.json"), "utf8")), key: fs.readFileSync(path.join(at("--state"), "host.key"), "utf8"),
+  secret: JSON.parse(fs.readFileSync(path.join(at("--secrets"), "dest"), "utf8")) }));
+fs.writeSync(2, '{"v":1,"progress":{"done_bytes":4096}}\\n');
+process.stdout.write(JSON.stringify({ ok: true, snapshot: ${JSON.stringify(snap())}, cache_full: false, uploaded_bytes: 4096, uploads_peak: 1 }) + "\\n");
+`);
+  chmodSync(bin, 0o755);
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true,
+    say: (x) => lines.push(x), every: (fn, ms) => setInterval(fn, ms), clearEvery: (t) => clearInterval(t), run: userBackupEngine("/nonexistent", { bin }) });
+  assert.equal(r.code, 0);
+  assert.deepEqual(lines.at(-1), { saved: { snapshot: ID, bytes: 1234, uploaded_bytes: 4096, uploads_peak: 1 } });
+  const seen = JSON.parse(readFileSync(join(dir, "seen.json"), "utf8"));
+  assert.equal(seen.req.op, "backup");
+  assert.deepEqual(seen.argv.filter((x, i) => i % 2 === 0), ["--state", "--secrets", "--cache", "--parent-pid"]);
+  assert.ok(seen.argv[1].startsWith(`${env.shm}/save-`) && seen.argv[3].startsWith(`${env.shm}/save-`), "the engine's state and secrets are on the tmpfs");
+  assert.deepEqual(seen.env, [], "nothing of the credential in the engine's environment");
+  assert.equal(seen.secret.session_token, "TOKEN-st");
+  assert.equal(seen.key, "the-repo-password\n");
+  assert.deepEqual(readdirSync(env.shm), [], "the engine's tmpfs directory is gone after");
 });

@@ -74,7 +74,12 @@ function open(port, path, headers = {}) {
     ws.once("error", () => resolve({ status: 0 }));
   });
 }
-const next = (ws) => new Promise((resolve) => { ws.once("message", (d) => resolve(new Uint8Array(d))); ws.once("close", (code) => resolve({ closed: code })); });
+/** The socket's next message or its close, or { timeout } after ms: a missed close fails a row, never hangs the file. */
+const next = (ws, ms = 15_000) => new Promise((resolve) => {
+  const t = setTimeout(() => resolve({ timeout: ms }), ms);
+  ws.once("message", (d) => { clearTimeout(t); resolve(new Uint8Array(d)); });
+  ws.once("close", (code) => { clearTimeout(t); resolve({ closed: code }); });
+});
 
 /** A browser's whole open: message 1 with the record, message 2 read. Resolves { ws, i2 } or { closed }. */
 async function browserOpen(s, sess, { resume_n = 0, origin = ORIGIN, suite = "chachapoly" } = {}) {
@@ -185,10 +190,11 @@ test("the pre-auth bounds: past `pending` handshakes in flight, the oldest that 
   const eb = next(b.ws);
   const c = await open(s.port, path, { origin: ORIGIN });
   assert.equal(c.status, 101, "the third, past the bound, is let in");
+  const ec = next(c.ws); // (listened for at once: c's own deadline is nearly as old as b's)
+  c.ws.send("text");
   assert.deepEqual(await ea, { closed: 1008 }, "the oldest idle one was evicted for it");
   assert.deepEqual(await eb, { closed: 1008 }, "the handshake deadline");
-  c.ws.send("text");
-  assert.deepEqual(await next(c.ws), { closed: 1008 });
+  assert.deepEqual(await ec, { closed: 1008 }, "a text message 1 is refused");
   assert.ok(s.events.some((e) => e.why === "evicted"), "the eviction is logged");
 });
 

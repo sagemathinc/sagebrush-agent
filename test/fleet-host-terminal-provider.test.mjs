@@ -272,3 +272,38 @@ test("the PTY session id is trusted only when it is this terminal's: a session l
   await within(run, "the run");
   assert.ok(sids.every(([x]) => x === sid), "only that session was ever signalled");
 });
+
+// (a stand-in helper: node running `script` in the leader's place, with the provider's own stdio (fd 3 out, fd 4
+//  status, fd 5 in) and group; bun isn't needed)
+function standIn(script) {
+  const pids = new Set(), signals = [];
+  const p = terminalProvider({
+    cmd: ["/bin/sh"],
+    bun: process.execPath,
+    log: () => {},
+    spawn: (_cmd, _args, opts) => { const c = spawn(process.execPath, ["-e", script], opts); pids.add(c.pid); allPids.add(c.pid); return c; },
+    killGroup: (pgid, sig) => { assert.ok(pids.has(pgid)); signals.push(sig); try { process.kill(-pgid, sig); } catch {} },
+    killSession: () => {},
+  });
+  return { p: p({}), pids, signals };
+}
+
+test("the helper's output ends inside a frame (EOF after 3 of 8 payload bytes): closed error 'without an exit', and run ends", async () => {
+  const { p } = standIn("require('fs').writeSync(3, Buffer.from([0, 0, 0, 0, 8, 97, 98, 99]))");
+  const s = fakeStream();
+  await within(p.run(s), "run's end");
+  assert.deepEqual(s.closes, [["error", "the terminal ended without an exit"]]);
+  assert.equal(s.out, "");
+});
+
+test("the page cancels while an input write waits on a full fd 5 (the helper reads nothing): the group gets SIGTERM, and run ends", async () => {
+  const { p, pids, signals } = standIn("setInterval(() => {}, 1e6)");
+  const s = fakeStream();
+  const ran = p.run(s);
+  for (let i = 0; i < 8; i++) s.push(new Uint8Array([0, ...new Uint8Array(65536).fill(120)])); // 512 KiB: far past a pipe
+  await new Promise((r) => setTimeout(r, 300));
+  s.end(); // (the page's cancel: the stream's closed settles and its messages end)
+  await within(ran, "run's end after the cancel", 10000);
+  assert.ok(signals.includes("SIGTERM"), `signals: ${signals}`);
+  for (const pid of pids) assert.equal(alive(pid), false, "the stand-in helper is gone");
+});

@@ -10,10 +10,10 @@ import { PassThrough } from "node:stream";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, newId, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs";
 import { CONNS_MAX, LINE_MAX, SUN_PATH_MAX, agentEndpoints, socketPath } from "../lib/fleet/host/agent-endpoint.mjs";
-import { agentSend, parseAddress } from "../lib/fleet/host/agent-send.mjs";
+import { BROADCASTS_PER_MIN, agentSend, parseAddress } from "../lib/fleet/host/agent-send.mjs";
 import { TOOLS, callTool, serveMcp } from "../lib/fleet/host/agent-mcp.mjs";
 import { MCP_NAME, argvOf, cliAdapter, toolArgs, toolEnv } from "../lib/fleet/host/user-clis.mjs";
-import { Outbox } from "../lib/fleet/host/outbox.mjs";
+import { BROADCAST_MAX, Outbox, PENDING_PER_AGENT, recipientId } from "../lib/fleet/host/outbox.mjs";
 import { sender } from "../lib/fleet/host/sender.mjs";
 import { inboxFingerprint } from "../lib/fleet/host/turn-runner.mjs";
 import { DeliveryLedger, peerMessages } from "../lib/fleet/host/peer-messages.mjs";
@@ -296,7 +296,7 @@ test("the agent's MCP server: initialize, tools/list (message_send, message_stat
   assert.equal(init.result.serverInfo.name, MCP_NAME);
   assert.deepEqual(init.result.capabilities, { tools: {} });
   input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-  assert.deepEqual((await rpc(2, "tools/list")).result.tools.map((x) => x.name), ["message_send", "message_status"]);
+  assert.deepEqual((await rpc(2, "tools/list")).result.tools.map((x) => x.name), ["message_send", "message_broadcast", "message_status"]);
   const call = await rpc(3, "tools/call", { name: "message_send", arguments: { to: "B", text: "hi" } });
   assert.deepEqual(call.result.structuredContent, { id: "M1" });
   assert.equal(call.result.isError, undefined);
@@ -314,7 +314,7 @@ test("the agent's MCP server: initialize, tools/list (message_send, message_stat
   const gone = await callTool(socketPath(s, a), "message_send", { to: "B", text: "hi" });
   assert.equal(gone.isError, true);
   assert.match(gone.content[0].text, /^refused: unavailable/);
-  assert.deepEqual(TOOLS.map((x) => x.inputSchema.required), [["to", "text"], ["id"]]);
+  assert.deepEqual(TOOLS.map((x) => x.inputSchema.required), [["to", "text"], ["to", "text"], ["id"]]);
 });
 
 test("a turn's CLI is given the agent's tools: claude's --mcp-config and --allowedTools (each one value), codex's config overrides before its subcommand, opencode's inline config in its environment (never over the person's); no tools, no change", () => {
@@ -322,7 +322,7 @@ test("a turn's CLI is given the agent's tools: claude's --mcp-config and --allow
   const claude = argvOf({ cli: "claude", model: null, args: ["--x"] }, "sid", tools);
   const cfg = claude.find((x) => x.startsWith("--mcp-config="));
   assert.deepEqual(JSON.parse(cfg.slice("--mcp-config=".length)), { mcpServers: { sagebrush: { type: "stdio", command: tools.command, args: tools.args } } });
-  assert.ok(claude.includes("--allowedTools=mcp__sagebrush__message_send,mcp__sagebrush__message_status"));
+  assert.ok(claude.includes("--allowedTools=mcp__sagebrush__message_send,mcp__sagebrush__message_broadcast,mcp__sagebrush__message_status"));
   assert.deepEqual(claude.slice(-3), ["--x", "--resume", "sid"], "the person's args and the resume after them");
   const codex = argvOf({ cli: "codex", model: null, args: [] }, null, tools);
   assert.deepEqual(codex.slice(0, 5), ["-c", `mcp_servers.sagebrush.command="/usr/bin/node"`, "-c", `mcp_servers.sagebrush.args=${JSON.stringify(tools.args)}`, "exec"]);
@@ -1270,4 +1270,81 @@ test("same-host messages in batches (localMany, the sender's batch path): every 
   const rs = await pm2.localMany(many);
   assert.equal(rs.filter((r) => r.status === "delivered").length, 60);
   assert.ok(rs.slice(60).every((r) => r.status === "retry" && r.reason === "rate" && r.retry_after_ms > 0));
+});
+
+/** One host's messaging, same-host, through the real outbox, peerMessages, sender (batched) and agentSend. */
+function broadcastHost(t, agents, { stateDir = tmpDir("sb-bcast-"), activeSet, wrap = (fn) => fn } = {}) {
+  const tag = newId();
+  const grant = grantOf(agents.map((agent) => ({ agent, broker: ["messages"], tags: [tag] })));
+  const outbox = new Outbox(stateDir, { self: SELF.host });
+  const pm = peerMessages({ self: SELF, stateDir, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: (x) => !activeSet || activeSet.has(x), marks: { isDelivered: () => false }, keepLocal: (id) => outbox.keeps(id) });
+  const snd = sender({ self: SELF, outbox, local: (m) => pm.local(m), localMany: wrap((ms) => pm.localMany(ms)), localDelivered: (id) => pm.localDelivered(id), resolve: async () => null,
+    timers: { set: () => 0, clear: () => {} }, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); }, chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+  t.after(() => snd.stop());
+  const api = agentSend({ self: SELF.host, outbox, sender: snd, grantEntry: (a) => grant.agents.find((e) => e.agent === a) ?? null, active: () => true });
+  const files = (a) => (existsSync(join(stateDir, "inbox", a)) ? readdirSync(join(stateDir, "inbox", a)).filter((f) => f.endsWith(".json")) : []);
+  return { stateDir, outbox, pm, snd, api, files };
+}
+
+test("a broadcast: ONE call to 100 agents of this host is ONE outbox record, delivered to each exactly once; its status gives every recipient's outcome; it counts once against the sender's rate (59 more sends pass, the next waits)", async (t) => {
+  const from = newId(), recips = Array.from({ length: 100 }, newId);
+  const H = broadcastHost(t, [from, ...recips]);
+  const t0 = performance.now();
+  const b = H.api.broadcast(from, { to: recips, text: "to everyone" });
+  assert.equal(b.recipients, 100);
+  assert.equal(readdirSync(join(H.stateDir, "outbox", "pending")).length, 1, "one record");
+  await H.snd.idle();
+  const ms = performance.now() - t0;
+  for (const r of recips) assert.equal(H.files(r).length, 1, "each once");
+  const st = H.api.status(from, b.id);
+  assert.equal(st.status, "done");
+  assert.equal(Object.keys(st.recipients).length, 100);
+  assert.ok(Object.values(st.recipients).every((x) => x.status === "delivered"));
+  assert.equal(readdirSync(join(H.stateDir, "outbox", "pending")).length, 0, "its record gone once all answered");
+  assert.ok(ms < 30_000, `delivered in ${Math.round(ms)} ms`);
+  // (counted once: 59 more messages pass in the same minute, the 60th after them waits for the rate)
+  const more = Array.from({ length: 60 }, (_, i) => H.api.send(from, { to: recips[i], text: `after ${i}` }).id);
+  await H.snd.idle();
+  assert.equal(more.filter((id) => H.api.status(from, id).status === "delivered").length, 59);
+  assert.equal(H.api.status(from, more[59]).status, "pending", "the 61st this minute waits");
+});
+
+test("broadcast bounds: at most BROADCASTS_PER_MIN a minute (the next refused rate, saying when to retry), 1..BROADCAST_MAX recipients each once; a broadcast is ONE record toward PENDING_PER_AGENT, and a full share is refused limit with retry_after_ms", (t) => {
+  const from = newId(), recips = Array.from({ length: 3 }, newId);
+  const H = broadcastHost(t, [from, ...recips]);
+  H.snd.stop(); // (nothing carried: the records stay pending)
+  for (let i = 0; i < BROADCASTS_PER_MIN; i++) H.api.broadcast(from, { to: recips, text: `b${i}` });
+  assert.throws(() => H.api.broadcast(from, { to: recips, text: "one too many" }), (e) => e.code === "rate" && e.retry_after_ms > 0 && /retry after/.test(e.message));
+  assert.throws(() => H.api.broadcast(from, { to: [], text: "x" }), (e) => e.code === "bad_form");
+  assert.throws(() => H.api.broadcast(from, { to: Array.from({ length: BROADCAST_MAX + 1 }, newId), text: "x" }), (e) => e.code === "bad_form");
+  assert.throws(() => H.api.broadcast(newId(), { to: [recips[0], recips[0]], text: "x" }), (e) => e.code === "not_granted" || e.code === "bad_form");
+  assert.throws(() => H.outbox.enqueueBroadcast({ from_agent: from, to: [{ host: SELF.host, agent: recips[0] }, { host: SELF.host, agent: recips[0] }], text: "x" }), (e) => e.code === "bad_form", "a recipient twice");
+  // (the share: BROADCASTS_PER_MIN broadcasts count as that many records; fill the rest, then one more is busy)
+  for (let i = BROADCASTS_PER_MIN; i < PENDING_PER_AGENT; i++) H.outbox.enqueue({ from_agent: from, to_host: SELF.host, to_agent: recips[0], text: `m${i}` });
+  assert.throws(() => H.outbox.enqueue({ from_agent: from, to_host: SELF.host, to_agent: recips[0], text: "one more" }), (e) => e.code === "limit" && e.retry_after_ms > 0 && /retry after/.test(e.message));
+});
+
+test("a broadcast survives a restart partway: the recipients answered keep their outcomes, only the rest are carried by the next host, each delivered exactly once, and its summary is written once all are answered", async (t) => {
+  const from = newId(), recips = Array.from({ length: 30 }, newId), stateDir = tmpDir("sb-bcast-restart-");
+  // (the first host delivers 10 recipients, then stops (as a crash would) with the other 20 still pending)
+  const partway = (fn) => async (ms) => { const rs = await fn(ms.slice(0, 10)); return [...rs, ...ms.slice(10).map(() => ({ status: "retry", reason: "outcome_unknown" }))]; };
+  const first = broadcastHost(t, [from, ...recips], { stateDir, wrap: partway });
+  const b = first.api.broadcast(from, { to: recips, text: "partway" });
+  await first.snd.idle();
+  first.snd.stop();
+  const st1 = first.api.status(from, b.id);
+  assert.equal(st1.status, "pending");
+  assert.equal(Object.values(st1.recipients).filter((x) => x.status === "delivered").length, 10);
+  // (the next host loads the same state: the 10 keep their outcomes, the 20 are carried, none written twice)
+  const again = broadcastHost(t, [from, ...recips], { stateDir });
+  assert.equal(Object.values(again.api.status(from, b.id).recipients).filter((x) => x.status === "delivered").length, 10, "kept across the restart");
+  assert.equal(again.outbox.pending(SELF.host).length, 20, "only the rest carried");
+  again.snd.kick(SELF.host);
+  await again.snd.idle();
+  const st2 = again.api.status(from, b.id);
+  assert.equal(st2.status, "done");
+  assert.ok(Object.values(st2.recipients).every((x) => x.status === "delivered"));
+  for (const r of recips) assert.equal(again.files(r).length, 1, "each exactly once");
+  assert.equal(readdirSync(join(stateDir, "outbox", "pending")).length, 0);
 });

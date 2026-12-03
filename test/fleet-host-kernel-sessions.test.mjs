@@ -66,8 +66,8 @@ const seenBy = async (stream) => {
 };
 
 test("meta: {lang, session, title}; a session key is 52 base32; a title only with a session; only host scope names one", () => {
-  for (const ok of [{ session: KEY }, { lang: "python", session: KEY, title: "notes.ipynb" }]) assert.equal(metaError(ok), null, JSON.stringify(ok));
-  for (const bad of [{ session: "short" }, { session: KEY.toUpperCase() }, { session: "1".repeat(52) }, { session: KEY + "a" }, { title: "x" }, { session: KEY, title: "x".repeat(65) }, { session: KEY, title: "a\nb" }])
+  for (const ok of [{ session: KEY }, { lang: "python", session: KEY, title: "notes.ipynb" }, { session: KEY, title: "x".repeat(64) }, { session: KEY, title: "😀".repeat(32) }]) assert.equal(metaError(ok), null, JSON.stringify(ok));
+  for (const bad of [{ session: "short" }, { session: KEY.toUpperCase() }, { session: "1".repeat(52) }, { session: KEY + "a" }, { title: "x" }, { session: KEY, title: "x".repeat(65) }, { session: KEY, title: "a\nb" }, { session: KEY, title: "" }, { session: KEY, title: "😀".repeat(33) }])
     assert.ok(metaError(bad), JSON.stringify(bad));
   const t = setup();
   assert.equal(t.provide({ scope: "agent", record: {} }).accept({ session: KEY }), "forbidden");

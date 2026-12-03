@@ -1657,3 +1657,73 @@ fn parallel_pack_uploads() {
     assert_eq!(snapshot_ids(&h), both, "no snapshot from the expired save");
     let _ = fs::remove_dir_all(&src);
 }
+
+/// A save's progress (ops.rs Progress): one stderr line a second while it runs and one when it stops, each
+/// {"v":1,"progress":{"done_bytes":N}}, N never going down and ending at the result's uploaded_bytes.
+#[cfg(feature = "test-upload-hooks")]
+#[test]
+fn progress_lines() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "progress");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let src = tmpdir("progress-src");
+    fs::write(src.join("one"), noise(3, 100 << 20)).unwrap();
+    let pid = std::process::id().to_string();
+    let mut c = Command::new(BIN)
+        .env("SB_TEST_PUT_DELAY_MS", "700")
+        .args(["--state", h.state.to_str().unwrap(), "--secrets", h.secrets.to_str().unwrap(), "--cache", h.cache.to_str().unwrap(), "--parent-pid", &pid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(json!({ "op": "backup", "sources": [src], "host": "h1", "uploads": 2 }).to_string().as_bytes()).unwrap();
+    // (stderr read as it arrives, each line with the moment it came: the cadence is measured between lines)
+    let mut err = c.stderr.take().unwrap();
+    let reader = thread::spawn(move || {
+        let (mut got, mut buf, mut one) = (Vec::new(), Vec::new(), [0u8; 1]);
+        while err.read(&mut one).map(|n| n == 1).unwrap_or(false) {
+            buf.push(one[0]);
+            if one[0] == b'\n' { got.push((Instant::now(), std::mem::take(&mut buf))); }
+        }
+        (got, buf)
+    });
+    let out = c.wait_with_output().unwrap();
+    let exited = Instant::now();
+    let (lines, unterminated) = reader.join().unwrap();
+    // (every line, the last included, ends in LF: a final line without it never reaches the host as progress)
+    assert!(unterminated.is_empty(), "stderr ends mid-line: {:?}", String::from_utf8_lossy(&unterminated));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let mut progress = Vec::new();
+    for (at, raw) in &lines {
+        let l = String::from_utf8_lossy(raw);
+        if !l.contains("progress") { continue; }
+        // (exactly the text the host matches, key order included and LF-terminated: backup-binary.mjs PROGRESS_LINE)
+        let digits = l.strip_prefix("{\"v\":1,\"progress\":{\"done_bytes\":").and_then(|r| r.strip_suffix("}}\n")).unwrap_or_else(|| panic!("not the line's exact text: {l:?}"));
+        assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0')), "{l:?}");
+        progress.push((*at, digits.parse::<u64>().unwrap()));
+    }
+    let done: Vec<u64> = progress.iter().map(|p| p.1).collect();
+    assert!(done.len() >= 3, "a line a second over a save of several seconds, and the last: {done:?}");
+    assert!(done.windows(2).all(|p| p[0] <= p[1]), "never goes down: {done:?}");
+    assert!(done[0] < *done.last().unwrap(), "it moved: {done:?}");
+    // (and the periodic lines themselves move, before the stop: a count stuck at 0 until the last line is no progress)
+    let periodic = &done[..done.len() - 1];
+    assert!(periodic[0] < *periodic.last().unwrap(), "the periodic lines show the bytes as they're stored: {done:?}");
+    assert_eq!(*done.last().unwrap(), v["uploaded_bytes"].as_u64().unwrap(), "the last is the result's uploaded_bytes");
+    // (the cadence: one a second, never a burst and never slower; the last line, at the stop, comes within a tick of
+    //  the one before it, possibly sooner. Each gap is allowed half a second either way, for the reader's own stalls (a
+    //  late line makes the next gap short by as much), and their mean, which a stall doesn't move, is held to 15%)
+    let gaps: Vec<f64> = progress.windows(2).map(|p| p[1].0.duration_since(p[0].0).as_secs_f64()).collect();
+    let (steady, last) = gaps.split_at(gaps.len() - 1);
+    assert!(steady.iter().all(|g| (0.5..=1.5).contains(g)), "about one a second: {gaps:?}");
+    let mean = steady.iter().sum::<f64>() / steady.len() as f64;
+    assert!((0.85..=1.15).contains(&mean), "one a second on average: {mean} over {gaps:?}");
+    assert!(last[0] <= 1.5, "the last line comes at the stop, within a tick: {gaps:?}");
+    // (the stop line is there, and it is the stop: the process exits right after it, not after more silence)
+    let tail = exited.duration_since(progress.last().unwrap().0).as_secs_f64();
+    assert!(tail <= 1.5, "the process exits within a tick of its last line: {tail} s after it");
+    let _ = fs::remove_dir_all(&src);
+}

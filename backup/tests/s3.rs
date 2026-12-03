@@ -1488,7 +1488,7 @@ fn parallel_pack_uploads() {
     fs::write(src.join("one"), noise(1, 160 * MB)).unwrap();
 
     // --- the request's plan is checked ---
-    for (k, v) in [("uploads", json!(0)), ("uploads", json!(33)), ("inflight_mib", json!(63)), ("inflight_mib", json!(1025)), ("deadline_ms", json!(0)), ("deadline_ms", json!(8u64 * 24 * 3600 * 1000))] {
+    for (k, v) in [("uploads", json!(0)), ("uploads", json!(33)), ("inflight_mib", json!(63)), ("inflight_mib", json!(1025)), ("deadline_ms", json!(0)), ("deadline_ms", json!(8u64 * 24 * 3600 * 1000)), ("uploads", Value::Null), ("inflight_mib", Value::Null), ("deadline_ms", Value::Null)] {
         let mut req = json!({ "op": "backup", "sources": [src], "host": "h1" });
         req[k] = v.clone();
         assert_eq!(code(&run(&h, req)), "request_invalid", "{k}={v}");
@@ -1523,5 +1523,9 @@ fn parallel_pack_uploads() {
     let mut both = vec![first, second];
     both.sort();
     assert_eq!(snapshot_ids(&h), both);
+    // --- an unchanged save (no pack to send) whose deadline has passed: no snapshot either ---
+    let expired = run(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "parent": both[0].clone(), "deadline_ms": 1 }));
+    assert_eq!(code(&expired), "backup_failed", "{expired}");
+    assert_eq!(snapshot_ids(&h), both, "no snapshot from the expired save");
     let _ = fs::remove_dir_all(&src);
 }

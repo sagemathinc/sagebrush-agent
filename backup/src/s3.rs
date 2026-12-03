@@ -179,15 +179,32 @@ impl Uploads {
     {
         self.acquire(n)?;
         let me = self.clone();
-        let budget = self.budget();
         runtime().spawn(async move {
-            let r = match tokio::time::timeout(budget, put).await {
-                Ok(r) => r,
-                Err(_) => Err("a pack upload ran past the save's deadline".to_string()),
-            };
+            let r = me.clone().guarded(put).await;
             me.finish(n, r);
         });
         Ok(())
+    }
+
+    /// One upload as it runs on the runtime: refused unsent if the deadline has passed by the time it is first polled
+    /// (a queued task can start late), and otherwise bounded by what is left of the budget.
+    async fn guarded<F>(self: Arc<Self>, put: F) -> std::result::Result<u64, String>
+    where
+        F: Future<Output = std::result::Result<u64, String>>,
+    {
+        if self.past_deadline() {
+            return Err("the save's deadline passed before the pack upload started".to_string());
+        }
+        match tokio::time::timeout(self.budget(), put).await {
+            Ok(r) => r,
+            Err(_) => Err("a pack upload ran past the save's deadline".to_string()),
+        }
+    }
+
+    /// The deadline, if it has passed: no index, snapshot or other write is made after it (an unchanged save that sends
+    /// no pack meets this check, and only this one).
+    fn check_deadline(&self) -> std::result::Result<(), String> {
+        if self.past_deadline() { Err("the save's deadline passed".to_string()) } else { Ok(()) }
     }
 }
 
@@ -349,10 +366,11 @@ impl WriteBackend for S3Backend {
                 })
                 .map_err(|why| upload_err("Writing", &path, why));
         }
-        // (an index, a snapshot, a key or the config: only after every pack before it is stored. These writes are small
-        //  and run as before, under the client's per-request timeout and the bounded retries, not the save's deadline:
-        //  the host's own kill at its deadline bounds them, and a snapshot cut off there is simply not written)
+        // (an index, a snapshot, a key or the config: only after every pack before it is stored, and never once the save's
+        //  deadline has passed. These writes are small and run as before, under the client's per-request timeout and
+        //  the bounded retries: the host's own kill at its deadline bounds one already started)
         self.uploads.drain().map_err(|why| upload_err("Writing", &path, why))?;
+        self.uploads.check_deadline().map_err(|why| upload_err("Writing", &path, why))?;
         _ = self.operator.write(&path, content.into_vec()).map_err(|e| backend_err("Writing", &path, e))?;
         Ok(())
     }
@@ -360,6 +378,7 @@ impl WriteBackend for S3Backend {
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
         let path = Self::path(tpe, id);
         self.uploads.drain().map_err(|why| upload_err("Deleting", &path, why))?;
+        self.uploads.check_deadline().map_err(|why| upload_err("Deleting", &path, why))?;
         self.operator.delete(&path).map_err(|e| backend_err("Deleting", &path, e))?;
         Ok(())
     }
@@ -514,6 +533,31 @@ mod tests {
         assert!(e.contains("deadline"), "{e}");
         assert!(up.start(10, put(&live, &most, 10, 5, false)).is_err());
         assert_eq!(up.done_bytes(), 0);
+    }
+
+    #[test]
+    fn a_queued_upload_first_polled_after_the_deadline_is_refused_unsent_and_counts_nothing() {
+        let up = Arc::new(Uploads::new(plan(2, Some(50))));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let s = sent.clone();
+        up.acquire(10).unwrap(); // (the slot was taken before the deadline, as start() takes it)
+        std::thread::sleep(Duration::from_millis(80));
+        let r = runtime().block_on(up.clone().guarded(async move { s.fetch_add(1, Ordering::SeqCst); Ok(10) }));
+        up.finish(10, r.clone());
+        assert!(r.unwrap_err().contains("deadline"));
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "never sent");
+        assert!(up.drain().is_err(), "the drain fails");
+        assert_eq!(up.done_bytes(), 0);
+    }
+
+    #[test]
+    fn after_the_deadline_no_index_or_snapshot_write_is_made_even_with_nothing_in_flight() {
+        let up = Uploads::new(plan(2, Some(20)));
+        assert!(up.check_deadline().is_ok());
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(up.drain().is_ok(), "nothing in flight, nothing failed");
+        assert!(up.check_deadline().is_err(), "but the deadline has passed");
+        assert!(Uploads::new(plan(2, None)).check_deadline().is_ok(), "no deadline: always fine");
     }
 
     #[test]

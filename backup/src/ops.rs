@@ -50,15 +50,15 @@ pub enum Request {
         parent: Option<String>,
         #[serde(default)]
         excludes: Vec<String>,
-        /// Pack uploads in flight at once, 1 to 32 (default 16).
-        #[serde(default)]
+        /// Pack uploads in flight at once, 1 to 32 (default 16). Absent means the default; null is refused.
+        #[serde(default, deserialize_with = "present")]
         uploads: Option<usize>,
         /// The packs' bytes in flight at most, in MiB, 64 to 1024 (default 768): lower on a pod with little memory.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "present")]
         inflight_mib: Option<u64>,
         /// The save's time, in milliseconds from now: no pack upload runs past it, and a save that doesn't finish by
         /// then fails with no snapshot.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "present")]
         deadline_ms: Option<u64>,
     },
     Readback {
@@ -96,6 +96,15 @@ pub enum Request {
         #[serde(default)]
         cursor: Option<String>,
     },
+}
+
+/// An optional field that, when present, must be a value: `"x": null` is refused (request_invalid), never read as absent.
+fn present<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 pub struct Ctx {

@@ -38,9 +38,15 @@ impl Log for Capture {
 }
 
 /// A log line as written: no destination secret (redact.rs), removed before the line is cut to 400 characters, so a
-/// cut can't leave part of one.
+/// cut can't leave part of one; and one line, whatever the record holds: a control character (a newline in an echoed
+/// error body) is written escaped, so no part of a record can stand on stderr as a line of its own and be read as the
+/// progress line (ops.rs Progress), and none of its text is lost.
 fn line_of(text: &str) -> String {
-    crate::redact::scrub(text).chars().take(400).collect()
+    crate::redact::scrub(text)
+        .chars()
+        .flat_map(|c| -> Box<dyn Iterator<Item = char>> { if c.is_control() { Box::new(c.escape_default()) } else { Box::new(std::iter::once(c)) } })
+        .take(400)
+        .collect()
 }
 
 pub fn init() {
@@ -71,5 +77,15 @@ mod tests {
         // (the secret straddles character 400: redacted whole first, so no prefix of it survives the cut)
         let text = format!("{}LOGsecret-0123456789 tail", "a".repeat(392));
         assert_eq!(line_of(&text), format!("{}[redacte", "a".repeat(392)), "exactly: no character of the secret survives");
+    }
+
+    #[test]
+    fn a_record_with_newlines_is_one_line_and_no_part_of_it_reads_as_progress() {
+        // (a warning echoing a body with a progress-shaped line: escaped in place, nothing dropped)
+        let text = "cache write failed:\n{\"v\":1,\"progress\":{\"done_bytes\":7}}\r\nend\tok\u{1b}";
+        let line = line_of(text);
+        assert_eq!(line, r#"cache write failed:\n{"v":1,"progress":{"done_bytes":7}}\r\nend\tok\u{1b}"#);
+        assert!(!line.chars().any(char::is_control));
+        assert!(line_of(&"\n".repeat(500)).chars().all(|c| c == '\\' || c == 'n') && line_of(&"\n".repeat(500)).chars().count() == 400);
     }
 }

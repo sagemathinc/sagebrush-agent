@@ -315,11 +315,58 @@ fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: O
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    let made = repo.backup(&opts, &source, snap).map_err(lib("backup_failed"))?;
+    // (the save's progress while it runs: one stderr line a second, the bytes of the packs stored so far; the host reads
+    //  only these lines from stderr as progress, and the count only grows)
+    let progress = Progress::start(be.uploads().clone());
+    let made = repo.backup(&opts, &source, snap).map_err(lib("backup_failed"));
+    progress.stop();
+    let made = made?;
     // (the snapshot is written only after every pack upload succeeded: s3.rs Uploads; this drain finds none left)
     be.uploads().drain().map_err(|why| Fail::new("backup_failed", why))?;
     let up = be.uploads();
     Ok(json!({ "snapshot": snapshot_json(&made), "cache_full": logcap::cache_full(), "uploaded_bytes": up.done_bytes(), "uploads_peak": up.peak() }))
+}
+
+/// A save's progress lines on stderr, `{"v":1,"progress":{"done_bytes":N}}`, one a second until stopped (and one when
+/// it stops), N being the bytes of the packs stored so far (s3.rs Uploads::done_bytes: it only grows).
+struct Progress {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Progress {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn line(done: u64) {
+        use std::io::Write;
+        // (written by hand, in this key order: the host matches the whole line exactly, and serde_json sorts keys)
+        let _ = writeln!(std::io::stderr(), "{{\"v\":1,\"progress\":{{\"done_bytes\":{done}}}}}");
+    }
+
+    fn start(up: std::sync::Arc<crate::s3::Uploads>) -> Self {
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let s = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let (m, cv) = &*s;
+            let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                Self::line(up.done_bytes());
+                done = cv.wait_timeout(done, Self::EVERY).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            drop(done);
+            Self::line(up.done_bytes());
+        });
+        Self { stop, thread: Some(thread) }
+    }
+
+    fn stop(mut self) {
+        let (m, cv) = &*self.stop;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// An id as all 64 hex digits (rustic's Display shortens it to 8).

@@ -624,3 +624,17 @@ test("kernel_env's PATH, even empty, is the PATH searched for the default comman
     assert.deepEqual(s.closes, [["error", "no kernel command: set kernel_cmd in host.json (no sagebrush on PATH)"]]);
   } finally { process.env.PATH = oldPath; }
 });
+
+test("the exit message's code is always an integer: a leader killed by a signal reads 128 + its number", async () => {
+  const t = setup();
+  const s = fakeStream();
+  const ran = t.p.run(s, {});
+  s.push(JSON.stringify({ echo: 1 }));
+  await until(() => s.sent.length === 1, "the first reply");
+  for (const pid of t.pids) process.kill(-pid, "SIGKILL"); // (the whole group, the leader included, from outside)
+  await ran;
+  const last = s.sent.at(-1);
+  assert.ok(last.exit && Number.isInteger(last.exit.code), JSON.stringify(last));
+  assert.equal(last.exit.code, 137);
+  assert.deepEqual(s.closes, [["done"]]);
+});

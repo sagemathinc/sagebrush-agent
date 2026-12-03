@@ -21,7 +21,7 @@ use opendal::{
     HttpTransporter, OperationContext,
 };
 use opendal_http_transport_reqwest::ReqwestTransport;
-use rustic_core::{BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend, ALL_FILE_TYPES};
+use rustic_core::{BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend};
 use tokio::runtime::Runtime;
 
 use crate::config::Destination;
@@ -30,12 +30,14 @@ use crate::error::{Fail, Result};
 /// One request (a pack can be large) may take this long.
 const TIMEOUT: Duration = Duration::from_secs(600);
 const RETRIES: usize = 5;
-/// Pack uploads in flight at once, by default, and at most.
-pub const UPLOADS_DEFAULT: usize = 16;
+/// Pack uploads in flight at once, by default, and at most (32 by default since G13: no slower anywhere, +26% to a far
+/// region, and the bytes bound below is what limits memory).
+pub const UPLOADS_DEFAULT: usize = 32;
 pub const UPLOADS_MAX: usize = 32;
 /// The packs' bytes in flight at once, at most, whatever the home's size: rustic's data packs grow with the repository
 /// (32 MiB + 32 x sqrt(repository bytes): about 33 MiB for 1 GiB, 64 MiB for 1 TiB, 133 MiB for 10 TiB), so a count
-/// alone wouldn't bound them. 768 MiB: the default 16 uploads of the largest packs measured (44 MiB) with room to spare.
+/// alone wouldn't bound them. 768 MiB: 16 of the largest packs measured (44 MiB) with room to spare; with the default
+/// 32 uploads of such packs it is the bytes bound that holds them to about 17 at once.
 /// A pack larger than this still goes, alone.
 pub const IN_FLIGHT_BYTES: u64 = 768 << 20;
 /// A request's own bound on the bytes in flight, in MiB: at least, at most.
@@ -346,15 +348,10 @@ impl ReadBackend for S3Backend {
 }
 
 impl WriteBackend for S3Backend {
+    /// Nothing to create: S3 has no directories, and every listing here is by prefix (a repository needs no marker
+    /// objects, and one made before this, with them, reads the same: list_with_size skips anything but a file). init is
+    /// then the config and a key, a few round trips, not 262 sequential marker PUTs (about a minute to a far region).
     fn create(&self) -> RusticResult<()> {
-        for tpe in ALL_FILE_TYPES {
-            let dir = format!("{}/", tpe.dirname());
-            self.operator.create_dir(&dir).map_err(|e| backend_err("Creating", &dir, e))?;
-        }
-        for i in 0u8..=255 {
-            let dir = format!("data/{i:02x}/");
-            self.operator.create_dir(&dir).map_err(|e| backend_err("Creating", &dir, e))?;
-        }
         Ok(())
     }
 
@@ -507,11 +504,11 @@ mod tests {
     }
 
     #[test]
-    fn the_defaults_are_16_uploads_and_768_mib_in_flight() {
-        assert_eq!(Uploads::new(UploadPlan::default()).max, 16);
+    fn the_defaults_are_32_uploads_and_768_mib_in_flight() {
+        assert_eq!(Uploads::new(UploadPlan::default()).max, 32);
         assert_eq!(IN_FLIGHT_BYTES, 768 << 20);
-        // (16 of the largest packs measured, 44 MiB, fit under the bytes bound: the count is what limits them)
-        assert!(16 * (44 << 20) <= IN_FLIGHT_BYTES);
+        // (32 of the largest packs measured, 44 MiB, would be over the bytes bound: it, not the count, limits them)
+        assert!(32 * (44 << 20) > IN_FLIGHT_BYTES && 17 * (44 << 20) <= IN_FLIGHT_BYTES);
     }
 
     #[test]

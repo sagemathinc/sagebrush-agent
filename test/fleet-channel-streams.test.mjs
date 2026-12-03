@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeSt, encodeBody, fragment, reader, ST_OPS } from "../lib/fleet/channel/frames.mjs";
-import { CAPS, CHUNK, INBOX, INITIAL, KEEP_MS, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
+import { CAPS, CHUNK, INBOX, INBOX_BYTES, INITIAL, KEEP_MS, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
 import { handshake, manualClock, settle, sink, code } from "./fleet-channel-harness.mjs";
 
 const OPEN = { accept: () => true };
@@ -203,8 +203,8 @@ test("a protocol error ends the session: data beyond credit, a reused stream id"
 });
 
 /** A server session against a raw client: the test writes the client's frames itself. */
-function rawClient(clock = manualClock()) {
-  const server = streams({ role: "server", clock });
+function rawClient(clock = manualClock(), opts = {}) {
+  const server = streams({ role: "server", clock, ...opts });
   server.handle("chat", async () => {}, OPEN);
   const c = handshake();
   const out = [];
@@ -271,15 +271,74 @@ test("a close crossing the peer's data in flight is not an error: the late frame
 
 // ---- bounds (SEC and owner reviews)
 
-test("empty chunks: a non-last empty chunk ends the session; empty messages pay credit and fill at most INBOX", async () => {
+test("empty chunks: a non-last empty chunk ends the session; an empty message pays one credit byte, so empties are bounded by credit (#286)", async () => {
   const r = rawClient();
   r.send({ op: "open", stream: 1, type: "chat", meta: {} });
   r.send({ op: "data", stream: 1, bytes: new Uint8Array([0]) });
   assert.deepEqual(await r.server.closed, { reason: "bad_form", resumable: false });
+  // (past the old INBOX of 256: still within credit, so held, the session open)
   const r2 = rawClient();
   r2.send({ op: "open", stream: 1, type: "chat", meta: {} });
   for (let i = 0; i < INBOX + 1; i++) r2.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
-  assert.deepEqual(await r2.server.closed, { reason: "limit", resumable: false });
+  await settle();
+  assert.equal(r2.server.state, "open");
+  // (a raw client with a small credit: empties beyond it end the session "credits", never an unbounded queue)
+  const r3 = rawClient(manualClock(), { initial: 64 });
+  r3.send({ op: "open", stream: 1, type: "chat", meta: {} });
+  for (let i = 0; i < 64; i++) r3.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
+  await settle();
+  assert.equal(r3.server.state, "open");
+  r3.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
+  assert.deepEqual(await r3.server.closed, { reason: "credits", resumable: false });
+});
+
+test("INITIAL one-byte messages to a receiver that doesn't read: the session stays open, and the inbox holds them packed in under 1.5 MB (#286)", async () => {
+  const r = rawClient();
+  r.send({ op: "open", stream: 1, type: "chat", meta: {} });
+  const one = new Uint8Array([1, 7]); // (flags FIN, one byte: costs two credit bytes)
+  const n = INITIAL / 2;
+  for (let i = 0; i < n; i++) r.send({ op: "data", stream: 1, bytes: one });
+  await settle();
+  assert.equal(r.server.state, "open");
+  assert.ok(r.server.inboxBytes > 0 && r.server.inboxBytes < 1.5 * 1024 * 1024, `inbox ${r.server.inboxBytes} bytes for ${n} messages`);
+  // (and the empties' worst case, one credit byte each: INITIAL of them)
+  const r2 = rawClient();
+  r2.send({ op: "open", stream: 1, type: "chat", meta: {} });
+  for (let i = 0; i < INITIAL; i++) r2.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
+  await settle();
+  assert.equal(r2.server.state, "open");
+  assert.ok(r2.server.inboxBytes < 1.5 * 1024 * 1024, `inbox ${r2.server.inboxBytes} bytes for ${INITIAL} empty messages`);
+});
+
+test("the session's cap on all its untaken messages (INBOX_BYTES, here a small one): past it the session ends limit (#286)", async () => {
+  assert.equal(INBOX_BYTES, 16 * 1024 * 1024);
+  const r = rawClient(manualClock(), { inboxBytes: 256 * 1024 });
+  for (let s = 1; s <= 4; s++) r.send({ op: "open", stream: s, type: "chat", meta: {} });
+  const big = new Uint8Array(32 * 1024 + 1); big[0] = 1; // (FIN, 32 KiB)
+  for (let k = 0; k < 7; k++) for (let s = 1; s <= 4; s++) r.send({ op: "data", stream: s, bytes: big });
+  await settle();
+  assert.equal(r.server.state, "closed", `the session is ${r.server.state} with ${r.server.inboxBytes} bytes untaken`);
+  assert.deepEqual(await r.server.closed, { reason: "limit", resumable: false });
+});
+
+test("an active reader and many tiny messages: never stalls, every message arrives in order (#286)", async () => {
+  const w = pair();
+  const got = [];
+  w.server.handle("chat", async (st) => { for await (const m of st) got.push(m[0] | (m[1] << 8)); }, OPEN);
+  const p = w.client.open("chat", {});
+  await w.run();
+  const st = await p;
+  // (in batches under WAITING, the sender's own bound on sends not yet queued)
+  for (let i = 0; i < 5000; i += 50) {
+    const sends = [];
+    for (let j = i; j < i + 50; j++) sends.push(st.send(new Uint8Array([j & 255, j >> 8])));
+    await w.run(20);
+    await Promise.all(sends);
+  }
+  await w.run(100);
+  assert.equal(got.length, 5000);
+  assert.ok(got.every((v, i) => v === i));
+  assert.equal(w.server.state, "open");
 });
 
 test("a window beyond what was spent ends the session; so does one before open_ok", async () => {

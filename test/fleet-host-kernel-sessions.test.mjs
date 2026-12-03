@@ -325,6 +325,65 @@ test("a valid page message that grows past the line bound once re-serialized clo
   t.sessions.stop();
 });
 
+test("a sharing page that ends while its input waits for fd 3: its shares are revoked and the agent closed at once (Codex 9d756941 1)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const ag = fakeStream();
+  const agRan = t.sessions.attachAgent({ key: KEY, agent: "a1", stream: ag });
+  await until(() => ag.sent.some((m) => m.opened), "the agent attached");
+  a.s.push({ deaf: 1 });
+  await until(() => a.s.sent.some((m) => m.deaf), "the child stopped reading");
+  const pad = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 6; i++) a.s.push({ echo: pad, i });
+  await until(() => t.sessions._sessions.get(KEY).full, "fd 3 full, the page's feed waiting");
+  a.s.end(); // (the sharing page cancels)
+  await until(() => ag.closes.length === 1, "the agent closed");
+  assert.deepEqual(ag.closes, [["error", "revoked: the sharing page closed"]]);
+  assert.deepEqual(t.sessions.list("a1"), []);
+  await within(agRan, "the agent's end");
+  // (the page's own feed ends too, without fd 3 ever draining)
+  await within(a.ran, "the page's end while fd 3 is still full", 5000);
+  t.sessions.stop();
+});
+
+test("the same key opened after the engine exited, while fd 3 still drains: a new child for the new page; the old page gets its own end (Codex 9d756941 2)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  const old = t.sessions._sessions.get(KEY);
+  a.s.push({ late_die: 1500 });
+  await until(() => old.exited, "the engine's exit known (fd 3 still held open)");
+  const b = openPerson(t);
+  await until(() => b.s.sent.some((m) => m.opened), "b opened");
+  assert.equal(t.pids.size, 2, "a new child for the new page");
+  b.s.push({ echo: "new" });
+  await until(() => b.s.sent.some((m) => m.echoed), "b served by the new child");
+  await within(a.ran, "a's end");
+  assert.ok(a.s.sent.some((m) => m.late), "a still got the line fd 3 held");
+  assert.deepEqual(a.s.sent.at(-1), { exit: { code: 5, reason: "the kernel exited" } });
+  assert.deepEqual(a.s.closes, [["done"]]);
+  assert.ok(!b.s.sent.some((m) => m.exit) && b.s.closes.length === 0, "b never saw the old engine's exit");
+  t.sessions.stop();
+  await within(b.ran, "b's end");
+});
+
+test("stop() also closes pages the child ended that still wait for credit: error, the host is stopping (Codex 9d756941 3)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.hold();
+  for (const k of [1, 2, 3]) a.s.push({ echo: k });
+  a.s.push({ bye: 1 });
+  await until(() => !attachmentOf(t, a.s), "a ended by the child, still draining");
+  t.sessions.stop();
+  assert.deepEqual(a.s.closes, [["error", "the host is stopping"]]);
+  a.s.release();
+  await within(a.ran, "a's end");
+  assert.ok(!a.s.sent.some((m) => m.echoed === 3), "nothing delivered after the stop");
+});
+
 /** A clock whose time the test sets; long timers (the idle grace, share expiry) are only recorded, short ones real. */
 function fakeClock(start) {
   const c = { t: start, long: [], now: () => c.t,

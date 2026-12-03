@@ -522,3 +522,55 @@ test("a failed removal while pruning is tried again at the next completion: the 
   assert.equal(readdirSync(ob.doneDir).length, DONE_KEEP, "tried again: back to the bound");
   assert.equal(ob.outcome(oldest), null, "the oldest is the one removed");
 });
+
+test("a final answer that can't be recorded yet is kept: recorded once the store is back, never sent again, and the message's end doesn't replace it", async () => {
+  const r = rig();
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const m = put(r, H, { life_ms: 5000 });
+  r.snd.kick(H); await settle();
+  fs.renameSync(r.outbox.doneDir, `${r.outbox.doneDir}.away`); // (the outcomes' directory unavailable)
+  await r.answer(s, s.frames[0], "refused", { reason: "not_granted" });
+  assert.equal(r.outbox.pending().some((x) => x.id === m.id), true, "not recorded yet");
+  r.advance(5000); // (and the message's end passes meanwhile)
+  fs.renameSync(`${r.outbox.doneDir}.away`, r.outbox.doneDir);
+  await r.timers.fire();
+  assert.equal(s.frames.length, 1, "never sent again");
+  assert.deepEqual({ ...r.outbox.outcome(m.id), at_ms: 0 }, { status: "refused", reason: "not_granted", at_ms: 0 }, "the answer, not expired");
+});
+
+test("the wait for a receipt ends at the message's own end: it expires on time, and the next message for that host goes", async () => {
+  const r = rig();
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const m1 = put(r, H, { life_ms: 1000 });
+  r.advance(1);
+  const m2 = put(r, H);
+  r.snd.kick(H); await settle();
+  assert.deepEqual(r.timers.delays(), [999], "the receipt's wait is the message's remaining life, not RECEIPT_MS");
+  r.advance(999);
+  await r.timers.fire(); // (no receipt by its end)
+  await r.timers.fire(); // (the wake at its end)
+  assert.equal(r.outbox.outcome(m1.id).status, "expired");
+  assert.equal(s.frames.at(-1).id, m2.id, "the next message went");
+});
+
+test("pruning never removes an outcome before its leftover pending file's removal is durable", async () => {
+  const H = newId(), dir = dirFor();
+  let t = 0, stuck = null, leftover = null, failNextSync = false;
+  const fsx = { ...fs,
+    unlinkSync: (p) => {
+      if (stuck && String(p).endsWith(`pending${sep}${stuck}.json`)) throw Object.assign(new Error("EIO"), { code: "EIO" });
+      if (leftover && String(p).endsWith(`pending${sep}${leftover}.json`)) failNextSync = true; // (the sync right after the leftover's removal fails)
+      return fs.unlinkSync(p);
+    },
+    fsyncSync: (fd) => { if (failNextSync) { failNextSync = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); } return fs.fsyncSync(fd); } };
+  const ob = new Outbox(dir, { self: SELF.host, now: () => ++t, fsx });
+  const a = ob.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "answered" });
+  stuck = a.id;
+  ob.finish(a.id, "delivered");
+  stuck = null; // (the leftover can be removed now, but the sync after its removal fails: the removal isn't durable)
+  leftover = a.id;
+  for (let i = 0; i < DONE_KEEP; i++) { const x = ob.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob.finish(x.id, "delivered"); }
+  assert.equal(existsSync(join(dir, "outbox", "done", `${a.id}.json`)), true, "the outcome is kept while the removal isn't durable");
+});

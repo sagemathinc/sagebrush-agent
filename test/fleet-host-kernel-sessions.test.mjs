@@ -37,8 +37,9 @@ function fakeStream() {
 
 // (every leader this file starts, killed and proved gone when the file ends: the table's own TERM and KILL are timers,
 //  which die with the test process under --test-force-exit, and the leader traps TERM)
-const allPids = new Set();
+const allPids = new Set(), allTables = new Set();
 after(async () => {
+  for (const table of allTables) table.stop();
   for (const pid of allPids) { try { process.kill(-pid, "SIGKILL"); } catch {} }
   for (const pid of allPids) await until(() => { try { process.kill(-pid, 0); return false; } catch { return true; } }, `group ${pid} gone`);
 });
@@ -60,6 +61,7 @@ function setup(extra = {}, clockFor = null) {
     killGroup: (pgid, sig) => { assert.ok(pids.has(pgid), `a signal for a group this test didn't start: ${pgid}`); signals.push(sig); try { process.kill(-pgid, sig); } catch {} },
   };
   const sessions = kernelSessions(o, deps);
+  allTables.add(sessions);
   const provide = kernelProvider({ ...o, sessions, spawn: deps.spawn, killGroup: deps.killGroup });
   return { sessions, provide, pids, signals, logs, audits, longTimers: () => long.size };
 }
@@ -105,7 +107,7 @@ test("two person pages, one child; each page gets only its own replies; another 
   assert.deepEqual(a.s.sent.filter((m) => m.echoed), [{ echoed: "from a", actor: "person" }]);
   assert.deepEqual(b.s.sent.filter((m) => m.echoed), [{ echoed: "from b", actor: "person" }]);
   const c = openPerson(t, { session: KEY, lang: "python" });
-  await c.ran;
+  await within(c.ran, "the other lang's refusal");
   assert.deepEqual(c.s.closes, [["error", "the session is sage"]]);
   t.sessions.stop();
 });
@@ -127,6 +129,10 @@ test("shares: an agent attaches only under a live share, once; Stop sharing clos
   const twice = fakeStream();
   await t.sessions.attachAgent({ key: KEY, agent: "a1", stream: twice });
   assert.deepEqual(twice.closes, [["error", "this agent is attached to this session already"]]);
+  // (only a person's page shares: the agent's own attachment, by object or by page number, is refused)
+  const agentPage = [...t.sessions._sessions.get(KEY).attachments.values()].find((x) => x.actor === "agent:a1");
+  for (const owner of [agentPage, agentPage.p]) assert.deepEqual(t.sessions.share({ key: KEY, agent: "a3", owner }), { error: "only a person's page on the session shares it" });
+  assert.deepEqual(t.sessions.list("a3"), []);
   ag.push({ echo: "agent says" });
   await until(() => ag.sent.some((m) => m.echoed), "the agent's echo");
   assert.deepEqual(ag.sent.find((m) => m.echoed), { echoed: "agent says", actor: "agent:a1" });
@@ -383,7 +389,7 @@ test("a page's malformed message closes that page only; caps: a ninth page and a
   const t2 = setup();
   const keys = Array.from({ length: 9 }, (_, i) => String.fromCharCode(97 + i).repeat(52));
   const opened = keys.map((k) => openPerson(t2, { session: k }));
-  await opened[8].ran;
+  await within(opened[8].ran, "the ninth session's refusal");
   assert.deepEqual(opened[8].s.closes, [["error", "at most 8 named sessions on this host"]]);
   t2.sessions.stop();
 });

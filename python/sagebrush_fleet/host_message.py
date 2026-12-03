@@ -43,21 +43,23 @@ def _entry(grant, agent):
 def network_def(d):
     """A network definition's own form (networkDef): ("full", None), ("star", (host, agent)), or None when malformed.
     "full" only when the topology is absent or said, and then no hub at all; "star" with a hub object of exactly a host
-    and an agent, each an id; anything else is malformed."""
-    if not isinstance(d, dict):
+    and an agent, each an id; anything else is malformed. Only built-in dicts and strings (what JSON gives): a subclass
+    could answer for entries it doesn't hold, or compare equal to what it isn't."""
+    if type(d) is not dict:
         return None
     topology = d["topology"] if "topology" in d else "full"
-    if isinstance(topology, str) and topology == "full":
+    if type(topology) is str and topology == "full":
         return None if "hub" in d else ("full", None)
-    if not (isinstance(topology, str) and topology == "star"):
+    if not (type(topology) is str and topology == "star"):
         return None
     h = d.get("hub")
-    if not isinstance(h, dict) or not is_id(h.get("host")) or not is_id(h.get("agent")):
+    # (closed, as the schema's: exactly a host and an agent, each read once; any other key is malformed)
+    if type(h) is not dict or len(h) != 2:
         return None
-    # (closed, as the schema's: a hub with any other key is malformed)
-    if len(h) != 2:
+    host, agent = h.get("host"), h.get("agent")
+    if type(host) is not str or type(agent) is not str or not is_id(host) or not is_id(agent):
         return None
-    return ("star", (h["host"], h["agent"]))
+    return ("star", (host, agent))
 
 
 def pair_allowed(tag, frm, to, grants) -> bool:

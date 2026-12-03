@@ -299,6 +299,39 @@ class FleetFixtures(Cases):
 
         self.each("host_messages", ((c["name"], run(c), c["outcome"] if c["expect"] == "ok" else c["expect"]) for c in M["cases"]))
 
+    def test_pair_allowed_plain_types_only(self):
+        # (the hub's fields are a built-in dict's own entries, built-in strings, each an id: a subclass that invents
+        #  entries through get/__len__/__getitem__, or a string that compares equal to anything, admits nothing)
+        p = self.F["host_messages"]["pairs"][0]
+        H, A, B, T = p["from"]["host"], p["from"]["agent"], p["to"]["agent"], p["tag"]
+        frm, to = {"host": H, "agent": A}, {"host": H, "agent": B}
+
+        def g(hub, d=dict):
+            return {"tags": [d(tag=T, name="n", topology="star", hub=hub)]}
+
+        self.assertTrue(pair_allowed(T, frm, to, [g({"host": H, "agent": A})]), "the control: a plain hub")
+
+        class Invent(dict):
+            def get(self, k, default=None):
+                return {"host": H, "agent": A}.get(k, default)
+
+            def __getitem__(self, k):
+                return {"host": H, "agent": A}[k]
+
+            def __len__(self):
+                return 2
+
+        self.assertFalse(pair_allowed(T, frm, to, [g(Invent())]), "an empty dict subclass inventing its fields")
+
+        class Anything(str):
+            def __eq__(self, other):
+                return True
+
+            __hash__ = str.__hash__
+
+        self.assertFalse(pair_allowed(T, frm, to, [g({"host": Anything(H), "agent": Anything(B)})]), "a str subclass equal to any id")
+        self.assertFalse(pair_allowed(T, frm, to, [g({"host": H, "agent": A}, d=Invent)]), "a definition that is a subclass")
+
     def test_host_message_ctx_as_given(self):
         # (check_agent_message hands the receiver's own ctx to the rights half, never a copy: a ctx whose callbacks come
         #  from its class, here a dict subclass's __missing__, still delivers)

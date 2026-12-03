@@ -117,7 +117,10 @@ function census(files, known = KNOWN) {
   for (const [path, text] of files) {
     const py = path.endsWith(".py");
     // (JavaScript: any access to a tags value's `includes`, however it is then called: `(`, `?.(`, `.call(`, by subscript)
-    const ref = py ? /\[\s*["']tags["']\s*\]|\.get\(\s*["']tags["']/g : /(?:\btags|\[\s*["']tags["']\s*\])\s*(?:\??\.\s*includes\b|\??\.?\s*\[\s*["'`]includes["'`]\s*\])/g;
+    // (between the tokens, whatever the language lets stand there: whitespace and comments)
+    const _ = py ? String.raw`(?:\s|#[^\n]*(?:\n|$))*` : String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*(?:\n|$))*`;
+    const ref = new RegExp(py ? String.raw`\[${_}["']tags["']${_}\]|\.get\(${_}["']tags["']`
+      : String.raw`(?:\btags|\[${_}["']tags["']${_}\])${_}(?:\??\.${_}includes\b|\??\.?${_}\[${_}["'` + "`" + String.raw`]includes["'` + "`" + String.raw`]${_}\])`, "g");
     const lines = text.split("\n");
     for (const m of text.matchAll(ref)) {
       const before = text.slice(0, m.index), after = text.slice(m.index + m[0].length);
@@ -186,6 +189,13 @@ test("the census: every tag-membership test in the library goes through the netw
   assert.deepEqual(js("  if (from.tags.some((t) => to.tags.includes?.(t) && pairAllowed(t, a, b, g))) ok();"), ["lib/x.mjs:1"], "only the plain call is the rule's shape");
   assert.deepEqual(js("  if (from.tags.some((t) => to.tags.includes.call(to.tags, t))) ok();"), ["lib/x.mjs:1"]);
   assert.deepEqual(js('  if (from.tags.some((t) => to.tags["includes"](t))) ok();'), ["lib/x.mjs:1"]);
+  // (a comment between the tokens hides nothing, in either language)
+  assert.deepEqual(js("if (from.tags.some((t) => to.tags /* direct */ .includes(t))) ok();"), ["lib/x.mjs:1"]);
+  assert.deepEqual(js("if (from.tags.some((t) => to.tags // direct\n  .includes(t))) ok();"), ["lib/x.mjs:2"]);
+  assert.deepEqual(js("if (from.tags.some((t) => to./**/tags/**/?./**/includes?.(t))) ok();"), ["lib/x.mjs:1"]);
+  assert.deepEqual(js("if (from.tags.some((t) => to.tags[/* c */ 'includes'](t))) ok();"), ["lib/x.mjs:1"]);
+  assert.deepEqual(py('    ok = t in to[  # c\n  "tags"]'), ["python/x.py:2"]);
+  assert.deepEqual(py('    ok = t in to.get(  # c\n  "tags")'), ["python/x.py:2"]);
   // (iterating is no membership test; a listed line passes only exactly as listed)
   assert.deepEqual(py('    ok = any(x for x in frm["tags"] if t in to["tags"])'), ["python/x.py:1"], "a membership test in a for clause's condition");
   assert.deepEqual(py('    for t in frm["tags"]:\n        x = [u for u in g["tags"]]'), []);

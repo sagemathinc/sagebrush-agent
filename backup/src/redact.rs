@@ -57,8 +57,10 @@ pub fn scrub(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// The length of a copy of `secret` at the start of `t`, each byte either itself or `%` and two hex digits for it; the
-/// longest, when there are several. Every way is followed, not just the first: a secret's own `%` may be written raw or
+/// The length of a copy of `secret` at the start of `t`, the longest when there are several. Each byte of the secret may
+/// be written as itself; percent-encoded (`%` and two hex digits of either case, RFC 3986 §2.1); or JSON-escaped, since
+/// an error body is often JSON (`\/`, `\"` and `\\` for those three bytes, `\u00` and two hex digits of either case
+/// for any ASCII byte, RFC 8259 §7). Every way is followed, not just the first: a secret's own `%` may be written raw or
 /// as `%25`, and taking the raw `%` must not shut out `%25` (the offsets reachable after each byte, a small set; no
 /// recursion, so a long secret can't exhaust the stack).
 fn match_at(t: &[u8], secret: &[u8]) -> Option<usize> {
@@ -72,6 +74,15 @@ fn match_at(t: &[u8], secret: &[u8]) -> Option<usize> {
             }
             if t.get(i) == Some(&b'%') && matches!((hex(t.get(i + 1)), hex(t.get(i + 2))), (Some(h), Some(l)) if h * 16 + l == u32::from(b)) {
                 next.push(i + 3);
+            }
+            if t.get(i) == Some(&b'\\') {
+                if matches!(b, b'/' | b'"' | b'\\') && t.get(i + 1) == Some(&b) {
+                    next.push(i + 2);
+                }
+                let code = (2..6).try_fold(0u32, |acc, k| hex(t.get(i + k)).map(|d| acc * 16 + d));
+                if t.get(i + 1) == Some(&b'u') && b.is_ascii() && code == Some(u32::from(b)) {
+                    next.push(i + 6);
+                }
             }
         }
         next.sort_unstable();
@@ -143,6 +154,16 @@ mod tests {
         register("PRE");
         register("PREfix-long");
         assert_eq!(scrub("<PREfix-long>"), "<[redacted]>");
+    }
+
+    #[test]
+    fn a_json_escaped_copy_is_caught() {
+        // (an error body in JSON may escape `/` as `\/`, `"` and `\` likewise, and any ASCII byte as `\u00XX`)
+        register("jwt/J\"S\\N.x");
+        assert_eq!(scrub("{\"m\":\"jwt\\/J\\\"S\\\\N.x\"}"), "{\"m\":\"[redacted]\"}");
+        assert_eq!(scrub("u: \\u006a\\u0077\\u0074\\u002F\\u004a\\u0022S\\u005cN\\u002e\\u0078."), "u: [redacted].");
+        assert_eq!(scrub("mixed jwt\\u002fJ\"S\\\\N.x."), "mixed [redacted].");
+        assert_eq!(scrub("not it: jwt\\/J\\\"S\\N.y jwt\\u002gJ"), "not it: jwt\\/J\\\"S\\N.y jwt\\u002gJ");
     }
 
     #[test]

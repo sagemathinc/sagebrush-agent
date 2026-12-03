@@ -821,7 +821,7 @@ fn redirects_are_refused() {
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the redirect target got no connection");
 }
 
-/// A loopback stand-in for S3 that records each request's head (lowercased) and answers 403: what the binary sends,
+/// A loopback stand-in for S3 that records each request's head (exactly as received) and answers 403: what the binary sends,
 /// without a server that speaks STS. With `echo`, the 403's plain-text body is the request's head as received, as an
 /// endpoint that echoes the request into its error does (AWS's SignatureDoesNotMatch echoes the canonical request).
 fn recording_endpoint_with(echo: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
@@ -839,14 +839,14 @@ fn recording_endpoint_with(echo: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
                     Ok(n) => got.extend_from_slice(&buf[..n]),
                 }
             }
-            h.lock().unwrap().push(String::from_utf8_lossy(&got).to_ascii_lowercase());
+            h.lock().unwrap().push(String::from_utf8_lossy(&got).into_owned());
             // (with echo, a HEAD (whose answer has no body) is told 404, so the request after it gets the echoing 403)
             if echo && got.starts_with(b"HEAD ") {
                 let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 continue;
             }
             // (the echo also gives the token's percent-encodings in lowercase and mixed-case hex: the same bytes)
-            let body = if echo { [got.clone(), b"\nencoded: jwt%2fECHOtoken.Zz9%2bq%3d jwt%2FECHOtoken.Zz9%2bq%3D\n".to_vec()].concat() } else { Vec::new() };
+            let body = if echo { [got.clone(), b"\nencoded: jwt%2fECHOtoken.Zz9%2bq%3d jwt%2FECHOtoken.Zz9%2bq%3D\njson: {\"t\":\"jwt\\/ECHOtoken.Zz9+q=\"}\n".to_vec()].concat() } else { Vec::new() };
             let _ = write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             let _ = s.write_all(&body);
         }
@@ -888,15 +888,17 @@ fn a_session_token_is_signed_into_every_request_and_a_bad_one_is_refused_unsent(
     let got = heads.lock().unwrap().clone();
     assert!(!got.is_empty(), "the binary sent requests");
     for head in &got {
-        assert!(head.contains(&format!("x-amz-security-token: {}", TOKEN.to_ascii_lowercase())), "the token on every request: {head}");
-        let signed = head.lines().find(|l| l.starts_with("authorization:")).unwrap_or_else(|| panic!("no authorization: {head}"));
-        assert!(signed.contains("x-amz-security-token"), "the token is signed: {signed}");
+        // (the header's name in any case, its value byte for byte: the token's own case is part of it)
+        let value = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("x-amz-security-token")).map(|(_, v)| v.trim().to_string()));
+        assert_eq!(value.as_deref(), Some(TOKEN), "the token on every request, exactly: {head}");
+        let signed = head.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).unwrap_or_else(|| panic!("no authorization: {head}"));
+        assert!(signed.to_ascii_lowercase().contains("x-amz-security-token"), "the token is signed: {signed}");
     }
     let (port, heads) = recording_endpoint();
     let h = host_at(port, "sts-none", r#"{"access_key_id":"k","secret_access_key":"s"}"#);
     assert_eq!(run(&h, json!({ "op": "init" }))["ok"], false);
     let got = heads.lock().unwrap().clone();
-    assert!(!got.is_empty() && got.iter().all(|head| !head.contains("x-amz-security-token")), "no token, no header: {got:?}");
+    assert!(!got.is_empty() && got.iter().all(|head| !head.to_ascii_lowercase().contains("x-amz-security-token")), "no token, no header: {got:?}");
     for (what, bad) in [
         ("null", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": null })),
         ("empty", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "" })),
@@ -939,8 +941,9 @@ fn an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr
     assert!(msg.to_ascii_lowercase().contains("x-amz-security-token"), "the echoed request reached the message (else this row tests nothing): {msg}");
     assert!(msg.contains("[redacted]"), "{msg}");
     assert!(msg.contains("encoded: [redacted] [redacted]"), "both encoded copies reached the message, and were redacted: {msg}");
+    assert!(msg.contains(r#"json: {\"t\":\"[redacted]\"}"#) || msg.contains(r#"json: {"t":"[redacted]"}"#), "the JSON-escaped copy reached the message, and was redacted: {msg}");
     for (what, text) in [("the result", stdout.as_ref()), ("stderr", stderr.as_ref())] {
-        for secret in [TOKEN, SECRET, "jwt%2FECHOtoken.Zz9%2Bq%3D", "jwt%2fECHOtoken.Zz9%2bq%3d", "jwt%2FECHOtoken.Zz9%2bq%3D", "ECHOtoken.Zz9"] {
+        for secret in [TOKEN, SECRET, "jwt%2FECHOtoken.Zz9%2Bq%3D", "jwt%2fECHOtoken.Zz9%2bq%3d", "jwt%2FECHOtoken.Zz9%2bq%3D", r"jwt\/ECHOtoken", "ECHOtoken.Zz9"] {
             assert!(!text.contains(secret), "{what} holds a secret ({secret}): {text}");
         }
     }

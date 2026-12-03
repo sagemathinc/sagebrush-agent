@@ -598,6 +598,12 @@ test("keepalive: pings a peer that answers keep the session open; a peer gone si
   const after = ws.pings;
   await wait(60);
   assert.equal(ws.pings, after, "no ping after the close");
+  // (the deadline is its own: with pings far apart, a silent peer is ended deadMs after the start, not at a later tick)
+  const ws3 = pinged(() => false);
+  const s3 = liveSession(ws3, { kind: "peer", reply: fakeReply(), at: 0 });
+  s3.keepalive(400, 40);
+  await wait(150);
+  assert.equal(s3.closed, true, "ended at its deadline, before the first ping tick");
   // (a session already closed starts none)
   const ws2 = pinged(() => true);
   const s2 = liveSession(ws2, { kind: "peer", reply: fakeReply(), at: 0 });

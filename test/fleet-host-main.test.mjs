@@ -1440,3 +1440,34 @@ test("Codex at 5c6e335: only the mode flag is --user; `send <agent> --user` keep
   assert.equal(hostMode(["send", "a", "--user"], { uid: 0, env: {} }), "root", "an operand, not the flag");
   assert.equal(hostMode(["send", "a", "--user"], { uid: 1000, env: {} }), "user", "unprivileged: the default");
 });
+
+// ---- user mode's stop-and-save hook (user-save.mjs; plans/host-stop-save-protocol.md)
+
+test("stopSave: after a SIGTERM the save runs once, with the lock still held, and its exit is the run's", async () => {
+  for (const [state, code] of [["FRESH", 0], ["PAIRING", 4]]) {
+    const h = harness({ state });
+    const calls = [];
+    h.d.stopSave = async (x) => { h.log.push("stopSave"); calls.push(x); return { code }; };
+    const run = hostRun(h.d);
+    await until(() => h.lines.some((l) => l.state));
+    assert.deepEqual(calls, [], "nothing is saved before the SIGTERM");
+    h.term();
+    assert.equal((await run).code, code, state);
+    assert.deepEqual(calls, [{ pin: null }], `${state}: an unpaired host saves with no pin (the save says saved:null)`);
+    assert.ok(h.log.indexOf("stopSave") < h.log.indexOf("release"), "the save runs before the lock is released");
+  }
+});
+
+test("stopSave: never on a refusal without SIGTERM; root mode (no stopSave) ends as before", async () => {
+  const h = harness({ state: "REVOKED" });
+  let called = 0;
+  h.d.stopSave = async () => { called++; return { code: 0 }; };
+  assert.equal((await hostRun(h.d)).code, 3);
+  assert.equal(called, 0);
+  const r = harness({ state: "FRESH" });
+  const run = hostRun(r.d);
+  await until(() => r.lines.some((l) => l.state));
+  r.term();
+  assert.equal((await run).code, 0);
+  assert.ok(!r.lines.some((l) => "saved" in l || "save_failed" in l), "root mode says no save line");
+});

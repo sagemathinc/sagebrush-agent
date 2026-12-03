@@ -3,7 +3,7 @@
 // (user-clis.mjs), and delivery to an agent on the same host (peer-messages.mjs local, sender.mjs): refused exactly as
 // a peer host refuses, delivered into the same inbox record. No process is killed anywhere.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -398,7 +398,7 @@ test("a retirement closes an endpoint this host never opened (a crashed host's s
 
 // ---- the review's rows (each a case that once went wrong) ---------------------------------------------------------------
 
-test("closing an endpoint never reaches through a symlink: an agent's run/ or its own directory linked to another agent's leaves that agent's socket in place", async (t) => {
+test("an endpoint never reaches through a symlink: an agent's run/ or its own directory linked to another agent's leaves that agent's socket in place; an agents/ root that is a symlink makes no endpoint", async (t) => {
   const s = tmpDir("sb-ep-");
   const ep = agentEndpoints({ stateDir: s, api: () => null });
   t.after(() => ep.closeAll());
@@ -419,6 +419,13 @@ test("closing an endpoint never reaches through a symlink: an agent's run/ or it
   await assert.rejects(ep.open(b), (e) => e.code === "bad_form", "and opening through it is refused");
   assert.ok(lstatSync(vs).isSocket());
   assert.equal((await ask(vs, { id: 1, op: "status", message: "x" })).code, "unavailable", "the victim still answers");
+  // (the agents' root itself a symlink: no endpoint is made through it, and nothing appears in its target)
+  const s2 = tmpDir("sb-ep-"), target = tmpDir("sb-ep-target-");
+  symlinkSync(target, join(s2, "agents"));
+  const ep2 = agentEndpoints({ stateDir: s2, api: () => null });
+  t.after(() => ep2.closeAll());
+  await assert.rejects(ep2.open(newId()), (e) => e.code === "bad_form", "agents/ a symlink");
+  assert.deepEqual(readdirSync(target), [], "nothing made in the target");
 });
 
 test("an endpoint closed while it was still opening: that open settles, and a reopen serves", async (t) => {
@@ -449,7 +456,7 @@ test("text that isn't well-formed Unicode (a lone surrogate) is refused at the s
   assert.equal(outbox.pending().length, 2, "only the well-formed ones are queued");
 });
 
-test("a message to this host's own agent delivered just before a crash, its outcome unrecorded, is delivered after a restart at or past its deadline, never expired", async (t) => {
+test("a message to this host's own agent delivered just before a crash (its outcome unrecorded, or even the journal's done), is delivered after a restart at or past its deadline, never expired; one whose file never landed is dropped, never written late", async (t) => {
   const s = tmpDir("sb-local-");
   const tag = newId(), a = newId(), b = newId();
   const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
@@ -465,23 +472,39 @@ test("a message to this host's own agent delivered just before a crash, its outc
     t.after(() => snd.stop());
     return { outbox, pm, snd };
   };
-  for (const late of [0, 1, 3_600_000]) {
+  const ledgerPath = join(s, "peer", "delivered.jsonl");
+  for (const [late, cut] of [[0, false], [1, false], [3_600_000, false], [0, true], [3_600_000, true]]) {
     const h = build();
-    const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: `run ${late}`, life_ms: 60_000 });
-    // (delivered into the inbox and the ledger, then the crash: the outbox never hears of it)
+    const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: `run ${late} ${cut}`, life_ms: 60_000 });
+    // (delivered into the inbox and the ledger, then the crash: the outbox never hears of it. `cut`: the crash came
+    //  after the inbox file was durable but before the ledger's `done`, which is dropped from the journal)
     assert.equal(h.pm.local(m).status, "delivered");
+    if (cut) writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").split("\n").filter((l) => !(l.includes('"k":"done"') && l.includes(m.id))).join("\n"));
     clock = m.not_after_ms + late;
     const r = build();
     r.snd.kick(SELF.host);
     await r.snd.idle();
-    assert.equal(r.outbox.outcome(m.id, a)?.status, "delivered", `restarted ${late} ms past the deadline`);
+    assert.equal(r.outbox.outcome(m.id, a)?.status, "delivered", `restarted ${late} ms past the deadline${cut ? ", done not journaled" : ""}`);
     clock = Date.now();
   }
   const inbox = readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json"));
-  assert.equal(inbox.length, 3, "each delivered once");
+  assert.equal(inbox.length, 5, "each delivered once, never written again");
+  // (and one whose file never reached the inbox (pending, no file) is dropped at the deadline: never delivered late)
+  const h = build();
+  const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: "never written", life_ms: 60_000 });
+  h.pm.local(m);
+  const seqFile = readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json")).find((x) => readFileSync(join(s, "inbox", b, x), "utf8").includes("never written"));
+  rmSync(join(s, "inbox", b, seqFile));
+  writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").split("\n").filter((l) => !(l.includes('"k":"done"') && l.includes(m.id))).join("\n"));
+  clock = m.not_after_ms + 1;
+  const r = build();
+  r.snd.kick(SELF.host);
+  await r.snd.idle();
+  assert.equal(r.outbox.outcome(m.id, a)?.status, "expired");
+  assert.equal(readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json")).length, 5, "not written late");
 });
 
-test("the MCP server answers a request that isn't a request object with -32600 and goes on; it negotiates a version it speaks; a call whose arguments its schema refuses is -32602, never sent to the host", async (t) => {
+test("the MCP server answers anything but a JSON-RPC 2.0 request (another version, an id neither string nor integer, a non-object) with -32600 and goes on; a batch gets its answers in order; it negotiates a version it speaks; a call whose arguments its schema refuses is -32602, never sent to the host", async (t) => {
   const s = tmpDir("sb-mcp-");
   const calls = [];
   const ep = agentEndpoints({ stateDir: s, api: () => ({ send: (agent, req) => { calls.push(req); return { id: "M" }; }, status: (_a, id) => { calls.push({ id }); return { status: "unknown" }; } }) });
@@ -498,10 +521,18 @@ test("the MCP server answers a request that isn't a request object with -32600 a
   const rpc = (id, method, params) => raw(JSON.stringify({ jsonrpc: "2.0", id, method, params }), (l) => l.id === id);
   assert.equal((await rpc(1, "initialize", { protocolVersion: "1900-01-01" })).result.protocolVersion, "2025-06-18", "an unknown version: our newest");
   assert.equal((await rpc(2, "initialize", { protocolVersion: "2025-03-26" })).result.protocolVersion, "2025-03-26", "a version we speak: kept");
-  for (const bad of ['"just a string"', "42", "null", "[1,2]", '{"jsonrpc":"2.0","id":7}']) {
+  for (const bad of ['"just a string"', "42", "null", "[]", '{"jsonrpc":"2.0","id":7}', '{"jsonrpc":"1.0","id":8,"method":"ping"}', '{"id":9,"method":"ping"}']) {
     const r = await raw(bad);
     assert.equal(r.error.code, -32600, bad);
   }
+  // (an id that is neither a string nor an integer: invalid, answered with a null id)
+  for (const id of ["true", "{}", "[]", "1.5"]) {
+    const r = await raw(`{"jsonrpc":"2.0","id":${id},"method":"ping"}`);
+    assert.deepEqual([r.id, r.error?.code], [null, -32600], id);
+  }
+  // (a batch: each request answered in order, notifications left out; an invalid member answered invalid)
+  const batch = await raw('[{"jsonrpc":"2.0","id":"b1","method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":"b2","method":"ping"},5]');
+  assert.deepEqual(batch.map((x) => [x.id, x.result ?? x.error.code]), [["b1", {}], ["b2", {}], [null, -32600]]);
   assert.deepEqual((await rpc(3, "ping")).result, {}, "and the server goes on");
   for (const [name, args] of [["message_status", { id: "M", label: "x" }], ["message_status", {}], ["message_status", { id: 5 }], ["message_send", { to: "B" }], ["message_send", { to: "B", text: "x", from: "C" }], ["message_send", null]]) {
     assert.equal((await rpc(`c-${name}-${JSON.stringify(args)}`, "tools/call", { name, arguments: args })).error.code, -32602, `${name} ${JSON.stringify(args)}`);

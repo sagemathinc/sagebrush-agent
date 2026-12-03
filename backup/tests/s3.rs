@@ -1562,6 +1562,7 @@ fn progress_lines() {
         (got, buf)
     });
     let out = c.wait_with_output().unwrap();
+    let exited = Instant::now();
     let (lines, unterminated) = reader.join().unwrap();
     // (every line, the last included, ends in LF: a final line without it never reaches the host as progress)
     assert!(unterminated.is_empty(), "stderr ends mid-line: {:?}", String::from_utf8_lossy(&unterminated));
@@ -1580,6 +1581,9 @@ fn progress_lines() {
     assert!(done.len() >= 3, "a line a second over a save of several seconds, and the last: {done:?}");
     assert!(done.windows(2).all(|p| p[0] <= p[1]), "never goes down: {done:?}");
     assert!(done[0] < *done.last().unwrap(), "it moved: {done:?}");
+    // (and the periodic lines themselves move, before the stop: a count stuck at 0 until the last line is no progress)
+    let periodic = &done[..done.len() - 1];
+    assert!(periodic[0] < *periodic.last().unwrap(), "the periodic lines show the bytes as they're stored: {done:?}");
     assert_eq!(*done.last().unwrap(), v["uploaded_bytes"].as_u64().unwrap(), "the last is the result's uploaded_bytes");
     // (the cadence: one a second, never a burst and never slower; the last line, at the stop, comes within a tick of
     //  the one before it, possibly sooner. Each gap is allowed half a second either way, for the reader's own stalls (a
@@ -1590,5 +1594,8 @@ fn progress_lines() {
     let mean = steady.iter().sum::<f64>() / steady.len() as f64;
     assert!((0.85..=1.15).contains(&mean), "one a second on average: {mean} over {gaps:?}");
     assert!(last[0] <= 1.5, "the last line comes at the stop, within a tick: {gaps:?}");
+    // (the stop line is there, and it is the stop: the process exits right after it, not after more silence)
+    let tail = exited.duration_since(progress.last().unwrap().0).as_secs_f64();
+    assert!(tail <= 1.5, "the process exits within a tick of its last line: {tail} s after it");
     let _ = fs::remove_dir_all(&src);
 }

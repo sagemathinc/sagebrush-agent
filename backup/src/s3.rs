@@ -427,6 +427,15 @@ mod tests {
         }
         up.drain().unwrap();
         assert_eq!(up.peak(), 4, "256 MiB / 64 MiB");
+        // (the bound is returned as uploads finish: after the drain, a second batch has the whole bound again, so a
+        //  leak can't quietly serialize every later save)
+        assert_eq!(up.st.lock().unwrap().bytes, 0, "nothing in flight after the drain");
+        let (live2, most2) = counters();
+        for _ in 0..8 {
+            up.start(64 * MIB, put(&live2, &most2, 64 * MIB, 20, false)).unwrap();
+        }
+        up.drain().unwrap();
+        assert_eq!(most2.load(Ordering::SeqCst), 4, "the second batch: 4 in flight again");
         // (a pack over the bound: one at a time)
         let up = Arc::new(Uploads::new(plan(8, None)));
         let (live, most) = counters();

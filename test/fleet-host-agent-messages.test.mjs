@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, newId, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs";
@@ -1160,4 +1160,79 @@ test("a delivery makes its inbox directory's own name durable too: when syncing 
   assert.equal(L.deliver({ from_host: host, id, agent, not_after_ms: 3_060_000, m }), 3_000_000);
   assert.equal(L.state(host, id), "done");
   assert.ok(parentSyncsAfter >= 1, "the retry synced the inbox directory's parent before recording done");
+});
+
+test("deliverMany keeps deliver's durability order across a batch, wherever a crash comes: during the pending append, partway through the files, during the directory sync, or during the done append; after the restart every done has its file, no file lacks its pending record, and re-delivering the batch leaves each message exactly once", async () => {
+  const CRASH = Object.assign(new Error("crash"), { code: "ECRASH" });
+  const mk = (n, host, agents) => Array.from({ length: n }, (_, i) => ({ from_host: host, id: newId(), agent: agents[i % agents.length], not_after_ms: 9_000_000,
+    m: { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: `batch ${i}`, from: { kind: "agent", name: "x@h" } } }));
+  // (a crash at `stage`: the n-th time it is reached, it throws CRASH; the ledger is then abandoned, as a process would be.
+  //  A power loss goes with it: a name linked since its directory's last sync is lost, see powerLoss)
+  const unsynced = new Set();
+  const powerLoss = () => { for (const p of unsynced) rmSync(p, { force: true }); unsynced.clear(); };
+  const crashing = (stage, n, inboxRoot) => {
+    let hits = 0;
+    const hit = (s) => { if (s === stage && ++hits === n) throw CRASH; };
+    const dirs = new Map();
+    const promises = { open: async (...a) => { hit("file"); return fs.promises.open(...a); } };
+    return new Proxy(fs, { get: (o, k) => {
+      if (k === "promises") return promises;
+      if (k === "openSync") return (p, ...r) => { const fd = o.openSync(p, ...r); dirs.set(fd, String(p)); return fd; };
+      if (k === "closeSync") return (fd) => { dirs.delete(fd); return o.closeSync(fd); };
+      if (k === "writeSync") return (fd, buf, ...r) => {
+        const text = String(buf);
+        if (text.includes('"k":"pending"')) hit("pending");
+        if (text.includes('"k":"done"')) hit("done");
+        return o.writeSync(fd, buf, ...r);
+      };
+      if (k === "fsyncSync") return (fd) => {
+        const d = String(dirs.get(fd) ?? "");
+        if (d.startsWith(inboxRoot)) hit("dir");
+        const r = o.fsyncSync(fd);
+        for (const p of unsynced) if (dirname(p) === d) unsynced.delete(p);
+        return r;
+      };
+      if (k === "linkSync") return (from, to) => { const r = o.linkSync(from, to); unsynced.add(String(to)); return r; };
+      return o[k];
+    } });
+  };
+  for (const [stage, n] of [["pending", 1], ["file", 3], ["dir", 1], ["done", 1]]) {
+    const s = tmpDir(`sb-batch-${stage}-`), pdir = join(s, "peer"), host = newId(), agents = [newId(), newId(), newId()];
+    const items = mk(9, host, agents);
+    const marks = { isDelivered: () => false };
+    const crashed = new DeliveryLedger(pdir, { stateDir: s, marks, now: () => 9_000_000 - 60_000, fsx: crashing(stage, n, join(s, "inbox")) });
+    await assert.rejects(crashed.deliverMany(items).then((r) => { if (r.some((x) => x.error?.code === "ECRASH")) throw CRASH; return r; }), (e) => e.code === "ECRASH", stage);
+    powerLoss();
+    // (after the restart: the journal's done lines each have a file; every file has its pending record)
+    const L = new DeliveryLedger(pdir, { stateDir: s, marks, now: () => 9_000_000 - 50_000 });
+    const files = () => agents.flatMap((a) => (existsSync(join(s, "inbox", a)) ? readdirSync(join(s, "inbox", a)).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(readFileSync(join(s, "inbox", a, f), "utf8")).body) : []));
+    const bodies = new Set(files());
+    for (const x of items) if (L.state(host, x.id) === "done") assert.ok(bodies.has(x.m.body), `${stage}: ${x.m.body} done with its file`);
+    for (const b of bodies) assert.ok(items.some((x) => x.m.body === b && L.state(host, x.id) !== null), `${stage}: ${b} has its record`);
+    // (re-delivered, as the sender's next attempt: each exactly once)
+    const r = await L.deliverMany(items);
+    assert.ok(r.every((x) => Number.isSafeInteger(x.seq)), `${stage}: ${JSON.stringify(r.filter((x) => !x.seq))}`);
+    assert.deepEqual(files().sort(), items.map((x) => x.m.body).sort(), `${stage}: exactly once`);
+  }
+});
+
+test("deliverMany: one batch to many agents and many messages to one agent, each at its own seq and once; an id it already holds (pending or done) goes through deliver's rules, an id held for another message is refused; the journal gets two appends for the whole fresh batch", async () => {
+  const s = tmpDir("sb-batch-"), pdir = join(s, "peer"), host = newId(), A = newId(), B = newId();
+  let appends = 0;
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "writeSync" ? (fd, buf, ...r) => { if (String(buf).includes('"k":')) appends++; return o.writeSync(fd, buf, ...r); } : o[k]) });
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => 8_000_000, fsx });
+  const m = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body, from: { kind: "agent", name: "x@h" } });
+  const items = [...Array.from({ length: 50 }, (_, i) => ({ from_host: host, id: newId(), agent: A, not_after_ms: 8_060_000, m: m(`a${i}`) })),
+    ...Array.from({ length: 20 }, (_, i) => ({ from_host: host, id: newId(), agent: B, not_after_ms: 8_060_000, m: m(`b${i}`) }))];
+  appends = 0;
+  const r = await L.deliverMany(items);
+  assert.equal(appends, 2, "one append of pending records, one of done records");
+  assert.ok(r.every((x) => Number.isSafeInteger(x.seq)));
+  assert.equal(new Set(r.filter((_, i) => items[i].agent === A).map((x) => x.seq)).size, 50, "A's at distinct seqs");
+  assert.equal(readdirSync(join(s, "inbox", A)).length, 50);
+  // (again: all already done, nothing written; and an id held for another message)
+  const again = await L.deliverMany([items[0], { ...items[1], m: m("other text") }]);
+  assert.equal(again[0].seq, r[0].seq);
+  assert.equal(again[1].error?.code, "bad_form");
+  assert.equal(readdirSync(join(s, "inbox", A)).length, 50);
 });

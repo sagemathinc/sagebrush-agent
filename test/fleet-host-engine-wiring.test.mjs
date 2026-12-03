@@ -1,0 +1,101 @@
+// The remote kernel's and terminal's wiring in user mode (user-mode.mjs): host.json's kernel_* and terminal_* keys,
+// the providers in the hub, and the drain that stops the kernel sessions. The kernel child is the stand-in pages
+// gateway (test/helpers/fake-gateway-pages.mjs); every child this file starts ends with its table's stop().
+// (Linux only, as the host is: process groups and a shell leader)
+import { test } from "./host-linux-only.mjs";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { tmpDir, removeTree } from "./tmp-dirs.mjs";
+import { userDeps, drainHost, HOST_JSON_EXTRA } from "../lib/fleet/host/user-mode.mjs";
+
+const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-pages.mjs", import.meta.url));
+const KEY = "c".repeat(52);
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+/** A state directory, with host.json when given (the user's own file, 0600, as readHostConfig requires). */
+function state(t, hostJson) {
+  const s = tmpDir("sb-engine-wiring-");
+  t.after(() => removeTree(s));
+  fs.chmodSync(s, 0o700);
+  if (hostJson !== undefined) fs.writeFileSync(join(s, "host.json"), typeof hostJson === "string" ? hostJson : JSON.stringify(hostJson), { mode: 0o600 });
+  return s;
+}
+function fakeStream() {
+  const q = [], waiters = [];
+  let done = false, res;
+  const closed = new Promise((r) => (res = r));
+  const s = {
+    id: 3, sent: [], closes: [], closed,
+    push(m) { const b = enc.encode(JSON.stringify(m)); if (waiters.length) waiters.shift()({ value: b, done: false }); else q.push(b); },
+    end(reason = "cancel") { if (reason !== "done") q.length = 0; done = true; res({ reason }); while (waiters.length) waiters.shift()({ value: undefined, done: true }); },
+    async send(b) { if (done) throw new Error("the stream has ended"); s.sent.push(JSON.parse(dec.decode(b))); },
+    close(reason, detail) { s.closes.push(detail === undefined ? [reason] : [reason, detail]); s.end(reason); },
+    [Symbol.asyncIterator]() { return { next: () => q.length ? Promise.resolve({ value: q.shift(), done: false }) : done ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => waiters.push(r)) }; },
+  };
+  return s;
+}
+const until = async (f, what, ms = 10000) => { for (let i = 0; i < ms / 20; i++) { if (f()) return; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`not within ${ms} ms: ${what}`); };
+const within = (p, what, ms = 10000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`not within ${ms} ms: ${what}`)), ms).unref())]);
+const noOut = () => {};
+
+test("host.json's kernel and terminal keys: each checked; anything else is refused", () => {
+  const ok = { kernel_cmd: ["/usr/bin/sagebrush"], terminal_cmd: ["/bin/bash", "-l"], kernel_env: { SAGEBRUSH_ENGINE: "native", PATH: "/usr/bin" },
+    kernel_workdir: "/home/me/work", terminal_bun: "/opt/bun/bin/bun", kernel_session_idle_ms: 0 };
+  for (const [k, v] of Object.entries(ok)) assert.deepEqual(HOST_JSON_EXTRA[k](v), v, k);
+  const bad = [["kernel_cmd", []], ["kernel_cmd", "sagebrush"], ["kernel_cmd", [""]], ["terminal_cmd", ["a\0b"]], ["kernel_env", ["X"]],
+    ["kernel_env", { "1BAD": "x" }], ["kernel_env", { OK: 1 }], ["kernel_workdir", "work"], ["terminal_bun", "bun"],
+    ["kernel_session_idle_ms", -1], ["kernel_session_idle_ms", 1.5], ["kernel_session_idle_ms", 8 * 86_400_000]];
+  for (const [k, v] of bad) assert.throws(() => HOST_JSON_EXTRA[k](v), undefined, `${k} ${JSON.stringify(v)}`);
+});
+
+test("user mode registers the kernel (with its session table) and the terminal beside files; no host.json means the defaults", async (t) => {
+  const d = await userDeps(state(t), { terminated: new Promise(() => {}), out: noOut });
+  for (const type of ["files", "kernel", "terminal"]) assert.ok(d.hub.providers.has(type), type);
+  assert.equal(typeof d.kernelTable?.stop, "function");
+  d.kernelTable.stop();
+});
+
+test("a host.json that doesn't read: no kernel and no terminal, said once; files still served", async (t) => {
+  const said = [];
+  const d = await userDeps(state(t, { kernel_cmd: "not an argv" }), { terminated: new Promise(() => {}), out: (l) => said.push(JSON.parse(l)) });
+  assert.ok(d.hub.providers.has("files"));
+  assert.ok(!d.hub.providers.has("kernel") && !d.hub.providers.has("terminal"));
+  assert.equal(d.kernelTable, null);
+  assert.equal(said.filter((x) => x.warning === "engine_off").length, 1);
+});
+
+test("host.json's kernel_cmd runs the named session's child; the drain closes its page 'the host is stopping'", async (t) => {
+  const d = await userDeps(state(t, { kernel_cmd: [process.execPath, FAKE] }), { terminated: new Promise(() => {}), out: noOut });
+  const p = d.hub.providers.get("kernel")({ scope: "host", record: {} });
+  const page = fakeStream();
+  assert.equal(p.accept({ session: KEY }), true);
+  const ran = p.run(page, { session: KEY });
+  await until(() => page.sent.some((m) => m.opened === "person"), "the stand-in child opened the page");
+  page.push({ echo: "hi" });
+  await until(() => page.sent.some((m) => m.echoed === "hi"), "served by kernel_cmd's child");
+  const order = [];
+  const drained = await drainHost({
+    listening: Promise.resolve({ close: async () => { order.push("listener"); } }),
+    kernelTable: { stop: () => { order.push("kernel"); d.kernelTable.stop(); } },
+    turns: { drain: async () => { order.push("turns"); return true; } },
+    stop: async () => { order.push("grants"); },
+  });
+  assert.deepEqual(order, ["listener", "kernel", "turns", "grants"]);
+  assert.deepEqual(drained, { proven: true });
+  assert.deepEqual(page.closes, [["error", "the host is stopping"]]);
+  await within(ran, "the page's end");
+});
+
+test("the drain goes on when the listener's close or the table's stop throws", async () => {
+  const order = [];
+  const r = await drainHost({
+    listening: Promise.resolve({ close: async () => { order.push("listener"); throw new Error("x"); } }),
+    kernelTable: { stop: () => { order.push("kernel"); throw new Error("y"); } },
+    turns: { drain: async () => { order.push("turns"); return false; } },
+    stop: null,
+  });
+  assert.deepEqual(order, ["listener", "kernel", "turns"]);
+  assert.deepEqual(r, { proven: false });
+});

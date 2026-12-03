@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { kernelProvider, metaError } from "../lib/fleet/host/kernel-provider.mjs";
-import { kernelSessions, MAX_ATTACH, QUEUE_BYTES, LINE_MAX } from "../lib/fleet/host/kernel-sessions.mjs";
+import { kernelSessions, MAX_ATTACH, MAX_SESSIONS, QUEUE_BYTES, LINE_MAX } from "../lib/fleet/host/kernel-sessions.mjs";
 
 const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-pages.mjs", import.meta.url));
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -718,4 +718,161 @@ test("unnamed streams are as before: a private child each, no session table", as
   assert.equal(p.accept({ lang: "sage" }), true);
   assert.equal(t.sessions._sessions.size, 0);
   void KEY2;
+});
+
+// ---- #294: a session the kernel ended while an agent's page still drains keeps its shares reachable ----------------
+
+/** A shared session whose agent page holds replies at no credit, then the kernel ends the whole session (endall). */
+async function endedWhileAgentDrains(t, hub = host) {
+  const a = openPerson(t, { session: KEY }, hub);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const ag = fakeStream();
+  const agRan = t.sessions.attachAgent({ key: KEY, agent: "a1", stream: ag });
+  await until(() => ag.sent.some((m) => m.opened), "the agent attached");
+  ag.hold();
+  const agAtt = attachmentOf(t, ag);
+  for (const k of [1, 2, 3]) ag.push({ echo: k });
+  await until(() => agAtt.queue.length >= 2, "the agent's replies waiting for credit");
+  a.s.push({ endall: 1 });
+  await until(() => t.sessions._lingering.size === 1, "the session ended, the agent's page still draining");
+  return { a, ag, agRan };
+}
+
+test("#294: the kernel ended the session while the agent's page waits for credit: Stop sharing still revokes, at once, and nothing more reaches it", async () => {
+  const t = setup();
+  const { a, ag, agRan } = await endedWhileAgentDrains(t);
+  assert.deepEqual(t.sessions.unshare({ key: KEY, agent: "a1", hub: host }).revoked, true);
+  assert.deepEqual(ag.closes, [["error", "revoked: stop sharing"]]);
+  assert.equal(t.sessions._lingering.size, 0, "its shares gone with its last agent page");
+  ag.release();
+  await within(agRan, "the agent's end");
+  assert.ok(!ag.sent.some((m) => m.echoed === 2 || m.echoed === 3 || m.exit), "nothing after the revoke");
+  await within(a.ran, "a's end");
+  t.sessions.stop();
+});
+
+test("#294: the share's window ends while the ended session's agent page waits for credit: revoked, closed error at once", async () => {
+  const T0 = 1_800_000_000_000;
+  const c = fakeClock(T0);
+  const t = setup({}, c);
+  const { ag, agRan } = await endedWhileAgentDrains(t, { scope: "host", record: { not_after_ms: T0 + 3_600_000 } });
+  const expiry = c.long.find((h) => h.live);
+  assert.ok(expiry, "the share's expiry is still armed after the session's end");
+  c.t = T0 + 3_600_000; expiry.live = false; expiry.f();
+  assert.deepEqual(ag.closes, [["error", "revoked: the sharing session expired"]]);
+  ag.release();
+  await within(agRan, "the agent's end");
+  assert.ok(!ag.sent.some((m) => m.echoed === 2 || m.echoed === 3), "nothing after the expiry");
+  t.sessions.stop();
+});
+
+test("#294: once the ended session's agent page is done, its shares go too: nothing lingers, no timer is left", async () => {
+  const T0 = 1_800_000_000_000;
+  const c = fakeClock(T0);
+  const t = setup({}, c);
+  const { ag, agRan } = await endedWhileAgentDrains(t, { scope: "host", record: { not_after_ms: T0 + 3_600_000 } });
+  ag.release();
+  await within(agRan, "the agent's page delivered, then its end");
+  assert.ok([1, 2, 3].every((k) => ag.sent.some((m) => m.echoed === k)), "every reply the share allowed");
+  assert.deepEqual(ag.closes.at(-1), ["done"]);
+  assert.equal(t.sessions._lingering.size, 0);
+  assert.equal(t.sessions.unshare({ key: KEY, agent: "a1", hub: host }).revoked, false, "no share left to stop");
+  assert.equal(c.long.filter((h) => h.live).length, 0, "the expiry timer cleared");
+  t.sessions.stop();
+});
+
+// ---- #293: the guards from #289's reviews, one row each -----------------------------------------------------------
+
+test("#293 1: two person pages that each shared, both closed done: no share is left live", async () => {
+  const t = setup();
+  const a = openPerson(t), b = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened) && b.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  t.sessions.share({ key: KEY, agent: "a2", owner: attachmentOf(t, b.s) });
+  a.s.endDone(); b.s.endDone();
+  await until(() => t.sessions.list("a1").length === 0 && t.sessions.list("a2").length === 0, "no share live");
+  assert.equal(t.sessions._sessions.get(KEY)?.shares.size ?? 0, 0);
+  t.sessions.stop();
+});
+
+test("#293 2: a page closed done gets no more replies, even while its kept messages are still being written", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.push({ sip: 1 }); // (the child now reads fd 3 in sips, so the feed is still writing kept messages for a while)
+  await until(() => a.s.sent.some((m) => m.sip), "the child sipping");
+  let sendsAfter = 0, closedDone = false;
+  const send = a.s.send.bind(a.s);
+  a.s.send = (bytes) => { if (closedDone) sendsAfter++; return send(bytes); };
+  const pad = "y".repeat(256 * 1024);
+  for (let k = 0; k < 24; k++) a.s.push({ echo: pad, k });
+  closedDone = true;
+  a.s.endDone(); // (its kept messages still reach the child, which answers each while the feed is still writing)
+  const att = attachmentOf(t, a.s);
+  await until(() => !attachmentOf(t, a.s), "the feed done with the kept messages", 30000);
+  assert.ok(att, "it was attached while the replies came");
+  assert.equal(sendsAfter, 0, `${sendsAfter} sends to a page closed done`);
+  t.sessions.stop();
+});
+
+test("#293 3: in the engine's exit window, the share op's lookup still finds the person page", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  const old = t.sessions._sessions.get(KEY);
+  a.s.push({ late_die: 1500 });
+  await until(() => old.exited, "the engine exited, fd 3 still held");
+  assert.equal(t.sessions._sessions.get(KEY), undefined, "out of the table");
+  assert.equal(t.sessions.personAttachment(host, a.s.id, KEY), attachmentOf({ sessions: { _sessions: new Map([[KEY, old]]) } }, a.s));
+  t.sessions.stop();
+  await within(a.ran, "a's end");
+});
+
+test("#293 4: a session in its exit window still holds its place: with eight, a ninth key is refused until it ends", async () => {
+  const t = setup();
+  const keys = Array.from({ length: MAX_SESSIONS }, (_, i) => String.fromCharCode(97 + i).repeat(52));
+  const pages = keys.map((k) => openPerson(t, { session: k }));
+  await until(() => pages.every((x) => x.s.sent.some((m) => m.opened)), "eight opened");
+  const old = t.sessions._sessions.get(keys[0]);
+  pages[0].s.push({ late_die: 3000 });
+  await until(() => old.exited, "the first in its exit window");
+  const ninth = openPerson(t, { session: "z".repeat(52) });
+  await within(ninth.ran, "the ninth's refusal");
+  assert.deepEqual(ninth.s.closes, [["error", `at most ${MAX_SESSIONS} named sessions on this host`]]);
+  t.sessions.stop();
+});
+
+test("#293 5: a feed waiting for fd 3's room ends at its page's own end, and at the session's close", async () => {
+  const t = setup();
+  const a = openPerson(t), b = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened) && b.s.sent.some((m) => m.opened), "opened");
+  a.s.push({ deaf: 1 });
+  await until(() => a.s.sent.some((m) => m.deaf), "the child stopped reading");
+  const pad = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 6; i++) { a.s.push({ echo: pad, i }); b.s.push({ echo: pad, i }); }
+  await until(() => t.sessions._sessions.get(KEY).full, "fd 3 full");
+  await new Promise((r) => setTimeout(r, 300));
+  a.s.end(); // (the page's cancel, while its feed waits)
+  await within(a.ran, "a's feed ended at its own end", 5000);
+  t.sessions.stop(); // (the session's close, while b's feed waits)
+  await within(b.ran, "b's feed ended at the session's close", 5000);
+});
+
+test("#293 6: Stop sharing revokes every share the caller made: on the key's exiting session and on its re-opened one", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const old = t.sessions._sessions.get(KEY);
+  a.s.push({ late_die: 3000 });
+  await until(() => old.exited, "the first session in its exit window");
+  const b = openPerson(t); // (the same person's hub session re-opens the key)
+  await until(() => b.s.sent.some((m) => m.opened), "b opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, b.s) });
+  const fresh = t.sessions._sessions.get(KEY);
+  assert.ok(old.shares.has("a1") && fresh.shares.has("a1"), "a share on each");
+  assert.equal(t.sessions.unshare({ key: KEY, agent: "a1", hub: host }).revoked, true);
+  assert.ok(!old.shares.has("a1") && !fresh.shares.has("a1"), "both revoked");
+  t.sessions.stop();
 });

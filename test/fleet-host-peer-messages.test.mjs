@@ -650,6 +650,27 @@ test("a journal append that fails after part of its record reached the file leav
   rmSync(stateDir, { recursive: true, force: true });
 });
 
+test("in user mode (startHostListener): an agent's sends are answered only once the start has succeeded; a start that fails (an invalid listen address, or the single-writer lock held) leaves them unavailable", async (t) => {
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const F = await fleetOf();
+  const me = await F.mkHost();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-peermsg-um-sends-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store: { grants: { currentBytes: () => null, highwater: { gen: 0 } } },
+    sync: { snapshot: () => F.chain, sync: async () => ({ status: "current" }) } };
+  const start = (hub, listen) => startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: () => {}, listenOverride: listen, ephemeral: true });
+  const bad = makeHub();
+  await assert.rejects(start(bad, ["not an address"]));
+  assert.equal(bad.agentSend ?? null, null, "an invalid listen address: no sends");
+  const hub = makeHub();
+  const L = await start(hub, ["127.0.0.1:0"]);
+  t.after(() => L.close());
+  assert.equal(typeof hub.agentSend?.send, "function", "a start that succeeded answers sends");
+  const second = makeHub();
+  await assert.rejects(start(second, ["127.0.0.1:0"]));
+  assert.equal(second.agentSend ?? null, null, "the lock held by another start: no sends");
+});
+
 test("in user mode (startHostListener): a startup failure while building the message handler holds nothing, so a second start in the same process succeeds; and the ledger sees turn acknowledgments written after it was built", async (t) => {
   const { startHostListener, UserAgents, TurnMarks, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
   const F = await fleetOf();

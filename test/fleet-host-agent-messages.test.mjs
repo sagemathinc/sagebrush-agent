@@ -1075,3 +1075,46 @@ test("deliver's own retry of a message whose file is already there makes it dura
   assert.equal(L.state(host, id), "done");
   assert.deepEqual(readdirSync(inbox).filter((x) => x.endsWith(".json")), [`${S}.json`], "one copy");
 });
+
+test("a seq's first claimer survives every journal rewrite: a message whose move to a seq another identical message had already claimed and filled was recorded (its append reached the file, then failed) never confirms against that file, however often it restarts", () => {
+  const s = tmpDir("sb-claim-order-"), pdir = join(s, "peer"), host = newId(), agent = newId(), A = newId(), B = newId(), S = 6_000_000;
+  const m = { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: "identical", from: { kind: "agent", name: "x@h" } };
+  const inbox = join(s, "inbox", agent);
+  mkdirSync(pdir, { recursive: true });
+  mkdirSync(inbox, { recursive: true });
+  // (S holds another writer's file; B, identical, claimed S+1 and was delivered there; then A's move to S+1 was recorded)
+  writeFileSync(join(inbox, `${S}.json`), JSON.stringify({ seq: S, ...m, body: "another writer" }));
+  writeFileSync(join(inbox, `${S + 1}.json`), JSON.stringify({ seq: S + 1, ...m }));
+  const P = (id, seq) => JSON.stringify({ k: "pending", from_host: host, id, agent, seq, not_after_ms: S + 600_000, m });
+  writeFileSync(join(pdir, "delivered.jsonl"), [P(A, S), P(B, S + 1), JSON.stringify({ k: "done", from_host: host, id: B }), P(A, S + 1)].join("\n") + "\n");
+  const open = () => new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S + 1000, keep: () => true });
+  for (let i = 0; i < 3; i++) {
+    const L = open();
+    assert.deepEqual([L.state(host, A), L.state(host, B)], ["pending", "done"], `restart ${i + 1}: A never takes B's file`);
+  }
+  assert.equal(open().deliver({ from_host: host, id: A, agent, not_after_ms: S + 600_000, m }), S + 2, "A gets a file of its own");
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 3);
+});
+
+test("a restart at the deadline records a file it finds done only once the inbox directory syncs: while it can't, the outcome stays unknown (asked again by settle); once it syncs, done", () => {
+  const s = tmpDir("sb-deadline-sync-"), pdir = join(s, "peer"), host = newId(), agent = newId(), id = newId(), S = 5_000_000;
+  const m = { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: "landed", from: { kind: "agent", name: "x@h" } };
+  const inbox = join(s, "inbox", agent);
+  mkdirSync(pdir, { recursive: true });
+  mkdirSync(inbox, { recursive: true });
+  writeFileSync(join(inbox, `${S}.json`), JSON.stringify({ seq: S, ...m }));
+  writeFileSync(join(pdir, "delivered.jsonl"), `${JSON.stringify({ k: "pending", from_host: host, id, agent, seq: S, not_after_ms: S + 60_000, m })}\n`);
+  let failSync = true;
+  const dirs = new Map();
+  const fsx = new Proxy(fs, { get: (o, k) => {
+    if (k === "openSync") return (p, ...r) => { const fd = o.openSync(p, ...r); dirs.set(fd, String(p)); return fd; };
+    if (k === "closeSync") return (fd) => { dirs.delete(fd); return o.closeSync(fd); };
+    if (k === "fsyncSync") return (fd) => { if (failSync && dirs.get(fd) === inbox) throw Object.assign(new Error("EIO"), { code: "EIO" }); return o.fsyncSync(fd); };
+    return o[k];
+  } });
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S + 60_000, keep: () => true, fsx });
+  assert.equal(L.state(host, id), "pending", "at the deadline, unsynced: not done");
+  assert.throws(() => L.settle(host, id), (e) => e.code === "EIO", "asked again: still unknown");
+  failSync = false;
+  assert.equal(L.settle(host, id), "done");
+});

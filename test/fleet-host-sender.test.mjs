@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "./host-linux-only.mjs";
 import fs, { existsSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { FleetError, enc, newId, unb64, MESSAGE_LIFE_MS, MESSAGE_TEXT_MAX } from "../lib/fleet/index.mjs";
 import { frameReader } from "../lib/fleet/host/peer-messages.mjs";
 import { PeerUnreachable } from "../lib/fleet/host/listener.mjs";
@@ -50,7 +50,7 @@ function fakeSession(host) {
 }
 
 /** The sender over an outbox with a stand-in hub; sign() encodes the body (the real signature is the core's rows). */
-function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest: "D".repeat(43) }, sign = null, fsx = undefined } = {}) {
+function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest: "D".repeat(43) }, sign = null, fsx = undefined, ownGrant = null } = {}) {
   const dir = dirFor();
   let t = 1_000_000;
   const now = () => t;
@@ -65,7 +65,7 @@ function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest
   const events = [];
   const chain = { seq: 4, hashes: ["h0", "h1", "h2", "h3", "h4"] };
   const snd = sender({ self: SELF, outbox, resolve, hub, sign: sign ?? (async (body) => enc(JSON.stringify(body))), chain: () => chain,
-    ownGrant: () => grant, now, timers, log: (e) => events.push(e) });
+    ownGrant: ownGrant ?? (() => grant), now, timers, log: (e) => events.push(e) });
   const body = (f) => JSON.parse(new TextDecoder().decode(unb64(f.env)));
   const answer = async (s, f, status, extra = {}) => { snd.onReceipt(s, { v: 1, op: "receipt", id: f.id, status, ...extra }); await settle(); };
   return { dir, outbox, sessions, hub, timers, events, snd, body, answer, grantsSent, advance: (ms) => { t += ms; }, now };
@@ -409,4 +409,74 @@ test("a stop after a grant_first receipt, before the worker resumes: no grant is
   r.snd.stop();
   await settle();
   assert.deepEqual(r.grantsSent, []);
+});
+
+test("this host's grant read after the dial: a dial whose re-read brought a newer generation sends under that one; a stale_generation refusal while the grant has moved on is sent again, not final", async () => {
+  const H = newId();
+  let gen = 1, s = null;
+  const r = rig({
+    ownGrant: () => ({ gen, digest: "D".repeat(43) }),
+    resolve: async () => ({ certBytes: new Uint8Array([1]), urls: ["ws://10.0.0.1:7780"] }),
+    dial: async () => { gen = 2; s = fakeSession(H); r.sessions.set(H, s); return s; }, // (the dial's own re-read: generation 2)
+  });
+  const m = put(r, H);
+  r.snd.kick(H); await settle();
+  assert.equal(r.body(s.frames[0]).grant_gen, 2, "signed under the generation the dial brought");
+  // (and a refusal for a stale generation, the grant having moved on again since: sent again under the new one)
+  gen = 3;
+  await r.answer(s, s.frames[0], "refused", { reason: "stale_generation" });
+  assert.equal(r.outbox.outcome(m.id).status, "pending", "not final");
+  await r.timers.fire();
+  assert.equal(r.body(s.frames[1]).grant_gen, 3);
+  // (the same refusal with the grant unchanged is the answer: final)
+  await r.answer(s, s.frames[1], "refused", { reason: "stale_generation" });
+  assert.deepEqual({ ...r.outbox.outcome(m.id), at_ms: 0 }, { status: "refused", reason: "stale_generation", at_ms: 0 });
+});
+
+test("an expired message whose outcome can't be recorded yet is tried again after the backoff, never sent", async () => {
+  const r = rig();
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const m = put(r, H, { life_ms: 1000 });
+  r.advance(1000);
+  // (the outcomes' directory unavailable for a while: moved away, then back)
+  fs.renameSync(r.outbox.doneDir, `${r.outbox.doneDir}.away`);
+  r.snd.kick(H); await settle();
+  assert.equal(s.frames.length, 0);
+  assert.equal(r.outbox.pending().some((x) => x.id === m.id), true, "still pending");
+  assert.deepEqual(r.timers.delays(), [BACKOFF_MIN_MS], "tried again later");
+  fs.renameSync(`${r.outbox.doneDir}.away`, r.outbox.doneDir);
+  await r.timers.fire();
+  assert.equal(r.outbox.outcome(m.id).status, "expired");
+  assert.equal(s.frames.length, 0, "never sent");
+});
+
+test("the outbox on reload: a pending file it can't read (an I/O error) is kept for a later load; an answered message's leftover pending file is never brought back by pruning", async () => {
+  const dir = dirFor();
+  const ob = new Outbox(dir, { self: SELF.host });
+  const H = newId();
+  const m = ob.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "kept" });
+  let eio = true;
+  const fsx = { ...fs, readFileSync: (p, ...a) => { if (eio && String(p).endsWith(`${m.id}.json`)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fs.readFileSync(p, ...a); } };
+  new Outbox(dir, { self: SELF.host, fsx });
+  assert.equal(existsSync(join(dir, "outbox", "pending", `${m.id}.json`)), true, "the unreadable file is kept");
+  eio = false;
+  assert.deepEqual(new Outbox(dir, { self: SELF.host }).pending().map((x) => x.id), [m.id], "and a healthy load has it");
+  // (an answered message whose pending file couldn't be removed, then DONE_KEEP more outcomes, then a reload)
+  let t = 0, stuck = null;
+  const fsx2 = { ...fs, unlinkSync: (p) => { if (stuck && String(p).endsWith(`pending${sep}${stuck}.json`)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fs.unlinkSync(p); } };
+  const dir2 = dirFor();
+  const ob2 = new Outbox(dir2, { self: SELF.host, now: () => ++t, fsx: fsx2 });
+  const a = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "answered" });
+  stuck = a.id;
+  ob2.finish(a.id, "delivered");
+  assert.equal(existsSync(join(dir2, "outbox", "pending", `${a.id}.json`)), true, "its pending file is left over");
+  for (let i = 0; i < DONE_KEEP; i++) { const x = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob2.finish(x.id, "delivered"); }
+  assert.equal(ob2.outcome(a.id).status, "delivered", "its outcome isn't pruned while the leftover is there");
+  const re = new Outbox(dir2, { self: SELF.host, fsx: fsx2 });
+  assert.equal(re.pending().some((x) => x.id === a.id), false, "never pending again");
+  stuck = null;
+  const re2 = new Outbox(dir2, { self: SELF.host });
+  assert.equal(re2.pending().some((x) => x.id === a.id), false);
+  assert.equal(existsSync(join(dir2, "outbox", "pending", `${a.id}.json`)), false, "the leftover is removed once it can be");
 });

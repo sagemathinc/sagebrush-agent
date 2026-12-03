@@ -95,3 +95,19 @@ test("the census: every place that pairs two agents by their tags goes through t
   // (and the real sites, which call the rule, pass)
   assert.deepEqual(census([[join(REPO, "lib/x.mjs"), "  if (!from.tags.some((t) => to.tags.includes(t) && pairAllowed(t, a, b, [sg, rg]))) refuse();"]]), []);
 });
+
+test("the census: every grant verifier runs the network rules (checkNetworks, check_networks), so none can admit what another refuses", () => {
+  const src = (p) => readFileSync(join(REPO, p), "utf8");
+  // (each verifier's own body, from its definition to the next top-level definition)
+  const body = (text, start) => { const i = text.indexOf(start); assert.ok(i >= 0, start); const rest = text.slice(i + start.length); const j = rest.search(/\n(export |async function |function |def )/); return j < 0 ? rest : rest.slice(0, j); };
+  const verifiers = [
+    ["lib/fleet/core/verify.mjs", "export async function verifyGrant(", /\bcheckNetworks\(/],
+    ["lib/fleet/host/grant.mjs", "export function verifyGrant(", /\bcheckNetworks\(/],
+    ["python/sagebrush_fleet/verify.py", "def verify_grant(", /\bcheck_networks\(/],
+  ];
+  for (const [file, start, call] of verifiers) assert.match(body(src(file), start), call, file);
+  // (and no other grant verifier exists to miss it)
+  const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py")];
+  const defs = files.flatMap((p) => (readFileSync(p, "utf8").match(/(export (async )?function verifyGrant\(|def verify_grant\()/g) ?? []).map(() => relative(REPO, p)));
+  assert.deepEqual(defs.sort(), verifiers.map((v) => v[0]).sort());
+});

@@ -220,6 +220,17 @@ def canonical_path(p) -> bool:
     return all(n not in ("", ".", "..") and _u16len(n) <= MAX_NAME and CONTROL.search(n) is None for n in names)
 
 
+def check_networks(g):
+    """A grant body's networks, the rules its schema can't state (checkNetworks): a hub exactly when the topology is
+    "star"; a hub on this grant's own host is one of its agents, in that network."""
+    for t in g["tags"]:
+        if (t.get("topology") == "star") != ("hub" in t):
+            refuse("bad_form", "a network's hub exactly when its topology is star")
+        h = t.get("hub")
+        if h is not None and h["host"] == g["host"] and not any(a["agent"] == h["agent"] and t["tag"] in a["tags"] for a in g["agents"]):
+            refuse("bad_form", "a network's hub on this host isn't one of its agents in that network")
+
+
 def narrows_only(prev, nxt) -> bool:
     """Whether `nxt` only narrows `prev` (both grant bodies): anything else widens (§2.1's native rule)."""
     if not prev:
@@ -291,13 +302,7 @@ def verify_grant(data: bytes, ctx):
         if t["tag"] in tags:
             refuse("bad_form", "a tag twice")
         tags.add(t["tag"])
-        if (t.get("topology") == "star") != ("hub" in t):
-            refuse("bad_form", "a network's hub exactly when its topology is star")
-    # (a hub on this host: one of this grant's agents, a member of its network; a hub elsewhere can't be checked here)
-    for t in g["tags"]:
-        h = t.get("hub")
-        if h is not None and h["host"] == g["host"] and not any(a["agent"] == h["agent"] and t["tag"] in a["tags"] for a in g["agents"]):
-            refuse("bad_form", "a network's hub on this host isn't one of its agents in that network")
+    check_networks(g)
     agents = set()
     for a in g["agents"]:
         if a["agent"] in agents:

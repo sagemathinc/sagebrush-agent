@@ -45,7 +45,7 @@ function fakeStore(file) {
       const mf = join(req.sources[0], "manifest.json");
       s.snaps.push({ id, time: new Date(T0 + s.n * 1000).toISOString(), tree, host: req.host, paths: req.sources, tags: req.tags, summary: null,
         text: existsSync(mf) ? readFileSync(mf, "utf8") : null });
-      out = { ok: true, value: { snapshot: strip(s.snaps.at(-1)), cache_full: false } };
+      out = { ok: true, value: { snapshot: strip(s.snaps.at(-1)), cache_full: false, uploaded_bytes: 0, uploads_peak: 0 } };
     } else if (req.op === "readback") {
       const x = s.snaps.find((y) => y.id === req.snapshot);
       out = x ? { ok: true, value: { snapshot: strip(x), findings: 0 } } : { ok: false, code: "snapshot_missing" };

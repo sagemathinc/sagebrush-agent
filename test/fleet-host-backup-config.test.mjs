@@ -472,7 +472,7 @@ test("the binary's closed tree result: exactly its keys and types; anything else
   const tags = (n) => Array.from({ length: n }, (_, i) => `t${i}=x`);
   assert.doesNotThrow(() => checkRequest({ op: "backup", sources: ["/srv/x"], host: "h", tags: tags(63) }));
   assert.throws(() => checkRequest({ op: "backup", sources: ["/srv/x"], host: "h", tags: tags(64) }), (x) => x.code === "bad_form");
-  const snap = (n) => parseResult(JSON.stringify({ ok: true, snapshot: { id: SNAP, time: "t", tree: SNAP, host: "h", paths: ["/srv/x"], tags: [...tags(n), STRICT_MARK], summary: null }, cache_full: false }) + "\n", 0, null, "", "backup");
+  const snap = (n) => parseResult(JSON.stringify({ ok: true, snapshot: { id: SNAP, time: "t", tree: SNAP, host: "h", paths: ["/srv/x"], tags: [...tags(n), STRICT_MARK], summary: null }, cache_full: false, uploaded_bytes: 0, uploads_peak: 0 }) + "\n", 0, null, "", "backup");
   assert.equal(snap(63).ok, true, "a 63-tag request's snapshot, 64 with the mark, passes the closed shape");
   assert.equal(snap(64).code, "bad_result", "65 never does");
   // T6: no request carries a strictness of its own, for any class's backup (an unknown field is refused).

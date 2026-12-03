@@ -183,6 +183,8 @@ export async function checkFixtures(core, F) {
   if (M) {
     const mc = await core.replayChain(M.chain.map(enc), ctx);
     const mcert = await core.verifyHostCert(enc(M.host_cert), { ...ctx, chain: mc });
+    // (the pair rule itself, over well-formed and malformed network definitions)
+    for (const c of M.pairs ?? []) check("network_pairs", c.name, core.pairAllowed(c.tag, c.from, c.to, c.grants), c.allowed);
     for (const c of M.cases) {
       const x = c.ctx;
       let out = null;

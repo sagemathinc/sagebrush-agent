@@ -36,8 +36,9 @@ function ask(path, req) {
   });
 }
 
-/** A grant body for this host: agents [{ agent, broker, tags }]. */
+/** A grant body for this host: agents [{ agent, broker, tags }], and each tag they hold as a full network. */
 const grantOf = (agents) => ({ host: SELF.host, not_before_ms: Date.now() - 1000, not_after_ms: Date.now() + 3_600_000,
+  tags: [...new Set(agents.flatMap((a) => a.tags))].map((tag) => ({ tag, name: "n" })),
   agents: agents.map((a) => ({ agent: a.agent, broker: a.broker, tags: a.tags })) });
 
 // ---- the endpoint ---------------------------------------------------------------------------------------------------

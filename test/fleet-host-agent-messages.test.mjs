@@ -8,7 +8,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "./host-linux-only.mjs";
-import { FleetError, newId, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs";
+import { FleetError, newId, MESSAGE_LIFE_MS, MESSAGE_RATE_PER_MIN, MESSAGE_SKEW_MS } from "../lib/fleet/index.mjs";
 import { CONNS_MAX, LINE_MAX, SUN_PATH_MAX, agentEndpoints, socketPath } from "../lib/fleet/host/agent-endpoint.mjs";
 import { agentSend, parseAddress } from "../lib/fleet/host/agent-send.mjs";
 import { TOOLS, callTool, serveMcp } from "../lib/fleet/host/agent-mcp.mjs";
@@ -16,7 +16,7 @@ import { MCP_NAME, argvOf, cliAdapter, toolArgs, toolEnv } from "../lib/fleet/ho
 import { Outbox } from "../lib/fleet/host/outbox.mjs";
 import { sender } from "../lib/fleet/host/sender.mjs";
 import { inboxFingerprint } from "../lib/fleet/host/turn-runner.mjs";
-import { DeliveryLedger, peerMessages } from "../lib/fleet/host/peer-messages.mjs";
+import { CLAIM_MS, DeliveryLedger, peerMessages } from "../lib/fleet/host/peer-messages.mjs";
 import { TurnMarks, ledgerMarks } from "../lib/fleet/host/user-turns.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
@@ -954,22 +954,31 @@ test("an id held by a pending entry for one recipient is never finished for anot
   assert.deepEqual(files(A), []);
 });
 
-test("two messages with the same content at one seq stay two: a delivered entry keeps its claim on its seq past its own deadline (while another could still name that seq), so the other, restarted twice between their deadlines, never confirms against the first one's file", () => {
-  const s = tmpDir("sb-claim-"), pdir = join(s, "peer"), host = newId(), agent = newId(), A = newId(), B = newId();
-  const S = 9_000_000, m = { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: "the same", from: { kind: "agent", name: "x@h" } };
-  mkdirSync(pdir, { recursive: true });
-  mkdirSync(join(s, "inbox", agent), { recursive: true });
-  writeFileSync(join(s, "inbox", agent, `${S}.json`), JSON.stringify({ seq: S, ...m }));
-  // (A delivered at S; B, the same content, recorded at S too, its move to the next seq never recorded; A's deadline first)
-  const P = (id, notAfter) => JSON.stringify({ k: "pending", from_host: host, id, agent, seq: S, not_after_ms: notAfter, m });
-  writeFileSync(join(pdir, "delivered.jsonl"), [P(A, S + 1000), JSON.stringify({ k: "done", from_host: host, id: A }), P(B, S + 3_000_000)].join("\n") + "\n");
-  const open = () => new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S + 2000, keep: (_h, id) => id === B });
-  open();
-  const L = open(); // (twice: the first compaction's rewrite is what a lost claim would not survive)
-  assert.equal(L.state(host, B), "pending", "B isn't A's file");
-  assert.equal(L.settle(host, B), "pending");
-  assert.equal(L.deliver({ from_host: host, id: B, agent, not_after_ms: S + 3_000_000, m }), S + 1, "B gets a file of its own");
-  assert.equal(readdirSync(join(s, "inbox", agent)).filter((x) => x.endsWith(".json")).length, 2);
+// (A delivered at S, B with the same content tried at S too: [A's deadline, B's, the restarts' time]. B can be valid
+//  until S + MESSAGE_SKEW_MS + MESSAGE_LIFE_MS: checkAgentMessage admits an at_ms that far ahead of the receiver)
+const LIFE_AND_SKEW = MESSAGE_LIFE_MS + MESSAGE_SKEW_MS;
+for (const [aEnd, bEnd, at] of [[1000, 3_000_000, 2000], [MESSAGE_LIFE_MS, LIFE_AND_SKEW, MESSAGE_LIFE_MS + 120_000], [MESSAGE_LIFE_MS, LIFE_AND_SKEW, LIFE_AND_SKEW - 1]]) {
+  test(`two messages with the same content at one seq stay two: a delivered entry keeps its claim on its seq past its own deadline (while another could still name that seq, a skewed one's included), so the other, restarted twice between their deadlines, never confirms against the first one's file (A until S+${aEnd}, B until S+${bEnd}, restarted at S+${at})`, () => {
+    const s = tmpDir("sb-claim-"), pdir = join(s, "peer"), host = newId(), agent = newId(), A = newId(), B = newId();
+    const S = 9_000_000, m = { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: "the same", from: { kind: "agent", name: "x@h" } };
+    mkdirSync(pdir, { recursive: true });
+    mkdirSync(join(s, "inbox", agent), { recursive: true });
+    writeFileSync(join(s, "inbox", agent, `${S}.json`), JSON.stringify({ seq: S, ...m }));
+    // (A delivered at S; B, the same content, recorded at S too, its move to the next seq never recorded; A's deadline first)
+    const P = (id, notAfter) => JSON.stringify({ k: "pending", from_host: host, id, agent, seq: S, not_after_ms: notAfter, m });
+    writeFileSync(join(pdir, "delivered.jsonl"), [P(A, S + aEnd), JSON.stringify({ k: "done", from_host: host, id: A }), P(B, S + bEnd)].join("\n") + "\n");
+    const open = () => new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S + at, keep: (_h, id) => id === B });
+    open();
+    const L = open(); // (twice: the first compaction's rewrite is what a lost claim would not survive)
+    assert.equal(L.state(host, B), "pending", "B isn't A's file");
+    assert.equal(L.settle(host, B), "pending");
+    assert.equal(L.deliver({ from_host: host, id: B, agent, not_after_ms: S + bEnd, m }), S + 1, "B gets a file of its own");
+    assert.equal(readdirSync(join(s, "inbox", agent)).filter((x) => x.endsWith(".json")).length, 2);
+  });
+}
+
+test("a claim is kept as long as the receiver's own check can admit another message naming its seq: CLAIM_MS covers a message's life and the at_ms skew checkAgentMessage allows", () => {
+  assert.ok(CLAIM_MS > MESSAGE_LIFE_MS + MESSAGE_SKEW_MS, `${CLAIM_MS}`);
 });
 
 test("a confirmed delivery is durable first: while the inbox directory can't be synced, a file already there is not recorded done (the outcome stays unknown, nothing reported delivered); once it syncs, delivered, one copy", async (t) => {

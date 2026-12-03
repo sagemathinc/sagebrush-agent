@@ -6,6 +6,7 @@ enum, a capability's HPKE info); those are tested here directly on the function 
 Run from anywhere: python -I python/tests/test_rules.py -v
 """
 
+import ast
 import copy
 import json
 import sys
@@ -428,6 +429,127 @@ class Malformed(unittest.TestCase):
                 except FleetError:
                     pass
         self.assertGreater(n, 100)
+
+
+# ---- the pairing census (the Python library's; the JavaScript one is in test/fleet-network-topology.test.mjs) ----------
+
+# (the tags references in the package that pair no two agents, each pinned by its file and exact text (stripped): a
+#  change to one, or a new one, is reported until it is reviewed and listed here, or goes through the rule)
+PAIRING_KNOWN = {
+    ("python/sagebrush_fleet/host_message.py", 'tags = g.get("tags") if isinstance(g, dict) else None'),
+    ("python/sagebrush_fleet/verify.py", 'if p is None or a["client"] != p["client"] or a.get("model") != p.get("model") or (a.get("root") and not p.get("root")) or not sub(a["tags"], p["tags"]) or not sub(a["broker"], p["broker"]):'),
+    ("python/sagebrush_fleet/verify.py", 'if h is not None and h["host"] == g["host"] and not any(a["agent"] == h["agent"] and t["tag"] in a["tags"] for a in g["agents"]):'),
+}
+
+
+def _is_tags_value(node):
+    """A grant entry's tags: x["tags"], x.get("tags", ...) or dict.get(x, "tags", ...)."""
+    tag = lambda n: isinstance(n, ast.Constant) and n.value == "tags"  # noqa: E731
+    if isinstance(node, ast.Subscript):
+        return tag(node.slice)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+        if isinstance(node.func.value, ast.Name) and node.func.value.id == "dict":
+            return len(node.args) >= 2 and tag(node.args[1])
+        return len(node.args) >= 1 and tag(node.args[0])
+    return False
+
+
+def pairing_census(sources, known=PAIRING_KNOWN):
+    """By the syntax tree (so no spacing, comment, line break or parenthesis hides one): every reference to a grant
+    entry's tags that is neither iterated (a for or a comprehension's source) nor the comparator of the rule's exact
+    shape, `X in <tags> and pair_allowed(X, ...)` on the same name X, unless listed. Reported as "file:line" at the
+    reference's last line. A tags value under another name is reported where it is taken (its reference isn't
+    iterated)."""
+    out = []
+    for rel, text in sources:
+        tree, lines = ast.parse(text), text.split("\n")
+        ok = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                ok.add(id(node.iter))
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+                for a, b in zip(node.values, node.values[1:]):
+                    if (isinstance(a, ast.Compare) and len(a.ops) == 1 and isinstance(a.ops[0], ast.In) and isinstance(a.left, ast.Name)
+                            and isinstance(b, ast.Call) and isinstance(b.func, ast.Name) and b.func.id == "pair_allowed"
+                            and b.args and isinstance(b.args[0], ast.Name) and b.args[0].id == a.left.id):
+                        ok.add(id(a.comparators[0]))
+        for node in ast.walk(tree):
+            if _is_tags_value(node) and id(node) not in ok and (rel, lines[node.end_lineno - 1].strip()) not in known:
+                out.append(f"{rel}:{node.end_lineno}")
+    return sorted(set(out), key=lambda r: (r.split(":")[0], int(r.split(":")[1])))
+
+
+def pairing_callers(sources):
+    """Every reference to pair_allowed, as "file:what": a call named by its innermost enclosing function, or
+    "reference@<function>" for anything else (an alias). Its def and import lists aren't references (no Name node)."""
+    out = []
+    for rel, text in sources:
+        tree = ast.parse(text)
+
+        def visit(node, fn):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn = node.name
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "pair_allowed":
+                out.append(f"{rel}:{fn}")
+                for child in [*node.args, *node.keywords]:
+                    visit(child, fn)
+                return
+            if isinstance(node, ast.Name) and node.id == "pair_allowed":
+                out.append(f"{rel}:reference@{fn}")
+            for child in ast.iter_child_nodes(node):
+                visit(child, fn)
+
+        visit(tree, "<top>")
+    return sorted(out)
+
+
+class PairingCensus(unittest.TestCase):
+    def test_the_package(self):
+        pkg = ROOT / "python" / "sagebrush_fleet"
+        sources = [(p.relative_to(ROOT).as_posix(), p.read_text(encoding="utf-8")) for p in sorted(pkg.rglob("*.py"))]
+        self.assertEqual(pairing_census(sources), [])
+        self.assertEqual(pairing_callers(sources), ["python/sagebrush_fleet/host_message.py:check_agent_rights"])
+
+    def test_rows(self):
+        def py(src, known=PAIRING_KNOWN):
+            return pairing_census([("python/x.py", src)], known)
+
+        # (a bare intersection is found; the real site, in the rule's shape, passes, on one line or wrapped)
+        self.assertEqual(py('ok = any(t in to["tags"] for t in frm["tags"])'), ["python/x.py:1"])
+        self.assertEqual(py('ok = any(t in to["tags"] and pair_allowed(t, a, b, g) for t in frm["tags"])'), [])
+        self.assertEqual(py('ok = any(\n    t in to["tags"]\n    and pair_allowed(t, a, b, g)\n    for t in frm["tags"])'), [])
+        # (a call anywhere but in the rule's shape clears nothing)
+        self.assertEqual(py('ok = any(t in to["tags"] for t in frm["tags"])  # pair_allowed(t)'), ["python/x.py:1"])
+        self.assertEqual(py('ok = t in to["tags"] and pair_allowed(u, a, b, g)'), ["python/x.py:1"])
+        self.assertEqual(py('ok = t in to["tags"] and pair_allowed(t[1:], a, b, g)'), ["python/x.py:1"])
+        self.assertEqual(py('def f():\n    ok = pair_allowed(t, a, b, g)\n    return any(\n        t in to["tags"] for t in frm["tags"])'), ["python/x.py:4"])
+        # (no spacing, comment, line break, parenthesis or spelling of the lookup hides one)
+        self.assertEqual(py('ok = any(t in\n    to["tags"] for t in frm["tags"])'), ["python/x.py:2"])
+        self.assertEqual(py('ok = t in to[  # c\n  "tags"]'), ["python/x.py:2"])
+        self.assertEqual(py('ok = t in (to["tags"])'), ["python/x.py:1"])
+        self.assertEqual(py('ok = t in to.get("tags", [])'), ["python/x.py:1"])
+        self.assertEqual(py('ok = t in to.get ("tags", [])'), ["python/x.py:1"])
+        self.assertEqual(py('ok = t in to.get(  # c\n  "tags")'), ["python/x.py:2"])
+        self.assertEqual(py('ok = t in dict.get(to, "tags", [])'), ["python/x.py:1"])
+        self.assertEqual(py('ok = t in agents[\n    i\n]["tags"]'), ["python/x.py:3"])
+        self.assertEqual(py('ok = t in entry(g)["tags"]'), ["python/x.py:1"])
+        self.assertEqual(py('ok = to["tags"].__contains__(t)'), ["python/x.py:1"])
+        self.assertEqual(py('ts = to["tags"]\nok = t in ts'), ["python/x.py:1"], "taken under another name: reported where taken")
+        self.assertEqual(py('ok = any(x for x in frm["tags"] if t in to["tags"])'), ["python/x.py:1"], "a test in a for clause's condition")
+        # (iterating is no membership test; text in a string is nothing; a listed line passes only exactly as listed)
+        self.assertEqual(py('for t in frm["tags"]:\n    x = [u for u in g["tags"]]\nfor a, b in g["tags"]:\n    pass'), [])
+        self.assertEqual(py('s = \'t in to["tags"]\''), [])
+        line = 'ok = t in to["tags"]'
+        self.assertEqual(py(line, {("python/x.py", line)}), [])
+        self.assertEqual(py(line + " or x", {("python/x.py", line)}), ["python/x.py:1"])
+        self.assertEqual(pairing_census([("python/y.py", line)], {("python/x.py", line)}), ["python/y.py:1"], "listed for another file")
+        # (the callers: by the tree, so any spacing; and by enclosing function)
+        site = "def check_agent_rights(m, ctx):\n    return any(t in to[\"tags\"] and {} for t in frm[\"tags\"])\n"
+        for call in ["pair_allowed(t, a)", "pair_allowed (t, a)", "pair_allowed(  # c\n        t, a)", "pair_allowed \\\n        (t, a)"]:
+            self.assertEqual(pairing_callers([("python/x.py", site.format(call))]), ["python/x.py:check_agent_rights"], call)
+        self.assertEqual(pairing_callers([("python/x.py", site.format("True") + "def other():\n    return pair_allowed(t, a)\n")]), ["python/x.py:other"], "moved")
+        self.assertEqual(pairing_callers([("python/x.py", "def f():\n    p = pair_allowed\n    return p(t, a)\n")]), ["python/x.py:reference@f"], "an alias")
+        self.assertEqual(pairing_callers([("python/x.py", "from .h import pair_allowed\n__all__ = ['pair_allowed']\ndef pair_allowed(t):\n    pass\n")]), [])
 
 
 if __name__ == "__main__":

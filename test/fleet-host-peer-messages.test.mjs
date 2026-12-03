@@ -386,7 +386,7 @@ test("a resend of an id whose earlier attempt failed after its pending record is
   assert.equal(P.inbox().length, 1);
 });
 
-test("the delivery ledger finishes what a crash left, at most one copy and never none: a file that never landed is written; one that landed or was refused isn't written again; a seq another writer took, an unreadable file there, or a seq marked delivered with no file (another message's acknowledgment proves nothing) costs the next seq; a collision retry already written at its recorded seq isn't written again; expired entries are dropped; half-written temporaries are removed", async () => {
+test("the delivery ledger finishes what a crash left, at most one copy and never none: the start only confirms what landed, and a file that never landed is written by its sender's next attempt; one that landed or was refused isn't written again; a seq another writer took, an unreadable file there, or a seq marked delivered with no file (another message's acknowledgment proves nothing) costs the next seq; a collision retry already written at its recorded seq isn't written again; expired entries are dropped; half-written temporaries are removed", async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "fleet-ledger-"));
   const pdir = join(stateDir, "peer");
   mkdirSync(join(pdir, "tmp"), { recursive: true });
@@ -410,6 +410,11 @@ test("the delivery ledger finishes what a crash left, at most one copy and never
   put(1800, "another writer at 1800"); put(1801, "collision retry");
   writeFileSync(join(pdir, "delivered.jsonl"), [A, B, C, D, E, F, G, H, H2].map((l) => JSON.stringify(l)).join("\n") + "\n{\"torn");
   const L = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: (_a, s) => delivered.has(s) }, now: () => now });
+  // (the start only confirms: B landed, C was refused, H's retry landed; the rest are written by their senders' next
+  //  attempts, through deliver, which comes after the rights)
+  assert.deepEqual([A, B, C, D, F, G, H].map((e) => L.state(host, e.id)), ["pending", "done", "done", "pending", "pending", "pending", "done"]);
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 5, "nothing written by the start (1200, 1600, 1700, 1800, 1801)");
+  for (const e of [A, D, F, G]) L.deliver({ from_host: host, id: e.id, agent, not_after_ms: e.not_after_ms, m: e.m });
   const body = (seq) => JSON.parse(readFileSync(join(inbox, `${seq}.json`), "utf8")).body;
   assert.equal(body(1100), "never landed", "written at its own seq");
   assert.equal(body(1401), "seq acked by another", "not lost: at the next seq");
@@ -561,6 +566,9 @@ test("two messages are two even when identical: distinct ids with the same conte
   fs.appendFileSync(join(pdir, "delivered.jsonl"), P(c, s) + "\n" + P(d, s) + "\n");
   writeFileSync(join(inbox, `${s}.json`), JSON.stringify({ seq: s, ...m("same again") }));
   const L2 = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now });
+  // (the start confirms c, whose file is there; d is written only by its sender's next attempt, through deliver)
+  assert.deepEqual([L2.state(host, c), L2.state(host, d)], ["done", "pending"]);
+  assert.equal(L2.deliver({ from_host: host, id: d, agent, not_after_ms: now + 60_000, m: m("same again") }), s + 1);
   assert.deepEqual([L2.state(host, c), L2.state(host, d)], ["done", "done"]);
   assert.ok(files().includes(`${s}.json`) && files().includes(`${s + 1}.json`), "c at its seq, d at the next");
   assert.equal(files().length, 4);

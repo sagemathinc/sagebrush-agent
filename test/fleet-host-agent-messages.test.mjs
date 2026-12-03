@@ -17,7 +17,7 @@ import { Outbox } from "../lib/fleet/host/outbox.mjs";
 import { sender } from "../lib/fleet/host/sender.mjs";
 import { inboxFingerprint } from "../lib/fleet/host/turn-runner.mjs";
 import { DeliveryLedger, peerMessages } from "../lib/fleet/host/peer-messages.mjs";
-import { TurnMarks } from "../lib/fleet/host/user-turns.mjs";
+import { TurnMarks, ledgerMarks } from "../lib/fleet/host/user-turns.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const SELF = { host: newId(), aud: "https://dev.sagebrush.space", fleet: newId() };
@@ -722,7 +722,7 @@ test("the MCP server answers anything but a JSON-RPC 2.0 request (another versio
   await done;
 });
 
-test("a delivered mark keeps the message's fingerprint: the ledger calls an acknowledged seq with no file its own only when the fingerprint is its message's (not written again, done); another message's, or none, costs the next seq", () => {
+test("a delivered mark keeps the message's fingerprint: the ledger calls an acknowledged seq with no file its own only when the fingerprint is its message's (not written again, done); another message's, or none, costs the next seq when its sender sends again", () => {
   const s = tmpDir("sb-heard-");
   const marks = new TurnMarks(join(s, "turns"));
   const a = newId(), msg = { at: "2026-12-01T00:00:00.000Z", thread: "peer:h:x", body: "hi", from: { kind: "agent", name: "x@h" } };
@@ -743,6 +743,8 @@ test("a delivered mark keeps the message's fingerprint: the ledger calls an ackn
     mkdirSync(join(st, "inbox", agent), { recursive: true });
     writeFileSync(join(pdir, "delivered.jsonl"), `${JSON.stringify({ k: "pending", from_host: host, id, agent, seq: 5000, not_after_ms: now + 60_000, m: msg })}\n`);
     const L = new DeliveryLedger(pdir, { stateDir: st, marks: { isDelivered: (_x, q) => q === 5000, heardAs: (_x, q) => (q === 5000 ? fp : null) }, now: () => now });
+    // (confirmed at the start when the fingerprint is its own; otherwise written by its sender's next attempt)
+    if (files.length) { assert.equal(L.state(host, id), "pending", String(fp)); L.deliver({ from_host: host, id, agent, not_after_ms: now + 60_000, m: msg }); }
     assert.equal(L.state(host, id), "done", String(fp));
     assert.deepEqual(readdirSync(join(st, "inbox", agent)).filter((x) => x.endsWith(".json")), files, String(fp));
   }
@@ -794,4 +796,127 @@ test("a journal append that fails partway while recovering is never swallowed: t
   snd.kick(host);
   await snd.idle();
   assert.equal(outbox.outcome(b.id).status, "delivered");
+});
+
+test("recovery only confirms what is on disk; only deliver writes, after the rights: every combination of (file never landed / landed / landed and acknowledged) x (done appended?) x (recipient's rights now?) x (marks readable?) x (restart before or at the deadline) ends as the table says, with no second copy and no late write", async (t) => {
+  const tag = newId(), a = newId(), b = newId();
+  const rows = [];
+  for (const file of ["none", "landed", "acked"]) for (const done of [false, true]) for (const rights of [true, false]) for (const marksOk of [true, false]) for (const at of ["before", "deadline"]) {
+    if (done && file === "none") continue; // (a done is appended only after its file landed)
+    rows.push({ file, done, rights, marksOk, at });
+  }
+  for (const row of rows) {
+    const { file, done, rights, marksOk, at } = row, name = JSON.stringify(row);
+    const s = tmpDir("sb-table-");
+    const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
+    grant.tags = [{ tag, name: "n" }];
+    let clock = Date.now(), active = true, readable = true;
+    const now = () => clock;
+    const inbox = join(s, "inbox", b), acked = new Map();
+    const unreadable = () => { if (!readable) throw Object.assign(new Error("marks unreadable"), { code: "EACCES" }); };
+    const marks = { isDelivered: (_x, q) => { unreadable(); return acked.has(q); }, heardAs: (_x, q) => { unreadable(); return acked.get(q) ?? null; } };
+    const wakes = [];
+    const build = () => {
+      const outbox = new Outbox(s, { self: SELF.host, now });
+      const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+        active: (x) => x !== b || active, marks, now, keepLocal: (id) => outbox.keeps(id) });
+      const snd = sender({ self: SELF, outbox, now, timers: { set: (fn) => { wakes.push(fn); return wakes.length; }, clear: () => {} }, local: (m) => pm.local(m),
+        localDelivered: (id) => pm.localDelivered(id), resolve: async () => null, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); },
+        chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+      t.after(() => snd.stop());
+      return { outbox, pm, snd };
+    };
+    const files = () => (existsSync(inbox) ? readdirSync(inbox).filter((x) => x.endsWith(".json")) : []);
+    // (delivered once, live; then the state the row names, as a crash would leave it)
+    const h = build();
+    const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: `row ${name}`, life_ms: 60_000 });
+    assert.equal(h.pm.local(m).status, "delivered", name);
+    const ledgerPath = join(s, "peer", "delivered.jsonl");
+    if (!done) writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").split("\n").filter((l) => !(l.includes('"k":"done"') && l.includes(m.id))).join("\n"));
+    const [f] = files();
+    if (file === "acked") acked.set(Number(f.slice(0, -5)), inboxFingerprint(JSON.parse(readFileSync(join(inbox, f), "utf8"))));
+    if (file !== "landed") rmSync(join(inbox, f));
+    const before = files().length;
+    active = rights;
+    readable = marksOk;
+    clock = at === "before" ? m.not_after_ms - 30_000 : m.not_after_ms;
+    // (restarted: the outcome while the marks can't be read, then once they can)
+    const r = build();
+    r.snd.kick(SELF.host);
+    await r.snd.idle();
+    const unknown = !done && file !== "landed" && !marksOk;
+    if (unknown) {
+      assert.equal(r.outbox.outcome(m.id, a)?.status, "pending", `${name}: unknown while the marks can't be read`);
+      assert.equal(files().length, before, `${name}: nothing written meanwhile`);
+      readable = true;
+      wakes.at(-1)?.();
+      await r.snd.idle();
+    }
+    const delivered = done || file !== "none";
+    const want = delivered ? "delivered" : at === "deadline" ? "expired" : rights ? "delivered" : "refused";
+    const out = r.outbox.outcome(m.id, a);
+    assert.equal(out?.status, want, name);
+    if (want === "refused") assert.equal(out.reason, "not_granted", name);
+    assert.equal(files().length, before + (!delivered && at === "before" && rights ? 1 : 0), `${name}: files`);
+  }
+});
+
+test("the ledger's marks are read strictly: a marks file that can't be read, or isn't whole, throws (unknown); a missing one is no marks; a fingerprint counts only for a delivered seq", () => {
+  const s = tmpDir("sb-lmarks-");
+  const dir = join(s, "turns"), a = newId();
+  mkdirSync(dir, { recursive: true });
+  const fail = { ...fs, readFileSync: () => { throw Object.assign(new Error("EACCES"), { code: "EACCES" }); } };
+  assert.throws(() => ledgerMarks(dir, fail).isDelivered(a, 1), (e) => e.code === "EACCES");
+  assert.equal(ledgerMarks(dir).isDelivered(a, 1), false, "no file: no marks");
+  writeFileSync(join(dir, `${a}.json`), "{\"delivered\":[1");
+  assert.throws(() => ledgerMarks(dir).heardAs(a, 1), SyntaxError, "a file that isn't whole");
+  writeFileSync(join(dir, `${a}.json`), JSON.stringify({ delivered: [1], heard: { 1: "f", 2: "g" } }));
+  assert.deepEqual([ledgerMarks(dir).isDelivered(a, 1), ledgerMarks(dir).heardAs(a, 1), ledgerMarks(dir).heardAs(a, 2)], [true, "f", null]);
+  assert.throws(() => ledgerMarks(dir).isDelivered("../x", 1), (e) => e.code === "EINVAL");
+});
+
+test("closeAll ends a reopen waiting behind a close, and nothing opens after it (the drain): no socket is left or rebound", async (t) => {
+  const s = tmpDir("sb-ep-");
+  const ep = agentEndpoints({ stateDir: s, api: () => ({ send: () => ({}), status: () => ({ status: "unknown" }) }) });
+  t.after(() => ep.closeAll());
+  const a = newId(), b = newId();
+  await ep.open(b);
+  const first = ep.open(a).catch(() => {});
+  ep.close(a);
+  const second = ep.open(a).catch(() => {});
+  ep.closeAll();
+  await Promise.all([first, second, ep.open(newId()).catch(() => {})]);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(ep.agents(), []);
+  for (const x of [a, b]) assert.equal(existsSync(socketPath(s, x)), false, "no socket left");
+});
+
+test("live, no restart: a message whose file landed but whose `done` append failed stays delivered when its recipient retires before the sender retries (the disk is asked before the rights)", async (t) => {
+  const s = tmpDir("sb-live-done-");
+  const tag = newId(), a = newId(), b = newId();
+  const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
+  grant.tags = [{ tag, name: "n" }];
+  let active = true, failDone = true;
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "writeSync" ? (fd, buf, ...r) => {
+    if (failDone && String(buf).includes('"k":"done"')) { failDone = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); }
+    return o.writeSync(fd, buf, ...r);
+  } : o[k]) });
+  const outbox = new Outbox(s, { self: SELF.host });
+  const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: (x) => x !== b || active, marks: { isDelivered: () => false }, fsx, keepLocal: (id) => outbox.keeps(id) });
+  const wakes = [];
+  const snd = sender({ self: SELF, outbox, timers: { set: (fn) => { wakes.push(fn); return wakes.length; }, clear: () => {} }, local: (m) => pm.local(m),
+    localDelivered: (id) => pm.localDelivered(id), resolve: async () => null, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); },
+    chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+  t.after(() => snd.stop());
+  const m = outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: "landed, done failed", life_ms: 60_000 });
+  snd.kick(SELF.host);
+  await snd.idle();
+  assert.equal(outbox.outcome(m.id, a)?.status, "pending", "the first attempt failed at its done");
+  assert.equal(readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json")).length, 1, "its file landed");
+  active = false;
+  wakes.at(-1)();
+  await snd.idle();
+  assert.equal(outbox.outcome(m.id, a)?.status, "delivered");
+  assert.equal(readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json")).length, 1, "one copy");
 });

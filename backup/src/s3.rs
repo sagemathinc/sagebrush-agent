@@ -354,7 +354,7 @@ impl ReadBackend for S3Backend {
 impl WriteBackend for S3Backend {
     /// Nothing to create: S3 has no directories, and every listing here is by prefix (a repository needs no marker
     /// objects, and one made before this, with them, reads the same: list_with_size skips anything but a file). init is
-    /// then the config and a key, a few round trips, not 262 sequential marker PUTs (about a minute to a far region).
+    /// then the config and a key, a few round trips, not 260 sequential marker PUTs before them (about a minute to a far region).
     fn create(&self) -> RusticResult<()> {
         Ok(())
     }

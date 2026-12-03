@@ -949,6 +949,61 @@ fn an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr
     }
 }
 
+/// A loopback stand-in for a new, empty S3 bucket that records each request's method and path: HEAD and GET answer 404
+/// (nothing there yet), a list answers an empty result, and a PUT is read to its end and answered 200.
+fn put_recording_endpoint() -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rec = seen.clone();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let rec = rec.clone();
+            thread::spawn(move || {
+                let mut s = s;
+                let (mut got, mut buf) = (Vec::new(), [0u8; 8192]);
+                let head_end = loop {
+                    if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
+                    match s.read(&mut buf) { Ok(0) | Err(_) => return, Ok(n) => got.extend_from_slice(&buf[..n]) }
+                };
+                let head = String::from_utf8_lossy(&got[..head_end]).to_string();
+                let mut line = head.lines().next().unwrap_or("").split(' ');
+                let (method, target) = (line.next().unwrap_or("").to_string(), line.next().unwrap_or("").to_string());
+                let len: usize = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())).unwrap_or(0);
+                while got.len() < head_end + len {
+                    match s.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => got.extend_from_slice(&buf[..n]) }
+                }
+                let path = target.split('?').next().unwrap_or("").to_string();
+                rec.lock().unwrap().push((method.clone(), path));
+                let _ = match method.as_str() {
+                    "PUT" => write!(s, "HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "GET" if target.contains("list-type=2") => {
+                        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>";
+                        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    _ => write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                };
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// init's writes, every one as sent: exactly the config and one key, and no directory marker of any kind (a marker is a
+/// PUT too, so restoring any one of them, keys/ included, makes a third). The listing-based row below can't see a marker
+/// whose directory exists anyway.
+#[test]
+fn init_puts_exactly_the_config_and_one_key() {
+    let (port, seen) = put_recording_endpoint();
+    let h = host_at(port, "init-puts", r#"{"access_key_id":"k","secret_access_key":"s"}"#);
+    let v = run(&h, json!({ "op": "init" }));
+    let puts: Vec<String> = seen.lock().unwrap().iter().filter(|(m, _)| m == "PUT").map(|(_, p)| p.clone()).collect();
+    assert_eq!(puts.len(), 2, "init sent exactly two PUTs: {puts:?} (result {v})");
+    assert!(puts.iter().any(|p| p.ends_with("/t/config")), "the config: {puts:?}");
+    assert!(puts.iter().any(|p| p.rsplit_once("/t/keys/").is_some_and(|(_, id)| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))), "one key: {puts:?}");
+    assert!(puts.iter().all(|p| !p.ends_with('/')), "no directory marker: {puts:?}");
+}
+
 /// The names directly under a repository prefix, as the filer lists them (files and directories alike).
 fn prefix_names(w: &Weed, path: &str) -> Vec<String> {
     let v: Value = serde_json::from_str(&http_body(w.filer, &format!("/buckets/qual/{path}?limit=1000"))).unwrap_or(Value::Null);

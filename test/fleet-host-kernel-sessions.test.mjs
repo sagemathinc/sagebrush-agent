@@ -22,7 +22,7 @@ function fakeStream() {
   const s = {
     // (closed resolves {reason}, as the channel's does; its subscriptions are counted)
     id: 7, sent: [], closes: [], closedThens: 0, closed: { then: (f, r) => { s.closedThens++; return closedP.then(f, r); } },
-    push(m) { const b = typeof m === "string" ? enc.encode(m) : enc.encode(JSON.stringify(m)); if (waiters.length) waiters.shift()({ value: b, done: false }); else q.push(b); },
+    push(m) { if (done) return; const b = typeof m === "string" ? enc.encode(m) : enc.encode(JSON.stringify(m)); if (waiters.length) waiters.shift()({ value: b, done: false }); else q.push(b); },
     // (end(): the page cancels, its unread messages dropped; endDone(): the page's "done", its unread messages still read)
     end(reason = "cancel") { if (reason !== "done") q.length = 0; done = true; closedRes({ reason }); while (waiters.length) waiters.shift()({ value: undefined, done: true }); },
     endDone() { s.end("done"); },
@@ -30,7 +30,8 @@ function fakeStream() {
     gate: null, opening: null, unread: () => q.length,
     hold() { s.gate = new Promise((r) => (s.opening = r)); },
     release() { s.gate = null; s.opening?.(); },
-    async send(bytes) { const v = JSON.parse(dec.decode(bytes)); while (s.gate) await s.gate; s.sent.push(v); },
+    // (as the channel's: a send after the stream ended is refused)
+    async send(bytes) { if (done) throw new Error("the stream has ended"); const v = JSON.parse(dec.decode(bytes)); while (s.gate) await s.gate; if (done) throw new Error("the stream has ended"); s.sent.push(v); },
     close(reason, detail) { s.closes.push(detail === undefined ? [reason] : [reason, detail]); s.end(reason); },
     [Symbol.asyncIterator]() {
       return { next: () => q.length ? Promise.resolve({ value: q.shift(), done: false }) : done ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => waiters.push(r)) };
@@ -439,6 +440,68 @@ test("an old child that exits after its key was reopened never touches the new s
   b.s.push({ echo: "still" });
   await until(() => b.s.sent.some((m) => m.echoed), "b served");
   assert.equal(b.s.closes.length, 0);
+  t.sessions.stop();
+});
+
+test("the sharing page's done close revokes at once, while its kept messages are still written; nothing the agent sends after reaches the child (fleet2 6d2f0275)", async () => {
+  const t = setup();
+  const a = openPerson(t), b = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened) && b.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const ag = fakeStream();
+  const agRan = t.sessions.attachAgent({ key: KEY, agent: "a1", stream: ag });
+  await until(() => ag.sent.some((m) => m.opened), "the agent attached");
+  b.s.push({ sip: 1 });
+  await until(() => b.s.sent.some((m) => m.sip), "the child reads in bursts");
+  const pad = "x".repeat(64 * 1024);
+  for (let i = 0; i < 10; i++) a.s.push({ echo: pad, i });
+  await until(() => t.sessions._sessions.get(KEY).full, "fd 3 full");
+  for (const k of ["k1", "k2", "k3"]) a.s.push({ echo: k });
+  a.s.endDone();
+  await until(() => ag.closes.length === 1, "the agent closed", 500);
+  assert.deepEqual(ag.closes, [["error", "revoked: the sharing page closed"]]);
+  assert.deepEqual(t.sessions.list("a1"), []);
+  for (let i = 0; i < 3; i++) ag.push({ echo: `agent${i}` }); // (after its close: never read)
+  await within(agRan, "the agent's end");
+  await within(a.ran, "a's kept messages written, then its end", 20000);
+  const seen = await seenBy(b.s);
+  const echoes = seen.filter((x) => typeof x.m?.echo === "string" && /^(k|agent)/.test(x.m.echo)).map((x) => x.m.echo);
+  assert.deepEqual(echoes, ["k1", "k2", "k3"]);
+  t.sessions.stop();
+});
+
+test("the sharing page's done close revokes in the same turn, even with fd 3 not read at all", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const ag = fakeStream();
+  const agRan = t.sessions.attachAgent({ key: KEY, agent: "a1", stream: ag });
+  await until(() => ag.sent.some((m) => m.opened), "the agent attached");
+  a.s.push({ deaf: 1 });
+  await until(() => a.s.sent.some((m) => m.deaf), "the child stopped reading");
+  const pad = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 4; i++) a.s.push({ echo: pad, i });
+  await until(() => t.sessions._sessions.get(KEY).full, "fd 3 full");
+  a.s.endDone();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(ag.closes, [["error", "revoked: the sharing page closed"]]);
+  assert.deepEqual(t.sessions.list("a1"), []);
+  await within(agRan, "the agent's end");
+  t.sessions.stop();
+  await within(a.ran, "a's end");
+});
+
+test("an exited session that ended frees its place: eight more keys open after it (the exiting set cleaned)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.push({ late_die: 300 });
+  await within(a.ran, "a's end after the exit window");
+  const keys = Array.from({ length: 8 }, (_, i) => String.fromCharCode(98 + i).repeat(52));
+  const opened = keys.map((k) => openPerson(t, { session: k }));
+  await until(() => opened.every((x) => x.s.sent.some((m) => m.opened) || x.s.closes.length), "all answered");
+  assert.deepEqual(opened.filter((x) => x.s.closes.length).map((x) => x.s.closes[0]), []);
   t.sessions.stop();
 });
 

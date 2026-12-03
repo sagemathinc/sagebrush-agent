@@ -1830,3 +1830,108 @@ fn progress_lines() {
     assert!(tail <= 1.5, "the process exits within a tick of its last line: {tail} s after it");
     let _ = fs::remove_dir_all(&src);
 }
+
+/// A logging forwarder in front of weed's S3 port: each request's method and path recorded (with its query), then its
+/// bytes passed through both ways. Each request is rewritten to `Connection: close` (that header is never signed), so
+/// every connection carries exactly one request and every request is logged.
+fn logging_forwarder(upstream: u16) -> (u16, Arc<Mutex<Vec<String>>>) {
+    use std::net::Shutdown;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let lg = log.clone();
+    thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let lg = lg.clone();
+            thread::spawn(move || {
+                let mut c = c;
+                let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+                while !head.ends_with(b"\r\n\r\n") {
+                    if c.read(&mut b).unwrap_or(0) == 0 || head.len() > 65536 {
+                        return;
+                    }
+                    head.push(b[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let mut lines = text.split("\r\n");
+                let first = lines.next().unwrap_or("").to_string();
+                let mut parts = first.split(' ');
+                lg.lock().unwrap().push(format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or("")));
+                let mut out = format!("{first}\r\n");
+                for h in lines.filter(|h| !h.is_empty() && !h.to_ascii_lowercase().starts_with("connection:")) {
+                    out.push_str(h);
+                    out.push_str("\r\n");
+                }
+                out.push_str("Connection: close\r\n\r\n");
+                let Ok(mut up) = TcpStream::connect(("127.0.0.1", upstream)) else { return };
+                if up.write_all(out.as_bytes()).is_err() {
+                    return;
+                }
+                let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+                let body = thread::spawn(move || {
+                    let _ = std::io::copy(&mut c2, &mut up2);
+                    let _ = up2.shutdown(Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut up, &mut c);
+                let _ = c.shutdown(Shutdown::Both);
+                let _ = body.join();
+            });
+        }
+    });
+    (port, log)
+}
+
+/// The host's stop-and-save and start-restore, as the store sees them (plans/host-stop-save-protocol.md (4)): a first
+/// save, an unchanged save, an incremental save and a restore send no DELETE and touch no key outside the repository's
+/// config, keys/, data/, index/ and snapshots/ under its prefix; an unchanged home still gets a new snapshot (a stop
+/// always answers saved{snapshot}).
+#[test]
+fn stop_saves_and_a_restore_never_delete() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let (port, log) = logging_forwarder(w.s3);
+    let h = host(&w, "nodelete");
+    let dest = json!({
+        "type": "s3", "endpoint": format!("http://127.0.0.1:{port}"), "bucket": "qual",
+        "prefix": "nodelete", "region": "us-east-1", "credential": { "secret": "dest-1" }
+    });
+    fs::remove_file(h.state.join("dest.json")).unwrap();
+    write_private(&h.state.join("dest.json"), &dest.to_string());
+    let i = run(&h, json!({ "op": "init" }));
+    assert_eq!(i["ok"], true, "{i}; the forwarder saw {:?}", log.lock().unwrap());
+    let home = tmpdir("nodelete-home");
+    fs::write(home.join("notes.txt"), b"first").unwrap();
+    fs::create_dir(home.join("work")).unwrap();
+    fs::write(home.join("work").join("a.py"), vec![7u8; 300_000]).unwrap();
+    let save = || {
+        let b = run(&h, json!({ "op": "backup", "sources": [home], "host": "sagebrush-host", "uploads": 16 }));
+        assert_eq!(b["ok"], true, "{b}");
+        snapshot_id(&b)
+    };
+    let first = save();
+    let unchanged = save();
+    assert_ne!(first, unchanged, "an unchanged home still gets its own snapshot");
+    fs::write(home.join("notes.txt"), b"second").unwrap();
+    let last = save();
+    let (dst, dig) = staged("nodelete-dst");
+    let r = run(&h, json!({ "op": "restore", "snapshot": last, "dest": dst, "digests": dig }));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(fs::read(walk_find(&dst, "notes.txt").expect("restored")).unwrap(), b"second");
+
+    let log = log.lock().unwrap().clone();
+    assert!(log.len() > 10, "the forwarder saw the traffic: {log:?}");
+    let deletes: Vec<_> = log.iter().filter(|l| l.starts_with("DELETE ")).collect();
+    assert!(deletes.is_empty(), "no DELETE: {deletes:?}");
+    for l in &log {
+        let path = l.split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("");
+        // (a list is the bucket itself, `/qual?list-type=2&prefix=...`: its prefix is checked as a key would be)
+        let key = if path == "/qual" {
+            l.split("prefix=").nth(1).unwrap_or("").split('&').next().unwrap_or("").replace("%2F", "/")
+        } else {
+            path.strip_prefix("/qual/").unwrap_or_else(|| panic!("outside the bucket: {l}")).to_string()
+        };
+        let rest = if key.is_empty() { continue } else { key.strip_prefix("nodelete/").unwrap_or_else(|| panic!("outside the prefix: {l}")) };
+        assert!(rest == "config" || ["keys/", "data/", "index/", "snapshots/"].iter().any(|d| rest.starts_with(d)) || rest.is_empty(),
+            "a key outside the repository's own: {l}");
+    }
+}

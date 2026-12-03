@@ -59,7 +59,7 @@ async function fleetOf() {
  * B listens, runs peerMessages; A dials B. Returns helpers: send(frame) from A, the receipts A got, B's inbox.
  * opts: { bAgents, aAgents (grants' entries), active (B's active agents), skipGrant }.
  */
-async function pair(t, { aGen = 1 } = {}) {
+async function pair(t, { aGen = 1, fsx } = {}) {
   const F = await fleetOf();
   const A = await F.mkHost(), B = await F.mkHost();
   const tag = newId(), aAgent = newId(), bAgent = newId(), bOther = newId(), bQuiet = newId();
@@ -83,7 +83,7 @@ async function pair(t, { aGen = 1 } = {}) {
     if (revoked.has(c.hash) || revokedIn.get(ch)?.has(c.hash)) throw new FleetError("host_revoked", "revoked");
   };
   const PM = peerMessages({ self: { host: B.host, aud: AUD, fleet: F.fleet }, stateDir, chain: () => chainState, peerLive, ownGrant: () => ({ gen: gB.body.gen, body: gB.body }),
-    ownGrantBytes: () => gB.bytes, active: (a) => active.has(a), marks: { isDelivered: () => false }, syncChain: () => syncs.push(1), audit: (l) => audits.push(l) });
+    ownGrantBytes: () => gB.bytes, active: (a) => active.has(a), marks: { isDelivered: () => false }, syncChain: () => syncs.push(1), audit: (l) => audits.push(l), fsx });
   const ldir = mkdtempSync(join(tmpdir(), "fleet-peermsg-l-"));
   const lock = await lockDir(ldir);
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self: { host: B.host, aud: AUD, fleet: F.fleet }, encKey: B.encKey, cert: B.cert, chain: () => F.chain,
@@ -258,6 +258,35 @@ test("checkAgentMessage's refusals reach the sender as final receipts: no messag
   assert.equal(P.inbox().length, 0, "nothing delivered by any of these");
 });
 
+test("a peer's message whose file landed but whose `done` append failed stays delivered on the resend after its recipient retired: the disk is asked before the rights, and nothing is written again", async (t) => {
+  let failDone = true;
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "writeSync" ? (fd, buf, ...r) => {
+    if (failDone && String(buf).includes('"k":"done"')) { failDone = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); }
+    return o.writeSync(fd, buf, ...r);
+  } : o[k]) });
+  const P = await pair(t, { fsx });
+  await P.sendGrant();
+  const m = P.msg({ grant_digest: P.digestOf() });
+  const first = await P.sendMsg(m);
+  assert.deepEqual([first.status, first.reason], ["retry", "outcome_unknown"], "the done append failed: unknown to the sender");
+  assert.equal(P.inbox().length, 1, "its file landed");
+  P.active.delete(P.bAgent);
+  const again = await P.sendMsg(m);
+  assert.equal(again.status, "delivered");
+  assert.equal(P.inbox().length, 1, "one copy");
+});
+
+test("a peer's retry of a delivered id with other text is refused bad_form, never answered delivered; the original resend still is, and the inbox holds the original only", async (t) => {
+  const P = await pair(t);
+  await P.sendGrant();
+  const m = P.msg({ grant_digest: P.digestOf() });
+  assert.equal((await P.sendMsg(m)).status, "delivered");
+  const changed = await P.sendMsg({ ...m, text: "other text, same id" });
+  assert.deepEqual([changed.status, changed.reason], ["refused", "bad_form"]);
+  assert.equal((await P.sendMsg(m)).status, "delivered", "the message itself");
+  assert.deepEqual(P.inbox().map((x) => x.body), [m.text]);
+});
+
 test("transient outcomes are retries: past MESSAGE_RATE_PER_MIN from one sending agent -> retry rate with retry_after_ms; a chain ahead of this host's -> retry chain_first, and a chain sync is asked for", async (t) => {
   const P = await pair(t);
   await P.sendGrant();
@@ -386,7 +415,7 @@ test("a resend of an id whose earlier attempt failed after its pending record is
   assert.equal(P.inbox().length, 1);
 });
 
-test("the delivery ledger finishes what a crash left, at most one copy and never none: a file that never landed is written; one that landed or was refused isn't written again; a seq another writer took, an unreadable file there, or a seq marked delivered with no file (another message's acknowledgment proves nothing) costs the next seq; a collision retry already written at its recorded seq isn't written again; expired entries are dropped; half-written temporaries are removed", async () => {
+test("the delivery ledger finishes what a crash left, at most one copy and never none: the start only confirms what landed, and a file that never landed is written by its sender's next attempt; one that landed or was refused isn't written again; a seq another writer took, an unreadable file there, or a seq marked delivered with no file (another message's acknowledgment proves nothing) costs the next seq; a collision retry already written at its recorded seq isn't written again; expired entries are dropped; half-written temporaries are removed", async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "fleet-ledger-"));
   const pdir = join(stateDir, "peer");
   mkdirSync(join(pdir, "tmp"), { recursive: true });
@@ -410,6 +439,11 @@ test("the delivery ledger finishes what a crash left, at most one copy and never
   put(1800, "another writer at 1800"); put(1801, "collision retry");
   writeFileSync(join(pdir, "delivered.jsonl"), [A, B, C, D, E, F, G, H, H2].map((l) => JSON.stringify(l)).join("\n") + "\n{\"torn");
   const L = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: (_a, s) => delivered.has(s) }, now: () => now });
+  // (the start only confirms: B landed, C was refused, H's retry landed; the rest are written by their senders' next
+  //  attempts, through deliver, which comes after the rights)
+  assert.deepEqual([A, B, C, D, F, G, H].map((e) => L.state(host, e.id)), ["pending", "done", "done", "pending", "pending", "pending", "done"]);
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 5, "nothing written by the start (1200, 1600, 1700, 1800, 1801)");
+  for (const e of [A, D, F, G]) L.deliver({ from_host: host, id: e.id, agent, not_after_ms: e.not_after_ms, m: e.m });
   const body = (seq) => JSON.parse(readFileSync(join(inbox, `${seq}.json`), "utf8")).body;
   assert.equal(body(1100), "never landed", "written at its own seq");
   assert.equal(body(1401), "seq acked by another", "not lost: at the next seq");
@@ -561,6 +595,9 @@ test("two messages are two even when identical: distinct ids with the same conte
   fs.appendFileSync(join(pdir, "delivered.jsonl"), P(c, s) + "\n" + P(d, s) + "\n");
   writeFileSync(join(inbox, `${s}.json`), JSON.stringify({ seq: s, ...m("same again") }));
   const L2 = new DeliveryLedger(pdir, { stateDir, marks: { isDelivered: () => false }, now: () => now });
+  // (the start confirms c, whose file is there; d is written only by its sender's next attempt, through deliver)
+  assert.deepEqual([L2.state(host, c), L2.state(host, d)], ["done", "pending"]);
+  assert.equal(L2.deliver({ from_host: host, id: d, agent, not_after_ms: now + 60_000, m: m("same again") }), s + 1);
   assert.deepEqual([L2.state(host, c), L2.state(host, d)], ["done", "done"]);
   assert.ok(files().includes(`${s}.json`) && files().includes(`${s + 1}.json`), "c at its seq, d at the next");
   assert.equal(files().length, 4);
@@ -611,6 +648,27 @@ test("a journal append that fails after part of its record reached the file leav
   assert.equal(L2.deliver({ from_host: host, id, agent, not_after_ms: now + 600_000, m: m("once") }), seq);
   assert.deepEqual(files(), [`${seq}.json`]);
   rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("in user mode (startHostListener): an agent's sends are answered only once the start has succeeded; a start that fails (an invalid listen address, or the single-writer lock held) leaves them unavailable", async (t) => {
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const F = await fleetOf();
+  const me = await F.mkHost();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-peermsg-um-sends-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store: { grants: { currentBytes: () => null, highwater: { gen: 0 } } },
+    sync: { snapshot: () => F.chain, sync: async () => ({ status: "current" }) } };
+  const start = (hub, listen) => startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, uid: process.getuid(), out: () => {}, listenOverride: listen, ephemeral: true });
+  const bad = makeHub();
+  await assert.rejects(start(bad, ["not an address"]));
+  assert.equal(bad.agentSend ?? null, null, "an invalid listen address: no sends");
+  const hub = makeHub();
+  const L = await start(hub, ["127.0.0.1:0"]);
+  t.after(() => L.close());
+  assert.equal(typeof hub.agentSend?.send, "function", "a start that succeeded answers sends");
+  const second = makeHub();
+  await assert.rejects(start(second, ["127.0.0.1:0"]));
+  assert.equal(second.agentSend ?? null, null, "the lock held by another start: no sends");
 });
 
 test("in user mode (startHostListener): a startup failure while building the message handler holds nothing, so a second start in the same process succeeds; and the ledger sees turn acknowledgments written after it was built", async (t) => {

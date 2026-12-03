@@ -13,7 +13,7 @@ import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore, prologueBytes } from "../lib/fleet/channel/accept.mjs";
 import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { openBrowserSession } from "../lib/fleet/core/verify.mjs";
-import { BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
+import { BOUNDS, BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const ORIGIN = CHANNEL_ORIGINS[AUD];
@@ -174,21 +174,86 @@ test("a peer host of the same fleet: admitted by its certificate (no Origin); on
   assert.equal(s.sessions.length, n0, "no session from any refusal");
 });
 
-test("the pre-auth bounds: past `pending` handshakes in flight the next open is refused; a handshake without message 1 within handshakeMs is closed (1008); a text message 1 is refused", async (t) => {
+test("the pre-auth bounds: past `pending` handshakes in flight, the oldest that hasn't sent message 1 is closed (1008) to make room; a handshake without message 1 within handshakeMs is closed (1008); a text message 1 is refused", async (t) => {
   const s = await setup(t, { bounds: { pending: 2, handshakeMs: 300 } });
   const sess = s.session();
   const path = `${BROWSER_PATH}?${query(s, sess)}`;
   const a = await open(s.port, path, { origin: ORIGIN });
+  const ea = next(a.ws);
   const b = await open(s.port, path, { origin: ORIGIN });
   assert.deepEqual([a.status, b.status], [101, 101]);
-  const [ea, eb] = [next(a.ws), next(b.ws)]; // (both listened for now: they time out together)
-  assert.equal((await open(s.port, path, { origin: ORIGIN })).status, 404, "the third, past the bound");
-  assert.deepEqual(await ea, { closed: 1008 }, "the handshake deadline");
-  await eb;
+  const eb = next(b.ws);
   const c = await open(s.port, path, { origin: ORIGIN });
-  assert.equal(c.status, 101, "room again once they're gone");
+  assert.equal(c.status, 101, "the third, past the bound, is let in");
+  assert.deepEqual(await ea, { closed: 1008 }, "the oldest idle one was evicted for it");
+  assert.deepEqual(await eb, { closed: 1008 }, "the handshake deadline");
   c.ws.send("text");
   assert.deepEqual(await next(c.ws), { closed: 1008 });
+  assert.ok(s.events.some((e) => e.why === "evicted"), "the eviction is logged");
+});
+
+test("SEC P1 (pre-auth): the default deadline for message 1 is a few seconds (4 s), not 10", () => {
+  assert.equal(BOUNDS.handshakeMs, 4_000);
+});
+
+test("SEC P1 (pre-auth): with every place held by connections that have sent message 1 (in verification), the next open is refused, not evicted", async (t) => {
+  let hold;
+  const held = new Promise((r) => (hold = r));
+  const s = await setup(t, { bounds: { pending: 2, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: () => held.then(() => true) } }) });
+  const path = `${BROWSER_PATH}?${query(s, s.session())}`;
+  const a = await open(s.port, path, { origin: ORIGIN }), b = await open(s.port, path, { origin: ORIGIN });
+  a.ws.send(new Uint8Array(8)); b.ws.send(new Uint8Array(8)); // (message 1 sent: both now in verification)
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal((await open(s.port, path, { origin: ORIGIN })).status, 404, "none idle: refused");
+  hold();
+});
+
+test("SEC P1 (pre-auth): a flood of idle connections never starves an honest handshake: a retry completes in under 15 s while the flood goes on", async (t) => {
+  const s = await setup(t, { bounds: { pending: 4, handshakeMs: 2000 } });
+  const sess = s.session();
+  const path = `${BROWSER_PATH}?${query(s, sess)}`;
+  let flooding = true, opened = 0;
+  const sockets = [];
+  const flood = (async () => {
+    while (flooding) {
+      const o = await open(s.port, path, { origin: ORIGIN });
+      if (o.ws) { sockets.push(o.ws); opened++; }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  })();
+  await new Promise((r) => setTimeout(r, 300)); // (the bound is full of idle sockets by now)
+  const t0 = Date.now();
+  let got = null;
+  while (!got && Date.now() - t0 < 15_000) {
+    const r = await browserOpen(s, sess);
+    if (r.ws) got = r; else await new Promise((res) => setTimeout(res, 50 + Math.random() * 100));
+  }
+  flooding = false;
+  await flood;
+  for (const w of sockets) w.terminate();
+  assert.ok(got, `the honest handshake completed under the flood (${opened} idle sockets opened)`);
+  assert.ok(Date.now() - t0 < 15_000);
+  assert.ok(opened > 20, "the flood really ran");
+  got.ws.close();
+});
+
+test("SEC P1 (pre-auth): one address's bound evicts that address's own oldest idle connection, never another address's", async (t) => {
+  const s = await setup(t, { bounds: { pending: 32, pendingPerSource: 2, handshakeMs: 2000 } });
+  const path = `${BROWSER_PATH}?${query(s, s.session())}`;
+  const from = (addr) => new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${s.port}${path}`, { headers: { origin: ORIGIN }, perMessageDeflate: false, localAddress: addr });
+    ws.once("open", () => resolve(ws)); ws.once("error", () => resolve(null)); ws.once("unexpected-response", () => resolve(null));
+  });
+  const other = await from("127.0.0.3");
+  const x1 = await from("127.0.0.2"), x2 = await from("127.0.0.2");
+  assert.ok(other && x1 && x2, "three idle connections from two addresses");
+  const [e1, eo] = [next(x1), next(other)];
+  const x3 = await from("127.0.0.2");
+  assert.ok(x3, "the third from 127.0.0.2 is let in");
+  assert.deepEqual(await e1, { closed: 1008 }, "its own oldest was evicted");
+  const otherStill = await Promise.race([eo.then(() => false), new Promise((r) => setTimeout(() => r(true), 300))]);
+  assert.ok(otherStill, "the other address's connection was left alone");
+  for (const w of [other, x2, x3]) w.terminate();
 });
 
 test("listen: address:port literals only (IPv4, bracketed IPv6), at most 8; the default is loopback 7780; the open's query parser", () => {

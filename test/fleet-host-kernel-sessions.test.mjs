@@ -2,7 +2,11 @@
 // (lib/fleet/host/kernel-sessions.mjs) against a stand-in `--gateway-fd 3 --pages` child (test/helpers/
 // fake-gateway-pages.mjs) under the real shell leader. Every signal goes through a killGroup that only passes the group
 // of a leader this test spawned (the shared uid: never a sweep, never another process).
-import test from "node:test";
+import nodeTest from "node:test";
+// (POSIX only: process groups and a pseudo-terminal; on Windows every row is skipped)
+const test = process.platform === "win32"
+  ? (name, ...rest) => nodeTest(name, { skip: "POSIX process groups" }, () => {})
+  : nodeTest;
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";

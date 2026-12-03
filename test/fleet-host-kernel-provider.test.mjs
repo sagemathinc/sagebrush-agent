@@ -505,6 +505,18 @@ test("a close detail is at most 120 bytes of UTF-8, cut on a code point and well
   assert.deepEqual((await viaStreams({ raw_line, then_exit: 1 })).got.at(-1), { exit: { code: 4000, reason: want } });
 });
 
+test("a close record whose code isn't an integer: the exit message's code is 255 (Codex, 8ca4c870)", async () => {
+  for (const raw_line of ['{"close":1013.5,"reason":"slow"}', '{"close":1e309,"reason":"slow"}', '{"close":-0.5}']) {
+    const { p } = setup();
+    const s = fakeStream();
+    const ran = p.run(s, {});
+    s.push(JSON.stringify({ raw_line, then_exit: 1 }));
+    await ran;
+    assert.deepEqual(s.closes, [["done"]], raw_line);
+    assert.deepEqual(s.sent.at(-1), { exit: { code: 255, reason: raw_line.includes("slow") ? "slow" : "" } }, raw_line);
+  }
+});
+
 async function tempBin(name, body) {
   const { writeFileSync, chmodSync } = await import("node:fs");
   const dir = tmpDir("sb-kp-bin-");

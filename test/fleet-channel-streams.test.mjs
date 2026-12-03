@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeSt, encodeBody, fragment, reader, ST_OPS } from "../lib/fleet/channel/frames.mjs";
-import { CAPS, CHUNK, INBOX, INITIAL, KEEP_MS, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
+import { CAPS, CHUNK, INBOX, INBOX_BYTES, INITIAL, KEEP_MS, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
 import { handshake, manualClock, settle, sink, code } from "./fleet-channel-harness.mjs";
 
 const OPEN = { accept: () => true };
@@ -203,8 +203,8 @@ test("a protocol error ends the session: data beyond credit, a reused stream id"
 });
 
 /** A server session against a raw client: the test writes the client's frames itself. */
-function rawClient(clock = manualClock()) {
-  const server = streams({ role: "server", clock });
+function rawClient(clock = manualClock(), opts = {}) {
+  const server = streams({ role: "server", clock, ...opts });
   server.handle("chat", async () => {}, OPEN);
   const c = handshake();
   const out = [];
@@ -271,15 +271,74 @@ test("a close crossing the peer's data in flight is not an error: the late frame
 
 // ---- bounds (SEC and owner reviews)
 
-test("empty chunks: a non-last empty chunk ends the session; empty messages pay credit and fill at most INBOX", async () => {
+test("empty chunks: a non-last empty chunk ends the session; an empty message pays one credit byte, so empties are bounded by credit (#286)", async () => {
   const r = rawClient();
   r.send({ op: "open", stream: 1, type: "chat", meta: {} });
   r.send({ op: "data", stream: 1, bytes: new Uint8Array([0]) });
   assert.deepEqual(await r.server.closed, { reason: "bad_form", resumable: false });
+  // (past the old INBOX of 256: still within credit, so held, the session open)
   const r2 = rawClient();
   r2.send({ op: "open", stream: 1, type: "chat", meta: {} });
   for (let i = 0; i < INBOX + 1; i++) r2.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
-  assert.deepEqual(await r2.server.closed, { reason: "limit", resumable: false });
+  await settle();
+  assert.equal(r2.server.state, "open");
+  // (a raw client with a small credit: empties beyond it end the session "credits", never an unbounded queue)
+  const r3 = rawClient(manualClock(), { initial: 64 });
+  r3.send({ op: "open", stream: 1, type: "chat", meta: {} });
+  for (let i = 0; i < 64; i++) r3.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
+  await settle();
+  assert.equal(r3.server.state, "open");
+  r3.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
+  assert.deepEqual(await r3.server.closed, { reason: "credits", resumable: false });
+});
+
+test("INITIAL one-byte messages to a receiver that doesn't read: the session stays open, and the inbox holds them packed in under 1.5 MB (#286)", async () => {
+  const r = rawClient();
+  r.send({ op: "open", stream: 1, type: "chat", meta: {} });
+  const one = new Uint8Array([1, 7]); // (flags FIN, one byte: costs two credit bytes)
+  const n = INITIAL / 2;
+  for (let i = 0; i < n; i++) r.send({ op: "data", stream: 1, bytes: one });
+  await settle();
+  assert.equal(r.server.state, "open");
+  assert.ok(r.server.inboxBytes > 0 && r.server.inboxBytes < 1.5 * 1024 * 1024, `inbox ${r.server.inboxBytes} bytes for ${n} messages`);
+  // (and the empties' worst case, one credit byte each: INITIAL of them)
+  const r2 = rawClient();
+  r2.send({ op: "open", stream: 1, type: "chat", meta: {} });
+  for (let i = 0; i < INITIAL; i++) r2.send({ op: "data", stream: 1, bytes: new Uint8Array([1]) });
+  await settle();
+  assert.equal(r2.server.state, "open");
+  assert.ok(r2.server.inboxBytes < 1.5 * 1024 * 1024, `inbox ${r2.server.inboxBytes} bytes for ${INITIAL} empty messages`);
+});
+
+test("the session's cap on all its untaken messages (INBOX_BYTES, here a small one): past it the session ends limit (#286)", async () => {
+  assert.equal(INBOX_BYTES, STREAMS * (4 * 1024 * 1024 + 5 * INITIAL));
+  const r = rawClient(manualClock(), { inboxBytes: 256 * 1024 });
+  for (let s = 1; s <= 4; s++) r.send({ op: "open", stream: s, type: "chat", meta: {} });
+  const big = new Uint8Array(32 * 1024 + 1); big[0] = 1; // (FIN, 32 KiB)
+  for (let k = 0; k < 7; k++) for (let s = 1; s <= 4; s++) r.send({ op: "data", stream: s, bytes: big });
+  await settle();
+  assert.equal(r.server.state, "closed", `the session is ${r.server.state} with ${r.server.inboxBytes} bytes untaken`);
+  assert.deepEqual(await r.server.closed, { reason: "limit", resumable: false });
+});
+
+test("an active reader and many tiny messages: never stalls, every message arrives in order (#286)", async () => {
+  const w = pair();
+  const got = [];
+  w.server.handle("chat", async (st) => { for await (const m of st) got.push(m[0] | (m[1] << 8)); }, OPEN);
+  const p = w.client.open("chat", {});
+  await w.run();
+  const st = await p;
+  // (in batches under WAITING, the sender's own bound on sends not yet queued)
+  for (let i = 0; i < 5000; i += 50) {
+    const sends = [];
+    for (let j = i; j < i + 50; j++) sends.push(st.send(new Uint8Array([j & 255, j >> 8])));
+    await w.run(20);
+    await Promise.all(sends);
+  }
+  await w.run(100);
+  assert.equal(got.length, 5000);
+  assert.ok(got.every((v, i) => v === i));
+  assert.equal(w.server.state, "open");
 });
 
 test("a window beyond what was spent ends the session; so does one before open_ok", async () => {
@@ -750,6 +809,90 @@ test("a close's detail reaches the peer's closed result; a detail with a lone su
     await w.run();
     assert.deepEqual(await st.closed, { reason: "error", detail: expect });
   }
+});
+
+test("legitimate traffic never reaches the session cap: 16 kernel streams each holding one 4 MB message, or INITIAL empties each, to a handler that doesn't read (#286)", async () => {
+  for (const kind of ["big", "empties"]) {
+    const w = pair();
+    w.server.handle("kernel", async () => {}, OPEN);
+    const opened = [];
+    for (let i = 0; i < STREAMS; i++) opened.push(w.client.open("kernel", {}));
+    await w.run();
+    const sts = await Promise.all(opened);
+    if (kind === "big") for (const st of sts) st.send(new Uint8Array(CAPS.kernel));
+    else for (const st of sts) for (let k = 0; k < 64; k++) st.send(new Uint8Array(0));
+    await w.run(400);
+    assert.equal(w.server.state, "open", `${kind}: the session holds ${w.server.inboxBytes} bytes`);
+    assert.ok(w.server.inboxBytes <= INBOX_BYTES);
+    // (every message held, none dropped: the exact count)
+    assert.equal(w.server.inboxBytes, kind === "big" ? STREAMS * (CAPS.kernel + 4) : STREAMS * 64 * 4);
+    w.client.close(); w.server.close();
+  }
+});
+
+test("the session's count drops back when a message is taken, and to 0 when a stream ends unread (cancel) (#286)", async () => {
+  const w = pair();
+  let it = null;
+  w.server.handle("chat", async (st) => { it = st[Symbol.asyncIterator](); await new Promise(() => {}); }, OPEN);
+  const p = w.client.open("chat", {});
+  await w.run();
+  const st = await p;
+  for (let i = 0; i < 3; i++) st.send(new Uint8Array(1000).fill(i));
+  await w.run();
+  const before = w.server.inboxBytes;
+  assert.equal(before, 3 * (1000 + 4));
+  await it.next();
+  assert.equal(w.server.inboxBytes, 2 * (1000 + 4), "a take releases its bytes");
+  st.close("cancel");
+  await w.run();
+  assert.equal(w.server.inboxBytes, 0, "a non-keep end releases the rest");
+});
+
+test("packedQueue: take-one-push-one at steady state keeps its allocation bounded; empty, it shrinks back (#286)", async () => {
+  const { packedQueue } = await import("../lib/fleet/channel/streams.mjs");
+  const q = packedQueue();
+  for (let i = 0; i < 1000; i++) q.push(new Uint8Array(1));
+  const t0 = Date.now();
+  for (let i = 0; i < 300_000; i++) { q.shift(); q.push(new Uint8Array(1)); }
+  assert.ok(q.allocated() < 256 * 1024, `allocated ${q.allocated()} bytes at steady state`);
+  assert.ok(Date.now() - t0 < 5000, "linear, not quadratic");
+  while (q.length) q.shift();
+  assert.ok(q.allocated() <= 64 * 4, `allocated ${q.allocated()} bytes once empty`);
+  // (a large backlog at steady state compacts once per half-array taken, never per push)
+  const big = packedQueue();
+  for (let i = 0; i < 131_072; i++) big.push(new Uint8Array(1));
+  const c0 = big.compactions;
+  for (let i = 0; i < 256; i++) { big.shift(); big.push(new Uint8Array(1)); }
+  assert.ok(big.compactions - c0 <= 1, `${big.compactions - c0} compactions in 256 take-one-push-one steps`);
+});
+
+test("packedQueue's growth with fewer than half taken (push 64, take 10, push 60, take all): every message comes back in order (#286)", async () => {
+  const { packedQueue } = await import("../lib/fleet/channel/streams.mjs");
+  const q = packedQueue(), ref = [];
+  const msg = (i) => new Uint8Array([i & 255, i >> 8, 7]).subarray(0, 1 + (i % 3));
+  let i = 0;
+  for (; i < 64; i++) { q.push(msg(i)); ref.push(msg(i)); }
+  for (let k = 0; k < 10; k++) assert.deepEqual(q.shift(), ref.shift());
+  for (; i < 124; i++) { q.push(msg(i)); ref.push(msg(i)); } // (the lengths array is full with 10 taken: it grows)
+  let wrong = 0;
+  while (ref.length) { const a = q.shift(), b = ref.shift(); if (a.length !== b.length || a.some((v, j) => v !== b[j])) wrong++; }
+  assert.equal(wrong, 0);
+  assert.equal(q.length, 0);
+});
+
+test("packedQueue: a one-message backlog that refills never allocates a whole block per refill; a consumed large message isn't held by an empty one behind it (#286)", async () => {
+  const { packedQueue, BLOCK } = await import("../lib/fleet/channel/streams.mjs");
+  const q = packedQueue();
+  let peak = 0;
+  for (let i = 0; i < 10_000; i++) { q.push(new Uint8Array([i & 255])); peak = Math.max(peak, q.allocated()); q.shift(); }
+  assert.ok(peak < 1024, `peak allocation ${peak} bytes for a one-message backlog`);
+  const q2 = packedQueue();
+  q2.push(new Uint8Array(4 * 1024 * 1024));
+  q2.push(new Uint8Array(0));
+  assert.equal(q2.shift().length, 4 * 1024 * 1024);
+  assert.ok(q2.allocated() < BLOCK, `allocated ${q2.allocated()} bytes with only an empty message left`);
+  assert.equal(q2.memory(), 4);
+  assert.equal(q2.shift().length, 0);
 });
 
 // ---- the host's keepalive (keepaliveMs): an encrypted ctl ping under a proxy's idle cut (RunPod's, about 100 s)

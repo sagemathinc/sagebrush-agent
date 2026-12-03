@@ -1118,3 +1118,46 @@ test("a restart at the deadline records a file it finds done only once the inbox
   failSync = false;
   assert.equal(L.settle(host, id), "done");
 });
+
+test("a peer's message that landed is confirmed at its deadline even though no sender of this host asks after it: its claim is kept, so an identical message at the same seq, restarted twice between their deadlines, never confirms against its file", () => {
+  const s = tmpDir("sb-peer-claim-"), pdir = join(s, "peer"), host = newId(), agent = newId(), A = newId(), B = newId(), S = 4_000_000;
+  const m = { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: "identical", from: { kind: "agent", name: "x@h" } };
+  const inbox = join(s, "inbox", agent);
+  mkdirSync(pdir, { recursive: true });
+  mkdirSync(inbox, { recursive: true });
+  // (A, the shorter-lived, landed at S without its done; B, identical, recorded at S too, its move on never recorded)
+  writeFileSync(join(inbox, `${S}.json`), JSON.stringify({ seq: S, ...m }));
+  const P = (id, notAfter) => JSON.stringify({ k: "pending", from_host: host, id, agent, seq: S, not_after_ms: notAfter, m });
+  writeFileSync(join(pdir, "delivered.jsonl"), [P(A, S + 1000), P(B, S + 3_000_000)].join("\n") + "\n");
+  // (a peer's messages: no sender on this host asks after them, keep() is false for both)
+  const open = () => new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S + 2000, keep: () => false });
+  open();
+  const L = open();
+  assert.deepEqual([L.state(host, A), L.state(host, B)], ["done", "pending"], "A confirmed at its deadline; B isn't A's file");
+  assert.equal(L.deliver({ from_host: host, id: B, agent, not_after_ms: S + 3_000_000, m }), S + 1, "B gets a file of its own");
+  assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 2);
+});
+
+test("a delivery makes its inbox directory's own name durable too: when syncing a new inbox directory's parent fails, the retry syncs the parents again before recording done", () => {
+  const s = tmpDir("sb-parent-sync-"), pdir = join(s, "peer"), host = newId(), agent = newId(), id = newId();
+  const parent = join(s, "inbox");
+  let failParent = true, parentSyncsAfter = 0;
+  const dirs = new Map();
+  const fsx = new Proxy(fs, { get: (o, k) => {
+    if (k === "openSync") return (p, ...r) => { const fd = o.openSync(p, ...r); dirs.set(fd, String(p)); return fd; };
+    if (k === "closeSync") return (fd) => { dirs.delete(fd); return o.closeSync(fd); };
+    if (k === "fsyncSync") return (fd) => {
+      if (dirs.get(fd) === parent) { if (failParent) throw Object.assign(new Error("EIO"), { code: "EIO" }); parentSyncsAfter++; }
+      return o.fsyncSync(fd);
+    };
+    return o[k];
+  } });
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => 3_000_000, fsx });
+  const m = { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: "a new inbox", from: { kind: "agent", name: "x@h" } };
+  assert.throws(() => L.deliver({ from_host: host, id, agent, not_after_ms: 3_060_000, m }), (e) => e.code === "EIO", "the new directory's name couldn't be synced");
+  assert.equal(L.state(host, id), "pending");
+  failParent = false;
+  assert.equal(L.deliver({ from_host: host, id, agent, not_after_ms: 3_060_000, m }), 3_000_000);
+  assert.equal(L.state(host, id), "done");
+  assert.ok(parentSyncsAfter >= 1, "the retry synced the inbox directory's parent before recording done");
+});

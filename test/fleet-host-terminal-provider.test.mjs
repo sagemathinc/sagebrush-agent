@@ -9,7 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpDir } from "./tmp-dirs.mjs";
-import { terminalProvider, parseControl, loginShell, killSessionDefault, OUT_MAX, PER_SESSION } from "../lib/fleet/host/terminal-provider.mjs";
+import { terminalProvider, parseControl, loginShell, killSessionDefault, trustedSid, OUT_MAX, PER_SESSION } from "../lib/fleet/host/terminal-provider.mjs";
 import { outputSender, HOLD_MAX } from "../lib/fleet/host/terminal-helper.mjs";
 import { findOnPath } from "../lib/fleet/host/kernel-provider.mjs";
 
@@ -246,4 +246,21 @@ test("the helper killed before its own end (OOM, a crash): the run ends 'without
   assert.deepEqual(s.closes, [["error", "the terminal ended without an exit"]]);
   await until(() => !alive(bg), "the PTY session's job, which traps HUP and TERM, is killed");
   assert.ok(sids.some(([, sig]) => sig === "SIGKILL"), "the session was signalled");
+});
+
+test("the PTY session id is trusted only when it is this terminal's: a session leader whose parent is in the leader's group", { skip: !BUN && "no bun" }, async () => {
+  const { p, pids, sids } = setup();
+  const s = fakeStream();
+  s.push(data("echo sid=$(ps -o sid= -p $$ | tr -d ' ')\n"));
+  const run = p.run(s);
+  await until(() => /sid=\d+/.test(s.out), "the shell's session id");
+  const sid = Number(/sid=(\d+)/.exec(s.out)[1]);
+  const [pgid] = [...pids];
+  assert.equal(trustedSid(sid, pgid), true, "the terminal's own session");
+  assert.equal(trustedSid(process.pid, pgid), false, "a process outside the terminal");
+  assert.equal(trustedSid(sid, process.pid), false, "another group's");
+  assert.equal(trustedSid(1, pgid), false);
+  s.push(data("exit 0\n"));
+  await within(run, "the run");
+  assert.ok(sids.every(([x]) => x === sid), "only that session was ever signalled");
 });

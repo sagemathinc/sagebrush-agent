@@ -66,6 +66,12 @@ test("pairAllowed: a side is the hub by host AND agent; every grant must list th
 /** A path relative to the repository, with `/` on every platform. */
 const rel = (p) => relative(REPO, p).split(sep).join("/");
 
+/**
+ * Source text without its comments (block and line comments in JS, `#` comments in Python), for a census that must see
+ * live calls only. Simple on purpose: the bodies it reads have no comment markers inside string literals.
+ */
+const code = (text, py) => (py ? text.replace(/#.*$/gm, "") : text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, ""));
+
 const walk = (dir, ext) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name), ext) : e.name.endsWith(ext) ? [join(dir, e.name)] : []));
 
 /**
@@ -87,7 +93,8 @@ function census(files) {
 }
 
 test("the census: every place that pairs two agents by their tags goes through the network rule (pairAllowed, pair_allowed); its callers are exactly checkAgentRights and check_agent_rights", () => {
-  const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py")].map((p) => [p, readFileSync(p, "utf8")]);
+  // (the library: lib/ and the Python package, not its tests, which call the rule on purpose)
+  const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py").filter((p) => !rel(p).startsWith("python/tests/"))].map((p) => [p, readFileSync(p, "utf8")]);
   assert.deepEqual(census(files), []);
   // (the callers of the predicate, outside its own definition)
   const callers = files.flatMap(([p, text]) => text.split("\n").flatMap((line) => (/\b(pairAllowed|pair_allowed)\(/.test(line) && !/^\s*(export function|def) /.test(line) ? [rel(p)] : [])));
@@ -108,7 +115,11 @@ test("the census: every grant verifier runs the network rules (checkNetworks, ch
     ["lib/fleet/host/grant.mjs", "export function verifyGrant(", /\bcheckNetworks\(/],
     ["python/sagebrush_fleet/verify.py", "def verify_grant(", /\bcheck_networks\(/],
   ];
-  for (const [file, start, call] of verifiers) assert.match(body(src(file), start), call, file);
+  // (the call must be live code: a commented-out call counts as none)
+  for (const [file, start, call] of verifiers) assert.match(code(body(src(file), start), file.endsWith(".py")), call, file);
+  assert.doesNotMatch(code("  // checkNetworks(g);\n  /* checkNetworks(g); */\n  x(); // then checkNetworks(g)\n", false), /\bcheckNetworks\(/);
+  assert.doesNotMatch(code("    # check_networks(g)\n    x()  # check_networks(g)\n", true), /\bcheck_networks\(/);
+  assert.match(code("  checkNetworks(g); // checked\n", false), /\bcheckNetworks\(/);
   // (and no other grant verifier exists to miss it)
   const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py")];
   const defs = files.flatMap((p) => (readFileSync(p, "utf8").match(/(export (async )?function verifyGrant\(|def verify_grant\()/g) ?? []).map(() => rel(p)));

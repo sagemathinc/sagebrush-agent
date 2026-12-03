@@ -40,26 +40,45 @@ def _entry(grant, agent):
     return next((a for a in grant["agents"] if a["agent"] == agent), None)
 
 
+def network_def(d):
+    """A network definition's own form (networkDef): ("full", None), ("star", (host, agent)), or None when malformed.
+    "full" only when the topology is absent or said, and then no hub at all; "star" with a hub object of a string host
+    and agent; anything else is malformed."""
+    if not isinstance(d, dict):
+        return None
+    topology = d["topology"] if "topology" in d else "full"
+    if isinstance(topology, str) and topology == "full":
+        return None if "hub" in d else ("full", None)
+    if not (isinstance(topology, str) and topology == "star"):
+        return None
+    h = d.get("hub")
+    if not isinstance(h, dict) or not isinstance(h.get("host"), str) or not isinstance(h.get("agent"), str):
+        return None
+    return ("star", (h["host"], h["agent"]))
+
+
 def pair_allowed(tag, frm, to, grants) -> bool:
     """Whether network `tag` lets `frm` message `to` (each { host, agent }) under every grant body given (all must list
-    it and define it alike, hub host and agent both): the same rule as pairAllowed."""
-    defs = [next((x for x in g.get("tags", []) if x["tag"] == tag), None) for g in grants]
-    if not defs or any(d is None for d in defs):
+    it, each definition well formed, and all define it alike, hub host and agent both): the same rule as pairAllowed."""
+    if not isinstance(grants, list) or not grants:
         return False
-    topology, hub = defs[0].get("topology", "full"), defs[0].get("hub")
 
-    def key(h):
-        return None if h is None else (h.get("host"), h.get("agent"))
+    def find(g):
+        tags = g.get("tags") if isinstance(g, dict) else None
+        if not isinstance(tags, list):
+            return None
+        return next((x for x in tags if isinstance(x, dict) and x.get("tag") == tag), None)
 
-    if any(d.get("topology", "full") != topology or key(d.get("hub")) != key(hub) for d in defs):
+    defs = [find(g) for g in grants]
+    if any(d is None for d in defs):
         return False
+    nets = [network_def(d) for d in defs]
+    if any(n is None for n in nets) or any(n != nets[0] for n in nets):
+        return False
+    topology, hub = nets[0]
     if topology == "full":
-        return hub is None
-    if topology == "star":
-        if not (isinstance(hub, dict) and isinstance(hub.get("host"), str) and isinstance(hub.get("agent"), str)):
-            return False
-        return any(side["host"] == hub["host"] and side["agent"] == hub["agent"] for side in (frm, to))
-    return False
+        return True
+    return any((side["host"], side["agent"]) == hub for side in (frm, to))
 
 
 def check_agent_message(m, ctx):

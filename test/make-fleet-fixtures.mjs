@@ -8,7 +8,7 @@
 // schema/fleet/reasons.json. Stateful cases carry everything a verifier needs (the chain entries, the context).
 
 import { b64, enc, idOfBytes, canonText, keyFromSeed, seal, sealAdd, signedBytes, FREEZE, hostFingerprint, fleetFingerprint, showFingerprint, preimageHash, sha256b64,
-  deriveKeyPair, hpkeSeal, sealHostCandidates } from "../lib/fleet/index.mjs";
+  deriveKeyPair, hpkeSeal, sealHostCandidates, pairAllowed } from "../lib/fleet/index.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const NOW = 1_800_000_000_000;
@@ -1061,7 +1061,38 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
   add("the sender's grant expired", m0, "grant_expired", { sender: "sender_expired" });
   add("a sender grant of another host", m0, "not_granted", { sender: "sender_other_host" });
   add("the same id delivered before from another host: not a replay (seen is keyed by the sending host)", m0, "deliver", { seen: [id(154)], seen_host: id(159) });
-  return { host: to, channel, grants, cases };
+  // (the pair rule itself, pairAllowed / pair_allowed, over network definitions as the two grants hold them,
+  //  malformed ones included: the schema refuses those, and the helpers must agree on them anyway: nothing admitted)
+  const pH = id(170), pA = id(171), pB = id(172), pC = id(173), pT = "lab", pT2 = "lab2";
+  const pa = { host: pH, agent: pA }, pb = { host: pH, agent: pB };
+  const both = (def, extra = []) => [{ host: pH, tags: [def, ...extra] }, { host: pH, tags: [def, ...extra] }];
+  const hubA = { host: pH, agent: pA };
+  const pairs = [];
+  const pair = (name, tag, from, to, grantList, allowed) => {
+    if (pairAllowed(tag, from, to, grantList) !== allowed) throw new Error(`fixture pair "${name}": pairAllowed disagrees`);
+    pairs.push({ name, tag, from, to, grants: grantList, allowed });
+  };
+  pair("full by default", pT, pa, pb, both({ tag: pT }), true);
+  pair("full by name", pT, pa, pb, both({ tag: pT, topology: "full" }), true);
+  pair("full by name on one grant, by default on the other", pT, pa, pb, [{ host: pH, tags: [{ tag: pT, topology: "full" }] }, { host: pH, tags: [{ tag: pT }] }], true);
+  pair("a star, the sender its hub", pT, pa, pb, both({ tag: pT, topology: "star", hub: hubA }), true);
+  pair("a star, the recipient its hub", pT, pb, pa, both({ tag: pT, topology: "star", hub: hubA }), true);
+  pair("a star, neither side its hub", pT, pb, { host: pH, agent: pC }, both({ tag: pT, topology: "star", hub: hubA }), false);
+  pair("malformed: topology null", pT, pa, pb, both({ tag: pT, topology: null }), false);
+  pair("malformed: no topology and hub null", pT, pa, pb, both({ tag: pT, hub: null }), false);
+  pair("malformed: full naming a hub", pT, pa, pb, both({ tag: pT, topology: "full", hub: hubA }), false);
+  pair("malformed: a star whose hub is a bare id", pT, pa, pb, both({ tag: pT, topology: "star", hub: pA }), false);
+  pair("malformed: a star whose hub has no agent", pT, pa, pb, both({ tag: pT, topology: "star", hub: { host: pH } }), false);
+  pair("malformed: a star without a hub", pT, pa, pb, both({ tag: pT, topology: "star" }), false);
+  pair("malformed: a topology this code doesn't know", pT, pa, pb, both({ tag: pT, topology: "mesh" }), false);
+  pair("malformed: topology null on one grant only", pT, pa, pb, [{ host: pH, tags: [{ tag: pT, topology: null }] }, { host: pH, tags: [{ tag: pT }] }], false);
+  pair("a malformed star (bare-id hub) admits nothing for its own network", pT, pa, pb, both({ tag: pT, topology: "star", hub: pA }, [{ tag: pT2 }]), false);
+  pair("while a second, well-formed full network still admits the pair", pT2, pa, pb, both({ tag: pT, topology: "star", hub: pA }, [{ tag: pT2 }]), true);
+  pair("a grant not listing the network", pT, pa, pb, [{ host: pH, tags: [{ tag: pT }] }, { host: pH, tags: [] }], false);
+  pair("a grant whose tags aren't a list", pT, pa, pb, [{ host: pH, tags: [{ tag: pT }] }, { host: pH, tags: "lab" }], false);
+  pair("a network entry that isn't an object", pT, pa, pb, [{ host: pH, tags: [{ tag: pT }] }, { host: pH, tags: [pT] }], false);
+  pair("no grants", pT, pa, pb, [], false);
+  return { host: to, channel, grants, cases, pairs };
 }
 
 // (section 11, the candidate lists: its own function, so the sections above keep their bytes)

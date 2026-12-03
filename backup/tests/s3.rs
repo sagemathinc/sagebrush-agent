@@ -1529,3 +1529,45 @@ fn parallel_pack_uploads() {
     assert_eq!(snapshot_ids(&h), both, "no snapshot from the expired save");
     let _ = fs::remove_dir_all(&src);
 }
+
+/// A save's progress (ops.rs Progress): one stderr line a second while it runs and one when it stops, each
+/// {"v":1,"progress":{"done_bytes":N}}, N never going down and ending at the result's uploaded_bytes.
+#[cfg(feature = "test-upload-hooks")]
+#[test]
+fn progress_lines() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "progress");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let src = tmpdir("progress-src");
+    fs::write(src.join("one"), noise(3, 100 << 20)).unwrap();
+    let pid = std::process::id().to_string();
+    let mut c = Command::new(BIN)
+        .env("SB_TEST_PUT_DELAY_MS", "700")
+        .args(["--state", h.state.to_str().unwrap(), "--secrets", h.secrets.to_str().unwrap(), "--cache", h.cache.to_str().unwrap(), "--parent-pid", &pid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(json!({ "op": "backup", "sources": [src], "host": "h1", "uploads": 2 }).to_string().as_bytes()).unwrap();
+    let out = c.wait_with_output().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let done: Vec<u64> = stderr
+        .lines()
+        .filter(|l| l.contains("progress"))
+        .map(|l| {
+            // (exactly the text the host matches, key order included: lib/fleet/host/backup-binary.mjs PROGRESS_LINE)
+            let digits = l.strip_prefix("{\"v\":1,\"progress\":{\"done_bytes\":").and_then(|r| r.strip_suffix("}}")).unwrap_or_else(|| panic!("not the line's exact text: {l}"));
+            assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0')), "{l}");
+            digits.parse::<u64>().unwrap()
+        })
+        .collect();
+    assert!(done.len() >= 3, "a line a second over a save of several seconds, and the last: {done:?}");
+    assert!(done.windows(2).all(|p| p[0] <= p[1]), "never goes down: {done:?}");
+    assert!(done[0] < *done.last().unwrap(), "it moved: {done:?}");
+    assert_eq!(*done.last().unwrap(), v["uploaded_bytes"].as_u64().unwrap(), "the last is the result's uploaded_bytes");
+    let _ = fs::remove_dir_all(&src);
+}

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
-import { CODES, checkRequest, parseResult, runBackupOp } from "../lib/fleet/host/backup-binary.mjs";
+import { CODES, checkRequest, parseResult, runBackupOp, stderrSplitter } from "../lib/fleet/host/backup-binary.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
@@ -276,4 +276,31 @@ test("the console command's signals (init/run d3 §5.2): the first aborts the ca
     assert.deepEqual([later.ok, later.code], [false, "aborted"]);
   } finally { remove(); }
   assert.equal(proc.listenerCount("SIGTERM"), 0);
+});
+
+test("a backup's progress: the binary's progress lines go to onProgress, each value larger than the one before, and never into the result's stderr; other stderr text is kept, a last line without its newline included", async () => {
+  // (the lines come in pieces, one split mid-line, with a lower value and a malformed one among them)
+  const { ctx } = fake(`const w = (s) => fs.writeSync(2, s);
+w('[WARN] one\\n{"v":1,"progress":{"done_bytes":0}}\\n{"v":1,"progress":{"done_by');
+setTimeout(() => {
+  w('tes":1048576}}\\n{"v":1,"progress":{"done_bytes":500}}\\n{"v":1,"progress":{"done_bytes":-1}}\\n{"v":1,"progress":{"done_bytes":2097152}}\\n');
+  w('[WARN] two\\nlast words');
+  process.stdout.write(JSON.stringify({ ok: true, snapshots: [] }) + "\\n");
+}, 50);`);
+  const seen = [];
+  const r = await runBackupOp({ op: "snapshots" }, ctx, { ms: 10000, onProgress: (n) => seen.push(n) });
+  assert.equal(r.ok, true);
+  assert.deepEqual(seen, [0, 1048576, 2097152], "each larger than the last; the lower and the malformed ones aren't progress");
+  assert.equal(r.stderr, '[WARN] one\n{"v":1,"progress":{"done_bytes":-1}}\n[WARN] two\nlast words', "the audit's text without the progress lines");
+});
+
+test("stderrSplitter: an over-long partial line is passed on as text, never held or read as progress; a progress line padded or with a field more is text", () => {
+  const seen = [];
+  const t = stderrSplitter((n) => seen.push(n));
+  const long = Buffer.alloc(5000, 0x61);
+  assert.equal(t(long).length, 5000, "an over-long partial line: passed on");
+  assert.equal(t(Buffer.from(' {"v":1,"progress":{"done_bytes":1}}\n{"v":1,"progress":{"done_bytes":2,"x":1}}\n')).toString(), ' {"v":1,"progress":{"done_bytes":1}}\n{"v":1,"progress":{"done_bytes":2,"x":1}}\n');
+  assert.deepEqual(seen, []);
+  assert.equal(t(Buffer.from('{"v":1,"progress":{"done_bytes":7}}\n')).length, 0);
+  assert.deepEqual(seen, [7]);
 });

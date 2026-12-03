@@ -39,6 +39,15 @@ struct CredentialRef {
 struct SecretFile {
     access_key_id: String,
     secret_access_key: String,
+    /// A temporary (STS-style) credential's session token: absent for a long-lived key; when present, a non-empty
+    /// string (an explicit null is refused), sent on every request as `x-amz-security-token`.
+    #[serde(default, deserialize_with = "some_string")]
+    session_token: Option<String>,
+}
+
+/// A field that may be absent but, when present, is a string (never null).
+fn some_string<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 /// A destination, checked. The secret fields are never printed (no `Debug`).
@@ -49,6 +58,7 @@ pub struct Destination {
     pub region: String,
     pub access_key_id: String,
     pub secret_access_key: String,
+    pub session_token: Option<String>,
     /// true only for an `http` loopback endpoint under the test-only feature
     pub plain_http: bool,
 }
@@ -83,6 +93,12 @@ impl State {
         if s.access_key_id.is_empty() || s.secret_access_key.is_empty() {
             return Err(Fail::new("config_invalid", "the credential file has an empty field"));
         }
+        // (a header value: visible ASCII only, so no CR or LF can reach a request)
+        if let Some(t) = &s.session_token {
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(Fail::new("config_invalid", "the credential file's session_token must be non-empty visible ASCII"));
+            }
+        }
         Ok(Destination {
             endpoint: d.endpoint,
             bucket: d.bucket,
@@ -90,6 +106,7 @@ impl State {
             region: d.region,
             access_key_id: s.access_key_id,
             secret_access_key: s.secret_access_key,
+            session_token: s.session_token,
             plain_http,
         })
     }

@@ -17,7 +17,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -819,6 +819,85 @@ fn redirects_are_refused() {
     assert_eq!(v["ok"], false, "{v}");
     thread::sleep(Duration::from_millis(200));
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the redirect target got no connection");
+}
+
+/// A loopback stand-in for S3 that records each request's head (lowercased) and answers 403: what the binary sends,
+/// without a server that speaks STS.
+fn recording_endpoint() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let h = heads.clone();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut s = s;
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            h.lock().unwrap().push(String::from_utf8_lossy(&got).to_ascii_lowercase());
+            let _ = write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (port, heads)
+}
+
+/// A host whose destination is `port` on loopback, with `credential` as its credential file.
+fn host_at(port: u16, name: &str, credential: &str) -> Host {
+    let base = tmpdir(name);
+    let h = Host { state: base.join("state"), secrets: base.join("secrets"), cache: base.join("cache"), prefix: "t".into() };
+    for d in [&h.state, &h.secrets, &h.cache] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_private(
+        &h.state.join("dest.json"),
+        &json!({ "type": "s3", "endpoint": format!("http://127.0.0.1:{port}"), "bucket": "qual", "prefix": "t",
+                 "region": "auto", "credential": { "secret": "d" } })
+        .to_string(),
+    );
+    write_private(&h.secrets.join("d"), credential);
+    write_private(&h.state.join("host.key"), "pw\n");
+    h
+}
+
+/// A temporary credential's session_token goes on every request as `x-amz-security-token`, signed (named in the
+/// Authorization header's SignedHeaders); without one, no request carries the header; a null, empty or
+/// non-visible-ASCII token is refused before any request is sent.
+#[test]
+fn a_session_token_is_signed_into_every_request_and_a_bad_one_is_refused_unsent() {
+    const TOKEN: &str = "jwt/eyJhbGciOi.J9-x_y";
+    let (port, heads) = recording_endpoint();
+    let h = host_at(port, "sts", &json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": TOKEN }).to_string());
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], false, "the stand-in refuses every request");
+    let got = heads.lock().unwrap().clone();
+    assert!(!got.is_empty(), "the binary sent requests");
+    for head in &got {
+        assert!(head.contains(&format!("x-amz-security-token: {}", TOKEN.to_ascii_lowercase())), "the token on every request: {head}");
+        let signed = head.lines().find(|l| l.starts_with("authorization:")).unwrap_or_else(|| panic!("no authorization: {head}"));
+        assert!(signed.contains("x-amz-security-token"), "the token is signed: {signed}");
+    }
+    let (port, heads) = recording_endpoint();
+    let h = host_at(port, "sts-none", r#"{"access_key_id":"k","secret_access_key":"s"}"#);
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], false);
+    let got = heads.lock().unwrap().clone();
+    assert!(!got.is_empty() && got.iter().all(|head| !head.contains("x-amz-security-token")), "no token, no header: {got:?}");
+    for (what, bad) in [
+        ("null", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": null })),
+        ("empty", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "" })),
+        ("a newline", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "a\nx-evil: 1" })),
+        ("a space", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "a b" })),
+        ("a number", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": 7 })),
+    ] {
+        let (port, heads) = recording_endpoint();
+        let h = host_at(port, "sts-bad", &bad.to_string());
+        let v = run(&h, json!({ "op": "init" }));
+        assert_eq!(code(&v), "config_invalid", "{what}: {v}");
+        thread::sleep(Duration::from_millis(50));
+        assert!(heads.lock().unwrap().is_empty(), "{what}: refused before any request");
+    }
 }
 
 fn walk_find(dir: &Path, name: &str) -> Option<PathBuf> {

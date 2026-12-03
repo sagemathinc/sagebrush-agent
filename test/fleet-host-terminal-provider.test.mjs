@@ -1,7 +1,11 @@
 // The host's terminal provider (lib/fleet/host/terminal-provider.mjs) with the real bun helper and a real shell under
 // the real leader, and a fake stream.  Every signal goes through a killGroup that only passes the group of a leader
 // this test spawned (never a kill or a sweep on the shared uid).
-import test from "node:test";
+import nodeTest from "node:test";
+// (POSIX only: process groups and a pseudo-terminal; on Windows every row is skipped)
+const test = process.platform === "win32"
+  ? (name, ...rest) => nodeTest(name, { skip: "POSIX process groups" }, () => {})
+  : nodeTest;
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";

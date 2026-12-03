@@ -311,7 +311,7 @@ test("INITIAL one-byte messages to a receiver that doesn't read: the session sta
 });
 
 test("the session's cap on all its untaken messages (INBOX_BYTES, here a small one): past it the session ends limit (#286)", async () => {
-  assert.equal(INBOX_BYTES, 16 * 1024 * 1024);
+  assert.equal(INBOX_BYTES, STREAMS * (4 * 1024 * 1024 + 5 * INITIAL));
   const r = rawClient(manualClock(), { inboxBytes: 256 * 1024 });
   for (let s = 1; s <= 4; s++) r.send({ op: "open", stream: s, type: "chat", meta: {} });
   const big = new Uint8Array(32 * 1024 + 1); big[0] = 1; // (FIN, 32 KiB)
@@ -809,4 +809,51 @@ test("a close's detail reaches the peer's closed result; a detail with a lone su
     await w.run();
     assert.deepEqual(await st.closed, { reason: "error", detail: expect });
   }
+});
+
+test("legitimate traffic never reaches the session cap: 16 kernel streams each holding one 4 MB message, or INITIAL empties each, to a handler that doesn't read (#286)", async () => {
+  for (const kind of ["big", "empties"]) {
+    const w = pair();
+    w.server.handle("kernel", async () => {}, OPEN);
+    const opened = [];
+    for (let i = 0; i < STREAMS; i++) opened.push(w.client.open("kernel", {}));
+    await w.run();
+    const sts = await Promise.all(opened);
+    if (kind === "big") for (const st of sts) st.send(new Uint8Array(CAPS.kernel));
+    else for (const st of sts) for (let k = 0; k < 64; k++) st.send(new Uint8Array(0));
+    await w.run(400);
+    assert.equal(w.server.state, "open", `${kind}: the session holds ${w.server.inboxBytes} bytes`);
+    assert.ok(w.server.inboxBytes <= INBOX_BYTES);
+    w.client.close(); w.server.close();
+  }
+});
+
+test("the session's count drops back when a message is taken, and to 0 when a stream ends unread (cancel) (#286)", async () => {
+  const w = pair();
+  let it = null;
+  w.server.handle("chat", async (st) => { it = st[Symbol.asyncIterator](); await new Promise(() => {}); }, OPEN);
+  const p = w.client.open("chat", {});
+  await w.run();
+  const st = await p;
+  for (let i = 0; i < 3; i++) st.send(new Uint8Array(1000).fill(i));
+  await w.run();
+  const before = w.server.inboxBytes;
+  assert.equal(before, 3 * (1000 + 4));
+  await it.next();
+  assert.equal(w.server.inboxBytes, 2 * (1000 + 4), "a take releases its bytes");
+  st.close("cancel");
+  await w.run();
+  assert.equal(w.server.inboxBytes, 0, "a non-keep end releases the rest");
+});
+
+test("packedQueue: take-one-push-one at steady state keeps its allocation bounded; empty, it shrinks back (#286)", async () => {
+  const { packedQueue } = await import("../lib/fleet/channel/streams.mjs");
+  const q = packedQueue();
+  for (let i = 0; i < 1000; i++) q.push(new Uint8Array(1));
+  const t0 = Date.now();
+  for (let i = 0; i < 300_000; i++) { q.shift(); q.push(new Uint8Array(1)); }
+  assert.ok(q.allocated() < 256 * 1024, `allocated ${q.allocated()} bytes at steady state`);
+  assert.ok(Date.now() - t0 < 5000, "linear, not quadratic");
+  while (q.length) q.shift();
+  assert.ok(q.allocated() <= 64 * 4, `allocated ${q.allocated()} bytes once empty`);
 });

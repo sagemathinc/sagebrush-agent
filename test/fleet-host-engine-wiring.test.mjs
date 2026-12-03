@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpDir, removeTree } from "./tmp-dirs.mjs";
 import { userDeps, drainHost, HOST_JSON_EXTRA } from "../lib/fleet/host/user-mode.mjs";
+import { groupEnded } from "../lib/fleet/host/kernel-provider.mjs";
+import { spawn } from "node:child_process";
 
 const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-pages.mjs", import.meta.url));
 const KEY = "c".repeat(52);
@@ -164,4 +166,33 @@ test("the host's own drain (userDeps' inputs stop) stops the named sessions: the
   assert.deepEqual(page.closes, [["error", "the host is stopping"]]);
   assert.ok(groupGone(pgid), "the engine's group is gone when the drain resolves");
   await within(ran, "the page's end");
+});
+
+/** A process group whose leader exits at once, leaving a member that ignores TERM and lives `secs` more. */
+function orphanedGroup(secs) {
+  const c = spawn("/bin/sh", ["-c", `trap '' TERM; (trap '' TERM; exec sleep ${secs}) & exit 0`], { detached: true, stdio: "ignore" });
+  const pgid = c.pid;
+  after(() => { try { process.kill(-pgid, "SIGKILL"); } catch { /* (gone) */ } });
+  return { pgid, leaderExit: new Promise((r) => c.on("exit", r)) };
+}
+
+test("TESTS C1 (1): the drain waits for a TERM-ignoring member that outlives its leader, then the group is gone", async () => {
+  const { pgid, leaderExit } = orphanedGroup(1.5);
+  await leaderExit;
+  assert.ok(!groupGone(pgid), "the member still runs after its leader's exit");
+  const t0 = Date.now();
+  const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders: new Set([groupEnded(pgid)]),
+    turns: { drain: async () => true }, stop: null });
+  assert.deepEqual(r, { proven: true });
+  assert.ok(groupGone(pgid), "gone when the drain returns");
+  assert.ok(Date.now() - t0 >= 1000, "it waited for the member");
+});
+
+test("TESTS C1 (2): a group still alive at groupEnded's bound is not proven gone: false, and the drain unproven", async () => {
+  const { pgid, leaderExit } = orphanedGroup(30);
+  await leaderExit;
+  assert.equal(await groupEnded(pgid, 300), false);
+  const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders: new Set([groupEnded(pgid, 300)]),
+    turns: { drain: async () => true }, stop: null });
+  assert.deepEqual(r, { proven: false });
 });

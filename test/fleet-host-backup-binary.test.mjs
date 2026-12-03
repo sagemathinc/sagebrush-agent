@@ -304,3 +304,18 @@ test("stderrSplitter: an over-long partial line is passed on as text, never held
   assert.equal(t(Buffer.from('{"v":1,"progress":{"done_bytes":7}}\n')).length, 0);
   assert.deepEqual(seen, [7]);
 });
+
+test("stderrSplitter (Codex at 14e7e88): the tail of an over-long line is text even when it looks like progress; progress values up to 20 digits are never audit text", () => {
+  const seen = [];
+  const t = stderrSplitter((n) => seen.push(n));
+  const head = t(Buffer.alloc(4097, 0x61));
+  const tail = t(Buffer.from('{"v":1,"progress":{"done_bytes":7}}\n'));
+  assert.deepEqual(seen, [], "the rest of a line that began as text is text");
+  assert.equal(head.length + tail.length, 4097 + 36, "every byte kept for the audit");
+  const after = t(Buffer.from('{"v":1,"progress":{"done_bytes":8}}\n'));
+  assert.deepEqual([seen, after.length], [[8], 0], "the next whole line is progress again");
+  const u = stderrSplitter((n) => seen.push(n));
+  const big = u(Buffer.from('{"v":1,"progress":{"done_bytes":9999999999999999}}\n{"v":1,"progress":{"done_bytes":10000000000000000}}\n{"v":1,"progress":{"done_bytes":18446744073709551615}}\n'));
+  assert.equal(big.length, 0, "no progress line (any u64) reaches the audit text");
+  assert.deepEqual(seen, [8], "values beyond a safe integer are dropped, not reported");
+});

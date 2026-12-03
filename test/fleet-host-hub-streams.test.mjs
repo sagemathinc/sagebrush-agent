@@ -325,3 +325,26 @@ test("Codex at 615a10c (3): an engine open whose signer is removed while the pro
   assert.deepEqual(lines.at(-1), { op: "stream", device: "dev1", host: "h1", scope: "host", type: "kernel", outcome: "refuse", reason: "not-owner" });
   H.stop();
 });
+
+test("Codex at 27e94ae (1): a superseded streams session's provider keeps its own session: it reads its own record and closed, never the replacement's that took the slot", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], held = [];
+  const chat = (session) => { held.push(session); return echo(runs)(); };
+  const H = serveStreams(hub, { providers: providers(runs, { chat }), agentExists: () => true, streamsOpts: { clock: w.clock } });
+  const first = w.session({ scope: "host", session: "s1", browser_gen: 1 });
+  hub.admit(first.s);
+  const c = code(() => first.cl.open("chat", { agent: "a" }));
+  await w.run();
+  assert.equal(await c, "ok");
+  const old = held[0];
+  assert.equal(old.record.session, "s1");
+  assert.equal(old.closed, false);
+  const w3 = world({ clock: w.clock });
+  hub.admit(w3.session({ scope: "host", session: "s2", browser_gen: 2 }).s);
+  await w.run();
+  assert.equal(held.length, 2, "the replacement got its own provider");
+  assert.equal(old.record.session, "s1", "the old provider still sees its own record");
+  assert.equal(old.closed, true, "and its session reads closed, though its transport is still up");
+  assert.equal(held[1].record.session, "s2");
+  assert.equal(held[1].closed, false);
+  H.stop();
+});

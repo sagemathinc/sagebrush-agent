@@ -916,9 +916,11 @@ test("Codex at aca1abb: hub.recheckOne answers for the chain as it is when the c
   agents.set(s.agent, { active: true });
   const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, agents: [{ agent: s.agent, broker: ["browser"] }] } })), highwater: { gen: 3 } } };
   // (the chain the host reads: the fixture's, until armed; then the FIRST read gives the old chain, as a read just before a
-  //  re-read lands would, and every later read the new one, whose only device is another)
-  let chainNow = s.chain, armedOld = null;
+  //  re-read lands would, and every later read the new one, whose only device is another. The old chain handed out is a
+  //  view that counts what the verification reads of it: the check must really run against it first)
+  let chainNow = s.chain, armedOld = null, oldReads = 0;
   const snapshot = () => { if (armedOld) { const c = armedOld; armedOld = null; return c; } return chainNow; };
+  const counted = (c) => new Proxy(c, { get: (o, k) => { oldReads++; const v = o[k]; return typeof v === "function" ? v.bind(o) : v; } });
   const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot, sync: async () => ({ status: "current" }) } };
   const hub = makeHub();
   const stop = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) });
@@ -932,9 +934,10 @@ test("Codex at aca1abb: hub.recheckOne answers for the chain as it is when the c
   const sM = { kind: "device", id: mId, alg: "ed25519", key: M.key };
   const other = (await apply(null, seal("sb.device-chain.v1", sM, { fleet: s.fleet, aud: AUD, seq: 0, prev: "", op: "genesis", at_ms: 1, auth_time_ms: 1,
     device: { id: mId, alg: "ed25519", key: b64(M.raw), name: "other", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(rec2.raw) } }, M), { aud: AUD, fleet: s.fleet })).state;
-  armedOld = s.chain;
+  armedOld = counted(s.chain);
   chainNow = other;
   assert.equal(await hub.recheckOne(sess), false, "the old chain passed, but the chain changed meanwhile: checked again, the signer is gone");
+  assert.ok(oldReads > 0, "the signer was verified against the old chain first (the race this row is about)");
   assert.equal(sess.ownerLive, false);
   ok.ws.close();
 });

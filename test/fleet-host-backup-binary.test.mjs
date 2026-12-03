@@ -317,5 +317,7 @@ test("stderrSplitter (Codex at 14e7e88): the tail of an over-long line is text e
   const u = stderrSplitter((n) => seen.push(n));
   const big = u(Buffer.from('{"v":1,"progress":{"done_bytes":9999999999999999}}\n{"v":1,"progress":{"done_bytes":10000000000000000}}\n{"v":1,"progress":{"done_bytes":18446744073709551615}}\n'));
   assert.equal(big.length, 0, "no progress line (any u64) reaches the audit text");
+  const over = u(Buffer.from('{"v":1,"progress":{"done_bytes":18446744073709551616}}\n'));
+  assert.equal(over.toString(), '{"v":1,"progress":{"done_bytes":18446744073709551616}}\n', "a value beyond u64::MAX is not the engine's: kept as text");
   assert.deepEqual(seen, [8], "values beyond a safe integer are dropped, not reported");
 });

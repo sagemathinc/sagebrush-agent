@@ -1551,23 +1551,37 @@ fn progress_lines() {
         .spawn()
         .unwrap();
     c.stdin.take().unwrap().write_all(json!({ "op": "backup", "sources": [src], "host": "h1", "uploads": 2 }).to_string().as_bytes()).unwrap();
+    // (stderr read as it arrives, each line with the moment it came: the cadence is measured between lines)
+    let mut err = c.stderr.take().unwrap();
+    let reader = thread::spawn(move || {
+        let (mut got, mut buf, mut one) = (Vec::new(), Vec::new(), [0u8; 1]);
+        while err.read(&mut one).map(|n| n == 1).unwrap_or(false) {
+            buf.push(one[0]);
+            if one[0] == b'\n' { got.push((Instant::now(), std::mem::take(&mut buf))); }
+        }
+        got
+    });
     let out = c.wait_with_output().unwrap();
+    let lines = reader.join().unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true, "{v}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let done: Vec<u64> = stderr
-        .lines()
-        .filter(|l| l.contains("progress"))
-        .map(|l| {
-            // (exactly the text the host matches, key order included: lib/fleet/host/backup-binary.mjs PROGRESS_LINE)
-            let digits = l.strip_prefix("{\"v\":1,\"progress\":{\"done_bytes\":").and_then(|r| r.strip_suffix("}}")).unwrap_or_else(|| panic!("not the line's exact text: {l}"));
-            assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0')), "{l}");
-            digits.parse::<u64>().unwrap()
-        })
-        .collect();
+    let mut progress = Vec::new();
+    for (at, raw) in &lines {
+        let l = String::from_utf8_lossy(raw);
+        if !l.contains("progress") { continue; }
+        // (exactly the text the host matches, key order included and LF-terminated: backup-binary.mjs PROGRESS_LINE)
+        let digits = l.strip_prefix("{\"v\":1,\"progress\":{\"done_bytes\":").and_then(|r| r.strip_suffix("}}\n")).unwrap_or_else(|| panic!("not the line's exact text: {l:?}"));
+        assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0')), "{l:?}");
+        progress.push((*at, digits.parse::<u64>().unwrap()));
+    }
+    let done: Vec<u64> = progress.iter().map(|p| p.1).collect();
     assert!(done.len() >= 3, "a line a second over a save of several seconds, and the last: {done:?}");
     assert!(done.windows(2).all(|p| p[0] <= p[1]), "never goes down: {done:?}");
     assert!(done[0] < *done.last().unwrap(), "it moved: {done:?}");
     assert_eq!(*done.last().unwrap(), v["uploaded_bytes"].as_u64().unwrap(), "the last is the result's uploaded_bytes");
+    // (the cadence: one a second, never a burst; the last line, at the stop, may come sooner)
+    let gaps: Vec<f64> = progress.windows(2).map(|p| p[1].0.duration_since(p[0].0).as_secs_f64()).collect();
+    let steady = &gaps[..gaps.len() - 1];
+    assert!(steady.iter().all(|g| (0.8..=2.5).contains(g)), "about one a second: {gaps:?}");
     let _ = fs::remove_dir_all(&src);
 }

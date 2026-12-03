@@ -118,14 +118,16 @@ def check_agent_message(m, ctx):
         return {"deliver": False, "fetch": {"chain": fetch_chain, "grant": fetch_grant}}
     if sg["body"]["host"] != m["from_host"] or rg["body"]["host"] != m["to_host"]:
         refuse("not_granted", "a grant of another host")
-    return check_agent_rights(m, {**ctx, "sender_grant": sg["body"], "recipient_grant": rg["body"]})
+    # (ctx itself, never a copy: its callbacks see it as the caller made it)
+    return check_agent_rights(m, ctx, sg["body"], rg["body"])
 
 
-def check_agent_rights(m, ctx):
+def check_agent_rights(m, ctx, sg=None, rg=None):
     """The rights half of check_agent_message, the same for a pair on one host: ctx { sender_grant, recipient_grant
-    (grant bodies), now, sent_in_window(agent), active(agent) }. The same checks, in the same order, as
-    checkAgentRights."""
-    sg, rg = ctx["sender_grant"], ctx["recipient_grant"]
+    (grant bodies), now, sent_in_window(agent), active(agent) }; sg and rg, when given, are the grant bodies instead of
+    ctx's. The same checks, in the same order, as checkAgentRights."""
+    sg = ctx["sender_grant"] if sg is None else sg
+    rg = ctx["recipient_grant"] if rg is None else rg
     for g in (sg, rg):
         if ctx["now"] < g["not_before_ms"] or (g["not_after_ms"] is not None and ctx["now"] >= g["not_after_ms"]):
             refuse("grant_expired")

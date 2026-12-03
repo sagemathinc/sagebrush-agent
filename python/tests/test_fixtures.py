@@ -298,6 +298,25 @@ class FleetFixtures(Cases):
             return "deliver" if r["deliver"] else " ".join(["fetch"] + [k for k in ("chain", "grant") if r["fetch"][k]])
 
         self.each("host_messages", ((c["name"], run(c), c["outcome"] if c["expect"] == "ok" else c["expect"]) for c in M["cases"]))
+
+    def test_host_message_ctx_as_given(self):
+        # (check_agent_message hands the receiver's own ctx to the rights half, never a copy: a ctx whose callbacks come
+        #  from its class, here a dict subclass's __missing__, still delivers)
+        M = self.F["host_messages"]
+        chain = replay([enc(x) for x in M["chain"]], self.ctx)
+        cert = verify_host_cert(enc(M["host_cert"]), {**self.ctx, "chain": chain})
+        c = next(c for c in M["cases"] if c["name"] == "a message")
+        body = verify_host_message(enc(c["bytes"]), {**self.ctx, "cert": cert, "host_revoked": lambda _: False})["body"]
+
+        class Ctx(dict):
+            def __missing__(self, k):
+                if k == "active":
+                    return lambda agent: any(a["agent"] == agent for a in self["recipient_grant"]["body"]["agents"])
+                raise KeyError(k)
+
+        ctx = Ctx(host=M["host"], channel=M["channel"], chain=chain, sender_grant=M["grants"]["sender"], recipient_grant=M["grants"]["recipient"],
+                  now=self.F["now_ms"], seen=lambda frm, i: False, sent_in_window=lambda _: 0)
+        self.assertEqual(check_agent_message(body, ctx), {"deliver": True, "op": "message.send"})
         self.each("network_pairs", ((c["name"], pair_allowed(c["tag"], c["from"], c["to"], c["grants"]), c["allowed"]) for c in M["pairs"]))
 
     def test_fleet_heads(self):

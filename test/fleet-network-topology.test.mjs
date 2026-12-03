@@ -8,7 +8,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { checkAgentRights, newId, pairAllowed } from "../lib/fleet/index.mjs";
+import { checkAgentMessage, checkAgentRights, newId, pairAllowed, replayChain, verifyHostCert, verifyHostMessage } from "../lib/fleet/index.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const NOW = Date.now();
@@ -79,22 +79,39 @@ const rel = (p) => relative(REPO, p).split(sep).join("/");
 const walk = (dir, ext) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name), ext) : e.name.endsWith(ext) ? [join(dir, e.name)] : []));
 
 /**
- * The lines that pair two agents by tag without the network rule: a JS line testing one `.tags` against another's
- * (some/every/filter/find with includes), or a Python line testing one agent's tag `in` another's `["tags"]` (not a
- * `for` over them), that doesn't call pairAllowed / pair_allowed.
+ * The file's logical lines, [first line number, live text]: a physical line cut at its first comment marker (cutting at
+ * one inside a string can only hide a call, never invent one, so the census errs toward reporting), then joined with the
+ * next while a bracket it opened is still open (Python's ( [ {, JavaScript's ( [: never a block's braces, so a function
+ * body stays its own lines), or while the next line continues it (leading . && || ? and or) or it ends in a \ or an
+ * operator. Brackets inside a one-line string literal don't count. A census of the library's own code, not a parser.
+ */
+function logical(text, py) {
+  const out = [];
+  let cur = null, depth = 0;
+  text.split("\n").forEach((line, i) => {
+    const live = py ? line.split("#")[0] : line.split("//")[0].split("/*")[0];
+    const goesOn = cur !== null && (depth > 0 || /^\s*(\.|&&|\|\||\?|and\b|or\b)/.test(live) || /(\\|&&|\|\||=>|\band|\bor|[=+?])\s*$/.test(cur.text));
+    if (goesOn) cur.text += ` ${live}`;
+    else { cur = { line: i + 1, text: live }; out.push(cur); depth = 0; }
+    for (const ch of live.replace(/(["'`])(?:\\.|(?!\1).)*\1/g, "")) depth = Math.max(0, depth + ((py ? "([{" : "([").includes(ch) ? 1 : (py ? ")]}" : ")]").includes(ch) ? -1 : 0));
+  });
+  return out.map((l) => [l.line, l.text.replace(/\s+/g, " ")]);
+}
+
+/**
+ * The logical lines that pair two agents by tag without the network rule: JS testing one `.tags` against another's
+ * (some/every/filter/find with includes), or Python testing one agent's tag `in` another's `["tags"]` (not a `for` over
+ * them), that don't call pairAllowed / pair_allowed. Reported at the logical line's first physical line.
  */
 function census(files) {
   const out = [];
   for (const [path, text] of files) {
     const py = path.endsWith(".py");
-    text.split("\n").forEach((line, i) => {
-      const pairs = py ? (line.match(/\[["']tags["']\]/g) ?? []).length >= 2 && /(?<!for\s)\b\w+\s+in\s+\w+\[["']tags["']\]/.test(line)
-        : /\.tags\.(some|every|filter|find)\(/.test(line) && /\.tags\.includes\(/.test(line);
-      // (the rule's call must stand before any comment marker on the line: cutting at the first marker, even one inside
-      //  a string, can only hide a call, never invent one, so the census errs toward reporting a line)
-      const live = py ? line.split("#")[0] : line.split("//")[0].split("/*")[0];
-      if (pairs && !(py ? /\bpair_allowed\(/ : /\bpairAllowed\(/).test(live)) out.push(`${rel(path)}:${i + 1}`);
-    });
+    for (const [n, live] of logical(text, py)) {
+      const pairs = py ? (live.match(/\[["']tags["']\]/g) ?? []).length >= 2 && /(?<!for\s)\b\w+\s+in\s+\w+\[["']tags["']\]/.test(live)
+        : /\.tags\s*\.\s*(some|every|filter|find)\(/.test(live) && /\.tags\s*\.\s*includes\(/.test(live);
+      if (pairs && !(py ? /\bpair_allowed\(/ : /\bpairAllowed\(/).test(live)) out.push(`${rel(path)}:${n}`);
+    }
   }
   return out;
 }
@@ -114,6 +131,35 @@ test("the census: every place that pairs two agents by their tags goes through t
   // (a call written only in a comment is none)
   assert.deepEqual(census([[join(REPO, "lib/x.mjs"), "  if (!from.tags.some((t) => to.tags.includes(t))) refuse(); // pairAllowed(t, a, b)"]]), ["lib/x.mjs:1"]);
   assert.deepEqual(census([[join(REPO, "python/x.py"), '    if not any(t in to["tags"] for t in frm["tags"]):  # pair_allowed(t)']]), ["python/x.py:1"]);
+  // (an intersection wrapped across lines is one: in either language, with the rule's call or without it)
+  const js = (src) => census([[join(REPO, "lib/x.mjs"), src]]), py = (src) => census([[join(REPO, "python/x.py"), src]]);
+  assert.deepEqual(js("function f() {\n  if (!from.tags.some((t) =>\n    to.tags.includes(t))) refuse();\n}"), ["lib/x.mjs:2"]);
+  assert.deepEqual(js("  const shared = from.tags\n    .filter((t) => {\n      return to.tags.includes(t);\n    });"), ["lib/x.mjs:1"]);
+  assert.deepEqual(js("  if (!from.tags.some((t) => to.tags\n    .includes(t))) refuse();"), ["lib/x.mjs:1"]);
+  assert.deepEqual(py('    if not any(\n        t in to["tags"]\n        for t in frm["tags"]\n    ):\n        refuse()'), ["python/x.py:1"]);
+  assert.deepEqual(py('    if not any(t in to["tags"] \\\n        for t in frm["tags"]): refuse()'), ["python/x.py:1"]);
+  assert.deepEqual(js("  if (!from.tags.some((t) =>\n    to.tags.includes(t) &&\n    pairAllowed(t, a, b, [sg, rg]))) refuse();"), []);
+  assert.deepEqual(py('    if not any(\n        t in to["tags"] and pair_allowed(t, a, b, [sg, rg])\n        for t in frm["tags"]\n    ):'), []);
+  // (a call in a neighbouring statement, or elsewhere in the same function, clears nothing)
+  assert.deepEqual(js("function f() {\n  const ok = pairAllowed(t, a, b, g);\n  if (!from.tags.some((t) =>\n    to.tags.includes(t))) refuse();\n}"), ["lib/x.mjs:3"]);
+  assert.deepEqual(py('def f():\n    ok = pair_allowed(t, a, b, g)\n    if not any(\n        t in to["tags"] for t in frm["tags"]):\n        refuse()'), ["python/x.py:3"]);
+  // (a bracket inside a string doesn't hold a line open)
+  assert.deepEqual(js('  log("(");\n  pairAllowed(t, a, b, g);\n  if (!from.tags.some((t) => to.tags.includes(t))) refuse();'), ["lib/x.mjs:3"]);
+});
+
+test("checkAgentMessage calls the receiver's callbacks on the receiver's own ctx: a prototype method, and an own method reading its { gen, digest, body } grant through `this`", async () => {
+  const F = JSON.parse(readFileSync(join(REPO, "test/fixtures/fleet-fixtures.json"), "utf8")), M = F.host_messages;
+  const enc = (s) => new TextEncoder().encode(s), base = { aud: F.aud, fleet: F.ids.fleet };
+  const chain = await replayChain(M.chain.map(enc), base);
+  const cert = await verifyHostCert(enc(M.host_cert), { ...base, chain });
+  const { body } = await verifyHostMessage(enc(M.cases.find((c) => c.name === "a message").bytes), { ...base, cert, hostRevoked: () => false });
+  const fields = () => ({ host: M.host, channel: M.channel, chain, senderGrant: M.grants.sender, recipientGrant: M.grants.recipient, now: F.now_ms });
+  function active(agent) { return this.recipientGrant.body.agents.some((a) => a.agent === agent); }
+  class Ctx { constructor() { Object.assign(this, fields()); } seen() { return false; } sentInWindow() { return 0; } }
+  Ctx.prototype.active = active;
+  const deliver = { deliver: true, op: "message.send" };
+  assert.deepEqual(checkAgentMessage(body, new Ctx()), deliver, "prototype methods");
+  assert.deepEqual(checkAgentMessage(body, { ...fields(), seen: () => false, sentInWindow: () => 0, active }), deliver, "an own method reading this");
 });
 
 test("the census: every grant verifier enforces the network rules (checkNetworks, check_networks), so none can admit what another refuses", () => {

@@ -941,3 +941,45 @@ test("Codex at aca1abb: hub.recheckOne answers for the chain as it is when the c
   assert.equal(sess.ownerLive, false);
   ok.ws.close();
 });
+
+test("agent#273: with startHostListener running, user mode's own files provider (userDeps) takes dispatch's rule for a named agent: a host-scope files stream naming a granted agent that is stopped is served from that agent's workspace; a retired agent and one not in the grant are refused", async (t) => {
+  const { startHostListener, UserAgents, userDeps } = await import("../lib/fleet/host/user-mode.mjs");
+  const { chmodSync } = await import("node:fs");
+  const s = await setup(t);
+  await s.L.close();
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-files-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  chmodSync(dir, 0o700);
+  const stopped = s.agent, retired = newId(), stranger = newId();
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, host_engine: true, agents: [stopped, retired].map((agent) => ({ agent, broker: ["browser"] })) } })),
+    highwater: { gen: 3 } }, registry: { agent: () => ({ state: "running" }) }, deprovision: { record: () => null } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey }, store, sync: { snapshot: () => s.chain, sync: async () => ({ status: "current" }) } };
+  const d = await userDeps(dir, { terminated: new Promise(() => {}), out: () => {} });
+  const files = d.hub.providers.get("files");
+  // (a files stream as the page sends it: one request, the answer kept; or the stream's close)
+  const ask = async (agent) => {
+    const sent = [];
+    let closed = null;
+    const st = { async *[Symbol.asyncIterator]() { yield new TextEncoder().encode(JSON.stringify({ id: 1, verb: "workspace.read", params: { path: "/notes.txt" } })); },
+      async send(b) { sent.push(JSON.parse(new TextDecoder().decode(b))); }, close(reason, detail) { closed = { reason, detail }; } };
+    await files({ scope: "host", record: {} }).run(st, { agent });
+    return { sent, closed };
+  };
+  const agents = new UserAgents(join(dir, "run"));
+  agents.set(stopped, { active: false }); // (granted, its runner stopped)
+  mkdirSync(join(dir, "fence", "transferred"), { recursive: true });
+  writeFileSync(join(dir, "fence", "transferred", retired), ""); // (retired here: transferred away)
+  mkdirSync(join(dir, "agents", stopped, "home"), { recursive: true });
+  writeFileSync(join(dir, "agents", stopped, "home", "notes.txt"), "the stopped agent's file");
+  assert.equal((await ask(stopped)).closed?.detail, "no such agent", "no listener yet: the hub knows no agent");
+  const L = await startHostListener(x, { s: dir, agents, stop: currentReader(), hub: d.hub, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
+  t.after(() => L.close().catch(() => {}));
+  const ok = await ask(stopped);
+  assert.equal(ok.closed, null, JSON.stringify(ok));
+  assert.equal(ok.sent[0]?.ok, true, JSON.stringify(ok.sent));
+  assert.match(JSON.stringify(ok.sent[0].result), /the stopped agent's file/, "served from the stopped agent's workspace");
+  for (const [agent, why] of [[retired, "retired (transferred away)"], [stranger, "not in the grant"]]) {
+    const r = await ask(agent);
+    assert.deepEqual([r.sent.length, r.closed?.detail], [0, "no such agent"], why);
+  }
+});

@@ -99,6 +99,11 @@ impl State {
                 return Err(Fail::new("config_invalid", "the credential file's session_token must be non-empty visible ASCII"));
             }
         }
+        // (from here on, neither secret can reach a result's message or the log: redact.rs)
+        crate::redact::register(&s.secret_access_key);
+        if let Some(t) = &s.session_token {
+            crate::redact::register(t);
+        }
         Ok(Destination {
             endpoint: d.endpoint,
             bucket: d.bucket,

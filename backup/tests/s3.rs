@@ -822,8 +822,9 @@ fn redirects_are_refused() {
 }
 
 /// A loopback stand-in for S3 that records each request's head (lowercased) and answers 403: what the binary sends,
-/// without a server that speaks STS.
-fn recording_endpoint() -> (u16, Arc<Mutex<Vec<String>>>) {
+/// without a server that speaks STS. With `echo`, the 403's plain-text body is the request's head as received, as an
+/// endpoint that echoes the request into its error does (AWS's SignatureDoesNotMatch echoes the canonical request).
+fn recording_endpoint_with(echo: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let heads = Arc::new(Mutex::new(Vec::new()));
@@ -839,10 +840,21 @@ fn recording_endpoint() -> (u16, Arc<Mutex<Vec<String>>>) {
                 }
             }
             h.lock().unwrap().push(String::from_utf8_lossy(&got).to_ascii_lowercase());
-            let _ = write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            // (with echo, a HEAD (whose answer has no body) is told 404, so the request after it gets the echoing 403)
+            if echo && got.starts_with(b"HEAD ") {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+            let body = if echo { got.clone() } else { Vec::new() };
+            let _ = write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
         }
     });
     (port, heads)
+}
+
+fn recording_endpoint() -> (u16, Arc<Mutex<Vec<String>>>) {
+    recording_endpoint_with(false)
 }
 
 /// A host whose destination is `port` on loopback, with `credential` as its credential file.
@@ -897,6 +909,38 @@ fn a_session_token_is_signed_into_every_request_and_a_bad_one_is_refused_unsent(
         assert_eq!(code(&v), "config_invalid", "{what}: {v}");
         thread::sleep(Duration::from_millis(50));
         assert!(heads.lock().unwrap().is_empty(), "{what}: refused before any request");
+    }
+}
+
+/// An error body that echoes the request (its headers, the session token among them) never puts a destination secret in
+/// the result's message or on stderr: both are redacted (redact.rs), and the echo does reach the message otherwise.
+#[test]
+fn an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr() {
+    const TOKEN: &str = "jwt/ECHOtoken.Zz9+q=";
+    const SECRET: &str = "SECRETsk-echo-77";
+    let (port, heads) = recording_endpoint_with(true);
+    let h = host_at(port, "sts-echo", &json!({ "access_key_id": "k", "secret_access_key": SECRET, "session_token": TOKEN }).to_string());
+    let pid = std::process::id().to_string();
+    let mut c = Command::new(BIN)
+        .args(["--state", h.state.to_str().unwrap(), "--secrets", h.secrets.to_str().unwrap(), "--cache", h.cache.to_str().unwrap(), "--parent-pid", &pid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(json!({ "op": "init" }).to_string().as_bytes()).unwrap();
+    let out = c.wait_with_output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!heads.lock().unwrap().is_empty(), "the stand-in was asked");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.to_ascii_lowercase().contains("x-amz-security-token"), "the echoed request reached the message (else this row tests nothing): {msg}");
+    assert!(msg.contains("[redacted]"), "{msg}");
+    for (what, text) in [("the result", stdout.as_ref()), ("stderr", stderr.as_ref())] {
+        for secret in [TOKEN, SECRET, "jwt%2FECHOtoken.Zz9%2Bq%3D"] {
+            assert!(!text.contains(secret), "{what} holds a secret ({secret}): {text}");
+        }
     }
 }
 

@@ -30,7 +30,8 @@ impl Log for Capture {
             CACHE_FULL.store(true, Ordering::Relaxed);
         }
         if LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES {
-            let line: String = text.chars().take(400).collect();
+            // (no destination secret in the log, removed before the line is cut: redact.rs)
+            let line: String = crate::redact::scrub(&text).chars().take(400).collect();
             let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), line);
         }
     }

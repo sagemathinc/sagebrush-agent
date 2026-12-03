@@ -550,6 +550,70 @@ test("a page's next message is taken only once fd 3 has room again: one message 
   await within(a.ran, "a's end");
 });
 
+test("a person page that closed done shares nothing more, and the share op's lookup no longer finds it (Codex f8defe7e 1)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.push({ deaf: 1 });
+  await until(() => a.s.sent.some((m) => m.deaf), "the child stopped reading");
+  const pad = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 3; i++) a.s.push({ echo: pad, i });
+  await until(() => t.sessions._sessions.get(KEY).full, "fd 3 full");
+  const page = attachmentOf(t, a.s);
+  a.s.endDone();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(t.sessions.share({ key: KEY, agent: "a1", owner: page }), { error: "only a person's page on the session shares it" });
+  assert.equal(t.sessions.personAttachment(host, a.s.id, KEY), null);
+  assert.deepEqual(t.sessions.list("a1"), []);
+  t.sessions.stop();
+  await within(a.ran, "a's end");
+});
+
+test("Stop sharing from the old owner after the key was re-opened: its share revoked, the new owner's kept (Codex f8defe7e 2)", async () => {
+  const t = setup();
+  const hubA = { scope: "host", record: { not_after_ms: Date.now() + 3600_000 } }, hubB = { scope: "host", record: { not_after_ms: Date.now() + 3600_000 } };
+  const a = openPerson(t, { session: KEY }, hubA);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const ag = fakeStream();
+  const agRan = t.sessions.attachAgent({ key: KEY, agent: "a1", stream: ag });
+  await until(() => ag.sent.some((m) => m.opened), "the agent attached");
+  const old = t.sessions._sessions.get(KEY);
+  a.s.push({ late_die: 1500 });
+  await until(() => old.exited, "the old engine's exit known");
+  const b = openPerson(t, { session: KEY }, hubB);
+  await until(() => b.s.sent.some((m) => m.opened), "b on a new child");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, b.s) });
+  assert.equal(t.sessions.unshare({ key: KEY, agent: "a1", hub: hubA }).revoked, true);
+  assert.deepEqual(ag.closes, [["error", "revoked: stop sharing"]]);
+  await within(agRan, "the old agent's end");
+  assert.equal(t.sessions.list("a1").length, 1, "the new owner's share is kept");
+  t.sessions.stop();
+  await within(a.ran, "a's end");
+  await within(b.ran, "b's end");
+});
+
+test("Stop sharing while the agent's ended page still waits for credit: closed at once, nothing more delivered (Codex f8defe7e 3)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const ag = fakeStream();
+  const agRan = t.sessions.attachAgent({ key: KEY, agent: "a1", stream: ag });
+  await until(() => ag.sent.some((m) => m.opened), "the agent attached");
+  ag.hold();
+  for (const k of [1, 2, 3]) ag.push({ echo: k });
+  ag.push({ slow: 1 }); // (the child closes the agent's page 1013 behind its three replies)
+  await until(() => !attachmentOf(t, ag), "the agent's page ended by the child");
+  assert.equal(t.sessions.unshare({ key: KEY, agent: "a1" }).revoked, true);
+  assert.deepEqual(ag.closes, [["error", "revoked: stop sharing"]]);
+  ag.release();
+  await within(agRan, "the agent's end");
+  assert.ok(!ag.sent.some((m) => m.exit || m.echoed === 2 || m.echoed === 3), "nothing after the revoke");
+  t.sessions.stop();
+  await within(a.ran, "a's end");
+});
+
 test("stop() also closes pages the child ended that still wait for credit: error, the host is stopping (Codex 9d756941 3)", async () => {
   const t = setup();
   const a = openPerson(t);

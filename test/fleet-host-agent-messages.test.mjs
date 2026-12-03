@@ -233,6 +233,12 @@ test("a message to an agent on the same host: the receiving checks under this ho
   // (a resend of the same id, as after a crash before the outcome was recorded: delivered, not again)
   assert.deepEqual(h.pm.local(m), { status: "delivered" });
   assert.equal(h.inbox(b).length, 1);
+  // (and after the delivery, the ledger answers first: the recipient retired and the right gone since, the resend is
+  // still the delivered message, not a refusal of a new one, and nothing more lands)
+  h.active.delete(b);
+  h.setGrant(grantOf([{ agent: a, broker: [], tags: [tag] }, { agent: b, broker: [], tags: [tag] }]));
+  assert.deepEqual(h.pm.local(m), { status: "delivered" });
+  assert.equal(h.inbox(b).length, 1);
   assert.deepEqual(h.audits.at(-1), { local_message: { id: m.id, status: "delivered", reason: null } }, "metadata only");
   assert.ok(!JSON.stringify(h.audits).includes("lattice"), "never the text");
 });

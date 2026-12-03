@@ -1236,3 +1236,38 @@ test("deliverMany: one batch to many agents and many messages to one agent, each
   assert.equal(again[1].error?.code, "bad_form");
   assert.equal(readdirSync(join(s, "inbox", A)).length, 50);
 });
+
+test("same-host messages in batches (localMany, the sender's batch path): every message exactly once with its own outcome, a refused one refused; the rate counts the batch's own earlier admissions; an outcome batch that fails to record is recorded later, never sent again", async (t) => {
+  const s = tmpDir("sb-local-batch-");
+  const tag = newId(), senders = [newId(), newId(), newId()], recips = Array.from({ length: 40 }, newId), off = newId();
+  const grant = grantOf([...senders, ...recips, off].map((agent) => ({ agent, broker: ["messages"], tags: [tag] })));
+  let failFinish = 1;
+  const outbox = new Outbox(s, { self: SELF.host });
+  const realFinishMany = outbox.finishMany.bind(outbox);
+  outbox.finishMany = async (xs) => { if (failFinish-- > 0) throw Object.assign(new Error("EIO"), { code: "EIO" }); return realFinishMany(xs); };
+  const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: (x) => x !== off, marks: { isDelivered: () => false }, keepLocal: (id) => outbox.keeps(id) });
+  const wakes = [];
+  const snd = sender({ self: SELF, outbox, timers: { set: (fn) => { wakes.push(fn); return wakes.length; }, clear: () => {} }, local: (m) => pm.local(m), localMany: (ms) => pm.localMany(ms),
+    localDelivered: (id) => pm.localDelivered(id), resolve: async () => null, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); },
+    chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+  t.after(() => snd.stop());
+  const ms = [];
+  for (const from of senders) for (const to of recips) ms.push(outbox.enqueue({ from_agent: from, to_host: SELF.host, to_agent: to, text: `${from} to ${to}` }));
+  const refused = outbox.enqueue({ from_agent: senders[0], to_host: SELF.host, to_agent: off, text: "to an inactive agent" });
+  snd.kick(SELF.host);
+  await snd.idle();
+  // (the first outcome batch failed to record: nothing sent twice, all recorded on the next pass)
+  wakes.at(-1)?.();
+  await snd.idle();
+  for (const m of ms) assert.equal(outbox.outcome(m.id)?.status, "delivered", m.text);
+  assert.deepEqual([outbox.outcome(refused.id)?.status, outbox.outcome(refused.id)?.reason], ["refused", "not_granted"]);
+  for (const r of recips) assert.equal(readdirSync(join(s, "inbox", r)).filter((f) => f.endsWith(".json")).length, senders.length, "each once");
+  // (the rate: 70 from one sender in one batch, 60 admitted, the rest retry rate)
+  const many = Array.from({ length: 70 }, (_, i) => ({ id: newId(), from_agent: senders[1], to_host: SELF.host, to_agent: recips[i % recips.length], text: `r${i}`, not_after_ms: Date.now() + 60_000 }));
+  const pm2 = peerMessages({ self: SELF, stateDir: tmpDir("sb-local-rate-"), chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: () => true, marks: { isDelivered: () => false }, keepLocal: () => true });
+  const rs = await pm2.localMany(many);
+  assert.equal(rs.filter((r) => r.status === "delivered").length, 60);
+  assert.ok(rs.slice(60).every((r) => r.status === "retry" && r.reason === "rate" && r.retry_after_ms > 0));
+});

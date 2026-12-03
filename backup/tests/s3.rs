@@ -821,51 +821,6 @@ fn redirects_are_refused() {
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the redirect target got no connection");
 }
 
-/// The names directly under a repository prefix, as the filer lists them (files and directories alike).
-fn prefix_names(w: &Weed, path: &str) -> Vec<String> {
-    let v: Value = serde_json::from_str(&http_body(w.filer, &format!("/buckets/qual/{path}?limit=1000"))).unwrap_or(Value::Null);
-    let mut out: Vec<String> = v["Entries"].as_array().cloned().unwrap_or_default().iter()
-        .map(|e| e["FullPath"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string())
-        .collect();
-    out.sort();
-    out
-}
-
-/// init writes the config and a key and nothing else: no directory markers (issue #291: 262 sequential marker PUTs made
-/// init take 45-70 s against a far region). A repository without markers saves and restores, and so does one made
-/// with them (as every repository before this was): listing skips anything but a file.
-#[test]
-fn init_writes_only_the_config_and_a_key_and_repositories_with_or_without_markers_save_and_restore() {
-    let Some(bin) = weed() else { return };
-    let w = start_weed(&bin);
-    for (prefix, markers) in [("nomark", false), ("marked", true)] {
-        let h = host(&w, prefix);
-        assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true, "{prefix}");
-        assert_eq!(prefix_names(&w, &format!("{prefix}/")), vec!["config".to_string(), "keys".to_string()], "{prefix}: only the config and keys/ after init");
-        assert_eq!(prefix_names(&w, &format!("{prefix}/keys/")).len(), 1, "{prefix}: one key");
-        if markers {
-            // (an older repository: the 6 type directories and data/00..ff, made as the filer makes directories)
-            let mut dirs: Vec<String> = ["data", "index", "snapshots", "keys", "locks"].iter().map(|d| d.to_string()).collect();
-            dirs.extend((0u8..=255).map(|i| format!("data/{i:02x}")));
-            for d in &dirs {
-                let st = http_status(w.filer, "POST", &format!("/buckets/qual/{prefix}/{d}/"));
-                assert!(matches!(st, Some(200..=201 | 409)), "{prefix}: mkdir {d} (409: already there): {st:?}");
-            }
-            assert_eq!(prefix_names(&w, &format!("{prefix}/data/")).len(), 256, "{prefix}: the markers are there");
-        }
-        let src = tmpdir("init-src");
-        fs::write(src.join("a"), b"hello, init").unwrap();
-        let v = run(&h, json!({ "op": "backup", "sources": [src.clone()], "host": "h1" }));
-        assert_eq!(v["ok"], true, "{prefix}: {v}");
-        let snap = snapshot_ids(&h);
-        assert_eq!(snap.len(), 1, "{prefix}: {snap:?}");
-        let (dst, dig) = staged("init-dst");
-        let r = run(&h, json!({ "op": "restore", "snapshot": snap[0], "dest": dst.clone(), "digests": dig }));
-        assert_eq!(r["ok"], true, "{prefix}: {r}");
-        let got = walk_find(&dst, "a").map(|p| fs::read(p).unwrap());
-        assert_eq!(got.as_deref(), Some(&b"hello, init"[..]), "{prefix}: the file restored");
-        let _ = fs::remove_dir_all(&src);
-        let _ = fs::remove_dir_all(&dst);
 /// A loopback stand-in for S3 that records each request's head (exactly as received) and answers 403: what the binary sends,
 /// without a server that speaks STS. With `echo`, the 403's plain-text body is the request's head as received, as an
 /// endpoint that echoes the request into its error does (AWS's SignatureDoesNotMatch echoes the canonical request).
@@ -991,6 +946,54 @@ fn an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr
         for secret in [TOKEN, SECRET, "jwt%2FECHOtoken.Zz9%2Bq%3D", "jwt%2fECHOtoken.Zz9%2bq%3d", "jwt%2FECHOtoken.Zz9%2bq%3D", r"jwt\/ECHOtoken", "ECHOtoken.Zz9"] {
             assert!(!text.contains(secret), "{what} holds a secret ({secret}): {text}");
         }
+    }
+}
+
+/// The names directly under a repository prefix, as the filer lists them (files and directories alike).
+fn prefix_names(w: &Weed, path: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(&http_body(w.filer, &format!("/buckets/qual/{path}?limit=1000"))).unwrap_or(Value::Null);
+    let mut out: Vec<String> = v["Entries"].as_array().cloned().unwrap_or_default().iter()
+        .map(|e| e["FullPath"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+/// init writes the config and a key and nothing else: no directory markers (issue #291: 262 sequential marker PUTs made
+/// init take 45-70 s against a far region). A repository without markers saves and restores, and so does one made
+/// with them (as every repository before this was): listing skips anything but a file.
+#[test]
+fn init_writes_only_the_config_and_a_key_and_repositories_with_or_without_markers_save_and_restore() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    for (prefix, markers) in [("nomark", false), ("marked", true)] {
+        let h = host(&w, prefix);
+        assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true, "{prefix}");
+        assert_eq!(prefix_names(&w, &format!("{prefix}/")), vec!["config".to_string(), "keys".to_string()], "{prefix}: only the config and keys/ after init");
+        assert_eq!(prefix_names(&w, &format!("{prefix}/keys/")).len(), 1, "{prefix}: one key");
+        if markers {
+            // (an older repository: the 6 type directories and data/00..ff, made as the filer makes directories)
+            let mut dirs: Vec<String> = ["data", "index", "snapshots", "keys", "locks"].iter().map(|d| d.to_string()).collect();
+            dirs.extend((0u8..=255).map(|i| format!("data/{i:02x}")));
+            for d in &dirs {
+                let st = http_status(w.filer, "POST", &format!("/buckets/qual/{prefix}/{d}/"));
+                assert!(matches!(st, Some(200..=201 | 409)), "{prefix}: mkdir {d} (409: already there): {st:?}");
+            }
+            assert_eq!(prefix_names(&w, &format!("{prefix}/data/")).len(), 256, "{prefix}: the markers are there");
+        }
+        let src = tmpdir("init-src");
+        fs::write(src.join("a"), b"hello, init").unwrap();
+        let v = run(&h, json!({ "op": "backup", "sources": [src.clone()], "host": "h1" }));
+        assert_eq!(v["ok"], true, "{prefix}: {v}");
+        let snap = snapshot_ids(&h);
+        assert_eq!(snap.len(), 1, "{prefix}: {snap:?}");
+        let (dst, dig) = staged("init-dst");
+        let r = run(&h, json!({ "op": "restore", "snapshot": snap[0], "dest": dst.clone(), "digests": dig }));
+        assert_eq!(r["ok"], true, "{prefix}: {r}");
+        let got = walk_find(&dst, "a").map(|p| fs::read(p).unwrap());
+        assert_eq!(got.as_deref(), Some(&b"hello, init"[..]), "{prefix}: the file restored");
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 }
 

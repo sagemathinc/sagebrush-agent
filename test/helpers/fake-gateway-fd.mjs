@@ -13,6 +13,7 @@
 //   {"utf8": n}  -> n two-byte characters on stdout and on stderr
 //   {"spawn_stubborn": 1} -> a subprocess in its group that ignores SIGTERM, {"child": pid}
 //   {"exit_on_term": 1} -> from now on SIGTERM ends this process (its default)
+//   {"write_file": name, "bytes": n} -> a (sparse) n-byte file `name` in its working directory, then {"wrote": n}
 import { Socket } from "node:net";
 import { spawn } from "node:child_process";
 const io = new Socket({ fd: Number(process.argv[process.argv.indexOf("--gateway-fd") + 1]), readable: true, writable: true });
@@ -40,6 +41,7 @@ io.on("data", (c) => {
     else if (m.ascii_then_e) process.stdout.write("a".repeat(m.ascii_then_e) + "\u00e9");
     else if (m.utf8) { process.stdout.write("\u00e9".repeat(m.utf8)); process.stderr.write("\u00e9".repeat(m.utf8)); }
     else if (m.spawn_stubborn) { const s = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000)"], { stdio: "ignore" }); out({ child: s.pid }); }
+    else if (m.write_file) { const f = fsmod.openSync(m.write_file, "w"); fsmod.ftruncateSync(f, m.bytes); fsmod.closeSync(f); out({ wrote: m.bytes }); }
     else if (m.exit_on_term) { process.removeAllListeners("SIGTERM"); out({ ok: 1 }); }
   }
 });

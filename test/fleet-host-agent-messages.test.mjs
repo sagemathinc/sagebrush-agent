@@ -704,8 +704,8 @@ test("the MCP server answers anything but a JSON-RPC 2.0 request (another versio
     assert.deepEqual([r.id, r.error?.code], [null, -32600], id);
   }
   // (params, when present, is an object or an array: anything else is invalid, and the next request is still served)
-  for (const params of ["false", "1", '"x"', "null"]) {
-    const r = await raw(`{"jsonrpc":"2.0","id":"p","method":"ping","params":${params}}`, (l) => l.id === "p" && l.error);
+  for (const [i, params] of ["false", "1", '"x"', "null"].entries()) {
+    const r = await raw(`{"jsonrpc":"2.0","id":"p${i}","method":"ping","params":${params}}`, (l) => l.id === `p${i}`);
     assert.equal(r.error.code, -32600, params);
     assert.deepEqual((await rpc(`ok-${params}`, "ping", {})).result, {}, `after params ${params}`);
   }
@@ -746,4 +746,52 @@ test("a delivered mark keeps the message's fingerprint: the ledger calls an ackn
     assert.equal(L.state(host, id), "done", String(fp));
     assert.deepEqual(readdirSync(join(st, "inbox", agent)).filter((x) => x.endsWith(".json")), files, String(fp));
   }
+});
+
+test("a journal append that fails partway while recovering is never swallowed: the load fails (torn), nothing is appended after the fragment, and a later healthy start delivers and reports both messages", async (t) => {
+  const s = tmpDir("sb-torn-");
+  const dir = join(s, "peer"), journal = join(dir, "delivered.jsonl");
+  let clock = 1000;
+  const host = newId(), agent = newId(), a = newId();
+  const outbox = new Outbox(s, { self: host, now: () => clock });
+  const options = { stateDir: s, now: () => clock, keep: () => true, marks: { isDelivered: () => false } };
+  const msg = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:x:y", body, from: { kind: "agent", name: "a@h" } });
+  // (fs whose append of `id`'s done writes 12 bytes, then fails: at most `n` times)
+  const partial = (id, n) => {
+    let left = n;
+    return new Proxy(fs, { get: (o, k) => (k === "writeSync" ? (fd, buf, off, len) => {
+      const text = String(buf);
+      if (left > 0 && text.includes('"k":"done"') && text.includes(id)) { left--; o.writeSync(fd, buf, off, Math.min(12, len)); throw Object.assign(new Error("partial"), { code: "EIO" }); }
+      return o.writeSync(fd, buf, off, len);
+    } : o[k]) });
+  };
+  const wellFormed = () => fs.readFileSync(journal, "utf8").split("\n").filter(Boolean).every((l) => { try { JSON.parse(l); return true; } catch { return false; } });
+
+  // (A delivered, its done lost: the recovering start's done append fails partway, and the start fails)
+  new DeliveryLedger(dir, options).deliver({ from_host: host, id: a, agent, not_after_ms: 61_000, m: msg("first") });
+  fs.writeFileSync(journal, fs.readFileSync(journal, "utf8").split("\n").filter((l) => !l.includes('"k":"done"')).join("\n"));
+  assert.throws(() => new DeliveryLedger(dir, { ...options, fsx: partial(a, 1) }), (e) => e.code === "EIO");
+  // (on the live path too: B's done fails partway, then the reload at C's deliver fails the same way; neither appends
+  //  after the fragment)
+  const L = new DeliveryLedger(dir, options);
+  assert.equal(L.state(host, a), "done", "a healthy start finishes A");
+  clock = 1001;
+  const b = outbox.enqueue({ from_agent: newId(), to_host: host, to_agent: agent, text: "second", life_ms: 60_000 });
+  const live = new DeliveryLedger(dir, { ...options, fsx: partial(b.id, 2) });
+  assert.throws(() => live.deliver({ from_host: host, id: b.id, agent, not_after_ms: b.not_after_ms, m: msg("second") }), (e) => e.code === "EIO");
+  const c = newId();
+  assert.throws(() => live.deliver({ from_host: host, id: c, agent, not_after_ms: b.not_after_ms, m: msg("third") }), (e) => e.code === "EIO", "the reload fails, never appending C after the fragment");
+  assert.equal(live.state(host, c), null);
+  const seq = live.deliver({ from_host: host, id: c, agent, not_after_ms: b.not_after_ms, m: msg("third") });
+  assert.ok(fs.existsSync(join(s, "inbox", agent, `${seq}.json`)));
+  assert.ok(wellFormed(), "every journal line whole");
+  // (a healthy start at B's deadline: B and C done, and the sender reports B delivered)
+  clock = b.not_after_ms;
+  const healthy = new DeliveryLedger(dir, options);
+  assert.deepEqual([healthy.state(host, b.id), healthy.state(host, c)], ["done", "done"]);
+  const snd = sender({ self: { host }, outbox, now: () => clock, localDelivered: (id) => healthy.settle(host, id) === "done" });
+  t.after(() => snd.stop());
+  snd.kick(host);
+  await snd.idle();
+  assert.equal(outbox.outcome(b.id).status, "delivered");
 });

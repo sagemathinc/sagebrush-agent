@@ -2,17 +2,19 @@
 // (localMany), the sender's batch path and agentSend. Each row checks that every message is delivered exactly once
 // with its own outcome and none times out, reports p50 / p99 (enqueue to outcome) as a diagnostic, and holds a time
 // budget: 1000 messages within MANY_BUDGET_MS, a 100-recipient broadcast within BROADCAST_BUDGET_MS. No process is killed.
+// It runs alone, in CI's messages-load job (not under test/*.test.mjs): the budgets measure the host's messaging, not
+// the other test files sharing the disk.
 
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "./host-linux-only.mjs";
-import { newId, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs";
-import { agentSend } from "../lib/fleet/host/agent-send.mjs";
-import { Outbox } from "../lib/fleet/host/outbox.mjs";
-import { RATE_RETRY_MS, peerMessages } from "../lib/fleet/host/peer-messages.mjs";
-import { sender } from "../lib/fleet/host/sender.mjs";
-import { tmpDir } from "./tmp-dirs.mjs";
+import { test } from "../host-linux-only.mjs";
+import { newId, MESSAGE_RATE_PER_MIN } from "../../lib/fleet/index.mjs";
+import { agentSend } from "../../lib/fleet/host/agent-send.mjs";
+import { Outbox } from "../../lib/fleet/host/outbox.mjs";
+import { RATE_RETRY_MS, peerMessages } from "../../lib/fleet/host/peer-messages.mjs";
+import { sender } from "../../lib/fleet/host/sender.mjs";
+import { tmpDir } from "../tmp-dirs.mjs";
 
 /**
  * The time budgets. The targets: 1000 messages in a few seconds, a 100-recipient broadcast under 5 s. The first has
@@ -25,7 +27,7 @@ const SELF = { host: newId(), aud: "https://dev.sagebrush.space", fleet: newId()
 
 /**
  * One host's messaging for `agents` (all granted `messages`, one shared tag). `clock` is peerMessages' (the rate's)
- * clock. took(id) is a message's time from its send to its batch's answer (a broadcast's recipient: by its bid);
+ * and the sender's clock. took(id) is a message's time from its send to its batch's answer (a broadcast's recipient: by its bid);
  * the sender's waits are kept in `wakes`, run by the row.
  */
 function loadHost(t, agents, { clock = { now: Date.now() } } = {}) {
@@ -42,7 +44,7 @@ function loadHost(t, agents, { clock = { now: Date.now() } } = {}) {
     rs.forEach((r, i) => { if (r.status !== "retry") answeredAt.set(ms[i].bid ?? ms[i].id, at); });
     return rs;
   };
-  const snd = sender({ self: SELF, outbox, local: (m) => pm.local(m), localMany, localDelivered: (id) => pm.localDelivered(id), resolve: async () => null,
+  const snd = sender({ self: SELF, outbox, now: () => clock.now, local: (m) => pm.local(m), localMany, localDelivered: (id) => pm.localDelivered(id), resolve: async () => null,
     timers: { set: (fn) => { wakes.push(fn); return wakes.length; }, clear: () => {} }, hub: { peers: new Map() },
     sign: async () => { throw new Error("never signed"); }, chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
   t.after(() => snd.stop());
@@ -112,4 +114,21 @@ test("load: one sender to 100 agents of one host at once; as ONE broadcast, all 
   await H.snd.idle();
   for (const id of ids) assert.equal(H.outbox.outcome(id)?.status, "delivered");
   recips.forEach((r, i) => assert.deepEqual(H.inbox(r), ["to all", `one ${i}`], "exactly once"));
+});
+
+test("load: one agent's backlog never holds another's messages: 200 queued by one agent (60 delivered, 140 waiting for its rate) and a message sent after them by another is delivered at once, not after the wait", { timeout: 120_000 }, async (t) => {
+  const busy = newId(), other = newId(), recips = Array.from({ length: 100 }, newId);
+  const clock = { now: Date.now() };
+  const H = loadHost(t, [busy, other, ...recips], { clock });
+  const ids = (await Promise.all(Array.from({ length: 200 }, (_, i) => H.send(busy, { to: recips[i % 100], text: `b${i}` })))).map((r) => r.id);
+  await H.snd.idle();
+  assert.equal(ids.filter((id) => H.outbox.outcome(id)?.status === "delivered").length, MESSAGE_RATE_PER_MIN);
+  const after = await H.send(other, { to: recips[0], text: "not held" });
+  await H.snd.idle();
+  assert.equal(H.outbox.outcome(after.id)?.status, "delivered", "not behind the other agent's wait");
+  assert.equal(ids.filter((id) => H.outbox.outcome(id)?.status === "pending").length, 140, "the backlog still waits");
+  // (and the backlog goes on as the minutes pass, MESSAGE_RATE_PER_MIN a minute, each once)
+  for (let i = 0; i < 3; i++) { clock.now += RATE_RETRY_MS; H.wakes.splice(0).forEach((fn) => fn()); await H.snd.idle(); }
+  for (const id of ids) assert.equal(H.outbox.outcome(id)?.status, "delivered");
+  recips.forEach((r, i) => assert.equal(H.inbox(r).length, r === recips[0] ? 3 : 2));
 });

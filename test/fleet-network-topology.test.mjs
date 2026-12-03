@@ -2,7 +2,7 @@
 // shared fixtures (fleet-fixtures.json: grants and host_messages) carry the cases both implementations run; these rows
 // add a pair on ONE host (the same grant on both sides: being on the same host grants nothing) and the census: every
 // place that pairs two agents by their tags goes through pairAllowed (pair_allowed in Python), never a bare tag
-// intersection.
+// intersection, and every grant verifier enforces the network rules (by its behaviour, the shared fixture rows).
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -76,58 +76,6 @@ const rel = (p) => relative(REPO, p).split(sep).join("/");
  * Source text without its comments (block and line comments in JS, `#` comments in Python), for a census that must see
  * live calls only. Simple on purpose: the bodies it reads have no comment markers inside string literals.
  */
-/**
- * Source text as live code only: comments and string literals blanked (a call written in either is no call). JS: line
- * and block comments, '...' and "..." strings, and template literals, whose text is blanked while each ${} inside is
- * code again (scanned the same way, so a string nested in it is blanked too). Python: # comments, '...' and "..."
- * strings, and triple-quoted strings; a backslash escapes the next character in every kind. A call that only an
- * f-string or ${} holds still counts: blanking can only make the census fail, never pass.
- */
-function code(text, py) {
-  const n = text.length;
-  let i = 0, out = "";
-  // (a quoted string from text[i], its delimiter q (one or three characters): past its end, escapes skipped)
-  const skipString = (q) => {
-    i += q.length;
-    while (i < n && text.slice(i, i + q.length) !== q && !(q.length === 1 && text[i] === "\n")) i += text[i] === "\\" ? 2 : 1;
-    i += q.length;
-    out += '""';
-  };
-  // (JS from text[i]: until the end, or, inside a template's ${}, until its closing brace)
-  const scanJs = (inside) => {
-    let depth = 0;
-    while (i < n) {
-      const c = text[i], two = text.slice(i, i + 2);
-      if (inside && c === "}" && depth === 0) { i++; return; }
-      if (two === "//") { while (i < n && text[i] !== "\n") i++; continue; }
-      if (two === "/*") { const j = text.indexOf("*/", i + 2); i = j < 0 ? n : j + 2; out += " "; continue; }
-      if (c === '"' || c === "'") { skipString(c); continue; }
-      if (c === "`") {
-        i++; out += '"';
-        while (i < n && text[i] !== "`") {
-          if (text[i] === "\\") { i += 2; continue; }
-          if (text.slice(i, i + 2) === "${") { i += 2; out += " "; scanJs(true); out += " "; continue; }
-          i++;
-        }
-        i++; out += '"';
-        continue;
-      }
-      if (c === "{") depth++;
-      else if (c === "}") depth--;
-      out += c; i++;
-    }
-  };
-  if (!py) { scanJs(false); return out; }
-  while (i < n) {
-    const c = text[i], three = text.slice(i, i + 3);
-    if (c === "#") { while (i < n && text[i] !== "\n") i++; continue; }
-    if (three === '"""' || three === "\'\'\'") { skipString(three); continue; }
-    if (c === '"' || c === "'") { skipString(c); continue; }
-    out += c; i++;
-  }
-  return out;
-}
-
 const walk = (dir, ext) => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name), ext) : e.name.endsWith(ext) ? [join(dir, e.name)] : []));
 
 /**
@@ -142,7 +90,10 @@ function census(files) {
     text.split("\n").forEach((line, i) => {
       const pairs = py ? (line.match(/\[["']tags["']\]/g) ?? []).length >= 2 && /(?<!for\s)\b\w+\s+in\s+\w+\[["']tags["']\]/.test(line)
         : /\.tags\.(some|every|filter|find)\(/.test(line) && /\.tags\.includes\(/.test(line);
-      if (pairs && !(py ? /\bpair_allowed\(/ : /\bpairAllowed\(/).test(line)) out.push(`${rel(path)}:${i + 1}`);
+      // (the rule's call must stand before any comment marker on the line: cutting at the first marker, even one inside
+      //  a string, can only hide a call, never invent one, so the census errs toward reporting a line)
+      const live = py ? line.split("#")[0] : line.split("//")[0].split("/*")[0];
+      if (pairs && !(py ? /\bpair_allowed\(/ : /\bpairAllowed\(/).test(live)) out.push(`${rel(path)}:${i + 1}`);
     });
   }
   return out;
@@ -160,34 +111,23 @@ test("the census: every place that pairs two agents by their tags goes through t
   assert.deepEqual(census([[join(REPO, "python/x.py"), '    if not any(t in to["tags"] for t in frm["tags"]):']]), ["python/x.py:1"]);
   // (and the real sites, which call the rule, pass)
   assert.deepEqual(census([[join(REPO, "lib/x.mjs"), "  if (!from.tags.some((t) => to.tags.includes(t) && pairAllowed(t, a, b, [sg, rg]))) refuse();"]]), []);
+  // (a call written only in a comment is none)
+  assert.deepEqual(census([[join(REPO, "lib/x.mjs"), "  if (!from.tags.some((t) => to.tags.includes(t))) refuse(); // pairAllowed(t, a, b)"]]), ["lib/x.mjs:1"]);
+  assert.deepEqual(census([[join(REPO, "python/x.py"), '    if not any(t in to["tags"] for t in frm["tags"]):  # pair_allowed(t)']]), ["python/x.py:1"]);
 });
 
-test("the census: every grant verifier runs the network rules (checkNetworks, check_networks), so none can admit what another refuses", () => {
-  const src = (p) => readFileSync(join(REPO, p), "utf8");
-  // (each verifier's own body, from its definition to the next top-level definition)
-  const body = (text, start) => { const i = text.indexOf(start); assert.ok(i >= 0, start); const rest = text.slice(i + start.length); const j = rest.search(/\n(export |async function |function |def )/); return j < 0 ? rest : rest.slice(0, j); };
-  const verifiers = [
-    ["lib/fleet/core/verify.mjs", "export async function verifyGrant(", /\bcheckNetworks\(/],
-    ["lib/fleet/host/grant.mjs", "export function verifyGrant(", /\bcheckNetworks\(/],
-    ["python/sagebrush_fleet/verify.py", "def verify_grant(", /\bcheck_networks\(/],
-  ];
-  // (the call must be live code: a commented-out call counts as none)
-  for (const [file, start, call] of verifiers) assert.match(code(body(src(file), start), file.endsWith(".py")), call, file);
-  assert.doesNotMatch(code("  // checkNetworks(g);\n  /* checkNetworks(g); */\n  x(); // then checkNetworks(g)\n", false), /\bcheckNetworks\(/);
-  assert.doesNotMatch(code("    # check_networks(g)\n    x()  # check_networks(g)\n", true), /\bcheck_networks\(/);
-  assert.match(code("  checkNetworks(g); // checked\n", false), /\bcheckNetworks\(/);
-  // (nor does one written in a string literal)
-  for (const lit of ['"checkNetworks(g)"', "'checkNetworks(g)'", "`checkNetworks(g)`"]) assert.doesNotMatch(code(`  const s = ${lit};\n`, false), /\bcheckNetworks\(/, lit);
-  for (const lit of ['"check_networks(g)"', "'check_networks(g)'", '"""check_networks(g)"""', "'''\ncheck_networks(g)\n'''"]) assert.doesNotMatch(code(`    s = ${lit}\n`, true), /\bcheck_networks\(/, lit);
-  assert.match(code('  x("a // b"); checkNetworks(g);\n', false), /\bcheckNetworks\(/, "a // inside a string isn't a comment");
-  // (nor in a template nested in a template's ${}, nor in a Python string with an escaped delimiter)
-  assert.doesNotMatch(code("  const s = `a ${`checkNetworks(g)`} b`;\n", false), /\bcheckNetworks\(/, "nested template");
-  assert.doesNotMatch(code("  const s = `a ${ { k: `${'x'}checkNetworks(g)` }.k } b`;\n", false), /\bcheckNetworks\(/, "deeper nesting");
-  assert.match(code("  const s = `a ${checkNetworks(g)} b`;\n", false), /\bcheckNetworks\(/, "a call in ${} is a call");
-  assert.doesNotMatch(code('    s = """a \\""" check_networks(g) """\n', true), /\bcheck_networks\(/, "escaped triple-quote delimiter");
-  assert.doesNotMatch(code("    s = 'a \\' check_networks(g)'\n", true), /\bcheck_networks\(/, "escaped single quote");
-  // (and no other grant verifier exists to miss it)
+test("the census: every grant verifier enforces the network rules (checkNetworks, check_networks), so none can admit what another refuses", () => {
+  // (by what each verifier DOES, not by reading its source: every form that only the network rules refuse is a shared
+  //  fixture case expected bad_form, which core's verifyGrant (fleet-fixtures.test.mjs) and Python's verify_grant
+  //  (python/tests/test_fixtures.py) both run; the host's verifyGrant refuses the same forms in fleet-host-grant.test.mjs)
+  const fixtures = JSON.parse(readFileSync(join(REPO, "test/fixtures/fleet-fixtures.json"), "utf8"));
+  const byName = new Map(fixtures.objects.grants.map((c) => [c.name, c]));
+  for (const name of ["a star network without a hub", "a full network with a hub", "a hub without a topology",
+    "a star whose hub names this host and an agent this grant doesn't have", "a star whose hub on this host isn't in that network"]) {
+    assert.equal(byName.get(name)?.expect, "bad_form", name);
+  }
+  // (and there are exactly these three grant verifiers: a new one must join the rows above)
   const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py")];
   const defs = files.flatMap((p) => (readFileSync(p, "utf8").match(/(export (async )?function verifyGrant\(|def verify_grant\()/g) ?? []).map(() => rel(p)));
-  assert.deepEqual(defs.sort(), verifiers.map((v) => v[0]).sort());
+  assert.deepEqual(defs.sort(), ["lib/fleet/core/verify.mjs", "lib/fleet/host/grant.mjs", "python/sagebrush_fleet/verify.py"]);
 });

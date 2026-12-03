@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
-import { CODES, checkRequest, parseResult, runBackupOp, stderrSplitter } from "../lib/fleet/host/backup-binary.mjs";
+import { CODES, checkRequest, parseResult, runBackupOp, stderrAudit, stderrSplitter } from "../lib/fleet/host/backup-binary.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
@@ -320,4 +320,17 @@ test("stderrSplitter (Codex at 14e7e88): the tail of an over-long line is text e
   const over = u(Buffer.from('{"v":1,"progress":{"done_bytes":18446744073709551616}}\n'));
   assert.equal(over.toString(), '{"v":1,"progress":{"done_bytes":18446744073709551616}}\n', "a value beyond u64::MAX is not the engine's: kept as text");
   assert.deepEqual(seen, [8], "values beyond a safe integer are dropped, not reported");
+});
+
+test("stderrAudit (Codex at 06d4436): a chunk that was all progress keeps no entry; text after it, and the 64 KiB cap, as before", () => {
+  let calls = 0;
+  const a = stderrAudit(() => { calls++; });
+  for (let i = 1; i <= 3000; i++) a.add(Buffer.from(`{"v":1,"progress":{"done_bytes":${i}}}\n`));
+  assert.equal(a.parts(), 0, "3000 progress chunks: nothing held");
+  a.add(Buffer.from("warning: a diagnostic\n"));
+  assert.deepEqual([calls, a.parts(), a.text()], [3000, 1, "warning: a diagnostic\n"]);
+  const c = stderrAudit(undefined, 10);
+  c.add(Buffer.from("0123456789abc\n"));
+  c.add(Buffer.from("more\n"));
+  assert.deepEqual([c.text(), c.parts()], ["0123456789", 1], "past the cap: dropped, not held");
 });

@@ -1559,10 +1559,12 @@ fn progress_lines() {
             buf.push(one[0]);
             if one[0] == b'\n' { got.push((Instant::now(), std::mem::take(&mut buf))); }
         }
-        got
+        (got, buf)
     });
     let out = c.wait_with_output().unwrap();
-    let lines = reader.join().unwrap();
+    let (lines, unterminated) = reader.join().unwrap();
+    // (every line, the last included, ends in LF: a final line without it never reaches the host as progress)
+    assert!(unterminated.is_empty(), "stderr ends mid-line: {:?}", String::from_utf8_lossy(&unterminated));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ok"], true, "{v}");
     let mut progress = Vec::new();
@@ -1579,9 +1581,14 @@ fn progress_lines() {
     assert!(done.windows(2).all(|p| p[0] <= p[1]), "never goes down: {done:?}");
     assert!(done[0] < *done.last().unwrap(), "it moved: {done:?}");
     assert_eq!(*done.last().unwrap(), v["uploaded_bytes"].as_u64().unwrap(), "the last is the result's uploaded_bytes");
-    // (the cadence: one a second, never a burst; the last line, at the stop, may come sooner)
+    // (the cadence: one a second, never a burst and never slower; the last line, at the stop, comes within a tick of
+    //  the one before it, possibly sooner. Each gap is allowed half a second either way, for the reader's own stalls (a
+    //  late line makes the next gap short by as much), and their mean, which a stall doesn't move, is held to 15%)
     let gaps: Vec<f64> = progress.windows(2).map(|p| p[1].0.duration_since(p[0].0).as_secs_f64()).collect();
-    let steady = &gaps[..gaps.len() - 1];
-    assert!(steady.iter().all(|g| (0.8..=2.5).contains(g)), "about one a second: {gaps:?}");
+    let (steady, last) = gaps.split_at(gaps.len() - 1);
+    assert!(steady.iter().all(|g| (0.5..=1.5).contains(g)), "about one a second: {gaps:?}");
+    let mean = steady.iter().sum::<f64>() / steady.len() as f64;
+    assert!((0.85..=1.15).contains(&mean), "one a second on average: {mean} over {gaps:?}");
+    assert!(last[0] <= 1.5, "the last line comes at the stop, within a tick: {gaps:?}");
     let _ = fs::remove_dir_all(&src);
 }

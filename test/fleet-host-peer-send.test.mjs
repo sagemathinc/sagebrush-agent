@@ -47,13 +47,13 @@ async function fleetOf() {
 
 /** One host in user mode: its state dir, hub and listener. */
 async function hostOn(t, F, h, g, { listen, active = [], chain = () => F.chain }) {
-  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
   const dir = tmpDir("sb-peersend-");
   const agents = new UserAgents(join(dir, "run"));
   for (const a of active) agents.set(a, { active: true });
   const x = { pin: { aud: AUD, fleet: F.fleet }, cert: h.cert, certBytes: h.bytes, keys: { enc: h.encKey, sign: h.H },
     store: { grants: { currentBytes: () => g.bytes, highwater: { gen: g.body.gen } } }, sync: { snapshot: chain, sync: async () => ({ status: "current" }) } };
-  const hub = { handlers: new Set(), sessions: new Set() };
+  const hub = makeHub();
   const stop = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) });
   const events = [];
   const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: listen, ephemeral: true });

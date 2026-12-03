@@ -247,7 +247,7 @@ test("a real simultaneous dial between two hosts: both end with exactly one live
 });
 
 test("the user mode's hub (startHostListener): accepted peer sessions go through hub.peers; a newer one replaces the older (4009), and one that loses a simultaneous dial is closed (4009) and never reaches a handler", async (t) => {
-  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
   const F = await fleetOf();
   // (other's host id above this host's, so the simultaneous dial below is decided for this host's own dial)
   const me = await F.mkHost();
@@ -259,7 +259,8 @@ test("the user mode's hub (startHostListener): accepted peer sessions go through
   const store = { grants: { currentBytes: () => null, highwater: { gen: 0 } } };
   const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store, sync: { snapshot: () => F.chain, sync: async () => ({ status: "current" }) } };
   const seen = [];
-  const hub = { handlers: new Set([(s) => seen.push(s)]), sessions: new Set() };
+  const hub = makeHub(); // (the user mode's own hub: the listener also serves its streams sessions)
+  hub.handlers.add((s) => seen.push(s));
   const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, stop: grantReader, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
   t.after(() => L.close());
   me.url = `ws://127.0.0.1:${L.addresses()[0].port}`;
@@ -429,7 +430,7 @@ async function heldResponder(t, F, B, gate, got) {
 }
 
 test("hub.dial publishes nothing a pending dial no longer may: the peer removed from the chain while message 2 was held (refused, no session, no handler); the listener closed during the dial's freshness read (no session, no handler); and the chain is read after that re-read, so a peer it enrolls connects on the first dial", async (t) => {
-  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
   const F = await fleetOf(), G = await fleetOf();
   const me = await F.mkHost(), other = await F.mkHost();
   let chainNow = F.chain, onSync = async () => {};
@@ -439,7 +440,8 @@ test("hub.dial publishes nothing a pending dial no longer may: the peer removed 
     const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store: { grants: { currentBytes: () => null, highwater: { gen: 0 } } },
       sync: { snapshot: () => chainNow, sync: async () => { await onSync(); return { status: "current" }; } } };
     const seen = [];
-    const hub = { handlers: new Set([(s) => seen.push(s)]), sessions: new Set() };
+    const hub = makeHub(); // (the user mode's own hub: the listener also serves its streams sessions)
+    hub.handlers.add((s) => seen.push(s));
     const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, stop: grantReader, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
     return { L, hub, seen };
   };

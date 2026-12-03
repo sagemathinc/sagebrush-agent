@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "./host-linux-only.mjs";
 import { streams } from "../lib/fleet/channel/streams.mjs";
-import { FATAL_CLOSE, refuseReason, serveStreams } from "../lib/fleet/host/hub-streams.mjs";
+import { FATAL_CLOSE, KEEPALIVE_MS, refuseReason, serveStreams } from "../lib/fleet/host/hub-streams.mjs";
 import { handshake, manualClock, settle, sink, code } from "./fleet-channel-harness.mjs";
 
 /** A hub as user-mode's, its state set by the row. */
@@ -413,4 +413,29 @@ test("SEC at 6a82aad (H1): a host-scope files open re-verifies the signer agains
   assert.equal(await r, "ok");
   assert.equal(hub2.rechecks, 0, "agent-scope files: no recheck");
   H2.stop();
+});
+
+test("every browser streams session the hub serves sends the host's encrypted keepalive every KEEPALIVE_MS (30 s) while idle", async () => {
+  assert.equal(KEEPALIVE_MS, 30_000);
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [];
+  serveStreams(hub, { providers: providers(runs), agentExists: () => true, audit: () => {}, host: "h1", streamsOpts: { clock: w.clock } });
+  const { s } = w.session({ scope: "host" });
+  hub.admit(s);
+  await w.run(5);
+  let frames = 0;
+  for (let i = 0; i < 120; i++) {
+    w.clock.advance(1000);
+    const b = w.toClient.splice(0), a = w.toServer.splice(0);
+    frames += b.length;
+    for (const ct of a) w.s.toServer(ct);
+    for (const ct of b) w.clink.deliver(ct);
+    await settle(3);
+  }
+  assert.equal(frames, 4, "4 keepalives in 120 idle seconds");
+  assert.equal(w.cl.state, "open");
+});
+
+test("user mode runs the listener's WebSocket keepalive on browser sessions too (half-open detection), as on peers", async () => {
+  const { KEEPALIVE_KINDS } = await import("../lib/fleet/host/user-mode.mjs");
+  assert.deepEqual([...KEEPALIVE_KINDS].sort(), ["browser", "peer"]);
 });

@@ -751,3 +751,61 @@ test("a close's detail reaches the peer's closed result; a detail with a lone su
     assert.deepEqual(await st.closed, { reason: "error", detail: expect });
   }
 });
+
+// ---- the host's keepalive (keepaliveMs): an encrypted ctl ping under a proxy's idle cut (RunPod's, about 100 s)
+
+/** A pair under a proxy that cuts the transport when nothing has passed either way for cutMs. */
+function proxied({ keepaliveMs, cutMs = 100_000 }) {
+  const clock = manualClock();
+  const client = streams({ role: "client", clock });
+  const server = streams({ role: "server", clock, keepaliveMs });
+  const c = handshake();
+  const w = { clock, client, server, toServer: [], toClient: [], last: clock.now(), cuts: 0, framesToClient: 0 };
+  w.cl = client.attach({ cipher: c.app, sink: sink(w.toServer) });
+  w.sl = server.attach({ cipher: c.broker, sink: sink(w.toClient) });
+  w.step = async (ms) => {
+    clock.advance(ms);
+    const a = w.toServer.splice(0), b = w.toClient.splice(0);
+    if (a.length || b.length) w.last = clock.now();
+    w.framesToClient += b.length;
+    if (!w.cuts && clock.now() - w.last >= cutMs) { w.cuts++; w.cl.lost("idle cut"); w.sl.lost("idle cut"); return; }
+    if (w.cuts) return;
+    for (const ct of a) w.sl.deliver(ct);
+    for (const ct of b) w.cl.deliver(ct);
+    await settle(3);
+  };
+  return w;
+}
+
+test("the host keepalive: one encrypted ctl ping every keepaliveMs while idle, none when off; no stream data, no credit", async () => {
+  for (const [keepaliveMs, want] of [[30_000, 10], [0, 0]]) {
+    const w = proxied({ keepaliveMs, cutMs: Infinity });
+    for (let i = 0; i < 20; i++) await w.step(60); // (the link's first pings, both ways)
+    const before = w.framesToClient;
+    for (let i = 0; i < 300; i++) await w.step(1000);
+    assert.equal(w.framesToClient - before, want, `keepaliveMs ${keepaliveMs}`);
+    assert.equal(w.client.state, "open");
+    w.server.close(); w.client.close();
+  }
+});
+
+test("an idle session past 150 s under a proxy that cuts at 100 s: it stays up with the keepalive (and is cut without it)", async () => {
+  for (const [keepaliveMs, cut] of [[30_000, 0], [0, 1]]) {
+    const w = proxied({ keepaliveMs });
+    w.server.handle("chat", async (st) => { for await (const m of st) await st.send(m); }, OPEN);
+    const p = w.client.open("chat", {});
+    for (let i = 0; i < 20; i++) await w.step(60);
+    const st = await p;
+    for (let i = 0; i < 300; i++) await w.step(1000); // (300 s with no stream traffic)
+    assert.equal(w.cuts, cut, `keepaliveMs ${keepaliveMs}`);
+    if (!cut) {
+      const it = st[Symbol.asyncIterator]();
+      const got = it.next();
+      st.send(text("still here"));
+      for (let i = 0; i < 20; i++) await w.step(60);
+      assert.equal(read((await got).value), "still here");
+      assert.equal(w.client.state, "open");
+    }
+    w.server.close(); w.client.close();
+  }
+});

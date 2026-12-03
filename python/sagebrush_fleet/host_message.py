@@ -70,7 +70,9 @@ def pair_allowed(tag, frm, to, grants) -> bool:
         tags = g.get("tags") if isinstance(g, dict) else None
         if not isinstance(tags, list):
             return None
-        return next((x for x in tags if isinstance(x, dict) and x.get("tag") == tag), None)
+        # (the grant's ONE entry for the network: a grant listing it twice defines it ambiguously, and admits nothing)
+        found = [x for x in tags if isinstance(x, dict) and x.get("tag") == tag]
+        return found[0] if len(found) == 1 else None
 
     defs = [find(g) for g in grants]
     if any(d is None for d in defs):

@@ -60,6 +60,11 @@ test("pairAllowed: a side is the hub by host AND agent; every grant must list th
   assert.equal(pairAllowed(t, a, b, [G({ hub: a })]), false, "a full network naming a hub");
   assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: a }), G({ hub: a })]), false, "a topology mismatch naming the same hub");
   assert.equal(pairAllowed(t, a, b, []), false, "no grant");
+  // (a grant listing the network twice is ambiguous, whichever entry comes first)
+  const twice = (x, y) => ({ tags: [{ tag: t, name: "n", ...x }, { tag: t, name: "n", ...y }] });
+  assert.equal(pairAllowed(t, a, b, [twice({}, { topology: "star", hub: { host: newId(), agent: newId() } }), G({})]), false, "full first");
+  assert.equal(pairAllowed(t, a, b, [twice({ topology: "star", hub: { host: newId(), agent: newId() } }, {}), G({})]), false, "star first");
+  assert.equal(pairAllowed(t, a, b, [twice({}, {}), G({})]), false, "even two identical entries");
 });
 
 // ---- the census ------------------------------------------------------------------------------------------------------
@@ -73,21 +78,51 @@ const rel = (p) => relative(REPO, p).split(sep).join("/");
  */
 /**
  * Source text as live code only: comments and string literals blanked (a call written in either is no call). JS: line
- * and block comments, '...', "..." and `...` strings (a template's ${} blanked with it: a call there fails the census,
- * never passes it). Python: # comments, '...', "...", and triple-quoted strings.
+ * and block comments, '...' and "..." strings, and template literals, whose text is blanked while each ${} inside is
+ * code again (scanned the same way, so a string nested in it is blanked too). Python: # comments, '...' and "..."
+ * strings, and triple-quoted strings; a backslash escapes the next character in every kind. A call that only an
+ * f-string or ${} holds still counts: blanking can only make the census fail, never pass.
  */
 function code(text, py) {
-  let out = "";
-  for (let i = 0; i < text.length;) {
-    const c = text[i], two = text.slice(i, i + 2), three = text.slice(i, i + 3);
-    if (py ? c === "#" : two === "//") { while (i < text.length && text[i] !== "\n") i++; continue; }
-    if (!py && two === "/*") { const j = text.indexOf("*/", i + 2); i = j < 0 ? text.length : j + 2; out += " "; continue; }
-    if (py && (three === '"""' || three === "'''")) { const j = text.indexOf(three, i + 3); i = j < 0 ? text.length : j + 3; out += '""'; continue; }
-    if (c === '"' || c === "'" || (!py && c === "`")) {
-      let j = i + 1;
-      while (j < text.length && text[j] !== c && !(c !== "`" && text[j] === "\n")) j += text[j] === "\\" ? 2 : 1;
-      i = j + 1; out += '""'; continue;
+  const n = text.length;
+  let i = 0, out = "";
+  // (a quoted string from text[i], its delimiter q (one or three characters): past its end, escapes skipped)
+  const skipString = (q) => {
+    i += q.length;
+    while (i < n && text.slice(i, i + q.length) !== q && !(q.length === 1 && text[i] === "\n")) i += text[i] === "\\" ? 2 : 1;
+    i += q.length;
+    out += '""';
+  };
+  // (JS from text[i]: until the end, or, inside a template's ${}, until its closing brace)
+  const scanJs = (inside) => {
+    let depth = 0;
+    while (i < n) {
+      const c = text[i], two = text.slice(i, i + 2);
+      if (inside && c === "}" && depth === 0) { i++; return; }
+      if (two === "//") { while (i < n && text[i] !== "\n") i++; continue; }
+      if (two === "/*") { const j = text.indexOf("*/", i + 2); i = j < 0 ? n : j + 2; out += " "; continue; }
+      if (c === '"' || c === "'") { skipString(c); continue; }
+      if (c === "`") {
+        i++; out += '"';
+        while (i < n && text[i] !== "`") {
+          if (text[i] === "\\") { i += 2; continue; }
+          if (text.slice(i, i + 2) === "${") { i += 2; out += " "; scanJs(true); out += " "; continue; }
+          i++;
+        }
+        i++; out += '"';
+        continue;
+      }
+      if (c === "{") depth++;
+      else if (c === "}") depth--;
+      out += c; i++;
     }
+  };
+  if (!py) { scanJs(false); return out; }
+  while (i < n) {
+    const c = text[i], three = text.slice(i, i + 3);
+    if (c === "#") { while (i < n && text[i] !== "\n") i++; continue; }
+    if (three === '"""' || three === "\'\'\'") { skipString(three); continue; }
+    if (c === '"' || c === "'") { skipString(c); continue; }
     out += c; i++;
   }
   return out;
@@ -145,6 +180,12 @@ test("the census: every grant verifier runs the network rules (checkNetworks, ch
   for (const lit of ['"checkNetworks(g)"', "'checkNetworks(g)'", "`checkNetworks(g)`"]) assert.doesNotMatch(code(`  const s = ${lit};\n`, false), /\bcheckNetworks\(/, lit);
   for (const lit of ['"check_networks(g)"', "'check_networks(g)'", '"""check_networks(g)"""', "'''\ncheck_networks(g)\n'''"]) assert.doesNotMatch(code(`    s = ${lit}\n`, true), /\bcheck_networks\(/, lit);
   assert.match(code('  x("a // b"); checkNetworks(g);\n', false), /\bcheckNetworks\(/, "a // inside a string isn't a comment");
+  // (nor in a template nested in a template's ${}, nor in a Python string with an escaped delimiter)
+  assert.doesNotMatch(code("  const s = `a ${`checkNetworks(g)`} b`;\n", false), /\bcheckNetworks\(/, "nested template");
+  assert.doesNotMatch(code("  const s = `a ${ { k: `${'x'}checkNetworks(g)` }.k } b`;\n", false), /\bcheckNetworks\(/, "deeper nesting");
+  assert.match(code("  const s = `a ${checkNetworks(g)} b`;\n", false), /\bcheckNetworks\(/, "a call in ${} is a call");
+  assert.doesNotMatch(code('    s = """a \\""" check_networks(g) """\n', true), /\bcheck_networks\(/, "escaped triple-quote delimiter");
+  assert.doesNotMatch(code("    s = 'a \\' check_networks(g)'\n", true), /\bcheck_networks\(/, "escaped single quote");
   // (and no other grant verifier exists to miss it)
   const files = [...walk(join(REPO, "lib"), ".mjs"), ...walk(join(REPO, "python"), ".py")];
   const defs = files.flatMap((p) => (readFileSync(p, "utf8").match(/(export (async )?function verifyGrant\(|def verify_grant\()/g) ?? []).map(() => rel(p)));

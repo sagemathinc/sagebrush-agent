@@ -40,6 +40,28 @@ def _entry(grant, agent):
     return next((a for a in grant["agents"] if a["agent"] == agent), None)
 
 
+def pair_allowed(tag, frm, to, grants) -> bool:
+    """Whether network `tag` lets `frm` message `to` (each { host, agent }) under every grant body given (all must list
+    it and define it alike, hub host and agent both): the same rule as pairAllowed."""
+    defs = [next((x for x in g.get("tags", []) if x["tag"] == tag), None) for g in grants]
+    if not defs or any(d is None for d in defs):
+        return False
+    topology, hub = defs[0].get("topology", "full"), defs[0].get("hub")
+
+    def key(h):
+        return None if h is None else (h.get("host"), h.get("agent"))
+
+    if any(d.get("topology", "full") != topology or key(d.get("hub")) != key(hub) for d in defs):
+        return False
+    if topology == "full":
+        return hub is None
+    if topology == "star":
+        if not (isinstance(hub, dict) and isinstance(hub.get("host"), str) and isinstance(hub.get("agent"), str)):
+            return False
+        return any(side["host"] == hub["host"] and side["agent"] == hub["agent"] for side in (frm, to))
+    return False
+
+
 def check_agent_message(m, ctx):
     """ctx: { host, channel, chain, sender_grant, recipient_grant ({ gen, digest, body }), now, seen(from_host, id),
     sent_in_window(agent), active(agent) }. The same checks, in the same order, as checkAgentMessage."""
@@ -72,16 +94,24 @@ def check_agent_message(m, ctx):
         return {"deliver": False, "fetch": {"chain": fetch_chain, "grant": fetch_grant}}
     if sg["body"]["host"] != m["from_host"] or rg["body"]["host"] != m["to_host"]:
         refuse("not_granted", "a grant of another host")
-    for g in (sg["body"], rg["body"]):
+    return check_agent_rights(m, {**ctx, "sender_grant": sg["body"], "recipient_grant": rg["body"]})
+
+
+def check_agent_rights(m, ctx):
+    """The rights half of check_agent_message, the same for a pair on one host: ctx { sender_grant, recipient_grant
+    (grant bodies), now, sent_in_window(agent), active(agent) }. The same checks, in the same order, as
+    checkAgentRights."""
+    sg, rg = ctx["sender_grant"], ctx["recipient_grant"]
+    for g in (sg, rg):
         if ctx["now"] < g["not_before_ms"] or (g["not_after_ms"] is not None and ctx["now"] >= g["not_after_ms"]):
             refuse("grant_expired")
-    frm, to = _entry(sg["body"], m["from_agent"]), _entry(rg["body"], m["to_agent"])
+    frm, to = _entry(sg, m["from_agent"]), _entry(rg, m["to_agent"])
     if not frm or "messages" not in frm["broker"]:
         refuse("not_granted", "the sender hasn't the messages right")
     if not to or "messages" not in to["broker"]:
         refuse("not_granted", "the recipient hasn't opted in to messages")
-    if not any(t in to["tags"] for t in frm["tags"]):
-        refuse("not_granted", "the agents share no tag")
+    if not any(t in to["tags"] and pair_allowed(t, {"host": sg["host"], "agent": m["from_agent"]}, {"host": rg["host"], "agent": m["to_agent"]}, [sg, rg]) for t in frm["tags"]):
+        refuse("not_granted", "the agents share no network that lets them talk")
     if ctx["active"](m["to_agent"]) is not True:
         refuse("not_granted", "the recipient isn't active on this host")
     if ctx["sent_in_window"](m["from_agent"]) >= MESSAGE_RATE_PER_MIN:

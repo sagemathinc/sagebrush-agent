@@ -240,6 +240,12 @@ def narrows_only(prev, nxt) -> bool:
                 return False
     if not sub([t["tag"] for t in nxt["tags"]], [t["tag"] for t in prev["tags"]]):
         return False
+    # (a network's topology: full to star narrows; star to full, or a star with another hub, widens)
+    pt = {t["tag"]: t for t in prev["tags"]}
+    for t in nxt["tags"]:
+        p = pt[t["tag"]]
+        if p.get("topology", "full") == "star" and (t.get("topology") != "star" or t.get("hub", {}).get("host") != p["hub"]["host"] or t.get("hub", {}).get("agent") != p["hub"]["agent"]):
+            return False
     ps = {s["sub"]: s for s in prev["subscriptions"]}
     for s in nxt["subscriptions"]:
         p = ps.get(s["sub"])
@@ -285,6 +291,13 @@ def verify_grant(data: bytes, ctx):
         if t["tag"] in tags:
             refuse("bad_form", "a tag twice")
         tags.add(t["tag"])
+        if (t.get("topology") == "star") != ("hub" in t):
+            refuse("bad_form", "a network's hub exactly when its topology is star")
+    # (a hub on this host: one of this grant's agents, a member of its network; a hub elsewhere can't be checked here)
+    for t in g["tags"]:
+        h = t.get("hub")
+        if h is not None and h["host"] == g["host"] and not any(a["agent"] == h["agent"] and t["tag"] in a["tags"] for a in g["agents"]):
+            refuse("bad_form", "a network's hub on this host isn't one of its agents in that network")
     agents = set()
     for a in g["agents"]:
         if a["agent"] in agents:

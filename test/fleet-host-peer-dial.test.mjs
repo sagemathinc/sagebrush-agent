@@ -615,6 +615,18 @@ test("keepalive: pings a peer that answers keep the session open; a peer gone si
   assert.equal(ws2.pings, 0);
 });
 
+test("keepalive: a peer whose pongs never arrive (a proxy drops them) but who keeps sending frames is not cut; once it is silent too, it is", async () => {
+  const ws = fakeWs();
+  ws.ping = () => {}; // (no pong, ever)
+  const s = liveSession(ws, { kind: "browser", reply: fakeReply(), at: 0 });
+  s.keepalive(10, 60);
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let i = 0; i < 10; i++) { ws.emit("message", new Uint8Array([1])); await wait(20); } // (200 ms of traffic, past deadMs)
+  assert.equal(s.closed, false, "talking: open");
+  await wait(150);
+  assert.equal(s.closed, true, "silent past deadMs: closed");
+});
+
 test("dialPeer's own collection is bounded (deterministic): message 2 and EARLY_FRAMES_MAX + 1 frames in one synchronous burst, before the handoff can run, refuse the dial (limit) and end the socket; exactly the bound is handed over", async (t) => {
   const F = await fleetOf();
   const A = await hostOn(t, F, await F.mkHost()), B = await F.mkHost();

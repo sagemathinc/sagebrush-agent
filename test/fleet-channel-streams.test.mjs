@@ -803,7 +803,33 @@ test("the keepalive waits for the link's sync (no ping before the peer's first f
   clock.advance(10_000);
   assert.equal(out.length, first, "no keepalive before the peer's first frame");
   server.close();
-  for (const bad of [-1, 1.5, "30000", NaN]) assert.throws(() => streams({ role: "server", keepaliveMs: bad }), /keepaliveMs/);
+  for (const bad of [-1, 1.5, "30000", NaN, 2 ** 31]) assert.throws(() => streams({ role: "server", keepaliveMs: bad }), /keepaliveMs/);
+  assert.doesNotThrow(() => streams({ role: "server", keepaliveMs: 2 ** 31 - 1 }).close());
+});
+
+test("the keepalive timer: none for a session never attached; none left when a keepalive write itself ends the session", async () => {
+  const clock = manualClock();
+  const idle = streams({ role: "server", clock, keepaliveMs: 30_000 });
+  assert.equal(clock.pending, 0, "built, never attached: no timer");
+  idle.close();
+  // (a sink that ends the session from inside a write, armed after the link is up)
+  const clock2 = manualClock();
+  const client = streams({ role: "client", clock: clock2 });
+  const server = streams({ role: "server", clock: clock2, keepaliveMs: 30_000 });
+  const c = handshake();
+  const toServer = [], toClient = [];
+  let armed = false;
+  const closing = { ...sink(toClient), write(ct, cb) { toClient.push(ct); if (armed) { armed = false; server.close(); } cb(); return true; } };
+  const cl = client.attach({ cipher: c.app, sink: sink(toServer) });
+  const sl = server.attach({ cipher: c.broker, sink: closing });
+  for (let i = 0; i < 5; i++) { clock2.advance(60); for (const x of toServer.splice(0)) sl.deliver(x); for (const x of toClient.splice(0)) cl.deliver(x); await settle(3); }
+  armed = true;
+  clock2.advance(30_000); // (the keepalive's write closes the session)
+  assert.equal(server.state, "closed");
+  clock2.advance(5_000); // (past the link's close grace)
+  client.close();
+  clock2.advance(5_000);
+  assert.equal(clock2.pending, 0, `timers left: ${clock2.pending}`);
 });
 
 test("an idle session past 150 s under a proxy that cuts at 100 s: it stays up with the keepalive (and is cut without it)", async () => {

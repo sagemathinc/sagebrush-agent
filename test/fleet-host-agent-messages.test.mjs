@@ -920,3 +920,29 @@ test("live, no restart: a message whose file landed but whose `done` append fail
   assert.equal(outbox.outcome(m.id, a)?.status, "delivered");
   assert.equal(readdirSync(join(s, "inbox", b)).filter((x) => x.endsWith(".json")).length, 1, "one copy");
 });
+
+test("an id held by a pending entry for one recipient is never finished for another: a retry of that id to B (active) while the entry names A (inactive) is refused, nothing is written at A or B, and A's entry still waits", async () => {
+  const s = tmpDir("sb-held-");
+  const tag = newId(), a = newId(), A = newId(), B = newId();
+  const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: A, broker: ["messages"], tags: [tag] }, { agent: B, broker: ["messages"], tags: [tag] }]);
+  grant.tags = [{ tag, name: "n" }];
+  const id = newId(), now = Date.now();
+  // (a pending reservation for A whose file never landed, as a crash leaves it)
+  mkdirSync(join(s, "peer"), { recursive: true });
+  const held = { at: new Date(now).toISOString(), thread: `peer:${SELF.host}:${a}`, body: "for A", from: { kind: "agent", name: `${a}@${SELF.host}` } };
+  writeFileSync(join(s, "peer", "delivered.jsonl"), `${JSON.stringify({ k: "pending", from_host: SELF.host, id, agent: A, seq: now, not_after_ms: now + 60_000, m: held })}\n`);
+  const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: (x) => x !== A, marks: { isDelivered: () => false }, now: () => now, keepLocal: () => true });
+  const files = (x) => (existsSync(join(s, "inbox", x)) ? readdirSync(join(s, "inbox", x)).filter((f) => f.endsWith(".json")) : []);
+  // (the same id, to B, with B's own text: B passes the rights; the entry is A's)
+  for (const text of ["for A", "for B"]) {
+    const r = pm.local({ id, from_agent: a, to_host: SELF.host, to_agent: B, text, not_after_ms: now + 60_000 });
+    assert.deepEqual([r.status, r.reason], ["refused", "bad_form"], text);
+  }
+  assert.deepEqual([files(A), files(B)], [[], []], "nothing written at A or B");
+  assert.equal(pm.ledger.state(SELF.host, id), "pending", "A's entry still waits (for its own sender's retry, under A's rights)");
+  // (and A's own retry, A inactive, is refused by the rights before anything is written)
+  const r = pm.local({ id, from_agent: a, to_host: SELF.host, to_agent: A, text: "for A", not_after_ms: now + 60_000 });
+  assert.deepEqual([r.status, r.reason], ["refused", "not_granted"]);
+  assert.deepEqual(files(A), []);
+});

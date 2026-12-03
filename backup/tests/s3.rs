@@ -1473,7 +1473,7 @@ fn noise(seed: u64, n: usize) -> Vec<u8> {
     out
 }
 
-/// Parallel pack uploads (sec2's rows): several packs in flight, never more than the plan's; one failed pack or a
+/// Parallel pack uploads (the security review's rows): several packs in flight, never more than the plan's; one failed pack or a
 /// passed deadline means no snapshot (the previous one stays the newest) and the next save still works; the bytes
 /// stored are counted.
 #[cfg(feature = "test-upload-hooks")]

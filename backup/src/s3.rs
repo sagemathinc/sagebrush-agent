@@ -77,7 +77,7 @@ impl Default for UploadPlan {
 /// one, so the bytes in flight stay bounded); every other write (index, snapshot, key, config) and every delete first
 /// waits for all of them and fails if any failed. So an index or a snapshot is written only after every pack before it
 /// is stored, and one failed or timed-out pack means no snapshot (the previous one stays the newest); its sibling
-/// packs, stored or not, are only unreferenced data (design: sec2's rows (a)-(c)).
+/// packs, stored or not, are only unreferenced data (the design's rows (a)-(c)).
 #[derive(Debug)]
 pub struct Uploads {
     st: Mutex<UpState>,
@@ -195,9 +195,15 @@ impl Uploads {
         if self.past_deadline() {
             return Err("the save's deadline passed before the pack upload started".to_string());
         }
-        match tokio::time::timeout(self.budget(), put).await {
+        let r = match tokio::time::timeout(self.budget(), put).await {
             Ok(r) => r,
             Err(_) => Err("a pack upload ran past the save's deadline".to_string()),
+        };
+        // (tokio's timeout polls the upload before its timer, so an upload that finishes on a poll after the deadline
+        //  would still count; it doesn't: whatever completes after the deadline is a failure, and its bytes uncounted)
+        match r {
+            Ok(_) if self.past_deadline() => Err("a pack upload finished after the save's deadline".to_string()),
+            r => r,
         }
     }
 
@@ -547,6 +553,31 @@ mod tests {
         assert!(r.unwrap_err().contains("deadline"));
         assert_eq!(sent.load(Ordering::SeqCst), 0, "never sent");
         assert!(up.drain().is_err(), "the drain fails");
+        assert_eq!(up.done_bytes(), 0);
+    }
+
+    #[test]
+    fn an_upload_that_finishes_after_the_deadline_counts_as_failed_and_its_bytes_are_not_counted() {
+        // (the upload is pending before the deadline and ready on its next poll, after it: tokio's timeout polls the
+        //  upload first, so without the check after it the late result would win)
+        let up = Arc::new(Uploads::new(plan(2, Some(100))));
+        up.acquire(10).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p = polls.clone();
+        let late = std::future::poll_fn(move |cx| {
+            if p.fetch_add(1, Ordering::SeqCst) == 0 {
+                let w = cx.waker().clone();
+                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(130)); w.wake(); });
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok(10u64))
+            }
+        });
+        let r = runtime().block_on(up.clone().guarded(late));
+        up.finish(10, r.clone());
+        assert!(polls.load(Ordering::SeqCst) >= 1);
+        assert!(r.is_err(), "a result after the deadline is a failure: {r:?}");
+        assert!(up.drain().is_err());
         assert_eq!(up.done_bytes(), 0);
     }
 

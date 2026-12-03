@@ -50,7 +50,7 @@ pub enum Request {
         parent: Option<String>,
         #[serde(default)]
         excludes: Vec<String>,
-        /// Pack uploads in flight at once, 1 to 32 (default 8).
+        /// Pack uploads in flight at once, 1 to 32 (default 16).
         #[serde(default)]
         uploads: Option<usize>,
         /// The save's time, in milliseconds from now: no pack upload runs past it, and a save that doesn't finish by

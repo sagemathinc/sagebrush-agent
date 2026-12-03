@@ -31,12 +31,13 @@ use crate::error::{Fail, Result};
 const TIMEOUT: Duration = Duration::from_secs(600);
 const RETRIES: usize = 5;
 /// Pack uploads in flight at once, by default, and at most.
-pub const UPLOADS_DEFAULT: usize = 8;
+pub const UPLOADS_DEFAULT: usize = 16;
 pub const UPLOADS_MAX: usize = 32;
 /// The packs' bytes in flight at once, at most, whatever the home's size: rustic's data packs grow with the repository
 /// (32 MiB + 32 x sqrt(repository bytes): about 33 MiB for 1 GiB, 64 MiB for 1 TiB, 133 MiB for 10 TiB), so a count
-/// alone wouldn't bound them. A pack larger than this still goes, alone.
-pub const IN_FLIGHT_BYTES: u64 = 256 << 20;
+/// alone wouldn't bound them. 768 MiB: the default 16 uploads of the largest packs measured (44 MiB) with room to spare.
+/// A pack larger than this still goes, alone.
+pub const IN_FLIGHT_BYTES: u64 = 768 << 20;
 
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -419,32 +420,42 @@ mod tests {
     #[test]
     fn the_bytes_in_flight_stay_under_the_bound_whatever_the_pack_size_and_an_oversized_pack_goes_alone() {
         const MIB: u64 = 1 << 20;
-        // (1 TiB repository's packs: about 64 MiB each; the count would allow 8, the bytes allow 4)
-        let up = Arc::new(Uploads::new(plan(8, None)));
+        // (packs of a quarter of the bound: the count would allow 16, the bytes allow 4)
+        let quarter = IN_FLIGHT_BYTES / 4;
+        let up = Arc::new(Uploads::new(plan(16, None)));
         let (live, most) = counters();
         for _ in 0..12 {
-            up.start(64 * MIB, put(&live, &most, 64 * MIB, 20, false)).unwrap();
+            up.start(quarter, put(&live, &most, quarter, 20, false)).unwrap();
         }
         up.drain().unwrap();
-        assert_eq!(up.peak(), 4, "256 MiB / 64 MiB");
+        assert_eq!(up.peak(), 4, "the bound / a quarter of it");
         // (the bound is returned as uploads finish: after the drain, a second batch has the whole bound again, so a
         //  leak can't quietly serialize every later save)
         assert_eq!(up.st.lock().unwrap().bytes, 0, "nothing in flight after the drain");
         let (live2, most2) = counters();
         for _ in 0..8 {
-            up.start(64 * MIB, put(&live2, &most2, 64 * MIB, 20, false)).unwrap();
+            up.start(quarter, put(&live2, &most2, quarter, 20, false)).unwrap();
         }
         up.drain().unwrap();
         assert_eq!(most2.load(Ordering::SeqCst), 4, "the second batch: 4 in flight again");
         // (a pack over the bound: one at a time)
-        let up = Arc::new(Uploads::new(plan(8, None)));
+        let over = IN_FLIGHT_BYTES + MIB;
+        let up = Arc::new(Uploads::new(plan(16, None)));
         let (live, most) = counters();
         for _ in 0..3 {
-            up.start(300 * MIB, put(&live, &most, 300 * MIB, 20, false)).unwrap();
+            up.start(over, put(&live, &most, over, 20, false)).unwrap();
         }
         up.drain().unwrap();
         assert_eq!(up.peak(), 1);
-        assert_eq!(up.done_bytes(), 900 * MIB);
+        assert_eq!(up.done_bytes(), 3 * over);
+    }
+
+    #[test]
+    fn the_defaults_are_16_uploads_and_768_mib_in_flight() {
+        assert_eq!(Uploads::new(UploadPlan::default()).max, 16);
+        assert_eq!(IN_FLIGHT_BYTES, 768 << 20);
+        // (16 of the largest packs measured, 44 MiB, fit under the bytes bound: the count is what limits them)
+        assert!(16 * (44 << 20) <= IN_FLIGHT_BYTES);
     }
 
     #[test]

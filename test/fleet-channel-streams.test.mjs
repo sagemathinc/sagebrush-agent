@@ -739,3 +739,15 @@ test("a host handler slower than KEEP_MS: what the client's done kept is gone wh
   w.clock.advance(KEEP_MS + 1000); // (the handler is still busy elsewhere)
   assert.deepEqual(await reading(), { got: [], code: "limit" });
 });
+
+test("a close's detail reaches the peer's closed result; a detail with a lone surrogate (a byte cut through an emoji) is sent well-formed, never left unsent", async () => {
+  for (const [detail, expect] of [["1013 slow", "1013 slow"], ["a".repeat(3) + "\ud83d", "aaa�"]]) {
+    const w = pair();
+    w.server.handle("kernel", async (st) => { st.close("error", detail); }, OPEN);
+    const p = w.client.open("kernel", {});
+    await w.run();
+    const st = await p;
+    await w.run();
+    assert.deepEqual(await st.closed, { reason: "error", detail: expect });
+  }
+});

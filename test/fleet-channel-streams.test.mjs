@@ -778,6 +778,7 @@ function proxied({ keepaliveMs, cutMs = 100_000 }) {
 }
 
 test("the host keepalive: one encrypted ctl ping every keepaliveMs while idle, none when off; no stream data, no credit", async () => {
+  const left = [];
   for (const [keepaliveMs, want] of [[30_000, 10], [0, 0]]) {
     const w = proxied({ keepaliveMs, cutMs: Infinity });
     for (let i = 0; i < 20; i++) await w.step(60); // (the link's first pings, both ways)
@@ -786,7 +787,23 @@ test("the host keepalive: one encrypted ctl ping every keepaliveMs while idle, n
     assert.equal(w.framesToClient - before, want, `keepaliveMs ${keepaliveMs}`);
     assert.equal(w.client.state, "open");
     w.server.close(); w.client.close();
+    left.push(w.clock.pending);
   }
+  // (the keepalive timer ends with its session: after close the clock holds only what it holds with the keepalive off)
+  assert.equal(left[0], left[1], `timers left after close: ${left}`);
+});
+
+test("the keepalive waits for the link's sync (no ping before the peer's first frame); keepaliveMs must be 0 or a positive integer", async () => {
+  const clock = manualClock();
+  const server = streams({ role: "server", clock, keepaliveMs: 1000 });
+  const c = handshake();
+  const out = [];
+  server.attach({ cipher: c.broker, sink: sink(out) });
+  const first = out.length; // (the attach's own ping)
+  clock.advance(10_000);
+  assert.equal(out.length, first, "no keepalive before the peer's first frame");
+  server.close();
+  for (const bad of [-1, 1.5, "30000", NaN]) assert.throws(() => streams({ role: "server", keepaliveMs: bad }), /keepaliveMs/);
 });
 
 test("an idle session past 150 s under a proxy that cuts at 100 s: it stays up with the keepalive (and is cut without it)", async () => {

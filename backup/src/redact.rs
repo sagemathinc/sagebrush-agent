@@ -86,6 +86,7 @@ mod tests {
         assert_eq!(scrub("partly jwt/AB%2bc=."), "partly [redacted].");
         assert_eq!(scrub("all %6A%77%74%2F%41%42%2B%63%3D."), "all [redacted].");
         assert_eq!(scrub("not it: jwt/AB%2bd= or jwt%2gAB+c="), "not it: jwt/AB%2bd= or jwt%2gAB+c=");
+        assert_eq!(scrub("jwt%2FAB%2Cc="), "jwt%2FAB%2Cc=", "an escape must decode to the secret's byte (%2C is ',', not '+')");
         assert_eq!(scrub("JWT/ab+C="), "JWT/ab+C=", "the secret's own letters keep their case");
         assert_eq!(scrub("ünïcode around jwt/AB+c= stays"), "ünïcode around [redacted] stays");
         assert_eq!(scrub("sk-SECRET twice sk-SECRET"), "[redacted] twice [redacted]");

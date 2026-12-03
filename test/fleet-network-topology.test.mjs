@@ -58,6 +58,12 @@ test("pairAllowed: a side is the hub by host AND agent; every grant must list th
   assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: a.agent })]), false, "a bare agent id as hub");
   assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: { ...a, role: "master" } })]), false, "a hub with another key");
   assert.equal(pairAllowed(t, a, b, [G({ hub: a })]), false, "a full network naming a hub");
+  // (a hub's host and agent are its own fields, each an id: never inherited, never another string)
+  const inherited = Object.assign(Object.create({ host: a.host, agent: a.agent }), { x: 1, y: 2 });
+  assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: inherited })]), false, "a hub whose host and agent are inherited");
+  assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: Object.create(a) })]), false, "a hub with no own fields");
+  assert.equal(pairAllowed(t, { host: h1, agent: "x" }, b, [G({ topology: "star", hub: { host: h1, agent: "x" } })]), false, "an agent that isn't an id");
+  assert.equal(pairAllowed(t, a, b, [{ tags: [Object.assign(Object.create({ hub: a }), { tag: t, name: "n", topology: "star" })] }]), false, "a hub inherited by the definition");
   assert.equal(pairAllowed(t, a, b, [G({ topology: "star", hub: a }), G({ hub: a })]), false, "a topology mismatch naming the same hub");
   assert.equal(pairAllowed(t, a, b, []), false, "no grant");
   // (a grant listing the network twice is ambiguous, whichever entry comes first)
@@ -110,14 +116,16 @@ function census(files, known = KNOWN) {
   const out = [];
   for (const [path, text] of files) {
     const py = path.endsWith(".py");
-    const ref = py ? /\[\s*["']tags["']\s*\]|\.get\(\s*["']tags["']/g : /(?:\btags|\[\s*["']tags["']\s*\])\s*\??\.\s*includes\s*\(/g;
+    // (JavaScript: any access to a tags value's `includes`, however it is then called: `(`, `?.(`, `.call(`, by subscript)
+    const ref = py ? /\[\s*["']tags["']\s*\]|\.get\(\s*["']tags["']/g : /(?:\btags|\[\s*["']tags["']\s*\])\s*(?:\??\.\s*includes\b|\??\.?\s*\[\s*["'`]includes["'`]\s*\])/g;
     const lines = text.split("\n");
     for (const m of text.matchAll(ref)) {
       const before = text.slice(0, m.index), after = text.slice(m.index + m[0].length);
       if (py && /\bfor\s+\w+\s+in\s+\w+$/.test(before)) continue; // (iterated, never tested)
-      // (the rule's shape: the tag variable tested, then at once the rule's call on it)
-      const [t, u] = py ? [m[0].startsWith("[") ? before.match(/\b(\w+)\s+in\s+\w+$/)?.[1] : undefined, after.match(/^\s+and\s+pair_allowed\(\s*(\w+)\b/)?.[1]]
-        : (after.match(/^\s*(\w+)\s*\)\s*&&\s*pairAllowed\(\s*(\w+)\b/) ?? []).slice(1);
+      // (the rule's shape: the tag variable tested by a plain call, then at once the rule's call on that same bare
+      //  variable as its first argument)
+      const [t, u] = py ? [m[0].startsWith("[") ? before.match(/\b(\w+)\s+in\s+\w+$/)?.[1] : undefined, after.match(/^\s+and\s+pair_allowed\(\s*(\w+)\s*,/)?.[1]]
+        : m[0].endsWith("includes") ? (after.match(/^\s*\(\s*(\w+)\s*\)\s*&&\s*pairAllowed\(\s*(\w+)\s*,/) ?? []).slice(1) : [];
       if (t !== undefined && t === u) continue;
       const n = before.split("\n").length + m[0].split("\n").length - 1;
       if (known.some(([f, line]) => f === rel(path) && line === lines[n - 1].trim())) continue;
@@ -171,6 +179,13 @@ test("the census: every tag-membership test in the library goes through the netw
   assert.deepEqual(js("  const { tags } = to;\n  if (from.tags.some((t) => tags.includes(t))) ok();"), ["lib/x.mjs:2"]);
   assert.deepEqual(js('  if (from.tags.some((t) => to["tags"].includes(t))) ok();'), ["lib/x.mjs:1"]);
   assert.deepEqual(js("  if (from.tags.some((t) => tags.includes(t) && pairAllowed(t, a, b, g))) ok();"), []);
+  // (the rule's call must take the tested tag itself; and any call of a tags value's includes is a test)
+  assert.deepEqual(js("  if (from.tags.some((t) => to.tags.includes(t) && pairAllowed(t.slice(1), a, b, g))) ok();"), ["lib/x.mjs:1"]);
+  assert.deepEqual(py('    ok = any(t in to["tags"] and pair_allowed(t[1:], a, b, g) for t in frm["tags"])'), ["python/x.py:1"]);
+  assert.deepEqual(js("  if (from.tags.some((t) => to.tags.includes?.(t))) ok();"), ["lib/x.mjs:1"]);
+  assert.deepEqual(js("  if (from.tags.some((t) => to.tags.includes?.(t) && pairAllowed(t, a, b, g))) ok();"), ["lib/x.mjs:1"], "only the plain call is the rule's shape");
+  assert.deepEqual(js("  if (from.tags.some((t) => to.tags.includes.call(to.tags, t))) ok();"), ["lib/x.mjs:1"]);
+  assert.deepEqual(js('  if (from.tags.some((t) => to.tags["includes"](t))) ok();'), ["lib/x.mjs:1"]);
   // (iterating is no membership test; a listed line passes only exactly as listed)
   assert.deepEqual(py('    ok = any(x for x in frm["tags"] if t in to["tags"])'), ["python/x.py:1"], "a membership test in a for clause's condition");
   assert.deepEqual(py('    for t in frm["tags"]:\n        x = [u for u in g["tags"]]'), []);

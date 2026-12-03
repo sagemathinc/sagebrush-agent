@@ -1092,6 +1092,8 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
   pair("malformed: a star whose hub is a bare id", pT, pa, pb, both({ tag: pT, topology: "star", hub: pA }), false);
   pair("malformed: a star whose hub has no agent", pT, pa, pb, both({ tag: pT, topology: "star", hub: { host: pH } }), false);
   pair("malformed: a star without a hub", pT, pa, pb, both({ tag: pT, topology: "star" }), false);
+  pair("malformed: a star whose hub's agent isn't an id, the sender's the same", pT, { host: pH, agent: "x" }, pb, both({ tag: pT, topology: "star", hub: { host: pH, agent: "x" } }), false);
+  pair("malformed: a star whose hub's host isn't an id", pT, { host: "x", agent: pA }, pb, both({ tag: pT, topology: "star", hub: { host: "x", agent: pA } }), false);
   pair("malformed: a topology this code doesn't know", pT, pa, pb, both({ tag: pT, topology: "mesh" }), false);
   pair("malformed: topology null on one grant only", pT, pa, pb, [{ host: pH, tags: [{ tag: pT, topology: null }] }, { host: pH, tags: [{ tag: pT }] }], false);
   pair("a malformed star (bare-id hub) admits nothing for its own network", pT, pa, pb, both({ tag: pT, topology: "star", hub: pA }, [{ tag: pT2 }]), false);

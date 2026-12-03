@@ -6,7 +6,7 @@ right allows message.send and nothing else.
 
 from __future__ import annotations
 
-from .core import key_id, refuse, sha256b64
+from .core import is_id, key_id, refuse, sha256b64
 from .envelope import body_validator, open_envelope
 
 HOST_MESSAGE_TYPE = "sb.host-message.v1"
@@ -42,8 +42,8 @@ def _entry(grant, agent):
 
 def network_def(d):
     """A network definition's own form (networkDef): ("full", None), ("star", (host, agent)), or None when malformed.
-    "full" only when the topology is absent or said, and then no hub at all; "star" with a hub object of a string host
-    and agent and no other key; anything else is malformed."""
+    "full" only when the topology is absent or said, and then no hub at all; "star" with a hub object of exactly a host
+    and an agent, each an id; anything else is malformed."""
     if not isinstance(d, dict):
         return None
     topology = d["topology"] if "topology" in d else "full"
@@ -52,7 +52,7 @@ def network_def(d):
     if not (isinstance(topology, str) and topology == "star"):
         return None
     h = d.get("hub")
-    if not isinstance(h, dict) or not isinstance(h.get("host"), str) or not isinstance(h.get("agent"), str):
+    if not isinstance(h, dict) or not is_id(h.get("host")) or not is_id(h.get("agent")):
         return None
     # (closed, as the schema's: a hub with any other key is malformed)
     if len(h) != 2:

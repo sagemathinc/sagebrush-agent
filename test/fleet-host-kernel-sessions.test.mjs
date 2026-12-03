@@ -2,11 +2,8 @@
 // (lib/fleet/host/kernel-sessions.mjs) against a stand-in `--gateway-fd 3 --pages` child (test/helpers/
 // fake-gateway-pages.mjs) under the real shell leader. Every signal goes through a killGroup that only passes the group
 // of a leader this test spawned (the shared uid: never a sweep, never another process).
-import nodeTest from "node:test";
-// (POSIX only: process groups and a pseudo-terminal; on Windows every row is skipped)
-const test = process.platform === "win32"
-  ? (name, ...rest) => nodeTest(name, { skip: "POSIX process groups" }, () => {})
-  : nodeTest;
+// (Linux only, as the host is: process groups and a shell leader)
+import { test } from "./host-linux-only.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -71,9 +68,12 @@ const seenBy = async (stream) => {
 
 test("meta: {lang, session, title}; a session key is 52 base32; a title only with a session; only host scope names one", () => {
   for (const ok of [{ session: KEY }, { lang: "python", session: KEY, title: "notes.ipynb" }, { session: KEY, title: "x".repeat(64) }, { session: KEY, title: "😀".repeat(32) }]) assert.equal(metaError(ok), null, JSON.stringify(ok));
-  for (const bad of [{ session: "short" }, { session: KEY.toUpperCase() }, { session: "1".repeat(52) }, { session: KEY + "a" }, { title: "x" }, { session: KEY, title: "x".repeat(65) }, { session: KEY, title: "a\nb" }, { session: KEY, title: "" }, { session: KEY, title: "😀".repeat(33) }])
+  for (const bad of [{ session: "short" }, { session: KEY.toUpperCase() }, { session: "1".repeat(52) }, { session: KEY + "a" }, { title: "x" }, { session: KEY, title: "x".repeat(65) }, { session: KEY, title: "a\nb" }, { session: KEY, title: "" }, { session: KEY, title: "😀".repeat(33) },
+    // (Codex on #3632: NUL, a lone surrogate either way round, DEL and a C1 control are refused too)
+    { session: KEY, title: "a\u0000b" }, { session: KEY, title: "a\uD800b" }, { session: KEY, title: "\uDC00" }, { session: KEY, title: "a\u007fb" }, { session: KEY, title: "a\u0085b" }])
     assert.ok(metaError(bad), JSON.stringify(bad));
   const t = setup();
+  for (const title of ["", "a\u0000b", "a\uD800b"]) assert.equal(t.provide(host).accept({ session: KEY, title }), "forbidden", JSON.stringify(title));
   assert.equal(t.provide({ scope: "agent", record: {} }).accept({ session: KEY }), "forbidden");
   assert.equal(kernelProvider({})({ scope: "host" }).accept({ session: KEY }), "forbidden"); // (no session table)
 });

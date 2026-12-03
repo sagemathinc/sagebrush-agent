@@ -2,7 +2,7 @@
 // kernel-provider.mjs) against a stand-in gateway child (test/helpers/fake-gateway-fd.mjs) under the real shell leader,
 // and a fake stream.  Every signal goes through a killGroup that only passes the group of a leader this test spawned
 // (the shared uid: never a sweep, never another process).
-import nodeTest from "node:test";
+import nodeTest, { after } from "node:test";
 // (the provider is POSIX only: a /bin/sh leader and process groups; on Windows every row is skipped, as the repo's
 //  other process-group tests are)
 const test = process.platform === "win32"
@@ -40,7 +40,7 @@ function setup(env = {}, extra = {}) {
     ...extra,
     cmd: [process.execPath, FAKE],
     log: (l) => logs.push(l),
-    spawn: (cmd, args, opts) => { const c = spawn(cmd, args, { ...opts, env: { ...process.env, ...env } }); pids.add(c.pid); return c; },
+    spawn: (cmd, args, opts) => { const c = spawn(cmd, args, { ...opts, env: { ...process.env, ...env } }); pids.add(c.pid); allPids.add(c.pid); return c; },
     killGroup: (pgid, sig) => {
       assert.ok(pids.has(pgid), `a signal for a group this test didn't start: ${pgid}`);
       signals.push(sig);
@@ -51,6 +51,13 @@ function setup(env = {}, extra = {}) {
   return { p, pids, signals, logs, kills };
 }
 const gone = (pid) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+// (every leader this file starts, killed and proved gone when the file ends: the provider's TERM and KILL are timers,
+//  which die with the test process under --test-force-exit, and the leader traps TERM)
+const allPids = new Set();
+after(async () => {
+  for (const pid of allPids) { try { process.kill(-pid, "SIGKILL"); } catch {} }
+  for (const pid of allPids) await until(() => { try { process.kill(-pid, 0); return false; } catch { return true; } }, `group ${pid} gone`);
+});
 const until = async (f, what, ms = 10000) => { for (let t = 0; t < ms / 20; t++) { if (f()) return; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`not within ${ms} ms: ${what}`); };
 
 test("meta: at most {lang}, one of the four modes; anything else refused", () => {
@@ -319,7 +326,7 @@ test("fd 3 that doesn't drain: the next message waits for room, and the stream's
 
 test("a missing kernel command: the stream closes in words and the handler settles", async () => {
   const t = setup();
-  const p = kernelProvider({ cmd: ["/nonexistent/sagebrush-kernel"], spawn: (c, a, o) => { const k = spawn(c, a, o); t.pids.add(k.pid); return k; },
+  const p = kernelProvider({ cmd: ["/nonexistent/sagebrush-kernel"], spawn: (c, a, o) => { const k = spawn(c, a, o); t.pids.add(k.pid); allPids.add(k.pid); return k; },
     killGroup: (g, sig) => { assert.ok(t.pids.has(g)); try { process.kill(-g, sig); } catch {} } })({});
   const s = fakeStream();
   const ran = p.run(s, {});
@@ -538,7 +545,7 @@ test("no kernel_cmd: the sagebrush on PATH is run directly, with fd 3", async ()
   const dir = await tempBin("sagebrush", `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`);
   const pids = new Set();
   const p = kernelProvider({ env: { PATH: dir + ":/usr/bin:/bin" },
-    spawn: (c, a, o) => { const k = spawn(c, a, o); pids.add(k.pid); return k; },
+    spawn: (c, a, o) => { const k = spawn(c, a, o); pids.add(k.pid); allPids.add(k.pid); return k; },
     killGroup: (g, sig) => { assert.ok(pids.has(g)); try { process.kill(-g, sig); } catch {} } })({});
   const s = fakeStream();
   const ran = p.run(s, {});
@@ -553,7 +560,7 @@ test("no kernel_cmd: the sagebrush on PATH is run directly, with fd 3", async ()
 test("an npx-shaped wrapper (the bin run in a child with only fds 0-2) can't serve: the gateway never gets fd 3", async () => {
   const dir = await tempBin("npxlike", `#!/bin/sh\nexec "${process.execPath}" -e 'const r=require("child_process").spawnSync(process.argv[1], process.argv.slice(2), {stdio:"inherit"}); process.exit(r.status ?? 1)' "${process.execPath}" "${FAKE}" "$@"\n`);
   const t = setup();
-  const p = kernelProvider({ cmd: [dir + "/npxlike"], spawn: (c, a, o) => { const k = spawn(c, a, o); t.pids.add(k.pid); return k; },
+  const p = kernelProvider({ cmd: [dir + "/npxlike"], spawn: (c, a, o) => { const k = spawn(c, a, o); t.pids.add(k.pid); allPids.add(k.pid); return k; },
     killGroup: (g, sig) => { assert.ok(t.pids.has(g)); try { process.kill(-g, sig); } catch {} } })({});
   const s = fakeStream();
   const ran = p.run(s, {});

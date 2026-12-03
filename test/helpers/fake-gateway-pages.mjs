@@ -6,10 +6,14 @@
 //   {p, m: {flood: n}}      -> n messages of about 1 MB to that page, in one write
 //   {p, m: {seen: 1}}       -> {p, m: {seen: [every line received, in order, without the seen requests]}}
 //   {p, m: {die: n}}        -> exit n with no close line
+//   {p, m: {late_die: ms}}  -> a process holding fd 3 writes {p, m: {late: true}} after ms; this one exits 5 at once
 //   {p, m: {endall: 1}}     -> {close: 1000, reason: "bye"}, exit 0
+//   {p, m: {deaf: 1}}       -> {p, m: {deaf: true}}, then fd 3 is never read again
 //   {p, close: {reason}}    -> remembered (in seen)
 import { Socket } from "node:net";
-const io = new Socket({ fd: Number(process.argv[process.argv.indexOf("--gateway-fd") + 1]), readable: true, writable: true });
+import { spawn } from "node:child_process";
+const fd = Number(process.argv[process.argv.indexOf("--gateway-fd") + 1]);
+const io = new Socket({ fd, readable: true, writable: true });
 const out = (m) => io.write(JSON.stringify(m) + "\n");
 process.stdout.write(`fake pages gateway up${process.argv.includes("--pages") ? " (--pages)" : ""}\n`);
 const actors = new Map(), seen = [];
@@ -32,7 +36,13 @@ io.on("data", (c) => {
     else if (m.flood) io.write(Array.from({ length: m.flood }, (_, k) => JSON.stringify({ p, m: { n: k, pad: "z".repeat(1024 * 1024) } }) + "\n").join(""));
     else if (m.seen) out({ p, m: { seen } });
     else if ("die" in m) process.exit(m.die);
+    else if (m.late_die) {
+      const code = `setTimeout(() => require("fs").writeSync(3, ${JSON.stringify(JSON.stringify({ p, m: { late: true } }) + "\n")}), ${Number(m.late_die)})`;
+      spawn(process.execPath, ["-e", code], { stdio: ["ignore", "ignore", "ignore", fd] }).unref();
+      process.exit(5);
+    }
     else if (m.endall) { out({ close: 1000, reason: "bye" }); io.end(() => process.exit(0)); }
+    else if (m.deaf) { out({ p, m: { deaf: true } }); io.pause(); io.removeAllListeners("data"); setInterval(() => {}, 1 << 30); return; }
   }
 });
 io.on("end", () => process.exit(0));

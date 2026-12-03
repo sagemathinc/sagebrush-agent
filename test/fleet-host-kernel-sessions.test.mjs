@@ -4,11 +4,12 @@
 // of a leader this test spawned (the shared uid: never a sweep, never another process).
 // (Linux only, as the host is: process groups and a shell leader)
 import { test } from "./host-linux-only.mjs";
+import { after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { kernelProvider, metaError } from "../lib/fleet/host/kernel-provider.mjs";
-import { kernelSessions, MAX_ATTACH } from "../lib/fleet/host/kernel-sessions.mjs";
+import { kernelSessions, MAX_ATTACH, QUEUE_BYTES, LINE_MAX } from "../lib/fleet/host/kernel-sessions.mjs";
 
 const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-pages.mjs", import.meta.url));
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -21,7 +22,11 @@ function fakeStream() {
     id: 7, sent: [], closes: [], closed: new Promise((r) => (closedRes = r)),
     push(m) { const b = typeof m === "string" ? enc.encode(m) : enc.encode(JSON.stringify(m)); if (waiters.length) waiters.shift()({ value: b, done: false }); else q.push(b); },
     end() { done = true; closedRes(); while (waiters.length) waiters.shift()({ value: undefined, done: true }); },
-    send(bytes) { s.sent.push(JSON.parse(dec.decode(bytes))); return Promise.resolve(); },
+    // (hold(): sends wait, as a stream with no credit does, until release())
+    gate: null, opening: null, unread: () => q.length,
+    hold() { s.gate = new Promise((r) => (s.opening = r)); },
+    release() { s.gate = null; s.opening?.(); },
+    async send(bytes) { const v = JSON.parse(dec.decode(bytes)); while (s.gate) await s.gate; s.sent.push(v); },
     close(reason, detail) { s.closes.push(detail === undefined ? [reason] : [reason, detail]); s.end(); },
     [Symbol.asyncIterator]() {
       return { next: () => q.length ? Promise.resolve({ value: q.shift(), done: false }) : done ? Promise.resolve({ value: undefined, done: true }) : new Promise((r) => waiters.push(r)) };
@@ -30,20 +35,28 @@ function fakeStream() {
   return s;
 }
 
+// (every leader this file starts, killed and proved gone when the file ends: the table's own TERM and KILL are timers,
+//  which die with the test process under --test-force-exit, and the leader traps TERM)
+const allPids = new Set();
+after(async () => {
+  for (const pid of allPids) { try { process.kill(-pid, "SIGKILL"); } catch {} }
+  for (const pid of allPids) await until(() => { try { process.kill(-pid, 0); return false; } catch { return true; } }, `group ${pid} gone`);
+});
+
 /** A provider with a session table whose children are the fake pages gateway; signals only to its own leaders. */
-function setup(extra = {}) {
+function setup(extra = {}, clockFor = null) {
   const pids = new Set(), signals = [], logs = [], audits = [];
   const o = { cmd: [process.execPath, FAKE], log: (l) => logs.push(l), audit: (l) => audits.push(l), ...extra };
   // (a clock that counts the table's long timers, the idle grace and share expiry: none may outlive stop())
   const long = new Set();
-  const clock = {
+  const clock = clockFor ?? {
     setTimeout: (f, ms) => { const h = setTimeout(() => { long.delete(h); f(); }, ms); if (ms >= 60_000) long.add(h); return h; },
     clearTimeout: (h) => { long.delete(h); clearTimeout(h); },
     now: () => Date.now(),
   };
   const deps = {
     clock,
-    spawn: (cmd, args, opts) => { const c = spawn(cmd, args, opts); pids.add(c.pid); return c; },
+    spawn: (cmd, args, opts) => { const c = spawn(cmd, args, opts); pids.add(c.pid); allPids.add(c.pid); return c; },
     killGroup: (pgid, sig) => { assert.ok(pids.has(pgid), `a signal for a group this test didn't start: ${pgid}`); signals.push(sig); try { process.kill(-pgid, sig); } catch {} },
   };
   const sessions = kernelSessions(o, deps);
@@ -51,6 +64,8 @@ function setup(extra = {}) {
   return { sessions, provide, pids, signals, logs, audits, longTimers: () => long.size };
 }
 const host = { scope: "host", record: { not_after_ms: Date.now() + 3600_000 } };
+/** A promise settled within ms, else a failure (never a hang: a mutant that never closes a stream fails the row). */
+const within = (p, what, ms = 15000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`not within ${ms} ms: ${what}`)), ms).unref())]);
 const until = async (f, what, ms = 10000) => { for (let t = 0; t < ms / 20; t++) { if (f()) return; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`not within ${ms} ms: ${what}`); };
 /** A person's kernel stream on a session, opened through the provider as the hub would. */
 function openPerson(t, meta = { session: KEY }, hubSession = host) {
@@ -175,13 +190,164 @@ test("the child closes one page (1013): only that page; the child's exit closes 
   await until(() => a.s.sent.some((m) => m.opened) && b.s.sent.some((m) => m.opened), "opened");
   a.s.push({ slow: 1 });
   await until(() => a.s.closes.length === 1, "a closed");
-  assert.deepEqual(a.s.closes, [["error", "1013 slow"]]);
+  // (as #252: the child's close is data, the exit message, then "done", so the channel keeps what came before it)
+  assert.deepEqual(a.s.sent.at(-1), { exit: { code: 1013, reason: "slow" } });
+  assert.deepEqual(a.s.closes, [["done"]]);
   b.s.push({ echo: "still here" });
   await until(() => b.s.sent.some((m) => m.echoed), "b's echo");
   b.s.push({ die: 3 });
   await until(() => b.s.closes.length === 1, "b closed");
-  assert.deepEqual(b.s.closes, [["error", "the kernel exited (3)"]]);
+  assert.deepEqual(b.s.sent.at(-1), { exit: { code: 3, reason: "the kernel exited" } });
+  assert.deepEqual(b.s.closes, [["done"]]);
   assert.equal(t.sessions._sessions.size, 0);
+});
+
+const attachmentOf = (t, stream, key = KEY) => [...(t.sessions._sessions.get(key)?.attachments.values() ?? [])].find((x) => x.stream === stream);
+
+test("a session's end delivers each page's queued replies first: the child's exit (then the exit message) or its close 1000 (then done) (fleet2 1)", async () => {
+  for (const [ending, last] of [[{ die: 3 }, { exit: { code: 3, reason: "the kernel exited" } }], [{ endall: 1 }, null]]) {
+    const t = setup();
+    const a = openPerson(t);
+    await until(() => a.s.sent.some((m) => m.opened), "opened");
+    a.s.hold();
+    a.s.push({ flood: 5 });
+    // (all five read from fd 3 and waiting for the page's credit: one in its send, four queued)
+    await until(() => attachmentOf(t, a.s)?.queue.length === 4, "four queued behind the held send");
+    a.s.push(ending);
+    await until(() => t.sessions._sessions.size === 0, "the session over");
+    assert.deepEqual(a.s.closes, [], "no close before the queue is delivered");
+    a.s.release();
+    await within(a.ran, "the page's end");
+    const ns = a.s.sent.filter((m) => "n" in m).map((m) => m.n);
+    assert.deepEqual(ns, [0, 1, 2, 3, 4], JSON.stringify(ending));
+    if (last) assert.deepEqual(a.s.sent.at(-1), last); else assert.ok(!a.s.sent.some((m) => m.exit));
+    assert.deepEqual(a.s.closes, [["done"]]);
+  }
+});
+
+test("the child's exit while fd 3 is still open elsewhere: what arrives on it within TERM_MS still reaches the page, then the exit message", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.push({ late_die: 400 });
+  await within(a.ran, "the page's end");
+  assert.ok(a.s.sent.some((m) => m.late), "the line written after the child's exit");
+  assert.deepEqual(a.s.sent.at(-1), { exit: { code: 5, reason: "the kernel exited" } });
+  assert.deepEqual(a.s.closes, [["done"]]);
+});
+
+test("the child's close 1000 of one page while its credit is out: its replies first, then done (Codex 1)", async () => {
+  const t = setup();
+  const a = openPerson(t), b = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened) && b.s.sent.some((m) => m.opened), "opened");
+  a.s.hold();
+  a.s.push({ echo: 1 });
+  a.s.push({ echo: 2 });
+  a.s.push({ bye: 1 });
+  await until(() => !attachmentOf(t, a.s), "a out of the table");
+  assert.deepEqual(a.s.closes, []);
+  a.s.release();
+  await within(a.ran, "a's end");
+  assert.deepEqual(a.s.sent.filter((m) => m.echoed).map((m) => m.echoed), [1, 2]);
+  assert.deepEqual(a.s.closes, [["done"]]);
+  b.s.push({ echo: "b" });
+  await until(() => b.s.sent.some((m) => m.echoed), "b still served");
+  t.sessions.stop();
+});
+
+test("a page that doesn't read: its queue is bounded in UTF-8 bytes, it alone is closed 1013 (Codex 2)", async () => {
+  const t = setup();
+  const a = openPerson(t), b = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened) && b.s.sent.some((m) => m.opened), "opened");
+  a.s.hold();
+  // (five replies of 2.2 MB in UTF-8, 1.1 M UTF-16 units each: one in the held send, four queued is 8.8 MB > QUEUE_BYTES,
+  //  but 4.4 M units, which a count of units would let through)
+  const big = "é".repeat(1_100_000);
+  for (let i = 0; i < 5; i++) a.s.push({ echo: big });
+  await until(() => a.s.closes.length === 1, "a closed", 20000);
+  assert.deepEqual(a.s.closes, [["error", "1013 the page isn't reading its answers"]]);
+  assert.ok(4 * Buffer.byteLength(JSON.stringify({ echoed: big, actor: "person" })) > QUEUE_BYTES);
+  b.s.push({ echo: "b" });
+  await until(() => b.s.sent.some((m) => m.echoed), "b still served");
+  t.sessions.stop();
+});
+
+test("fd 3 that doesn't take a page's input: the next message waits for room, so the host never buffers them (fleet2 2, Codex 3)", async () => {
+  const t = setup();
+  const a = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  a.s.push({ deaf: 1 });
+  await until(() => a.s.sent.some((m) => m.deaf), "the child stopped reading");
+  const io = t.sessions._sessions.get(KEY).child.io;
+  const pad = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 20; i++) a.s.push({ echo: pad, i });
+  await new Promise((r) => setTimeout(r, 1500));
+  // (the pipe and one write past it at most, never twenty: the rest wait in the stream, unread, at its credit)
+  assert.ok(io.writableLength <= 2 * 1024 * 1024, `fd 3 holds ${io.writableLength} bytes`);
+  assert.ok(a.s.unread() >= 15, `the stream's messages wait unread: ${a.s.unread()}`);
+  t.sessions.stop();
+  await within(a.ran, "the page's end");
+});
+
+test("a valid page message that grows past the line bound once re-serialized closes only that page (fleet2 3)", async () => {
+  const t = setup();
+  const a = openPerson(t), b = openPerson(t);
+  await until(() => a.s.sent.some((m) => m.opened) && b.s.sent.some((m) => m.opened), "opened");
+  const raw = "[" + Array(470_000).fill("9e20").join(",") + "]"; // (2.35 MB as sent; 21 characters a number once re-serialized)
+  assert.ok(Buffer.byteLength(raw) < 2.42 * 1024 * 1024 && JSON.stringify(JSON.parse(raw)).length > LINE_MAX);
+  a.s.push(raw);
+  await until(() => a.s.closes.length === 1, "a closed");
+  assert.match(a.s.closes[0][1], /at most \d+ bytes as the kernel reads it/);
+  b.s.push({ echo: "b" });
+  await until(() => b.s.sent.some((m) => m.echoed), "the session lives: b still served");
+  t.sessions.stop();
+});
+
+/** A clock whose time the test sets; long timers (the idle grace, share expiry) are only recorded, short ones real. */
+function fakeClock(start) {
+  const c = { t: start, long: [], now: () => c.t,
+    setTimeout: (f, ms) => { if (ms < 60_000) return setTimeout(f, ms); const h = { f, ms, live: true }; c.long.push(h); return h; },
+    clearTimeout: (h) => { if (h && typeof h === "object" && "live" in h) h.live = false; else clearTimeout(h); } };
+  return c;
+}
+
+test("a share's expiry past 24.8 days: the timer re-arms until the real not_after_ms (fleet2 4)", async () => {
+  const T0 = 1_800_000_000_000, DAY = 86_400_000;
+  const c = fakeClock(T0);
+  const t = setup({}, c);
+  const hub = { scope: "host", record: { not_after_ms: T0 + 30 * DAY } };
+  const a = openPerson(t, { session: KEY }, hub);
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const first = c.long.find((h) => h.live && h.ms === 2 ** 31 - 1);
+  assert.ok(first, "the first timer is setTimeout's longest");
+  c.t += first.ms; first.live = false; first.f();
+  assert.deepEqual(t.sessions.list("a1").length, 1, "still shared at 24.8 days");
+  const second = c.long.find((h) => h.live && h.ms === 30 * DAY - (2 ** 31 - 1));
+  assert.ok(second, "re-armed for the rest of the window");
+  c.t = T0 + 30 * DAY; second.live = false; second.f();
+  assert.deepEqual(t.sessions.list("a1"), []);
+  t.sessions.stop();
+});
+
+test("an agent's message past its share's window, before the expiry timer: refused and never written (the check before the write)", async () => {
+  const T0 = 1_800_000_000_000;
+  const c = fakeClock(T0);
+  const t = setup({}, c);
+  const a = openPerson(t, { session: KEY }, { scope: "host", record: { not_after_ms: T0 + 3_600_000 } });
+  await until(() => a.s.sent.some((m) => m.opened), "opened");
+  t.sessions.share({ key: KEY, agent: "a1", owner: attachmentOf(t, a.s) });
+  const ag = fakeStream();
+  const ran = t.sessions.attachAgent({ key: KEY, agent: "a1", stream: ag });
+  await until(() => ag.sent.some((m) => m.opened === "agent:a1"), "the agent attached");
+  c.t = T0 + 3_600_000; // (the window over; its timer not run)
+  assert.deepEqual(t.sessions.list("a1"), [], "not live past its window");
+  ag.push({ echo: "too late" });
+  await within(ran, "the agent's refusal");
+  assert.deepEqual(ag.closes, [["error", "the share was revoked"]]);
+  const seen = await seenBy(a.s);
+  assert.ok(!seen.some((x) => x.m?.echo === "too late"), "the child never got it");
+  t.sessions.stop();
 });
 
 test("a page's malformed message closes that page only; caps: a ninth page and a ninth session are refused in words", async () => {

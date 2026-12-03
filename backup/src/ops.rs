@@ -26,7 +26,7 @@ use crate::{
     config::{password_file, State},
     error::{lib, Fail, Result},
     logcap,
-    s3::S3Backend,
+    s3::{S3Backend, UploadPlan, UPLOADS_MAX},
 };
 
 /// A dump (the manifest is read this way) is at most this big.
@@ -50,6 +50,13 @@ pub enum Request {
         parent: Option<String>,
         #[serde(default)]
         excludes: Vec<String>,
+        /// Pack uploads in flight at once, 1 to 32 (default 8).
+        #[serde(default)]
+        uploads: Option<usize>,
+        /// The save's time, in milliseconds from now: no pack upload runs past it, and a save that doesn't finish by
+        /// then fails with no snapshot.
+        #[serde(default)]
+        deadline_ms: Option<u64>,
     },
     Readback {
         snapshot: String,
@@ -95,8 +102,12 @@ pub struct Ctx {
 
 impl Ctx {
     fn backends(&self) -> Result<(RepositoryBackends, Arc<S3Backend>)> {
+        self.backends_with(UploadPlan::default())
+    }
+
+    fn backends_with(&self, plan: UploadPlan) -> Result<(RepositoryBackends, Arc<S3Backend>)> {
         let d = self.state.destination()?;
-        let be = Arc::new(S3Backend::new(&d)?);
+        let be = Arc::new(S3Backend::new(&d, plan)?);
         Ok((RepositoryBackends::new(be.clone(), None), be))
     }
 
@@ -116,15 +127,21 @@ impl Ctx {
     /// Open an existing repository. A missing one is an error here, never created: only `init` creates one, so a
     /// mistyped destination can't silently start a new, empty repository (design §8).
     fn open(&self, cached: bool) -> Result<Repository<OpenStatus>> {
-        let (backends, be) = self.backends()?;
+        Ok(self.open_with(cached, UploadPlan::default())?.0)
+    }
+
+    /// `open`, with this run's upload plan; the backend too, for its upload counters.
+    fn open_with(&self, cached: bool, plan: UploadPlan) -> Result<(Repository<OpenStatus>, Arc<S3Backend>)> {
+        let (backends, be) = self.backends_with(plan)?;
         if !has_config(&be)? {
             return Err(Fail::new("repository_missing", "there is no repository at this destination (only `init` creates one)"));
         }
         let pass = self.state.host_password()?;
-        Repository::new(&self.options(cached), &backends)
+        let repo = Repository::new(&self.options(cached), &backends)
             .map_err(lib("destination_unavailable"))?
             .open(&Credentials::password(pass))
-            .map_err(lib("open_failed"))
+            .map_err(lib("open_failed"))?;
+        Ok((repo, be))
     }
 }
 
@@ -145,7 +162,9 @@ pub fn run(ctx: &Ctx, req: Request) -> Result<Value> {
     match req {
         Request::Init {} => init(ctx),
         Request::AddKey { password_file: p } => add_key(ctx, &p),
-        Request::Backup { sources, host, tags, parent, excludes } => backup(ctx, &sources, &host, &tags, parent.as_deref(), &excludes),
+        Request::Backup { sources, host, tags, parent, excludes, uploads, deadline_ms } => {
+            backup(ctx, &sources, &host, &tags, parent.as_deref(), &excludes, upload_plan(uploads, deadline_ms)?)
+        }
         Request::Readback { snapshot } => readback(ctx, &snapshot),
         Request::CheckData { part, of } => check_data(ctx, part, of),
         Request::Snapshots {} => snapshots(ctx),
@@ -196,7 +215,26 @@ fn check_tag(t: &str) -> Result<()> {
     }
 }
 
-fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: Option<&str>, excludes: &[String]) -> Result<Value> {
+/// A save's upload plan from its request: uploads 1 to 32, a deadline 1 ms to 7 days away.
+fn upload_plan(uploads: Option<usize>, deadline_ms: Option<u64>) -> Result<UploadPlan> {
+    let mut plan = UploadPlan::default();
+    if let Some(n) = uploads {
+        if !(1..=UPLOADS_MAX).contains(&n) {
+            return Err(Fail::new("request_invalid", "uploads must be 1 to 32"));
+        }
+        plan.uploads = n;
+    }
+    if let Some(ms) = deadline_ms {
+        if !(1..=7 * 24 * 3600 * 1000).contains(&ms) {
+            return Err(Fail::new("request_invalid", "deadline_ms must be 1 ms to 7 days"));
+        }
+        plan.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    }
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: Option<&str>, excludes: &[String], plan: UploadPlan) -> Result<Value> {
     if sources.is_empty() || sources.iter().any(|p| !p.is_absolute()) {
         return Err(Fail::new("request_invalid", "sources must be absolute paths, at least one"));
     }
@@ -222,7 +260,8 @@ fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: O
     if let Some(p) = parent {
         check_id(p)?;
     }
-    let repo = ctx.open(true)?.to_indexed_ids().map_err(lib("index_failed"))?;
+    let (repo, be) = ctx.open_with(true, plan)?;
+    let repo = repo.to_indexed_ids().map_err(lib("index_failed"))?;
     let mut snap = SnapshotOptions::default().host(host.to_string());
     if !tags.is_empty() {
         snap = snap.add_tags(&tags.join(",")).map_err(lib("request_invalid"))?;
@@ -258,7 +297,10 @@ fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: O
         }
     }
     let made = repo.backup(&opts, &source, snap).map_err(lib("backup_failed"))?;
-    Ok(json!({ "snapshot": snapshot_json(&made), "cache_full": logcap::cache_full() }))
+    // (the snapshot is written only after every pack upload succeeded: s3.rs Uploads; this drain finds none left)
+    be.uploads().drain().map_err(|why| Fail::new("backup_failed", why))?;
+    let up = be.uploads();
+    Ok(json!({ "snapshot": snapshot_json(&made), "cache_full": logcap::cache_full(), "uploaded_bytes": up.done_bytes(), "uploads_peak": up.peak() }))
 }
 
 /// An id as all 64 hex digits (rustic's Display shortens it to 8).

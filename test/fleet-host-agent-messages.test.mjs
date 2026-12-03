@@ -1047,3 +1047,31 @@ test("a tools/call without a tool name, or with a non-string one, is invalid par
   }
   input.end();
 });
+
+test("deliver's own retry of a message whose file is already there makes it durable first: while the inbox directory can't be synced, deliver throws and the entry stays pending; once it syncs, done, at that seq, with no second copy", () => {
+  const s = tmpDir("sb-durable-finish-"), pdir = join(s, "peer"), host = newId(), agent = newId(), id = newId(), S = 7_000_000;
+  const m = { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: "already there", from: { kind: "agent", name: "x@h" } };
+  const inbox = join(s, "inbox", agent);
+  mkdirSync(pdir, { recursive: true });
+  mkdirSync(inbox, { recursive: true });
+  writeFileSync(join(inbox, `${S}.json`), JSON.stringify({ seq: S, ...m }));
+  writeFileSync(join(pdir, "delivered.jsonl"), `${JSON.stringify({ k: "pending", from_host: host, id, agent, seq: S, not_after_ms: S + 60_000, m })}\n`);
+  let failSync = true, armed = false;
+  const dirs = new Map();
+  const fsx = new Proxy(fs, { get: (o, k) => {
+    if (k === "openSync") return (p, ...r) => { const fd = o.openSync(p, ...r); dirs.set(fd, String(p)); return fd; };
+    if (k === "closeSync") return (fd) => { dirs.delete(fd); return o.closeSync(fd); };
+    if (k === "fsyncSync") return (fd) => { if (armed && failSync && dirs.get(fd) === inbox) throw Object.assign(new Error("EIO"), { code: "EIO" }); return o.fsyncSync(fd); };
+    return o[k];
+  } });
+  // (the start confirms nothing while it can't sync: built with the sync failing, so the entry is left pending)
+  armed = true;
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S, fsx });
+  assert.equal(L.state(host, id), "pending");
+  assert.throws(() => L.deliver({ from_host: host, id, agent, not_after_ms: S + 60_000, m }), (e) => e.code === "EIO", "deliver can't make it durable");
+  assert.equal(L.state(host, id), "pending", "never recorded done");
+  failSync = false;
+  assert.equal(L.deliver({ from_host: host, id, agent, not_after_ms: S + 60_000, m }), S);
+  assert.equal(L.state(host, id), "done");
+  assert.deepEqual(readdirSync(inbox).filter((x) => x.endsWith(".json")), [`${S}.json`], "one copy");
+});

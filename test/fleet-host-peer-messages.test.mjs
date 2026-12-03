@@ -276,6 +276,17 @@ test("a peer's message whose file landed but whose `done` append failed stays de
   assert.equal(P.inbox().length, 1, "one copy");
 });
 
+test("a peer's retry of a delivered id with other text is refused bad_form, never answered delivered; the original resend still is, and the inbox holds the original only", async (t) => {
+  const P = await pair(t);
+  await P.sendGrant();
+  const m = P.msg({ grant_digest: P.digestOf() });
+  assert.equal((await P.sendMsg(m)).status, "delivered");
+  const changed = await P.sendMsg({ ...m, text: "other text, same id" });
+  assert.deepEqual([changed.status, changed.reason], ["refused", "bad_form"]);
+  assert.equal((await P.sendMsg(m)).status, "delivered", "the message itself");
+  assert.deepEqual(P.inbox().map((x) => x.body), [m.text]);
+});
+
 test("transient outcomes are retries: past MESSAGE_RATE_PER_MIN from one sending agent -> retry rate with retry_after_ms; a chain ahead of this host's -> retry chain_first, and a chain sync is asked for", async (t) => {
   const P = await pair(t);
   await P.sendGrant();

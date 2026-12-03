@@ -3,6 +3,7 @@
 // gateway (test/helpers/fake-gateway-pages.mjs); every child this file starts ends with its table's stop().
 // (Linux only, as the host is: process groups and a shell leader)
 import { test } from "./host-linux-only.mjs";
+import { after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { join } from "node:path";
@@ -39,6 +40,12 @@ function fakeStream() {
 const until = async (f, what, ms = 10000) => { for (let i = 0; i < ms / 20; i++) { if (f()) return; await new Promise((r) => setTimeout(r, 20)); } throw new Error(`not within ${ms} ms: ${what}`); };
 const within = (p, what, ms = 10000) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`not within ${ms} ms: ${what}`)), ms).unref())]);
 const noOut = () => {};
+// (every session table this file makes is stopped when the file ends, whatever a row did: a row that fails before its
+//  own stop (a mutant's) leaves no kernel child behind, and the file still exits; a stopped child's fd 3 closes, and
+//  the stand-in exits on that)
+const tables = new Set();
+after(() => { for (const tb of tables) { try { tb.stop(); } catch { /* (already stopped) */ } } });
+const deps = async (s, o) => { const d = await userDeps(s, o); if (d.kernelTable) tables.add(d.kernelTable); return d; };
 
 test("host.json's kernel and terminal keys: each checked; anything else is refused", () => {
   const ok = { kernel_cmd: ["/usr/bin/sagebrush"], terminal_cmd: ["/bin/bash", "-l"], kernel_env: { SAGEBRUSH_ENGINE: "native", PATH: "/usr/bin" },
@@ -51,7 +58,7 @@ test("host.json's kernel and terminal keys: each checked; anything else is refus
 });
 
 test("user mode registers the kernel (with its session table) and the terminal beside files; no host.json means the defaults", async (t) => {
-  const d = await userDeps(state(t), { terminated: new Promise(() => {}), out: noOut });
+  const d = await deps(state(t), { terminated: new Promise(() => {}), out: noOut });
   for (const type of ["files", "kernel", "terminal"]) assert.ok(d.hub.providers.has(type), type);
   assert.equal(typeof d.kernelTable?.stop, "function");
   d.kernelTable.stop();
@@ -59,7 +66,7 @@ test("user mode registers the kernel (with its session table) and the terminal b
 
 test("a host.json that doesn't read: no kernel and no terminal, said once; files still served", async (t) => {
   const said = [];
-  const d = await userDeps(state(t, { kernel_cmd: "not an argv" }), { terminated: new Promise(() => {}), out: (l) => said.push(JSON.parse(l)) });
+  const d = await deps(state(t, { kernel_cmd: "not an argv" }), { terminated: new Promise(() => {}), out: (l) => said.push(JSON.parse(l)) });
   assert.ok(d.hub.providers.has("files"));
   assert.ok(!d.hub.providers.has("kernel") && !d.hub.providers.has("terminal"));
   assert.equal(d.kernelTable, null);
@@ -67,7 +74,7 @@ test("a host.json that doesn't read: no kernel and no terminal, said once; files
 });
 
 test("host.json's kernel_cmd runs the named session's child; the drain closes its page 'the host is stopping'", async (t) => {
-  const d = await userDeps(state(t, { kernel_cmd: [process.execPath, FAKE] }), { terminated: new Promise(() => {}), out: noOut });
+  const d = await deps(state(t, { kernel_cmd: [process.execPath, FAKE] }), { terminated: new Promise(() => {}), out: noOut });
   const p = d.hub.providers.get("kernel")({ scope: "host", record: {} });
   const page = fakeStream();
   assert.equal(p.accept({ session: KEY }), true);

@@ -2,7 +2,12 @@
 // kernel-provider.mjs) against a stand-in gateway child (test/helpers/fake-gateway-fd.mjs) under the real shell leader,
 // and a fake stream.  Every signal goes through a killGroup that only passes the group of a leader this test spawned
 // (the shared uid: never a sweep, never another process).
-import test from "node:test";
+import nodeTest from "node:test";
+// (the provider is POSIX only: a /bin/sh leader and process groups; on Windows every row is skipped, as the repo's
+//  other process-group tests are)
+const test = process.platform === "win32"
+  ? (name, ...rest) => nodeTest(name, { skip: "POSIX process groups" }, () => {})
+  : nodeTest;
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";

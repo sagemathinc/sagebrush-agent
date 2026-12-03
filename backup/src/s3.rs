@@ -195,7 +195,17 @@ impl Uploads {
         if self.past_deadline() {
             return Err("the save's deadline passed before the pack upload started".to_string());
         }
-        let r = match tokio::time::timeout(self.budget(), put).await {
+        // (the upload is never polled again once the deadline has passed: tokio's timeout polls its future before its
+        //  timer, and a poll can be where a retry's request goes out, so the deadline is checked before each poll)
+        let me = self.clone();
+        let mut put = Box::pin(put);
+        let gated = std::future::poll_fn(move |cx| {
+            if me.past_deadline() {
+                return std::task::Poll::Ready(Err("a pack upload ran past the save's deadline".to_string()));
+            }
+            put.as_mut().poll(cx)
+        });
+        let r = match tokio::time::timeout(self.budget(), gated).await {
             Ok(r) => r,
             Err(_) => Err("a pack upload ran past the save's deadline".to_string()),
         };
@@ -575,7 +585,7 @@ mod tests {
         });
         let r = runtime().block_on(up.clone().guarded(late));
         up.finish(10, r.clone());
-        assert!(polls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(polls.load(Ordering::SeqCst), 1, "never polled after the deadline (a poll can be where a retry goes out)");
         assert!(r.is_err(), "a result after the deadline is a failure: {r:?}");
         assert!(up.drain().is_err());
         assert_eq!(up.done_bytes(), 0);

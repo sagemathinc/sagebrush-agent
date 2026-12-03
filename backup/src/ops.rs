@@ -1120,4 +1120,17 @@ mod tests {
         assert_eq!(posix_mode((1 << 22) | 0o700), 0o2700);
         assert_eq!(posix_mode((1 << 31) | (1 << 20) | 0o700), 0o1700);
     }
+
+    #[test]
+    fn a_request_s_inflight_mib_becomes_the_plan_s_bytes_bound() {
+        use crate::s3::{IN_FLIGHT_BYTES, UPLOADS_DEFAULT};
+        let p = upload_plan(None, Some(64), None).unwrap();
+        assert_eq!(p.max_bytes, 64 << 20);
+        assert_eq!(upload_plan(None, Some(1024), None).unwrap().max_bytes, 1 << 30);
+        let d = upload_plan(None, None, None).unwrap();
+        assert_eq!((d.uploads, d.max_bytes, d.deadline), (UPLOADS_DEFAULT, IN_FLIGHT_BYTES, None));
+        for bad in [63, 1025] {
+            assert!(upload_plan(None, Some(bad), None).is_err(), "{bad}");
+        }
+    }
 }

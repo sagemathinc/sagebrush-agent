@@ -480,8 +480,10 @@ def pairing_census(sources, known=PAIRING_KNOWN):
 
 
 def pairing_callers(sources):
-    """Every reference to pair_allowed, as "file:what": a call named by its innermost enclosing function, or
-    "reference@<function>" for anything else (an alias). Its def and import lists aren't references (no Name node)."""
+    """Every reference to pair_allowed, as "file:what": a call (plain, or qualified as x.pair_allowed) named by its
+    innermost enclosing function; "reference@<function>" for anything else (an alias by assignment); "alias" for an
+    import that renames it, either way round (`pair_allowed as p`, `x as pair_allowed`). Its def and a plain import
+    aren't references."""
     out = []
     for rel, text in sources:
         tree = ast.parse(text)
@@ -489,13 +491,18 @@ def pairing_callers(sources):
         def visit(node, fn):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 fn = node.name
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "pair_allowed":
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                out.extend(f"{rel}:alias" for a in node.names if a.asname is not None and "pair_allowed" in (a.name.split(".")[-1], a.asname))
+                return
+            named = lambda n: (isinstance(n, ast.Name) and n.id == "pair_allowed") or (isinstance(n, ast.Attribute) and n.attr == "pair_allowed")  # noqa: E731
+            if isinstance(node, ast.Call) and named(node.func):
                 out.append(f"{rel}:{fn}")
                 for child in [*node.args, *node.keywords]:
                     visit(child, fn)
                 return
-            if isinstance(node, ast.Name) and node.id == "pair_allowed":
+            if named(node):
                 out.append(f"{rel}:reference@{fn}")
+                return
             for child in ast.iter_child_nodes(node):
                 visit(child, fn)
 
@@ -550,6 +557,13 @@ class PairingCensus(unittest.TestCase):
         self.assertEqual(pairing_callers([("python/x.py", site.format("True") + "def other():\n    return pair_allowed(t, a)\n")]), ["python/x.py:other"], "moved")
         self.assertEqual(pairing_callers([("python/x.py", "def f():\n    p = pair_allowed\n    return p(t, a)\n")]), ["python/x.py:reference@f"], "an alias")
         self.assertEqual(pairing_callers([("python/x.py", "from .h import pair_allowed\n__all__ = ['pair_allowed']\ndef pair_allowed(t):\n    pass\n")]), [])
+        # (renamed on import, either way round: an alias, whatever it is then called as)
+        self.assertEqual(pairing_callers([("python/x.py", "from .host_message import pair_allowed as p\ndef other():\n    return p(t, a, b, g)\n")]), ["python/x.py:alias"])
+        self.assertEqual(pairing_callers([("python/x.py", "from .o import other as pair_allowed\n")]), ["python/x.py:alias"])
+        self.assertEqual(pairing_callers([("python/x.py", "import sagebrush_fleet.host_message.pair_allowed as p\n")]), ["python/x.py:alias"])
+        # (a qualified call is a call, named by its function; a qualified reference is a reference)
+        self.assertEqual(pairing_callers([("python/x.py", "def other():\n    return host_message.pair_allowed(t, a, b, g)\n")]), ["python/x.py:other"])
+        self.assertEqual(pairing_callers([("python/x.py", "def other():\n    p = host_message.pair_allowed\n    return p(t)\n")]), ["python/x.py:reference@other"])
 
 
 if __name__ == "__main__":

@@ -211,7 +211,7 @@ function census(files, known = KNOWN) {
 
 /**
  * Every reference to pairAllowed in the JavaScript library, as `file:what`: its definition ("definition"), an export or
- * import list ("list"), or a call, named by the innermost named function around it (`function NAME (...) {`); anything
+ * import list ("list"; renamed there, `pairAllowed as p` or `x as pairAllowed`, it is "alias"), or a call, named by the innermost named function around it (`function NAME (...) {`); anything
  * else (a reference that isn't a call: an alias) is "reference@<function>". By token, so no spacing, comment or line
  * break before the `(` hides a call.
  */
@@ -236,7 +236,7 @@ function callers(files) {
       // (a parameter list's defaults may hold braces of their own: the name waits for the body's `{` after the `)`)
       if (!is(tok, "id", "pairAllowed")) continue;
       if (is(k[i - 1], "id", "function")) { out.push(`${rel(path)}:definition`); continue; }
-      if (list) { out.push(`${rel(path)}:list`); continue; }
+      if (list) { out.push(`${rel(path)}:${is(k[i + 1], "id", "as") || is(k[i - 1], "id", "as") ? "alias" : "list"}`); continue; }
       const where = fns.at(-1)?.[0] ?? "<top>";
       out.push(`${rel(path)}:${is(k[i + 1], "p", "(") ? "" : "reference@"}${where}`);
     }
@@ -299,6 +299,10 @@ test("the census: every tag-membership test in the JavaScript library goes throu
   assert.deepEqual(calls("function f() { const p = pairAllowed; return p(t, a); }"), ["lib/x.mjs:reference@f"], "an alias");
   assert.deepEqual(calls("const x = pairAllowed(t, a);"), ["lib/x.mjs:<top>"]);
   assert.deepEqual(calls("export { a, pairAllowed } from './h.mjs';\nexport function pairAllowed(t) {}"), ["lib/x.mjs:list", "lib/x.mjs:definition"]);
+  // (renamed in an import or export list: an alias, whatever it is then called as)
+  assert.deepEqual(calls('import { pairAllowed as p } from "./host-message.mjs";\nfunction other() { return p(t, a, b, g); }'), ["lib/x.mjs:alias"]);
+  assert.deepEqual(calls('import { other as pairAllowed } from "./o.mjs";'), ["lib/x.mjs:alias"]);
+  assert.deepEqual(calls('export { pairAllowed as allowed } from "./host-message.mjs";'), ["lib/x.mjs:alias"]);
 });
 
 test("checkAgentMessage calls the receiver's callbacks on the receiver's own ctx: a prototype method, and an own method reading its { gen, digest, body } grant through `this`", async () => {

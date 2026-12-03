@@ -1488,7 +1488,7 @@ fn parallel_pack_uploads() {
     fs::write(src.join("one"), noise(1, 160 * MB)).unwrap();
 
     // --- the request's plan is checked ---
-    for (k, v) in [("uploads", json!(0)), ("uploads", json!(33)), ("deadline_ms", json!(0)), ("deadline_ms", json!(8u64 * 24 * 3600 * 1000))] {
+    for (k, v) in [("uploads", json!(0)), ("uploads", json!(33)), ("inflight_mib", json!(63)), ("inflight_mib", json!(1025)), ("deadline_ms", json!(0)), ("deadline_ms", json!(8u64 * 24 * 3600 * 1000))] {
         let mut req = json!({ "op": "backup", "sources": [src], "host": "h1" });
         req[k] = v.clone();
         assert_eq!(code(&run(&h, req)), "request_invalid", "{k}={v}");

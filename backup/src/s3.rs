@@ -38,6 +38,9 @@ pub const UPLOADS_MAX: usize = 32;
 /// alone wouldn't bound them. 768 MiB: the default 16 uploads of the largest packs measured (44 MiB) with room to spare.
 /// A pack larger than this still goes, alone.
 pub const IN_FLIGHT_BYTES: u64 = 768 << 20;
+/// A request's own bound on the bytes in flight, in MiB: at least, at most.
+pub const IN_FLIGHT_MIB_MIN: u64 = 64;
+pub const IN_FLIGHT_MIB_MAX: u64 = 1024;
 
 fn runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -59,12 +62,14 @@ pub fn http_client(plain_http: bool) -> Result<reqwest::Client> {
 #[derive(Clone, Copy, Debug)]
 pub struct UploadPlan {
     pub uploads: usize,
+    /// The packs' bytes in flight at most (IN_FLIGHT_BYTES by default; a request may set 64 MiB to 1 GiB).
+    pub max_bytes: u64,
     pub deadline: Option<Instant>,
 }
 
 impl Default for UploadPlan {
     fn default() -> Self {
-        Self { uploads: UPLOADS_DEFAULT, deadline: None }
+        Self { uploads: UPLOADS_DEFAULT, max_bytes: IN_FLIGHT_BYTES, deadline: None }
     }
 }
 
@@ -93,7 +98,7 @@ struct UpState {
 
 impl Uploads {
     pub fn new(plan: UploadPlan) -> Self {
-        Self { st: Mutex::new(UpState::default()), cv: Condvar::new(), max: plan.uploads.clamp(1, UPLOADS_MAX), max_bytes: IN_FLIGHT_BYTES, deadline: plan.deadline, done: AtomicU64::new(0) }
+        Self { st: Mutex::new(UpState::default()), cv: Condvar::new(), max: plan.uploads.clamp(1, UPLOADS_MAX), max_bytes: plan.max_bytes.max(1), deadline: plan.deadline, done: AtomicU64::new(0) }
     }
 
     /// The bytes of the packs stored so far: only ever grows (a pack counts once its PUT succeeded).
@@ -384,7 +389,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn plan(uploads: usize, deadline_ms: Option<u64>) -> UploadPlan {
-        UploadPlan { uploads, deadline: deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms)) }
+        UploadPlan { uploads, max_bytes: IN_FLIGHT_BYTES, deadline: deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms)) }
     }
 
     /// A fake PUT: `n` bytes after `ms`, counting how many run at once.
@@ -448,6 +453,18 @@ mod tests {
         up.drain().unwrap();
         assert_eq!(up.peak(), 1);
         assert_eq!(up.done_bytes(), 3 * over);
+    }
+
+    #[test]
+    fn a_request_s_own_bytes_bound_holds() {
+        const MIB: u64 = 1 << 20;
+        let up = Arc::new(Uploads::new(UploadPlan { uploads: 16, max_bytes: 64 * MIB, deadline: None }));
+        let (live, most) = counters();
+        for _ in 0..8 {
+            up.start(30 * MIB, put(&live, &most, 30 * MIB, 20, false)).unwrap();
+        }
+        up.drain().unwrap();
+        assert_eq!(up.peak(), 2, "64 MiB / 30 MiB packs");
     }
 
     #[test]

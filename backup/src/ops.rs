@@ -26,7 +26,7 @@ use crate::{
     config::{password_file, State},
     error::{lib, Fail, Result},
     logcap,
-    s3::{S3Backend, UploadPlan, UPLOADS_MAX},
+    s3::{S3Backend, UploadPlan, IN_FLIGHT_MIB_MAX, IN_FLIGHT_MIB_MIN, UPLOADS_MAX},
 };
 
 /// A dump (the manifest is read this way) is at most this big.
@@ -53,6 +53,9 @@ pub enum Request {
         /// Pack uploads in flight at once, 1 to 32 (default 16).
         #[serde(default)]
         uploads: Option<usize>,
+        /// The packs' bytes in flight at most, in MiB, 64 to 1024 (default 768): lower on a pod with little memory.
+        #[serde(default)]
+        inflight_mib: Option<u64>,
         /// The save's time, in milliseconds from now: no pack upload runs past it, and a save that doesn't finish by
         /// then fails with no snapshot.
         #[serde(default)]
@@ -162,8 +165,8 @@ pub fn run(ctx: &Ctx, req: Request) -> Result<Value> {
     match req {
         Request::Init {} => init(ctx),
         Request::AddKey { password_file: p } => add_key(ctx, &p),
-        Request::Backup { sources, host, tags, parent, excludes, uploads, deadline_ms } => {
-            backup(ctx, &sources, &host, &tags, parent.as_deref(), &excludes, upload_plan(uploads, deadline_ms)?)
+        Request::Backup { sources, host, tags, parent, excludes, uploads, inflight_mib, deadline_ms } => {
+            backup(ctx, &sources, &host, &tags, parent.as_deref(), &excludes, upload_plan(uploads, inflight_mib, deadline_ms)?)
         }
         Request::Readback { snapshot } => readback(ctx, &snapshot),
         Request::CheckData { part, of } => check_data(ctx, part, of),
@@ -215,14 +218,21 @@ fn check_tag(t: &str) -> Result<()> {
     }
 }
 
-/// A save's upload plan from its request: uploads 1 to 32, a deadline 1 ms to 7 days away.
-fn upload_plan(uploads: Option<usize>, deadline_ms: Option<u64>) -> Result<UploadPlan> {
+/// A save's upload plan from its request: uploads 1 to 32, the bytes in flight 64 MiB to 1 GiB, a deadline 1 ms to 7
+/// days away.
+fn upload_plan(uploads: Option<usize>, inflight_mib: Option<u64>, deadline_ms: Option<u64>) -> Result<UploadPlan> {
     let mut plan = UploadPlan::default();
     if let Some(n) = uploads {
         if !(1..=UPLOADS_MAX).contains(&n) {
             return Err(Fail::new("request_invalid", "uploads must be 1 to 32"));
         }
         plan.uploads = n;
+    }
+    if let Some(m) = inflight_mib {
+        if !(IN_FLIGHT_MIB_MIN..=IN_FLIGHT_MIB_MAX).contains(&m) {
+            return Err(Fail::new("request_invalid", "inflight_mib must be 64 to 1024"));
+        }
+        plan.max_bytes = m << 20;
     }
     if let Some(ms) = deadline_ms {
         if !(1..=7 * 24 * 3600 * 1000).contains(&ms) {

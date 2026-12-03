@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "./host-linux-only.mjs";
+import { killHolderNow } from "./kill-holder.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import { backupEnabled, backupUnits } from "../lib/fleet/host/backup-scheduler.mjs";
@@ -514,25 +515,6 @@ test("the command holds the backup/restore exclusion: held by another, init is b
   assert.deepEqual(w.repo.calls, []);
 });
 
-/** Kill the flock child holding `path` (the command's real exclusion) and wait until it is dead. */
-function killHolderNow(path) {
-  const pids = [];
-  for (const pid of readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p))) {
-    let cmd;
-    try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { continue; }
-    if (cmd[0].endsWith("flock") && cmd.includes(path)) { process.kill(Number(pid), "SIGKILL"); pids.push(pid); }
-  }
-  assert.ok(pids.length > 0, `a holder of ${path} was found`);
-  // (its child inherited the locked file: killed too, so the lock is really free once this returns)
-  for (const pid of readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p))) {
-    let st;
-    try { st = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { continue; }
-    if (pids.includes(st.slice(st.lastIndexOf(")") + 2).split(" ")[1])) { try { process.kill(Number(pid), "SIGKILL"); pids.push(pid); } catch { /* gone */ } }
-  }
-  const dead = (pid) => { try { return /\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return true; } };
-  const until = Date.now() + 5000;
-  while (!pids.every(dead)) if (Date.now() > until) assert.fail("the holder didn't die");
-}
 
 // The exclusion lost INSIDE each awaited binary call (the call itself answering normally): outcome_unknown, no later
 // binary call or effect, the journal kept at its phase; the next init recovers to exactly two slots.

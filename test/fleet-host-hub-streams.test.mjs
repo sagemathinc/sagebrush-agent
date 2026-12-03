@@ -387,3 +387,30 @@ test("Codex at 541f10f: an accepted open is audited 'open' exactly once, when it
   assert.deepEqual(lines, [{ op: "stream", device: "dev1", host: "h1", scope: "host", type: "chat", outcome: "open" }]);
   H.stop();
 });
+
+test("SEC at 6a82aad (H1): a host-scope files open re-verifies the signer against the chain now, like an engine open: a device removed since the last recheck is refused (audited not-owner); agent-scope files are not rechecked", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  const H = serveStreams(hub, { providers: providers(runs), agentExists: (a) => a === "a", audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const open = async (c, type, meta) => { const r = code(() => c.open(type, meta)); await w.run(); return r; };
+  assert.equal(await open(cl, "files", {}), "ok", "the signer still in the chain");
+  const n = hub.rechecks;
+  assert.ok(n >= 1, "rechecked");
+  hub.chainOwner = false; // (removed from the chain; the session's cached flag still says live)
+  assert.equal(await open(cl, "files", {}), "forbidden");
+  assert.deepEqual(lines.at(-1), { op: "stream", device: "dev1", host: "h1", scope: "host", type: "files", outcome: "refuse", reason: "not-owner" });
+  assert.equal(await open(cl, "files", { agent: "a" }), "forbidden", "naming an agent: still host scope");
+  H.stop();
+  // (agent scope: its own workspace, no chain recheck)
+  const w2 = world({ clock: manualClock() }), hub2 = hubOf(), runs2 = [];
+  hub2.chainOwner = false;
+  const H2 = serveStreams(hub2, { providers: providers(runs2), agentExists: () => true, streamsOpts: { clock: w2.clock } });
+  const a = w2.session({ scope: "agent", agent: "a" });
+  hub2.admit(a.s);
+  const r = code(() => a.cl.open("files", {}));
+  await w2.run();
+  assert.equal(await r, "ok");
+  assert.equal(hub2.rechecks, 0, "agent-scope files: no recheck");
+  H2.stop();
+});

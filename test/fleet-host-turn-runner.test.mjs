@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   AgentRunner, TurnCost, frame, frameLine, frameLiteral, isProgress, withinBudget, utcDay,
-  STOP_WAIT_MS, WAKE_SPACING_MS, DEFAULT_STALL_MS, BUDGET_TEXT, RESET_JITTER_S,
+  STOP_WAIT_MS, WAKE_SPACING_MS, DEFAULT_STALL_MS, BUDGET_TEXT, RESET_JITTER_S, inboxFingerprint,
 } from "../lib/fleet/host/turn-runner.mjs";
 
 // (characters spelled by code, so no escape in this file is decoded on its way to disk)
@@ -17,14 +17,14 @@ const NOON = Date.UTC(2026, 10, 30, 12);
 const settle = () => new Promise((r) => setImmediate(r));
 
 function memStore(log) {
-  const intents = new Set(), delivered = new Set(), spend = new Map();
+  const intents = new Set(), delivered = new Set(), spend = new Map(), heard = new Map();
   const k = (a, x) => `${a}|${x}`;
   return {
-    intents, delivered, spend,
+    intents, delivered, spend, heard,
     hasIntent: (a, s) => intents.has(k(a, s)),
     isDelivered: (a, s) => delivered.has(k(a, s)),
     writingMark: (a, s) => { log.push(["intent", s]); intents.add(k(a, s)); },
-    deliveredMark: (a, s) => { log.push(["delivered", s]); delivered.add(k(a, s)); },
+    deliveredMark: (a, s, fp) => { log.push(["delivered", s]); delivered.add(k(a, s)); heard.set(k(a, s), fp); },
     spendOn: (a, d) => spend.get(k(a, d)) ?? 0,
     addSpend: (a, d, c) => spend.set(k(a, d), (spend.get(k(a, d)) ?? 0) + c),
   };
@@ -73,6 +73,15 @@ function harness({ agent = "a1", policy = {}, reservation = 0, baseline = 0, sto
   const ended = () => posts.filter((p) => p.type === "turn_ended");
   return { r, clock, store, log, posts, handles, unit, at, msg, rl, rlAt, ev, exit, failed, ended };
 }
+
+test("a delivered mark carries the message's fingerprint (its at, thread, body and sender), so a lost ledger `done` can tell its own acknowledged message", async () => {
+  const h = harness();
+  const m = h.msg(1, { from: { kind: "agent", name: "x@h" } });
+  h.r.deliver(m);
+  await settle();
+  assert.ok(h.store.isDelivered("a1", 1));
+  assert.equal(h.store.heard.get("a1|1"), inboxFingerprint(m));
+});
 
 // ---- S0, the clock --------------------------------------------------------------------------------------------------
 

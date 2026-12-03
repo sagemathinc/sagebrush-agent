@@ -15,7 +15,9 @@ import { TOOLS, callTool, serveMcp } from "../lib/fleet/host/agent-mcp.mjs";
 import { MCP_NAME, argvOf, cliAdapter, toolArgs, toolEnv } from "../lib/fleet/host/user-clis.mjs";
 import { Outbox } from "../lib/fleet/host/outbox.mjs";
 import { sender } from "../lib/fleet/host/sender.mjs";
-import { peerMessages } from "../lib/fleet/host/peer-messages.mjs";
+import { inboxFingerprint } from "../lib/fleet/host/turn-runner.mjs";
+import { DeliveryLedger, peerMessages } from "../lib/fleet/host/peer-messages.mjs";
+import { TurnMarks } from "../lib/fleet/host/user-turns.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const SELF = { host: newId(), aud: "https://dev.sagebrush.space", fleet: newId() };
@@ -443,6 +445,26 @@ test("an endpoint closed while it was still opening: that open settles, and a re
   assert.deepEqual((await ask(socketPath(s, a), { id: 1, op: "status", message: "x" })).result, { status: "unknown" }, "the reopened endpoint serves");
 });
 
+test("a close after a reopen was asked wins: open, close, reopen (still waiting), close; both opens settle and no endpoint is left", async (t) => {
+  const s = tmpDir("sb-ep-");
+  const ep = agentEndpoints({ stateDir: s, api: () => ({ send: () => ({}), status: () => ({ status: "unknown" }) }) });
+  t.after(() => ep.closeAll());
+  const a = newId();
+  const first = ep.open(a).catch(() => {});
+  ep.close(a);
+  const second = ep.open(a).catch(() => {});
+  ep.close(a);
+  await Promise.all([first, second]);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(ep.has(a), false);
+  assert.equal(existsSync(socketPath(s, a)), false, "no socket left");
+  const r = await ask(socketPath(s, a), { id: 1, op: "status", message: "x" });
+  assert.ok(r.error === "ENOENT" || r.error === "ECONNREFUSED", JSON.stringify(r));
+  // (and a later open, asked after the last close, serves)
+  await ep.open(a);
+  assert.deepEqual((await ask(socketPath(s, a), { id: 2, op: "status", message: "x" })).result, { status: "unknown" });
+});
+
 test("text that isn't well-formed Unicode (a lone surrogate) is refused at the send, bad_form, whichever route it would take; supplementary characters are fine", () => {
   const s = tmpDir("sb-send-");
   const outbox = new Outbox(s, { self: SELF.host });
@@ -552,6 +574,109 @@ test("a restart at the deadline that can't read the inbox (EIO) keeps the delive
   assert.equal(readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 1, "delivered once");
 });
 
+test("recovery never doubles, drops or expires a delivered message: an unreadable inbox just before the deadline writes no second copy; an unreadable outbox keeps the ledger's record; a message its turn acknowledged after a lost `done` is delivered; a file that never landed is never written late, even past a failed read; every unreadable read is bounded", async (t) => {
+  const s = tmpDir("sb-local-rec-");
+  const tag = newId(), a = newId(), b = newId();
+  const grant = grantOf([{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
+  grant.tags = [{ tag, name: "n" }];
+  let clock = Date.now(), eioInbox = false, eioOutbox = false, eioOnce = 0, reads = 0;
+  const now = () => clock;
+  const inbox = join(s, "inbox", b), acked = new Map(); // (seq -> the acknowledged message's fingerprint)
+  // (EIO on the inbox's or the outbox's files while asked, or on the next `eioOnce` inbox reads; past 1000 of them a
+  //  loop is what's running, and every write then fails too, which no loop swallows: the row fails, never hangs)
+  const loop = () => { if (reads > 1000) throw Object.assign(new Error("unbounded"), { code: "ELOOP" }); };
+  const fsx = { ...fs,
+    readFileSync: (p, ...r) => {
+      const inInbox = String(p).startsWith(inbox);
+      const io = (eioInbox && inInbox) || (eioOutbox && String(p).startsWith(join(s, "outbox"))) || (inInbox && eioOnce > 0 && eioOnce--);
+      if (io) { reads++; loop(); throw Object.assign(new Error("EIO"), { code: "EIO" }); }
+      return fs.readFileSync(p, ...r);
+    },
+    openSync: (...x) => { loop(); return fs.openSync(...x); },
+    linkSync: (...x) => { loop(); return fs.linkSync(...x); },
+  };
+  const wakes = [];
+  const timers = { set: (fn) => { wakes.push(fn); return wakes.length; }, clear: () => {} };
+  const build = () => {
+    const outbox = new Outbox(s, { self: SELF.host, now, fsx });
+    const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+      active: () => true, marks: { isDelivered: (_x, seq) => acked.has(seq), heardAs: (_x, seq) => acked.get(seq) ?? null }, now, fsx, keepLocal: (id) => outbox.keeps(id) });
+    const snd = sender({ self: SELF, outbox, now, timers, local: (m) => pm.local(m), localDelivered: (id) => pm.localDelivered(id), resolve: async () => null, hub: { peers: new Map() },
+      sign: async () => { throw new Error("never signed"); }, chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+    t.after(() => snd.stop());
+    return { outbox, pm, snd };
+  };
+  const ledgerPath = join(s, "peer", "delivered.jsonl");
+  const dropDone = (id) => writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").split("\n").filter((l) => !(l.includes('"k":"done"') && l.includes(id))).join("\n"));
+  const files = () => (existsSync(inbox) ? readdirSync(inbox).filter((x) => x.endsWith(".json")) : []);
+  const fileOf = (text) => files().find((x) => fs.readFileSync(join(inbox, x), "utf8").includes(text));
+  const run = async (h) => { h.snd.kick(SELF.host); await h.snd.idle(); };
+  const send = (text) => { const h = build(); const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text, life_ms: 60_000 }); assert.equal(h.pm.local(m).status, "delivered"); return m; };
+
+  // (1) the file landed, `done` was lost, the restart is 1 ms before the deadline with the inbox unreadable: nothing
+  //     is written, the outcome waits, and once the inbox reads it is delivered with its one copy
+  const m1 = send("one");
+  dropDone(m1.id);
+  clock = m1.not_after_ms - 1;
+  eioInbox = true;
+  const r1 = build();
+  await run(r1);
+  assert.equal(r1.outbox.outcome(m1.id, a)?.status, "pending");
+  eioInbox = false;
+  clock = m1.not_after_ms;
+  wakes.at(-1)?.();
+  await r1.snd.idle();
+  assert.equal(r1.outbox.outcome(m1.id, a)?.status, "delivered");
+  assert.equal(files().filter((x) => fs.readFileSync(join(inbox, x), "utf8").includes('"body":"one"')).length, 1, "one copy, never a second");
+  clock = Date.now();
+
+  // (2) delivered and `done` recorded, the outcome not: a restart at the deadline that can't read the outbox keeps
+  //     the ledger's record; the next, healthy restart answers delivered
+  const m2 = send("two");
+  clock = m2.not_after_ms;
+  eioOutbox = true;
+  build();
+  eioOutbox = false;
+  assert.ok(readFileSync(ledgerPath, "utf8").includes(m2.id), "the record survives a restart that couldn't read the outbox");
+  const r2 = build();
+  await run(r2);
+  assert.equal(r2.outbox.outcome(m2.id, a)?.status, "delivered");
+  clock = Date.now();
+
+  // (3) `done` was lost after the file landed, then the turn acknowledged it (marked delivered, its file removed): at
+  //     the deadline delivered, and before it nothing is written again
+  for (const late of [-1, 0]) {
+    const m3 = send(`three ${late}`);
+    dropDone(m3.id);
+    const name = fileOf(`three ${late}`);
+    acked.set(Number(name.slice(0, -".json".length)), inboxFingerprint(JSON.parse(fs.readFileSync(join(inbox, name), "utf8"))));
+    rmSync(join(inbox, name));
+    const before = files().length;
+    clock = m3.not_after_ms + late;
+    const r3 = build();
+    await run(r3);
+    if (late < 0) { clock = m3.not_after_ms; wakes.at(-1)?.(); await r3.snd.idle(); }
+    assert.equal(r3.outbox.outcome(m3.id, a)?.status, "delivered", `restarted ${late} ms from the deadline`);
+    assert.equal(files().length, before, "never written again");
+    clock = Date.now();
+  }
+
+  // (4) a message whose file never landed (pending, no file, `done` never written), restarted past its deadline with
+  //     its inbox read failing once: kept as unknown, never written late, and expired once the inbox reads
+  const m4 = send("four");
+  rmSync(join(inbox, fileOf("four")));
+  dropDone(m4.id);
+  const before4 = files().length;
+  clock = m4.not_after_ms + 1;
+  eioOnce = 1;
+  const r4 = build();
+  await run(r4);
+  assert.equal(r4.outbox.outcome(m4.id, a)?.status, "expired");
+  assert.equal(files().length, before4, "never written late");
+  clock = Date.now();
+  assert.ok(reads < 1000, `the unreadable reads stayed bounded (${reads})`);
+});
+
 test("the MCP server answers anything but a JSON-RPC 2.0 request (another version, an id neither string nor integer, a non-object) with -32600 and goes on; a batch gets its answers in order; it negotiates a version it speaks; a call whose arguments its schema refuses is -32602, never sent to the host", async (t) => {
   const s = tmpDir("sb-mcp-");
   const calls = [];
@@ -578,6 +703,12 @@ test("the MCP server answers anything but a JSON-RPC 2.0 request (another versio
     const r = await raw(`{"jsonrpc":"2.0","id":${id},"method":"ping"}`);
     assert.deepEqual([r.id, r.error?.code], [null, -32600], id);
   }
+  // (params, when present, is an object or an array: anything else is invalid, and the next request is still served)
+  for (const params of ["false", "1", '"x"', "null"]) {
+    const r = await raw(`{"jsonrpc":"2.0","id":"p","method":"ping","params":${params}}`, (l) => l.id === "p" && l.error);
+    assert.equal(r.error.code, -32600, params);
+    assert.deepEqual((await rpc(`ok-${params}`, "ping", {})).result, {}, `after params ${params}`);
+  }
   // (a batch: each request answered in order, notifications left out; an invalid member answered invalid)
   const batch = await raw('[{"jsonrpc":"2.0","id":"b1","method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":"b2","method":"ping"},5]');
   assert.deepEqual(batch.map((x) => [x.id, x.result ?? x.error.code]), [["b1", {}], ["b2", {}], [null, -32600]]);
@@ -589,4 +720,30 @@ test("the MCP server answers anything but a JSON-RPC 2.0 request (another versio
   assert.deepEqual((await rpc(4, "tools/call", { name: "message_status", arguments: { id: "M" } })).result.structuredContent, { status: "unknown" });
   input.end();
   await done;
+});
+
+test("a delivered mark keeps the message's fingerprint: the ledger calls an acknowledged seq with no file its own only when the fingerprint is its message's (not written again, done); another message's, or none, costs the next seq", () => {
+  const s = tmpDir("sb-heard-");
+  const marks = new TurnMarks(join(s, "turns"));
+  const a = newId(), msg = { at: "2026-12-01T00:00:00.000Z", thread: "peer:h:x", body: "hi", from: { kind: "agent", name: "x@h" } };
+  marks.deliveredMark(a, 7, inboxFingerprint(msg));
+  marks.deliveredMark(a, 8);
+  const again = new TurnMarks(join(s, "turns"));
+  assert.equal(again.heardAs(a, 7), inboxFingerprint(msg), "kept durably");
+  assert.equal(again.heardAs(a, 8), null, "marked without one");
+  assert.equal(again.heardAs(a, 9), null, "not delivered");
+  for (let i = 0; i < 1030; i++) again.deliveredMark(a, 100 + i, "f");
+  assert.equal(again.heardAs(a, 7), null, "bounded with the delivered seqs");
+  assert.notEqual(inboxFingerprint(msg), inboxFingerprint({ ...msg, body: "ho" }));
+  // (the ledger: a pending entry at a seq with no file, acknowledged)
+  const host = newId(), agent = newId(), now = Date.now();
+  for (const [fp, files] of [[inboxFingerprint(msg), []], [inboxFingerprint({ ...msg, body: "another" }), ["5001.json"]], [null, ["5001.json"]]]) {
+    const st = tmpDir("sb-heard-l-"), pdir = join(st, "peer"), id = newId();
+    mkdirSync(pdir, { recursive: true });
+    mkdirSync(join(st, "inbox", agent), { recursive: true });
+    writeFileSync(join(pdir, "delivered.jsonl"), `${JSON.stringify({ k: "pending", from_host: host, id, agent, seq: 5000, not_after_ms: now + 60_000, m: msg })}\n`);
+    const L = new DeliveryLedger(pdir, { stateDir: st, marks: { isDelivered: (_x, q) => q === 5000, heardAs: (_x, q) => (q === 5000 ? fp : null) }, now: () => now });
+    assert.equal(L.state(host, id), "done", String(fp));
+    assert.deepEqual(readdirSync(join(st, "inbox", agent)).filter((x) => x.endsWith(".json")), files, String(fp));
+  }
 });

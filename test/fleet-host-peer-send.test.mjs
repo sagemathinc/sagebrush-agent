@@ -9,6 +9,8 @@ import { test } from "./host-linux-only.mjs";
 import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert } from "../lib/fleet/index.mjs";
 import { x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { PEERS_FILE } from "../lib/fleet/host/peer-resolve.mjs";
+import { agentEndpoints, socketPath } from "../lib/fleet/host/agent-endpoint.mjs";
+import { callTool } from "../lib/fleet/host/agent-mcp.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const AUD = "https://dev.sagebrush.space";
@@ -56,9 +58,12 @@ async function hostOn(t, F, h, g, { listen, active = [], chain = () => F.chain }
   const hub = makeHub();
   const stop = Object.assign(async () => {}, { reread: async () => ({ status: "current" }) });
   const events = [];
-  const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: listen, ephemeral: true });
+  // (the agents' endpoints, as the user-mode host makes them: answered by this hub, closed by its retirements)
+  const endpoints = agentEndpoints({ stateDir: dir, api: () => hub.agentSend ?? null });
+  t.after(() => endpoints.closeAll());
+  const L = await startHostListener(x, { s: dir, agents, stop, hub, uid: process.getuid(), out: (e) => events.push(e), listenOverride: listen, ephemeral: true, endpoints });
   t.after(() => L.close());
-  return { dir, hub, L, events };
+  return { dir, hub, L, events, agents, endpoints };
 }
 
 test("a dial-only host (listen: []) finds a peer through peers.json and its sender delivers an agent's message into the peer's inbox; its dialed session closes at the recheck once the peer's certificate fails; a dial after close publishes nothing", async (t) => {
@@ -102,4 +107,38 @@ test("a dial-only host (listen: []) finds a peer through peers.json and its send
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(ha.hub.outbox.outcome(m2.id).status, "pending", "kept for the next start, not sent");
   assert.equal(existsSync(inbox) && readdirSync(inbox).filter((x) => x.endsWith(".json")).length, 1);
+});
+
+test("an agent's tools end to end: message_send over its endpoint reaches an agent on another host and one on its own host, message_status reads both delivered, and another agent's status is unknown; an agent no longer active is refused at its next call; a retired agent's endpoint is gone", async (t) => {
+  const F = await fleetOf();
+  const A = await F.mkHost(), B = await F.mkHost();
+  const tag = newId(), aAgent = newId(), aPeer = newId(), bAgent = newId();
+  const gA = await F.grant(A, [{ agent: aAgent, broker: ["messages"], tags: [tag] }, { agent: aPeer, broker: ["messages"], tags: [tag] }]);
+  const gB = await F.grant(B, [{ agent: bAgent, broker: ["messages"], tags: [tag] }]);
+  const hb = await hostOn(t, F, B, gB, { listen: ["127.0.0.1:0"], active: [bAgent] });
+  const ha = await hostOn(t, F, A, gA, { listen: [], active: [aAgent, aPeer] });
+  writeFileSync(join(ha.dir, PEERS_FILE), JSON.stringify({ v: 1, peers: { [B.host]: { cert: b64(B.bytes), urls: [`ws://127.0.0.1:${hb.L.addresses()[0].port}`] } } }), { mode: 0o600 });
+  // (A's agent's endpoint, as the user-mode host makes it at the agent's start)
+  await ha.endpoints.open(aAgent);
+  const sock = socketPath(ha.dir, aAgent);
+  const call = async (name, args) => { const r = await callTool(sock, name, args); assert.ok(!r.isError, r.content[0].text); return r.structuredContent; };
+  const far = await call("message_send", { to: `${bAgent}@${B.host}`, text: "to the other host" });
+  const near = await call("message_send", { to: aPeer, text: "to this host" });
+  for (const id of [far.id, near.id]) assert.ok(await until(async () => (await call("message_status", { id })).status === "delivered"), `delivered (${id})`);
+  const inboxOf = (dir, agent) => { const d = join(dir, "inbox", agent); return readdirSync(d).filter((x) => x.endsWith(".json")).map((x) => JSON.parse(readFileSync(join(d, x), "utf8"))); };
+  assert.deepEqual(inboxOf(hb.dir, bAgent).map((m) => [m.body, m.from.name]), [["to the other host", `${aAgent}@${A.host}`]]);
+  assert.deepEqual(inboxOf(ha.dir, aPeer).map((m) => [m.body, m.from.name]), [["to this host", `${aAgent}@${A.host}`]]);
+  // (another agent's status read through this agent's endpoint: unknown)
+  await ha.endpoints.open(aPeer);
+  assert.deepEqual((await callTool(socketPath(ha.dir, aPeer), "message_status", { id: far.id })).structuredContent, { status: "unknown" });
+  // (A's agent no longer active: the next call is refused)
+  ha.agents.set(aAgent, { active: false });
+  const refused = await callTool(sock, "message_send", { to: aPeer, text: "x" });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /^refused: not_granted/);
+  ha.agents.set(aAgent, { active: true });
+  // (retired: its socket closed and unlinked; a stale client finds nothing)
+  await ha.hub.retire(aAgent, "revoked");
+  assert.equal(existsSync(sock), false);
+  assert.match((await callTool(sock, "message_send", { to: aPeer, text: "x" })).content[0].text, /^refused: unavailable/);
 });

@@ -1,0 +1,349 @@
+// Agent to agent, the agent's side (fleet reachability r2 §3): its endpoint socket (agent-endpoint.mjs), its send and
+// status (agent-send.mjs), its MCP tools (agent-mcp.mjs), the CLI arguments that give a turn those tools
+// (user-clis.mjs), and delivery to an agent on the same host (peer-messages.mjs local, sender.mjs): refused exactly as
+// a peer host refuses, delivered into the same inbox record. No process is killed anywhere.
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { test } from "./host-linux-only.mjs";
+import { FleetError, newId, MESSAGE_RATE_PER_MIN } from "../lib/fleet/index.mjs";
+import { CONNS_MAX, LINE_MAX, SUN_PATH_MAX, agentEndpoints, socketPath } from "../lib/fleet/host/agent-endpoint.mjs";
+import { agentSend, parseAddress } from "../lib/fleet/host/agent-send.mjs";
+import { TOOLS, callTool, serveMcp } from "../lib/fleet/host/agent-mcp.mjs";
+import { MCP_NAME, argvOf, toolArgs } from "../lib/fleet/host/user-clis.mjs";
+import { Outbox } from "../lib/fleet/host/outbox.mjs";
+import { sender } from "../lib/fleet/host/sender.mjs";
+import { peerMessages } from "../lib/fleet/host/peer-messages.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
+
+const SELF = { host: newId(), aud: "https://dev.sagebrush.space", fleet: newId() };
+const until = async (f, ms = 4000) => { const t0 = Date.now(); while (!(await f())) { if (Date.now() - t0 > ms) return false; await new Promise((r) => setTimeout(r, 10)); } return true; };
+
+/** One request over a socket: the answer line, parsed; or the connection's error code. */
+function ask(path, req) {
+  return new Promise((resolve) => {
+    const c = net.createConnection(path);
+    let buf = "";
+    c.setEncoding("utf8");
+    c.on("connect", () => c.write(typeof req === "string" ? req : `${JSON.stringify(req)}\n`));
+    c.on("data", (d) => { buf += d; const i = buf.indexOf("\n"); if (i >= 0) { c.destroy(); resolve(JSON.parse(buf.slice(0, i))); } });
+    c.on("error", (e) => resolve({ error: e.code }));
+    c.on("close", () => resolve({ closed: true }));
+  });
+}
+
+/** A grant body for this host: agents [{ agent, broker, tags }]. */
+const grantOf = (agents) => ({ host: SELF.host, not_before_ms: Date.now() - 1000, not_after_ms: Date.now() + 3_600_000,
+  agents: agents.map((a) => ({ agent: a.agent, broker: a.broker, tags: a.tags })) });
+
+// ---- the endpoint ---------------------------------------------------------------------------------------------------
+
+test("an agent's endpoint: its socket 0600 in a 0700 run/ beside its home; the caller is the socket's agent, never a field; refused when the host's messages are off; closed and unlinked at close, a stale client refused", async (t) => {
+  const s = tmpDir("sb-ep-");
+  const calls = [];
+  let api = { send: (agent, req) => { calls.push({ agent, req }); return { id: "m1" }; }, status: (agent, id) => ({ status: "pending", agent, id }) };
+  const ep = agentEndpoints({ stateDir: s, api: () => api });
+  t.after(() => ep.closeAll());
+  const a = newId(), b = newId();
+  await ep.open(a); await ep.open(b);
+  const pa = socketPath(s, a);
+  assert.equal(pa, join(s, "agents", a, "run", "host.sock"));
+  assert.ok(lstatSync(pa).isSocket());
+  assert.equal(lstatSync(pa).mode & 0o777, 0o600);
+  assert.equal(lstatSync(join(s, "agents", a, "run")).mode & 0o777, 0o700);
+  assert.equal(existsSync(join(s, "agents", a, "home", "run")), false, "never under the agent's home");
+  // (the caller: whichever socket was reached; a `from`/`agent` field is refused by the send's own field check)
+  assert.deepEqual(await ask(pa, { id: 1, op: "send", to: "x", text: "hi" }), { id: 1, ok: true, result: { id: "m1" } });
+  assert.deepEqual(await ask(socketPath(s, b), { id: "r", op: "send", to: "y", text: "yo" }), { id: "r", ok: true, result: { id: "m1" } });
+  assert.deepEqual(calls.map((c) => c.agent), [a, b]);
+  assert.deepEqual(calls[0].req, { to: "x", text: "hi" }, "the request's id and op aren't passed on");
+  assert.deepEqual((await ask(pa, { id: 2, op: "status", message: "m9" })).result, { status: "pending", agent: a, id: "m9" });
+  assert.equal((await ask(pa, { id: 3, op: "status", message: "m9", agent: b })).code, "bad_form", "a status naming another agent");
+  assert.equal((await ask(pa, { id: 4, op: "drop" })).code, "bad_form");
+  // (a refusal carries its code)
+  api = { send: () => { throw new FleetError("not_granted", "no right"); }, status: () => ({}) };
+  assert.equal((await ask(pa, { id: 5, op: "send", to: "x", text: "hi" })).code, "not_granted");
+  // (an error that isn't a refusal says nothing of itself)
+  api = { send: () => { throw new Error(`/secret/path`); }, status: () => ({}) };
+  assert.deepEqual(await ask(pa, { id: 6, op: "send", to: "x", text: "hi" }), { id: 6, ok: false, code: "error", message: "the host couldn't answer" });
+  api = null;
+  assert.equal((await ask(pa, { id: 7, op: "send", to: "x", text: "hi" })).code, "unavailable");
+  // (closed: the socket unlinked; a client then finds nothing)
+  ep.close(a);
+  assert.equal(existsSync(pa), false);
+  assert.ok(["ENOENT", "ECONNREFUSED"].includes((await ask(pa, { id: 8, op: "send" })).error));
+  assert.ok(ep.has(b) && !ep.has(a), "another agent's endpoint stays");
+});
+
+test("an agent's endpoint is made only where it's safe: a stale socket is replaced, anything else at its path (a file, a directory, a symlink) refuses and is left as it was; run/ must be this user's 0700 directory; a path over sun_path refuses saying so", async (t) => {
+  const s = tmpDir("sb-ep-");
+  const ep = agentEndpoints({ stateDir: s, api: () => null });
+  t.after(() => ep.closeAll());
+  // (a crashed host's socket: replaced)
+  const a = newId();
+  mkdirSync(join(s, "agents", a, "run"), { recursive: true, mode: 0o700 });
+  const old = net.createServer();
+  await new Promise((r) => old.listen(socketPath(s, a), r));
+  old.close(); // (Node unlinks its own socket at close: put one back, as a crash leaves it)
+  const stale = net.createServer();
+  await new Promise((r) => stale.listen(socketPath(s, a), r));
+  stale.unref();
+  await ep.open(a);
+  assert.equal((await ask(socketPath(s, a), { id: 1, op: "send" })).code, "unavailable", "the new socket answers");
+  // (a file, a directory, a symlink at the path: refused, left there)
+  const target = join(s, "elsewhere");
+  writeFileSync(target, "keep", { mode: 0o600 });
+  for (const [what, make] of [["file", (p) => writeFileSync(p, "x")], ["directory", (p) => mkdirSync(p)], ["symlink", (p) => symlinkSync(target, p)]]) {
+    const b = newId();
+    mkdirSync(join(s, "agents", b, "run"), { recursive: true, mode: 0o700 });
+    make(socketPath(s, b));
+    await assert.rejects(ep.open(b), (e) => e.code === "bad_form", what);
+    assert.ok(lstatSync(socketPath(s, b)), `${what} left there`);
+    assert.equal(ep.has(b), false);
+  }
+  assert.equal(readFileSync(target, "utf8"), "keep", "a symlink's target is never touched");
+  // (close() of an agent whose path holds something else: left as it is)
+  const f = newId();
+  mkdirSync(join(s, "agents", f, "run"), { recursive: true, mode: 0o700 });
+  writeFileSync(socketPath(s, f), "x");
+  ep.close(f);
+  assert.ok(existsSync(socketPath(s, f)));
+  // (run/ a symlink, or too open: refused)
+  const c = newId();
+  mkdirSync(join(s, "agents", c), { recursive: true, mode: 0o700 });
+  mkdirSync(join(s, "real-run"), { mode: 0o700 });
+  symlinkSync(join(s, "real-run"), join(s, "agents", c, "run"));
+  await assert.rejects(ep.open(c), (e) => e.code === "bad_form", "run/ a symlink");
+  assert.deepEqual(readdirSync(join(s, "real-run")), []);
+  const d = newId();
+  mkdirSync(join(s, "agents", d, "run"), { recursive: true, mode: 0o700 });
+  chmodSync(join(s, "agents", d, "run"), 0o755);
+  await assert.rejects(ep.open(d), (e) => e.code === "bad_form", "run/ 0755");
+  // (a state directory too long for a socket path: refused with limit, saying so; nothing made)
+  const long = join(s, "x".repeat(SUN_PATH_MAX));
+  const epLong = agentEndpoints({ stateDir: long, api: () => null });
+  const e = newId();
+  await assert.rejects(epLong.open(e), (x) => x.code === "limit" && /over 107 bytes/.test(x.message));
+  assert.equal(existsSync(join(long, "agents", e)), false);
+});
+
+test("an agent's endpoint bounds its connections: a line over LINE_MAX or not JSON closes the connection; at most CONNS_MAX at once; answers in request order", async (t) => {
+  const s = tmpDir("sb-ep-");
+  let slow = null;
+  const ep = agentEndpoints({ stateDir: s, api: () => ({ send: async (_a, req) => { if (req.text === "slow") await slow; return { id: req.text }; }, status: () => ({}) }) });
+  t.after(() => ep.closeAll());
+  const a = newId();
+  await ep.open(a);
+  const p = socketPath(s, a);
+  assert.deepEqual(await ask(p, "not json\n"), { closed: true });
+  assert.deepEqual(await ask(p, "[1]\n"), { closed: true }, "not an object");
+  assert.deepEqual(await ask(p, `${JSON.stringify({ id: -1, op: "send" })}\n`), { closed: true }, "a bad request id");
+  assert.deepEqual(await ask(p, "x".repeat(LINE_MAX + 2)), { closed: true }, "over LINE_MAX without a newline");
+  // (in order on one connection: the slow first answer before the fast second)
+  let release; slow = new Promise((r) => { release = r; });
+  const answers = await new Promise((resolve) => {
+    const c = net.createConnection(p);
+    let buf = "";
+    c.setEncoding("utf8");
+    c.on("connect", () => { c.write(`${JSON.stringify({ id: 1, op: "send", text: "slow" })}\n${JSON.stringify({ id: 2, op: "send", text: "fast" })}\n`); setTimeout(release, 50); });
+    c.on("data", (d) => { buf += d; const lines = buf.split("\n").filter(Boolean); if (lines.length === 2) { c.destroy(); resolve(lines.map((l) => JSON.parse(l).id)); } });
+  });
+  assert.deepEqual(answers, [1, 2]);
+  // (CONNS_MAX held open: the next one is closed at once)
+  const held = [];
+  for (let i = 0; i < CONNS_MAX; i++) held.push(await new Promise((r) => { const c = net.createConnection(p, () => r(c)); }));
+  t.after(() => held.forEach((c) => c.destroy()));
+  await new Promise((r) => setTimeout(r, 50));
+  const over = await ask(p, { id: 9, op: "status" });
+  assert.ok(over.closed === true || ["EPIPE", "ECONNRESET"].includes(over.error), `over CONNS_MAX: closed unanswered (${JSON.stringify(over)})`);
+  held.pop().destroy();
+  assert.ok(await until(async () => (await ask(p, { id: 10, op: "status", message: "x" })).ok === true), "a freed slot serves again");
+});
+
+// ---- the send -------------------------------------------------------------------------------------------------------
+
+test("an agent's send: its own messages right, read from the grant at each call (a revoked right refuses the next call), and its being active; the address <agent>@<host> or <agent> on this host; its status only of its own messages", () => {
+  const s = tmpDir("sb-send-");
+  const outbox = new Outbox(s, { self: SELF.host });
+  const a = newId(), b = newId(), other = newId();
+  let broker = ["messages"], active = true;
+  const kicks = [];
+  const api = agentSend({ self: SELF.host, outbox, sender: { kick: (h) => kicks.push(h) }, grantEntry: (x) => (x === a ? { agent: a, broker, tags: [] } : null), active: () => active });
+  const H = newId();
+  const r = api.send(a, { to: `${b}@${H}`, text: "the run finished" });
+  assert.deepEqual(outbox.pending().map((m) => [m.id, m.from_agent, m.to_host, m.to_agent]), [[r.id, a, H, b]]);
+  assert.deepEqual(kicks, [H]);
+  const r2 = api.send(a, { to: b, text: "same host" });
+  assert.equal(outbox.pending().find((m) => m.id === r2.id).to_host, SELF.host, "a bare agent id is on this host");
+  assert.deepEqual(api.status(a, r.id), { status: "pending" });
+  assert.deepEqual(api.status(other, r.id), { status: "unknown" }, "another agent's message");
+  assert.deepEqual(api.status(a, "nope"), { status: "unknown" });
+  outbox.finish(r.id, "refused", "not_granted");
+  assert.deepEqual(api.status(a, r.id), { status: "refused", reason: "not_granted" });
+  // (the right revoked in the grant: the very next call is refused, nothing queued)
+  const before = outbox.pending().length;
+  broker = ["browser"];
+  assert.throws(() => api.send(a, { to: b, text: "x" }), (e) => e.code === "not_granted");
+  broker = ["messages"]; active = false;
+  assert.throws(() => api.send(a, { to: b, text: "x" }), (e) => e.code === "not_granted", "not active");
+  active = true;
+  assert.throws(() => api.send(other, { to: b, text: "x" }), (e) => e.code === "not_granted", "not in the grant");
+  assert.equal(outbox.pending().length, before);
+  // (forms)
+  for (const req of [{ to: "nope", text: "x" }, { to: `${b}@${H}@${H}`, text: "x" }, { to: `${b}@`, text: "x" }, { to: 5, text: "x" }, { to: b, text: "x", from: other }, null, [b]]) {
+    assert.throws(() => api.send(a, req), (e) => e.code === "bad_form", JSON.stringify(req));
+  }
+  assert.throws(() => api.send(a, { to: b, text: "" }), (e) => e.code === "bad_form", "empty text");
+  assert.deepEqual(parseAddress(`${b}@${H}`, SELF.host), { agent: b, host: H });
+  assert.deepEqual(parseAddress(b, SELF.host), { agent: b, host: SELF.host });
+});
+
+// ---- the same host --------------------------------------------------------------------------------------------------
+
+/** A host's local delivery: peerMessages over a synthetic grant, an outbox, and its sender with local(). */
+function localHost(t, agents, { activeSet } = {}) {
+  const s = tmpDir("sb-local-");
+  let grant = grantOf(agents);
+  const active = activeSet ?? new Set(agents.map((a) => a.agent));
+  const audits = [];
+  const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => (grant ? { gen: 1, body: grant } : null),
+    active: (a) => active.has(a), marks: { isDelivered: () => false }, audit: (l) => audits.push(l) });
+  const outbox = new Outbox(s, { self: SELF.host });
+  const snd = sender({ self: SELF, outbox, local: (m) => pm.local(m), resolve: async () => null, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); },
+    chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+  t.after(() => snd.stop());
+  const inbox = (agent) => { const d = join(s, "inbox", agent); return existsSync(d) ? readdirSync(d).filter((x) => x.endsWith(".json")).map((x) => JSON.parse(readFileSync(join(d, x), "utf8"))) : []; };
+  return { s, pm, outbox, snd, inbox, audits, active, setGrant: (g) => { grant = g; } };
+}
+
+test("a message to an agent on the same host: the receiving checks under this host's own grant, into the inbox as a peer's message is (from <agent>@<host>, thread peer:<host>:<agent>), delivered once however often it is retried; nothing signed", async (t) => {
+  const tag = newId(), a = newId(), b = newId();
+  const h = localHost(t, [{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }]);
+  const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: b, text: "the lattice run finished" });
+  h.snd.kick(SELF.host);
+  await h.snd.idle();
+  assert.deepEqual(h.outbox.outcome(m.id, a)?.status, "delivered");
+  const got = h.inbox(b);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].body, "the lattice run finished");
+  assert.deepEqual(got[0].from, { kind: "agent", name: `${a}@${SELF.host}` });
+  assert.equal(got[0].thread, `peer:${SELF.host}:${a}`);
+  // (a resend of the same id, as after a crash before the outcome was recorded: delivered, not again)
+  assert.deepEqual(h.pm.local(m), { status: "delivered" });
+  assert.equal(h.inbox(b).length, 1);
+  assert.deepEqual(h.audits.at(-1), { local_message: { id: m.id, status: "delivered", reason: null } }, "metadata only");
+  assert.ok(!JSON.stringify(h.audits).includes("lattice"), "never the text");
+});
+
+test("a message to an agent on the same host is refused exactly as a peer host refuses one: the recipient without the messages right, retired (not active), unknown, or sharing no tag; the sender without the right; the grant gone or expired; over the rate it waits", async (t) => {
+  const tag = newId(), a = newId(), b = newId(), quiet = newId(), stopped = newId(), apart = newId(), noRight = newId();
+  const agents = [{ agent: a, broker: ["messages"], tags: [tag] }, { agent: b, broker: ["messages"], tags: [tag] }, { agent: quiet, broker: ["browser"], tags: [tag] },
+    { agent: stopped, broker: ["messages"], tags: [tag] }, { agent: apart, broker: ["messages"], tags: [newId()] }, { agent: noRight, broker: ["browser"], tags: [tag] }];
+  const h = localHost(t, agents, { activeSet: new Set([a, b, quiet, apart, noRight]) });
+  const one = (from, to) => ({ id: newId(), from_agent: from, to_agent: to, text: "x", at_ms: Date.now(), not_after_ms: Date.now() + 60_000 });
+  // (the same codes checkAgentMessage gives a peer's message, in checkAgentMessage's own order)
+  assert.deepEqual(h.pm.local(one(a, quiet)), { status: "refused", reason: "not_granted" }, "the recipient hasn't opted in");
+  assert.deepEqual(h.pm.local(one(a, stopped)), { status: "refused", reason: "not_granted" }, "the recipient isn't active (stopped, retired)");
+  assert.deepEqual(h.pm.local(one(a, newId())), { status: "refused", reason: "not_granted" }, "an unknown recipient");
+  assert.deepEqual(h.pm.local(one(a, apart)), { status: "refused", reason: "not_granted" }, "no shared tag");
+  assert.deepEqual(h.pm.local(one(noRight, b)), { status: "refused", reason: "not_granted" }, "the sender without the right");
+  assert.deepEqual(h.pm.local({ ...one(a, b), not_after_ms: Date.now() - 1 }), { status: "refused", reason: "grant_expired" }, "past its end");
+  h.setGrant({ ...grantOf(agents), not_after_ms: Date.now() - 1 });
+  assert.deepEqual(h.pm.local(one(a, b)), { status: "refused", reason: "grant_expired" }, "this host's grant expired");
+  h.setGrant(null);
+  assert.deepEqual(h.pm.local(one(a, b)), { status: "retry", reason: "grant_first" }, "no grant yet");
+  h.setGrant(grantOf(agents));
+  assert.equal(h.inbox(quiet).length + h.inbox(stopped).length + h.inbox(apart).length + h.inbox(b).length, 0, "nothing delivered");
+  // (the rate: MESSAGE_RATE_PER_MIN from one agent, then retry with retry_after_ms)
+  for (let i = 0; i < MESSAGE_RATE_PER_MIN; i++) assert.equal(h.pm.local(one(a, b)).status, "delivered");
+  const over = h.pm.local(one(a, b));
+  assert.equal(over.status, "retry"); assert.equal(over.reason, "rate"); assert.ok(over.retry_after_ms > 0);
+  // (through the outbox and the sender: a refusal is the message's recorded outcome, as a peer's receipt is)
+  const m = h.outbox.enqueue({ from_agent: a, to_host: SELF.host, to_agent: quiet, text: "hello" });
+  h.snd.kick(SELF.host);
+  await h.snd.idle();
+  assert.deepEqual(h.outbox.outcome(m.id, a), { status: "refused", reason: "not_granted", at_ms: h.outbox.outcome(m.id).at_ms });
+});
+
+// ---- the tools ------------------------------------------------------------------------------------------------------
+
+test("the agent's MCP server: initialize, tools/list (message_send, message_status), a call carried to the endpoint and its answer; a refusal is a tool error naming its code; an endpoint that isn't there is `unavailable`", async (t) => {
+  const s = tmpDir("sb-mcp-");
+  const sent = [];
+  const ep = agentEndpoints({ stateDir: s, api: () => ({ send: (agent, req) => { sent.push({ agent, req }); if (req.text === "no") throw new FleetError("not_granted", "no right"); return { id: "M1" }; }, status: (_a, id) => ({ status: id === "M1" ? "delivered" : "unknown" }) }) });
+  t.after(() => ep.closeAll());
+  const a = newId();
+  await ep.open(a);
+  const input = new PassThrough(), output = new PassThrough();
+  const lines = [];
+  output.setEncoding("utf8");
+  let obuf = "";
+  output.on("data", (d) => { obuf += d; let i; while ((i = obuf.indexOf("\n")) >= 0) { lines.push(JSON.parse(obuf.slice(0, i))); obuf = obuf.slice(i + 1); } });
+  const done = serveMcp({ socket: socketPath(s, a), input, output });
+  const rpc = async (id, method, params) => { input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`); assert.ok(await until(() => lines.some((l) => l.id === id))); return lines.find((l) => l.id === id); };
+  const init = await rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
+  assert.equal(init.result.serverInfo.name, MCP_NAME);
+  assert.deepEqual(init.result.capabilities, { tools: {} });
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+  assert.deepEqual((await rpc(2, "tools/list")).result.tools.map((x) => x.name), ["message_send", "message_status"]);
+  const call = await rpc(3, "tools/call", { name: "message_send", arguments: { to: "B", text: "hi" } });
+  assert.deepEqual(call.result.structuredContent, { id: "M1" });
+  assert.equal(call.result.isError, undefined);
+  assert.deepEqual(sent, [{ agent: a, req: { to: "B", text: "hi" } }], "the agent is the endpoint's");
+  assert.deepEqual((await rpc(4, "tools/call", { name: "message_status", arguments: { id: "M1" } })).result.structuredContent, { status: "delivered" });
+  const refused = await rpc(5, "tools/call", { name: "message_send", arguments: { to: "B", text: "no" } });
+  assert.equal(refused.result.isError, true);
+  assert.match(refused.result.content[0].text, /^refused: not_granted/);
+  assert.equal((await rpc(6, "tools/call", { name: "other", arguments: {} })).result.isError, true);
+  assert.equal((await rpc(7, "nope")).error.code, -32601);
+  input.end();
+  await done;
+  // (an endpoint that isn't there: unavailable, not a hang)
+  ep.close(a);
+  const gone = await callTool(socketPath(s, a), "message_send", { to: "B", text: "hi" });
+  assert.equal(gone.isError, true);
+  assert.match(gone.content[0].text, /^refused: unavailable/);
+  assert.deepEqual(TOOLS.map((x) => x.inputSchema.required), [["to", "text"], ["id"]]);
+});
+
+test("a turn's CLI is given the agent's tools: claude's --mcp-config and --allowedTools (each one value), codex's config overrides before its subcommand, opencode nothing; no tools, no change", () => {
+  const tools = { command: "/usr/bin/node", args: ["/opt/sb/bin/sagebrush-agent.mjs", "host", "--user", "mcp", "--socket", "/s/agents/A/run/host.sock"] };
+  const claude = argvOf({ cli: "claude", model: null, args: ["--x"] }, "sid", tools);
+  const cfg = claude.find((x) => x.startsWith("--mcp-config="));
+  assert.deepEqual(JSON.parse(cfg.slice("--mcp-config=".length)), { mcpServers: { sagebrush: { type: "stdio", command: tools.command, args: tools.args } } });
+  assert.ok(claude.includes("--allowedTools=mcp__sagebrush__message_send,mcp__sagebrush__message_status"));
+  assert.deepEqual(claude.slice(-3), ["--x", "--resume", "sid"], "the person's args and the resume after them");
+  const codex = argvOf({ cli: "codex", model: null, args: [] }, null, tools);
+  assert.deepEqual(codex.slice(0, 5), ["-c", `mcp_servers.sagebrush.command="/usr/bin/node"`, "-c", `mcp_servers.sagebrush.args=${JSON.stringify(tools.args)}`, "exec"]);
+  assert.deepEqual(argvOf({ cli: "opencode", model: null, args: [] }, null, tools), argvOf({ cli: "opencode", model: null, args: [] }, null));
+  assert.deepEqual(toolArgs("claude", null), []);
+  assert.deepEqual(argvOf({ cli: "claude", model: null, args: [] }, null), ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+});
+
+test("the agent's endpoint follows its runner: opened at activate (the turn's CLI then gets the tools), closed at deactivate and at the drain, never left open for an agent stopped while it opened", async (t) => {
+  const { TurnHost, TurnMarks, Procs } = await import("../lib/fleet/host/user-mode.mjs");
+  const s = tmpDir("sb-th-");
+  const ep = agentEndpoints({ stateDir: s, api: () => null });
+  t.after(() => ep.closeAll());
+  const th = new TurnHost({ stateDir: s, procs: new Procs(join(s, "run")), marks: new TurnMarks(join(s, "turns")), homeOf: (a) => join(s, "agents", a, "home"),
+    endpoints: ep, mcp: { command: "/n", args: (sock) => ["mcp", sock] } });
+  const a = newId(), b = newId();
+  th.activate(a);
+  assert.ok(await until(() => ep.has(a)));
+  assert.ok(lstatSync(socketPath(s, a)).isSocket());
+  th.deactivate(a);
+  assert.equal(ep.has(a), false);
+  assert.equal(existsSync(socketPath(s, a)), false);
+  // (stopped before its endpoint was made: closed as soon as it is)
+  th.activate(b); th.deactivate(b);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(ep.has(b), false);
+  assert.equal(existsSync(socketPath(s, b)), false);
+  th.activate(a);
+  assert.ok(await until(() => ep.has(a)));
+  await th.drain(1000);
+  assert.equal(ep.has(a), false);
+  assert.equal(existsSync(socketPath(s, a)), false);
+});

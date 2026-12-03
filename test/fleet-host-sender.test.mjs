@@ -246,9 +246,18 @@ test("the outbox: durable across a reopen; an outcome recorded before a crash re
   assert.equal(existsSync(join(dir, "outbox", "pending", `${m2.id}.json`)), false, "the pending file goes at once");
   const m3 = re2.enqueue({ from_agent: a, to_host: H, to_agent: newId(), text: "three" });
   assert.equal(re2.outcome(newId()), null);
+  // (an outcome read for its sender: its own message only; another agent's, or an outcome naming no sender, is unknown)
+  assert.deepEqual(re2.outcome(m2.id, a)?.status, "refused");
+  assert.equal(re2.outcome(m2.id, newId()), null, "another agent's outcome");
+  assert.equal(re2.outcome(m3.id, a)?.status, "pending");
+  assert.equal(re2.outcome(m3.id, newId()), null, "another agent's pending message");
+  assert.equal(re2.outcome(m1.id, a), null, "an outcome that names no sender");
+  // (a recipient on this host is queued like any other: the sender delivers it locally)
+  const local = re2.enqueue({ from_agent: a, to_host: SELF.host, to_agent: newId(), text: "here" });
+  assert.deepEqual(re2.hosts().includes(SELF.host), true);
+  assert.equal(re2.finish(local.id, "delivered"), true);
   // (refusals)
   const no = (x, code, why) => assert.throws(() => re2.enqueue({ from_agent: a, to_host: H, to_agent: newId(), text: "x", ...x }), (e) => e.code === code, why);
-  no({ to_host: SELF.host }, "bad_form", "a recipient on this host");
   no({ to_host: "nope" }, "bad_form", "a host id");
   no({ text: "é".repeat(MESSAGE_TEXT_MAX / 2 + 1) }, "limit", "over 32 KiB");
   no({ life_ms: MESSAGE_LIFE_MS + 1 }, "bad_form", "over an hour");

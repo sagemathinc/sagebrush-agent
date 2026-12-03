@@ -93,6 +93,11 @@ impl State {
         if s.access_key_id.is_empty() || s.secret_access_key.is_empty() {
             return Err(Fail::new("config_invalid", "the credential file has an empty field"));
         }
+        // (a key is visible ASCII, as every S3 and R2 key is: then every form an echo may give it, raw, percent- or
+        //  JSON-escaped, is one redact.rs matches; a control character, a space or a non-ASCII one is refused unsent)
+        if !s.access_key_id.bytes().all(|b| b.is_ascii_graphic()) || !s.secret_access_key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Fail::new("config_invalid", "the credential file's keys must be visible ASCII"));
+        }
         // (a header value: visible ASCII only, so no CR or LF can reach a request)
         if let Some(t) = &s.session_token {
             if t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic()) {
@@ -219,6 +224,31 @@ mod tests {
     use super::*;
 
     /// A destination loaded through `State::destination()` registers both of its secrets for redaction.
+    #[test]
+    fn keys_that_are_not_visible_ascii_are_refused() {
+        let base = std::env::temp_dir().join(format!("sb-backup-config-{}-{}", std::process::id(), line!()));
+        let (dir, secrets) = (base.join("state"), base.join("secrets"));
+        for d in [&dir, &secrets] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let private = |p: &Path, text: &str| {
+            fs::write(p, text).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        private(&dir.join("dest.json"), r#"{"type":"s3","endpoint":"https://s3.example.com","bucket":"qual","prefix":"p","region":"auto","credential":{"secret":"d"}}"#);
+        for (what, cred) in [
+            ("a non-ASCII secret", r#"{"access_key_id":"k","secret_access_key":"s\u00e9cret"}"#),
+            ("a newline in the secret", r#"{"access_key_id":"k","secret_access_key":"s\ncret"}"#),
+            ("a space in the secret", r#"{"access_key_id":"k","secret_access_key":"s cret"}"#),
+            ("a non-ASCII key id", r#"{"access_key_id":"k\u2603","secret_access_key":"secret"}"#),
+        ] {
+            private(&secrets.join("d"), cred);
+            let e = State::new(&dir, &secrets).destination().err().unwrap_or_else(|| panic!("{what}: accepted"));
+            assert_eq!(e.code, "config_invalid", "{what}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn reading_a_destination_registers_its_secret_key_and_session_token_for_redaction() {
         let base = std::env::temp_dir().join(format!("sb-backup-config-{}-{}", std::process::id(), line!()));

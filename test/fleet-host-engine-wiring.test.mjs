@@ -48,7 +48,7 @@ after(() => { for (const tb of tables) { try { tb.stop(); } catch { /* (already 
 const deps = async (s, o) => { const d = await userDeps(s, o); if (d.kernelTable) tables.add(d.kernelTable); return d; };
 
 test("host.json's kernel and terminal keys: each checked; anything else is refused", () => {
-  const ok = { kernel_cmd: ["/usr/bin/sagebrush"], terminal_cmd: ["/bin/bash", "-l"], kernel_env: { SAGEBRUSH_ENGINE: "native", PATH: "/usr/bin" },
+  const ok = { kernel_cmd: ["/usr/bin/sagebrush"], terminal_cmd: ["/bin/bash", "-c", ""], kernel_env: { SAGEBRUSH_ENGINE: "native", PATH: "/usr/bin" },
     kernel_workdir: "/home/me/work", terminal_bun: "/opt/bun/bin/bun", kernel_session_idle_ms: 0 };
   for (const [k, v] of Object.entries(ok)) assert.deepEqual(HOST_JSON_EXTRA[k](v), v, k);
   const bad = [["kernel_cmd", []], ["kernel_cmd", "sagebrush"], ["kernel_cmd", [""]], ["terminal_cmd", ["a\0b"]], ["kernel_env", ["X"]],
@@ -64,7 +64,7 @@ test("user mode registers the kernel (with its session table) and the terminal b
   d.kernelTable.stop();
 });
 
-test("a host.json that doesn't read: no kernel and no terminal, said once; files still served", async (t) => {
+test("a host.json that doesn't read: userDeps registers no kernel and no terminal, said once (the host's startup refuses such a file anyway)", async (t) => {
   const said = [];
   const d = await deps(state(t, { kernel_cmd: "not an argv" }), { terminated: new Promise(() => {}), out: (l) => said.push(JSON.parse(l)) });
   assert.ok(d.hub.providers.has("files"));
@@ -138,4 +138,30 @@ test("SEC C1: an engine group not gone within the bound: the drain still returns
   const never = new Promise(() => {});
   const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders: new Set([never]), turns: { drain: async () => true }, stop: null, engineMs: 200 });
   assert.deepEqual(r, { proven: false });
+});
+
+test("host.json's terminal_cmd and terminal_bun reach the terminal provider (refused in words, each by its own key)", async (t) => {
+  const run = async (hostJson) => {
+    const d = await deps(state(t, hostJson), { terminated: new Promise(() => {}), out: noOut });
+    const p = d.hub.providers.get("terminal")({ scope: "host", record: {} });
+    const s = fakeStream();
+    await within(p.run(s, {}), "the refusal");
+    return s.closes;
+  };
+  assert.deepEqual(await run({ terminal_cmd: ["/nonexistent/sb-shell"] }), [["error", "no terminal: /nonexistent/sb-shell is not an executable file"]]);
+  assert.deepEqual(await run({ terminal_cmd: ["/bin/sh"], terminal_bun: "/nonexistent/sb-bun" }), [["error", "no terminal: terminal_bun in host.json is not an executable file"]]);
+});
+
+test("the host's own drain (userDeps' inputs stop) stops the named sessions: the page closed 'the host is stopping', the engine's group gone", async (t) => {
+  const d = await deps(state(t, { kernel_cmd: [process.execPath, "-e", STUBBORN] }), { terminated: new Promise(() => {}), out: noOut });
+  const p = d.hub.providers.get("kernel")({ scope: "host", record: {} });
+  const page = fakeStream();
+  const ran = p.run(page, { session: KEY });
+  await until(() => d.engineLeaders.size === 1, "the engine's leader");
+  const pgid = d.kernelTable._sessions.get(KEY).child.pgid;
+  const stop = d.inputs({}); // (no audit stream: no grant reader; the listener, the table, the engines, the turns)
+  assert.deepEqual(await stop(), { proven: true });
+  assert.deepEqual(page.closes, [["error", "the host is stopping"]]);
+  assert.ok(groupGone(pgid), "the engine's group is gone when the drain resolves");
+  await within(ran, "the page's end");
 });

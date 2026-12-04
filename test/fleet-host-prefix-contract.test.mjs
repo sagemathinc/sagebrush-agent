@@ -5,7 +5,7 @@
 // other side of the contract, so a mismatch of this kind can't come back unseen.
 
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
@@ -30,6 +30,21 @@ test("P1/P2: control's exact shape, its one trailing '/' dropped; the engine's k
   // (P3: the engine joins with "/", so every key it writes is byte for byte inside control's prefix)
   for (const k of ["config", "keys/x", "index/x", "snapshots/x", "data/ab/x"]) assert.equal(`${e}/${k}`, `${CONTROL}${k}`);
   assert.equal(parseCredential(JSON.stringify(CRED)).prefix, e);
+});
+
+test("P1: every character of the ids' alphabet is taken in each id, and every character outside it refused there", () => {
+  const ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
+  const at = (prj, mbr, mch) => `p/prj_${prj}/m/mbr_${mbr}/mch_${mch}/`;
+  for (const c of ALPHABET) {
+    const id = c.repeat(20);
+    for (const p of [at(id, ID("a"), ID("a")), at(ID("a"), id, ID("a")), at(ID("a"), ID("a"), id)]) assert.equal(enginePrefix(p), p.slice(0, -1), p);
+  }
+  // (the excluded letters, and each range's neighbours in ASCII ("/" ":" before and after 0-9, "`" "{" around a-z), so a
+  //  range widened by one is caught too)
+  for (const c of ["i", "l", "o", "u", "A", "Z", "_", "-", ".", " ", "/", ":", "`", "{", "@", "["]) {
+    const id = `${"a".repeat(19)}${c}`;
+    for (const p of [at(id, ID("a"), ID("a")), at(ID("a"), id, ID("a")), at(ID("a"), ID("a"), id)]) assert.equal(enginePrefix(p), null, p);
+  }
 });
 
 test("P1: anything but control's exact shape is refused, never repaired: already stripped, two slashes, a leading slash, other ids or segments", () => {
@@ -109,12 +124,18 @@ test("the contract with the real engine (SB_TEST_BACKUP_BIN): control's prefix, 
       if (edit) edit(staged.ctx);
       // (an endpoint nothing answers: the engine reads its config before any network, so only a config it refused says
       //  config_invalid; one it took fails later, reaching the store)
-      return await runBackupOp({ op: "snapshots" }, { ...staged.ctx, bin: process.env.SB_TEST_BACKUP_BIN }, { ms: 60_000 });
+      // (bounded well past the engine's own retries on a store that doesn't answer: five jittered waits, about a minute)
+      return await runBackupOp({ op: "snapshots" }, { ...staged.ctx, bin: process.env.SB_TEST_BACKUP_BIN }, { ms: 180_000 });
     } finally { unstageEngine(staged.dir, { shm: d.shm, tag: "contract", warn: () => {} }); }
   };
+  // (past its config: the engine reached for the store, which nothing answers. A setup that broke (a refused config, a
+  //  missing file) would end before that, with a config code: so this row can't pass on a broken setup)
   const through = await call(parseCredential(JSON.stringify(CRED)));
   assert.equal(through.ok, false);
-  assert.notEqual(through.code, "config_invalid", "the host's dest.json is one the engine takes");
+  assert.equal(through.code, "destination_unavailable", "the host's dest.json is one the engine takes, and it went on to the store");
+  // (and the row sees a broken setup: the same call with the staged credential removed ends at config)
+  const unstaged = await call(parseCredential(JSON.stringify(CRED)), (ctx) => { rmSync(join(ctx.secrets, "dest")); });
+  assert.equal(unstaged.code, "config_missing");
   // (and the test can see the mismatch: control's prefix verbatim is refused by the engine)
   const verbatim = await call(parseCredential(JSON.stringify(CRED)), (ctx) => {
     const p = join(ctx.state, "dest.json");

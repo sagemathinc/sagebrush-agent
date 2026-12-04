@@ -415,6 +415,30 @@ test("SEC at 6a82aad (H1): a host-scope files open re-verifies the signer agains
   H2.stop();
 });
 
+test("a repokey open (the repo key put) opens with host_engine OFF, re-verifies the signer against the chain now, and never opens in agent scope", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  hub.engine = false;
+  const H = serveStreams(hub, { providers: new Map([...providers(runs), ["repokey", echo(runs)]]), agentExists: () => true, audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const open = async (c, type, meta) => { const r = code(() => c.open(type, meta)); await w.run(); return r; };
+  const n = hub.rechecks;
+  assert.equal(await open(cl, "repokey", {}), "ok", "engine off: the key can still arrive");
+  assert.ok(hub.rechecks > n, "rechecked at open");
+  hub.chainOwner = false; // (removed from the chain; the session's cached flag still says live)
+  assert.equal(await open(cl, "repokey", {}), "forbidden");
+  assert.deepEqual(lines.at(-1), { op: "stream", device: "dev1", host: "h1", scope: "host", type: "repokey", outcome: "refuse", reason: "not-owner" });
+  H.stop();
+  const w2 = world({ clock: manualClock() }), hub2 = hubOf();
+  const H2 = serveStreams(hub2, { providers: new Map([["repokey", echo([])]]), agentExists: () => true, streamsOpts: { clock: w2.clock } });
+  const a = w2.session({ scope: "agent", agent: "a" });
+  hub2.admit(a.s);
+  const r = code(() => a.cl.open("repokey", {}));
+  await w2.run();
+  assert.equal(await r, "forbidden");
+  H2.stop();
+});
+
 test("every browser streams session the hub serves sends the host's encrypted keepalive every KEEPALIVE_MS (30 s) while idle", async () => {
   assert.equal(KEEPALIVE_MS, 30_000);
   const w = world({ clock: manualClock() }), hub = hubOf(), runs = [];

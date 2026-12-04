@@ -23,8 +23,8 @@ test("kernel and terminal: never in agent scope (whatever else holds); in host s
   }
 });
 
-test("five stream types, closed: unknown types refused; agent scope gets chat and files for its own agent only, and fleet; host scope gets all five", () => {
-  assert.deepEqual(Object.keys(MATRIX).sort(), ["chat", "files", "fleet", "kernel", "terminal"]);
+test("six stream types, closed: unknown types refused; agent scope gets chat and files for its own agent only, and fleet; host scope gets all six", () => {
+  assert.deepEqual(Object.keys(MATRIX).sort(), ["chat", "files", "fleet", "kernel", "repokey", "terminal"]);
   for (const t of ["", "Kernel", "agents", "shell", "x".repeat(17), 7, null, "__proto__", "constructor"]) assert.equal(decideOpen(t, H, on).reason, "unknown-type", String(t));
   for (const scope of [undefined, "both", "HOST"]) assert.equal(decideOpen("chat", { mode: "streams", scope, record: { mode: "streams" } }, on, { agent: "a" }).reason, "scope", String(scope));
   const ag = AG;
@@ -105,7 +105,7 @@ test("paired 2: the same agent's identity (an agent-scope session) is refused op
   const d = await userDeps((await import("./tmp-dirs.mjs")).tmpDir("sb-dispatch-hub-"), { terminated: new Promise(() => {}), out: () => {}, listen: [] });
   // (its hooks read state or subscribe; none takes a pid, socket, fd or session object to adopt. checkRepo takes only a
   //  repository key and id: the repository-key put's check, repo-check.mjs)
-  assert.deepEqual(Object.keys(d.hub).sort(), ["agentKnown", "checkRepo", "engineOn", "grantChanged", "grantHandlers", "handlers", "isOwnerLive", "on", "onGrant", "providers", "recheck", "recheckOne", "retire", "sessions", "sweep"]);
+  assert.deepEqual(Object.keys(d.hub).sort(), ["agentKnown", "binding", "checkRepo", "engineOn", "grantChanged", "grantHandlers", "handlers", "isOwnerLive", "on", "onGrant", "providers", "recheck", "recheckOne", "repoKey", "repoKeys", "retire", "sessions", "sweep", "whenRepoKey"]);
   assert.equal(d.hub.isOwnerLive({ closed: false }), false, "a session the listener didn't admit is no owner");
 });
 

@@ -131,6 +131,7 @@ test("install on first use: an agent's start resolves its CLI's pinned binary, s
   assert.equal(r.status, "applied", JSON.stringify(r));
   assert.ok(h.agents.get(A).active && h.turns.active(A));
   assert.deepEqual(calls.map((c) => c.cli), ["claude"]);
+  assert.equal(h.turns.binOf(A), "/cache/claude/bin", "the agent's turns run the resolved binary");
   const recs = h.replies(A).map(({ at, ...x }) => x);
   assert.deepEqual(recs, [
     { type: "installing", cli: "claude", got: 16, size: 64 },

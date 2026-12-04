@@ -5,9 +5,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   FleetError, b64, newId, idOfBytes, sha256b64, keyFromSeed, seal, sealAdd, applyChainEntry as apply, deviceKey, replayChain as replay, requireTier,
-  serviceKeyAt, newRecoveryCode, readCode, recoveryKey, showCode,
+  serviceKeyAt, newRecoveryCode, readCode, recoveryKey, showCode, repoBinding, repoStatus, checkRepoKey,
 } from "../lib/fleet/index.mjs";
-import { seal as sealAsync } from "../lib/fleet/core/envelope.mjs";
+import { seal as sealAsync, signedBytes } from "../lib/fleet/core/envelope.mjs";
+import { canonText } from "../lib/fleet/core/canonical.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const code = async (fn) => { try { await fn(); } catch (e) { if (e instanceof FleetError) return e.code; throw e; } return "ok"; };
@@ -204,4 +205,164 @@ test("a chain is bound to its own fleet and audience: another context can't exte
   assert.equal(await code(() => replay(c.entries, c.ctx, { fleet: newId(), aud: AUD, seq: 0, hash: c.state.hashes[0] })), "chain_fork");
   assert.equal(await code(() => replay(c.entries, c.ctx, { fleet: c.fleet, aud: "https://sagebrush.space", seq: 0, hash: c.state.hashes[0] })), "chain_fork");
   assert.equal((await replay(c.entries, c.ctx, { fleet: c.fleet, aud: AUD, seq: 1, hash: c.state.head })).seq, 1);
+});
+
+// ---- the repo op's end and never-reuse (pod-e2e-backup.md K1, repo-key-op.md): repo-end, seq_ended, repoIds, repoStatus
+const rid = (i) => i.toString(16).padStart(2, "0").repeat(32);
+const fp = (i) => sha256b64(new Uint8Array([i]));
+/** A repo or repo-end body's own fields, for one (project, machine). */
+const repoBody = (project, machine, repo_id, key_fp, replaces) => ({ project, machine, repo_id, key_fp, ...(replaces === undefined ? {} : { replaces }) });
+const endBody = (project, machine, repo_id) => ({ project, machine, repo_id });
+const repoOf = (state, project, machine) => state.repos.get(`${project}/${machine}`);
+
+test("repo: bind, re-key, rotate, end, with repos, repoIds and repoStatus at each step; replay gives the same; read-only", async () => {
+  const c = chain(), nat = c.dev("native"), rec = key();
+  await c.genesis(nat, rec);
+  const b1 = c.dev("browser");
+  await c.push(c.add(nat, b1));
+  const P = newId(), M = newId();
+  assert.equal(repoStatus(c.state, P, M), "never", "an untouched slot");
+  assert.equal(repoBinding(c.state, P, M), null);
+  assert.equal(checkRepoKey(c.state, P, M, null), "unbound");
+  await c.push(c.sign(b1, "repo", repoBody(P, M, rid(1), fp(1))));
+  const s1 = c.state.seq;
+  assert.deepEqual(repoOf(c.state, P, M), { repo_id: rid(1), key_fp: fp(1), seq: s1, seq_ended: null });
+  assert.deepEqual([...c.state.repoIds], [rid(1)]);
+  assert.deepEqual(repoStatus(c.state, P, M), { binding: { repo_id: rid(1), key_fp: fp(1), seq: s1 } });
+  const afterBind = c.state;
+  // a re-key: the same repo_id, a new key_fp, replacing the live binding by its seq
+  await c.push(c.sign(nat, "repo", repoBody(P, M, rid(1), fp(2), s1)));
+  assert.deepEqual(repoOf(c.state, P, M), { repo_id: rid(1), key_fp: fp(2), seq: s1 + 1, seq_ended: null });
+  assert.deepEqual([...c.state.repoIds], [rid(1)]);
+  assert.deepEqual(repoStatus(c.state, P, M), { binding: { repo_id: rid(1), key_fp: fp(2), seq: s1 + 1 } });
+  assert.equal(repoOf(afterBind, P, M).key_fp, fp(1), "apply copies: the earlier state is unchanged");
+  assert.equal(afterBind.repoIds.size, 1);
+  // a rotate: a new repo_id replacing the live one
+  await c.push(c.sign(b1, "repo", repoBody(P, M, rid(2), fp(3), s1 + 1)));
+  assert.deepEqual(repoOf(c.state, P, M), { repo_id: rid(2), key_fp: fp(3), seq: s1 + 2, seq_ended: null });
+  assert.deepEqual([...c.state.repoIds], [rid(1), rid(2)]);
+  assert.deepEqual(repoStatus(c.state, P, M), { binding: { repo_id: rid(2), key_fp: fp(3), seq: s1 + 2 } });
+  assert.equal(checkRepoKey(c.state, P, M, { repo_id: rid(2), key_fp: fp(3) }), "bound");
+  // the end: the record stays, ended at this seq; the readers fail closed
+  await c.push(c.sign(b1, "repo-end", endBody(P, M, rid(2))));
+  assert.deepEqual(repoOf(c.state, P, M), { repo_id: rid(2), key_fp: fp(3), seq: s1 + 2, seq_ended: s1 + 3 });
+  assert.ok(Object.isFrozen(repoOf(c.state, P, M)));
+  assert.deepEqual([...c.state.repoIds], [rid(1), rid(2)]);
+  assert.equal(repoStatus(c.state, P, M), "ended");
+  assert.equal(repoBinding(c.state, P, M), null, "an ended record is no binding");
+  assert.equal(await code(() => checkRepoKey(c.state, P, M, null)), "not_granted", "an ended record: no fresh init");
+  assert.equal(await code(() => checkRepoKey(c.state, P, M, { repo_id: rid(2), key_fp: fp(3) })), "not_granted", "nor the ended repo");
+  assert.equal(repoStatus(c.state, P, newId()), "never", "another machine of the project");
+  // after an end, a new repository names no replaces
+  await c.push(c.sign(nat, "repo", repoBody(P, M, rid(3), fp(4))));
+  assert.deepEqual(repoOf(c.state, P, M), { repo_id: rid(3), key_fp: fp(4), seq: s1 + 4, seq_ended: null });
+  assert.deepEqual(repoStatus(c.state, P, M), { binding: { repo_id: rid(3), key_fp: fp(4), seq: s1 + 4 } });
+  // replay from genesis gives the same repos and repoIds
+  const again = await replay(c.entries, c.ctx);
+  assert.deepEqual([...again.repos], [...c.state.repos]);
+  assert.deepEqual([...again.repoIds], [...c.state.repoIds]);
+  // read-only: a published state's repos and repoIds can't change in place
+  assert.throws(() => c.state.repos.set(`${P}/${M}`, {}), TypeError);
+  assert.throws(() => c.state.repos.delete(`${P}/${M}`), TypeError);
+  assert.throws(() => c.state.repos.clear(), TypeError);
+  assert.throws(() => c.state.repoIds.add(rid(9)), TypeError);
+  assert.throws(() => c.state.repoIds.delete(rid(1)), TypeError);
+  assert.throws(() => c.state.repoIds.clear(), TypeError);
+  assert.deepEqual([...c.state.repoIds], [rid(1), rid(2), rid(3)]);
+  // (genesis starts both empty)
+  const g = await replay(c.entries.slice(0, 1), c.ctx);
+  assert.deepEqual([g.repos.size, g.repoIds.size], [0, 0]);
+  assert.throws(() => g.repoIds.add(rid(9)), TypeError);
+});
+
+test("repo: replaces only while live; a repo_id is never reused, on any machine, live or ended; the same binding again", async () => {
+  const c = chain(), nat = c.dev("native"), rec = key();
+  await c.genesis(nat, rec);
+  const P = newId(), M = newId(), M2 = newId();
+  const tried = (extra, op = "repo") => code(() => apply(c.state, c.sign(nat, op, extra), c.ctx));
+  await c.push(c.sign(nat, "repo", repoBody(P, M, rid(1), fp(1))));
+  const s1 = c.state.seq;
+  await c.push(c.sign(nat, "repo", repoBody(P, M2, rid(2), fp(2))));
+  assert.equal(await tried(repoBody(P, M, rid(1), fp(1), s1)), "bad_form", "the same repo_id and key_fp");
+  assert.equal(await tried(repoBody(P, M, rid(2), fp(5), s1)), "bad_form", "another machine's live repo_id, as a move");
+  assert.equal(await tried(repoBody(P, newId(), rid(1), fp(5))), "bad_form", "another machine's live repo_id, on a new machine");
+  assert.equal(await tried(repoBody(newId(), M, rid(1), fp(5))), "bad_form", "a repo_id bound in another project");
+  assert.equal(await tried(repoBody(P, M, rid(5), fp(5), s1)), "ok", "control: a new repo_id");
+  // rotate away from rid(1): it never comes back, as a move here or elsewhere
+  await c.push(c.sign(nat, "repo", repoBody(P, M, rid(3), fp(3), s1)));
+  const s3 = c.state.seq;
+  assert.equal(await tried(repoBody(P, M, rid(1), fp(6), s3)), "bad_form", "a replaced repo_id bound again");
+  assert.equal(await tried(repoBody(P, newId(), rid(1), fp(6))), "bad_form", "a replaced repo_id on a new machine");
+  await c.push(c.sign(nat, "repo-end", endBody(P, M, rid(3))));
+  // the record ended: replaces is refused, and its absence is required
+  assert.equal(await tried(repoBody(P, M, rid(4), fp(7), s3)), "bad_form", "replaces naming the ended record's seq");
+  assert.equal(await tried(repoBody(P, M, rid(3), fp(7))), "bad_form", "the ended repo_id re-keyed back to life");
+  assert.equal(await tried(repoBody(P, M, rid(3), fp(3))), "bad_form", "the ended repo_id and key again");
+  assert.equal(await tried(repoBody(P, M, rid(3), fp(7), s3)), "bad_form", "the ended repo_id, replacing the ended seq");
+  assert.equal(await tried(repoBody(P, newId(), rid(3), fp(7))), "bad_form", "the ended repo_id on another machine");
+  assert.equal(await tried(repoBody(P, M, rid(1), fp(7))), "bad_form", "an earlier repo_id of the machine");
+  assert.equal(await tried(repoBody(P, M, rid(2), fp(7))), "bad_form", "the other machine's repo_id");
+  assert.equal(await tried(repoBody(P, M, rid(4), fp(7))), "ok", "a new repository after the end, without replaces");
+  await c.push(c.sign(nat, "repo", repoBody(P, M, rid(4), fp(7))));
+  assert.deepEqual(repoStatus(c.state, P, M), { binding: { repo_id: rid(4), key_fp: fp(7), seq: c.state.seq } });
+  // live again: replaces is required again, and names the new seq
+  assert.equal(await tried(repoBody(P, M, rid(6), fp(8))), "bad_form", "a live binding, no replaces");
+  assert.equal(await tried(repoBody(P, M, rid(6), fp(8), s3)), "bad_form", "a live binding, the ended record's seq");
+  assert.equal(await tried(repoBody(P, M, rid(6), fp(8), c.state.seq)), "ok");
+});
+
+test("repo-end: only the live binding of that slot, by its repo_id; ended, wrong and empty slots are refused", async () => {
+  const c = chain(), nat = c.dev("native"), rec = key();
+  await c.genesis(nat, rec);
+  const P = newId(), M = newId(), M2 = newId();
+  const end = (p, m, r) => code(() => apply(c.state, c.sign(nat, "repo-end", endBody(p, m, r)), c.ctx));
+  assert.equal(await end(P, M, rid(1)), "bad_form", "an empty slot");
+  await c.push(c.sign(nat, "repo", repoBody(P, M, rid(1), fp(1))));
+  await c.push(c.sign(nat, "repo", repoBody(P, M2, rid(2), fp(2))));
+  await c.push(c.sign(nat, "repo", repoBody(P, M, rid(3), fp(3), c.state.seq - 1)));
+  assert.equal(await end(P, M, rid(1)), "bad_form", "a replaced repo_id");
+  assert.equal(await end(P, M, rid(2)), "bad_form", "another machine's repo_id");
+  assert.equal(await end(newId(), M, rid(3)), "bad_form", "the same machine id in another project");
+  assert.equal(await end(P, M, rid(9)), "bad_form", "an unknown repo_id");
+  await c.push(c.sign(nat, "repo-end", endBody(P, M, rid(3))));
+  assert.equal(repoOf(c.state, P, M).seq_ended, c.state.seq, "seq_ended is the repo-end's own seq");
+  assert.equal(await end(P, M, rid(3)), "bad_form", "an ended record");
+  assert.equal(repoOf(c.state, P, M2).seq_ended, null, "the other machine's binding is untouched");
+  assert.deepEqual(repoStatus(c.state, P, M2), { binding: { repo_id: rid(2), key_fp: fp(2), seq: 2 } });
+  // (the body is closed: no key_fp, no replaces, a 64-hex repo_id, an id without a slash)
+  for (const [what, x] of [["a key_fp", { ...endBody(P, M2, rid(2)), key_fp: fp(2) }], ["a replaces", { ...endBody(P, M2, rid(2)), replaces: 2 }],
+    ["a 63-hex repo_id", endBody(P, M2, rid(2).slice(1))], ["no repo_id", { project: P, machine: M2 }], ["a machine with a slash", endBody(P, "a/b", rid(2))]])
+    assert.equal(await code(() => apply(c.state, c.sign(nat, "repo-end", x), c.ctx)), "bad_form", what);
+  assert.equal(await end(P, M2, rid(2)), "ok");
+});
+
+test("repo-end: signed by a live device only (not the recovery key, a bound key, a service key or a removed device); removal leaves the record live", async () => {
+  const c = chain(), nat = c.dev("native"), rec = await recoveryKey(newRecoveryCode(), c.fleet);
+  await c.genesis(nat, rec);
+  const b1 = c.dev("browser");
+  await c.push(c.add(nat, b1));
+  const P = newId(), M = newId();
+  await c.push(c.sign(b1, "repo", repoBody(P, M, rid(1), fp(1))));
+  const s1 = c.state.seq;
+  // the recovery key is not a device
+  assert.equal(await code(async () => apply(c.state, await c.signRecovery(rec, "repo-end", endBody(P, M, rid(1))), c.ctx)), "device_unknown");
+  // a bound (public-origin) key and a service key are never chain signers: envelopes made by hand, since seal() won't make them
+  const byHand = (kind) => {
+    const k = key(), s = { kind, id: newId(), alg: "ed25519", key: k.key };
+    const b = { fleet: c.fleet, aud: AUD, seq: c.state.seq + 1, prev: c.state.head, op: "repo-end", at_ms: 1000, auth_time_ms: 1000, ...endBody(P, M, rid(1)) };
+    return new TextEncoder().encode(canonText({ v: 1, type: "sb.device-chain.v1", signer: s, body: b, sig: b64(k.sign(signedBytes("sb.device-chain.v1", s, b))) }));
+  };
+  assert.equal(await code(() => apply(c.state, byHand("bound"), c.ctx)), "bad_signature");
+  assert.equal(await code(() => apply(c.state, byHand("service"), c.ctx)), "bad_signature");
+  // the binding's own signer removed: the record stays live, and the removed device signs no repo-end
+  await c.push(c.sign(nat, "remove", { remove: b1.id, regrants: [] }));
+  assert.deepEqual(repoOf(c.state, P, M), { repo_id: rid(1), key_fp: fp(1), seq: s1, seq_ended: null });
+  assert.deepEqual(repoStatus(c.state, P, M), { binding: { repo_id: rid(1), key_fp: fp(1), seq: s1 } });
+  assert.equal(checkRepoKey(c.state, P, M, { repo_id: rid(1), key_fp: fp(1) }), "bound");
+  assert.equal(await code(() => apply(c.state, c.sign(b1, "repo-end", endBody(P, M, rid(1))), c.ctx)), "device_unknown");
+  await c.push(c.sign(nat, "repo-end", endBody(P, M, rid(1))));
+  assert.equal(repoStatus(c.state, P, M), "ended");
+  const again = await replay(c.entries, c.ctx);
+  assert.deepEqual([...again.repos], [...c.state.repos]);
+  assert.deepEqual([...again.repoIds], [...c.state.repoIds]);
 });

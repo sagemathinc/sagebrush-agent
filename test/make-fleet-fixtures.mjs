@@ -751,6 +751,73 @@ export async function build() {
     { name: "repo: signed with a service key", entries: repoChain, append: rawSeal("sb.device-chain.v1", { kind: "service", id: s1Id, alg: "ed25519", key: S1.key },
       body("repo", repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 })), S1), expect: "bad_signature" },
   );
+  // ---- 10c. repo-end and never-reuse (repo-key-op.md): the person ends a machine's live binding by its repo_id; the
+  // record stays, ended, until a later repo entry binds a repo_id never bound before (on any machine, live or ended),
+  // naming no replaces. A replaces is checked against the live seq only, and is an integer, never a bool, float or
+  // string (the schema's $defs/count, and Python's own check, where True == 1).
+  const endAt = (mach, n, extra = {}) => DROP({ project: RP, machine: mach, repo_id: repoId(n), ...extra });
+  const onEnd = (name, by, byId, extra, expect, kind) => ({ name, entries: repoChain, append: next(by, byId, "repo-end", extra, kind), expect });
+  const fpC = repoFp(RP, "machine-c", repoKeyBytes(34));
+  chain.push(
+    onEnd("repo-end: the live binding, by its repo_id", N, nId, endAt(RM1, 3), "ok"),
+    onEnd("repo-end: by a browser device (no tier)", B, bId, endAt(RM1, 3), "ok"),
+    onEnd("repo-end: naming the replaced binding's repo_id", N, nId, endAt(RM1, 1), "bad_form"),
+    onEnd("repo-end: naming another machine's repo_id", N, nId, endAt(RM1, 2), "bad_form"),
+    onEnd("repo-end: a machine the chain names no repo for", N, nId, endAt("machine-c", 3), "bad_form"),
+    onEnd("repo-end: the same machine id in another project", N, nId, { ...endAt(RM1, 3), project: "proj_8" }, "bad_form"),
+    onEnd("repo-end: by the recovery key", R2, null, endAt(RM1, 3), "device_unknown", "recovery"),
+    onEnd("repo-end: a key_fp field", N, nId, endAt(RM1, 3, { key_fp: fpA2 }), "bad_form"),
+    onEnd("repo-end: a replaces field", N, nId, endAt(RM1, 3, { replaces: seqA2 }), "bad_form"),
+    onEnd("repo-end: no repo_id", N, nId, endAt(RM1, 3, { repo_id: undefined }), "bad_form"),
+    onEnd("repo-end: a repo id of 63 hex digits", N, nId, { ...endAt(RM1, 3), repo_id: repoId(3).slice(1) }, "bad_form"),
+    { name: "repo-end: signed with a service key", entries: repoChain, append: rawSeal("sb.device-chain.v1", { kind: "service", id: s1Id, alg: "ed25519", key: S1.key },
+      body("repo-end", endAt(RM1, 3)), S1), expect: "bad_signature" },
+    onRepo("repo: another machine's live repo_id, as a move", N, nId, repoAt(RM1, 2, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 }), "bad_form"),
+    onRepo("repo: another machine's live repo_id, on an unbound machine", N, nId, repoAt("machine-c", 2, fpC), "bad_form"),
+    onRepo("repo: a replaced repo_id, on an unbound machine", N, nId, repoAt("machine-c", 1, fpC), "bad_form"),
+    onRepo("repo: a replaced repo_id, back on its own machine", N, nId, repoAt(RM1, 1, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 }), "bad_form"),
+    onRepo("repo: replaces a future seq", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 + 5 }), "bad_form"),
+    onRepo("repo: replaces a bool", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: true }), "bad_form"),
+    // (canonical JSON has no floats, so no signer can make this body: the live seq's entry with ".5" written into it)
+    { name: "repo: replaces a float", entries: repoChain, append: next(N, nId, "repo", repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 }))
+      .replace(`"replaces":${seqA2},`, `"replaces":${seqA2}.5,`), expect: "bad_form" },
+    onRepo("repo: replaces the live seq as a string", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: String(seqA2) }), "bad_form"),
+  );
+  // (machine a's binding ended, at the repo chain's head)
+  pushNext(N, nId, "repo-end", endAt(RM1, 3));
+  const repoEnded = [...entries];
+  const onEnded = (name, by, byId, op, extra, expect) => ({ name, entries: repoEnded, append: next(by, byId, op, extra), expect });
+  chain.push(
+    { name: "repo-end: the chain with machine a's binding ended replays", entries: repoEnded, expect: "ok" },
+    onEnded("repo-end: the ended binding again", N, nId, "repo-end", endAt(RM1, 3), "bad_form"),
+    onEnded("repo-end: after the end, the other machine's live binding", N, nId, "repo-end", endAt(RM2, 2), "ok"),
+    onEnded("repo: after the end, replacing the ended binding by its seq", N, nId, "repo", repoAt(RM1, 9, repoFp(RP, RM1, repoKeyBytes(39)), { replaces: seqA2 }), "bad_form"),
+    onEnded("repo: after the end, the ended repo_id re-keyed (no replaces)", N, nId, "repo", repoAt(RM1, 3, repoFp(RP, RM1, repoKeyBytes(39))), "bad_form"),
+    onEnded("repo: after the end, the ended repo_id and key again", N, nId, "repo", repoAt(RM1, 3, fpA2), "bad_form"),
+    onEnded("repo: after the end, the ended repo_id on another machine", N, nId, "repo", repoAt("machine-c", 3, fpC), "bad_form"),
+    onEnded("repo: after the end, an earlier repo_id of the machine", N, nId, "repo", repoAt(RM1, 1, repoFp(RP, RM1, repoKeyBytes(39))), "bad_form"),
+    onEnded("repo: after the end, the other machine's repo_id", N, nId, "repo", repoAt(RM1, 2, repoFp(RP, RM1, repoKeyBytes(39))), "bad_form"),
+    onEnded("repo: after the end, a new repo_id, no replaces", B, bId, "repo", repoAt(RM1, 9, repoFp(RP, RM1, repoKeyBytes(39))), "ok"),
+  );
+  // (and machine a bound again, to a new repo, after the end)
+  pushNext(B, bId, "repo", repoAt(RM1, 9, repoFp(RP, RM1, repoKeyBytes(39))));
+  const repoRebound = [...entries];
+  backToRepoChain();
+  // (a device's removal leaves the repo bindings alone: the browser device that set machine a's live binding removed)
+  pushNext(N, nId, "remove", { remove: bId, regrants: [] });
+  const repoRemovedSigner = [...entries];
+  chain.push({ name: "repo-end: by a removed device (the one that set the binding)", entries: repoRemovedSigner, append: next(B, bId, "repo-end", endAt(RM1, 3)), expect: "device_unknown" });
+  // (the seq-1 row: a chain whose live binding is at seq 1, where a Python check without its int type would take
+  //  replaces: true, as True == 1)
+  const keep10c = [...entries];
+  entries.length = 1; seq = 1; head = sha256b64(signedBytes("sb.device-chain.v1", JSON.parse(entries[0]).signer, JSON.parse(entries[0]).body));
+  pushNext(B, bId, "repo", repoAt(RM1, 10, fpA));
+  const repoAtSeq1 = [...entries];
+  chain.push(
+    { name: "repo: a chain whose live binding is at seq 1", entries: repoAtSeq1, append: next(B, bId, "repo", repoAt(RM1, 11, fpA2, { replaces: 1 })), expect: "ok" },
+    { name: "repo: replaces true where the live binding's seq is 1", entries: repoAtSeq1, append: next(B, bId, "repo", repoAt(RM1, 11, fpA2, { replaces: true })), expect: "bad_form" },
+  );
+  entries.length = 0; entries.push(...keep10c);
   restore10b();
   // (the removed device on the transfers' removed chain, as the bindings' row does)
   push(enc(removedChain[removedChain.length - 1]));
@@ -758,7 +825,7 @@ export async function build() {
   restore10b();
   // (the lookups: on the repo chain, on its first two entries, and on the honest chain, which names no repo)
   const repo_bindings = {
-    chains: { honest, first: repoChainFirst, repo: repoChain, rekeyed: repoRekeyed },
+    chains: { honest, first: repoChainFirst, repo: repoChain, rekeyed: repoRekeyed, ended: repoEnded, rebound: repoRebound, removed: repoRemovedSigner },
     project: RP,
     lookups: [
       { name: "a bound machine, the live repo and key", chain: "repo", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "ok", answer: "bound" },
@@ -773,8 +840,26 @@ export async function build() {
       { name: "before the replacement, the later key", chain: "first", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "not_granted" },
       { name: "after a re-key, the live repo with the replaced key_fp", chain: "rekeyed", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "not_granted" },
       { name: "after a re-key, the live repo with the new key_fp", chain: "rekeyed", machine: RM1, offer: { repo_id: repoId(3), key_fp: repoFp(RP, RM1, repoKeyBytes(37)) }, expect: "ok", answer: "bound" },
+      // (an ended binding: neither its repo nor a fresh init, until a later repo entry; the other machine is untouched)
+      { name: "an ended binding, its repo and key", chain: "ended", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "not_granted" },
+      { name: "an ended binding, no offer (an init)", chain: "ended", machine: RM1, offer: null, expect: "not_granted" },
+      { name: "an ended binding, the other machine still bound", chain: "ended", machine: RM2, offer: { repo_id: repoId(2), key_fp: fpB }, expect: "ok", answer: "bound" },
+      { name: "bound again after the end, the new repo", chain: "rebound", machine: RM1, offer: { repo_id: repoId(9), key_fp: repoFp(RP, RM1, repoKeyBytes(39)) }, expect: "ok", answer: "bound" },
+      { name: "bound again after the end, the ended repo", chain: "rebound", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "not_granted" },
+      { name: "the binding's signer removed, the binding still live", chain: "removed", machine: RM1, offer: { repo_id: repoId(3), key_fp: fpA2 }, expect: "ok", answer: "bound" },
       { name: "a machine id with a slash", chain: "repo", machine: "machine-a/x", offer: null, expect: "bad_form" },
       { name: "an empty machine id", chain: "repo", machine: "", offer: null, expect: "bad_form" },
+    ],
+    // (repoStatus: { binding } while live, "ended" after a repo-end, "never" when the chain bound none for the machine)
+    statuses: [
+      { name: "a bound machine", chain: "repo", machine: RM1, expect: "ok", status: { binding: { repo_id: repoId(3), key_fp: fpA2, seq: seqA2 } } },
+      { name: "a machine the chain names no repo for", chain: "repo", machine: "machine-c", expect: "ok", status: "never" },
+      { name: "the honest chain names no repo", chain: "honest", machine: RM1, expect: "ok", status: "never" },
+      { name: "an ended binding", chain: "ended", machine: RM1, expect: "ok", status: "ended" },
+      { name: "an ended binding, the other machine", chain: "ended", machine: RM2, expect: "ok", status: { binding: { repo_id: repoId(2), key_fp: fpB, seq: seqA1 + 1 } } },
+      { name: "bound again after the end", chain: "rebound", machine: RM1, expect: "ok", status: { binding: { repo_id: repoId(9), key_fp: repoFp(RP, RM1, repoKeyBytes(39)), seq: repoRebound.length - 1 } } },
+      { name: "the binding's signer removed", chain: "removed", machine: RM1, expect: "ok", status: { binding: { repo_id: repoId(3), key_fp: fpA2, seq: seqA2 } } },
+      { name: "an empty machine id", chain: "repo", machine: "", expect: "bad_form" },
     ],
     // (repoKeyFp: each key's fingerprint, or the refusal)
     fingerprints: [

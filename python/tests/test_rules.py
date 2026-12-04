@@ -29,6 +29,7 @@ from sagebrush_fleet.sealed import _purpose_of  # noqa: E402
 from sagebrush_fleet.envelope import parse_envelope, signed_bytes  # noqa: E402
 from sagebrush_fleet.schema import compile_schema  # noqa: E402
 from sagebrush_fleet.verify import narrows_only  # noqa: E402
+from sagebrush_fleet.chain import RepoBinding, check_repo_key, repo_binding, repo_status  # noqa: E402
 
 F = json.loads((ROOT / "test" / "fixtures" / "fleet-fixtures.json").read_text(encoding="utf-8"))
 CTX = {"aud": F["aud"], "fleet": F["ids"]["fleet"]}
@@ -75,6 +76,12 @@ def fresh_key(n):
 
 
 CHAIN = replay([enc(x) for x in O["chain"]], CTX)
+
+
+def device_signer_at(state, name):
+    k = F["keys"][name]
+    dev = next(d for d in state.devices.values() if d.key_id == k["key_id"])
+    return {"kind": "device", "id": dev.id, "alg": "ed25519", "key": k["key_id"]}
 
 
 def next_entry(state, signer, body):
@@ -198,6 +205,84 @@ class Chain(unittest.TestCase):
         self.assertEqual(code(lambda: apply_chain_entry(st, later, CTX)), "device_unknown", "a removed device signs")
         self.assertEqual(code(lambda: device_key(st, native2, 5)), "device_removed", "signed before its removal")
         self.assertEqual(code(lambda: device_key(st, native2, 6)), "device_unknown", "signed at its removal")
+
+    def test_repo_end_and_never_reuse(self):
+        # (pod-e2e-backup.md K1, repo-key-op.md: chain.mjs's rules for repo and repo-end, in the same order)
+        native, native2 = device_signer("device-native"), device_signer("device-native-2")
+        pr, m, m2 = "proj_7", "machine-a", "machine-b"
+        rid = lambda i: f"{i:02x}" * 32  # noqa: E731
+        fp = lambda i: b64(bytes([i]) * 32)  # noqa: E731
+        st = CHAIN
+        log = [enc(x) for x in O["chain"]]
+
+        def repo(by, machine, r, k, replaces=None, project=pr):
+            return next_entry(st, by, {"op": "repo", "project": project, "machine": machine, "repo_id": r, "key_fp": k, **({} if replaces is None else {"replaces": replaces})})
+
+        def end(by, machine, r, project=pr):
+            return next_entry(st, by, {"op": "repo-end", "project": project, "machine": machine, "repo_id": r})
+
+        def push(e):
+            nonlocal st
+            st = apply_chain_entry(st, e, CTX)[0]
+            log.append(e)
+
+        def tried(e):
+            return code(lambda: apply_chain_entry(st, e, CTX))
+
+        self.assertEqual(repo_status(st, pr, m), "never", "an untouched slot")
+        self.assertEqual(tried(end(native, m, rid(1))), "bad_form", "a repo-end of an empty slot")
+        push(repo(native, m, rid(1), fp(1)))
+        s1 = st.seq
+        self.assertEqual(st.repos[f"{pr}/{m}"], RepoBinding(rid(1), fp(1), s1, None))
+        self.assertEqual(st.repo_ids, frozenset({rid(1)}))
+        push(repo(native2, m2, rid(2), fp(2)))
+        self.assertEqual(tried(repo(native, m, rid(1), fp(1), s1)), "bad_form", "the same repo_id and key_fp")
+        self.assertEqual(tried(repo(native, m, rid(2), fp(5), s1)), "bad_form", "another machine's repo_id")
+        self.assertEqual(tried(repo(native, "machine-c", rid(1), fp(5))), "bad_form", "a live repo_id on a new machine")
+        push(repo(native, m, rid(1), fp(3), s1))  # (a re-key)
+        self.assertEqual(repo_status(st, pr, m), {"binding": {"repo_id": rid(1), "key_fp": fp(3), "seq": s1 + 2}})
+        push(repo(native, m, rid(3), fp(4), s1 + 2))  # (a rotate)
+        self.assertEqual(st.repos[f"{pr}/{m}"], RepoBinding(rid(3), fp(4), s1 + 3, None))
+        self.assertEqual(st.repo_ids, frozenset({rid(1), rid(2), rid(3)}))
+        self.assertEqual(tried(end(native, m, rid(1))), "bad_form", "a replaced repo_id")
+        self.assertEqual(tried(end(native, m, rid(2))), "bad_form", "another machine's repo_id")
+        self.assertEqual(tried(end(native, m, rid(3), "proj_8")), "bad_form", "the same machine in another project")
+        # (a repo-end by a key that isn't a live device: the recovery key, a service key, a bound key, a removed device)
+        e = json.loads(end(native, m, rid(3)).decode())
+        rk, sk, bk = F["keys"]["recovery-2"], F["keys"]["service-1"], F["keys"]["bound-spare"]
+        self.assertEqual(tried(sign("sb.device-chain.v1", {"kind": "recovery", "id": CTX["fleet"], "alg": "ed25519", "key": rk["key_id"]}, e["body"])), "device_unknown", "by the recovery key")
+        self.assertEqual(tried(sign("sb.device-chain.v1", {"kind": "service", "id": F["ids"]["fleet"], "alg": "ed25519", "key": sk["key_id"]}, e["body"])), "bad_signature", "by a service key")
+        self.assertEqual(tried(sign("sb.device-chain.v1", {"kind": "bound", "id": F["ids"]["fleet"], "alg": "ed25519", "key": bk["key_id"]}, e["body"])), "bad_signature", "by a bound key")
+        # (a device's removal leaves the records live; the removed device signs no repo-end)
+        push(next_entry(st, native, {"op": "remove", "remove": native2["id"], "regrants": []}))
+        self.assertIsNone(st.repos[f"{pr}/{m2}"].seq_ended)
+        self.assertEqual(check_repo_key(st, pr, m2, {"repo_id": rid(2), "key_fp": fp(2)}), "bound")
+        self.assertEqual(tried(end(native2, m2, rid(2))), "device_unknown", "by a removed device")
+        push(end(native, m, rid(3)))
+        ended = st.seq
+        self.assertEqual(st.repos[f"{pr}/{m}"], RepoBinding(rid(3), fp(4), s1 + 3, ended))
+        self.assertEqual(repo_status(st, pr, m), "ended")
+        self.assertIsNone(repo_binding(st, pr, m))
+        self.assertEqual(code(lambda: check_repo_key(st, pr, m, None)), "not_granted", "an ended record: no fresh init")
+        self.assertEqual(code(lambda: check_repo_key(st, pr, m, {"repo_id": rid(3), "key_fp": fp(4)})), "not_granted")
+        self.assertEqual(tried(end(native, m, rid(3))), "bad_form", "an ended record")
+        self.assertEqual(tried(repo(native, m, rid(9), fp(9), s1 + 3)), "bad_form", "replaces while the record is ended")
+        self.assertEqual(tried(repo(native, m, rid(3), fp(9))), "bad_form", "the ended repo_id re-keyed back to life")
+        self.assertEqual(tried(repo(native, "machine-c", rid(3), fp(9))), "bad_form", "the ended repo_id on another machine")
+        self.assertEqual(tried(repo(native, m, rid(1), fp(9))), "bad_form", "an earlier repo_id")
+        self.assertEqual(tried(repo(native, m, rid(9), fp(9))), "ok", "a new repository after the end")
+        self.assertEqual(st.repo_ids, frozenset({rid(1), rid(2), rid(3)}))
+        again = replay(log, CTX)
+        self.assertEqual((again.repos, again.repo_ids), (st.repos, st.repo_ids), "replay from genesis gives the same")
+        # (a Python bool is an int, and True == 1: replaces must still be an int that isn't one)
+        one = replay([enc(x) for x in O["chain"][:1]], CTX)
+        st = one
+        push(next_entry(st, device_signer_at(one, "device-browser"), {"op": "repo", "project": pr, "machine": m, "repo_id": rid(10), "key_fp": fp(10)}))
+        self.assertEqual(st.repos[f"{pr}/{m}"].seq, 1)
+        b = device_signer_at(st, "device-browser")
+        self.assertEqual(tried(next_entry(st, b, {"op": "repo", "project": pr, "machine": m, "repo_id": rid(11), "key_fp": fp(11), "replaces": True})), "bad_form", "replaces true at seq 1")
+        self.assertEqual(tried(next_entry(st, b, {"op": "repo", "project": pr, "machine": m, "repo_id": rid(11), "key_fp": fp(11), "replaces": 1})), "ok", "control")
+        self.assertEqual(replay([enc(x) for x in O["chain"]], CTX).repos, {}, "the fixture chain has none")
 
     def test_pin(self):
         ok = {"seq": 2, "hash": CHAIN.hashes[2]}

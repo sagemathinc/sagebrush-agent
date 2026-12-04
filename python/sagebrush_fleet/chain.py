@@ -82,8 +82,10 @@ class ChainState:
     # (binding id, purpose) of the latest binding to bind it)
     bindings: dict = field(default_factory=dict)
     bound_keys: dict = field(default_factory=dict)
-    # (pod-e2e-backup.md K1: each machine's one live backup repo binding, by "<project>/<machine>")
+    # (pod-e2e-backup.md K1: each machine's latest backup repo binding, by "<project>/<machine>", seq_ended None while
+    # live; and repo-key-op.md: every repo_id ever bound, on any machine, live or ended)
     repos: dict = field(default_factory=dict)
+    repo_ids: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,7 @@ class RepoBinding:
     repo_id: str
     key_fp: str
     seq: int
+    seq_ended: int | None = None
 
 
 def raw_key(k) -> bytes:
@@ -153,6 +156,7 @@ def apply(state: ChainState | None, data: bytes, ctx):
     bindings = dict(state.bindings) if state is not None else {}
     bound_keys = dict(state.bound_keys) if state is not None else {}
     repos = dict(state.repos) if state is not None else {}
+    repo_ids = set(state.repo_ids) if state is not None else set()
 
     def enroll(dev):
         if dev["id"] in devices:
@@ -296,23 +300,39 @@ def apply(state: ChainState | None, data: bytes, ctx):
         end_binding(body["binding"])
     elif op == "repo":
         # (pod-e2e-backup.md K1: any live device; a binding is replaced only by naming the live binding's seq, which no
-        #  other binding shares, where a key_fp can repeat)
+        #  other binding shares, where a key_fp can repeat; an ended record has nothing to replace)
         device_signer()
         at = _repo_key(body["project"], body["machine"])
         cur = repos.get(at)
+        if cur is not None and cur.seq_ended is not None:
+            cur = None
         r = body.get("replaces")
         if (type(r) is not int or r != cur.seq) if cur is not None else ("replaces" in body):
             refuse("bad_form", "a repo binding replaces the live one, by its seq, or none")
         if cur is not None and cur.repo_id == body["repo_id"] and cur.key_fp == body["key_fp"]:
             refuse("bad_form", "the same repo binding again")
-        repos[at] = RepoBinding(body["repo_id"], body["key_fp"], seq)
+        # (repo-key-op.md: a re-key keeps the live repo_id; any repo_id bound before, anywhere, live or ended, never
+        #  comes back)
+        if not (cur is not None and cur.repo_id == body["repo_id"]) and body["repo_id"] in repo_ids:
+            refuse("bad_form", "a repo_id is never reused")
+        repos[at] = RepoBinding(body["repo_id"], body["key_fp"], seq, None)
+        repo_ids.add(body["repo_id"])
+    elif op == "repo-end":
+        # (repo-key-op.md: the live binding, by its repo_id, ended at this seq; the record stays until a later repo)
+        device_signer()
+        at = _repo_key(body["project"], body["machine"])
+        cur = repos.get(at)
+        if cur is None or cur.seq_ended is not None or cur.repo_id != body["repo_id"]:
+            refuse("bad_form", "a repo-end names the live repo binding")
+        repos[at] = replace(cur, seq_ended=seq)
     else:
         refuse("bad_form", "an unknown op")
 
     head = sha256b64(env["signed"])
     hashes = (state.hashes if state is not None else ()) + (head,)
     nxt = ChainState(ctx["fleet"] if state is None else state.fleet, ctx["aud"] if state is None else state.aud, seq, head,
-                     devices, recovery, tuple(service_keys), policy, hashes, tuple(lease_keys), bindings, bound_keys, repos)
+                     devices, recovery, tuple(service_keys), policy, hashes, tuple(lease_keys), bindings, bound_keys, repos,
+                     frozenset(repo_ids))
     return nxt, {"op": op, "seq": seq, "signer": signer, "body": body, "regrants": regrants}
 
 
@@ -387,8 +407,19 @@ def _repo_key(project, machine) -> str:
 
 
 def repo_binding(state: ChainState, project, machine) -> RepoBinding | None:
-    """The machine's live repo binding at this chain state, or None when the chain names none."""
-    return state.repos.get(_repo_key(project, machine))
+    """The machine's live repo binding at this chain state, or None when the chain names none or it was ended."""
+    r = state.repos.get(_repo_key(project, machine))
+    return r if r is not None and r.seq_ended is None else None
+
+
+def repo_status(state: ChainState, project, machine):
+    """{"binding": {repo_id, key_fp, seq}} while live, "ended" after a repo-end, "never" when none was bound."""
+    r = state.repos.get(_repo_key(project, machine))
+    if r is None:
+        return "never"
+    if r.seq_ended is not None:
+        return "ended"
+    return {"binding": {"repo_id": r.repo_id, "key_fp": r.key_fp, "seq": r.seq}}
 
 
 def repo_key_fp(fleet, project, machine, key) -> str:
@@ -402,10 +433,14 @@ def repo_key_fp(fleet, project, machine, key) -> str:
 
 
 def check_repo_key(state: ChainState, project, machine, offer) -> str:
-    """ "bound" when the offer is exactly the chain's binding, "unbound" when the chain names none; else not_granted."""
-    b = repo_binding(state, project, machine)
-    if b is None:
+    """ "bound" when the offer is exactly the chain's live binding, "unbound" when the chain never named one; else
+    not_granted (an ended binding included: no new repo for the machine until a later repo entry)."""
+    s = repo_status(state, project, machine)
+    if s == "never":
         return "unbound"
-    if not isinstance(offer, dict) or offer.get("repo_id") != b.repo_id or offer.get("key_fp") != b.key_fp:
+    if s == "ended":
+        refuse("not_granted", "this machine's repo binding was ended")
+    b = s["binding"]
+    if not isinstance(offer, dict) or offer.get("repo_id") != b["repo_id"] or offer.get("key_fp") != b["key_fp"]:
         refuse("not_granted", "not this machine's bound repo and key")
     return "bound"

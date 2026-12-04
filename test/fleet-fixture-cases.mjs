@@ -257,6 +257,11 @@ export async function checkFixtures(core, F) {
       const got = await result(() => { out = core.checkRepoKey(rc[c.chain], RB.project, c.machine, c.offer); });
       check("repo_bindings", c.name, got === "ok" ? out : got, c.expect === "ok" ? c.answer : c.expect);
     }
+    for (const c of RB.statuses ?? []) {
+      let out = null;
+      const got = await result(() => { out = core.canonText(core.repoStatus(rc[c.chain], RB.project, c.machine)); });
+      check("repo_status", c.name, got === "ok" ? out : got, c.expect === "ok" ? core.canonText(c.status) : c.expect);
+    }
     for (const c of RB.fingerprints) {
       let out = null;
       const got = await result(async () => { out = await core.repoKeyFp(F.ids.fleet, c.project, c.machine, core.unb64(c.key)); });

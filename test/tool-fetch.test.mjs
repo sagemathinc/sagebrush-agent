@@ -215,4 +215,8 @@ test("tests review on #340: a fresh account with a login umask of 0002 installs 
   assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: files(`me:x:${uid}:${gid}::/h:/bin/sh\n`, `staff:x:${gid}:you\n`) }), false, "another member listed");
   assert.equal(ownPrivateGroup(gid + 1, { uid, user: "me", read: files("", "") }), false, "not this account's group");
   assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: () => { throw new Error("EACCES"); } }), false, "unreadable: no");
+  // (security review C2: a shared group such as "users", no members listed and no other local account (accounts from
+  //  LDAP or SSSD), is not this account's private group; nor is a group the local file doesn't have at all)
+  assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: files(`me:x:${uid}:${gid}::/h:/bin/sh\n`, `users:x:${gid}:\n`) }), false, "a group named otherwise");
+  assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: files(`me:x:${uid}:${gid}::/h:/bin/sh\n`, "") }), false, "not in the group file");
 });

@@ -4,7 +4,7 @@
 # each named with the sha256 it must have, and fetches nothing:
 #   scripts/user-install.sh --node NODE.tar.xz SHA256 --bundle AGENT-BUNDLE.tgz SHA256 --engine ENGINE SHA256 --prefix DIR
 # - NODE: Node's official linux tarball (.tar.xz or .tar.gz); AGENT-BUNDLE: the agent with its production dependencies
-#   (scripts/bundle-build.sh); ENGINE: the backup engine, which must also be the bundle's own pin
+#   (scripts/bundle.sh); ENGINE: the backup engine, which must also be the bundle's own pin
 #   (lib/fleet/host/backup.sha256).
 # - Each input must be a regular file, not a link. It is copied into a fresh private directory, and only that copy is
 #   hashed and used (S2). The hashes come from the caller's reviewed pins (a pod's pins.json, a release's notes), never
@@ -27,7 +27,8 @@ export LC_ALL
 umask 022
 set -eu
 
-die() { w=$1; shift; echo "user-install: $w: $*" >&2; exit 1; }
+# (one line, whatever the detail holds: a newline in an argument is a space here)
+die() { w=$1; shift; printf 'user-install: %s: %s\n' "$w" "$(printf '%s' "$*" | tr '\n\r' '  ')" >&2; exit 1; }
 node_in='' node_sha='' bundle_in='' bundle_sha='' engine_in='' engine_sha='' prefix=''
 while [ $# -gt 0 ]; do
   case $1 in
@@ -47,6 +48,8 @@ case $prefix in /*) ;; *) die usage "--prefix must be an absolute path" ;; esac
 case $prefix in */..|*/../*|*/.|*/./*) die usage "--prefix must not contain . or .. components" ;; esac
 # (the prefix is written into the launcher's shell text: only characters that mean nothing to sh there)
 case $prefix in *[!A-Za-z0-9._/+-]*) die usage "--prefix may hold only A-Z a-z 0-9 . _ / + -" ;; esac
+# (one spelling: repeated slashes collapse, a trailing one goes)
+prefix=$(printf '%s\n' "$prefix" | tr -s /)
 prefix=${prefix%/}
 [ -n "$prefix" ] || die usage "--prefix must not be /"
 case $node_in in *.tar.xz) node_z=J ;; *.tar.gz|*.tgz) node_z=z ;; *) die usage "--node: a .tar.xz or .tar.gz" ;; esac
@@ -84,11 +87,12 @@ fi
 mkdir -p -- "$prefix"
 [ ! -L "$prefix" ] || die untrusted_path "the prefix is a link: $prefix"
 
-tmp='' stage='' moving='' moved_aside=''
-# (an interrupted run that had moved a previous part aside puts it back before the staging directory goes)
+tmp='' stage='' in_txn=0
+# (an interrupted run that was swapping the parts in puts every previous part back; then the staging and temp
+#  directories go, made writable first so a read-only directory a bundle brought can't keep them)
 cleanup() {
-  if [ -n "$moved_aside" ] && [ -e "$moved_aside" ] && [ ! -e "$prefix/$moving" ] && [ ! -L "$prefix/$moving" ]; then mv -- "$moved_aside" "$prefix/$moving" 2>/dev/null || true; fi
-  [ -z "$tmp" ] || rm -rf -- "$tmp"; [ -z "$stage" ] || rm -rf -- "$stage"
+  [ "$in_txn" != 1 ] || rollback
+  for d in "$tmp" "$stage"; do [ -z "$d" ] || { chmod -R u+rwx -- "$d" 2>/dev/null || true; rm -rf -- "$d" 2>/dev/null || true; }; done
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -152,46 +156,70 @@ why=$(tree_ok "$stage/agent"); [ -z "$why" ] || die unsafe_member "agent bundle:
 [ -f "$stage/agent/bin/sagebrush-agent.mjs" ] || die not_a_bundle "agent bundle: no bin/sagebrush-agent.mjs"
 [ -d "$stage/agent/node_modules" ] || die not_a_bundle "agent bundle: no node_modules (not a bundle)"
 
-# (B4: the engine, the bundle's own pin)
-pin=$(cut -d' ' -f1 "$stage/agent/lib/fleet/host/backup.sha256" 2>/dev/null || true)
-[ "$pin" = "$engine_sha" ] || die engine_pin "the engine's sha256 $engine_sha is not the bundle's pin ${pin:-(none)}"
-cp -- "$tmp/engine" "$stage/agent/bin/sagebrush-agent-backup"
+# (B4: the engine, the bundle's own pin, read exactly as the host reads it (release-pin.mjs): one line, the 64 hex
+#  digits, two spaces, the file's name, at most one newline. A pin the host would refuse is refused here)
+pinf="$stage/agent/lib/fleet/host/backup.sha256"
+[ -f "$pinf" ] && [ ! -L "$pinf" ] || die engine_pin "the bundle has no lib/fleet/host/backup.sha256"
+pin=$(head -c 64 -- "$pinf")
+pinsz=$(wc -c < "$pinf")
+{ [ "$pinsz" -eq 88 ] || [ "$pinsz" -eq 89 ]; } && printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{64}' \
+  && [ "$(cat -- "$pinf")" = "$pin  sagebrush-agent-backup" ] || die engine_pin "the bundle's backup.sha256 is not one pin line"
+[ "$pin" = "$engine_sha" ] || die engine_pin "the engine's sha256 $engine_sha is not the bundle's pin $pin"
+[ ! -e "$stage/agent/bin/sagebrush-agent-backup" ] && [ ! -L "$stage/agent/bin/sagebrush-agent-backup" ] || die not_a_bundle "the bundle already holds bin/sagebrush-agent-backup"
+cp -- "$tmp/engine" "$stage/agent/bin/sagebrush-agent-backup" 2>/dev/null || die io "can't place the engine"
 chmod 0755 "$stage/agent/bin/sagebrush-agent-backup"
 
-mkdir "$stage/bin"
-cat > "$stage/bin/sagebrush-agent" <<EOF
-#!/bin/sh
-exec "$prefix/node/bin/node" "$prefix/sagebrush-agent/bin/sagebrush-agent.mjs" "\$@"
-EOF
-chmod 0755 "$stage/bin/sagebrush-agent"
+printf '#!/bin/sh\nexec "%s/node/bin/node" "%s/sagebrush-agent/bin/sagebrush-agent.mjs" "$@"\n' "$prefix" "$prefix" > "$stage/launcher"
+chmod 0755 "$stage/launcher"
 
 # (the modes, explicitly: no group or other write anywhere; as root, root-owned)
-chmod -R u+rwX,go+rX,go-w "$stage/node" "$stage/agent" "$stage/bin"
-[ "$uid" != 0 ] || chown -R -h 0:0 "$stage/node" "$stage/agent" "$stage/bin"
+chmod -R u+rwX,go+rX,go-w "$stage/node" "$stage/agent" "$stage/launcher"
+[ "$uid" != 0 ] || chown -R -h 0:0 "$stage/node" "$stage/agent" "$stage/launcher"
 "$stage/node/bin/node" --version >/dev/null 2>&1 || die node_broken "Node doesn't run on this machine"
 
-# (S5: each part moved into place by rename. What was there before is moved aside first and put back if the new one
-#  can't be moved in, so a failure leaves it as it was. SB_USER_INSTALL_TEST_FAIL_PLACE=<name>: tests only, that move
-#  fails, as a full or read-only directory would make it)
-place() { # NAME STAGED
-  old=''
-  moving=$1
-  if [ -e "$prefix/$1" ] || [ -L "$prefix/$1" ]; then
-    old="$stage/old-$1"
-    moved_aside=$old
-    mv -- "$prefix/$1" "$old" 2>/dev/null || die io "can't move the previous $1 aside"
-  fi
-  if [ "${SB_USER_INSTALL_TEST_FAIL_PLACE:-}" = "$1" ] || ! mv -- "$stage/$2" "$prefix/$1" 2>/dev/null; then
-    [ -z "$old" ] || mv -- "$old" "$prefix/$1" 2>/dev/null || die io "can't move $1 into place, nor put the previous one back"
-    moved_aside=''
-    die io "can't move $1 into place; the previous one is back"
-  fi
-  moved_aside=
-}
-place node node
-place sagebrush-agent agent
+# (S5: the three parts swapped in as one: each previous part moved aside, then the new one moved in (mv -T: never into a
+#  directory that happens to be there). Any failure, or an installed Node that doesn't run from its place, puts every
+#  previous part back, so a failed install leaves the previous one exactly as it was.
+#  SB_USER_INSTALL_TEST_FAIL_PLACE=<part>|node-run: tests only, that move (or that run) fails)
 mkdir -p -- "$prefix/bin"
-mv -f -- "$stage/bin/sagebrush-agent" "$prefix/bin/sagebrush-agent"
+[ -d "$prefix/bin" ] && [ ! -L "$prefix/bin" ] || die io "$prefix/bin is not a directory"
+part_dest_1=node part_src_1=$stage/node
+part_dest_2=sagebrush-agent part_src_2=$stage/agent
+part_dest_3=bin/sagebrush-agent part_src_3=$stage/launcher
+for d in node sagebrush-agent; do
+  if [ -e "$prefix/$d" ] || [ -L "$prefix/$d" ]; then [ -d "$prefix/$d" ] && [ ! -L "$prefix/$d" ] || die io "$prefix/$d is there and not a directory"; fi
+done
+if [ -e "$prefix/bin/sagebrush-agent" ] || [ -L "$prefix/bin/sagebrush-agent" ]; then
+  [ -f "$prefix/bin/sagebrush-agent" ] && [ ! -L "$prefix/bin/sagebrush-agent" ] || die io "$prefix/bin/sagebrush-agent is there and not a file"
+fi
+rollback() {
+  k=3
+  while [ "$k" -ge 1 ]; do
+    eval "rb_dest=\$prefix/\$part_dest_$k rb_new=\${part_new_$k:-} rb_old=\${part_old_$k:-}"
+    [ -z "$rb_new" ] || mv -T -- "$rb_dest" "$stage/failed-$k" 2>/dev/null || true
+    if [ -n "$rb_old" ] && { [ -e "$rb_old" ] || [ -L "$rb_old" ]; }; then mv -T -- "$rb_old" "$rb_dest" 2>/dev/null || true; fi
+    eval "part_new_$k='' part_old_$k=''"
+    k=$((k - 1))
+  done
+  in_txn=0
+}
+in_txn=1
+for k in 1 2 3; do
+  eval "dest=\$prefix/\$part_dest_$k src=\$part_src_$k name=\$part_dest_$k"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    mv -T -- "$dest" "$stage/old-$k" 2>/dev/null || { rollback; die io "can't move the previous $name aside; the previous install is back"; }
+    eval "part_old_$k=\$stage/old-$k"
+  fi
+  if [ "${SB_USER_INSTALL_TEST_FAIL_PLACE:-}" = "$name" ] || ! mv -T -- "$src" "$dest" 2>/dev/null; then
+    rollback; die io "can't move $name into place; the previous install is back"
+  fi
+  eval "part_new_$k=1"
+done
+# (Node as installed, from its place: one that doesn't run there is never left installed)
+if [ "${SB_USER_INSTALL_TEST_FAIL_PLACE:-}" = node-run ] || ! "$prefix/node/bin/node" --version >/dev/null 2>&1; then
+  rollback; die node_broken "the installed Node doesn't run; the previous install is back"
+fi
+in_txn=0
 [ "$uid" != 0 ] || chown 0:0 "$prefix" "$prefix/bin"
 chmod go-w "$prefix" "$prefix/bin"
 echo "user-install: installed node $("$prefix/node/bin/node" --version) and the agent ($(sha256sum -- "$tmp/bundle.tgz" | cut -c1-12)) under $prefix"

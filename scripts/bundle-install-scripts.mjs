@@ -1,4 +1,4 @@
-// The packages under a node_modules directory that need an install step the agent bundle skips (scripts/bundle-build.sh
+// The packages under a node_modules directory that need an install step the agent bundle skips (scripts/bundle.sh
 // runs npm with --ignore-scripts): a preinstall, install or postinstall script, or a binding.gyp (or "gypfile": true)
 // with no install script, for which npm would run node-gyp rebuild. Prints their names, one line, space-separated; none,
 // nothing.

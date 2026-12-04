@@ -1447,7 +1447,7 @@ test("stopSave: after a SIGTERM the save runs once, with the lock still held, an
   for (const [state, code] of [["FRESH", 0], ["PAIRING", 4]]) {
     const h = harness({ state });
     const calls = [];
-    h.d.stopSave = async (x) => { h.log.push("stopSave"); calls.push(x); return { code }; };
+    h.d.stopSave = async ({ lock: _lock, ...x }) => { h.log.push("stopSave"); calls.push(x); return { code }; };
     const run = hostRun(h.d);
     await until(() => h.lines.some((l) => l.state));
     assert.deepEqual(calls, [], "nothing is saved before the SIGTERM");
@@ -1476,7 +1476,7 @@ test("stopSave (PAIRED): a clean drain saves with the pin and the certificate's 
   const { id } = await paired();
   const h = harness({ id });
   const calls = [];
-  h.d.stopSave = async (x) => { h.log.push("stopSave"); calls.push(x); return { code: 0 }; };
+  h.d.stopSave = async ({ lock: _lock, ...x }) => { h.log.push("stopSave"); calls.push(x); return { code: 0 }; };
   const run = hostRun(h.d);
   await until(() => h.lines.some((l) => l.serving));
   h.term();
@@ -1515,7 +1515,7 @@ test("startRestore (PAIRED): it runs before the inputs and before 'serving'; a s
   const h = harness({ id });
   const calls = [];
   h.d.startRestore = async (x) => { h.log.push("startRestore"); calls.push(x); return { code: 0 }; };
-  h.d.stopSave = async (x) => { calls.push(x); return { code: 0 }; };
+  h.d.stopSave = async ({ lock: _lock, ...x }) => { calls.push(x); return { code: 0 }; };
   const run = hostRun(h.d);
   await until(() => h.lines.some((l) => l.serving));
   assert.ok(h.log.indexOf("startRestore") < h.log.indexOf("inputs"), "restored before any input starts");
@@ -1546,13 +1546,30 @@ test("SIGTERM while the restore runs (or waits for the key): no serving, and the
   const calls = [];
   let started = false;
   h.d.startRestore = () => { started = true; return new Promise(() => {}); };
-  h.d.stopSave = async (x) => { calls.push(x); return { code: 0 }; };
+  h.d.stopSave = async ({ lock: _lock, ...x }) => { calls.push(x); return { code: 0 }; };
   const run = hostRun(h.d);
   await until(() => started);
   h.term();
   assert.equal((await run).code, 0);
   assert.ok(!h.lines.some((l) => l.serving));
   assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host, restored: false }]);
+});
+
+test("clearStop: the host clears the last stop's gate once it holds its lock, before anything else; the stop hands its lock to the save", async () => {
+  const { id } = await paired();
+  const h = harness({ id });
+  const order = [];
+  const take = h.d.takeOwnership;
+  h.d.takeOwnership = async (...a) => { const l = await take(...a); order.push("lock"); return l; };
+  h.d.clearStop = () => order.push("clear");
+  let got = null;
+  h.d.stopSave = async (x) => { got = x.lock; return { code: 0 }; };
+  const run = hostRun(h.d);
+  await until(() => order.includes("clear"));
+  h.term();
+  await run;
+  assert.deepEqual(order.slice(0, 2), ["lock", "clear"]);
+  assert.ok(got && typeof got.release === "function", "the save is handed the host's lock");
 });
 
 test("recordStop: every SIGTERM stop records the restored gate for a held retry, before its save, even when containment is unproven (exit 3)", async () => {
@@ -1617,7 +1634,7 @@ test("a stop before the restore was reached: restore off, the home is saved as w
     const h = harness({ id, contain: [true], supervisor: () => ({ recover: () => { recovering = true; return new Promise(() => {}); } }) });
     h.d.startRestore = () => { started = true; return { code: 0 }; };
     h.d.restoreOff = () => { asked++; return off; };
-    h.d.stopSave = async (x) => { calls.push(x); return { code: 0 }; };
+    h.d.stopSave = async ({ lock: _lock, ...x }) => { calls.push(x); return { code: 0 }; };
     const run = hostRun(h.d);
     await until(() => recovering);
     h.term();
@@ -1632,7 +1649,7 @@ test("a stop before the restore was reached: restore off, the home is saved as w
   const h = harness({ id });
   h.d.startRestore = () => { started = true; return new Promise(() => {}); };
   h.d.restoreOff = () => true;
-  h.d.stopSave = async (x) => { calls.push(x); return { code: 0 }; };
+  h.d.stopSave = async ({ lock: _lock, ...x }) => { calls.push(x); return { code: 0 }; };
   const run = hostRun(h.d);
   await until(() => started);
   h.term();

@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 import { LAST_STOP_FILE, clearLastStop, readLastStop, recordLastStop, userSaveOnly } from "../lib/fleet/host/user-mode.mjs";
+import { markKeyUnproven, sweepUid } from "../lib/fleet/host/user-save.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
 const NOW = Date.now();
@@ -36,13 +37,13 @@ function setup({ restored = true, key = true, gate = true } = {}) {
 }
 
 /** userSaveOnly with stand-ins for the lock, the turn groups, the identity and the engine. */
-async function run(env, { locked = false, settled = true, state = "PAIRED", answers = [SAVED], sweep, podUid, cfgSweep } = {}) {
+async function run(env, { locked = false, settled = true, state = "PAIRED", answers = [SAVED], sweep, podUid, cfgSweep, held = () => true, lockPid } = {}) {
   if (cfgSweep) put(join(env.s, "host.json"), JSON.stringify({ dev_repo_key: true, stop_sweep: true }));
   const lines = [], calls = [], events = [];
   const code = await userSaveOnly(env.s, {
     home: env.home, shm: env.shm, isTmpfs: () => true, out: (l) => lines.push(JSON.parse(l)),
-    takeOwnership: async () => { if (locked) throw Object.assign(new Error("held"), { code: "in_progress" }); events.push("lock"); return { release: async () => { events.push("release"); } }; },
-    procs: { settle: () => settled },
+    takeOwnership: async () => { if (locked) throw Object.assign(new Error("held"), { code: "in_progress" }); events.push("lock"); return { held, pid: lockPid, release: async () => { events.push("release"); } }; },
+    procs: { settle: () => (settled === "throw" ? (() => { throw new Error("EIO"); })() : settled) },
     // (as identity.mjs answers: PAIRED with a pin and its cert; PAIRING with a pin but no cert yet; others neither)
     classify: async () => (state === "PAIRED" ? { state, pin: { aud: DEV_AUD }, cert: { body: { host: HOST } } } : state === "PAIRING" ? { state, pin: { aud: DEV_AUD } } : { state }),
     run: async (req) => { calls.push(req); return answers[calls.length - 1] ?? answers.at(-1); },
@@ -158,9 +159,107 @@ test("user mode: a host's start clears the last gate, and its recordStop writes 
   const s = tmpDir("sb-save-only-deps-");
   recordLastStop(s, { restored: true }); // (an earlier run's)
   const d = await userDeps(s, { terminated: new Promise(() => {}), out: () => {}, listen: [] });
-  assert.equal(existsSync(join(s, LAST_STOP_FILE)), false, "a host's start clears the last stop's gate");
+  assert.equal(existsSync(join(s, LAST_STOP_FILE)), true, "not cleared before the host holds its lock");
+  d.clearStop();
+  assert.equal(existsSync(join(s, LAST_STOP_FILE)), false, "the host's clearStop (under its lock) removes it");
   d.recordStop({ restored: true });
   assert.equal(readLastStop(s), true);
   d.recordStop({ restored: false });
   assert.equal(readLastStop(s), false);
+});
+
+test("once the lock is held, the run's inputs are taken on every path: a refusal (containment, the gate, a throw) leaves no save.json or stop.json", async () => {
+  for (const [what, opts, mess] of [
+    ["containment unproven", { settled: false }, () => {}],
+    ["not restored", {}, (e) => recordLastStop(e.s, { restored: false })],
+    ["an early throw", { settled: "throw" }, () => {}],
+  ]) {
+    const env = setup();
+    mess(env);
+    const r = await run(env, opts);
+    assert.ok(r.code !== 0, what);
+    assert.equal(r.calls.length, 0, what);
+    assert.ok(!existsSync(join(env.shm, "save.json")), `${what}: the credential is taken`);
+    assert.ok(!existsSync(join(env.s, "stop.json")), `${what}: the stop file is taken`);
+    assert.deepEqual(r.events, ["lock", "release"], what);
+  }
+  // (a handoff directory that isn't private is never touched, even here)
+  const env = setup();
+  chmodSync(env.shm, 0o755);
+  await run(env, { settled: false });
+  assert.ok(existsSync(join(env.shm, "save.json")), "not ours to take from");
+});
+
+test("an early throw still ends with one end line: save_failed error, exit 4", async () => {
+  const env = setup();
+  const r = await run(env, { settled: "throw" });
+  assert.equal(r.code, 4);
+  assert.deepEqual(r.lines, [{ v: 1, save_failed: "error" }]);
+});
+
+test("the sweep spares the lock's helper; a lock lost anyway is exit 3, lock_lost, and no save (another run could hold it now)", async () => {
+  const env = setup();
+  let spared = null;
+  const r = await run(env, { cfgSweep: true, podUid: process.getuid(), lockPid: 4242, sweep: async ({ spare }) => { spared = spare; return { proven: true }; }, held: () => false });
+  assert.deepEqual(spared, [4242], "the helper's pid handed to the sweep");
+  assert.equal(r.code, 3);
+  assert.deepEqual(r.lines.at(-1), { v: 1, save_failed: "error", reason: "lock_lost" });
+  assert.equal(r.calls.length, 0);
+});
+
+test("sweepUid spares the given pids and their children (the lock's flock and its cat), and still kills the rest", async () => {
+  const me = process.getuid();
+  // (init 1 -> host 10 (self) -> flock 20 -> cat 21; a member's 30 and its child 31)
+  let procs = [
+    { pid: 1, ppid: 0, uid: 0 }, { pid: 10, ppid: 1, uid: me }, { pid: 20, ppid: 10, uid: me }, { pid: 21, ppid: 20, uid: me },
+    { pid: 30, ppid: 1, uid: me }, { pid: 31, ppid: 30, uid: me },
+  ];
+  const killed = [];
+  const r = await sweepUid({ uid: me, self: 10, spare: [20], list: () => procs, kill: (pid) => { killed.push(pid); procs = procs.filter((p) => p.pid !== pid); }, sleep: async () => {} });
+  assert.equal(r.proven, true);
+  assert.deepEqual(killed.sort(), [30, 31]);
+  // (without the spare, the helper goes too)
+  procs = [{ pid: 1, ppid: 0, uid: 0 }, { pid: 10, ppid: 1, uid: me }, { pid: 20, ppid: 10, uid: me }, { pid: 21, ppid: 20, uid: me }];
+  const k2 = [];
+  await sweepUid({ uid: me, self: 10, list: () => procs, kill: (pid) => { k2.push(pid); procs = procs.filter((p) => p.pid !== pid); }, sleep: async () => {} });
+  assert.deepEqual(k2.sort(), [20, 21]);
+});
+
+test("K3 in a save-only run: an unproven key whose repository won't open is repo_key_unproven, exit 4, and never an init", async () => {
+  const env = setup();
+  markKeyUnproven(env.s, new Uint8Array(Buffer.from(KEY_TEXT, "base64url")));
+  for (const code of ["open_failed", "repository_missing"]) {
+    const e = setup();
+    markKeyUnproven(e.s, new Uint8Array(Buffer.from(KEY_TEXT, "base64url")));
+    const r = await run(e, { answers: [{ ok: false, code }] });
+    assert.equal(r.code, 4, code);
+    assert.deepEqual(r.lines.at(-1), { v: 1, save_failed: "repo_key_unproven" }, code);
+    assert.deepEqual(r.calls.map((c) => c.op), ["backup"], `${code}: no init`);
+  }
+});
+
+test("the stop path too: a stop whose lock was lost during its sweep doesn't save (exit 3, lock_lost); the helper's pid is spared", async () => {
+  const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
+  const env = setup();
+  put(join(env.s, "host.json"), JSON.stringify({ dev_repo_key: true, stop_sweep: true }));
+  let spared = null, engine = 0;
+  const out = [];
+  const d = await userDeps(env.s, { terminated: new Promise(() => {}), out: (l) => out.push(JSON.parse(l)), listen: [], shm: env.shm, home: env.home, isTmpfs: () => true,
+    podUid: process.getuid(), sweep: async ({ spare }) => { spared = spare; return { proven: true }; }, backupBin: "/nonexistent" });
+  const r = await d.stopSave({ pin: { aud: DEV_AUD }, host: HOST, restored: true, lock: { pid: 777, held: () => false, release: async () => {} } });
+  assert.equal(r.code, 3);
+  assert.deepEqual(out.at(-1), { v: 1, save_failed: "error", reason: "lock_lost" });
+  assert.deepEqual(spared, [777]);
+  assert.equal(engine, 0);
+});
+
+test("the lock names its helper: lock.pid is the live flock holding it, for the sweep to spare", async () => {
+  const { lockFile } = await import("../lib/fleet/host/store.mjs");
+  const dir = tmpDir("sb-save-only-lock-");
+  const lock = await lockFile(join(dir, "l"));
+  try {
+    assert.ok(Number.isSafeInteger(lock.pid) && lock.pid > 1);
+    assert.equal(realFs.readFileSync(`/proc/${lock.pid}/comm`, "utf8").trim(), "flock");
+    assert.equal(lock.held(), true);
+  } finally { await lock.release(); }
 });

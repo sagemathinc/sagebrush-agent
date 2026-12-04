@@ -4,8 +4,10 @@
 #
 #   sudo scripts/pin-binutils.sh
 #
-# The eight .debs of binutils 2.42-4ubuntu2.10, each fetched from an ordered list of sources (the dated Ubuntu
-# snapshot of 2026-11-25, then the archive, the security pocket and Launchpad's file link) and kept only if its
+# The eight .debs of binutils 2.42-4ubuntu2.10, each fetched from an ordered list of sources (our own mirror of the
+# eight, a sagebrush-agent pre-release's assets, first: the archive and the security pocket have dropped this version
+# and the dated snapshot fails at times; then the Ubuntu snapshot of 2026-11-25, the archive, the security pocket and
+# Launchpad's file link) and kept only if its
 # sha256 is the one below, checked BEFORE anything reads it, then its Package, Version and Architecture, as
 # scripts/seccomp-policy-ci.sh does. The hash, not the source, makes a .deb the pin's. Then all eight are installed
 # together (dpkg -i; a downgrade is allowed, since the eight depend on each other at exactly this version) and held.
@@ -14,6 +16,7 @@ set -eu
 [ "$(id -u)" = 0 ] || { echo "pin-binutils: run as root (sudo)" >&2; exit 2; }
 VER=2.42-4ubuntu2.10
 SNAP=https://snapshot.ubuntu.com/ubuntu/20261125T000000Z
+MIRROR=https://github.com/sagemathinc/sagebrush-agent/releases/download/ci-binutils-2.42-4ubuntu2.10
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -30,9 +33,10 @@ verify() {
 # whole fetch has a deadline, FETCH_S, checked before each request, so slow failures can't use up the job.
 FETCH_S=${PIN_BINUTILS_FETCH_S:-1200}
 t0=$(date +%s)
-order="1 2 3 4"
+order="0 1 2 3 4"
 src() {
   case "$1" in
+    0) echo "$MIRROR/$file" ;;
     1) echo "$SNAP/$pool" ;; 2) echo "https://archive.ubuntu.com/ubuntu/$pool" ;; 3) echo "https://security.ubuntu.com/ubuntu/$pool" ;;
     4) echo "https://launchpad.net/ubuntu/+archive/primary/+files/$file" ;;
   esac

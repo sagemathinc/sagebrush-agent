@@ -19,7 +19,7 @@ const NOW = 1_800_000_000_000;
 const KEY_TEXT = Buffer.alloc(32, 5).toString("base64url");
 const ID = "a".repeat(64), TREE = "b".repeat(64);
 const snap = (id = ID) => ({ id, time: "t", tree: TREE, host: "sagebrush-host", paths: ["/h"], tags: [], summary: { files_new: 1, files_changed: 0, files_unmodified: 0, total_files_processed: 1, total_bytes_processed: 1234, data_added_packed: 99 } });
-const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/x/m/y/z", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
+const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/prj_0123456789abcdefghjk/m/mbr_mnpqrstvwxyz01234567/mch_89abcdefghjkmnpqrstv/", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
 
 /** A state dir, a home, a tmpfs stand-in, and the files a stop finds; `o`: { stop, cred, key, mode (the credential's) }. */
 function setup(o = {}) {
@@ -72,7 +72,7 @@ test("a stop with its file, a credential and a key: one backup of the home, said
   // (the engine ends 5 s before the stop's deadline; the call's own bound a little after that)
   assert.equal(req.deadline_ms, 600_000 - 5000);
   assert.ok(ms > req.deadline_ms && ms < 600_000);
-  assert.deepEqual(files.dest, { type: "s3", endpoint: CRED.endpoint, bucket: CRED.bucket, prefix: CRED.prefix, region: "auto", credential: { secret: "dest" } });
+  assert.deepEqual(files.dest, { type: "s3", endpoint: CRED.endpoint, bucket: CRED.bucket, prefix: CRED.prefix.slice(0, -1), region: "auto", credential: { secret: "dest" } });
   assert.deepEqual(files.secret, { access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st" });
   assert.equal(files.key, `${KEY_TEXT}\n`);
   // (progress every 5 s, from the engine's count)

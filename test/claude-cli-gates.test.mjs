@@ -282,7 +282,8 @@ test("no Claude Agent SDK (the pod flavor): no binary, and a turn fails at once 
   // (a binary that is there: the package's own file present)
   const pkgDir = tmpDir("sb-sdk-pkg-");
   writeFileSync(join(pkgDir, "package.json"), "{}");
-  writeFileSync(join(pkgDir, "claude"), "#!/bin/sh\n", { mode: 0o755 });
+  // (named as claudeBinary looks for it here: claude.exe on Windows)
+  writeFileSync(join(pkgDir, process.platform === "win32" ? "claude.exe" : "claude"), "#!/bin/sh\n", { mode: 0o755 });
   assert.throws(() => turnBinary({ resolve: () => join(pkgDir, "package.json"), run: () => ({ status: 0, stdout: "0.0.1 (Claude Code)" }) }), (e) => e.code === undefined && /not the pinned/.test(e.message));
   // (review: a package whose binary is missing, an install cut short, never shadows a cached copy)
   const bare = tmpDir("sb-sdk-pkg-");

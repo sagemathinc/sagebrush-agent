@@ -2,7 +2,8 @@
 # bundle (scripts/bundle-build.sh, stamped with the tag's version) is built from the tagged commit and attached to
 # that release as sagebrush-agent-bundle-linux-x64.tgz. A host installs from it (scripts/user-install.sh) by its sha256.
 # Two jobs, so nothing that can write the release runs code from the repository or the bundle:
-# - build (contents: read, no secrets, no id-token): builds twice from two directories and compares, checks the
+# - build (contents: read, no secrets, no id-token): refuses a tag whose commit isn't on main; builds twice from two
+#   directories and compares, checks the
 #   bundled agent runs with nothing but Node, and hands over the bundle as an artifact with its sha256 as an output;
 # - attach (contents: write only): no checkout; downloads that artifact, checks its sha256 against build's output, and
 #   uploads it to the release. It never replaces an asset already there.
@@ -28,6 +29,8 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.release.tag_name }}
+          # (the history, so the tag's commit can be checked against main)
+          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24.21.0
@@ -36,6 +39,8 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           case $TAG in v[0-9]*) ;; *) echo "not a version tag: $TAG" >&2; exit 1 ;; esac
+          # (built only from reviewed code: the tag's commit must be on main)
+          git merge-base --is-ancestor HEAD origin/main || { echo "the tag $TAG isn't on main" >&2; exit 1; }
           export VERSION=${TAG#v}
           for d in a b; do git worktree add --detach "$RUNNER_TEMP/$d" HEAD; done
           (cd "$RUNNER_TEMP/a" && scripts/bundle-build.sh "$RUNNER_TEMP/bundle-a.tgz")

@@ -19,8 +19,8 @@ import { startRestore } from "../lib/fleet/host/user-restore.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
 const NOW = 1_800_000_000_000;
-// (the chain binding's repo_id: 22 base64url characters, as the put handler hands it over)
-const REPO = "Rp0-repo_id_22chars_xy", OTHER = "Ot0-other_id_22chars_z", SNAP = "a".repeat(64);
+// (the chain binding's repo_id: 64 lowercase hex digits, the chain's own form)
+const REPO = "0123456789abcdef".repeat(4), OTHER = "fedcba9876543210".repeat(4), SNAP = "a".repeat(64);
 const KEY = new Uint8Array(32).fill(7), KEY_B = new Uint8Array(32).fill(9);
 const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/x/m/y/z", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
 const IDS = { [REPO]: await repoEngineId(REPO), [OTHER]: await repoEngineId(OTHER) };
@@ -51,7 +51,7 @@ function checker(env, answer = OPENED(), o = {}) {
   return { check, calls, lines };
 }
 
-test("the put handler's shapes: a 32-byte key and a 22-character repo_id; the repository opened with base64url(key) (G2), restore.json left for the restore", async () => {
+test("the put handler's shapes: a 32-byte key and a 64-hex repo_id; the repository opened with base64url(key) (G2), restore.json left for the restore", async () => {
   const env = setup();
   const { check, calls } = checker(env);
   assert.equal(await check(KEY, { repo_id: REPO }), "ok");
@@ -70,7 +70,7 @@ test("the spec's vectors (one module, repo-ids.mjs): the password and the engine
   for (const p of v.password) assert.equal(repoPassword(Uint8Array.from(Buffer.from(p.key_hex, "hex"))), p.password);
   for (const r of v.repo_id) assert.equal(await repoEngineId(r.repo_id), r.engine_id);
   for (const n of [0, 31, 33]) assert.throws(() => repoPassword(new Uint8Array(n)), (e) => e.code === "bad_form");
-  await assert.rejects(repoEngineId("a".repeat(64)), (e) => e.code === "bad_form");
+  for (const bad of ["AAECAwQFBgcICQoLDA0ODw", "A".repeat(64), "a".repeat(63), "a".repeat(65), ` ${"a".repeat(63)}`]) await assert.rejects(repoEngineId(bad), (e) => e.code === "bad_form", bad);
 });
 
 test("distinct binary keys are distinct passwords, invalid UTF-8 included; a key view into a larger buffer is its own bytes", async () => {
@@ -163,7 +163,7 @@ test("bad inputs are invalid, never a pass: an empty or missing key, a repo_id t
   for (const [key, args, what] of [
     ["k".repeat(32), { repo_id: REPO }, "a text key"], [new Uint8Array(0), { repo_id: REPO }, "empty"], [new Uint8Array(31), { repo_id: REPO }, "31 bytes"], [new Uint8Array(33), { repo_id: REPO }, "33 bytes"],
     [null, { repo_id: REPO }, "no key"], [Array(32).fill(1), { repo_id: REPO }, "an array key"],
-    [KEY, { repo_id: [REPO] }, "a one-element array"], [KEY, { repo_id: "x" }, "too short"], [KEY, { repo_id: "a".repeat(64) }, "64 hex"], [KEY, {}, "none"], [KEY, undefined, "no args"],
+    [KEY, { repo_id: [REPO] }, "a one-element array"], [KEY, { repo_id: "x" }, "too short"], [KEY, { repo_id: "Rp0-repo_id_22chars_xy" }, "22 base64url (the withdrawn form)"], [KEY, { repo_id: REPO.toUpperCase() }, "uppercase"], [KEY, { repo_id: REPO.slice(0, 63) }, "63 digits"], [KEY, {}, "none"], [KEY, undefined, "no args"],
   ]) {
     const env = setup({ file: null });
     await assert.rejects(checker(env).check(key, args), (e) => e.code === "invalid", what);

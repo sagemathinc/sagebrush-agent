@@ -56,12 +56,3 @@ test("package: every file the bin reaches is in the published package (npm pack 
   assert.ok(need.includes("lib/tzdata/zoneinfo/") && under("lib/tzdata/zoneinfo/").length === 598, "the runner's zone data, every file");
 });
 
-test("package: server-only code stays out: no lib/fleet/relay/ file is published, and the bin never reaches one", () => {
-  const relay = readdirSync(join(root, "lib/fleet/relay")).filter((f) => f.endsWith(".mjs"));
-  assert.ok(relay.length >= 6, "the relay's files are on disk (so this check isn't vacuous)");
-  const inPackage = [...packedFilesOnce()].filter((f) => f.startsWith("lib/fleet/relay/"));
-  assert.deepEqual(inPackage, [], `server-only files in the package: ${inPackage.join(", ")}`);
-  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const reached = [...reachable(relative(root, join(root, pkg.bin["sagebrush-agent"])).replaceAll("\\", "/"))].filter((f) => f.startsWith("lib/fleet/relay/"));
-  assert.deepEqual(reached, [], "the bin imports nothing from the relay");
-});

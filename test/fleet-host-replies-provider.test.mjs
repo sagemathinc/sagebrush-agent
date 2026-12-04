@@ -361,3 +361,48 @@ test("a file put in place of another under the same inode number (as Linux may g
   st.close("cancel");
   void f;
 });
+
+test("automated final round at c9e438b: a recreated log (same inode) resets and replays its first record; a long unfinished line truncated back to the cursor doesn't hide what follows; a tail inside a long line counts the whole line", async () => {
+  const sameIno = { ...fs, statSync: (p) => { const st = fs.statSync(p); return { size: st.size, ino: 7 }; } };
+  // (1) 15 bytes, then two 16-byte records in a new file under the same inode
+  const h = setup({ fsx: sameIno });
+  const f = h.file();
+  fs.writeFileSync(f, '{"n":"abcdef"}\n'); // one 15-byte record
+  const st = fakeStream();
+  h.p({}).run(st, { agent: A });
+  await h.tick();
+  fs.writeFileSync(f, '{"n":"0123456"}\n{"n":"6543210"}\n');
+  await h.tick();
+  assert.deepEqual(st.sent.slice(-3).map((m) => m.t === "rec" ? `${m.rec.n}@${m.next}` : m.t), ["reset", "0123456@16", "6543210@32"]);
+  st.close("cancel");
+  // (2) a record, then an unfinished line past LINE_MAX; truncated back to the cursor; then a record
+  const h2 = setup();
+  const f2 = h2.file();
+  fs.writeFileSync(f2, '{"n":1}\n' + "x".repeat(70_001));
+  const st2 = fakeStream();
+  h2.p({}).run(st2, { agent: A });
+  await h2.tick();
+  fs.truncateSync(f2, 8);
+  fs.appendFileSync(f2, '{"n":2}\n');
+  await h2.tick();
+  await h2.tick();
+  assert.deepEqual(st2.sent.filter((m) => m.t === "rec").map((m) => `${m.rec.n}@${m.next}`), ["1@8", "2@16"]);
+  st2.close("cancel");
+  // (3) the tail opens inside a long line; completed, it's skipped with its whole length, counted from its real start
+  const h3 = setup();
+  const f3 = h3.file();
+  const head = '{"n":0}\n';
+  const longLen = 300_000; // (written short by 1000, still longer than the window: the tail opens inside it)
+  // (the line written short of its end, longer than the window: the tail opens inside it)
+  fs.writeFileSync(f3, head + "y".repeat(longLen - 1000));
+  const st3 = fakeStream();
+  h3.p({}).run(st3, { agent: A });
+  await h3.tick();
+  const have = fs.statSync(f3).size - head.length;
+  fs.appendFileSync(f3, "y".repeat(longLen - have) + "\n");
+  await h3.tick();
+  await h3.tick();
+  const sk = st3.sent.find((m) => m.t === "skipped");
+  assert.deepEqual(sk, { t: "skipped", next: head.length + longLen + 1, bytes: longLen });
+  st3.close("cancel");
+});

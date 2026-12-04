@@ -1,4 +1,4 @@
-// The repository-key put's repository check (lib/fleet/host/repo-check.mjs, ruling B with sec2's K1-K4): restore.json
+// The repository-key put's repository check (lib/fleet/host/repo-check.mjs, ruling B with the security review's K1-K4): restore.json
 // peeked (never deleted) and the repository opened with the put's key; no restore.json, "ok" and the key recorded as
 // unproven; the engine's answers mapped (K4: repository_missing is "empty" only when control recorded no save); open
 // failures bounded (K2); and a save with an unproven key that won't open says repo_key_unproven (K3).

@@ -37,7 +37,7 @@ async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = KE
   const r = await startRestore({
     s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), isTmpfs: () => true,
     binding: typeof binding === "function" ? binding : async () => binding,
-    repoKey: () => held, whenKey: whenKey ?? (async () => { held = KEYB; }),
+    repoKey: () => (held instanceof Uint8Array ? new Uint8Array(held) : held), whenKey: whenKey ?? (async () => { held = KEYB; }),
     say: (x) => lines.push(x), now: nowFn ?? (() => NOW), sleep: async () => {}, staleMs, signal, ...(fsx ? { fsx } : {}),
     every: (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; }, clearEvery: () => {},
     run: async (req, { ctx, signal: sg }) => {

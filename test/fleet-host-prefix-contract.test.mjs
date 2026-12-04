@@ -39,7 +39,9 @@ test("P1: every character of the ids' alphabet is taken in each id, and every ch
     const id = c.repeat(20);
     for (const p of [at(id, ID("a"), ID("a")), at(ID("a"), id, ID("a")), at(ID("a"), ID("a"), id)]) assert.equal(enginePrefix(p), p.slice(0, -1), p);
   }
-  for (const c of ["i", "l", "o", "u", "A", "Z", "_", "-", ".", " "]) {
+  // (the excluded letters, and each range's neighbours in ASCII ("/" ":" before and after 0-9, "`" "{" around a-z), so a
+  //  range widened by one is caught too)
+  for (const c of ["i", "l", "o", "u", "A", "Z", "_", "-", ".", " ", "/", ":", "`", "{", "@", "["]) {
     const id = `${"a".repeat(19)}${c}`;
     for (const p of [at(id, ID("a"), ID("a")), at(ID("a"), id, ID("a")), at(ID("a"), ID("a"), id)]) assert.equal(enginePrefix(p), null, p);
   }
@@ -122,7 +124,8 @@ test("the contract with the real engine (SB_TEST_BACKUP_BIN): control's prefix, 
       if (edit) edit(staged.ctx);
       // (an endpoint nothing answers: the engine reads its config before any network, so only a config it refused says
       //  config_invalid; one it took fails later, reaching the store)
-      return await runBackupOp({ op: "snapshots" }, { ...staged.ctx, bin: process.env.SB_TEST_BACKUP_BIN }, { ms: 60_000 });
+      // (bounded well past the engine's own retries on a store that doesn't answer: five jittered waits, about a minute)
+      return await runBackupOp({ op: "snapshots" }, { ...staged.ctx, bin: process.env.SB_TEST_BACKUP_BIN }, { ms: 180_000 });
     } finally { unstageEngine(staged.dir, { shm: d.shm, tag: "contract", warn: () => {} }); }
   };
   // (past its config: the engine reached for the store, which nothing answers. A setup that broke (a refused config, a

@@ -1507,3 +1507,19 @@ test("stopSave: never after an unproven drain or containment (exit 3, member pro
   assert.equal((await run2).code, 3);
   assert.equal(called, 0);
 });
+
+test("stopSave: SIGTERM during startup (before the inputs): containment proven first; unproven, exit 3 and no save", async () => {
+  const { id } = await paired();
+  for (const [proven, code, saves] of [[false, 3, 0], [true, 0, 1]]) {
+    let calls = 0, recovering = false;
+    const h = harness({ id, contain: [proven], supervisor: () => ({ recover: () => { recovering = true; return new Promise(() => {}); } }) });
+    h.d.stopSave = async () => { calls++; return { code: 0 }; };
+    const run = hostRun(h.d);
+    await until(() => recovering);
+    h.term();
+    assert.equal((await run).code, code, `proven ${proven}`);
+    assert.equal(calls, saves, `proven ${proven}: ${saves} save(s)`);
+    assert.equal(h.lines.some((l) => l.containment === "unproven"), !proven);
+    assert.ok(h.log.includes("stopAll"), "the containment was attempted at the stop");
+  }
+});

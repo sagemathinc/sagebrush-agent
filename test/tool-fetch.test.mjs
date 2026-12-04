@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { cachedClaude, CLAUDE_PINNED, claudeBinary, claudeCacheDir, ensureClaude } from "../lib/claude-cli.mjs";
 import { FETCH } from "../lib/codex-fetch.mjs";
-import { ensurePinned, ownPrivateGroup, privateCache, toolCacheRoot, ToolFetchError } from "../lib/tool-fetch.mjs";
+import { ensurePinned, lookupDirs, ownPrivateGroup, privateCache, toolCacheRoot, ToolFetchError } from "../lib/tool-fetch.mjs";
 import { PLATFORMS } from "../scripts/claude-pin.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
@@ -259,4 +259,29 @@ test("automated review at 6cfb5c4: a cache base that is a link to a private fold
   assert.throws(() => privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude" }), (e) => e.code === "claude_cache" && e.message.includes(open));
   chmodSync(open, 0o1777); // (sticky: fine, through the link too)
   privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude" });
+});
+
+test("automated review at 82cc1a4: a link on the way through a folder others can write (on neither the written nor the real path's ancestors) is refused; on Windows the base's access list is read too", { skip: !linux }, async () => {
+  const { mkdirSync, symlinkSync } = await import("node:fs");
+  const safe = tmpDir("sb-tool-hop-safe-");
+  chmodSync(safe, 0o700);
+  mkdirSync(join(safe, "real"), { mode: 0o700 });
+  const open = tmpDir("sb-tool-hop-open-");
+  chmodSync(open, 0o777); // (world-writable, not sticky: anyone could replace the link in it)
+  symlinkSync(join(safe, "real"), join(open, "hop"));
+  symlinkSync(join(open, "hop"), join(safe, "cache"));
+  const env = { XDG_CACHE_HOME: join(safe, "cache") };
+  assert.throws(() => privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude" }), (e) => e.code === "claude_cache" && e.message.includes(open));
+  chmodSync(open, 0o1777); // (sticky: fine)
+  privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude" });
+  // (lookupDirs: every folder passed through, the link's own folder and its target's included; a loop is refused)
+  const dirs = lookupDirs(join(safe, "cache"));
+  for (const d of [safe, open, join(safe, "real")]) assert.ok(dirs.includes(d), d);
+  symlinkSync(join(safe, "loop2"), join(safe, "loop1"));
+  symlinkSync(join(safe, "loop1"), join(safe, "loop2"));
+  assert.throws(() => lookupDirs(join(safe, "loop1")), (e) => e.code === "ELOOP");
+  // (Windows: the base, then the cache's two folders, in one access-list read)
+  const seen = [];
+  privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude", platform: "win32", acl: (d) => { seen.push(d); return null; } });
+  assert.deepEqual(seen, [[join(safe, "cache"), join(safe, "cache", "sagebrush-agent"), join(safe, "cache", "sagebrush-agent", "claude")]]);
 });

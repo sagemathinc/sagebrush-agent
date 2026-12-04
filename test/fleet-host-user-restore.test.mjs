@@ -160,3 +160,11 @@ test("a restore that fails: no_space and others as their words; nothing moved in
   assert.deepEqual(lines.at(-1), { restore_failed: "no_space" });
   assert.deepEqual(readdirSync(env.home).filter((n) => n !== STAGE_DIR), []);
 });
+
+test("a snapshot holding an entry named like the staging directory: never moved over the staging directory itself", async () => {
+  const env = setup();
+  const { r } = await restore(env, { answers: { restore: writes({ [`${STAGE_DIR}/x`]: "odd", "notes.txt": "hi" }) } });
+  assert.equal(r.code, 0);
+  assert.equal(readFileSync(join(env.home, "notes.txt"), "utf8"), "hi");
+  assert.ok(!existsSync(join(env.home, STAGE_DIR)), "the staging directory is gone, and nothing was moved onto it");
+});

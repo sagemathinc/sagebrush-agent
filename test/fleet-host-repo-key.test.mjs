@@ -17,7 +17,8 @@ import { decideOpen, MATRIX, OWNER_TYPES } from "../lib/fleet/host/dispatch.mjs"
 
 const id = () => idOfBytes(random(16));
 const AUD = "https://sagebrush.space";
-const FLEET = id(), HOST = id(), PROJECT = id(), MACHINE = id(), OTHER = id();
+// (the project and machine as the chain names them: opaque control-plane ids, chain.mjs REPO_ID_PART, not fleet ids)
+const FLEET = id(), HOST = id(), PROJECT = "proj_7", MACHINE = "machine-a", OTHER = id();
 const REPO = Buffer.from(random(32)).toString("hex"); // (the chain's repo_id: 64 lowercase hex, repo-ids.mjs REPO_ID)
 const self = { host: HOST, aud: AUD, fleet: FLEET };
 const own = { project: PROJECT, machine: MACHINE };
@@ -69,7 +70,7 @@ function provider(w, o = {}) {
     self, encKey: w.encKey, chain: () => w.state, placement: () => own, store,
     binding: o.binding ?? bindingReader({ freshness: fresh, chain: () => w.state, placement: () => own }),
     checkRepo: o.checkRepo ?? (async (k) => { checked.push(k); return "ok"; }),
-    now: o.now, log: o.log ?? (() => {}),
+    now: o.now, log: o.log ?? (() => {}), ...(o.open ? { open: o.open } : {}),
   });
   const session = { signer: { device: o.device ?? w.devId } };
   return { store, checked, put: async (msg) => { const s = stream(msg); await p(session).run(s); return s.sent[0]; } };
@@ -241,6 +242,48 @@ test("put (SEC N3): an unexpected throw logs its code only, never its message (a
   assert.equal((await p.put(await makePut(w))).why, "busy");
   assert.ok(logs.some((x) => x.repo_key === "error" && x.code === "EIO"));
   assert.ok(!JSON.stringify(logs).includes(secret), "no log line carries the message");
+});
+
+test("key store (Codex 7): a Buffer key is held in its own memory; zeroing any handed-out copy never zeroes it", async () => {
+  const s = keyStore();
+  const k = Buffer.from(random(32)), want = Uint8Array.from(k);
+  const early = s.whenRepoKey();
+  s.put(k, { repo_id: REPO, key_fp: "A".repeat(43) });
+  for (const c of [s.repoKey(), await early, await s.whenRepoKey()]) c.fill(0);
+  assert.deepEqual(Uint8Array.from(s.repoKey()), want);
+});
+
+test("put (Codex 7): an opened key that is a Buffer survives the lent copy's zeroing: the stored key is the opened bytes", async () => {
+  const w = await world();
+  const p = provider(w, { open: async (...a) => Buffer.from(await hpkeOpen(...a)) });
+  assert.equal((await p.put(await makePut(w))).ok, true);
+  assert.deepEqual(Uint8Array.from(p.store.repoKey()), Uint8Array.from(w.key));
+});
+
+test("put (Codex 4): the chain's opaque project and machine ids (not fleet ids) are accepted in the put and the placement", async () => {
+  const w = await world();
+  assert.equal((await provider(w).put(await makePut(w))).ok, true);
+  assert.deepEqual(ownPlacement({ placement: () => null, config: { project: "proj_7", machine: "machine-a" }, dev: true }), { project: "proj_7", machine: "machine-a" });
+  assert.equal(ownPlacement({ placement: () => null, config: { project: "proj/7", machine: "machine-a" }, dev: true }), null);
+});
+
+test("put (Codex 5): a signer removed by the time either binding refresh reads the head puts nothing (no ok, no repeat ack)", async () => {
+  for (const at of [1, 2]) {
+    const w = await world();
+    let n = 0;
+    const read = bindingReader({ freshness: fresh, chain: () => w.state, placement: () => own });
+    const binding = async () => { if (++n === at) w.state.devices.get(w.devId).removed = 9; return read(); };
+    const p = provider(w, { binding });
+    assert.equal((await p.put(await makePut(w))).why, "stale-chain", `removed at refresh ${at}`);
+    assert.equal(p.store.repoKey(), null);
+  }
+  // (and a repeat of an already held key is not acknowledged when the first refresh finds the signer gone)
+  const w = await world();
+  const store = keyStore();
+  assert.equal((await provider(w, { store }).put(await makePut(w))).ok, true);
+  const read = bindingReader({ freshness: fresh, chain: () => w.state, placement: () => own });
+  const removing = async () => { w.state.devices.get(w.devId).removed = 9; return read(); };
+  assert.equal((await provider(w, { store, binding: removing }).put(await makePut(w))).why, "stale-chain");
 });
 
 test("put: the closed shape (bad-form); the signature (bad-sig) over its own label and over sealed; a removed device (stale-chain)", async () => {

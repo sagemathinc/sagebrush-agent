@@ -380,3 +380,18 @@ test("review 11: on a DEV host with dev_binding, a key put is still checked agai
   assert.deepEqual(out.at(-1), { v: 1, restore_failed: "error" });
   assert.deepEqual(asked, [HELD]);
 });
+
+test("heldRepoNamed (final round 1): a binding naming another repository than the key was put for is another key, so no save goes to the old one", async () => {
+  const { heldRepoNamed } = await import("../lib/fleet/host/user-mode.mjs");
+  const B = { binding: { repo_id: REPO, key_fp: "x", seq: 3 } };
+  const wrap = (answer, held) => heldRepoNamed(async () => answer, () => held);
+  assert.deepEqual(await wrap(B, { repo_id: REPO, key_fp: "x" })(HELD), B);
+  assert.equal(await wrap(B, { repo_id: "f".repeat(64), key_fp: "x" })(HELD), "other", "rotated to another repository, same key");
+  assert.equal(await wrap(B, null)(HELD), "other", "no key held: nothing names it");
+  for (const a of ["stale", "never", "ended", "other"]) assert.equal(await wrap(a, { repo_id: REPO })(HELD), a);
+  // (and at the stop: another key is no_key, with no engine call)
+  const { r, lines, calls } = await save(setup({ stop: STOP, cred: CRED }), { keyNamed: () => wrap(B, { repo_id: "f".repeat(64), key_fp: "x" })(HELD) });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { save_failed: "no_key" });
+  assert.equal(calls.length, 0);
+});

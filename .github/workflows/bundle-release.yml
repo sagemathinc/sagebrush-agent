@@ -1,0 +1,89 @@
+# The agent bundle on a release (the boot-install plan's A2): when a release is published (a pre-release included), the
+# bundle (scripts/bundle-build.sh, stamped with the tag's version) is built from the tagged commit and attached to
+# that release as sagebrush-agent-bundle-linux-x64.tgz. A host installs from it (scripts/user-install.sh) by its sha256.
+# Two jobs, so nothing that can write the release runs code from the repository or the bundle:
+# - build (contents: read, no secrets, no id-token): builds twice from two directories and compares, checks the
+#   bundled agent runs with nothing but Node, and hands over the bundle as an artifact with its sha256 as an output;
+# - attach (contents: write only): no checkout; downloads that artifact, checks its sha256 against build's output, and
+#   uploads it to the release. It never replaces an asset already there.
+name: bundle-release
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  build:
+    if: github.repository == 'sagemathinc/sagebrush-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.bundle.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.21.0
+      - id: bundle
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          case $TAG in v[0-9]*) ;; *) echo "not a version tag: $TAG" >&2; exit 1 ;; esac
+          export VERSION=${TAG#v}
+          for d in a b; do git worktree add --detach "$RUNNER_TEMP/$d" HEAD; done
+          (cd "$RUNNER_TEMP/a" && scripts/bundle-build.sh "$RUNNER_TEMP/bundle-a.tgz")
+          (cd "$RUNNER_TEMP/b" && scripts/bundle-build.sh "$RUNNER_TEMP/bundle-b.tgz")
+          cmp "$RUNNER_TEMP/bundle-a.tgz" "$RUNNER_TEMP/bundle-b.tgz"
+          mkdir "$RUNNER_TEMP/out" && mv "$RUNNER_TEMP/bundle-a.tgz" "$RUNNER_TEMP/out/sagebrush-agent-bundle-linux-x64.tgz"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/out/sagebrush-agent-bundle-linux-x64.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # (it runs with nothing but Node, and carries the tag's version and the installer)
+      - env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir "$RUNNER_TEMP/x" && tar -xzf "$RUNNER_TEMP/out/sagebrush-agent-bundle-linux-x64.tgz" -C "$RUNNER_TEMP/x"
+          cd "$RUNNER_TEMP/x/package"
+          node=$(command -v node)
+          env -i HOME="$RUNNER_TEMP/x" PATH=/usr/bin:/bin "$node" --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            if (`v${pkg.version}` !== process.argv[1]) throw new Error(`version ${pkg.version}, tag ${process.argv[1]}`);
+            for (const d of Object.keys(pkg.dependencies ?? {})) await import(d);
+            await import("./lib/fleet/host/user-mode.mjs");' "$TAG"
+          env -i HOME="$RUNNER_TEMP/x" PATH=/usr/bin:/bin "$node" bin/sagebrush-agent.mjs host --help >/dev/null
+          test -f scripts/user-install.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sagebrush-agent-bundle-linux-x64
+          path: ${{ runner.temp }}/out/sagebrush-agent-bundle-linux-x64.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  attach:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sagebrush-agent-bundle-linux-x64
+          path: ${{ runner.temp }}/in
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          WANT: ${{ needs.build.outputs.sha256 }}
+        run: |
+          f="$RUNNER_TEMP/in/sagebrush-agent-bundle-linux-x64.tgz"
+          case $WANT in *[!0-9a-f]*|'') echo "no sha256 from build" >&2; exit 1 ;; esac
+          got=$(sha256sum "$f" | cut -d' ' -f1)
+          [ "$got" = "$WANT" ] || { echo "artifact sha256 $got, build said $WANT" >&2; exit 1; }
+          gh release upload "$TAG" "$f" -R "$GITHUB_REPOSITORY"
+          echo "attached sagebrush-agent-bundle-linux-x64.tgz sha256=$got to $TAG"

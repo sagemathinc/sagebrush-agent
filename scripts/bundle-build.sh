@@ -3,7 +3,9 @@
 # 2026): this checkout's package (npm pack) with its production dependencies installed from the shrinkwrap, packed so
 # that the same commit gives the same bytes. A host is installed from it by scripts/user-install.sh, with no npm and no
 # registry at install time.
-#   scripts/bundle-build.sh OUT.tgz      (from a clean checkout; node and npm on PATH)
+#   [VERSION=X] scripts/bundle-build.sh OUT.tgz      (from a clean checkout; node and npm on PATH)
+# - VERSION: the release's version (a tag's, without its v), stamped into the packed copy's package.json and
+#   npm-shrinkwrap.json, never into the checkout: a pre-release's version isn't committed.
 # - npm runs with an empty environment (HOME a fresh directory, no user or global npmrc), the public registry named
 #   explicitly, --ignore-scripts and --omit=dev: nothing the build machine's settings choose, and no package's
 #   install scripts. A dependency that needs one (a preinstall, install or postinstall script, or a binding.gyp that
@@ -26,6 +28,10 @@ run_npm() { env -i HOME="$work/home" PATH="$(dirname "$node"):/usr/bin:/bin" npm
   "$npm" --registry=https://registry.npmjs.org/ --ignore-scripts --no-audit --no-fund --no-update-notifier "$@"; }
 run_npm pack --pack-destination "$work/pack" >/dev/null 2>&1
 tar -xzf "$work/pack"/*.tgz -C "$work"
+if [ -n "${VERSION:-}" ]; then
+  printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { echo "bundle-build: VERSION is not a version: $VERSION" >&2; exit 1; }
+  (cd "$work/package" && run_npm version "$VERSION" --no-git-tag-version --allow-same-version >/dev/null)
+fi
 (cd "$work/package" && run_npm ci --omit=dev >/dev/null)
 # (a dependency whose install scripts the bundle skipped: refused, never shipped half-installed)
 bad=$("$node" "$root/scripts/bundle-install-scripts.mjs" "$work/package/node_modules")

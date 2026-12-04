@@ -65,13 +65,16 @@ const writes = (files) => (req, _ctx, ticks) => {
 };
 
 test("never bound (at a fresh head): restored:null, no engine call, but only once the key is held (#258: a host that serves can always make its first save)", async () => {
-  const env = setup();
+  const env = setup({ snapshot: null });
   const { r, lines, calls } = await restore(env, { binding: "never" });
   assert.equal(r.code, 0);
   assert.deepEqual(lines, [{ restored: null }]);
   assert.equal(calls.length, 0);
+  assert.ok(!existsSync(join(env.shm, "restore.json")), "read and deleted");
+  // (no restore.json at all: a new machine, still restored:null)
+  assert.deepEqual((await restore(setup({ file: null }), { binding: "never" })).lines, [{ restored: null }]);
   // (no key yet: waiting_for_key first, then restored:null once it arrives; never serving without one)
-  const waited = await restore(setup(), { binding: "never", key: null });
+  const waited = await restore(setup({ snapshot: null }), { binding: "never", key: null });
   assert.deepEqual(waited.lines, [{ restoring: "waiting_for_key" }, { restored: null }]);
   let started = false;
   const p = restore(setup(), { binding: "never", key: null, whenKey: () => new Promise(() => {}) }).then(() => { started = true; });
@@ -88,7 +91,7 @@ test("ended is repo_ended; stale past its bound is stale_chain; a stale answer t
   assert.deepEqual(stale.lines, [{ restore_failed: "stale_chain" }]);
   assert.equal(stale.calls.length, 0, "never acted on");
   let n = 0;
-  const later = await restore(setup(), { binding: async () => (n++ < 2 ? "stale" : "never") });
+  const later = await restore(setup({ snapshot: null }), { binding: async () => (n++ < 2 ? "stale" : "never") });
   assert.deepEqual(later.lines, [{ restored: null }]);
 });
 
@@ -262,7 +265,7 @@ test("a full home filesystem is no_space; the byte count is what was restored, n
 test("user mode reads start_restore when the start reaches the restore (after the lock): a setting written late is the one acted on; off, nothing is said", async () => {
   const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
   const { DEV_AUD } = await import("../lib/fleet/host/listener.mjs");
-  const env = setup();
+  const env = setup({ snapshot: null });
   const out = [];
   const d = await userDeps(env.s, { terminated: new Promise(() => {}), out: (l) => out.push(JSON.parse(l)), listen: [], shm: env.shm, home: env.home, isTmpfs: () => true });
   const hostJson = (o) => { writeFileSync(join(env.s, "host.json"), JSON.stringify(o)); chmodSync(join(env.s, "host.json"), 0o600); };
@@ -497,4 +500,14 @@ test("user mode's restoreOff: host.json's start_restore off (or absent) is true,
   realFs.rmSync(join(env.s, "host.json"));
   mkdirSync(join(env.s, "host.json"));
   assert.equal(d.restoreOff(), null);
+});
+
+test("never bound, but control recorded a snapshot: repo_mismatch, never an empty home served over it; a bad file is error", async () => {
+  const env = setup(); // (restore.json names SNAP)
+  const { r, lines, calls } = await restore(env, { binding: "never" });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines, [{ restore_failed: "repo_mismatch" }]);
+  assert.equal(calls.length, 0);
+  const bad = await restore(setup({ file: "{not json" }), { binding: "never" });
+  assert.deepEqual(bad.lines, [{ restore_failed: "error" }]);
 });

@@ -3,7 +3,10 @@
 # 2026): this checkout's package (npm pack) with its production dependencies installed from the shrinkwrap, packed so
 # that the same commit gives the same bytes. A host is installed from it by scripts/user-install.sh, with no npm and no
 # registry at install time.
-#   [VERSION=X] scripts/bundle.sh OUT.tgz      (from a clean checkout; node and npm on PATH)
+#   [VERSION=X] [FLAVOR=full|pod] scripts/bundle.sh OUT.tgz      (from a clean checkout; node and npm on PATH)
+# - FLAVOR: full (the default), the agent for a person's own computer; or pod, the agent for a GPU pod, without the
+#   Claude Agent SDK and its platform binaries (scripts/bundle-prune.mjs: about 390 of the full bundle's 426 MB), so
+#   the pod's install at boot is quick. A pod's host runs no Claude turns itself.
 # - VERSION: the release's version (a tag's, without its v), stamped into the packed copy's package.json and
 #   npm-shrinkwrap.json, never into the checkout: a pre-release's version isn't committed.
 # - Built from the commit's own files (git archive HEAD): nothing untracked or modified can reach the package.
@@ -18,6 +21,8 @@ set -eu
 # (no ambient archiver options: TAR_OPTIONS could drop a member, GZIP change the bytes)
 unset TAR_OPTIONS GZIP XZ_OPT XZ_DEFAULTS
 out=${1:?usage: scripts/bundle.sh OUT.tgz}
+flavor=${FLAVOR:-full}
+case $flavor in full|pod) ;; *) echo "bundle: FLAVOR is full or pod, not $flavor" >&2; exit 1 ;; esac
 # (VERSION, checked first: SemVer exactly as written, no leading zeros, no build metadata; npm would otherwise normalize
 #  it, and the release's check of the stamped version against its tag would only catch that after the build)
 id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
@@ -45,7 +50,9 @@ tar -xzf "$work/pack"/*.tgz -C "$work"
 if [ -n "${VERSION:-}" ]; then
   (cd "$work/package" && run_npm version "$VERSION" --no-git-tag-version --allow-same-version >/dev/null)
 fi
+[ "$flavor" != pod ] || "$node" "$work/src/scripts/bundle-prune.mjs" "$work/package" @anthropic-ai/claude-agent-sdk >/dev/null
 (cd "$work/package" && run_npm ci --omit=dev >/dev/null)
+if [ "$flavor" = pod ] && [ -e "$work/package/node_modules/@anthropic-ai" ]; then echo "bundle: the pod flavor still holds @anthropic-ai" >&2; exit 1; fi
 # (a dependency whose install scripts the bundle skipped: refused, never shipped half-installed)
 bad=$("$node" "$work/src/scripts/bundle-install-scripts.mjs" "$work/package/node_modules")
 [ "$bad" = none ] || { echo "bundle: dependencies with install scripts the bundle would skip: ${bad:-(the check printed nothing)}" >&2; exit 1; }
@@ -54,4 +61,4 @@ tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --mode='u+
   -C "$work" -cf "$work/bundle.tar" package || { echo "bundle: tar failed" >&2; exit 1; }
 gzip -9n < "$work/bundle.tar" > "$out"
 count=$(tar -tzf "$out" | wc -l)
-echo "bundle: $(basename "$out") files=$count sha256=$(sha256sum "$out" | cut -d' ' -f1)"
+echo "bundle: $(basename "$out") flavor=$flavor files=$count sha256=$(sha256sum "$out" | cut -d' ' -f1)"

@@ -51,10 +51,14 @@ test("attach: write only, no checkout, runs nothing from the repository, checks 
   assert.match(a, /\n    needs: build\n/);
   assert.match(a, /\n    permissions:\n      contents: write\n    steps:/);
   assert.doesNotMatch(code(a), /actions\/checkout|scripts\/|\bnode\b|\bnpm\b|--clobber/);
-  const check = a.indexOf('[ "$got" = "$WANT" ]');
+  // (both bundles' sha256s checked against build's outputs, before either is uploaded)
+  assert.match(a, /\n          WANT: \$\{\{ needs\.build\.outputs\.sha256 \}\}\n          WANT_POD: \$\{\{ needs\.build\.outputs\.pod_sha256 \}\}\n/);
+  assert.ok(a.includes('for pair in "sagebrush-agent-bundle-linux-x64.tgz $WANT" "sagebrush-agent-pod-bundle-linux-x64.tgz $WANT_POD"; do'));
+  const check = a.indexOf('[ "$got" = "$want" ]');
   // (review 2 at b056ba2, 3: to the event's release by its id, never by tag)
-  const upload = a.indexOf('"https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=sagebrush-agent-bundle-linux-x64.tgz"');
-  assert.ok(check >= 0 && upload > check, "the sha256 check comes before the upload");
+  const upload = a.indexOf('"https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name"');
+  assert.ok(check >= 0 && upload > check, "the sha256 checks come before any upload");
+  assert.ok(a.includes("for name in sagebrush-agent-bundle-linux-x64.tgz sagebrush-agent-pod-bundle-linux-x64.tgz; do"), "both uploaded");
   assert.match(a, /\n          RELEASE_ID: \$\{\{ github\.event\.release\.id \}\}\n/);
   assert.doesNotMatch(code(a), /gh release upload/);
   assert.ok(a.indexOf('[ "$size" = "$(stat -c %s "$f")" ]') > upload, "the uploaded size is checked");
@@ -68,14 +72,19 @@ test("the build checks out the event's own commit, and every action is pinned by
   for (const u of uses) assert.match(u, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/, u);
 });
 
-test("the smoke step: the stamped version against the tag, every dependency imported, the CLI's usage, the installer present", () => {
-  const smoke = job("build").split(/\n      - /).find((s) => s.includes("--input-type=module"));
-  assert.ok(smoke, "the smoke step");
-  for (const s of ['if (`v${pkg.version}` !== process.argv[1]) throw', "for (const d of Object.keys(pkg.dependencies ?? {})) await import(d);",
-    'case $usage in "usage: sagebrush-agent host "*) ;; *) echo "no usage: $usage" >&2; exit 1 ;; esac', "test -f scripts/user-install.sh"]) {
-    assert.ok(code(smoke).includes(s), s);
-  }
-  assert.ok(job("build").indexOf("--input-type=module") < job("build").indexOf("actions/upload-artifact"), "before the upload");
+test("both flavors built twice and compared, each smoke-checked with the tag before the upload, each sha256 an output", () => {
+  const b = code(job("build"));
+  assert.ok(b.includes("for flavor in full pod; do"));
+  assert.ok(b.includes('(cd "$RUNNER_TEMP/a" && FLAVOR=$flavor scripts/bundle.sh "$RUNNER_TEMP/bundle-a.tgz")'));
+  assert.ok(b.includes('(cd "$RUNNER_TEMP/b" && FLAVOR=$flavor scripts/bundle.sh "$RUNNER_TEMP/bundle-b.tgz")'));
+  const smoke = b.indexOf('scripts/bundle-check.sh "$RUNNER_TEMP/out/$name" "$flavor" "$TAG"');
+  assert.ok(smoke >= 0 && smoke < b.indexOf("actions/upload-artifact"), "the smoke check, with the tag, before the upload");
+  assert.match(job("build"), /\n      sha256: \$\{\{ steps\.bundle\.outputs\.sha256 \}\}\n      pod_sha256: \$\{\{ steps\.bundle\.outputs\.pod_sha256 \}\}\n/);
+  // (CI's bundle job: the same two flavors, the same check, both artifacts)
+  const ci = fs.readFileSync(new URL("../.github/workflows/test.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.ok(ci.includes('scripts/bundle-check.sh "$RUNNER_TEMP/out/$name" "$flavor"'));
+  assert.ok(ci.includes("for flavor in full pod; do"));
+  for (const n of ["sagebrush-agent-bundle-linux-x64", "sagebrush-agent-pod-bundle-linux-x64"]) assert.ok(ci.includes(`name: ${n}\n`), n);
 });
 
 test("bundle.sh: VERSION is SemVer as written (no leading zero, no build metadata), refused before anything is built", { skip: process.platform === "win32" }, () => {

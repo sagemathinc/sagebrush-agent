@@ -1,5 +1,5 @@
 # The agent bundle on a release (the boot-install plan's A2): when a release is published (a pre-release included), the
-# bundle (scripts/bundle-build.sh, stamped with the tag's version) is built from the tagged commit and attached to
+# bundle (scripts/bundle.sh, stamped with the tag's version) is built from the tagged commit and attached to
 # that release as sagebrush-agent-bundle-linux-x64.tgz. A host installs from it (scripts/user-install.sh) by its sha256.
 # Two jobs, so nothing that can write the release runs code from the repository or the bundle:
 # - build (contents: read, no secrets, no id-token): refuses a tag whose commit isn't on main; builds twice from two
@@ -43,8 +43,8 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main || { echo "the tag $TAG isn't on main" >&2; exit 1; }
           export VERSION=${TAG#v}
           for d in a b; do git worktree add --detach "$RUNNER_TEMP/$d" HEAD; done
-          (cd "$RUNNER_TEMP/a" && scripts/bundle-build.sh "$RUNNER_TEMP/bundle-a.tgz")
-          (cd "$RUNNER_TEMP/b" && scripts/bundle-build.sh "$RUNNER_TEMP/bundle-b.tgz")
+          (cd "$RUNNER_TEMP/a" && scripts/bundle.sh "$RUNNER_TEMP/bundle-a.tgz")
+          (cd "$RUNNER_TEMP/b" && scripts/bundle.sh "$RUNNER_TEMP/bundle-b.tgz")
           cmp "$RUNNER_TEMP/bundle-a.tgz" "$RUNNER_TEMP/bundle-b.tgz"
           mkdir "$RUNNER_TEMP/out" && mv "$RUNNER_TEMP/bundle-a.tgz" "$RUNNER_TEMP/out/sagebrush-agent-bundle-linux-x64.tgz"
           echo "sha256=$(sha256sum "$RUNNER_TEMP/out/sagebrush-agent-bundle-linux-x64.tgz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -61,7 +61,9 @@ jobs:
             if (`v${pkg.version}` !== process.argv[1]) throw new Error(`version ${pkg.version}, tag ${process.argv[1]}`);
             for (const d of Object.keys(pkg.dependencies ?? {})) await import(d);
             await import("./lib/fleet/host/user-mode.mjs");' "$TAG"
-          env -i HOME="$RUNNER_TEMP/x" PATH=/usr/bin:/bin "$node" bin/sagebrush-agent.mjs host --help >/dev/null
+          # (the CLI's usage: printed, its exit status 2 as for any usage)
+          usage=$(env -i HOME="$RUNNER_TEMP/x" PATH=/usr/bin:/bin "$node" bin/sagebrush-agent.mjs host --help 2>&1 || true)
+          case $usage in "usage: sagebrush-agent host "*) ;; *) echo "no usage: $usage" >&2; exit 1 ;; esac
           test -f scripts/user-install.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

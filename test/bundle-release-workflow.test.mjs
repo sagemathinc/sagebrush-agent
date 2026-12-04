@@ -31,7 +31,7 @@ test("build: read-only, no credentials kept, and the tag's commit must be on mai
   assert.match(b, /persist-credentials: false/);
   assert.match(b, /fetch-depth: 0/);
   const onMain = b.indexOf('git merge-base --is-ancestor HEAD origin/main || { echo "the tag $TAG isn\'t on main" >&2; exit 1; }');
-  const firstBuild = b.indexOf("scripts/bundle-build.sh");
+  const firstBuild = b.indexOf("scripts/bundle.sh");
   assert.ok(onMain >= 0 && firstBuild >= 0 && onMain < firstBuild, "the main check comes before any build");
   assert.match(b, /cmp "\$RUNNER_TEMP\/bundle-a\.tgz" "\$RUNNER_TEMP\/bundle-b\.tgz"/);
   // (the tag reaches the shell through env only, never as ${{ }} inside a script)

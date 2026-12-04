@@ -1,5 +1,5 @@
 // scripts/bundle-install-scripts.mjs: the dependencies the agent bundle would ship without their install step (it is
-// built with --ignore-scripts), which scripts/bundle-build.sh refuses: an install script, or a binding.gyp npm would
+// built with --ignore-scripts), which scripts/bundle.sh refuses: an install script, or a binding.gyp npm would
 // build (security review N4).
 
 import assert from "node:assert/strict";

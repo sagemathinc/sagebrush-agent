@@ -163,9 +163,83 @@ test("a part that can't be moved into place puts the previous one back (security
   assert.equal(run(args(f)).status, 0);
   writeFileSync(join(f.prefix, "sagebrush-agent", "PREVIOUS"), "x");
   const r = run(args(f), { env: { SB_USER_INSTALL_TEST_FAIL_PLACE: "sagebrush-agent" } });
-  refused(r, /^user-install: io: can't move sagebrush-agent into place; the previous one is back/);
+  refused(r, /^user-install: io: can't move sagebrush-agent into place; the previous install is back/);
   assert.ok(existsSync(join(f.prefix, "sagebrush-agent", "PREVIOUS")), "the previous install is in place");
   assert.deepEqual(leftovers(f.prefix), []);
+});
+
+
+/** The installed Node's version, as its bin/node prints it. */
+const nodeVersion = (prefix) => spawnSync(join(prefix, "node/bin/node"), [], { encoding: "utf8" }).stdout.trim();
+const version = (v) => ({ nodeEdit: (n) => writeFileSync(join(n, "bin", "node"), `#!/bin/sh\necho ${v}\n`, { mode: 0o755 }) });
+
+test("review 1: a part that fails to move in after others have moved puts EVERY previous part back (here the launcher's directory is read-only)", { skip: !linux || process.getuid() === 0 }, () => {
+  const f = fixtures();
+  assert.equal(run(args(f)).status, 0);
+  writeFileSync(join(f.prefix, "sagebrush-agent", "PREVIOUS"), "x");
+  const g = fixtures(version("v1.0.0-fixture"));
+  chmodSync(join(f.prefix, "bin"), 0o555);
+  try {
+    const r = run(args(g, { prefix: f.prefix }));
+    refused(r, /^user-install: io: can't move (the previous )?bin\/sagebrush-agent/);
+  } finally { chmodSync(join(f.prefix, "bin"), 0o755); }
+  assert.equal(nodeVersion(f.prefix), "v0.0.0-fixture", "the previous Node");
+  assert.ok(existsSync(join(f.prefix, "sagebrush-agent", "PREVIOUS")), "the previous agent");
+  assert.deepEqual(leftovers(f.prefix), []);
+});
+
+test("review 5: an installed Node that doesn't run from its place is never left installed; the previous install is back", { skip: !linux }, () => {
+  const f = fixtures();
+  assert.equal(run(args(f)).status, 0);
+  writeFileSync(join(f.prefix, "sagebrush-agent", "PREVIOUS"), "x");
+  const g = fixtures(version("v1.0.0-fixture"));
+  const r = run(args(g, { prefix: f.prefix }), { env: { SB_USER_INSTALL_TEST_FAIL_PLACE: "node-run" } });
+  refused(r, /^user-install: node_broken: the installed Node doesn't run; the previous install is back/);
+  assert.equal(nodeVersion(f.prefix), "v0.0.0-fixture");
+  assert.ok(existsSync(join(f.prefix, "sagebrush-agent", "PREVIOUS")));
+  assert.deepEqual(leftovers(f.prefix), []);
+});
+
+test("review 2, 3: a directory where the launcher or the engine goes is refused, never filled", { skip: !linux }, () => {
+  const f = fixtures();
+  mkdirSync(join(f.prefix, "bin", "sagebrush-agent"), { recursive: true });
+  refused(run(args(f)), /^user-install: io: .*bin\/sagebrush-agent is there and not a file/);
+  assert.ok(!existsSync(join(f.prefix, "node")), "nothing installed");
+  const g = fixtures({ bundleEdit: (p) => mkdirSync(join(p, "bin", "sagebrush-agent-backup")) });
+  refused(run(args(g)), /^user-install: not_a_bundle: the bundle already holds bin\/sagebrush-agent-backup/);
+});
+
+test("review 4: the bundle's pin read as the host reads it: one line, the right name, at most one newline", { skip: !linux }, () => {
+  for (const [why, body] of [["another name", (s) => `${s}  other-name\n`], ["two newlines", (s) => `${s}  sagebrush-agent-backup\n\n`], ["one space", (s) => `${s} sagebrush-agent-backup\n`], ["upper case", (s) => `${s.toUpperCase()}  sagebrush-agent-backup\n`]]) {
+    const f = fixtures();
+    const g = fixtures({ bundleEdit: (p) => writeFileSync(join(p, "lib/fleet/host/backup.sha256"), body(sha(f.engine))) });
+    refused(run(args(g, { engine: f.engine, engineSha: sha(f.engine) })), /^user-install: engine_pin: /, why);
+  }
+  // (and the host's own form, with or without its one newline, installs)
+  for (const nl of ["\n", ""]) {
+    const f = fixtures();
+    const g = fixtures({ bundleEdit: (p) => writeFileSync(join(p, "lib/fleet/host/backup.sha256"), `${sha(f.engine)}  sagebrush-agent-backup${nl}`) });
+    assert.equal(run(args(g, { engine: f.engine, engineSha: sha(f.engine) })).status, 0, JSON.stringify(nl));
+  }
+});
+
+test("review 7: a prefix spelled with a repeated slash installs, at the one spelling", { skip: !linux }, () => {
+  const f = fixtures();
+  const r = run(args(f, { prefix: f.prefix.replace("/opt/", "//opt//") + "/" }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(readFileSync(join(f.prefix, "bin/sagebrush-agent"), "utf8"), new RegExp(`exec "${f.prefix}/node/bin/node"`));
+});
+
+test("review 9, 10, 11: one stderr line and nothing staged left, for a read-only directory in a refused bundle, a garbage tarball, and a newline in an argument", { skip: !linux || process.getuid() === 0 }, () => {
+  const f = fixtures({ pin: "f".repeat(64), bundleEdit: (p) => { mkdirSync(join(p, "ro")); writeFileSync(join(p, "ro", "x"), "x"); chmodSync(join(p, "ro"), 0o555); } });
+  refused(run(args(f)), /^user-install: engine_pin: /);
+  assert.deepEqual(leftovers(f.prefix), []);
+  const g = fixtures();
+  const junk = join(g.root, "junk.tgz");
+  writeFileSync(junk, randomBytes(2048));
+  refused(run(args(g, { bundle: junk, bundleSha: sha(junk) })), /^user-install: extract_failed: agent bundle: /);
+  assert.deepEqual(leftovers(g.prefix), []);
+  refused(run(["--bogus\nsecond line"]), /^user-install: usage: unknown argument: --bogus second line$/m);
 });
 
 const sudoOk = linux && process.env.SB_TEST_SUDO === "1" && spawnSync("sudo", ["-n", "true"]).status === 0;

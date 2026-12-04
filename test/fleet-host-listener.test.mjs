@@ -1287,3 +1287,30 @@ test("agent#273: with startHostListener running, user mode's own files provider 
     assert.deepEqual([r.sent.length, r.closed?.detail], [0, "no such agent"], why);
   }
 });
+
+test("the listener's R3 for a key put (#330 final round 1): hub.keyNamed answers 'other' when the binding names another repository than the key was put for, through the listener's own wiring", async (t) => {
+  const s = await setup(t);
+  await s.L.close();
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
+  const { keyFp } = await import("../lib/fleet/host/repo-key.mjs");
+  const { randomBytes } = await import("node:crypto");
+  const dir = mkdtempSync(join(tmpdir(), "fleet-listener-r3-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // (a dev-audience host: its (project, machine) from host.json, as the pod agent writes them)
+  writeFileSync(join(dir, "host.json"), JSON.stringify({ project: "proj_7", machine: "machine-a" }), { mode: 0o600 });
+  const key = new Uint8Array(randomBytes(32));
+  const A = "a".repeat(64), B = "b".repeat(64);
+  const fp = await keyFp(s.fleet, "proj_7", "machine-a", key);
+  // (the host's pinned state binds machine-a to repository A with this key; the service has nothing newer)
+  const state = { ...s.chain, repos: new Map([["proj_7/machine-a", Object.freeze({ repo_id: A, key_fp: fp, seq: s.chain.seq, seq_ended: null, supersedes: null })]]) };
+  const store = { grants: { currentBytes: () => Buffer.from(JSON.stringify({ body: { gen: 3, host_engine: true, agents: [] } })), get highwater() { return { gen: 3 }; } }, registry: { agent: () => null }, deprovision: { record: () => null } };
+  const x = { pin: { aud: AUD, fleet: s.fleet }, cert: s.me.cert, keys: { enc: s.me.encKey, sign: keyFromSeed(randomBytes(32)) }, store, sync: { snapshot: () => state, sync: async () => ({ status: "current" }) } };
+  const hub = makeHub();
+  const fetch = async () => new Response(`{"entries":[],"head":${s.chain.seq}}`, { status: 200 });
+  const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), stop: currentReader(), hub, uid: process.getuid(), out: () => {}, listenOverride: [], fetch });
+  t.after(async () => { await L.close().catch(() => {}); });
+  hub.repoKeys.put(new Uint8Array(key), { repo_id: A, key_fp: fp });
+  assert.deepEqual(await hub.keyNamed(new Uint8Array(key)), { binding: { repo_id: A, key_fp: fp, seq: s.chain.seq } }, "put for A, bound to A: named");
+  hub.repoKeys.put(new Uint8Array(key), { repo_id: B, key_fp: fp });
+  assert.equal(await hub.keyNamed(new Uint8Array(key)), "other", "put for B, bound to A: another key");
+});

@@ -1936,3 +1936,29 @@ fn stop_saves_and_a_restore_never_delete() {
             "a key outside the repository's own: {l}");
     }
 }
+
+/// repo: the repository's own id (from the config only the key opens) and its snapshot count; a wrong key can't
+/// read it. A user-mode host's start checks the id against the chain's binding and tells an empty repo from one with
+/// saves.
+#[test]
+fn repo_reports_its_id_and_snapshot_count() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "repoinfo");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let empty = run(&h, json!({ "op": "repo" }));
+    assert_eq!(empty["ok"], true, "{empty}");
+    let id = empty["repo_id"].as_str().unwrap().to_string();
+    assert!(id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    assert_eq!(empty["snapshots"], 0);
+    let src = tmpdir("repoinfo-src");
+    fs::write(src.join("f"), b"x").unwrap();
+    assert_eq!(run(&h, json!({ "op": "backup", "sources": [src], "host": "h1" }))["ok"], true);
+    let one = run(&h, json!({ "op": "repo" }));
+    assert_eq!((one["repo_id"].as_str().unwrap(), one["snapshots"].as_u64()), (id.as_str(), Some(1)), "{one}");
+    // (another key: the config doesn't open, so neither the id nor the count is read)
+    fs::remove_file(h.state.join("host.key")).unwrap();
+    write_private(&h.state.join("host.key"), "not-the-password\n");
+    let wrong = run(&h, json!({ "op": "repo" }));
+    assert_eq!(wrong["ok"], false, "{wrong}");
+}

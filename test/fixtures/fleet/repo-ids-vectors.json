@@ -1,0 +1,10 @@
+{
+  "source": "plans/repo-key-op.md, The rustic password and the repository id (rulings G1, G2, Dec 4 2026)",
+  "password": [
+    { "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "password": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8" },
+    { "key_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "password": "__________________________________________8" }
+  ],
+  "repo_id": [
+    { "repo_id": "AAECAwQFBgcICQoLDA0ODw", "engine_id": "4b7bf79cf842ef240635f2347411a175b8b69429a1e351a0a1fefa640739e26f" }
+  ]
+}

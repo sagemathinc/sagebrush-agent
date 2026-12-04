@@ -1440,3 +1440,86 @@ test("Codex at 5c6e335: only the mode flag is --user; `send <agent> --user` keep
   assert.equal(hostMode(["send", "a", "--user"], { uid: 0, env: {} }), "root", "an operand, not the flag");
   assert.equal(hostMode(["send", "a", "--user"], { uid: 1000, env: {} }), "user", "unprivileged: the default");
 });
+
+// ---- user mode's stop-and-save hook (user-save.mjs; plans/host-stop-save-protocol.md)
+
+test("stopSave: after a SIGTERM the save runs once, with the lock still held, and its exit is the run's", async () => {
+  for (const [state, code] of [["FRESH", 0], ["PAIRING", 4]]) {
+    const h = harness({ state });
+    const calls = [];
+    h.d.stopSave = async (x) => { h.log.push("stopSave"); calls.push(x); return { code }; };
+    const run = hostRun(h.d);
+    await until(() => h.lines.some((l) => l.state));
+    assert.deepEqual(calls, [], "nothing is saved before the SIGTERM");
+    h.term();
+    assert.equal((await run).code, code, state);
+    assert.deepEqual(calls, [{ pin: null, host: null }], `${state}: an unpaired host saves with no pin or host (the save says saved:null)`);
+    assert.ok(h.log.indexOf("stopSave") < h.log.indexOf("release"), "the save runs before the lock is released");
+  }
+});
+
+test("stopSave: never on a refusal without SIGTERM; root mode (no stopSave) ends as before", async () => {
+  const h = harness({ state: "REVOKED" });
+  let called = 0;
+  h.d.stopSave = async () => { called++; return { code: 0 }; };
+  assert.equal((await hostRun(h.d)).code, 3);
+  assert.equal(called, 0);
+  const r = harness({ state: "FRESH" });
+  const run = hostRun(r.d);
+  await until(() => r.lines.some((l) => l.state));
+  r.term();
+  assert.equal((await run).code, 0);
+  assert.ok(!r.lines.some((l) => "saved" in l || "save_failed" in l), "root mode says no save line");
+});
+
+test("stopSave (PAIRED): a clean drain saves with the pin and the certificate's host id, after the store closes, before the lock's release", async () => {
+  const { id } = await paired();
+  const h = harness({ id });
+  const calls = [];
+  h.d.stopSave = async (x) => { h.log.push("stopSave"); calls.push(x); return { code: 0 }; };
+  const run = hostRun(h.d);
+  await until(() => h.lines.some((l) => l.serving));
+  h.term();
+  assert.equal((await run).code, 0);
+  assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host }]);
+  assert.deepEqual(h.log.slice(-3), ["storeClose", "stopSave", "release"]);
+});
+
+test("stopSave: never after an unproven drain or containment (exit 3, member processes may still run)", async () => {
+  // (PAIRED, the inputs' drain unproven)
+  const { id } = await paired();
+  const h = harness({ id, inputsStop: (ev) => { ev("inputsStop"); return { proven: false }; } });
+  let called = 0;
+  h.d.stopSave = async () => { called++; return { code: 0 }; };
+  const run = hostRun(h.d);
+  await until(() => h.lines.some((l) => l.serving));
+  h.term();
+  assert.equal((await run).code, 3);
+  assert.ok(h.lines.some((l) => l.containment === "unproven"));
+  assert.equal(called, 0);
+  // (SIGTERM during an unproven containment, before any state)
+  const sleeps = [];
+  const g = harness({ state: "NO_KEYS", contain: [false], sleep: (ms) => { sleeps.push(ms); return new Promise(() => {}); } });
+  g.d.stopSave = async () => { called++; return { code: 0 }; };
+  const run2 = hostRun(g.d);
+  await until(() => sleeps.length === 1);
+  g.term();
+  assert.equal((await run2).code, 3);
+  assert.equal(called, 0);
+});
+
+test("stopSave: SIGTERM during startup (before the inputs): containment proven first; unproven, exit 3 and no save", async () => {
+  const { id } = await paired();
+  for (const [proven, code, saves] of [[false, 3, 0], [true, 0, 1]]) {
+    let calls = 0, recovering = false;
+    const h = harness({ id, contain: [proven], supervisor: () => ({ recover: () => { recovering = true; return new Promise(() => {}); } }) });
+    h.d.stopSave = async () => { calls++; return { code: 0 }; };
+    const run = hostRun(h.d);
+    await until(() => recovering);
+    h.term();
+    assert.equal((await run).code, code, `proven ${proven}`);
+    assert.equal(calls, saves, `proven ${proven}: ${saves} save(s)`);
+    assert.equal(h.lines.some((l) => l.containment === "unproven"), !proven);
+    assert.ok(h.log.includes("stopAll"), "the containment was attempted at the stop");
+  }
+});

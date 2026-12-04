@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./host-linux-only.mjs";
 import { newId } from "../lib/fleet/index.mjs";
-import { BODY_MAX, Procs, TurnHost, TurnMarks, appendLine, groupCounts, readInbox, sendLocal, validInboxMessage } from "../lib/fleet/host/user-turns.mjs";
+import { BODY_MAX, Procs, TurnHost, TurnMarks, appendLine, groupCounts, groupExists, readInbox, sendLocal, validInboxMessage } from "../lib/fleet/host/user-turns.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
@@ -276,4 +276,69 @@ test("Codex at 93ef53e: deactivating an agent (its grant removed) with a lingeri
   h.turns.poll();
   assert.equal(h.procs.of(null).length, 0, "no CLI started for the removed agent");
   assert.ok(keptOrWritten(h, A, second, "second"), "the second message is kept (queued, or in the first turn)");
+});
+
+test("a process whose stat can't be read (not one that ended) keeps every group unproven: the record is kept and the stop is unproven", () => {
+  // (after the command: state, ppid, pgrp, ... and the start time 20th)
+  const stat = (pgrp, start = "77") => `${pgrp} (x) ${["S", "1", String(pgrp), ...Array(16).fill("0"), start].join(" ")}`;
+  const err = (code) => Object.assign(new Error(code), { code });
+  // (pid 300's stat: EACCES; pid 400's: gone (ENOENT); 500's: gone (ESRCH))
+  const table = { 100: () => stat(7001), 200: () => stat(9999), 300: () => { throw err("EACCES"); }, 400: () => { throw err("ENOENT"); }, 500: () => { throw err("ESRCH"); } };
+  const fsx = {
+    ...fs,
+    readdirSync: (p, ...a) => (p === "/proc" ? Object.keys(table).concat(["self"]) : fs.readdirSync(p, ...a)),
+    // (a pid not in the listing, the recorded leader's: another process's now, by its start time, so never killed)
+    readFileSync: (p, ...a) => { const m = /^\/proc\/([0-9]+)\/stat$/.exec(String(p)); return m ? (table[m[1]] ?? (() => stat(1, "88")))() : fs.readFileSync(p, ...a); },
+  };
+  // (the kernel's answer stands in too: both groups still have a process)
+  const live = new Set([7001, 7002]), exists = (g) => live.has(g);
+  const counts = groupCounts([7001, 7002], fsx, exists);
+  assert.equal(counts.get(7001), 2, "its own member, and the one that can't be read");
+  assert.equal(counts.get(7002), 1, "no member seen, but one that can't be read could be");
+  // (the ended ones alone prove nothing is left)
+  delete table[300];
+  assert.equal(groupCounts([7002], fsx, exists).get(7002), 0);
+  table[300] = () => { throw err("EACCES"); };
+  // (a recorded group: never forgotten while that process is there, so the stop is unproven and the record kept)
+  const s = tmpDir("sb-user-procs-unknown-");
+  const A = newId();
+  writeFileSync(join(s, "groups.json"), JSON.stringify([{ agent: A, pgid: 7002, start: "77" }]));
+  const procs = new Procs(s, { fsx, exists });
+  assert.equal(procs.settle(A), false);
+  assert.equal(procs.stopSync(A, 50), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(s, "groups.json"), "utf8")).map((g) => g.pgid), [7002], "the record is kept");
+  delete table[300];
+  assert.equal(procs.settle(A), true);
+});
+
+test("a group the kernel says has no process is empty, even while an unrelated process's stat can't be read (hidepid=1)", () => {
+  const err = (code) => Object.assign(new Error(code), { code });
+  const fsx = {
+    ...fs,
+    readdirSync: (p, ...a) => (p === "/proc" ? ["300"] : fs.readdirSync(p, ...a)),
+    readFileSync: (p, ...a) => (/^\/proc\/[0-9]+\/stat$/.test(String(p)) ? (() => { throw err("EACCES"); })() : fs.readFileSync(p, ...a)),
+  };
+  const gone = () => false;
+  assert.equal(groupCounts([7002], fsx, gone).get(7002), 0);
+  const s = tmpDir("sb-user-procs-gone-");
+  const A = newId();
+  writeFileSync(join(s, "groups.json"), JSON.stringify([{ agent: A, pgid: 7002, start: "77" }]));
+  const procs = new Procs(s, { fsx, exists: gone });
+  assert.equal(procs.stopSync(A, 50), true, "the record is cleared: the stop is proven");
+  assert.deepEqual(JSON.parse(readFileSync(join(s, "groups.json"), "utf8")), []);
+});
+
+test("groupExists: the kernel's answer for a group of our own, while it runs and once it is gone", async () => {
+  const p = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+  await until(() => groupCounts([p.pid]).get(p.pid) === 1);
+  assert.equal(groupExists(p.pid), true);
+  const done = new Promise((r) => { p.on("exit", r); });
+  process.kill(-p.pid, "SIGKILL");
+  await done;
+  await until(() => !groupExists(p.pid));
+  assert.equal(groupCounts([p.pid]).get(p.pid), 0);
+  // (a group of another user's: EPERM, so it is there; only ESRCH says it isn't)
+  const throws = (code) => () => { throw Object.assign(new Error(code), { code }); };
+  assert.equal(groupExists(7002, throws("EPERM")), true);
+  assert.equal(groupExists(7002, throws("ESRCH")), false);
 });

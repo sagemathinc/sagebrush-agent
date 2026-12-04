@@ -126,3 +126,20 @@ test("ensurePinned: a cache directory open to others is refused with the caller'
   await assert.rejects(ensurePinned({ root, name: "y", entry: ENTRY, what: "Demo", prefix: "demo", Fail: DemoError, fetchFn: f }), (e) => e instanceof DemoError && e.code === "demo_cache" && /Demo cache directory/.test(e.message));
   assert.equal(f.calls.length, 0);
 });
+
+test("security review C1: a verified copy in a cache whose own directories aren't private is never returned; the next ensure says claude_cache", { skip: !linux }, async () => {
+  const env = scratchEnv();
+  const bin = await ensureClaude({ env, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null });
+  assert.equal(cachedClaude({ env, pin: PIN, platform: "linux-x64" }), bin, "private: returned");
+  const root = toolCacheRoot("claude", env);
+  for (const d of [root, join(root, "..")]) {
+    chmodSync(d, 0o777);
+    assert.equal(cachedClaude({ env, pin: PIN, platform: "linux-x64" }), null, `${d} open to others`);
+    await assert.rejects(ensureClaude({ env, pin: PIN, platform: "linux-x64", fetchFn: server({}), binary: () => cachedClaude({ env, pin: PIN, platform: "linux-x64" }) }), (e) => e.code === "claude_cache");
+    chmodSync(d, 0o700);
+  }
+  // (nothing cached: null, and nothing is made)
+  const empty = scratchEnv();
+  assert.equal(cachedClaude({ env: empty, pin: PIN, platform: "linux-x64" }), null);
+  assert.ok(!existsSync(toolCacheRoot("claude", empty)), "no cache directory made by a lookup");
+});

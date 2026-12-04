@@ -8,7 +8,7 @@
 //   node scripts/claude-pin.mjs <sdk-version> <out.json> [platform]   (one platform only, to add it to an existing pin)
 
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,10 +20,12 @@ export const PLATFORMS = ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm6
 const PIN_FILE = fileURLToPath(new URL("../lib/claude-pin.json", import.meta.url));
 const PACKAGE = "@anthropic-ai/claude-agent-sdk";
 
-export function checkOut(out) {
+export function checkOut(out, pinFile = PIN_FILE) {
   const target = resolve(out);
-  let same = target === PIN_FILE;
-  try { same ||= realpathSync(target) === realpathSync(PIN_FILE); } catch {}
+  let same = target === pinFile;
+  try { same ||= realpathSync(target) === realpathSync(pinFile); } catch {}
+  // (the same file by another name too: a hard link)
+  try { const a = statSync(target), b = statSync(pinFile); same ||= a.dev === b.dev && a.ino === b.ino; } catch {}
   if (same) throw new Error("the proposal can't be written over lib/claude-pin.json: that file changes only by a reviewed edit");
   return target;
 }
@@ -61,7 +63,9 @@ async function main([version, out, only]) {
       platforms[p] = await entry(version, p, work);
       console.log(`${p}: ${platforms[p].size} B, ${Object.keys(platforms[p].files).length} files, claude ${platforms[p].binSha256}`);
     }
-    writeFileSync(target, JSON.stringify({ proposal: true, sdkVersion: version, platforms }, null, 2) + "\n");
+    // (a new file put in place by rename: whatever else shares the old one's bytes keeps them)
+    writeFileSync(`${target}.tmp`, JSON.stringify({ proposal: true, sdkVersion: version, platforms }, null, 2) + "\n");
+    renameSync(`${target}.tmp`, target);
   } finally { rmSync(work, { recursive: true, force: true }); }
 }
 

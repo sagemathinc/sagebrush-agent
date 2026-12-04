@@ -37,7 +37,7 @@ function setup({ restored = true, key = true, gate = true } = {}) {
 }
 
 /** userSaveOnly with stand-ins for the lock, the turn groups, the identity and the engine. */
-async function run(env, { locked = false, settled = true, state = "PAIRED", answers = [SAVED], sweep, podUid, cfgSweep, held = () => true, lockPid } = {}) {
+async function run(env, { locked = false, settled = true, state = "PAIRED", answers = [SAVED], sweep, podUid, cfgSweep, held = () => true, lockPid, gateOff: _g } = {}) {
   if (cfgSweep) put(join(env.s, "host.json"), JSON.stringify({ dev_repo_key: true, stop_sweep: true }));
   const lines = [], calls = [], events = [];
   const code = await userSaveOnly(env.s, {
@@ -205,6 +205,8 @@ test("the sweep spares the lock's helper; a lock lost anyway is exit 3, lock_los
   assert.equal(r.code, 3);
   assert.deepEqual(r.lines.at(-1), { v: 1, save_failed: "error", reason: "lock_lost" });
   assert.equal(r.calls.length, 0);
+  // (a run that lost its lock takes nothing: the files there may be a successor's, who holds the lock now)
+  assert.ok(existsSync(join(env.shm, "save.json")) && existsSync(join(env.s, "stop.json")), "the successor's inputs are left");
 });
 
 test("sweepUid spares the given pids and their children (the lock's flock and its cat), and still kills the rest", async () => {
@@ -262,4 +264,63 @@ test("the lock names its helper: lock.pid is the live flock holding it, for the 
     assert.equal(realFs.readFileSync(`/proc/${lock.pid}/comm`, "utf8").trim(), "flock");
     assert.equal(lock.held(), true);
   } finally { await lock.release(); }
+});
+
+test("containment comes first: an opted-in sweep that doesn't prove the uid empty (unproven, or refused for this uid) is exit 3, even with no gate", async () => {
+  for (const [what, opts] of [
+    ["unproven, no gate", { cfgSweep: true, podUid: process.getuid(), sweep: async () => ({ proven: false }), gateOff: true }],
+    ["refused for this uid", { cfgSweep: true, podUid: process.getuid() + 1, sweep: async () => ({ proven: true }) }],
+  ]) {
+    const env = setup({ gate: !opts.gateOff });
+    const r = await run(env, opts);
+    assert.equal(r.code, 3, what);
+    assert.deepEqual(r.lines.at(-1), { v: 1, containment: "unproven" }, what);
+    assert.equal(r.calls.length, 0, what);
+  }
+});
+
+test("a turn-group record that's there but can't be read, or isn't a list, is unproven containment, never 'no turns'", async () => {
+  const { groupsRecordReadable } = await import("../lib/fleet/host/user-mode.mjs");
+  for (const [what, mess] of [
+    ["malformed", (run) => put(join(run, "groups.json"), "[{")],
+    ["not a list", (run) => put(join(run, "groups.json"), '{"pgid":5}')],
+    ["unreadable (a directory)", (run) => mkdirSync(join(run, "groups.json"))],
+  ]) {
+    const env = setup();
+    const runDir = join(env.s, "run");
+    mkdirSync(runDir, { recursive: true });
+    mess(runDir);
+    assert.equal(groupsRecordReadable(runDir), false, what);
+    const lines = [], calls = [];
+    const code = await userSaveOnly(env.s, { home: env.home, shm: env.shm, isTmpfs: () => true, out: (l) => lines.push(JSON.parse(l)),
+      takeOwnership: async () => ({ held: () => true, release: async () => {} }), run: async (req) => { calls.push(req); return SAVED; }, every: () => 0, clearEvery: () => {} });
+    assert.equal(code, 3, what);
+    assert.deepEqual(lines.at(-1), { v: 1, containment: "unproven" }, what);
+    assert.equal(calls.length, 0, what);
+  }
+  const ok = tmpDir("sb-groups-ok-");
+  assert.equal(groupsRecordReadable(ok), true, "no record: no turn ran");
+  put(join(ok, "groups.json"), "[]");
+  assert.equal(groupsRecordReadable(ok), true);
+});
+
+test("the gate is written 0600 whatever the umask, and read as exactly the writer's bytes at mode 0600", () => {
+  const s = tmpDir("sb-gate-umask-");
+  const old = process.umask(0o277);
+  try { recordLastStop(s, { restored: true }); } finally { process.umask(old); }
+  assert.equal(realFs.statSync(join(s, LAST_STOP_FILE)).mode & 0o777, 0o600);
+  assert.equal(readLastStop(s), true);
+  for (const [what, mode] of [["0400", 0o400], ["0700", 0o700]]) {
+    chmodSync(join(s, LAST_STOP_FILE), mode);
+    assert.equal(readLastStop(s), false, what);
+  }
+  chmodSync(join(s, LAST_STOP_FILE), 0o600);
+  for (const [what, text] of [["duplicate keys", '{"restored":false,"restored":true}'], ["spaces", '{ "restored": true }'], ["a newline", '{"restored":true}\n']]) {
+    put(join(s, LAST_STOP_FILE), text);
+    assert.equal(readLastStop(s), false, what);
+  }
+  // (a file that grows while it's read: the read takes one byte past the length and refuses)
+  put(join(s, LAST_STOP_FILE), '{"restored":true}');
+  const fsx = { ...realFs, readSync: (fd, buf, off, len, pos) => { const n = realFs.readSync(fd, buf, off, len, pos); if (pos + n >= 17 && off + n < buf.length) { buf[off + n] = 0x20; return n + 1; } return n; } };
+  assert.equal(readLastStop(s, { fsx }), false, "grew while read");
 });

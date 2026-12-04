@@ -148,6 +148,31 @@ test("a handoff directory that can't be looked at (not ENOENT) is a counted fail
   assert.equal(keyUnproven(gone.s, KEY), true);
 });
 
+test("K2 for the handoff file and the mark: an I/O error reading restore.json, or a mark that can't be written, counts toward the cap, never invalid or busy forever", async () => {
+  const eio = (code) => () => { throw Object.assign(new Error(code), { code }); };
+  const capped = [...Array(REPO_OPEN_CAP - 1).fill("busy"), "repo_open_failed", "repo_open_failed"];
+  for (const [what, patch, file] of [
+    ["EIO opening restore.json", (env) => ({ openSync: (p, ...a) => (String(p) === join(env.shm, "restore.json") ? eio("EIO")() : realFs.openSync(p, ...a)) }), undefined],
+    ["EIO reading restore.json", (env) => { const fds = new Set(); return {
+      openSync: (p, ...a) => { const fd = realFs.openSync(p, ...a); if (String(p) === join(env.shm, "restore.json")) fds.add(fd); return fd; },
+      readFileSync: (f, ...a) => (typeof f === "number" && fds.has(f) ? eio("EIO")() : realFs.readFileSync(f, ...a)) }; }, undefined],
+    ["ENOSPC writing the mark", (env) => ({ writeFileSync: (p, ...a) => (String(p).includes(`/${UNPROVEN_DIR}/`) ? eio("ENOSPC")() : realFs.writeFileSync(p, ...a)) }), null],
+  ]) {
+    const env = setup({ file });
+    const c = checker(env, OPENED(), { fsx: { ...realFs, ...patch(env) } });
+    const codes = [];
+    for (let i = 0; i < REPO_OPEN_CAP + 1; i++) await c.check(KEY, { repo_id: REPO }).then((v) => codes.push(v), (e) => codes.push(e.code));
+    assert.deepEqual(codes, capped, what);
+    assert.deepEqual(c.lines.filter((l) => l.repo_key), [{ repo_key: "repo_open_failed" }], `${what}: said once`);
+    assert.equal(c.calls.length, 0, what);
+  }
+  // (a restore.json that is a link, or not this user's private file, is still a bad input)
+  const env = setup({ file: null });
+  writeFileSync(join(env.home, "x.json"), "{}"); chmodSync(join(env.home, "x.json"), 0o600);
+  symlinkSync(join(env.home, "x.json"), join(env.shm, "restore.json"));
+  await assert.rejects(checker(env).check(KEY, { repo_id: REPO }), (e) => e.code === "invalid");
+});
+
 test("a staging write that fails, and whose cleanup fails, is said (staging_left) and counted", async () => {
   const env = setup();
   const fsx = { ...realFs,
@@ -202,6 +227,7 @@ test("peekFile: a private file is read and left; a link or another mode is refus
   assert.ok(existsSync(p));
   chmodSync(p, 0o644);
   assert.throws(() => peekFile(p), (e) => e.code === "invalid");
+  assert.throws(() => peekFile(p, { fsx: { ...realFs, openSync: () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); } } }), (e) => e.code === "io");
   assert.ok(existsSync(p), "refused, never deleted");
   symlinkSync(p, join(dir, "l"));
   assert.throws(() => peekFile(join(dir, "l")), (e) => e.code === "invalid");

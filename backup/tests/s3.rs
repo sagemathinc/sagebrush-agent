@@ -1917,6 +1917,14 @@ fn stop_saves_and_a_restore_never_delete() {
     let r = run(&h, json!({ "op": "restore", "snapshot": last, "dest": dst, "digests": dig }));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(fs::read(walk_find(&dst, "notes.txt").expect("restored")).unwrap(), b"second");
+    // (a user-mode start restores the saved home itself, by its path in the snapshot: its entries land at the top of
+    //  dest, ready to be moved into the home)
+    let (dst2, dig2) = staged("nodelete-dst2");
+    let rel = home.to_str().unwrap().trim_start_matches('/').to_string();
+    let r2 = run(&h, json!({ "op": "restore", "snapshot": last, "path": rel, "dest": dst2, "digests": dig2 }));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(fs::read(dst2.join("notes.txt")).unwrap(), b"second", "the home's own entries at the top of dest");
+    assert!(dst2.join("work").join("a.py").is_file());
 
     let log = log.lock().unwrap().clone();
     assert!(log.len() > 10, "the forwarder saw the traffic: {log:?}");

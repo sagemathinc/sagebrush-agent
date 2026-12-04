@@ -19,8 +19,8 @@ const poll = () => b64(new Uint8Array(32).fill(n++ & 255));
 const errorOf = (r) => (r.body.length ? JSON.parse(text(r.body)) : null);
 
 /** A fleet's chain with an author: entry(op, extra) appends one signed by its native device. */
-async function fleetOf() {
-  const fleet = newId(), N = key(), nId = newId(), rec = key();
+async function fleetOf(fleet = newId()) {
+  const N = key(), nId = newId(), rec = key();
   const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
   let state = null;
   const entry = async (op, extra) => {
@@ -94,7 +94,8 @@ test("a poll's receipt is signed by the key in force at the head, binds the poll
 
 test("a fleet with no service key pinned, or whose key in force the Worker doesn't hold, is not_granted: nothing is signed", async () => {
   const W = await world();
-  const bare = await fleetOf();
+  // (the same fleet's chain, with no service-key entry)
+  const bare = await fleetOf(W.F.fleet);
   let r = await W.send(poll(), { c: W.ctx({ chain: async () => bare.state }) });
   assert.deepEqual([r.status, errorOf(r)], [403, { error: "not_granted", reason: "no_service_key" }]);
   W.st.held = [serviceKey()];
@@ -213,3 +214,28 @@ test("an authenticated poll never charges the source", async () => {
 });
 test("a cap field is bad_form", async () => { const W = await world(); assert.equal(body(await W.send(poll(), { q: { fields: { cap: newId() } } })).error, "bad_form"); });
 test("skew edge accepted", async () => { const W = await world(); assert.equal((await W.send(poll(), { q: { ts: NOW - 300_000 } })).status, 200); });
+
+test("the Worker's state and keys can't yield an unverifiable or malformed receipt: each fault is a bounded 500", async () => {
+  const W = await world();
+  // (a malformed grant digest or head hash from the store: the receipt's schema refuses it before it is answered)
+  for (const g of [{ gen: 2, digest: "short" }, { gen: 2, digest: "A".repeat(42) + "B" }]) {
+    W.st.grant = g;
+    assert.equal((await W.send()).status, 500, JSON.stringify(g));
+  }
+  W.st.grant = null;
+  const state = W.F.state;
+  assert.equal((await W.send(poll(), { c: W.ctx({ chain: async () => ({ ...state, head: "short" }) }) })).status, 500, "a short head hash");
+  // (another fleet's chain, a missing key list, a throwing key getter, a held key with no public bytes)
+  const other = await fleetOf();
+  assert.equal((await W.send(poll(), { c: W.ctx({ chain: async () => other.state }) })).status, 500, "another fleet's chain");
+  assert.equal((await W.send(poll(), { c: W.ctx({ chain: async () => ({ ...state, serviceKeys: undefined }) }) })).status, 500);
+  const c = W.ctx(); Object.defineProperty(c, "serviceKeys", { get() { throw new Error("the secret store"); } });
+  assert.equal((await W.send(poll(), { c })).status, 500);
+  W.st.held = [{ ...W.K1, raw: undefined }];
+  assert.equal((await W.send()).status, 500);
+  // (a signer that returns a wrong signature: the self-check refuses it)
+  W.st.held = [{ ...W.K1, sign: () => new Uint8Array(64).fill(7) }];
+  assert.equal((await W.send()).status, 500);
+  W.st.held = [W.K1];
+  assert.equal((await W.send()).status, 200);
+});

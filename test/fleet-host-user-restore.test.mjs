@@ -276,3 +276,32 @@ test("user mode reads start_restore when the start reaches the restore (after th
   assert.equal(r.code, 0);
   assert.deepEqual(out.at(-1), { v: 1, restored: null });
 });
+
+test("the host's own state inside the home is never replaced: ~/.local is merged into, ~/.local/state/sagebrush untouched", async () => {
+  const root = tmpDir("sb-user-restore-statehome-");
+  const home = join(root, "home"), s = join(home, ".local", "state", "sagebrush"), shm = join(root, "shm");
+  for (const d of [s, shm, join(home, ".local", "bin")]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  writeFileSync(join(s, "host.json"), "{}");
+  writeFileSync(join(s, "repo.key"), "the host's");
+  writeFileSync(join(home, ".local", "bin", "tool"), "the image's");
+  writeFileSync(join(shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(shm, "restore.json"), 0o600);
+  const lines = [];
+  const r = await startRestore({
+    s, home, shm, cache: join(s, "backup-cache"), isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => "pw", whenKey: async () => {},
+    say: (x) => lines.push(x), now: () => NOW, sleep: async () => {}, every: (fn) => { fn(); return 1; }, clearEvery: () => {},
+    run: async (req, { ctx }) => {
+      if (req.op === "repo") return { ok: true, value: { repo_id: REPO, snapshots: 1 } };
+      if (req.op === "snapshots") return { ok: true, value: { snapshots: [snap(SNAP, home)] } };
+      // (the snapshot's .local, with its own share/ and, oddly, a file where the host's state lives)
+      return writes({ ".local/share/notes": "the student's", ".local/state/other": "kept too", ".local/state/sagebrush/evil": "never written", "top.txt": "hi" })(req, ctx, []);
+    },
+  });
+  assert.equal(r.code, 0, JSON.stringify(lines.at(-1)));
+  assert.equal(readFileSync(join(s, "repo.key"), "utf8"), "the host's", "the host's state is untouched");
+  assert.equal(readFileSync(join(s, "host.json"), "utf8"), "{}");
+  assert.ok(!existsSync(join(s, "evil")), "nothing written into the host's state");
+  assert.equal(readFileSync(join(home, ".local", "share", "notes"), "utf8"), "the student's");
+  assert.equal(readFileSync(join(home, ".local", "state", "other"), "utf8"), "kept too");
+  assert.equal(readFileSync(join(home, ".local", "bin", "tool"), "utf8"), "the image's", "merged: the image's other entries stay");
+  assert.equal(readFileSync(join(home, "top.txt"), "utf8"), "hi");
+});

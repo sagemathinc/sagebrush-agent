@@ -1835,6 +1835,12 @@ fn progress_lines() {
 /// bytes passed through both ways. Each request is rewritten to `Connection: close` (that header is never signed), so
 /// every connection carries exactly one request and every request is logged.
 fn logging_forwarder(upstream: u16) -> (u16, Arc<Mutex<Vec<String>>>) {
+    faulting_forwarder(upstream, |_| false)
+}
+
+/// logging_forwarder, and every request whose "METHOD path" `fault` picks is answered 500 instead of forwarded: a
+/// read the store fails.
+fn faulting_forwarder(upstream: u16, fault: fn(&str) -> bool) -> (u16, Arc<Mutex<Vec<String>>>) {
     use std::net::Shutdown;
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -1856,7 +1862,12 @@ fn logging_forwarder(upstream: u16) -> (u16, Arc<Mutex<Vec<String>>>) {
                 let mut lines = text.split("\r\n");
                 let first = lines.next().unwrap_or("").to_string();
                 let mut parts = first.split(' ');
-                lg.lock().unwrap().push(format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or("")));
+                let line = format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                lg.lock().unwrap().push(line.clone());
+                if fault(&line) {
+                    let _ = write!(c, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 let mut out = format!("{first}\r\n");
                 for h in lines.filter(|h| !h.is_empty() && !h.to_ascii_lowercase().starts_with("connection:")) {
                     out.push_str(h);
@@ -1987,4 +1998,30 @@ fn an_empty_home_first_save_makes_a_snapshot() {
     assert_eq!(again["ok"], true, "{again}");
     assert_ne!(snapshot_id(&first), snapshot_id(&again));
     assert_eq!(run(&h, json!({ "op": "repo" }))["snapshots"], 2);
+}
+
+/// repo with a snapshot file that can't be read: corrupt bytes, or a GET the store fails (the library's loader skips a
+/// snapshot it can't fetch): never a short count, never "empty": list_failed, so a start can't take a repository with
+/// saves for an empty one.
+#[test]
+fn repo_fails_when_a_listed_snapshot_cant_be_read() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "repofault");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let src = tmpdir("repofault-src");
+    fs::write(src.join("f"), b"x").unwrap();
+    let b = run(&h, json!({ "op": "backup", "sources": [src], "host": "h1" }));
+    assert_eq!(b["ok"], true, "{b}");
+    // (every snapshot GET fails at the store; the listing still names it)
+    let (port, _log) = faulting_forwarder(w.s3, |l| l.starts_with("GET /qual/repofault/snapshots/"));
+    let dest = json!({
+        "type": "s3", "endpoint": format!("http://127.0.0.1:{port}"), "bucket": "qual",
+        "prefix": "repofault", "region": "us-east-1", "credential": { "secret": "dest-1" }
+    });
+    fs::remove_file(h.state.join("dest.json")).unwrap();
+    write_private(&h.state.join("dest.json"), &dest.to_string());
+    let r = run(&h, json!({ "op": "repo" }));
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(code(&r), "list_failed", "{r}");
 }

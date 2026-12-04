@@ -65,10 +65,10 @@ jobs:
           # (the installer's root rows: on ubuntu, whose runner has passwordless sudo)
           SB_TEST_SUDO: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
 
-  # The agent bundle (scripts/bundle.sh): the agent with its production dependencies, the one file a host is
-  # installed from (scripts/user-install.sh). Built twice, from two directories, to the same bytes; its file count and
-  # sha256 in the log; shown to run with nothing but Node (every dependency and the host's modules load, no npm); then
-  # this run's artifact.
+  # The agent bundles (scripts/bundle.sh): the agent with its production dependencies, the one file a host is
+  # installed from (scripts/user-install.sh), in both flavors: full (a person's own computer) and pod (no Claude Agent
+  # SDK). Each built twice, from two directories, to the same bytes; file count and sha256 in the log; shown to run
+  # with nothing but Node (scripts/bundle-check.sh); then this run's artifacts.
   bundle:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -81,32 +81,26 @@ jobs:
           node-version: 24.21.0
       - run: |
           for d in a b; do git worktree add --detach "$RUNNER_TEMP/$d" HEAD; done
-          (cd "$RUNNER_TEMP/a" && scripts/bundle.sh "$RUNNER_TEMP/bundle-a.tgz")
-          (cd "$RUNNER_TEMP/b" && scripts/bundle.sh "$RUNNER_TEMP/bundle-b.tgz")
-          cmp "$RUNNER_TEMP/bundle-a.tgz" "$RUNNER_TEMP/bundle-b.tgz"
-          mkdir "$RUNNER_TEMP/out" && mv "$RUNNER_TEMP/bundle-a.tgz" "$RUNNER_TEMP/out/sagebrush-agent-bundle-linux-x64.tgz"
-          sha256sum "$RUNNER_TEMP/out/sagebrush-agent-bundle-linux-x64.tgz"
-      # (it runs with nothing but Node: an empty environment, every dependency package.json names and the user-mode host
-      #  imported from the extracted bundle, and the CLI's usage)
-      - run: |
-          mkdir "$RUNNER_TEMP/x" && tar -xzf "$RUNNER_TEMP/out/sagebrush-agent-bundle-linux-x64.tgz" -C "$RUNNER_TEMP/x"
-          cd "$RUNNER_TEMP/x/package"
-          node=$(command -v node)
-          env -i HOME="$RUNNER_TEMP/x" PATH=/usr/bin:/bin "$node" --input-type=module -e '
-            import { readFileSync } from "node:fs";
-            const deps = Object.keys(JSON.parse(readFileSync("package.json", "utf8")).dependencies ?? {});
-            for (const d of deps) await import(d);
-            await import("./lib/fleet/host/user-mode.mjs");
-            console.log(`bundle: ${deps.length} dependencies and the user-mode host load`);'
-          # (the CLI's usage: printed, its exit status 2 as for any usage)
-          usage=$(env -i HOME="$RUNNER_TEMP/x" PATH=/usr/bin:/bin "$node" bin/sagebrush-agent.mjs host --help 2>&1 || true)
-          case $usage in "usage: sagebrush-agent host "*) ;; *) echo "no usage: $usage" >&2; exit 1 ;; esac
-          # (and the installer travels inside it: a caller that checked the bundle's sha256 runs covered bytes)
-          test -f scripts/user-install.sh
+          mkdir "$RUNNER_TEMP/out"
+          for flavor in full pod; do
+            name=sagebrush-agent-bundle-linux-x64.tgz; [ "$flavor" = full ] || name=sagebrush-agent-$flavor-bundle-linux-x64.tgz
+            (cd "$RUNNER_TEMP/a" && FLAVOR=$flavor scripts/bundle.sh "$RUNNER_TEMP/bundle-a.tgz")
+            (cd "$RUNNER_TEMP/b" && FLAVOR=$flavor scripts/bundle.sh "$RUNNER_TEMP/bundle-b.tgz")
+            cmp "$RUNNER_TEMP/bundle-a.tgz" "$RUNNER_TEMP/bundle-b.tgz"
+            mv "$RUNNER_TEMP/bundle-a.tgz" "$RUNNER_TEMP/out/$name" && rm "$RUNNER_TEMP/bundle-b.tgz"
+            scripts/bundle-check.sh "$RUNNER_TEMP/out/$name" "$flavor"
+          done
+          sha256sum "$RUNNER_TEMP"/out/*.tgz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sagebrush-agent-bundle-linux-x64
           path: ${{ runner.temp }}/out/sagebrush-agent-bundle-linux-x64.tgz
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sagebrush-agent-pod-bundle-linux-x64
+          path: ${{ runner.temp }}/out/sagebrush-agent-pod-bundle-linux-x64.tgz
           if-no-files-found: error
           retention-days: 30
 

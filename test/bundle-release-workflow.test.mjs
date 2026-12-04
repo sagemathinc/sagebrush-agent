@@ -47,3 +47,11 @@ test("attach: write only, no checkout, runs nothing from the repository, checks 
   const upload = a.indexOf('gh release upload "$TAG" "$f"');
   assert.ok(check >= 0 && upload > check, "the sha256 check comes before the upload");
 });
+
+test("the build checks out the release's own tag, and every action is pinned by its commit", () => {
+  // (dropped, the job would build whatever the event's default ref is, and attach it under the tag's version)
+  assert.match(job("build"), /\n          ref: \$\{\{ github\.event\.release\.tag_name \}\}\n/);
+  const uses = [...code(text).matchAll(/uses: (\S+)/g)].map((m) => m[1]);
+  assert.ok(uses.length >= 4, "the actions are found");
+  for (const u of uses) assert.match(u, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/, u);
+});

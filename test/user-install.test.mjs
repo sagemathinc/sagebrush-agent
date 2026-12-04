@@ -285,6 +285,28 @@ test("review 3 (at 422b0b8), backlog: a pin with a NUL is refused, as the host r
   refused(run(args(f)), /^user-install: engine_pin: .*NUL/);
 });
 
+test("review 4 (at 7bd431f), 5: a TERM right after any part moves aside or moves in puts the whole previous install back", { skip: !linux }, () => {
+  for (const at of ["node-aside", "node-in", "sagebrush-agent-aside", "sagebrush-agent-in", "bin/sagebrush-agent-aside", "bin/sagebrush-agent-in"]) {
+    const f = fixtures({ bundleEdit: (p) => writeFileSync(join(p, "bin", "sagebrush-agent.mjs"), "// old\n") });
+    assert.equal(run(args(f)).status, 0);
+    const before = { agent: readFileSync(join(f.prefix, "sagebrush-agent/bin/sagebrush-agent.mjs"), "utf8"), launcher: readFileSync(join(f.prefix, "bin/sagebrush-agent"), "utf8") };
+    const g = fixtures({ bundleEdit: (p) => writeFileSync(join(p, "bin", "sagebrush-agent.mjs"), "// new\n") });
+    const r = run(args(g, { prefix: f.prefix }), { env: { SB_USER_INSTALL_TEST_TERM_AT: at } });
+    assert.notEqual(r.status, 0, at);
+    assert.equal(readFileSync(join(f.prefix, "sagebrush-agent/bin/sagebrush-agent.mjs"), "utf8"), before.agent, at);
+    assert.equal(readFileSync(join(f.prefix, "bin/sagebrush-agent"), "utf8"), before.launcher, at);
+    assert.ok(existsSync(join(f.prefix, "node/bin/node")), at);
+    assert.deepEqual(leftovers(f.prefix), [], at);
+  }
+});
+
+test("review 4 (at 7bd431f), backlog: a prefix under a setgid directory installs (its directories inherit the bit; files never do)", { skip: !linux }, () => {
+  const f = fixtures();
+  chmodSync(join(f.root, "opt"), 0o2755);
+  const r = run(args(f));
+  assert.equal(r.status, 0, r.stderr);
+});
+
 const sudoOk = linux && process.env.SB_TEST_SUDO === "1" && spawnSync("sudo", ["-n", "true"]).status === 0;
 test("S1/B4 as root: inputs and the prefix's parent must be root-only; installed root-owned", { skip: !sudoOk && "SB_TEST_SUDO=1 with passwordless sudo" }, () => {
   const f = fixtures();

@@ -241,8 +241,9 @@ test("security review N1: a long line with no newline yet is never read again fr
   await h.tick();
   const afterFirst = read;
   for (let i = 0; i < 5; i++) { fs.appendFileSync(f, "x".repeat(1000)); await h.tick(); }
-  // (the new bytes, and at most 64 a poll for the replaced-file check: never the line again from its start)
-  assert.ok(read - afterFirst <= 5 * 1000 + 6 * 64 + 100, `only the new bytes read: ${read - afterFirst}`);
+  // (the new bytes, and a few 64-byte reads a poll for the replaced-file checks (before the cursor and before the
+  //  scan's end, each pass): never the line again from its start, 70 KB)
+  assert.ok(read - afterFirst <= 5 * 1000 + 6 * 4 * 64, `only the new bytes read: ${read - afterFirst}`);
   fs.appendFileSync(f, "\n" + line({ type: "b" }));
   await h.tick();
   await h.tick();
@@ -405,4 +406,50 @@ test("automated final round at c9e438b: a recreated log (same inode) resets and 
   const sk = st3.sent.find((m) => m.t === "skipped");
   assert.deepEqual(sk, { t: "skipped", next: head.length + longLen + 1, bytes: longLen });
   st3.close("cancel");
+});
+
+test("automated final round at 1f05c81: a long unfinished line truncated and the file regrown past it before the next poll resets and replays; a rewrite while caught_up waits for credit resets", async () => {
+  // (1) a record, an unfinished line past LINE_MAX; cut back to the cursor and two records written to the same size
+  const h = setup();
+  const f = h.file();
+  fs.writeFileSync(f, '{"n":1}\n' + "x".repeat(70_001));
+  const st = fakeStream();
+  h.p({}).run(st, { agent: A });
+  await h.tick();
+  const rec = (n, len) => { const s = `{"n":${n},"p":""}\n`; return `{"n":${n},"p":"${"p".repeat(len - s.length)}"}\n`; };
+  fs.truncateSync(f, 8);
+  fs.appendFileSync(f, rec(2, 35_000) + rec(3, 70_009 - 8 - 35_000));
+  assert.equal(fs.statSync(f).size, 70_009);
+  await h.tick();
+  await h.tick();
+  fs.appendFileSync(f, '{"n":4}\n');
+  await h.tick();
+  await h.tick();
+  const got = st.sent.map((m) => m.t === "rec" ? `${m.rec.n}@${m.next}` : m.t);
+  assert.deepEqual(got.slice(got.indexOf("reset")).filter((x) => x !== "caught_up"), ["reset", "1@8", "2@35008", "3@70009", "4@70017"]);
+  assert.equal(st.sent.filter((m) => m.t === "skipped").length, 0);
+  st.close("cancel");
+  // (2) five records sent; the file rewritten in place while caught_up waits: the fifth replaced, one more after it
+  const h2 = setup();
+  const f2 = h2.file();
+  const five = [1, 2, 3, 4, 5].map((n) => `{"n":${n}}\n`).join("");
+  fs.writeFileSync(f2, five);
+  const st2 = fakeStream();
+  const send = st2.send.bind(st2);
+  let release = null;
+  st2.send = (b) => {
+    if (release === null && JSON.parse(new TextDecoder().decode(b)).t === "caught_up") return new Promise((r) => { release = () => r(send(b)); });
+    return send(b);
+  };
+  h2.p({}).run(st2, { agent: A });
+  await h2.tick();
+  assert.equal(typeof release, "function");
+  fs.writeFileSync(f2, five.slice(0, 32) + '{"n":50}\n{"n":60}\n');
+  release();
+  await h2.tick();
+  await h2.tick();
+  const got2 = st2.sent.map((m) => m.t === "rec" ? `${m.rec.n}@${m.next}` : m.t);
+  assert.deepEqual(got2.slice(got2.indexOf("reset")), ["reset", "1@8", "2@16", "3@24", "4@32", "50@41", "60@50"]);
+  assert.equal(st2.sent.filter((m) => m.t === "skipped").length, 0);
+  st2.close("cancel");
 });

@@ -176,6 +176,10 @@ jobs:
       # the pinned build holds no trace of the test-only pause (its environment variable is named only in that code)
       # (the strict-backup rows' hooks too; the hook names are listed once, in the script)
       - run: scripts/backup-hook-trace.sh "$RUNNER_TEMP/backup-1" absent
+      # the storage prefix's contract with the release build: control's prefix, through the host, is a config this
+      # engine takes (test/fleet-host-prefix-contract.test.mjs; its real-engine row runs only here)
+      - run: npm ci --ignore-scripts
+      - run: SB_TEST_BACKUP_BIN="$RUNNER_TEMP/backup-1" node scripts/tmp-guard.mjs -- node --test test/fleet-host-prefix-contract.test.mjs
 
   # The launcher (launcher/, sagebrush-agent-launch, root-run and security-critical): its unit and CLI tests, then
   # the shipped release build. Its Landlock rows need the kernel's ABI 4; SB_TEST_REQUIRE_LANDLOCK makes a runner

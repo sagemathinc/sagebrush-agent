@@ -22,7 +22,7 @@ const NOW = 1_800_000_000_000;
 // (the chain binding's repo_id: 64 lowercase hex digits, the chain's own form)
 const REPO = "0123456789abcdef".repeat(4), OTHER = "fedcba9876543210".repeat(4), SNAP = "a".repeat(64);
 const KEY = new Uint8Array(32).fill(7), KEY_B = new Uint8Array(32).fill(9);
-const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/x/m/y/z", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
+const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/prj_0123456789abcdefghjk/m/mbr_mnpqrstvwxyz01234567/mch_89abcdefghjkmnpqrstv/", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
 const IDS = { [REPO]: await repoEngineId(REPO), [OTHER]: await repoEngineId(OTHER) };
 const OPENED = (snapshots = 2, id = REPO) => ({ ok: true, value: { repo_id: IDS[id], snapshots } });
 
@@ -59,7 +59,7 @@ test("the put handler's shapes: a 32-byte key and a 64-hex repo_id; the reposito
   assert.deepEqual(calls[0].req, { op: "repo" });
   assert.equal(calls[0].key, `${Buffer.from(KEY).toString("base64url")}\n`);
   assert.equal(calls[0].key.length, 44, "43 characters, unpadded");
-  assert.equal(calls[0].dest.prefix, CRED.prefix);
+  assert.equal(calls[0].dest.prefix, CRED.prefix.slice(0, -1), "control's prefix less its one trailing \"/\"");
   assert.ok(existsSync(join(env.shm, "restore.json")), "peeked, never taken: the restore still reads it");
   assert.deepEqual(readdirSync(env.shm), ["restore.json"], "the engine's staging is gone");
   assert.equal(keyUnproven(env.s, KEY), false);

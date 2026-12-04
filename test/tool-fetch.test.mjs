@@ -247,3 +247,17 @@ test("automated review at 915dc80: a cache under a folder others can write (anyw
   assert.deepEqual(readdirSync(dir).sort(), ["proposal.json", "proposal.json.tmp"], "no temp left behind");
   void statSync;
 });
+
+test("automated review at 6cfb5c4: a cache base that is a link to a private folder beneath one others can write is refused; a link to a safe place is fine", { skip: !linux }, async () => {
+  const { mkdirSync, symlinkSync } = await import("node:fs");
+  const open = tmpDir("sb-tool-lnk-");
+  chmodSync(open, 0o777); // (world-writable, not sticky)
+  mkdirSync(join(open, "real"), { mode: 0o700 });
+  const safe = tmpDir("sb-tool-lnk-safe-");
+  chmodSync(safe, 0o700);
+  symlinkSync(join(open, "real"), join(safe, "cache"));
+  const env = { XDG_CACHE_HOME: join(safe, "cache") };
+  assert.throws(() => privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude" }), (e) => e.code === "claude_cache" && e.message.includes(open));
+  chmodSync(open, 0o1777); // (sticky: fine, through the link too)
+  privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude" });
+});

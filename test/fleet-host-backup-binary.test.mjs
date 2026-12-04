@@ -334,3 +334,15 @@ test("stderrAudit (Codex at 06d4436): a chunk that was all progress keeps no ent
   c.add(Buffer.from("more\n"));
   assert.deepEqual([c.text(), c.parts()], ["0123456789", 1], "past the cap: dropped, not held");
 });
+
+test("restore: refused unless the caller allows it (only a user-mode host's start does); then checked as the binary checks it", () => {
+  const ok = { op: "restore", snapshot: "a".repeat(64), dest: "/h/.r/home", digests: "/h/.r/digests.json" };
+  assert.throws(() => checkRequest(ok), /unknown op/, "the supervisor's callers never send a restore");
+  assert.equal(checkRequest(ok, { allowRestore: true }), ok);
+  for (const bad of [{ ...ok, digests: "/elsewhere/digests.json" }, { ...ok, digests: "/h/.r/home/digests.json" }, { ...ok, dest: "rel/home" },
+    { ...ok, snapshot: "latest" }, { ...ok, extra: 1 }, { ...ok, path: "../up" }]) {
+    assert.throws(() => checkRequest(bad, { allowRestore: true }), /not a valid restore request/, JSON.stringify(bad));
+  }
+  assert.equal(parseResult(JSON.stringify({ ok: true, snapshot: "b".repeat(64), skipped_special: 2, digests_sha256: "c".repeat(64) }), 0, null, "", "restore").ok, true);
+  assert.equal(parseResult(JSON.stringify({ ok: true, snapshot: "b".repeat(64), skipped_special: 2 }), 0, null, "", "restore").ok, false);
+});

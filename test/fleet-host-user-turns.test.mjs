@@ -18,13 +18,13 @@ import { tmpDir } from "./tmp-dirs.mjs";
 const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
 const until = async (f, ms = 10_000) => { const end = Date.now() + ms; while (!(await f())) { if (Date.now() > end) throw new Error("timed out"); await new Promise((r) => { setTimeout(r, 20); }); } };
 
-function setup({ env = {}, clock } = {}) {
+function setup({ env = {}, clock, bins: seen } = {}) {
   const s = tmpDir("sb-user-turns-");
   const procs = new Procs(join(s, "run"));
   const marks = new TurnMarks(join(s, "turns"));
   const homeOf = (a) => { const h = join(s, "agents", a, "home"); fs.mkdirSync(h, { recursive: true }); return h; };
   // (the fake runs under node; spawnFn keeps the adapter's argv after the binary)
-  const spawnFn = (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], { ...o, env: { ...process.env, ...env } });
+  const spawnFn = (bin, argv, o) => { seen?.push(bin); return spawn(process.execPath, [FAKE, ...argv], { ...o, env: { ...process.env, ...env } }); };
   const turns = new TurnHost({ stateDir: s, procs, marks, homeOf, spawnFn, ...(clock ? { clock } : {}) });
   const replies = (a) => { try { return readFileSync(join(s, "agents", a, "replies.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   return { s, procs, marks, turns, replies };
@@ -341,4 +341,17 @@ test("groupExists: the kernel's answer for a group of our own, while it runs and
   const throws = (code) => () => { throw Object.assign(new Error(code), { code }); };
   assert.equal(groupExists(7002, throws("EPERM")), true);
   assert.equal(groupExists(7002, throws("ESRCH")), false);
+});
+
+test("install on first use: a turn runs the binary activate was given (the resolved one), not the CLI's name", async () => {
+  const seen = [];
+  const h = setup({ bins: seen });
+  const A = newId();
+  h.turns.activate(A, { cli: "claude", model: null, args: [] }, "/cache/claude/0.3.330-linux-x64/claude");
+  assert.equal(h.turns.binOf(A), "/cache/claude/0.3.330-linux-x64/claude");
+  sendLocal(h.s, A, "hello");
+  h.turns.poll();
+  await until(() => h.replies(A).some((r) => r.type === "turn_ended"));
+  assert.deepEqual([...new Set(seen)], ["/cache/claude/0.3.330-linux-x64/claude"]);
+  h.turns.stop();
 });

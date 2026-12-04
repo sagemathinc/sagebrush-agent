@@ -299,7 +299,7 @@ test("a FIFO in place of stop.json, save.json or repo.key never blocks the stop:
     const last = lines.at(-1);
     if (which === "stop") assert.equal(last.stop_file, "invalid");
     if (which === "cred") assert.deepEqual(last, { save_failed: "storage" });
-    if (which === "key") assert.deepEqual(last, { saved: null }, "a FIFO is no key");
+    if (which === "key") assert.deepEqual(last, { save_failed: "error" }, "a FIFO is a key file that can't be read: never no key");
   }
 });
 
@@ -500,4 +500,37 @@ test("a handoff directory inside the home is refused: the staged key and credent
   assert.equal(r.code, 4);
   assert.deepEqual(lines.slice(-2), [{ warning: "staging_in_home" }, { save_failed: "error", stop_file: "missing" }]);
   assert.deepEqual(readdirSync(shm), [], "nothing staged in the home");
+});
+
+test("a key that is there but can't be read is save_failed, never 'nothing to save': an I/O error opening or reading it, or not a private file", async () => {
+  const realFs = await import("node:fs");
+  const eio = () => Object.assign(new Error("EIO"), { code: "EIO" });
+  for (const [name, patch] of [
+    ["EIO on open", { openSync: (p, ...a) => (String(p).endsWith("repo.key") ? (() => { throw eio(); })() : realFs.openSync(p, ...a)) }],
+    ["EIO on read", { readFileSync: (f, ...a) => (typeof f === "number" && readsKey.has(f) ? (() => { throw eio(); })() : realFs.readFileSync(f, ...a)),
+      openSync: (p, ...a) => { const fd = realFs.openSync(p, ...a); if (String(p).endsWith("repo.key")) readsKey.add(fd); return fd; } }],
+  ]) {
+    var readsKey = new Set();
+    const env = setup({ stop: STOP, cred: CRED });
+    const lines = [];
+    const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST,
+      isTmpfs: () => true, fsx: { ...realFs, ...patch }, now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+    assert.equal(r.code, 4, name);
+    assert.deepEqual(lines.at(-1), { save_failed: "error" }, name);
+    assert.ok(lines.some((l) => l.warning === "dev_repo_key_unreadable"), `${name}: said why`);
+  }
+  // (a key file that isn't private: there, but not usable)
+  const env = setup({ stop: STOP, cred: CRED });
+  chmodSync(join(env.s, "repo.key"), 0o644);
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST,
+    isTmpfs: () => true, now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { save_failed: "error" });
+  // (and a key file that isn't there at all is still 'no key')
+  const none = setup({ stop: STOP, cred: CRED, key: null });
+  const l2 = [];
+  assert.equal((await stopSave({ s: none.s, home: none.home, shm: none.shm, pin: { aud: DEV_AUD }, devRepoKey: true, isTmpfs: () => true, now: () => NOW,
+    say: (x) => l2.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") })).code, 0);
+  assert.deepEqual(l2.at(-1), { saved: null });
 });

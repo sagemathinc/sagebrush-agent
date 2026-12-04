@@ -98,6 +98,22 @@ test("dispatch gates every open before open_ok (audited, every refusal included)
   H.stop();
 });
 
+test("while the start restores (hub.restoring), every open but the repokey put is refused, audited as restoring; served, they open again", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  const H = serveStreams(hub, { providers: new Map([...providers(runs), ["repokey", echo(runs)]]), agentExists: (a) => a === "a", audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  hub.restoring = true;
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const open = async (type, meta = {}) => { const r = code(() => cl.open(type, meta)); await w.run(); return r; };
+  for (const [type, meta] of [["chat", { agent: "a" }], ["files", {}], ["kernel", {}], ["terminal", {}]]) assert.equal(await open(type, meta), "forbidden", type);
+  assert.equal(await open("repokey"), "ok", "the put opens: the start waits for it");
+  assert.deepEqual(lines.filter((l) => l.outcome === "refuse").map((l) => l.reason), ["restoring", "restoring", "restoring", "restoring"]);
+  hub.restoring = false;
+  assert.equal(await open("chat", { agent: "a" }), "ok");
+  assert.equal(await open("kernel"), "ok");
+  H.stop();
+});
+
 test("an agent-scope streams session: its own agent's chat and files only, never kernel or terminal (no-engine-right), whatever the grant says", async () => {
   const w = world(), hub = hubOf(), runs = [];
   const H = serveStreams(hub, { providers: providers(runs), agentExists: () => true, streamsOpts: { clock: w.clock } });

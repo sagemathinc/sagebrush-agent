@@ -20,13 +20,13 @@ from sagebrush_fleet import (  # noqa: E402
 )
 from sagebrush_fleet.candidates import FLEET_LISTEN_PORT, dial_allowed, parse_ip  # noqa: E402
 from sagebrush_fleet.host_message import check_agent_message, pair_allowed, verify_host_message  # noqa: E402
-from sagebrush_fleet.chain import check_repo_key, repo_key_fp  # noqa: E402
+from sagebrush_fleet.chain import check_repo_key, repo_key_fp, repo_status  # noqa: E402
 from sagebrush_fleet.fleet_head import FRESHNESS_CONTROL_EVENTS, FRESHNESS_DEADLINE_MS, finalize_fleet_head, fresh_init, freshness, verify_fleet_head  # noqa: E402
 from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export  # noqa: E402
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 683, "hpke": 34}
+COUNTS = {"fleet": 730, "hpke": 34}
 
 
 def load(name):
@@ -428,6 +428,13 @@ class FleetFixtures(Cases):
 
         self.each("repo_bindings", ((c["name"], run(c), c["answer"] if c["expect"] == "ok" else c["expect"]) for c in RB["lookups"]))
 
+        def status(c):
+            out = {}
+            got = result(lambda: out.setdefault("r", repo_status(chains[c["chain"]], RB["project"], c["machine"])))
+            return json.dumps(out["r"], sort_keys=True) if got == "ok" else got
+
+        self.each("repo_status", ((c["name"], status(c), json.dumps(c["status"], sort_keys=True) if c["expect"] == "ok" else c["expect"]) for c in RB["statuses"]))
+
         def fp(c):
             out = {}
             got = result(lambda: out.setdefault("r", repo_key_fp(self.F["ids"]["fleet"], c["project"], c["machine"], unb64(c["key"]))))
@@ -438,7 +445,7 @@ class FleetFixtures(Cases):
     def test_zz_every_case_ran(self):
         """(named to run last in the class) the JavaScript checker's count of cases, all of them run here"""
         groups = ["canonical", "base64url", "ids", "ed25519", "chain", "service_keys", "lease_chain", "lease_keys", "lease_requests", "leases", "fence_acks", "envelopes", "grants", "grant_acks", "host_ops", "approvals",
-                  "transfer_receipts", "transfer_hosts", "bound_records", "browser_sessions", "host_candidates", "usable_candidates", "dial_allowed", "host_messages", "network_pairs", "fleet_heads", "freshness", "repo_bindings", "repo_fingerprints"]
+                  "transfer_receipts", "transfer_hosts", "bound_records", "browser_sessions", "host_candidates", "usable_candidates", "dial_allowed", "host_messages", "network_pairs", "fleet_heads", "freshness", "repo_bindings", "repo_status", "repo_fingerprints"]
         missing = [g for g in groups if g not in Cases.ran]
         if missing:
             self.skipTest(f"run alone: {missing} not run")

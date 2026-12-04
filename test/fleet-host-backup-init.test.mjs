@@ -427,6 +427,63 @@ test("row 8, --discard: from begun, and from repo after repository_missing or op
   assert.deepEqual(tree(none), { units: { dir: lstatSync(none.unitDir).mode & 0o7777 } });
 });
 
+test("the chain's repoStatus, asked before init or a resume: an ended repo refuses not_granted (nothing written, no binary call); never or a binding proceed; --discard doesn't ask", async () => {
+  const BOUND = { binding: { repo_id: "ab".repeat(32), key_fp: "A".repeat(43), seq: 3 } };
+  // A fresh init: ended refuses before any write; a malformed status refuses bad_form; "never" and a binding initialize.
+  for (const [status, expect] of [["ended", "not_granted"], ["unbound", "bad_form"], [null, "bad_form"], [{ binding: null }, "bad_form"], ["never", null], [BOUND, null]]) {
+    const w = world();
+    const asked = [];
+    w.deps.repoStatus = () => { asked.push(1); return status; };
+    const before = tree(w);
+    if (expect) {
+      await rejects(init(input(), w.deps, w.opts()), expect);
+      assert.deepEqual(tree(w), before, `${JSON.stringify(status)}: nothing written`);
+      assert.deepEqual(w.repo.calls, [], `${JSON.stringify(status)}: no binary call`);
+      assert.equal(w.tty.text, "", `${JSON.stringify(status)}: nothing shown`);
+    } else {
+      assert.deepEqual(await init(input(), w.deps, w.opts()), { initialized: true }, JSON.stringify(status));
+      assertInitialized(w);
+    }
+    assert.deepEqual(asked, [1], "asked once");
+  }
+  // A resume from repo (its init never committed): ended refuses before the probe, so init isn't run again; the
+  // journal and init's files stay. Once the status is a binding again, the resume completes.
+  {
+    const w = world();
+    w.repo.faults.init.push({ ok: false, code: "destination_unavailable" });
+    await rejects(init(input(), w.deps, w.opts()), "destination_unavailable");
+    w.repo.calls.length = 0;
+    w.deps.repoStatus = async () => "ended";
+    const before = tree(w);
+    await rejects(init(null, w.deps, w.opts()), "not_granted");
+    assert.deepEqual(tree(w), before, "nothing written or removed");
+    assert.deepEqual(w.repo.calls, [], "no probe, no init");
+    assert.deepEqual(journal(w), { v: 1, phase: "repo", attempt: 1 });
+    // (--discard doesn't ask: it only removes init's own files)
+    w.deps.repoStatus = () => { throw new Error("asked"); };
+    assert.deepEqual(await init(null, w.deps, w.opts({ discard: true })), { discarded: true });
+    assert.deepEqual(initFiles(w), []);
+  }
+  // A resume from shown: ended refuses too (backup is never enabled for an ended repo).
+  {
+    const w = world();
+    w.tty.answers.push(null);
+    await rejects(init(input(), w.deps, w.opts()), "in_progress");
+    assert.equal(journal(w).phase, "shown");
+    w.deps.repoStatus = () => "ended";
+    await rejects(init(null, w.deps, w.opts()), "not_granted");
+    assert.equal(journal(w).phase, "shown");
+    w.deps.repoStatus = () => BOUND;
+    assert.deepEqual(await init(null, w.deps, w.opts()), { initialized: true });
+  }
+  // Through the command: the seam reaches init, and the line is the code only.
+  {
+    const w = world();
+    assert.deepEqual(await backupInitCommand(["init"], cmdDeps(w, { repoStatus: () => "ended" })), { code: 1, line: { v: 1, refused: "not_granted" } });
+    assert.deepEqual(w.repo.calls, []);
+  }
+});
+
 test("row 11 (T1), a confirmed init's own enable: admitted past its own enabled; nothing written twice; any other enabled refuses", async () => {
   // A crash after enabled is written, before the units: the next init is admitted and finishes.
   {

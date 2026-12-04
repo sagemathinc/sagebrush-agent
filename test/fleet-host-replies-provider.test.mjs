@@ -11,6 +11,7 @@ import { LINE_MAX, MESSAGE_MAX, metaOk, PER_SESSION, repliesProvider, TAIL_BYTES
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const A = "a".repeat(26);
+const B = `${"b".repeat(25)}a`; // (another agent id, in the id form)
 
 /** A stand-in stream: what's sent (decoded), how it closed, and page input to push. */
 function fakeStream({ cap = CAPS.replies } = {}) {
@@ -54,7 +55,7 @@ test("meta: { agent } or { agent, from } only; an unknown agent is refused; a fi
   const sess = {};
   const one = h.p(sess);
   assert.equal(one.accept({ agent: A }), true);
-  assert.equal(one.accept({ agent: "b".repeat(26) }), "forbidden");
+  assert.equal(one.accept({ agent: B }), "forbidden");
   assert.equal(one.accept({ agent: A, nope: 1 }), "forbidden");
   const streams = [];
   for (let i = 0; i < PER_SESSION; i++) { const st = fakeStream(); streams.push(st); one.run(st, { agent: A }); }
@@ -103,7 +104,6 @@ test("no cursor on a long file: the last TAIL_BYTES from their first whole line;
   assert.equal(st.sent.at(-1).t, "caught_up");
   assert.equal(st.sent.at(-1).next, Buffer.byteLength(body));
   st.close("cancel");
-  const B = "b".repeat(26);
   h.known.add(B);
   const st2 = fakeStream();
   h.p({}).run(st2, { agent: B });
@@ -228,4 +228,111 @@ test("a record whose message wouldn't fit the cap is sent as skipped (the guard,
   await h.tick();
   assert.deepEqual(st.sent.map((m) => m.t), ["rec", "skipped", "rec", "caught_up"]);
   st.close("cancel");
+});
+
+test("security review N1: a long line with no newline yet is never read again from its start; it's skipped once its newline comes", async () => {
+  let read = 0;
+  const counting = { ...fs, readSync: (fd, buf, off, len, at) => { const n = fs.readSync(fd, buf, off, len, at); read += n; return n; } };
+  const h = setup({ fsx: counting });
+  const f = h.file();
+  fs.writeFileSync(f, line({ type: "a" }) + "x".repeat(LINE_MAX + 10_000));
+  const st = fakeStream();
+  h.p({}).run(st, { agent: A, from: 0 });
+  await h.tick();
+  const afterFirst = read;
+  for (let i = 0; i < 5; i++) { fs.appendFileSync(f, "x".repeat(1000)); await h.tick(); }
+  assert.ok(read - afterFirst <= 5 * 1000 + 100, `only the new bytes read: ${read - afterFirst}`);
+  fs.appendFileSync(f, "\n" + line({ type: "b" }));
+  await h.tick();
+  await h.tick();
+  assert.deepEqual(st.sent.filter((m) => m.t !== "caught_up").map((m) => m.t), ["rec", "skipped", "rec"]);
+  assert.equal(st.sent.find((m) => m.t === "skipped").bytes, LINE_MAX + 10_000 + 5000);
+  st.close("cancel");
+});
+
+test("security review N2: the agent must be an agent id in form, before the host's own check", () => {
+  assert.equal(metaOk({ agent: "not-an-id" }), false);
+  assert.equal(metaOk({ agent: "a".repeat(27) }), false);
+  assert.equal(metaOk({ agent: B }), true);
+});
+
+test("automated review at cc8a532 (3): a tail window starting exactly at a line keeps that line; one inside a long unfinished line skips it to its end, never inventing a record from its tail", async () => {
+  const h = setup();
+  const f = h.file();
+  const first = line({ n: 1 });
+  // (the window, the last TAIL_BYTES, starts exactly at the line `first`)
+  const pad = line({ type: "pad", text: "p".repeat(500) }).repeat(1000);
+  fs.writeFileSync(f, pad + first + "z".repeat(TAIL_BYTES - Buffer.byteLength(first)));
+  // (make the file end exactly TAIL_BYTES after `first` starts, the last line still unfinished)
+  const size = fs.statSync(f).size;
+  assert.equal(size - (Buffer.byteLength(pad)), TAIL_BYTES);
+  const st = fakeStream();
+  h.p({}).run(st, { agent: A });
+  await h.tick();
+  assert.deepEqual(st.sent[0], { t: "rec", next: Buffer.byteLength(pad) + Buffer.byteLength(first), rec: { n: 1 } });
+  st.close("cancel");
+  // (a window inside one long line with no newline: the "{}" that ends it later is that line's end, not a record)
+  const h2 = setup();
+  const f2 = h2.file();
+  fs.writeFileSync(f2, "x".repeat(TAIL_BYTES + 1));
+  const st2 = fakeStream();
+  h2.p({}).run(st2, { agent: A });
+  await h2.tick();
+  fs.appendFileSync(f2, "{}\n" + line({ type: "after" }));
+  await h2.tick();
+  await h2.tick();
+  assert.deepEqual(st2.sent.filter((m) => m.t !== "caught_up").map((m) => m.t === "rec" ? m.rec.type ?? "{}" : m.t), ["skipped", "after"]);
+  st2.close("cancel");
+});
+
+test("automated review at cc8a532 (4): five opens at the same moment: the fifth is refused \"limit\" at accept, never accepted then closed", () => {
+  const h = setup();
+  const sess = {}, one = h.p(sess);
+  for (let i = 0; i < PER_SESSION; i++) assert.equal(one.accept({ agent: A }), true, `open ${i + 1}`);
+  assert.equal(one.accept({ agent: A }), "limit");
+});
+
+test("automated review at cc8a532 (7, 8): a line that isn't strict UTF-8, or a JSON object too deep to encode again, is skipped and the stream goes on", async () => {
+  const h = setup();
+  const f = h.file();
+  const bad = Buffer.concat([Buffer.from('{"x":"a'), Buffer.from([0xff]), Buffer.from('b"}\n')]);
+  const deep = `{"d":${"[".repeat(5000)}${"]".repeat(5000)}}\n`;
+  fs.writeFileSync(f, Buffer.concat([bad, Buffer.from(deep), Buffer.from(line({ type: "ok" }))]));
+  const st = fakeStream();
+  h.p({}).run(st, { agent: A });
+  await h.tick();
+  assert.equal(st.sent[0].t, "skipped");
+  assert.equal(st.sent[0].bytes, bad.length - 1);
+  assert.ok(["skipped", "rec"].includes(st.sent[1].t), "the deep one: sent if it encodes, else skipped, never a crash");
+  assert.equal(st.sent.find((m) => m.t === "rec" && m.rec.type === "ok")?.rec.type, "ok");
+  assert.equal(st.closedWith, null);
+  st.close("cancel");
+});
+
+test("automated review at cc8a532 (9): the agent leaving while a send waits for credit closes \"gone\" without the page reading on; a file put in place of another starts over (reset)", async () => {
+  const h = setup();
+  h.file();
+  fs.writeFileSync(h.file(), line({ type: "a" }));
+  let hold;
+  const st = fakeStream();
+  const send = st.send.bind(st);
+  st.send = (b) => (hold ? new Promise(() => {}) : send(b));
+  hold = true;
+  h.p({}).run(st, { agent: A });
+  await h.tick();
+  h.known.delete(A);
+  await h.tick();
+  assert.deepEqual(st.closedWith, ["error", "gone"]);
+  // (replaced by a new file, larger than the cursor: reset, then its records)
+  const h2 = setup();
+  const f = h2.file();
+  fs.writeFileSync(f, line({ type: "old" }));
+  const st2 = fakeStream();
+  h2.p({}).run(st2, { agent: A });
+  await h2.tick();
+  fs.rmSync(f);
+  fs.writeFileSync(f, line({ type: "new1" }) + line({ type: "new2" }));
+  await h2.tick();
+  assert.deepEqual(st2.sent.slice(-3).map((m) => m.t === "rec" ? m.rec.type : m.t), ["reset", "new1", "new2"]);
+  st2.close("cancel");
 });

@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { decodeSt, encodeBody, fragment, reader, ST_OPS } from "../lib/fleet/channel/frames.mjs";
+import { decodeSt, encodeBody, fragment, reader, ST_OPS, STREAM_TYPES } from "../lib/fleet/channel/frames.mjs";
 import { CAPS, CHUNK, INBOX, INBOX_BYTES, INITIAL, KEEP_MS, RESUME_MS, SENT_COUNT, STREAMS, WAITING, streams } from "../lib/fleet/channel/streams.mjs";
 import { handshake, manualClock, settle, sink, code } from "./fleet-channel-harness.mjs";
 
@@ -92,6 +92,24 @@ for (const type of ["kernel", "browser"]) test(`a ${type} message of 4 MiB flows
   assert.equal(got.length, big.length);
   assert.ok(Buffer.from(got.buffer, got.byteOffset, got.byteLength).equals(Buffer.from(big.buffer)), "every byte arrives, in order");
   assert.equal(await code(() => st.send(new Uint8Array(CAPS[type] + 1))), "limit");
+});
+
+test("repokey (Codex 6): every stream type has a cap; a repokey message is at most 4 KiB, whole at 4,096 bytes and refused at 4,097", async () => {
+  for (const type of STREAM_TYPES) assert.ok(Number.isSafeInteger(CAPS[type]) && CAPS[type] > 0, `${type} has a cap`);
+  assert.equal(CAPS.repokey, 4096);
+  const w = pair();
+  const all = [];
+  w.server.handle("repokey", async (st) => { for await (const m of st) all.push(m); }, OPEN);
+  const p = w.client.open("repokey", {});
+  await w.run();
+  const st = await p;
+  const done = st.send(new Uint8Array(4096));
+  await w.run();
+  await done;
+  await w.run();
+  assert.equal(all.length, 1);
+  assert.equal(all[0].length, 4096);
+  assert.equal(await code(() => st.send(new Uint8Array(4097))), "limit");
 });
 
 test("round-robin: a terminal keystroke is not held behind a kernel flood", async () => {

@@ -88,6 +88,11 @@ if [ "$uid" = 0 ]; then
 fi
 mkdir -p -- "$prefix"
 [ ! -L "$prefix" ] || die untrusted_path "the prefix is a link: $prefix"
+# (one install into a prefix at a time: a failing run's rollback would otherwise undo another run's finished install.
+#  The lock goes with the process, however it ends)
+command -v flock >/dev/null || die usage "flock (util-linux) is needed"
+exec 9>>"$prefix/.user-install.lock"
+flock -n 9 || die io "another install into $prefix is running"
 
 tmp='' stage='' in_txn=0
 # (an interrupted run that was swapping the parts in puts every previous part back; then the staging and temp
@@ -113,7 +118,8 @@ take node.tar "$node_in" "$node_sha"
 take bundle.tgz "$bundle_in" "$bundle_sha"
 take engine "$engine_in" "$engine_sha"
 
-# (S3: names first, before anything is written: none absolute, none with a .. component)
+# (S3: names first, before anything is written: none absolute, none with a .. component; and, after extraction, none
+#  with a newline)
 names_ok() { # TARFILE Z
   tar -t"$2"f "$1" 2>/dev/null | while IFS= read -r n; do
     case $n in /*|..|../*|*/..|*/../*) echo "$n"; exit 0 ;; esac
@@ -170,6 +176,8 @@ pinf="$stage/agent/lib/fleet/host/backup.sha256"
 [ -f "$pinf" ] && [ ! -L "$pinf" ] || die engine_pin "the bundle has no lib/fleet/host/backup.sha256"
 pin=$(head -c 64 -- "$pinf")
 pinsz=$(wc -c < "$pinf")
+# (a NUL would vanish from the shell's reading below, and the host refuses it: refused here)
+[ "$(tr -d '\000' < "$pinf" | wc -c)" -eq "$pinsz" ] || die engine_pin "the bundle's backup.sha256 holds a NUL"
 { [ "$pinsz" -eq 88 ] || [ "$pinsz" -eq 89 ]; } && printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{64}' \
   && [ "$(cat -- "$pinf")" = "$pin  sagebrush-agent-backup" ] || die engine_pin "the bundle's backup.sha256 is not one pin line"
 [ "$pin" = "$engine_sha" ] || die engine_pin "the engine's sha256 $engine_sha is not the bundle's pin $pin"

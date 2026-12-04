@@ -268,13 +268,31 @@ test("review 2 (at 05a03e9), 6: a link hidden in an unreadable directory, and a 
   refused(run(args(g, { prefix: "//" })), /^user-install: usage: --prefix must not be \//);
 });
 
+test("review 3 (at 422b0b8), 2: a second install into a prefix while one runs is refused, never overlapped", { skip: !linux }, () => {
+  const f = fixtures();
+  mkdirSync(f.prefix);
+  // (the lock held by another process for the whole run)
+  const r = spawnSync("flock", [join(f.prefix, ".user-install.lock"), "sh", SCRIPT, ...args(f)], { encoding: "utf8" });
+  refused(r, /^user-install: io: another install into .* is running$/m);
+  assert.ok(!existsSync(join(f.prefix, "sagebrush-agent")));
+  assert.deepEqual(leftovers(f.prefix), []);
+  // (and once it's free, the install goes ahead)
+  assert.equal(run(args(f)).status, 0);
+});
+
+test("review 3 (at 422b0b8), backlog: a pin with a NUL is refused, as the host refuses it", { skip: !linux }, () => {
+  const f = fixtures({ bundleEdit: (p) => { const q = join(p, "lib/fleet/host/backup.sha256"); writeFileSync(q, readFileSync(q, "utf8").replace("\n", "\0")); } });
+  refused(run(args(f)), /^user-install: engine_pin: .*NUL/);
+});
+
 const sudoOk = linux && process.env.SB_TEST_SUDO === "1" && spawnSync("sudo", ["-n", "true"]).status === 0;
 test("S1/B4 as root: inputs and the prefix's parent must be root-only; installed root-owned", { skip: !sudoOk && "SB_TEST_SUDO=1 with passwordless sudo" }, () => {
   const f = fixtures();
   // (the fixtures, as the user made them, are not root-owned: refused)
   refused(run(args(f), { sudo: true }), /^user-install: untrusted_path: .*not root-only/);
   // (root-owned copies under a root-only directory)
-  const safe = "/opt/sb-user-install-test-" + process.pid;
+  // (directly under /: a runner's /opt need not be root-only)
+  const safe = "/sb-user-install-test-" + process.pid;
   const sh = (cmd) => { const r = spawnSync("sudo", ["-n", "/bin/sh", "-c", cmd], { encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); };
   sh(`mkdir -m 0755 ${safe} ${safe}/in && cp ${f.node} ${f.bundle} ${f.engine} ${safe}/in/ && chmod 0644 ${safe}/in/*`);
   try {

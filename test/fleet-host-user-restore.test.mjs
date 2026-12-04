@@ -208,22 +208,20 @@ test("a stopped start: the engine call gets the signal; once stopped nothing is 
 });
 
 test("a move that fails part way puts everything back: the originals intact, nothing of the snapshot in the home", async () => {
+  // (directories, so an undone step can't be papered over by a rename that replaces a file)
   const env = setup();
-  writeFileSync(join(env.home, "a.txt"), "orig a");
-  writeFileSync(join(env.home, "b.txt"), "orig b");
+  for (const d of ["a", "b"]) { mkdirSync(join(env.home, d)); writeFileSync(join(env.home, d, "orig"), `orig ${d}`); }
   let installs = 0;
   const fsx = { ...realFs, renameSync: (from, to) => {
     if (String(from).includes(`/${STAGE_DIR}-`) && String(from).includes("/home/") && !String(to).includes(`/${STAGE_DIR}-`) && ++installs === 2) throw Object.assign(new Error("EIO"), { code: "EIO" });
     return realFs.renameSync(from, to);
   } };
-  const { r, lines } = await restore(env, { fsx, answers: { restore: writes({ "a.txt": "new a", "b.txt": "new b" }) } });
+  const { r, lines } = await restore(env, { fsx, answers: { restore: writes({ "a/new": "new a", "b/new": "new b" }) } });
   assert.equal(r.code, 4);
   assert.deepEqual(lines.at(-1), { restore_failed: "error" });
-  assert.equal(readFileSync(join(env.home, "a.txt"), "utf8"), "orig a");
-  assert.equal(readFileSync(join(env.home, "b.txt"), "utf8"), "orig b");
+  for (const d of ["a", "b"]) assert.deepEqual(readdirSync(join(env.home, d)), ["orig"], `${d}: the original, and nothing restored`);
   assert.deepEqual(readdirSync(env.home).filter((n) => n.startsWith(STAGE_DIR)), [], "rolled back: staging gone");
 });
-
 test("names are moved by their own bytes: a name that isn't UTF-8 and a different one that decodes alike both survive", async () => {
   const env = setup();
   const lossy = Buffer.concat([Buffer.from("f"), Buffer.from([0xff])]);   // (raw 0xff: not UTF-8)

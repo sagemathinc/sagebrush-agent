@@ -597,3 +597,24 @@ test("a start whose restore didn't complete still says saved:null at the stop, e
   assert.equal(r.code, 0);
   assert.deepEqual(lines.at(-1), { saved: null });
 });
+
+test("a handoff path owned by another user, or a plain file in its place, is never the handoff: save_failed error, nothing taken", async () => {
+  const realFs = await import("node:fs");
+  // (another user's directory: the lstat stand-in reports a foreign owner, all else real)
+  const env = setup({ stop: STOP, cred: CRED });
+  const fsx = { ...realFs, lstatSync: (p, ...a) => { const st = realFs.lstatSync(p, ...a); return String(p) === env.shm ? Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: st.uid + 1 }) : st; } };
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST,
+    isTmpfs: () => true, fsx, now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines, [{ warning: "handoff_not_private" }, { save_failed: "error" }]);
+  assert.ok(existsSync(join(env.shm, "save.json")), "not taken");
+  // (a private regular file where the directory should be)
+  const env2 = setup({ stop: STOP });
+  realFs.rmdirSync(env2.shm);
+  writeFileSync(env2.shm, "not a directory"); chmodSync(env2.shm, 0o600);
+  const out = await save(env2);
+  assert.equal(out.r.code, 4);
+  assert.deepEqual(out.lines, [{ warning: "handoff_not_private" }, { save_failed: "error" }]);
+  assert.equal(readFileSync(env2.shm, "utf8"), "not a directory");
+});

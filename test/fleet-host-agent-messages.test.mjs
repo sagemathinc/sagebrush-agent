@@ -1340,6 +1340,92 @@ test("a pending broadcast's recipients' outcomes are never pruned: a final refus
   assert.equal(o3.keeps(j1), true);
 });
 
+test("parallel tool calls queue at the MCP side, never past the endpoint's connections: 32 simultaneous message_send calls through the real endpoint and staged sends are all accepted", async (t) => {
+  const s = tmpDir("sb-mcp-par-"), a = newId(), to = newId();
+  const outbox = new Outbox(s, { self: SELF.host });
+  const api = agentSend({ self: SELF.host, outbox, sender: { kick: () => {} }, grantEntry: (x) => (x === a ? { agent: a, broker: ["messages"], tags: [] } : null), active: () => true });
+  const ep = agentEndpoints({ stateDir: s, api: () => api });
+  t.after(() => ep.closeAll());
+  await ep.open(a);
+  const rs = await Promise.all(Array.from({ length: 32 }, (_, i) => callTool(socketPath(s, a), "message_send", { to, text: `p${i}` })));
+  assert.equal(rs.filter((r) => !r.isError).length, 32, JSON.stringify(rs.find((r) => r.isError)));
+  assert.equal(outbox.pending().length, 32);
+});
+
+test("deliverMany keeps order past a file the ledger doesn't know: a batch whose first seq another inbox message holds lands after it, in the batch's order", async () => {
+  const s = tmpDir("sb-batch-foreign-"), pdir = join(s, "peer"), host = newId(), A = newId(), S = 8_000_000;
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S });
+  const m = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body, from: { kind: "agent", name: "x@h" } });
+  mkdirSync(join(s, "inbox", A), { recursive: true });
+  writeFileSync(join(s, "inbox", A, `${S}.json`), JSON.stringify({ seq: S, ...m("regular") }));
+  const r = await L.deliverMany(["first", "second"].map((body) => ({ from_host: host, id: newId(), agent: A, not_after_ms: S + 60_000, m: m(body) })));
+  assert.ok(r.every((x) => Number.isSafeInteger(x.seq)), JSON.stringify(r));
+  const inbox = readdirSync(join(s, "inbox", A)).filter((f) => f.endsWith(".json")).map((f) => [Number(f.slice(0, -5)), JSON.parse(readFileSync(join(s, "inbox", A, f), "utf8")).body]).sort((x, y) => x[0] - y[0]).map(([, b]) => b);
+  assert.deepEqual(inbox, ["regular", "first", "second"]);
+});
+
+test("deliverMany never delivers late the slow way either: an item sent to deliver by a taken seq, whose end passes while the batch writes, isn't delivered", async () => {
+  const s = tmpDir("sb-batch-slow-late-"), pdir = join(s, "peer"), host = newId(), A = newId(), B = newId(), S = 8_000_000;
+  let clock = S;
+  const promises = new Proxy(fs.promises, { get: (o, k) => (k === "open" ? async (t, ...r) => { if (String(t).includes(B)) clock += 120_000; return o.open(t, ...r); } : o[k]) });
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "promises" ? promises : o[k]) });
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => clock, fsx });
+  const m = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body, from: { kind: "agent", name: "x@h" } });
+  mkdirSync(join(s, "inbox", A), { recursive: true });
+  writeFileSync(join(s, "inbox", A, `${S}.json`), JSON.stringify({ seq: S, ...m("regular") }));
+  const late = { from_host: host, id: newId(), agent: A, not_after_ms: S + 60_000, m: m("late") };
+  const r = await L.deliverMany([late, { from_host: host, id: newId(), agent: B, not_after_ms: S + 900_000, m: m("fine") }]);
+  assert.equal(r[0].error?.code, "expired", JSON.stringify(r));
+  assert.ok(Number.isSafeInteger(r[1].seq));
+  assert.deepEqual(readdirSync(join(s, "inbox", A)).filter((f) => f.endsWith(".json")), [`${S}.json`], "only the regular message");
+});
+
+test("recovery keeps what it can't prove answered: with the outcomes' sync failing at reopen, pruning past DONE_KEEP removes no leftover pending file; an unreadable pending broadcast keeps its recipients' outcomes; an unreadable refusal isn't completed as unknown", async () => {
+  const filler = (s, n) => { for (let i = 0; i < n; i++) { const id = newId(); writeFileSync(join(s, "outbox", "done", `${id}.json`), JSON.stringify({ id, from_agent: newId(), to_host: SELF.host, to_agent: newId(), status: "delivered", reason: null, at_ms: Date.now() + 1000 + i })); } };
+  const failing = (pred) => new Proxy(fs, { get: (o, k) => (k === "fsyncSync" && pred.sync ? (fd) => { if (pred.sync(fd)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return o.fsyncSync(fd); }
+    : k === "readFileSync" && pred.read ? (p, ...r) => { if (pred.read(String(p))) throw Object.assign(new Error("EIO"), { code: "EIO" }); return o.readFileSync(p, ...r); } : o[k]) });
+  // (a leftover pending file whose outcome is old, DONE_KEEP newer outcomes, and the outcomes' sync failing once at reopen)
+  {
+    const s = tmpDir("sb-rec-prune-"), outbox = new Outbox(s, { self: SELF.host });
+    const m = outbox.enqueue({ from_agent: newId(), to_host: SELF.host, to_agent: newId(), text: "answered" });
+    writeFileSync(join(s, "outbox", "done", `${m.id}.json`), JSON.stringify({ id: m.id, from_agent: m.from_agent, to_host: m.to_host, to_agent: m.to_agent, status: "delivered", reason: null, at_ms: 1 }));
+    filler(s, DONE_KEEP + 5);
+    const done = fs.realpathSync(join(s, "outbox", "done"));
+    let once = true;
+    new Outbox(s, { self: SELF.host, fsx: failing({ sync: (fd) => once && fs.readlinkSync(`/proc/self/fd/${fd}`) === done && !(once = false) }) });
+    assert.ok(existsSync(join(s, "outbox", "pending", `${m.id}.json`)), "the leftover pending file kept");
+  }
+  // (a pending broadcast unreadable at reopen, with DONE_KEEP newer outcomes: its refusal is kept, and never carried after)
+  {
+    const s = tmpDir("sb-rec-bcast-"), outbox = new Outbox(s, { self: SELF.host });
+    const r1 = newId(), r2 = newId();
+    const b = outbox.enqueueBroadcast({ from_agent: newId(), to: [r1, r2].map((agent) => ({ host: SELF.host, agent })), text: "to two" });
+    const id1 = recipientId(b.id, SELF.host, r1);
+    await outbox.finishMany([{ id: id1, status: "refused", reason: "not_granted" }]);
+    filler(s, DONE_KEEP + 5);
+    const pend = join(s, "outbox", "pending", `${b.id}.json`);
+    new Outbox(s, { self: SELF.host, fsx: failing({ read: (p) => p === pend }) });
+    assert.ok(existsSync(join(s, "outbox", "done", `${id1}.json`)), "its refusal kept");
+    assert.deepEqual(new Outbox(s, { self: SELF.host }).pending().map((x) => x.id), [recipientId(b.id, SELF.host, r2)], "the refused recipient never carried");
+  }
+  // (a one-recipient broadcast whose refusal is unreadable at reopen: not completed as unknown; a healthy load completes it with the refusal)
+  {
+    const s = tmpDir("sb-rec-unknown-"), outbox = new Outbox(s, { self: SELF.host });
+    const r1 = newId();
+    const b = outbox.enqueueBroadcast({ from_agent: newId(), to: [{ host: SELF.host, agent: r1 }], text: "to one" });
+    const id1 = recipientId(b.id, SELF.host, r1);
+    // (its refusal recorded, the broadcast left pending as a crash before its summary would)
+    writeFileSync(join(s, "outbox", "done", `${id1}.json`), JSON.stringify({ id: id1, bid: b.id, from_agent: b.from_agent, to_host: SELF.host, to_agent: r1, status: "refused", reason: "not_granted", at_ms: Date.now() }));
+    const out = join(s, "outbox", "done", `${id1}.json`);
+    const o2 = new Outbox(s, { self: SELF.host, fsx: failing({ read: (p) => p === out }) });
+    assert.equal(o2.outcome(b.id)?.status, "pending", "not completed while a recipient is unknown");
+    assert.equal(o2.pending().length, 0, "and not carried");
+    const healthy = new Outbox(s, { self: SELF.host });
+    assert.equal(healthy.outcome(b.id)?.status, "done");
+    assert.equal(healthy.outcome(b.id).recipients[`${r1}@${SELF.host}`].status, "refused");
+  }
+});
+
 test("an outcome batch whose done directory can't be synced finishes none of them: each message stays pending, its pending file kept (an outcome at its name, not yet durable, could be lost with the power), and is recorded at the next try; a healthy batch is finished and survives a load", async () => {
   for (const fail of [false, true]) {
     const s = tmpDir("sb-outcome-sync-"), outbox = new Outbox(s, { self: SELF.host });

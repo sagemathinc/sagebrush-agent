@@ -151,11 +151,12 @@ test("the poll's authentication and form: target, body, header, host, generation
   assert.equal((await W.send(poll(), { q: { nonce: nc } })).status, 200);
   assert.deepEqual(await code({ q: { nonce: nc } }), [409, "replay"]);
   assert.equal(src(), before, "an authenticated request never charges its source");
-  W.st.hostRow = { ...W.st.hostRow, revoked: true };
-  assert.deepEqual(await code({}), [403, "host_revoked"]);
+  // (the route's own gates, for a host in good standing: so a 403 here is the scheme's, not a revocation's)
   assert.equal((await W.send(poll(), { over: { method: "POST" } })).status, 405);
   assert.equal((await W.send(poll(), { over: { scheme: "http" } })).status, 403);
   assert.equal((await W.send(poll(), { over: { target: FLEET_HEAD_ROUTE } })).status, 404);
+  W.st.hostRow = { ...W.st.hostRow, revoked: true };
+  assert.deepEqual(await code({}), [403, "host_revoked"]);
   assert.throws(() => parseFleetHeadTarget([fleetHeadTarget("A".repeat(43))]), (e) => e.code === "bad_form");
 });
 

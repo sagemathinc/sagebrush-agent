@@ -470,4 +470,32 @@ test("a stop after a restore that didn't complete saves nothing, even with a key
   assert.equal(r.code, 0);
   assert.deepEqual(lines.at(-1), { saved: null });
   assert.ok(!existsSync(join(env.s, "stop.json")) && !existsSync(join(env.shm, "save.json")));
+test("the sweep kills nothing when the host's ancestry can't be traced (an unreadable parent); pid 1 is always spared", async () => {
+  const sleep = async () => {};
+  const killed = [];
+  // (30 the host, its parent 20 unreadable, 10 a member grandparent above it: 10 may be an ancestor, so nobody dies)
+  const r = await sweepUid({ uid: 1000, self: 30, sleep, kill: (pid) => killed.push(pid),
+    list: () => [{ pid: 30, ppid: 20, uids: [1000, 1000, 1000, 1000] }, { pid: 20, ppid: null, uids: null, unknown: true }, { pid: 10, ppid: 1, uids: [1000, 1000, 1000, 1000] }] });
+  assert.deepEqual(r, { proven: false, killed: 0 });
+  assert.deepEqual(killed, []);
+  // (a container whose init runs as the member: pid 1 is never killed)
+  let procs = [{ pid: 1, ppid: 0, uids: [1000, 1000, 1000, 1000] }, { pid: 30, ppid: 1, uids: [1000, 1000, 1000, 1000] }, { pid: 40, ppid: 1, uids: [1000, 1000, 1000, 1000] }];
+  const k2 = [];
+  const r2 = await sweepUid({ uid: 1000, self: 30, sleep, list: () => procs, kill: (pid) => { k2.push(pid); procs = procs.filter((x) => x.pid !== pid); } });
+  assert.equal(r2.proven, true);
+  assert.deepEqual(k2, [40]);
+});
+
+test("a handoff directory inside the home is refused: the staged key and credential would be saved with it", async () => {
+  const root = tmpDir("sb-user-save-shminhome-");
+  const home = join(root, "home"), s = join(root, "state"), shm = join(home, "handoff");
+  for (const d of [home, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  writeFileSync(join(s, "repo.key"), "k\n"); chmodSync(join(s, "repo.key"), 0o600);
+  writeFileSync(join(shm, "save.json"), JSON.stringify(CRED)); chmodSync(join(shm, "save.json"), 0o600);
+  const lines = [];
+  const r = await stopSave({ s, home, shm, cache: join(s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+    now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.slice(-2), [{ warning: "staging_in_home" }, { save_failed: "error", stop_file: "missing" }]);
+  assert.deepEqual(readdirSync(shm), [], "nothing staged in the home");
 });

@@ -3,8 +3,10 @@
 // build (security review N4).
 
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { tmpDir } from "./tmp-dirs.mjs";
 import { needingInstall } from "../scripts/bundle-install-scripts.mjs";
@@ -27,4 +29,17 @@ test("install, preinstall and postinstall scripts, a binding.gyp or gypfile: tru
   mkdirSync(join(nm, ".bin"));
   assert.deepEqual(needingInstall(nm).sort(), ["@scope/inner", "gyp", "gypfile", "nested", "post", "pre"]);
   assert.deepEqual(needingInstall(join(nm, "missing")), []);
+});
+
+test("the CLI, run from a path with a space or a %, prints the names or \"none\", never nothing (review 2 at 05a03e9, 3)", () => {
+  const nm = join(tmpDir("sb-bundle-scripts-"), "node_modules");
+  pkg(join(nm, "plain"), { name: "plain" });
+  const dir = join(tmpDir("sb-bundle-scripts-"), "a dir 100%");
+  mkdirSync(dir, { recursive: true });
+  const cli = join(dir, "bundle-install-scripts.mjs");
+  copyFileSync(fileURLToPath(new URL("../scripts/bundle-install-scripts.mjs", import.meta.url)), cli);
+  const out = () => spawnSync(process.execPath, [cli, nm], { encoding: "utf8" }).stdout;
+  assert.equal(out(), "none");
+  pkg(join(nm, "pre"), { name: "pre", scripts: { preinstall: "x" } });
+  assert.equal(out(), "pre");
 });

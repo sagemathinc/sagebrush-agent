@@ -25,6 +25,8 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 022
+# (and none of the archivers' ambient options: TAR_OPTIONS could exclude a member of a hash-checked archive)
+unset TAR_OPTIONS GZIP XZ_OPT XZ_DEFAULTS
 set -eu
 
 # (one line, whatever the detail holds: a newline in an argument is a space here)
@@ -134,12 +136,18 @@ mkdir "$stage/node" "$stage/agent"
 # (tar's own messages kept out of the one line: the reason is the word, and the last line tar said)
 tar -x"$node_z"f "$tmp/node.tar" -C "$stage/node" --no-same-owner --no-same-permissions --strip-components=1 2>"$tmp/tar.err" || die extract_failed "Node tarball: $(tail -n 1 "$tmp/tar.err")"
 tar -xzf "$tmp/bundle.tgz" -C "$stage/agent" --no-same-owner --no-same-permissions --strip-components=1 2>"$tmp/tar.err" || die extract_failed "agent bundle: $(tail -n 1 "$tmp/tar.err")"
+# (every directory readable by its owner before the walk: an unreadable one would hide its members from tree_ok)
+chmod -R u+rwX -- "$stage/node" "$stage/agent" 2>/dev/null || die extract_failed "can't make the extracted tree readable"
 
 # (S3: the extracted tree: links stay inside it and are relative; nothing but directories, regular files and links;
 #  no hard link, no setuid or setgid file)
+nl='
+'
 tree_ok() { # ROOT
   # (the root's real path: links are resolved to real paths, so it is compared as one too, whatever links lie above it)
   r=$(realpath -- "$1")
+  # (a name with a newline is refused first: the walk below reads one name per line)
+  odd=$(find "$r" -name "*$nl*" -print -quit); [ -z "$odd" ] || { echo "a name with a newline: ${odd#$r/}"; return; }
   odd=$(find "$r" ! -type d ! -type f ! -type l -print -quit); [ -z "$odd" ] || { echo "not a file, directory or link: ${odd#$r/}"; return; }
   odd=$(find "$r" -type f -links +1 -print -quit); [ -z "$odd" ] || { echo "a hard link: ${odd#$r/}"; return; }
   odd=$(find "$r" -perm /6000 -print -quit); [ -z "$odd" ] || { echo "setuid or setgid: ${odd#$r/}"; return; }

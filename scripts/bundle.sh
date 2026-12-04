@@ -13,6 +13,8 @@
 # - The tarball: names sorted, every mtime the commit's time, uid/gid 0, modes u+rwX,go+rX,go-w, gzip -n.
 # - It prints the file count and the sha256, for matching the CI run's artifact.
 set -eu
+# (no ambient archiver options: TAR_OPTIONS could drop a member, GZIP change the bytes)
+unset TAR_OPTIONS GZIP XZ_OPT XZ_DEFAULTS
 out=${1:?usage: scripts/bundle.sh OUT.tgz}
 case $out in /*) ;; *) out=$(pwd)/$out ;; esac
 root=$(git rev-parse --show-toplevel)
@@ -33,7 +35,7 @@ tar -xzf "$work/pack"/*.tgz -C "$work"
 (cd "$work/package" && run_npm ci --omit=dev >/dev/null)
 # (a dependency whose install scripts the bundle skipped: refused, never shipped half-installed)
 bad=$("$node" "$work/src/scripts/bundle-install-scripts.mjs" "$work/package/node_modules")
-[ -z "$bad" ] || { echo "bundle: dependencies with install scripts the bundle would skip: $bad" >&2; exit 1; }
+[ "$bad" = none ] || { echo "bundle: dependencies with install scripts the bundle would skip: ${bad:-(the check printed nothing)}" >&2; exit 1; }
 # (tar to a file first: a member it can't read fails the build, rather than being dropped behind a pipe's status)
 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' --format=gnu \
   -C "$work" -cf "$work/bundle.tar" package || { echo "bundle: tar failed" >&2; exit 1; }

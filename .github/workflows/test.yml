@@ -156,7 +156,8 @@ jobs:
       # The shipped build (init/run d3 §4.1): scripts/backup-build.sh, static musl, run from two different directories,
       # must produce byte-identical binaries, equal to the pin the root installer and the pinned runner accept
       # (lib/fleet/host/backup.sha256), and checked to name no dynamic loader (the launcher refuses one that does).
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools && rustup target add x86_64-unknown-linux-musl
+      # (each apt-get try bounded and retried: it has hung until the job's timeout, scripts/apt-install.sh)
+      - run: sudo scripts/apt-install.sh musl-tools && rustup target add x86_64-unknown-linux-musl
       # (the builds' pinned binutils, by hash: the runner image has moved past it, #248)
       - run: sudo scripts/pin-binutils.sh
       - run: cargo fetch --locked --manifest-path backup/Cargo.toml
@@ -197,7 +198,8 @@ jobs:
       - run: cargo build --locked --release --manifest-path launcher/Cargo.toml
       # The shipped build (lease-on r1.7 §2.2): scripts/launcher-build.sh, static musl, run from two different
       # directories, must produce byte-identical binaries (the one a qualified release ships).
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools && rustup target add x86_64-unknown-linux-musl
+      # (each apt-get try bounded and retried: it has hung until the job's timeout, scripts/apt-install.sh)
+      - run: sudo scripts/apt-install.sh musl-tools && rustup target add x86_64-unknown-linux-musl
       # (the builds' pinned binutils, by hash: the runner image has moved past it, #248)
       - run: sudo scripts/pin-binutils.sh
       - run: cargo fetch --locked --manifest-path launcher/Cargo.toml

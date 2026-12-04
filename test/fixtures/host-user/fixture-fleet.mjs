@@ -79,7 +79,8 @@ export async function runUserHost({ s, spawnFn, bins = {}, client = "claude", ru
   let term;
   const terminated = new Promise((r) => { term = r; });
   const lines = [];
-  const d = await userDeps(s, { fetch: daemonFetch(grant), terminated, out: (l) => { log(l); lines.push(JSON.parse(l)); }, bins, listen: [], ...(spawnFn ? { spawnFn } : {}),
+  // (the stop's handoff directory is the fixture's own, never the production /dev/shm one, whose files the stop takes)
+  const d = await userDeps(s, { fetch: daemonFetch(grant), terminated, out: (l) => { log(l); lines.push(JSON.parse(l)); }, bins, listen: [], shm: join(s, "handoff"), ...(spawnFn ? { spawnFn } : {}),
     // (the fake CLIs need no CA bundle; a plain container has none, and codex's start would be refused for it)
     caCheck: () => true });
   d.sleep = (ms) => new Promise((r) => { setTimeout(r, Math.min(ms, 50)); });

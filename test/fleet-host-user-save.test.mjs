@@ -3,13 +3,15 @@
 // the credential left behind.
 
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpDir } from "./tmp-dirs.mjs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { test } from "./host-linux-only.mjs";
 import { DEFAULT_STOP_MS, SAVE_PROGRESS_MS, failWord, parseCredential, parseStop, procList, stopSave, sweepUid } from "../lib/fleet/host/user-save.mjs";
-import { POD_UID, stopSweep, untilSigtermKept, userBackupEngine, userDeps } from "../lib/fleet/host/user-mode.mjs";
+import { POD_UID, stopSweep, untilSigtermKept, userDeps } from "../lib/fleet/host/user-mode.mjs";
+import { userBackupBinary } from "../lib/fleet/host/backup-binary.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
 const NOW = 1_800_000_000_000;
@@ -19,7 +21,7 @@ const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: 
 
 /** A state dir, a home, a tmpfs stand-in, and the files a stop finds; `o`: { stop, cred, key, mode (the credential's) }. */
 function setup(o = {}) {
-  const root = mkdtempSync(join(tmpdir(), "user-save-"));
+  const root = tmpDir("sb-user-save-");
   const s = join(root, "state"), home = join(root, "home"), shm = join(root, "shm");
   for (const d of [s, home, shm]) mkdirSync(d, { mode: 0o700 });
   const put = (p, t, mode = 0o600) => { writeFileSync(p, t); chmodSync(p, mode); };
@@ -34,7 +36,7 @@ const HOST = "h".repeat(25) + "a";
 async function save(env, { answers = [{ ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 99, uploads_peak: 3 } }], pin = { aud: DEV_AUD }, devRepoKey = true, progress = [], host = HOST } = {}) {
   const lines = [], calls = [], ticks = [];
   const r = await stopSave({
-    s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin, host, devRepoKey,
+    s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin, host, devRepoKey, isTmpfs: () => true,
     say: (x) => lines.push(x), now: () => NOW,
     every: (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; }, clearEvery: () => {},
     run: async (req, { ctx, ms, onProgress }) => {
@@ -61,7 +63,7 @@ test("a stop with its file, a credential and a key: one backup of the home, said
   assert.equal(calls.length, 1);
   const { req, files, ms } = calls[0];
   assert.deepEqual(req.sources, [env.home]);
-  assert.deepEqual(req.excludes, [env.s, join(env.s, "backup-cache")], "the host's own state and the cache are never in the home's snapshot");
+  assert.equal(req.excludes, undefined, "the state directory and cache are outside this home: nothing to exclude");
   assert.equal(req.uploads, 8);
   // (each snapshot names the host that wrote it, so a restore can tell whose save it is)
   assert.deepEqual(req.tags, [`sagebrush.host=${HOST}`]);
@@ -181,7 +183,7 @@ test("SIGTERM: the first resolves the stop; a second during the save is caught (
 
 test("end to end through the engine runner: the engine sees its three directories, the files, and an empty environment", async () => {
   const env = setup({ stop: { v: 1, stop: { deadline_at_ms: Date.now() + 600_000 } }, cred: { ...CRED, expires_at: Date.now() + 3_600_000 } });
-  const dir = mkdtempSync(join(tmpdir(), "user-save-bin-"));
+  const dir = tmpDir("sb-user-save-bin-");
   const bin = join(dir, "sagebrush-agent-backup");
   // (a stand-in engine: it records what it was given, reports progress, and answers one backup)
   writeFileSync(bin, `#!${process.execPath}
@@ -196,8 +198,8 @@ process.stdout.write(JSON.stringify({ ok: true, snapshot: ${JSON.stringify(snap(
 `);
   chmodSync(bin, 0o755);
   const lines = [];
-  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true,
-    say: (x) => lines.push(x), every: (fn, ms) => setInterval(fn, ms), clearEvery: (t) => clearInterval(t), run: userBackupEngine("/nonexistent", { bin }) });
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, isTmpfs: () => true,
+    say: (x) => lines.push(x), every: (fn, ms) => setInterval(fn, ms), clearEvery: (t) => clearInterval(t), run: userBackupBinary("/nonexistent", { bin }) });
   assert.equal(r.code, 0);
   assert.deepEqual(lines.at(-1), { saved: { snapshot: ID, bytes: 1234, uploaded_bytes: 4096, uploads_peak: 1 } });
   const seen = JSON.parse(readFileSync(join(dir, "seen.json"), "utf8"));
@@ -264,13 +266,14 @@ test("sweepUid: kills only the uid's other processes, spares itself, its ancesto
 });
 
 test("procList reads uid, ppid and zombie state from a /proc stand-in, skipping what doesn't read", () => {
-  const root = mkdtempSync(join(tmpdir(), "user-save-proc-"));
+  const root = tmpDir("sb-user-save-proc-");
   const put = (pid, status) => { mkdirSync(join(root, String(pid))); if (status) writeFileSync(join(root, String(pid), "status"), status); };
   put(5, "Name:\tsh\nState:\tS (sleeping)\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n");
   put(6, "Name:\tz\nState:\tZ (zombie)\nPPid:\t5\nUid:\t1000\t1000\t1000\t1000\n");
   put(7, null);
   mkdirSync(join(root, "self"));
-  assert.deepEqual(procList({ root }).sort((a, b) => a.pid - b.pid), [{ pid: 5, ppid: 1, uid: 1000, zombie: false }, { pid: 6, ppid: 5, uid: 1000, zombie: true }]);
+  assert.deepEqual(procList({ root }).sort((a, b) => a.pid - b.pid), [{ pid: 5, ppid: 1, uids: [1000, 1000, 1000, 1000], zombie: false }, { pid: 6, ppid: 5, uids: [1000, 1000, 1000, 1000], zombie: true }]);
+  assert.throws(() => procList({ root: join(root, "missing") }), "an unreadable process table throws: nothing is proven from it");
 });
 
 test("a snapshot is tagged with the writing host's id only when that id is a valid one", async () => {
@@ -279,4 +282,144 @@ test("a snapshot is tagged with the writing host's id only when that id is a val
     const { calls } = await save(env, { host });
     assert.equal(calls[0].req.tags, undefined, String(host));
   }
+});
+
+// ---- round 1's findings: each input and path the save could trust wrongly
+
+test("a FIFO in place of stop.json, save.json or repo.key never blocks the stop: each is refused and the stop ends", async () => {
+  for (const which of ["stop", "cred", "key"]) {
+    const env = setup({ stop: STOP, cred: CRED, key: which === "key" ? null : undefined });
+    const fifo = { stop: join(env.s, "stop.json"), cred: join(env.shm, "save.json"), key: join(env.s, "repo.key") }[which];
+    spawnSync("rm", ["-f", fifo]);
+    assert.equal(spawnSync("mkfifo", ["-m", "600", fifo]).status, 0);
+    const t0 = Date.now();
+    const { r, lines } = await save(env);
+    assert.ok(Date.now() - t0 < 5000, `${which}: no wait for a writer`);
+    assert.ok([0, 4].includes(r.code), which);
+    const last = lines.at(-1);
+    if (which === "stop") assert.equal(last.stop_file, "invalid");
+    if (which === "cred") assert.deepEqual(last, { save_failed: "storage" });
+    if (which === "key") assert.deepEqual(last, { saved: null }, "a FIFO is no key");
+  }
+});
+
+test("the staging directory must be this user's own real directory on a tmpfs: a link, or another filesystem, writes nothing secret", async () => {
+  // (a link to a directory on disk in place of the handoff directory)
+  const env = setup({ stop: STOP, cred: CRED });
+  const disk = tmpDir("sb-user-save-disk-");
+  const linked = join(env.s, "handoff-link");
+  symlinkSync(disk, linked);
+  writeFileSync(join(disk, "save.json"), JSON.stringify(CRED));
+  chmodSync(join(disk, "save.json"), 0o600);
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: linked, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST,
+    isTmpfs: () => true, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.slice(-2), [{ warning: "staging_not_private_tmpfs" }, { save_failed: "error" }]);
+  assert.deepEqual(readdirSync(disk), [], "nothing staged on the disk");
+  // (a real directory, but not on a tmpfs)
+  const env2 = setup({ stop: STOP, cred: CRED });
+  const lines2 = [];
+  const r2 = await stopSave({ s: env2.s, home: env2.home, shm: env2.shm, cache: join(env2.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true,
+    isTmpfs: () => false, say: (x) => lines2.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r2.code, 4);
+  assert.deepEqual(lines2.at(-2), { warning: "staging_not_private_tmpfs" });
+  assert.deepEqual(readdirSync(env2.shm), []);
+});
+
+test("cleanup that fails is said before the end line: an input left behind, and a staging directory left behind", async () => {
+  const env = setup({ stop: STOP, cred: CRED });
+  // (an fs whose unlink and rm do nothing: every input and the staging directory stay)
+  const fsx = { ...(await import("node:fs")), unlinkSync: () => {}, rmSync: () => {} };
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST,
+    isTmpfs: () => true, fsx, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {},
+    run: async () => ({ ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }) });
+  assert.equal(r.code, 0);
+  const warnings = lines.filter((l) => l.warning).map((l) => l.warning);
+  assert.deepEqual(warnings, ["stop_file_left", "save_file_left", "staging_left"]);
+  assert.ok(lines.at(-1).saved, "the end line comes last, after the warnings");
+});
+
+test("past the cutoff, a first save makes no further engine call: repository_missing just after the end is save_failed", async () => {
+  const env = setup({ stop: STOP, cred: CRED });
+  let t = NOW;
+  const calls = [], lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST,
+    isTmpfs: () => true, now: () => t, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {},
+    run: async (req) => { calls.push(req.op); t = NOW + 600_000; return { ok: false, code: "repository_missing" }; } });
+  assert.equal(r.code, 4);
+  assert.deepEqual(calls, ["backup"], "no init and no second backup after the cutoff");
+  assert.deepEqual(lines.at(-1), { save_failed: "error" });
+});
+
+test("the state directory inside the home is excluded by its literal path; one that can't be named literally fails the save", async () => {
+  const root = tmpDir("sb-user-save-inhome-");
+  const home = join(root, "home"), s = join(home, ".local", "state", "sagebrush"), shm = join(root, "shm");
+  for (const d of [home, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  const put = (p, t) => { writeFileSync(p, t); chmodSync(p, 0o600); };
+  put(join(s, "repo.key"), "k\n");
+  put(join(shm, "save.json"), JSON.stringify(CRED));
+  const reqs = [];
+  const go = (sdir) => stopSave({ s: sdir, home, shm, cache: join(sdir, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+    now: () => NOW, say: (x) => reqs.push(x), every: () => 0, clearEvery: () => {},
+    run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } });
+  assert.equal((await go(s)).code, 0);
+  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [s, join(s, "backup-cache")]);
+  for (const bad of ["a,b", "a[1]", "a*"]) {
+    const sb = join(home, bad);
+    mkdirSync(sb, { mode: 0o700 });
+    put(join(sb, "repo.key"), "k\n");
+    put(join(shm, "save.json"), JSON.stringify(CRED));
+    reqs.length = 0;
+    const r = await go(sb);
+    assert.equal(r.code, 4, bad);
+    assert.deepEqual(reqs.slice(-2), [{ warning: "state_path_unexcludable" }, { save_failed: "error", stop_file: "missing" }], bad);
+    assert.ok(!reqs.some((x) => x.op), `${bad}: no engine call`);
+  }
+});
+
+test("expiry: epoch ms or an ISO 8601 instant only; other date forms are refused", () => {
+  for (const ok of ["2099-01-01T00:00:00Z", "2099-01-01T00:00:00.5+01:00"]) assert.ok(parseCredential(JSON.stringify({ ...CRED, expires_at: ok })), ok);
+  for (const bad of ["Jan 1 2099", "2099-01-01", "2099-01-01 00:00:00Z", "1 January 2099"]) assert.equal(parseCredential(JSON.stringify({ ...CRED, expires_at: bad })), null, bad);
+});
+
+test("the sweep proves nothing from a table it can't read or that doesn't list itself, and counts any of a process's uids", async () => {
+  const sleep = async () => {};
+  assert.deepEqual(await sweepUid({ uid: 1000, self: 30, list: () => { throw new Error("EACCES"); }, kill: () => {}, sleep }), { proven: false, killed: 0 });
+  assert.deepEqual(await sweepUid({ uid: 1000, self: 30, list: () => [], kill: () => {}, sleep }), { proven: false, killed: 0 }, "an empty table is no proof");
+  // (a member process whose real uid differs but whose effective uid is the member's)
+  let procs = [{ pid: 30, ppid: 1, uids: [1000, 1000, 1000, 1000] }, { pid: 77, ppid: 1, uids: [0, 1000, 1000, 1000] }];
+  const killed = [];
+  const r = await sweepUid({ uid: 1000, self: 30, list: () => procs, kill: (pid) => { killed.push(pid); procs = procs.filter((p) => p.pid !== pid); }, sleep });
+  assert.deepEqual(r, { proven: true, killed: 1 });
+  assert.deepEqual(killed, [77]);
+});
+
+test("the sweep finishes before the save reads anything: a late sweep holds the engine back", async () => {
+  const env = setup({ stop: STOP, cred: CRED, key: null });
+  const order = [];
+  let release;
+  const sweep = () => new Promise((r) => { release = () => { order.push("sweep done"); r({ proven: true }); }; });
+  const { stopSweep } = await import("../lib/fleet/host/user-mode.mjs");
+  const p = (async () => { await stopSweep({ cfg: { stop_sweep: true }, uid: POD_UID, sweep, say: () => {} }); order.push("save starts"); })();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(order, [], "nothing past the sweep while it runs");
+  release();
+  await p;
+  assert.deepEqual(order, ["sweep done", "save starts"]);
+  // (and through the host's own stopSave, with the sweep turned on in host.json: no end line until the sweep is done)
+  writeFileSync(join(env.s, "host.json"), JSON.stringify({ stop_sweep: true }));
+  chmodSync(join(env.s, "host.json"), 0o600);
+  const seen = [];
+  let rel2 = null;
+  const d = await userDeps(env.s, { terminated: new Promise(() => {}), out: (l) => seen.push(JSON.parse(l)), listen: [], shm: env.shm, home: env.home,
+    podUid: process.getuid(), sweep: () => new Promise((r) => { rel2 = () => { seen.push("swept"); r({ proven: true }); }; }) });
+  const save = d.stopSave({ pin: null, host: null });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(rel2, "the sweep was started");
+  assert.ok(!seen.some((x) => x?.saved !== undefined), "no end line while the sweep runs");
+  rel2();
+  assert.equal((await save).code, 0);
+  assert.deepEqual(seen.slice(-2), ["swept", { v: 1, saved: null }]);
 });

@@ -1930,8 +1930,9 @@ fn stop_saves_and_a_restore_never_delete() {
         } else {
             path.strip_prefix("/qual/").unwrap_or_else(|| panic!("outside the bucket: {l}")).to_string()
         };
-        let rest = if key.is_empty() { continue } else { key.strip_prefix("nodelete/").unwrap_or_else(|| panic!("outside the prefix: {l}")) };
-        assert!(rest == "config" || ["keys/", "data/", "index/", "snapshots/"].iter().any(|d| rest.starts_with(d)) || rest.is_empty(),
+        // (never the bucket as a whole: a list with no prefix, or the bucket root itself, is outside the repository)
+        let rest = key.strip_prefix("nodelete/").unwrap_or_else(|| panic!("outside the prefix: {l}"));
+        assert!(rest == "config" || ["keys/", "data/", "index/", "snapshots/"].iter().any(|d| rest.starts_with(d)),
             "a key outside the repository's own: {l}");
     }
 }

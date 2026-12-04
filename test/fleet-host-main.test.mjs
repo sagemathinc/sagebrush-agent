@@ -1471,3 +1471,39 @@ test("stopSave: never on a refusal without SIGTERM; root mode (no stopSave) ends
   assert.equal((await run).code, 0);
   assert.ok(!r.lines.some((l) => "saved" in l || "save_failed" in l), "root mode says no save line");
 });
+
+test("stopSave (PAIRED): a clean drain saves with the pin and the certificate's host id, after the store closes, before the lock's release", async () => {
+  const { id } = await paired();
+  const h = harness({ id });
+  const calls = [];
+  h.d.stopSave = async (x) => { h.log.push("stopSave"); calls.push(x); return { code: 0 }; };
+  const run = hostRun(h.d);
+  await until(() => h.lines.some((l) => l.serving));
+  h.term();
+  assert.equal((await run).code, 0);
+  assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host }]);
+  assert.deepEqual(h.log.slice(-3), ["storeClose", "stopSave", "release"]);
+});
+
+test("stopSave: never after an unproven drain or containment (exit 3, member processes may still run)", async () => {
+  // (PAIRED, the inputs' drain unproven)
+  const { id } = await paired();
+  const h = harness({ id, inputsStop: (ev) => { ev("inputsStop"); return { proven: false }; } });
+  let called = 0;
+  h.d.stopSave = async () => { called++; return { code: 0 }; };
+  const run = hostRun(h.d);
+  await until(() => h.lines.some((l) => l.serving));
+  h.term();
+  assert.equal((await run).code, 3);
+  assert.ok(h.lines.some((l) => l.containment === "unproven"));
+  assert.equal(called, 0);
+  // (SIGTERM during an unproven containment, before any state)
+  const sleeps = [];
+  const g = harness({ state: "NO_KEYS", contain: [false], sleep: (ms) => { sleeps.push(ms); return new Promise(() => {}); } });
+  g.d.stopSave = async () => { called++; return { code: 0 }; };
+  const run2 = hostRun(g.d);
+  await until(() => sleeps.length === 1);
+  g.term();
+  assert.equal((await run2).code, 3);
+  assert.equal(called, 0);
+});

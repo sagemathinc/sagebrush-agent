@@ -72,7 +72,6 @@ async function world() {
       },
     },
     hostCert: async (_f, h) => { st.reads++; return st.certs.get(h) ?? null; },
-    certHash: async (_f, h) => st.hashes.get(h) ?? null,
     chain: async (f) => st.chains.get(f) ?? null,
     candidates: {
       get: async (f, h) => st.lists.get(`${f}/${h}`) ?? null,
@@ -81,6 +80,8 @@ async function world() {
         st.writes++;
         if (st.race) st.race();
         const k = `${fleet}/${host}`, cur = st.lists.get(k);
+        // (the store's own check of the host's current pairing, in the same step as the compare)
+        if (st.hashes.get(host) !== cert) return "stale";
         if (cur && cur.cert === cert && cur.rev >= rev) return cur.rev === rev && text(cur.bytes) === text(bytes) ? "same" : "stale";
         st.lists.set(k, { cert, rev, bytes, not_after_ms });
         return "written";
@@ -362,4 +363,59 @@ test("re-paired under the same id: the new certificate's first list replaces the
   r = await W.get(W.C, A2);
   assert.equal(r.status, 200);
   assert.equal(W.st.lists.get(`${W.F.fleet}/${A2.host}`).cert, A2.cert.hash);
+});
+
+test("GET: a list under a certificate that no longer verifies against the chain (its issuing device gone) is not_found, as the PUT refuses it", async () => {
+  const W = await world();
+  assert.equal((await W.put(W.A, await W.listOf(W.A))).status, 200);
+  assert.equal((await W.get(W.C, W.A)).status, 200);
+  // (the fleet's chain no longer carries the device that certified A)
+  W.st.chains.set(W.F.fleet, W.G.chain);
+  const r = await W.get(W.C, W.A);
+  assert.deepEqual([r.status, errorOf(r)], [404, "not_found"]);
+  assert.deepEqual(errorOf(await W.put(W.A, await W.listOf(W.A, { rev: 2 }))), "not_granted");
+});
+
+test("a PUT verified under the old certificate that reaches the store after a re-pair is stale; the new pairing's list stays served", async () => {
+  const W = await world();
+  const A2 = await W.F.mkHost(W.A.host);
+  const late = await W.listOf(W.A, { rev: 8 });
+  const fresh = await W.listOf(A2, { rev: 1 });
+  // (between the PUT's verification and its write: A is re-paired as A2, and A2 publishes rev 1)
+  W.st.race = () => {
+    W.st.race = null;
+    W.st.hosts.set(A2.host, { fleet: A2.fleet, sign_key: A2.H.raw, revoked: false });
+    W.st.certs.set(A2.host, A2.bytes);
+    W.st.hashes.set(A2.host, A2.cert.hash);
+    W.st.lists.set(`${W.F.fleet}/${A2.host}`, { cert: A2.cert.hash, rev: 1, bytes: fresh, not_after_ms: NOW + 3_600_000 });
+  };
+  const r = await W.put(W.A, late);
+  assert.deepEqual([r.status, errorOf(r)], [409, "stale_generation"]);
+  const g = await W.get(W.C, A2);
+  assert.equal(g.status, 200);
+  assert.equal(text(g.body), text(fresh));
+});
+
+test("GET's own form is charged to the source like any failed authentication; an array target and an empty stored row are refused", async () => {
+  const W = await world();
+  const src = () => W.st.counts.get("candidates-src:198.51.100.7") ?? 0;
+  let r = await W.get(W.C, W.A, { q: { target: CANDIDATES_ROUTE + "?host=x" } });
+  assert.deepEqual([r.status, errorOf(r), src()], [400, "bad_form", 1]);
+  r = await W.get(W.C, W.A, { over: { body: new Uint8Array(1) } });
+  assert.deepEqual([r.status, errorOf(r), src()], [400, "bad_form", 2]);
+  assert.throws(() => parseCandidatesTarget([candidatesTarget(W.A.host)]), (e) => e.code === "bad_form");
+  assert.equal((await W.put(W.A, await W.listOf(W.A))).status, 200);
+  const k = `${W.F.fleet}/${W.A.host}`;
+  W.st.lists.set(k, { ...W.st.lists.get(k), bytes: new Uint8Array(0) });
+  assert.equal((await W.get(W.C, W.A)).status, 500);
+});
+
+test("the routes' bounds as documented, and one nonce domain across PUT, GET and the chain read", async () => {
+  assert.deepEqual(CANDIDATES_RATE_PUT, { limit: 6, windowMs: 60_000 });
+  assert.deepEqual(CANDIDATES_RATE_GET, { limit: 120, windowMs: 60_000 });
+  const W = await world();
+  const nc = nonce();
+  assert.equal((await W.put(W.A, await W.listOf(W.A), { q: { nonce: nc } })).status, 200);
+  const r = await W.get(W.A, W.A, { q: { nonce: nc } });
+  assert.deepEqual([r.status, errorOf(r)], [409, "replay"]);
 });

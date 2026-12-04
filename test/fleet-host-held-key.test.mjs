@@ -8,7 +8,10 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
+import "../lib/fleet/index.mjs";
 import { idOfBytes, random } from "../lib/fleet/bytes.mjs";
+import { keyFromSeed } from "../lib/fleet/index.mjs";
+import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 import { keyFp, keyNamedBy } from "../lib/fleet/host/repo-key.mjs";
 import { MATRIX, OWNER_TYPES, decideOpen } from "../lib/fleet/host/dispatch.mjs";
 import { stopSave } from "../lib/fleet/host/user-save.mjs";
@@ -147,6 +150,39 @@ test("R3 at the start: with the key held the binding is read again and must name
   assert.deepEqual(same.lines.at(-1), { restored: { snapshot: null, bytes: 0 } });
 });
 
+test("a first bind made while the key was awaited: with control's credential, the repository must be missing or empty, else repo_mismatch (review 5)", async () => {
+  const bound = { keyNamed: { binding: { repo_id: REPO, key_fp: "x" } }, binding: "never", held: null };
+  for (const [repo, want] of [
+    [{ ok: true, value: { repo_id: REPO, snapshots: 0 } }, { restored: null }],
+    [{ ok: false, code: "repository_missing" }, { restored: null }],
+    [{ ok: true, value: { repo_id: REPO, snapshots: 1 } }, { restore_failed: "repo_mismatch" }],
+    [{ ok: false, code: "open_failed" }, { restore_failed: "storage" }],
+  ]) {
+    const r = await restore(setup({ restoreFile: { ...CRED, snapshot: null } }), { ...bound, answers: { repo } });
+    assert.deepEqual(r.lines.at(-1), want, JSON.stringify(repo));
+    assert.deepEqual(r.calls.map((c) => c.op), ["repo"]);
+  }
+  // (never bound at either read: no engine call, as before)
+  const never = await restore(setup({ restoreFile: { ...CRED, snapshot: null } }), { binding: "never", keyNamed: "dev_key" });
+  assert.deepEqual(never.lines.at(-1), { restored: null });
+  assert.equal(never.calls.length, 0);
+});
+
+test("the start's stale bound: no read is started past it (review 10)", async () => {
+  let t = 0, reads = 0;
+  const env = setup({ restoreFile: { ...CRED, snapshot: null } });
+  const lines = [];
+  const r = await startRestore({
+    s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), isTmpfs: () => true,
+    binding: async () => { reads++; t += 8; return "stale"; }, repoKey: () => new Uint8Array(HELD), whenKey: async () => {},
+    say: (x) => lines.push(x), now: () => t, sleep: async (ms) => { t += ms; }, staleMs: 10, retryMs: 5,
+    every: () => 0, clearEvery: () => {}, run: async () => ({ ok: false, code: "request_invalid" }),
+  });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines, [{ restore_failed: "stale_chain" }]);
+  assert.equal(reads, 1, "the second read would start at 13 ms, past the 10 ms bound");
+});
+
 test("R3 at the start: ended is repo_ended; never or another key is error; stale is read again, then stale_chain; nothing restored", async () => {
   for (const [answer, word] of [["ended", "repo_ended"], ["never", "error"], ["other", "error"], [null, "error"], ["stale", "stale_chain"], [() => { throw new Error("x"); }, "stale_chain"]]) {
     const { lines, calls } = await restore(setup({ restoreFile: { ...CRED, snapshot: SNAP } }), { keyNamed: answer, staleMs: 0 });
@@ -241,7 +277,8 @@ test("user mode: the inputs started restoring hold every turn and refuse every o
 
 test("user mode's restore takes the chain's binding and the key put from the hub (no DEV files), and waits for a put", async () => {
   const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
-  const env = setup({ restoreFile: { ...CRED, snapshot: null } });
+  // (no restore.json: a new machine with no credential to look at the repository with; that check is the row above's)
+  const env = setup();
   const out = [];
   const d = await userDeps(env.s, { terminated: new Promise(() => {}), out: (l) => out.push(JSON.parse(l)), listen: [], shm: env.shm, home: env.home, isTmpfs: () => true });
   writeFileSync(join(env.s, "host.json"), JSON.stringify({ start_restore: true })); chmodSync(join(env.s, "host.json"), 0o600);
@@ -280,4 +317,66 @@ test("user mode's stop saves with the key the hub holds: with one put and no sto
   d.hub.repoKeys.put(new Uint8Array(HELD), { repo_id: REPO, key_fp: "x" });
   assert.deepEqual(await d.stopSave({ pin: PROD, host: "h".repeat(26), restored: true }), { code: 4 });
   assert.equal(out.at(-1).save_failed, "storage");
+});
+
+test("freshKeyNamed (review 7, 8): each check makes its own signed chain read from the pinned state, never joined to another; current, the binding is checked against the key's own fp; a failed read is stale", async () => {
+  const { freshKeyNamed } = await import("../lib/fleet/host/user-mode.mjs");
+  const fleet = id(), host = id();
+  const fp = await keyFp(fleet, PROJECT, MACHINE, HELD);
+  const rec = Object.freeze({ repo_id: REPO, key_fp: fp, seq: 4, seq_ended: null, supersedes: null });
+  const snapshot = { seq: 5, repos: new Map([[`${PROJECT}/${MACHINE}`, rec]]) };
+  const base = { snapshot, pin: { aud: DEV_AUD, fleet }, host, signer: keyFromSeed(random(32)), certValid: async () => {}, placement: () => ({ project: PROJECT, machine: MACHINE }) };
+  const urls = [];
+  const fetch = async (url, init) => { urls.push({ url, sig: init.headers["sagebrush-sig"] }); return new Response('{"entries":[],"head":5}', { status: 200 }); };
+  const named = await freshKeyNamed({ ...base, fetch });
+  assert.deepEqual(await named(HELD), { binding: { repo_id: REPO, key_fp: fp, seq: 4 } });
+  assert.ok(urls.length === 1 && urls[0].url.startsWith(`${DEV_AUD}/`) && urls[0].sig.length > 0, "one signed read of the pin's own service");
+  // (two checks at once: two reads, neither joined to the other)
+  urls.length = 0;
+  const [a, b] = await Promise.all([(await freshKeyNamed({ ...base, fetch }))(HELD), (await freshKeyNamed({ ...base, fetch }))(DEVKEY)]);
+  assert.deepEqual([a.binding.repo_id, b], [REPO, "other"]);
+  assert.equal(urls.length, 2);
+  const failing = await freshKeyNamed({ ...base, fetch: async () => new Response("no", { status: 503 }) });
+  assert.equal(await failing(HELD), "stale");
+});
+
+test("hostKeyNamed (review 7): the serving host's check reads from its pinned state now, never through the host's own sync (closed with the executor at the stop)", async () => {
+  const { hostKeyNamed } = await import("../lib/fleet/host/user-mode.mjs");
+  const fleet = id();
+  const fp = await keyFp(fleet, PROJECT, MACHINE, HELD);
+  let snapshot = { seq: 5, repos: new Map() };
+  const hostSync = { snapshot: () => snapshot, sync: async () => { throw Object.assign(new Error("closed"), { code: "in_progress" }); } };
+  const fetch = async () => new Response(`{"entries":[],"head":${snapshot.seq}}`, { status: 200 });
+  const named = hostKeyNamed({ sync: hostSync, pin: { aud: DEV_AUD, fleet }, host: id(), signer: keyFromSeed(random(32)), certValid: async () => {}, placement: () => ({ project: PROJECT, machine: MACHINE }), fetch });
+  assert.equal(await named(HELD), "never");
+  // (the host's state moved on since: the next check starts from it)
+  snapshot = { seq: 6, repos: new Map([[`${PROJECT}/${MACHINE}`, Object.freeze({ repo_id: REPO, key_fp: fp, seq: 6, seq_ended: null, supersedes: null })]]) };
+  assert.deepEqual(await named(HELD), { binding: { repo_id: REPO, key_fp: fp, seq: 6 } });
+});
+
+test("memoryAdopter: a chain state is adopted (in memory) only while this host's certificate is valid in it; else not, and nothing swapped", async () => {
+  const { memoryAdopter } = await import("../lib/fleet/host/user-mode.mjs");
+  const swapped = [];
+  const ok = memoryAdopter({ certValid: async () => {}, swap: (st) => swapped.push(st) });
+  const bad = memoryAdopter({ certValid: async () => { throw new Error("revoked"); }, swap: (st) => swapped.push(st) });
+  const op = { kind: "chain-adopt", candidate: { state: { seq: 9 } } };
+  assert.deepEqual(await bad(op), { status: "revoked" });
+  assert.deepEqual(swapped, []);
+  assert.deepEqual(await ok({ kind: "other" }), { status: "refused" });
+  assert.deepEqual(await ok(op), { status: "adopted" });
+  assert.deepEqual(swapped, [{ seq: 9 }]);
+});
+
+test("review 11: on a DEV host with dev_binding, a key put is still checked against the chain's binding (R3); only its own repo.key isn't", async () => {
+  const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
+  const env = setup();
+  const out = [];
+  const d = await userDeps(env.s, { terminated: new Promise(() => {}), out: (l) => out.push(JSON.parse(l)), listen: [], shm: env.shm, home: env.home, isTmpfs: () => true });
+  writeFileSync(join(env.s, "host.json"), JSON.stringify({ start_restore: true, dev_binding: "never" })); chmodSync(join(env.s, "host.json"), 0o600);
+  const asked = [];
+  d.hub.keyNamed = async (k) => { asked.push(new Uint8Array(k)); return "other"; };
+  d.hub.repoKeys.put(new Uint8Array(HELD), { repo_id: REPO, key_fp: "x" });
+  assert.deepEqual(await d.startRestore({ pin: { aud: DEV_AUD }, signal: new AbortController().signal }), { code: 4 });
+  assert.deepEqual(out.at(-1), { v: 1, restore_failed: "error" });
+  assert.deepEqual(asked, [HELD]);
 });

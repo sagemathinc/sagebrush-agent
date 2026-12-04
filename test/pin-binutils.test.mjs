@@ -12,7 +12,8 @@ import { tmpDir } from "./tmp-dirs.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/pin-binutils.sh", import.meta.url));
 const PKGS = ["binutils", "binutils-common", "binutils-x86-64-linux-gnu", "libbinutils", "libctf0", "libctf-nobfd0", "libgprofng0", "libsframe1"];
-const SOURCES = { snapshot: "snapshot.ubuntu.com", archive: "archive.ubuntu.com", security: "security.ubuntu.com", launchpad: "launchpad.net" };
+const SOURCES = { mirror: "github.com/sagemathinc/sagebrush-agent/releases/download/ci-binutils-2.42-4ubuntu2.10/", snapshot: "snapshot.ubuntu.com",
+  archive: "archive.ubuntu.com", security: "security.ubuntu.com", launchpad: "launchpad.net" };
 const skip = process.platform === "win32" ? "a POSIX shell script" : false;
 
 /**
@@ -72,10 +73,10 @@ test("one timeout never drops a source: the snapshot times out for binutils (the
   assert.equal(new Set(r.requests.filter((q) => q.source === "snapshot").map((q) => q.pkg)).size, 8, "the snapshot is still tried for every package");
 });
 
-test("the source that served last goes first: three sources failing slowly cost their waits once, not once per package", { skip }, () => {
+test("the source that served last goes first: four sources failing slowly cost their waits once, not once per package", { skip }, () => {
   const r = run((s) => (s === "launchpad" ? { act: "ok", s: 89 } : { act: "404", s: 89 }));
   assert.equal(r.code, 0, r.err);
-  assert.equal(r.requests.length, 4 + 7, "four for the first package, then one each");
+  assert.equal(r.requests.length, 5 + 7, "five for the first package, then one each");
   assert.ok(r.clock < 20 * 60, `simulated fetch time ${r.clock} s`);
 });
 
@@ -98,7 +99,7 @@ test("the control: with every package fetched and a verifier that accepts anythi
 test("each request is bounded by curl's --max-time: a snapshot that would take an hour is left at 90 s for the next source", { skip }, () => {
   const r = run((s) => (s === "snapshot" ? { act: "ok", s: 3600 } : s === "archive" ? { act: "ok", s: 1 } : { act: "404" }));
   assert.equal(r.code, 0, r.err);
-  assert.equal(r.clock, 90 + 8, "one 90 s wait, then eight 1 s fetches");
+  assert.equal(r.clock, 1 + 90 + 8, "the mirror's 1 s 404, one 90 s wait, then eight 1 s fetches");
   assert.match(r.installed, /^apt-mark hold /m);
 });
 
@@ -115,4 +116,24 @@ test("a package no source serves fails before any install", { skip }, () => {
   assert.equal(r.code, 1);
   assert.match(r.err, /libsframe1_.*: no source gave the pinned bytes/);
   assert.equal(r.installed, "");
+});
+
+test("our mirror is the first source: it serves all eight, so no Ubuntu source is asked at all", { skip }, () => {
+  const r = run((s) => (s === "mirror" ? { act: "ok" } : { act: "404" }));
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.requests.map((q) => q.source), Array(8).fill("mirror"));
+  assert.match(r.installed, /^apt-mark hold /m);
+});
+
+test("the mirror is held to the same pins: bytes it serves that aren't the pin's are refused unread, and the snapshot serves instead", { skip }, () => {
+  const r = run((s) => (s === "mirror" ? { act: "bad" } : s === "snapshot" ? { act: "ok" } : { act: "404" }));
+  assert.equal(r.code, 0, r.err);
+  assert.doesNotMatch(r.metaReads, / bad:/, "nothing read from the mirror's wrong bytes");
+  assert.deepEqual(r.requests.map((q) => q.source), ["mirror", ...Array(8).fill("snapshot")], "refused once; the snapshot, which served, goes first after");
+});
+
+test("a mirror that's gone (404) costs one request, then the snapshot goes first", { skip }, () => {
+  const r = run((s) => (s === "snapshot" ? { act: "ok" } : { act: "404" }));
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.requests.map((q) => q.source), ["mirror", ...Array(8).fill("snapshot")]);
 });

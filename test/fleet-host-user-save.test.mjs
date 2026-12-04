@@ -30,10 +30,11 @@ function setup(o = {}) {
 }
 
 /** stopSave with an engine stand-in: `answers` (per call) and what each call saw (its request, and its files). */
-async function save(env, { answers = [{ ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 99, uploads_peak: 3 } }], pin = { aud: DEV_AUD }, devRepoKey = true, progress = [] } = {}) {
+const HOST = "h".repeat(25) + "a";
+async function save(env, { answers = [{ ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 99, uploads_peak: 3 } }], pin = { aud: DEV_AUD }, devRepoKey = true, progress = [], host = HOST } = {}) {
   const lines = [], calls = [], ticks = [];
   const r = await stopSave({
-    s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin, devRepoKey,
+    s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin, host, devRepoKey,
     say: (x) => lines.push(x), now: () => NOW,
     every: (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; }, clearEvery: () => {},
     run: async (req, { ctx, ms, onProgress }) => {
@@ -62,6 +63,8 @@ test("a stop with its file, a credential and a key: one backup of the home, said
   assert.deepEqual(req.sources, [env.home]);
   assert.deepEqual(req.excludes, [env.s, join(env.s, "backup-cache")], "the host's own state and the cache are never in the home's snapshot");
   assert.equal(req.uploads, 8);
+  // (each snapshot names the host that wrote it, so a restore can tell whose save it is)
+  assert.deepEqual(req.tags, [`sagebrush.host=${HOST}`]);
   // (the engine ends 5 s before the stop's deadline; the call's own bound a little after that)
   assert.equal(req.deadline_ms, 600_000 - 5000);
   assert.ok(ms > req.deadline_ms && ms < 600_000);
@@ -268,4 +271,12 @@ test("procList reads uid, ppid and zombie state from a /proc stand-in, skipping 
   put(7, null);
   mkdirSync(join(root, "self"));
   assert.deepEqual(procList({ root }).sort((a, b) => a.pid - b.pid), [{ pid: 5, ppid: 1, uid: 1000, zombie: false }, { pid: 6, ppid: 5, uid: 1000, zombie: true }]);
+});
+
+test("a snapshot is tagged with the writing host's id only when that id is a valid one", async () => {
+  for (const host of [null, "not-an-id", "A".repeat(26)]) {
+    const env = setup({ stop: STOP, cred: CRED });
+    const { calls } = await save(env, { host });
+    assert.equal(calls[0].req.tags, undefined, String(host));
+  }
 });

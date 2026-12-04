@@ -1453,7 +1453,7 @@ test("stopSave: after a SIGTERM the save runs once, with the lock still held, an
     assert.deepEqual(calls, [], "nothing is saved before the SIGTERM");
     h.term();
     assert.equal((await run).code, code, state);
-    assert.deepEqual(calls, [{ pin: null }], `${state}: an unpaired host saves with no pin (the save says saved:null)`);
+    assert.deepEqual(calls, [{ pin: null, host: null }], `${state}: an unpaired host saves with no pin or host (the save says saved:null)`);
     assert.ok(h.log.indexOf("stopSave") < h.log.indexOf("release"), "the save runs before the lock is released");
   }
 });

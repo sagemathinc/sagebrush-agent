@@ -18,7 +18,7 @@ const NOW = Date.now();
 const KEY_TEXT = Buffer.alloc(32, 5).toString("base64url");
 const HOST = "h".repeat(25) + "a";
 const SNAP = "a".repeat(64);
-const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/x/m/y/z", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
+const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/prj_0123456789abcdefghjk/m/mbr_mnpqrstvwxyz01234567/mch_89abcdefghjkmnpqrstv/", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
 const STOP = { v: 1, stop: { deadline_at_ms: NOW + 600_000, uploads: 8 } };
 const SAVED = { ok: true, value: { snapshot: { id: SNAP, summary: { total_bytes_processed: 5 } }, cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } };
 const put = (p, t, mode = 0o600) => { writeFileSync(p, t); chmodSync(p, mode); };

@@ -15,7 +15,7 @@ const NOW = 1_800_000_000_000;
 const KEYB = new Uint8Array(32).fill(5), KEY_TEXT = Buffer.from(KEYB).toString("base64url");
 const REPO = "e".repeat(64), OTHER = "f".repeat(64);
 const SNAP = "a".repeat(64), SNAP2 = "b".repeat(64);
-const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/x/m/y/z", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
+const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/prj_0123456789abcdefghjk/m/mbr_mnpqrstvwxyz01234567/mch_89abcdefghjkmnpqrstv/", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
 const snap = (id, path, host = "h") => ({ id, time: "t", tree: "c".repeat(64), host: "sagebrush-host", paths: [path], tags: [`sagebrush.host=${host}`],
   summary: { files_new: 1, files_changed: 0, files_unmodified: 0, total_files_processed: 2, total_bytes_processed: 11, data_added_packed: 9 } });
 

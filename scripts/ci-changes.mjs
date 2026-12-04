@@ -47,7 +47,8 @@ export const OWN = Object.freeze({
  * supervisor it starts (bin/sagebrush-agent.mjs host run). seccomp: the generator seccomp-policy-ci.sh runs.
  */
 export const ENTRIES = Object.freeze({
-  backup: ["scripts/backup-third-party.mjs", "test/fixtures/host/tree-proof-check.mjs"],
+  // (and the storage prefix's contract with the release build: a change to the host modules it imports runs it)
+  backup: ["scripts/backup-third-party.mjs", "test/fixtures/host/tree-proof-check.mjs", "test/fleet-host-prefix-contract.test.mjs", "scripts/tmp-guard.mjs"],
   launcher: ["lib/fleet/host/lease-manifest.mjs", "bin/sagebrush-agent.mjs", "lib/fleet/host/host-main.mjs", "lib/fleet/host/lease-main.mjs",
     "lib/fleet/host/restore-resume-main.mjs", "lib/fleet/host/lease-qualified.mjs", "lib/fleet/host/lease-qual-subcases.mjs"],
   seccomp: ["scripts/seccomp-policy.mjs"],

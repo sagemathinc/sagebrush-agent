@@ -1338,16 +1338,17 @@ test("same-host messages in batches (localMany, the sender's batch path): every 
 });
 
 /** One host's messaging, same-host, through the real outbox, peerMessages, sender (batched) and agentSend. */
-function broadcastHost(t, agents, { stateDir = tmpDir("sb-bcast-"), activeSet, wrap = (fn) => fn } = {}) {
+function broadcastHost(t, agents, { stateDir = tmpDir("sb-bcast-"), activeSet, wrap = (fn) => fn, clock = null } = {}) {
+  const now = clock ? () => clock.now : Date.now;
   const tag = newId();
   const grant = grantOf(agents.map((agent) => ({ agent, broker: ["messages"], tags: [tag] })));
   const outbox = new Outbox(stateDir, { self: SELF.host });
-  const pm = peerMessages({ self: SELF, stateDir, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+  const pm = peerMessages({ self: SELF, stateDir, now, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
     active: (x) => !activeSet || activeSet.has(x), marks: { isDelivered: () => false }, keepLocal: (id) => outbox.keeps(id) });
-  const snd = sender({ self: SELF, outbox, local: (m) => pm.local(m), localMany: wrap((ms) => pm.localMany(ms)), localDelivered: (id) => pm.localDelivered(id), resolve: async () => null,
+  const snd = sender({ self: SELF, outbox, now, local: (m) => pm.local(m), localMany: wrap((ms) => pm.localMany(ms)), localDelivered: (id) => pm.localDelivered(id), resolve: async () => null,
     timers: { set: () => 0, clear: () => {} }, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); }, chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
   t.after(() => snd.stop());
-  const api = agentSend({ self: SELF.host, outbox, sender: snd, grantEntry: (a) => grant.agents.find((e) => e.agent === a) ?? null, active: () => true });
+  const api = agentSend({ self: SELF.host, outbox, sender: snd, now, grantEntry: (a) => grant.agents.find((e) => e.agent === a) ?? null, active: () => true });
   const files = (a) => (existsSync(join(stateDir, "inbox", a)) ? readdirSync(join(stateDir, "inbox", a)).filter((f) => f.endsWith(".json")) : []);
   return { stateDir, outbox, pm, snd, api, files };
 }
@@ -1373,6 +1374,38 @@ test("a broadcast: ONE call to 100 agents of this host is ONE outbox record, del
   await H.snd.idle();
   assert.equal(more.filter((id) => H.api.status(from, id).status === "delivered").length, 59);
   assert.equal(more.filter((id) => H.api.status(from, id).status === "pending").length, 1, "the 61st this minute waits");
+});
+
+test("broadcasts queued behind a full minute are released at most BROADCASTS_PER_MIN a minute, where they are delivered, not all at once; the count survives a restart (admissions are journaled before their deliveries)", async (t) => {
+  const from = newId(), recips = Array.from({ length: 20 }, newId), stateDir = tmpDir("sb-bcast-release-");
+  const clock = { now: Date.now() };
+  const H = broadcastHost(t, [from, ...recips], { stateDir, clock });
+  // (the sender's minute full: MESSAGE_RATE_PER_MIN messages delivered)
+  for (let i = 0; i < MESSAGE_RATE_PER_MIN; i++) await H.api.send(from, { to: recips[i % recips.length], text: `m${i}` });
+  await H.snd.idle();
+  // (30 broadcasts queued (straight into the outbox: the queue's own cap is agent-send's), none delivered yet)
+  const bs = Array.from({ length: 30 }, (_, i) => H.outbox.enqueueBroadcast({ from_agent: from, to: recips.map((agent) => ({ host: SELF.host, agent })), text: `b${i}` }));
+  H.snd.kick(SELF.host); await H.snd.idle();
+  const delivered = () => bs.filter((b) => H.api.status(from, b.id).status === "done").length;
+  const got = () => recips.reduce((n, r) => n + H.files(r).filter((f) => !f.startsWith(".")).length, 0) - MESSAGE_RATE_PER_MIN;
+  assert.equal(got(), 0, "none while the minute is full");
+  // (the minute passes: BROADCASTS_PER_MIN admitted, all their recipients delivered; the rest wait)
+  clock.now += 61_000;
+  H.snd.kick(SELF.host); await H.snd.idle();
+  assert.equal(delivered(), BROADCASTS_PER_MIN);
+  assert.equal(got(), BROADCASTS_PER_MIN * recips.length, "the release is bounded: not 30 broadcasts in one minute");
+  // (a restart within that minute admits none: the count is the journal's)
+  H.snd.stop();
+  const again = broadcastHost(t, [from, ...recips], { stateDir, clock });
+  again.snd.kick(SELF.host); await again.snd.idle();
+  assert.equal(bs.filter((b) => again.api.status(from, b.id).status === "done").length, BROADCASTS_PER_MIN, "none more after the restart");
+  // (each next minute, BROADCASTS_PER_MIN more, each recipient once)
+  for (let k = 2; k <= 3; k++) {
+    clock.now += 61_000;
+    again.snd.kick(SELF.host); await again.snd.idle();
+    assert.equal(bs.filter((b) => again.api.status(from, b.id).status === "done").length, k * BROADCASTS_PER_MIN);
+  }
+  for (const r of recips) assert.equal(again.files(r).length, MESSAGE_RATE_PER_MIN / recips.length + bs.length, "each once");
 });
 
 test("broadcast bounds: at most BROADCASTS_PER_MIN a minute (the next refused rate, saying when to retry), 1..BROADCAST_MAX recipients each once; a broadcast is ONE record toward PENDING_PER_AGENT, and a full share is refused limit with retry_after_ms", (t) => {

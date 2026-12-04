@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 
-from .core import b64, check_public_key, is_id, key_id, refuse, sha256b64, unb64, verify_strict
+from .core import b64, check_public_key, concat, is_id, key_id, refuse, sha256, sha256b64, unb64, verify_strict
 from .envelope import body_validator, open_envelope
 
 RANK = {"browser": 1, "native": 2}
@@ -81,6 +82,15 @@ class ChainState:
     # (binding id, purpose) of the latest binding to bind it)
     bindings: dict = field(default_factory=dict)
     bound_keys: dict = field(default_factory=dict)
+    # (pod-e2e-backup.md K1: each machine's one live backup repo binding, by "<project>/<machine>")
+    repos: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RepoBinding:
+    repo_id: str
+    key_fp: str
+    seq: int
 
 
 def raw_key(k) -> bytes:
@@ -142,6 +152,7 @@ def apply(state: ChainState | None, data: bytes, ctx):
     policy = state.policy if state is not None else {"require_native_for_widening": False}
     bindings = dict(state.bindings) if state is not None else {}
     bound_keys = dict(state.bound_keys) if state is not None else {}
+    repos = dict(state.repos) if state is not None else {}
 
     def enroll(dev):
         if dev["id"] in devices:
@@ -283,13 +294,25 @@ def apply(state: ChainState | None, data: bytes, ctx):
         if b is None or b.seq_ended is not None:
             refuse("bad_form", "an unbind names a live binding")
         end_binding(body["binding"])
+    elif op == "repo":
+        # (pod-e2e-backup.md K1: any live device; a binding is replaced only by naming the live binding's seq, which no
+        #  other binding shares, where a key_fp can repeat)
+        device_signer()
+        at = _repo_key(body["project"], body["machine"])
+        cur = repos.get(at)
+        r = body.get("replaces")
+        if (type(r) is not int or r != cur.seq) if cur is not None else ("replaces" in body):
+            refuse("bad_form", "a repo binding replaces the live one, by its seq, or none")
+        if cur is not None and cur.repo_id == body["repo_id"] and cur.key_fp == body["key_fp"]:
+            refuse("bad_form", "the same repo binding again")
+        repos[at] = RepoBinding(body["repo_id"], body["key_fp"], seq)
     else:
         refuse("bad_form", "an unknown op")
 
     head = sha256b64(env["signed"])
     hashes = (state.hashes if state is not None else ()) + (head,)
     nxt = ChainState(ctx["fleet"] if state is None else state.fleet, ctx["aud"] if state is None else state.aud, seq, head,
-                     devices, recovery, tuple(service_keys), policy, hashes, tuple(lease_keys), bindings, bound_keys)
+                     devices, recovery, tuple(service_keys), policy, hashes, tuple(lease_keys), bindings, bound_keys, repos)
     return nxt, {"op": op, "seq": seq, "signer": signer, "body": body, "regrants": regrants}
 
 
@@ -348,3 +371,41 @@ def _key_at(state: ChainState, keys, kind, signer, chain_seq) -> bytes:
     if k is None or k.id != signer["id"] or k.key_id != signer["key"]:
         refuse("bad_signature")
     return k.raw
+
+
+# ---- backup repo bindings (pod-e2e-backup.md K1; chain.mjs)
+
+REPO_ID_PART = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _repo_key(project, machine) -> str:
+    if not isinstance(project, str) or not REPO_ID_PART.fullmatch(project):
+        refuse("bad_form", "a project id")
+    if not isinstance(machine, str) or not REPO_ID_PART.fullmatch(machine):
+        refuse("bad_form", "a machine id")
+    return f"{project}/{machine}"
+
+
+def repo_binding(state: ChainState, project, machine) -> RepoBinding | None:
+    """The machine's live repo binding at this chain state, or None when the chain names none."""
+    return state.repos.get(_repo_key(project, machine))
+
+
+def repo_key_fp(fleet, project, machine, key) -> str:
+    """SHA-256 over "sagebrush.fp.v1\\nrepo-key\\n" || fleet || "\\n" || project || "\\n" || machine || "\\n" || key."""
+    if not is_id(fleet):
+        refuse("bad_form", "a fleet id")
+    _repo_key(project, machine)
+    if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
+        refuse("bad_form", "a repo key is 32 bytes")
+    return b64(sha256(concat("sagebrush.fp.v1\nrepo-key\n", fleet, "\n", project, "\n", machine, "\n", bytes(key))))
+
+
+def check_repo_key(state: ChainState, project, machine, offer) -> str:
+    """ "bound" when the offer is exactly the chain's binding, "unbound" when the chain names none; else not_granted."""
+    b = repo_binding(state, project, machine)
+    if b is None:
+        return "unbound"
+    if not isinstance(offer, dict) or offer.get("repo_id") != b.repo_id or offer.get("key_fp") != b.key_fp:
+        refuse("not_granted", "not this machine's bound repo and key")
+    return "bound"

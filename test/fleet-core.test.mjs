@@ -181,7 +181,7 @@ test("envelope: the type and signer are in the signed bytes; signer kinds per ty
   const withSig2 = swap({ ...JSON.parse(new TextDecoder().decode(addish)), sig2: env.sig });
   assert.equal(code(() => open(addish, ctx)), "ok");
   assert.equal(code(() => open(withSig2, ctx)), "bad_form");
-  assert.equal(Object.keys(TYPES).length, 23);
+  assert.equal(Object.keys(TYPES).length, 25);
   // (device-binding-and-browser-channel-d1.md §2: a bound key signs browser-session records only; bind entries are
   // device-chain entries, which a bound key never signs, so a binding is one level only)
   assert.equal(code(() => seal("sb.browser-session.v1", { ...signer, kind: "bound" }, body, dev)), "ok");

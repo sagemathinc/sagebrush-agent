@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 
-from .chain import device_key, lease_key_at, require_tier, service_key_at
+from .chain import check_repo_key, device_key, lease_key_at, repo_key_fp, require_tier, service_key_at
 from .core import b64, canon_text, check_public_key, concat, enc, key_id, refuse, sha256, sha256b64, unb64, verify_strict
 from .envelope import body_validator, open_envelope, opened, parse_envelope
 
@@ -532,3 +532,48 @@ def verify_execution_lease(data: bytes, ctx):
         if lease[k] != o[k]:
             refuse("not_granted", f"the lease's {k} isn't the outstanding request's")
     return {"body": lease, "hash": sha256b64(env["signed"])}
+
+
+# ---- backup repo statements (pod-e2e-backup.md K1, K2; verify.mjs)
+
+def _repo_window(b, now):
+    if b["not_after_ms"] <= b["at_ms"] or b["not_after_ms"] - b["at_ms"] > TEN_MIN:
+        refuse("bad_form", "a repo statement lives at most 10 minutes")
+    if now < b["at_ms"] - 5 * 60_000 or now >= b["not_after_ms"]:
+        refuse("grant_expired")
+
+
+def verify_repo_key(data: bytes, key: bytes, ctx):
+    """A host checks a device's sb.repo-key.v1 and the key beside it. ctx: { aud, fleet, chain, host, now }."""
+    env = open_by_device(data, ctx, "sb.repo-key.v1", "repo-key")
+    b = env["body"]
+    if b["host"] != ctx["host"]:
+        refuse("not_granted", "a key released to another host")
+    _repo_window(b, ctx["now"])
+    if check_repo_key(ctx["chain"], b["project"], b["machine"], b) != "bound":
+        refuse("not_granted", "the chain names no repo for this machine")
+    if repo_key_fp(ctx["fleet"], b["project"], b["machine"], key) != b["key_fp"]:
+        refuse("not_granted", "not the key the release names")
+    return b
+
+
+def verify_repo_offer(data: bytes, key: bytes, ctx):
+    """A device checks a host's sb.repo-offer.v1 and the key beside it. ctx: { aud, fleet, chain, cert, project, machine, now }."""
+    def resolve_key(signer, t, body):
+        if t != "sb.repo-offer.v1":
+            refuse("bad_form", "another type")
+        body_validator("repo-offer")(body)
+        if signer["kind"] != "host" or signer["id"] != ctx["cert"]["body"]["host"] or body["host"] != signer["id"]:
+            refuse("bad_signature")
+        if signer["key"] != key_id("ed25519", ctx["cert"]["sign_raw"]):
+            refuse("bad_signature", "not the certified host key")
+        return ctx["cert"]["sign_raw"]
+
+    env = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})
+    b = env["body"]
+    if b["project"] != ctx["project"] or b["machine"] != ctx["machine"]:
+        refuse("not_granted", "an offer for another machine")
+    _repo_window(b, ctx["now"])
+    if repo_key_fp(ctx["fleet"], b["project"], b["machine"], key) != b["key_fp"]:
+        refuse("not_granted", "not the key the offer names")
+    return {"body": b, "bound": check_repo_key(ctx["chain"], b["project"], b["machine"], b) == "bound"}

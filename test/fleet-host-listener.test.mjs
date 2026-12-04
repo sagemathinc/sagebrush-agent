@@ -7,13 +7,16 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
+import net from "node:net";
 import { test } from "./host-linux-only.mjs";
-import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, canonText, enc } from "../lib/fleet/index.mjs";
+import { b64, newId, keyFromSeed, seal, sealAdd, applyChainEntry as apply, hostFingerprint, verifyHostCert, canonText, enc } from "../lib/fleet/index.mjs";
 import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore, prologueBytes } from "../lib/fleet/channel/accept.mjs";
 import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { openBrowserSession } from "../lib/fleet/core/verify.mjs";
-import { BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
+import { SYNC_MS } from "../lib/fleet/host/chain-sync.mjs";
+import { GRANT_REREAD_MS } from "../lib/fleet/host/user-mode.mjs";
+import { BOUNDS, BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const ORIGIN = CHANNEL_ORIGINS[AUD];
@@ -74,7 +77,12 @@ function open(port, path, headers = {}) {
     ws.once("error", () => resolve({ status: 0 }));
   });
 }
-const next = (ws) => new Promise((resolve) => { ws.once("message", (d) => resolve(new Uint8Array(d))); ws.once("close", (code) => resolve({ closed: code })); });
+/** The socket's next message or its close, or { timeout } after ms: a missed close fails a row, never hangs the file. */
+const next = (ws, ms = 15_000) => new Promise((resolve) => {
+  const t = setTimeout(() => resolve({ timeout: ms }), ms);
+  ws.once("message", (d) => { clearTimeout(t); resolve(new Uint8Array(d)); });
+  ws.once("close", (code) => { clearTimeout(t); resolve({ closed: code }); });
+});
 
 /** A browser's whole open: message 1 with the record, message 2 read. Resolves { ws, i2 } or { closed }. */
 async function browserOpen(s, sess, { resume_n = 0, origin = ORIGIN, suite = "chachapoly" } = {}) {
@@ -174,21 +182,298 @@ test("a peer host of the same fleet: admitted by its certificate (no Origin); on
   assert.equal(s.sessions.length, n0, "no session from any refusal");
 });
 
-test("the pre-auth bounds: past `pending` handshakes in flight the next open is refused; a handshake without message 1 within handshakeMs is closed (1008); a text message 1 is refused", async (t) => {
+test("the pre-auth bounds: past `pending` handshakes in flight, the oldest that hasn't sent message 1 is closed (1008) to make room; a handshake without message 1 within handshakeMs is closed (1008); a text message 1 is refused", async (t) => {
   const s = await setup(t, { bounds: { pending: 2, handshakeMs: 300 } });
   const sess = s.session();
   const path = `${BROWSER_PATH}?${query(s, sess)}`;
   const a = await open(s.port, path, { origin: ORIGIN });
+  const ea = next(a.ws);
   const b = await open(s.port, path, { origin: ORIGIN });
   assert.deepEqual([a.status, b.status], [101, 101]);
-  const [ea, eb] = [next(a.ws), next(b.ws)]; // (both listened for now: they time out together)
-  assert.equal((await open(s.port, path, { origin: ORIGIN })).status, 404, "the third, past the bound");
-  assert.deepEqual(await ea, { closed: 1008 }, "the handshake deadline");
-  await eb;
+  const eb = next(b.ws);
   const c = await open(s.port, path, { origin: ORIGIN });
-  assert.equal(c.status, 101, "room again once they're gone");
+  assert.equal(c.status, 101, "the third, past the bound, is let in");
+  const ec = next(c.ws); // (listened for at once: c's own deadline is nearly as old as b's)
   c.ws.send("text");
-  assert.deepEqual(await next(c.ws), { closed: 1008 });
+  assert.deepEqual(await ea, { closed: 1008 }, "the oldest idle one was evicted for it");
+  assert.deepEqual(await eb, { closed: 1008 }, "the handshake deadline");
+  assert.deepEqual(await ec, { closed: 1008 }, "a text message 1 is refused");
+  assert.ok(s.events.some((e) => e.why === "evicted"), "the eviction is logged");
+});
+
+test("Codex r1 3 (pre-auth): at capacity, an upgrade the WebSocket server rejects (a bad Sec-WebSocket-Key) evicts no one; a valid open still evicts the oldest", async (t) => {
+  const s = await setup(t, { bounds: { pending: 2, handshakeMs: 3000 } });
+  const path = `${BROWSER_PATH}?${query(s, s.session())}`;
+  const a = await open(s.port, path, { origin: ORIGIN }), b = await open(s.port, path, { origin: ORIGIN });
+  const [ea, eb] = [next(a.ws, 4000), next(b.ws, 4000)];
+  const status = await new Promise((resolve) => {
+    const c = net.connect(s.port, "127.0.0.1", () => c.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: ${ORIGIN}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: not-a-key\r\n\r\n`));
+    let buf = "";
+    c.on("data", (d) => { buf += d; });
+    c.on("close", () => resolve(Number(/^HTTP\/1\.1 (\d+)/.exec(buf)?.[1] ?? 0)));
+    c.on("error", () => resolve(0));
+  });
+  assert.equal(status, 400, "the WebSocket server's own refusal");
+  const early = await Promise.race([ea.then(() => "a closed"), eb.then(() => "b closed"), new Promise((r) => setTimeout(() => r("none"), 300))]);
+  assert.equal(early, "none", "no incumbent was evicted for it");
+  const c = await open(s.port, path, { origin: ORIGIN });
+  assert.equal(c.status, 101, "a valid open still gets in");
+  assert.deepEqual(await ea, { closed: 1008 }, "by evicting the oldest");
+  for (const w of [b.ws, c.ws]) w.terminate();
+});
+
+test("SEC P1 (pre-auth): the default deadline for message 1 is a few seconds (4 s), not 10", () => {
+  assert.equal(BOUNDS.handshakeMs, 4_000);
+});
+
+/** A browser's open with a valid message 1 sent and nothing awaited: { ws, closed } (closed: its close code, when it comes). */
+async function sendMessage1(s, sess) {
+  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n: 0 };
+  const o = await open(s.port, `${BROWSER_PATH}?${query(s, sess, 0, "chachapoly")}`, { origin: ORIGIN });
+  if (o.status !== 101) return { status: o.status };
+  const closed = next(o.ws);
+  o.ws.send(initiator({ s: sess.app, rs: s.me.encKey.raw, prologue: prologueBytes(p), suite: "chachapoly" }).writeMessage1(sess.record));
+  return { ws: o.ws, closed };
+}
+
+test("SEC P1 (pre-auth): with every place held by valid handshakes in verification (a stalled freshness re-read), the next open is refused, not evicted", async (t) => {
+  let hold;
+  const held = new Promise((r) => (hold = r));
+  const s = await setup(t, { bounds: { pending: 2, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: () => held.then(() => true), fresh: () => true, refresh: async () => true } }) });
+  const a = await sendMessage1(s, s.session()), b = await sendMessage1(s, s.session());
+  await new Promise((r) => setTimeout(r, 150)); // (both past the local checks, waiting on the re-read)
+  assert.equal((await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN })).status, 404, "none idle: refused");
+  hold();
+  for (const x of [a, b]) x.ws?.terminate();
+});
+
+test("SEC P1 (pre-auth, round 1 C1): junk message 1 is refused by the local checks before any freshness re-read: it never calls admit", async (t) => {
+  let admits = 0;
+  const s = await setup(t, { bounds: { pending: 4, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: async () => { admits++; return true; }, fresh: () => true, refresh: async () => true } }) });
+  const path = `${BROWSER_PATH}?${query(s, s.session())}`;
+  for (let i = 0; i < 5; i++) {
+    const o = await open(s.port, path, { origin: ORIGIN });
+    const closed = next(o.ws);
+    o.ws.send(new Uint8Array(96).fill(i + 1));
+    assert.deepEqual(await closed, { closed: 1008 });
+  }
+  assert.equal(admits, 0, "junk never reached the re-read");
+  const r = await browserOpen(s, s.session());
+  assert.ok(r.ws, "an honest one still gets in");
+  assert.equal(admits, 1, "and it alone is re-read");
+  r.ws.close();
+});
+
+test("SEC P1 (pre-auth, round 1 C1): junk message 1 on the peer path is refused by the local checks too, before any freshness re-read", async (t) => {
+  let admits = 0;
+  const s = await setup(t, { bounds: { pending: 4, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: async () => { admits++; return true; }, fresh: () => true, refresh: async () => true } }) });
+  for (let i = 0; i < 3; i++) {
+    const o = await open(s.port, PEER_PATH);
+    assert.equal(o.status, 101);
+    const closed = next(o.ws);
+    o.ws.send(new Uint8Array(96).fill(i + 9));
+    assert.deepEqual(await closed, { closed: 1008 });
+  }
+  assert.equal(admits, 0, "junk never reached the re-read");
+});
+
+test("SEC P1 (pre-auth, round 1 C1): a handshake that sends a valid message 1 but never gets to message 2 (the re-read stalls) is closed (1008) at verifyMaxMs, and its place freed", async (t) => {
+  const s = await setup(t, { bounds: { pending: 1, handshakeMs: 2000, verifyMs: 60_000, verifyMaxMs: 300 }, extra: () => ({ freshness: { admit: () => new Promise(() => {}), fresh: () => true, refresh: async () => true } }) });
+  const a = await sendMessage1(s, s.session());
+  assert.equal((await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN })).status, 404, "its place held while it verifies");
+  const bounded = await Promise.race([a.closed, new Promise((r) => setTimeout(() => r("not closed within 3 s"), 3000))]);
+  assert.deepEqual(bounded, { closed: 1008 }, "closed at the deadline");
+  const c = await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN });
+  assert.equal(c.status, 101, "its place freed");
+  c.ws.terminate();
+  assert.ok(s.events.some((e) => e.why === "verify_timeout"));
+});
+
+/** A setup whose chain the re-read advances: `cur.c` is the host's chain, and admit() moves it to `cur.next` once set. */
+async function aheadSetup(t, { bounds, admitHold = null, recheckHold = null, live = () => {} } = {}) {
+  const cur = { c: null, next: null };
+  const s = await setup(t, { bounds, live: (r, sc) => live(cur, r, sc), extra: (chain) => {
+    cur.c = chain;
+    return {
+      chain: () => cur.c,
+      recheckRecord: async (x) => { if (recheckHold) await recheckHold; return openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: cur.c.fleet ?? undefined, chain: cur.c, now: Date.now() }); },
+      freshness: { admit: async () => { if (admitHold) await admitHold; if (cur.next) cur.c = cur.next; return true; }, fresh: () => true, refresh: async () => true },
+    };
+  } });
+  // (a second native device, added at seq 1: the host's local chain doesn't have it until the re-read)
+  const D = key(), dId = newId();
+  const add = sealAdd(s.sN, { fleet: s.fleet, aud: AUD, seq: s.chain.seq + 1, prev: s.chain.head, op: "add", at_ms: Date.now(), auth_time_ms: Date.now(),
+    device: { id: dId, alg: "ed25519", key: b64(D.raw), name: "pod", tier: "native" } }, s.N, D);
+  cur.next = (await apply(s.chain, add, { aud: AUD, fleet: s.fleet })).state;
+  const sD = { kind: "device", id: dId, alg: "ed25519", key: D.key };
+  const aheadSession = () => { const x = s.session({ chain_seq: cur.next.seq }); return { ...x, record: seal("sb.browser-session.v1", sD, x.body, D) }; };
+  return { s, cur, aheadSession };
+}
+
+test("Codex final (2): a record signed at a chain seq past the local head is checked after the re-read, as on main, and admitted when the re-read brings that seq", async (t) => {
+  const { s, aheadSession } = await aheadSetup(t);
+  const r = await browserOpen(s, aheadSession());
+  assert.ok(r.ws, `admitted, not refused before the re-read: ${JSON.stringify(r)}`);
+  r.ws.close();
+});
+
+test("Codex final (2): such a record stays evictable until the re-read is done: with the bound full, a new open evicts it rather than being refused", async (t) => {
+  let release;
+  const admitHold = new Promise((r) => (release = r));
+  const { s, aheadSession } = await aheadSetup(t, { bounds: { pending: 1, handshakeMs: 2000 }, admitHold });
+  t.after(() => release());
+  const a = await sendMessage1(s, aheadSession());
+  await new Promise((r) => setTimeout(r, 150)); // (past the local checks, waiting on the re-read)
+  const c = await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN });
+  assert.equal(c.status, 101, "the new open takes the place");
+  assert.deepEqual(await a.closed, { closed: 1008 }, "the unverified one is evicted");
+  c.ws.terminate();
+});
+
+test("Codex final (2): once its re-read has brought the seq, it is being verified like any other and is never evicted: with the bound full, a new open is refused", async (t) => {
+  let release;
+  const recheckHold = new Promise((r) => (release = r));
+  t.after(() => release());
+  // (the chain replaced while the record is accepted, so the listener rechecks it against the new one: held there)
+  let swapped = false;
+  const live = (cur) => { if (!swapped) { swapped = true; cur.c = { ...cur.c }; } };
+  const { s, aheadSession } = await aheadSetup(t, { bounds: { pending: 1, handshakeMs: 2000 }, recheckHold, live });
+  const a = await sendMessage1(s, aheadSession());
+  await new Promise((r) => setTimeout(r, 150)); // (past the re-read, held in the recheck)
+  assert.equal((await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN })).status, 404, "refused, not evicting it");
+  release();
+  const m2 = await a.closed;
+  assert.ok(m2 instanceof Uint8Array, `it gets message 2: ${JSON.stringify(m2)}`);
+  a.ws.terminate();
+});
+
+test("Codex final (3): the hard close comes after two overlapping re-read cycles' own bounds (a chain page and the grant re-read, twice)", () => {
+  assert.ok(BOUNDS.verifyMaxMs > 2 * (SYNC_MS + GRANT_REREAD_MS), `${BOUNDS.verifyMaxMs} vs 2 x (${SYNC_MS} + ${GRANT_REREAD_MS})`);
+  assert.ok(BOUNDS.verifyMs < BOUNDS.verifyMaxMs);
+});
+
+test("Codex final (3): a slow re-read that succeeds after verifyMs still admits when nobody needs its place", async (t) => {
+  const s = await setup(t, { bounds: { pending: 2, handshakeMs: 2000, verifyMs: 100, verifyMaxMs: 5000 },
+    extra: () => ({ freshness: { admit: () => new Promise((r) => setTimeout(() => r(true), 700)), fresh: () => true, refresh: async () => true } }) });
+  const r = await browserOpen(s, s.session());
+  assert.ok(r.ws, `admitted after a 700 ms re-read with verifyMs 100: ${JSON.stringify(r)}`);
+  r.ws.close();
+});
+
+test("Codex final (3): past verifyMs a handshake still waiting on its re-read is evictable: with the bound full, a new open takes its place", async (t) => {
+  const s = await setup(t, { bounds: { pending: 1, handshakeMs: 2000, verifyMs: 100, verifyMaxMs: 60_000 },
+    extra: () => ({ freshness: { admit: () => new Promise(() => {}), fresh: () => true, refresh: async () => true } }) });
+  const a = await sendMessage1(s, s.session());
+  await new Promise((r) => setTimeout(r, 300)); // (past verifyMs, still verifying)
+  const c = await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN });
+  assert.equal(c.status, 101, "the new open takes the place");
+  assert.deepEqual(await a.closed, { closed: 1008 }, "the overdue one is evicted");
+  c.ws.terminate();
+});
+
+test("Codex final (1): a host-scope handshake is decided on the grant the re-read brings, not the cached one (host_engine enabled meanwhile)", async (t) => {
+  let flip = null;
+  const s = await setup(t, { extra: () => ({ freshness: { admit: async () => { flip?.(); return true; }, fresh: () => true, refresh: async () => true } }) });
+  s.grantState.body = { gen: 3 }; // (cached: host_engine absent)
+  flip = () => { s.grantState.body = { gen: 4, host_engine: true }; };
+  const h = await browserOpen(s, s.session({ mode: "streams", scope: "host" }));
+  assert.ok(h.ws, `admitted on the fresh grant: ${JSON.stringify(h)}`);
+  h.ws.close();
+});
+
+test("Codex final (2): a record signed by a binding that only the re-read brings is checked after it, and admitted", async (t) => {
+  const cur = { c: null, next: null };
+  const s = await setup(t, { extra: (chain) => { cur.c = chain; return {
+    chain: () => cur.c,
+    recheckRecord: (x) => openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: cur.c.fleet ?? undefined, chain: cur.c, now: Date.now() }),
+    freshness: { admit: async () => { if (cur.next) cur.c = cur.next; return true; }, fresh: () => true, refresh: async () => true },
+  }; } });
+  const C = key(), bindingId = newId(), now = Date.now();
+  const bind = seal("sb.device-chain.v1", s.sN, { fleet: s.fleet, aud: AUD, seq: s.chain.seq + 1, prev: s.chain.head, op: "bind", at_ms: now - 1000, auth_time_ms: now - 1000,
+    binding: bindingId, device: s.sN.id, bound: [{ purpose: "channel-sign", alg: "ed25519", key: b64(C.raw) }], not_after_ms: now + 86_400_000, request: b64(new Uint8Array(32).fill(n++)) }, s.N);
+  cur.next = (await apply(s.chain, bind, { aud: AUD, fleet: s.fleet })).state;
+  const x = s.session();
+  const sess = { ...x, record: seal("sb.browser-session.v1", { kind: "bound", id: bindingId, alg: "ed25519", key: C.key }, x.body, C) };
+  const r = await browserOpen(s, sess);
+  assert.ok(r.ws, `admitted after the re-read brings the binding: ${JSON.stringify(r)}`);
+  r.ws.close();
+});
+
+test("SEC P1 (pre-auth, round 1 C1): a flood of junk message 1 (with a 2 s freshness re-read for honest ones) never starves an honest handshake: a retry completes in under 15 s", async (t) => {
+  const s = await setup(t, { bounds: { pending: 4, handshakeMs: 2000 }, extra: () => ({ freshness: { admit: () => new Promise((r) => setTimeout(() => r(true), 2000)), fresh: () => true, refresh: async () => true } }) });
+  const sess = s.session();
+  const path = `${BROWSER_PATH}?${query(s, sess)}`;
+  let flooding = true, sent = 0;
+  const flood = Promise.all(Array.from({ length: 4 }, async () => {
+    while (flooding) {
+      const o = await open(s.port, path, { origin: ORIGIN });
+      if (o.ws) { try { o.ws.send(new Uint8Array(96).fill(7)); sent++; } catch { /* (closed) */ } await next(o.ws); }
+      else await new Promise((r) => setTimeout(r, 5));
+    }
+  }));
+  await new Promise((r) => setTimeout(r, 300));
+  const t0 = Date.now();
+  let got = null;
+  while (!got && Date.now() - t0 < 15_000) {
+    const r = await browserOpen(s, sess);
+    if (r.ws) got = r; else await new Promise((res) => setTimeout(res, 50 + Math.random() * 100));
+  }
+  flooding = false;
+  await flood;
+  assert.ok(got, `the honest handshake completed under the junk flood (${sent} junk message 1s)`);
+  assert.ok(sent > 20, "the flood really ran");
+  got.ws.close();
+});
+
+test("SEC P1 (pre-auth): a flood of idle connections never starves an honest handshake: a retry completes in under 15 s while the flood goes on", async (t) => {
+  const s = await setup(t, { bounds: { pending: 4, handshakeMs: 2000 } });
+  const sess = s.session();
+  const path = `${BROWSER_PATH}?${query(s, sess)}`;
+  let flooding = true, opened = 0;
+  const sockets = [];
+  const flood = (async () => {
+    while (flooding) {
+      const o = await open(s.port, path, { origin: ORIGIN });
+      if (o.ws) { sockets.push(o.ws); opened++; }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  })();
+  // (the flood really running before the honest attempts start: more than 20 idle sockets opened, so the bound has been
+  //  full and evicting for a while; bounded, so a flood that can't open fails the row rather than hanging it)
+  const w0 = Date.now();
+  while (opened <= 20 && Date.now() - w0 < 10_000) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(opened > 20, `the flood really ran (${opened} opened in 10 s)`);
+  const t0 = Date.now();
+  let got = null;
+  while (!got && Date.now() - t0 < 15_000) {
+    const r = await browserOpen(s, sess);
+    if (r.ws) got = r; else await new Promise((res) => setTimeout(res, 50 + Math.random() * 100));
+  }
+  flooding = false;
+  await flood;
+  for (const w of sockets) w.terminate();
+  assert.ok(got, `the honest handshake completed under the flood (${opened} idle sockets opened)`);
+  assert.ok(Date.now() - t0 < 15_000);
+  got.ws.close();
+});
+
+test("SEC P1 (pre-auth): one address's bound evicts that address's own oldest idle connection, never another address's", async (t) => {
+  const s = await setup(t, { bounds: { pending: 32, pendingPerSource: 2, handshakeMs: 2000 } });
+  const path = `${BROWSER_PATH}?${query(s, s.session())}`;
+  const from = (addr) => new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${s.port}${path}`, { headers: { origin: ORIGIN }, perMessageDeflate: false, localAddress: addr });
+    ws.once("open", () => resolve(ws)); ws.once("error", () => resolve(null)); ws.once("unexpected-response", () => resolve(null));
+  });
+  const other = await from("127.0.0.3");
+  const x1 = await from("127.0.0.2"), x2 = await from("127.0.0.2");
+  assert.ok(other && x1 && x2, "three idle connections from two addresses");
+  const [e1, eo] = [next(x1), next(other)];
+  const x3 = await from("127.0.0.2");
+  assert.ok(x3, "the third from 127.0.0.2 is let in");
+  assert.deepEqual(await e1, { closed: 1008 }, "its own oldest was evicted");
+  const otherStill = await Promise.race([eo.then(() => false), new Promise((r) => setTimeout(() => r(true), 300))]);
+  assert.ok(otherStill, "the other address's connection was left alone");
+  for (const w of [other, x2, x3]) w.terminate();
 });
 
 test("listen: address:port literals only (IPv4, bracketed IPv6), at most 8; the default is loopback 7780; the open's query parser", () => {

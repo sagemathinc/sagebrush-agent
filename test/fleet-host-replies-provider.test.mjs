@@ -241,7 +241,8 @@ test("security review N1: a long line with no newline yet is never read again fr
   await h.tick();
   const afterFirst = read;
   for (let i = 0; i < 5; i++) { fs.appendFileSync(f, "x".repeat(1000)); await h.tick(); }
-  assert.ok(read - afterFirst <= 5 * 1000 + 100, `only the new bytes read: ${read - afterFirst}`);
+  // (the new bytes, and at most 64 a poll for the replaced-file check: never the line again from its start)
+  assert.ok(read - afterFirst <= 5 * 1000 + 6 * 64 + 100, `only the new bytes read: ${read - afterFirst}`);
   fs.appendFileSync(f, "\n" + line({ type: "b" }));
   await h.tick();
   await h.tick();
@@ -335,4 +336,28 @@ test("automated review at cc8a532 (9): the agent leaving while a send waits for 
   await h2.tick();
   assert.deepEqual(st2.sent.slice(-3).map((m) => m.t === "rec" ? m.rec.type : m.t), ["reset", "new1", "new2"]);
   st2.close("cancel");
+});
+
+test("a file put in place of another under the same inode number (as Linux may give a deleted file's number to the next) still resets: the bytes before the cursor show it", async () => {
+  const h = setup();
+  const f = h.file();
+  fs.writeFileSync(f, line({ type: "old", text: "o".repeat(40) }));
+  // (an inode that never changes: the content check alone must see the replacement)
+  const sameIno = { ...fs, statSync: (p) => { const st = fs.statSync(p); return { size: st.size, ino: 7 }; } };
+  const h2 = setup({ fsx: sameIno });
+  const f2 = h2.file();
+  fs.writeFileSync(f2, line({ type: "old", text: "o".repeat(40) }));
+  const st = fakeStream();
+  h2.p({}).run(st, { agent: A });
+  await h2.tick();
+  fs.writeFileSync(f2, line({ type: "new1", text: "n".repeat(40) }) + line({ type: "new2" }));
+  await h2.tick();
+  assert.deepEqual(st.sent.slice(-3).map((m) => m.t === "rec" ? m.rec.type : m.t), ["reset", "new1", "new2"]);
+  // (appended to, not replaced: no reset)
+  fs.appendFileSync(f2, line({ type: "more" }));
+  await h2.tick();
+  assert.deepEqual(st.sent.slice(-1).map((m) => m.rec?.type), ["more"]);
+  assert.equal(st.sent.filter((m) => m.t === "reset").length, 1);
+  st.close("cancel");
+  void f;
 });

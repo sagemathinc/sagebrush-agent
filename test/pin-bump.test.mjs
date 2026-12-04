@@ -114,3 +114,38 @@ test("review round 1 (d): a Claude bump makes the new pin before it moves the SD
   assert.equal(now.sdkVersion, "0.3.336");
   assert.equal(now.claudeCodeVersion, "2.1.336");
 });
+
+test("automated final round at 01821ce: a platform lookup that names another release, or any error status, never makes a pin; a pin file that can't be written, or an SDK move that fails, leaves the SDK and the pin as they were", async () => {
+  const { chmodSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpDir } = await import("./tmp-dirs.mjs");
+  const codexPin = await import("../scripts/codex-pin.mjs");
+  const toolPin = await import("../scripts/tool-pin.mjs");
+  const work = tmpDir("sb-pin-entry-");
+  const answer = (status, body) => async () => ({ ok: status >= 200 && status < 300, status, json: async () => body, arrayBuffer: async () => new ArrayBuffer(0) });
+  // (asked for 0.174.0, the registry answers with 0.171.0's platform package: refused)
+  await assert.rejects(codexPin.entry("0.174.0", "linux-x64", "x86_64-unknown-linux-musl", work, answer(200, { version: "0.171.0-linux-x64", dist: { tarball: "https://registry.npmjs.org/@openai/codex/-/codex-0.171.0-linux-x64.tgz" } })), /no @openai\/codex@0\.174\.0-linux-x64/);
+  // (an error status with a body that looks right: refused, for the lookup and for the archive)
+  const meta = { version: "0.174.0-linux-x64", dist: { tarball: "https://registry.npmjs.org/@openai/codex/-/codex-0.174.0-linux-x64.tgz" } };
+  await assert.rejects(codexPin.entry("0.174.0", "linux-x64", "x86_64-unknown-linux-musl", work, answer(503, meta)), /answered 503/);
+  let n = 0;
+  await assert.rejects(codexPin.entry("0.174.0", "linux-x64", "x86_64-unknown-linux-musl", work, async (u) => (n++ === 0 ? answer(200, meta)(u) : answer(503, {})(u))), /answered 503/);
+  await assert.rejects(toolPin.entry("opencode", "1.19.7", "linux-x64", work, answer(503, { version: "1.19.7", dist: { tarball: "https://registry.npmjs.org/x.tgz" } })), /answered 503/);
+  // (the pin file can't be written: npm never runs; npm fails: the pin is put back)
+  const root = tmpDir("sb-pin-ro-");
+  mkdirSync(join(root, "lib"));
+  const old = { comment: "c", claudeCodeVersion: "2.1.330", sdkVersion: "0.3.330", pinnedAt: "2026-11-21", platforms: {} };
+  const pinPath = join(root, "lib", "claude-pin.json");
+  writeFileSync(pinPath, JSON.stringify(old, null, 1) + "\n");
+  const newest = { claude: { version: "0.3.336", claudeCodeVersion: "2.1.336" } };
+  const node = (args) => { writeFileSync(args.at(-1), JSON.stringify({ platforms: { "linux-x64": { url: "u" } } })); };
+  const calls = [];
+  chmodSync(pinPath, 0o444);
+  if (process.getuid?.() !== 0) {
+    assert.throws(() => apply("claude", newest, { root, run: { node, npm: () => { calls.push("npm"); } } }), /EACCES|EPERM/);
+    assert.deepEqual(calls, [], "the SDK never moved");
+  }
+  chmodSync(pinPath, 0o644);
+  assert.throws(() => apply("claude", newest, { root, run: { node, npm: () => { throw new Error("npm failed"); } } }), /npm failed/);
+  assert.deepEqual(JSON.parse(readFileSync(pinPath, "utf8")), old, "the pin put back");
+});

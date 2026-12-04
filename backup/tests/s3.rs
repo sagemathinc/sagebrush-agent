@@ -949,6 +949,109 @@ fn an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr
     }
 }
 
+/// A loopback stand-in for a new, empty S3 bucket that records each request's method and path: HEAD and GET answer 404
+/// (nothing there yet), a list answers an empty result, and a PUT is read to its end and answered 200.
+fn put_recording_endpoint() -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rec = seen.clone();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let rec = rec.clone();
+            thread::spawn(move || {
+                let mut s = s;
+                let (mut got, mut buf) = (Vec::new(), [0u8; 8192]);
+                let head_end = loop {
+                    if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
+                    match s.read(&mut buf) { Ok(0) | Err(_) => return, Ok(n) => got.extend_from_slice(&buf[..n]) }
+                };
+                let head = String::from_utf8_lossy(&got[..head_end]).to_string();
+                let mut line = head.lines().next().unwrap_or("").split(' ');
+                let (method, target) = (line.next().unwrap_or("").to_string(), line.next().unwrap_or("").to_string());
+                let len: usize = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())).unwrap_or(0);
+                while got.len() < head_end + len {
+                    match s.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => got.extend_from_slice(&buf[..n]) }
+                }
+                let path = target.split('?').next().unwrap_or("").to_string();
+                rec.lock().unwrap().push((method.clone(), path));
+                let _ = match method.as_str() {
+                    "PUT" => write!(s, "HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "GET" if target.contains("list-type=2") => {
+                        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>";
+                        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    _ => write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                };
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// init's writes, every one as sent: exactly the config and one key, and no directory marker of any kind (a marker is a
+/// PUT too, so restoring any one of them, keys/ included, makes a third). The listing-based row below can't see a marker
+/// whose directory exists anyway.
+#[test]
+fn init_puts_exactly_the_config_and_one_key() {
+    let (port, seen) = put_recording_endpoint();
+    let h = host_at(port, "init-puts", r#"{"access_key_id":"k","secret_access_key":"s"}"#);
+    let v = run(&h, json!({ "op": "init" }));
+    let puts: Vec<String> = seen.lock().unwrap().iter().filter(|(m, _)| m == "PUT").map(|(_, p)| p.clone()).collect();
+    assert_eq!(puts.len(), 2, "init sent exactly two PUTs: {puts:?} (result {v})");
+    assert!(puts.iter().any(|p| p.ends_with("/t/config")), "the config: {puts:?}");
+    assert!(puts.iter().any(|p| p.rsplit_once("/t/keys/").is_some_and(|(_, id)| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))), "one key: {puts:?}");
+    assert!(puts.iter().all(|p| !p.ends_with('/')), "no directory marker: {puts:?}");
+}
+
+/// The names directly under a repository prefix, as the filer lists them (files and directories alike).
+fn prefix_names(w: &Weed, path: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(&http_body(w.filer, &format!("/buckets/qual/{path}?limit=1000"))).unwrap_or(Value::Null);
+    let mut out: Vec<String> = v["Entries"].as_array().cloned().unwrap_or_default().iter()
+        .map(|e| e["FullPath"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+/// init writes the config and a key and nothing else: no directory markers (issue #291: 262 sequential marker PUTs made
+/// init take 45-70 s against a far region). A repository without markers saves and restores, and so does one made
+/// with them (as every repository before this was): listing skips anything but a file.
+#[test]
+fn init_writes_only_the_config_and_a_key_and_repositories_with_or_without_markers_save_and_restore() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    for (prefix, markers) in [("nomark", false), ("marked", true)] {
+        let h = host(&w, prefix);
+        assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true, "{prefix}");
+        assert_eq!(prefix_names(&w, &format!("{prefix}/")), vec!["config".to_string(), "keys".to_string()], "{prefix}: only the config and keys/ after init");
+        assert_eq!(prefix_names(&w, &format!("{prefix}/keys/")).len(), 1, "{prefix}: one key");
+        if markers {
+            // (an older repository: the 6 type directories and data/00..ff, made as the filer makes directories)
+            let mut dirs: Vec<String> = ["data", "index", "snapshots", "keys", "locks"].iter().map(|d| d.to_string()).collect();
+            dirs.extend((0u8..=255).map(|i| format!("data/{i:02x}")));
+            for d in &dirs {
+                let st = http_status(w.filer, "POST", &format!("/buckets/qual/{prefix}/{d}/"));
+                assert!(matches!(st, Some(200..=201 | 409)), "{prefix}: mkdir {d} (409: already there): {st:?}");
+            }
+            assert_eq!(prefix_names(&w, &format!("{prefix}/data/")).len(), 256, "{prefix}: the markers are there");
+        }
+        let src = tmpdir("init-src");
+        fs::write(src.join("a"), b"hello, init").unwrap();
+        let v = run(&h, json!({ "op": "backup", "sources": [src.clone()], "host": "h1" }));
+        assert_eq!(v["ok"], true, "{prefix}: {v}");
+        let snap = snapshot_ids(&h);
+        assert_eq!(snap.len(), 1, "{prefix}: {snap:?}");
+        let (dst, dig) = staged("init-dst");
+        let r = run(&h, json!({ "op": "restore", "snapshot": snap[0], "dest": dst.clone(), "digests": dig }));
+        assert_eq!(r["ok"], true, "{prefix}: {r}");
+        let got = walk_find(&dst, "a").map(|p| fs::read(p).unwrap());
+        assert_eq!(got.as_deref(), Some(&b"hello, init"[..]), "{prefix}: the file restored");
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+}
+
 fn walk_find(dir: &Path, name: &str) -> Option<PathBuf> {
     for e in fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();

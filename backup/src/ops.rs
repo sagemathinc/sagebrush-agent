@@ -50,7 +50,7 @@ pub enum Request {
         parent: Option<String>,
         #[serde(default)]
         excludes: Vec<String>,
-        /// Pack uploads in flight at once, 1 to 32 (default 16). Absent means the default; null is refused.
+        /// Pack uploads in flight at once, 1 to 32 (default 32). Absent means the default; null is refused.
         #[serde(default, deserialize_with = "present")]
         uploads: Option<usize>,
         /// The packs' bytes in flight at most, in MiB, 64 to 1024 (default 768): lower on a pod with little memory.

@@ -73,4 +73,9 @@ test("review round 3: by a relative path too; a CLI that prints its usage and th
   // (an @anthropic-ai package in a pod bundle, with TAR_OPTIONS set to leave it out of the extraction: still found)
   const sdk = bundle((p) => { mkdirSync(join(p, "node_modules/@anthropic-ai/sdk"), { recursive: true }); writeFileSync(join(p, "node_modules/@anthropic-ai/sdk/package.json"), "{}"); });
   assert.equal(checkIn(process.cwd(), { TAR_OPTIONS: "--exclude=@anthropic-ai" }, sdk, "pod").status, 1);
+  // (extracted under a path with a space: the bundle's own dependency is still inside it)
+  const spaced = join(tmpDir("sb-bundle-check-"), "a dir");
+  mkdirSync(spaced, { recursive: true });
+  const sp = checkIn(spaced, { RUNNER_TEMP: spaced }, b, "pod");
+  assert.equal(sp.status, 0, sp.stderr);
 });

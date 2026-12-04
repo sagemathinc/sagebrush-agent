@@ -14,7 +14,7 @@ rustic_core = { git = "https://github.com/sagemathinc/rustic_core.git", rev = "5
 opendal = { version = "0.59.5", default-features = false, features = ["blocking", "layers-retry", "services-s3"] }
 opendal-http-transport-reqwest = "0.59.5"
 reqwest = { version = "0.13.2", default-features = false, features = ["rustls"] }
-tokio = { version = "1.49.0", default-features = false, features = ["rt-multi-thread"] }
+tokio = { version = "1.49.0", default-features = false, features = ["rt-multi-thread", "time"] }
 bytes = "1.11.1"
 log = "0.4.29"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -36,6 +36,10 @@ test-tree-counters = []
 # Tests only: SB_TEST_SANITIZED_GATE (a gate between the sources' canonicalization and the walk) and SB_TEST_NONSTRICT
 # (one non-strict, unmarked snapshot), for the strict-backup rows (ops.rs backup). Never in a release build, like the above.
 test-walk-hooks = []
+# Tests only: SB_TEST_FAIL_PACK=<n> (the n-th pack upload fails) and SB_TEST_PUT_DELAY_MS (each pack upload waits that
+# long first, so a loopback save has several in flight), for the parallel upload rows (s3.rs Uploads). Never in a
+# release build, like the above.
+test-upload-hooks = []
 
 [profile.release]
 lto = true

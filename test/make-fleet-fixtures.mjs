@@ -8,7 +8,7 @@
 // schema/fleet/reasons.json. Stateful cases carry everything a verifier needs (the chain entries, the context).
 
 import { b64, enc, idOfBytes, canonText, keyFromSeed, seal, sealAdd, signedBytes, FREEZE, hostFingerprint, fleetFingerprint, showFingerprint, preimageHash, sha256b64,
-  deriveKeyPair, hpkeSeal, sealHostCandidates } from "../lib/fleet/index.mjs";
+  deriveKeyPair, hpkeSeal, sealHostCandidates, pairAllowed } from "../lib/fleet/index.mjs";
 
 import { createHash } from "node:crypto";
 
@@ -280,6 +280,36 @@ export async function build() {
     { name: "a browser grant turning host_engine off (false)", bytes: grant(B, bId, { gen: 2, host_engine: false }), current: { gen: 1, bytes: ge }, expect: "ok" },
     { name: "a browser grant turning host_engine off (absent)", bytes: grant(B, bId, { gen: 2 }), current: { gen: 1, bytes: ge }, expect: "ok" },
     { name: "a browser grant keeping host_engine on", bytes: grant(B, bId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: ge }, expect: "ok" },
+  );
+  // a network's topology (amended Dec 3 2026): "full" (or absent) or "star" with its hub, named by host AND agent; hub
+  // exactly with star. A hub on this host is one of this grant's agents in that network; a hub on another host is
+  // checked for its form only. Full to star narrows; star to full, another hub (host or agent), or a new star tag widens
+  const net = (t, extra = {}) => grant(N, nId, { tags: [{ tag, name: "course", ...t }], ...extra });
+  const netB = (t, extra = {}) => grant(B, bId, { gen: 2, tags: [{ tag, name: "course", ...t }], ...extra });
+  const here = { host, agent }, away = { host: id(162), agent: id(160) };
+  const star = net({ topology: "star", hub: here });
+  grants.push(
+    { name: "a full network, said", bytes: net({ topology: "full" }), current: null, expect: "ok" },
+    { name: "a star network with its hub on this host", bytes: star, current: null, expect: "ok" },
+    { name: "a star network whose hub is on another host", bytes: net({ topology: "star", hub: away }), current: null, expect: "ok" },
+    { name: "a star whose hub names this host and an agent this grant doesn't have", bytes: net({ topology: "star", hub: { host, agent: id(160) } }), current: null, expect: "bad_form" },
+    { name: "a star whose hub on this host isn't in that network", bytes: net({ topology: "star", hub: { host, agent: id(163) } }, { agents: [a0, { ...a0, agent: id(163), tags: [] }] }), current: null, expect: "bad_form" },
+    { name: "a star network without a hub", bytes: net({ topology: "star" }), current: null, expect: "bad_form" },
+    { name: "a full network with a hub", bytes: net({ topology: "full", hub: here }), current: null, expect: "bad_form" },
+    { name: "a hub without a topology", bytes: net({ hub: here }), current: null, expect: "bad_form" },
+    { name: "an unknown topology", bytes: net({ topology: "ring", hub: here }), current: null, expect: "bad_form" },
+    { name: "a hub that is a bare agent id", bytes: net({ topology: "star", hub: agent }), current: null, expect: "bad_form" },
+    { name: "a hub without its host", bytes: net({ topology: "star", hub: { agent } }), current: null, expect: "bad_form" },
+    { name: "a hub with another field", bytes: net({ topology: "star", hub: { ...here, role: "master" } }), current: null, expect: "bad_form" },
+    { name: "a hub whose agent isn't an id", bytes: net({ topology: "star", hub: { host, agent: "x" } }), current: null, expect: "bad_form" },
+    { name: "a browser grant turning a full network into a star (narrows)", bytes: netB({ topology: "star", hub: here }), current: { gen: 1, bytes: g1 }, expect: "ok" },
+    { name: "a browser grant keeping a star and its hub", bytes: netB({ topology: "star", hub: here }), current: { gen: 1, bytes: star }, expect: "ok" },
+    { name: "a browser grant turning a star into a full network (widens)", bytes: netB({ topology: "full" }), current: { gen: 1, bytes: star }, expect: "device_tier" },
+    { name: "a browser grant dropping a star's topology (full: widens)", bytes: netB({}), current: { gen: 1, bytes: star }, expect: "device_tier" },
+    { name: "a browser grant moving a star's hub to another host (widens)", bytes: netB({ topology: "star", hub: away }), current: { gen: 1, bytes: star }, expect: "device_tier" },
+    { name: "a browser grant moving a star's hub to the same agent id on another host (widens)", bytes: netB({ topology: "star", hub: { host: id(162), agent } }), current: { gen: 1, bytes: star }, expect: "device_tier" },
+    { name: "a browser grant moving a star's hub to another of its agents (widens)", bytes: netB({ topology: "star", hub: { host, agent: id(163) } }, { agents: [a0, { ...a0, agent: id(163) }] }), current: { gen: 1, bytes: grant(N, nId, { tags: [{ tag, name: "course", topology: "star", hub: here }], agents: [a0, { ...a0, agent: id(163) }] }) }, expect: "device_tier" },
+    { name: "a browser grant adding a star network (widens)", bytes: grant(B, bId, { gen: 2, tags: [{ tag, name: "course" }, { tag: id(161), name: "lab", topology: "star", hub: away }] }), current: { gen: 1, bytes: g1 }, expect: "device_tier" },
     { name: "a native grant turning host_engine on", bytes: grant(N, nId, { gen: 2, host_engine: true }), current: { gen: 1, bytes: g1 }, expect: "ok" },
   );
   const op = (k, kid, o, extra = {}) => txt(seal("sb.host-op.v1", signer(k, kid), { fleet, aud: AUD, chain_seq: headAt.seq, op_id: id(60 + Object.keys(extra).length), op: o, host, agent: "all", gen: 3, at_ms: NOW, not_after_ms: NOW + 600_000, ...extra }, k));
@@ -1086,7 +1116,10 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
   const channel = b64(new Uint8Array(32).fill(21));
   const digest = (n) => b64(new Uint8Array(32).fill(n));
   const window = { not_before_ms: NOW - 1000, not_after_ms: NOW + 3_600_000 };
-  const g = (h, agents, extra = {}) => ({ host: h, ...window, agents, ...extra });
+  // (each grant lists its networks, as a verified grant does: every tag its agents carry, "full" unless `nets` says)
+  const g = (h, agents, extra = {}, nets = {}) => ({ host: h, ...window, agents, tags: [...new Set(agents.flatMap((a) => a.tags))].map((t) => ({ tag: t, name: "n", ...(nets[t] ?? {}) })), ...extra });
+  const st = (hub) => ({ [tag]: { topology: "star", hub } });
+  const hubSender = { host, agent }, hubRecipient = { host: to, agent: toAgent }, hubElsewhere = { host: id(162), agent: id(160) };
   const grants = {
     sender: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }]) },
     recipient: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }]) },
@@ -1096,6 +1129,31 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
     recipient_other_tags: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages"], tags: [tag2] }]) },
     sender_expired: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], { not_after_ms: NOW }) },
     sender_other_host: { gen: 3, digest: digest(31), body: g(id(153), [{ agent, broker: ["messages"], tags: [tag] }]) },
+    // (the network `tag` as a star in each host's grant, its hub named by host and agent)
+    sender_star_elsewhere: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, st(hubElsewhere)) },
+    recipient_star_elsewhere: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st(hubElsewhere)) },
+    sender_star_sender: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, st(hubSender)) },
+    recipient_star_sender: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st(hubSender)) },
+    sender_star_recipient: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, st(hubRecipient)) },
+    recipient_star_recipient: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st(hubRecipient)) },
+    // (the recipient's agent id as hub, but on another host: a reused id never stands in for the hub)
+    sender_star_reused: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, st({ host: id(162), agent: toAgent })) },
+    recipient_star_reused: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st({ host: id(162), agent: toAgent })) },
+    // (the same hub agent on another host, and another agent on the same host: hub-host and hub-agent mismatches)
+    recipient_star_recipient_other_host: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st({ host: id(162), agent: toAgent })) },
+    recipient_star_other_agent: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st({ host: to, agent: id(160) })) },
+    sender_star_hub_extra: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, st({ ...hubSender, role: "master" })) },
+    recipient_star_hub_extra: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, st({ ...hubSender, role: "master" })) },
+    // (the sender's grant listing the network twice, full and a star, in each order: ambiguous, so nothing)
+    sender_twice_full_first: { gen: 3, digest: digest(31), body: { ...g(host, [{ agent, broker: ["messages"], tags: [tag] }]), tags: [{ tag, name: "n" }, { tag, name: "n", topology: "star", hub: hubElsewhere }] } },
+    sender_twice_star_first: { gen: 3, digest: digest(31), body: { ...g(host, [{ agent, broker: ["messages"], tags: [tag] }]), tags: [{ tag, name: "n", topology: "star", hub: hubElsewhere }, { tag, name: "n" }] } },
+    sender_full_said: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, { [tag]: { topology: "full" } }) },
+    sender_full_with_hub: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, { [tag]: { topology: "full", hub: hubSender } }) },
+    recipient_full_with_hub: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, { [tag]: { topology: "full", hub: hubSender } }) },
+    recipient_unknown_topology: { gen: 7, digest: digest(32), body: g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }], {}, { [tag]: { topology: "ring" } }) },
+    sender_unknown_topology: { gen: 3, digest: digest(31), body: g(host, [{ agent, broker: ["messages"], tags: [tag] }], {}, { [tag]: { topology: "ring" } }) },
+    recipient_no_networks: { gen: 7, digest: digest(32), body: { ...g(to, [{ agent: toAgent, broker: ["messages", "workspace"], tags: [tag2, tag] }]), tags: [] } },
+    sender_no_networks: { gen: 3, digest: digest(31), body: { ...g(host, [{ agent, broker: ["messages"], tags: [tag] }]), tags: [] } },
   };
   const body = (extra = {}) => ({ fleet, aud: AUD, from_host: host, from_agent: agent, to_host: to, to_agent: toAgent, id: id(154), at_ms: NOW - 1000,
     not_after_ms: NOW + 600_000, channel, chain_seq: head, head_hash: hashes[head], grant_gen: 3, grant_digest: digest(31), text: "the lattice run finished: 42 reduced bases", ...extra });
@@ -1138,12 +1196,63 @@ function buildHostMessages({ fleet, host, H, H2, N, nId, signer, agent, tag, hon
   add("a sender with every other right but messages (none implies it)", m0, "not_granted", { sender: "sender_every_other_right" });
   add("a recipient that hasn't opted in", m0, "not_granted", { recipient: "recipient_no_messages" });
   add("agents sharing no tag", m0, "not_granted", { recipient: "recipient_other_tags" });
+  // (networks: a star admits a pair only through its hub, host and agent; both hosts' grants must define it alike)
+  add("two spokes of a star (its hub an agent of a third host)", m0, "not_granted", { sender: "sender_star_elsewhere", recipient: "recipient_star_elsewhere" });
+  add("a spoke to the star's hub on the recipient's host", m0, "deliver", { sender: "sender_star_recipient", recipient: "recipient_star_recipient" });
+  add("the star's hub on the sender's host to a spoke", m0, "deliver", { sender: "sender_star_sender", recipient: "recipient_star_sender" });
+  add("the recipient's agent id as hub but on another host (a reused id never stands in)", m0, "not_granted", { sender: "sender_star_reused", recipient: "recipient_star_reused" });
+  add("a network full by name on one host, full by default on the other", m0, "deliver", { sender: "sender_full_said" });
+  add("a topology mismatch: full on the sender's host, a star on the recipient's", m0, "not_granted", { recipient: "recipient_star_sender" });
+  add("a topology mismatch: a star on the sender's host, full on the recipient's", m0, "not_granted", { sender: "sender_star_sender" });
+  add("a hub-host mismatch (the same hub agent, another host)", m0, "not_granted", { sender: "sender_star_recipient", recipient: "recipient_star_recipient_other_host" });
+  add("a hub-agent mismatch (the same hub host, another agent)", m0, "not_granted", { sender: "sender_star_recipient", recipient: "recipient_star_other_agent" });
+  add("a topology mismatch with the same hub named (a star on the sender's host, full naming that hub on the recipient's)", m0, "not_granted", { sender: "sender_star_sender", recipient: "recipient_full_with_hub" });
+  add("a star whose hub carries another key (both hosts): admits nothing", m0, "not_granted", { sender: "sender_star_hub_extra", recipient: "recipient_star_hub_extra" });
+  add("a grant listing the network twice, full first then a star: ambiguous, admits nothing", m0, "not_granted", { sender: "sender_twice_full_first" });
+  add("a grant listing the network twice, a star first then full: ambiguous, admits nothing", m0, "not_granted", { sender: "sender_twice_star_first" });
+  add("a full network naming a hub (both hosts): admits nothing", m0, "not_granted", { sender: "sender_full_with_hub", recipient: "recipient_full_with_hub" });
+  add("a topology this code doesn't know (both hosts): admits nothing", m0, "not_granted", { sender: "sender_unknown_topology", recipient: "recipient_unknown_topology" });
+  add("the sender's grant not listing the network its agent carries", m0, "not_granted", { sender: "sender_no_networks" });
+  add("the recipient's grant not listing the network its agent carries", m0, "not_granted", { recipient: "recipient_no_networks" });
   add("a recipient that isn't active", m0, "not_granted", { active: false });
   add("a recipient not in this host's grant", msg({ to_agent: id(158) }), "not_granted");
   add("the sender's grant expired", m0, "grant_expired", { sender: "sender_expired" });
   add("a sender grant of another host", m0, "not_granted", { sender: "sender_other_host" });
   add("the same id delivered before from another host: not a replay (seen is keyed by the sending host)", m0, "deliver", { seen: [id(154)], seen_host: id(159) });
-  return { host: to, channel, grants, cases };
+  // (the pair rule itself, pairAllowed / pair_allowed, over network definitions as the two grants hold them,
+  //  malformed ones included: the schema refuses those, and the helpers must agree on them anyway: nothing admitted)
+  const pH = id(170), pA = id(171), pB = id(172), pC = id(173), pT = "lab", pT2 = "lab2";
+  const pa = { host: pH, agent: pA }, pb = { host: pH, agent: pB };
+  const both = (def, extra = []) => [{ host: pH, tags: [def, ...extra] }, { host: pH, tags: [def, ...extra] }];
+  const hubA = { host: pH, agent: pA };
+  const pairs = [];
+  const pair = (name, tag, from, to, grantList, allowed) => {
+    if (pairAllowed(tag, from, to, grantList) !== allowed) throw new Error(`fixture pair "${name}": pairAllowed disagrees`);
+    pairs.push({ name, tag, from, to, grants: grantList, allowed });
+  };
+  pair("full by default", pT, pa, pb, both({ tag: pT }), true);
+  pair("full by name", pT, pa, pb, both({ tag: pT, topology: "full" }), true);
+  pair("full by name on one grant, by default on the other", pT, pa, pb, [{ host: pH, tags: [{ tag: pT, topology: "full" }] }, { host: pH, tags: [{ tag: pT }] }], true);
+  pair("a star, the sender its hub", pT, pa, pb, both({ tag: pT, topology: "star", hub: hubA }), true);
+  pair("a star, the recipient its hub", pT, pb, pa, both({ tag: pT, topology: "star", hub: hubA }), true);
+  pair("a star, neither side its hub", pT, pb, { host: pH, agent: pC }, both({ tag: pT, topology: "star", hub: hubA }), false);
+  pair("malformed: topology null", pT, pa, pb, both({ tag: pT, topology: null }), false);
+  pair("malformed: no topology and hub null", pT, pa, pb, both({ tag: pT, hub: null }), false);
+  pair("malformed: full naming a hub", pT, pa, pb, both({ tag: pT, topology: "full", hub: hubA }), false);
+  pair("malformed: a star whose hub is a bare id", pT, pa, pb, both({ tag: pT, topology: "star", hub: pA }), false);
+  pair("malformed: a star whose hub has no agent", pT, pa, pb, both({ tag: pT, topology: "star", hub: { host: pH } }), false);
+  pair("malformed: a star without a hub", pT, pa, pb, both({ tag: pT, topology: "star" }), false);
+  pair("malformed: a star whose hub's agent isn't an id, the sender's the same", pT, { host: pH, agent: "x" }, pb, both({ tag: pT, topology: "star", hub: { host: pH, agent: "x" } }), false);
+  pair("malformed: a star whose hub's host isn't an id", pT, { host: "x", agent: pA }, pb, both({ tag: pT, topology: "star", hub: { host: "x", agent: pA } }), false);
+  pair("malformed: a topology this code doesn't know", pT, pa, pb, both({ tag: pT, topology: "mesh" }), false);
+  pair("malformed: topology null on one grant only", pT, pa, pb, [{ host: pH, tags: [{ tag: pT, topology: null }] }, { host: pH, tags: [{ tag: pT }] }], false);
+  pair("a malformed star (bare-id hub) admits nothing for its own network", pT, pa, pb, both({ tag: pT, topology: "star", hub: pA }, [{ tag: pT2 }]), false);
+  pair("while a second, well-formed full network still admits the pair", pT2, pa, pb, both({ tag: pT, topology: "star", hub: pA }, [{ tag: pT2 }]), true);
+  pair("a grant not listing the network", pT, pa, pb, [{ host: pH, tags: [{ tag: pT }] }, { host: pH, tags: [] }], false);
+  pair("a grant whose tags aren't a list", pT, pa, pb, [{ host: pH, tags: [{ tag: pT }] }, { host: pH, tags: "lab" }], false);
+  pair("a network entry that isn't an object", pT, pa, pb, [{ host: pH, tags: [{ tag: pT }] }, { host: pH, tags: [pT] }], false);
+  pair("no grants", pT, pa, pb, [], false);
+  return { host: to, channel, grants, cases, pairs };
 }
 
 // (section 11, the candidate lists: its own function, so the sections above keep their bytes)

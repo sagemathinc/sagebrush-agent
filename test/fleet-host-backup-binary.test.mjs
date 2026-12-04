@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
-import { CODES, checkRequest, parseResult, runBackupOp } from "../lib/fleet/host/backup-binary.mjs";
+import { CODES, checkRequest, parseResult, runBackupOp, stderrAudit, stderrSplitter } from "../lib/fleet/host/backup-binary.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const refused = (fn, code) => assert.throws(fn, (e) => e instanceof FleetError && e.code === code, code);
@@ -142,6 +142,9 @@ test("closed requests: each op's exact fields; restore is never one; refused bef
     { op: "backup", sources: ["/srv/sagebrush/agents/x/home"], host: "h1" },
     { op: "backup", sources: ["/a"], host: "h1", tags: ["sb-state=warm", "sb-run=r1"], parent: SNAP, excludes: ["*.tmp"] },
     { op: "backup", sources: ["/a"], host: "h1", parent: null },
+    { op: "backup", sources: ["/a"], host: "h1", uploads: 1, deadline_ms: 1 },
+    { op: "backup", sources: ["/a"], host: "h1", uploads: 32, deadline_ms: 7 * 24 * 3600 * 1000 },
+    { op: "backup", sources: ["/a"], host: "h1", inflight_mib: 64 }, { op: "backup", sources: ["/a"], host: "h1", inflight_mib: 1024 },
     { op: "readback", snapshot: SNAP }, { op: "check-data", part: 3, of: 30 },
     { op: "dump", snapshot: SNAP, path: "manifest.json" }, { op: "forget", snapshots: [SNAP] },
     { op: "add-key", password_file: "/run/sagebrush/pw" },
@@ -152,6 +155,9 @@ test("closed requests: each op's exact fields; restore is never one; refused bef
     { op: "backup", sources: [], host: "h" }, { op: "backup", sources: ["rel"], host: "h" }, { op: "backup", sources: ["/a/../b"], host: "h" },
     { op: "backup", sources: ["/a"], host: "" }, { op: "backup", sources: ["/a"], host: "h", tags: ["a,b=c"] },
     { op: "backup", sources: ["/a"], host: "h", parent: "abc" }, { op: "backup", sources: ["/a"], host: "h", ignore_ctime: true },
+    { op: "backup", sources: ["/a"], host: "h", uploads: 0 }, { op: "backup", sources: ["/a"], host: "h", uploads: 33 }, { op: "backup", sources: ["/a"], host: "h", uploads: 2.5 },
+    { op: "backup", sources: ["/a"], host: "h", inflight_mib: 63 }, { op: "backup", sources: ["/a"], host: "h", inflight_mib: 1025 },
+    { op: "backup", sources: ["/a"], host: "h", deadline_ms: 0 }, { op: "backup", sources: ["/a"], host: "h", deadline_ms: 7 * 24 * 3600 * 1000 + 1 },
     { op: "readback", snapshot: "ABC" }, { op: "check-data", part: 0, of: 30 }, { op: "check-data", part: 31, of: 30 },
     { op: "dump", snapshot: SNAP, path: "/abs" }, { op: "dump", snapshot: SNAP, path: "a/../b" },
     { op: "forget", snapshots: [] }, { op: "forget", snapshots: [SNAP, SNAP] }, { op: "prune", instant: true },
@@ -172,7 +178,7 @@ test("parseResult on its own: closed errors only, and the codes list matches the
 test("success is each op's exact shape, bound to the op asked: extra fields, an error beside ok, another op's shape are bad_result", () => {
   const snap = { id: SNAP, time: "2026-11-24T03:00:00Z", tree: "b".repeat(64), host: "h1", paths: ["/a"], tags: ["sb-state=good"], summary: null };
   const ok = (op, v) => parseResult(JSON.stringify({ ok: true, ...v }) + "\n", 0, null, "", op);
-  assert.equal(ok("backup", { snapshot: snap, cache_full: false }).ok, true);
+  assert.equal(ok("backup", { snapshot: snap, cache_full: false, uploaded_bytes: 7, uploads_peak: 3 }).ok, true);
   assert.equal(ok("readback", { snapshot: snap, findings: 0 }).ok, true);
   assert.equal(ok("snapshots", { snapshots: [snap, { ...snap, summary: { files_new: 1, files_changed: 0, files_unmodified: 2, total_files_processed: 3, total_bytes_processed: 10, data_added_packed: 5 } }] }).ok, true);
   for (const [op, v] of [
@@ -180,8 +186,13 @@ test("success is each op's exact shape, bound to the op asked: extra fields, an 
     ["forget", { forgotten: 1, unexpected: true }],
     ["snapshots", { forgotten: 1 }],
     ["forget", { snapshots: [] }],
-    ["backup", { snapshot: { ...snap, id: "short" }, cache_full: false }],
-    ["backup", { snapshot: { ...snap, extra: 1 }, cache_full: false }],
+    ["backup", { snapshot: { ...snap, id: "short" }, cache_full: false, uploaded_bytes: 0, uploads_peak: 0 }],
+    ["backup", { snapshot: { ...snap, extra: 1 }, cache_full: false, uploaded_bytes: 0, uploads_peak: 0 }],
+    // (the parallel uploader's counters: both there, whole and in range)
+    ["backup", { snapshot: snap, cache_full: false }],
+    ["backup", { snapshot: snap, cache_full: false, uploaded_bytes: -1, uploads_peak: 0 }],
+    ["backup", { snapshot: snap, cache_full: false, uploaded_bytes: 0.5, uploads_peak: 0 }],
+    ["backup", { snapshot: snap, cache_full: false, uploaded_bytes: 0, uploads_peak: 33 }],
     ["backup", { snapshot: snap }],
     ["readback", { snapshot: snap, findings: -1 }],
     ["snapshots", { snapshots: [{ ...snap, summary: { files_new: 1 } }] }],
@@ -265,4 +276,61 @@ test("the console command's signals (init/run d3 §5.2): the first aborts the ca
     assert.deepEqual([later.ok, later.code], [false, "aborted"]);
   } finally { remove(); }
   assert.equal(proc.listenerCount("SIGTERM"), 0);
+});
+
+test("a backup's progress: the binary's progress lines go to onProgress, each value larger than the one before, and never into the result's stderr; other stderr text is kept, a last line without its newline included", async () => {
+  // (the lines come in pieces, one split mid-line, with a lower value and a malformed one among them)
+  const { ctx } = fake(`const w = (s) => fs.writeSync(2, s);
+w('[WARN] one\\n{"v":1,"progress":{"done_bytes":0}}\\n{"v":1,"progress":{"done_by');
+setTimeout(() => {
+  w('tes":1048576}}\\n{"v":1,"progress":{"done_bytes":500}}\\n{"v":1,"progress":{"done_bytes":-1}}\\n{"v":1,"progress":{"done_bytes":2097152}}\\n');
+  w('[WARN] two\\nlast words');
+  process.stdout.write(JSON.stringify({ ok: true, snapshots: [] }) + "\\n");
+}, 50);`);
+  const seen = [];
+  const r = await runBackupOp({ op: "snapshots" }, ctx, { ms: 10000, onProgress: (n) => seen.push(n) });
+  assert.equal(r.ok, true);
+  assert.deepEqual(seen, [0, 1048576, 2097152], "each larger than the last; the lower and the malformed ones aren't progress");
+  assert.equal(r.stderr, '[WARN] one\n{"v":1,"progress":{"done_bytes":-1}}\n[WARN] two\nlast words', "the audit's text without the progress lines");
+});
+
+test("stderrSplitter: an over-long partial line is passed on as text, never held or read as progress; a progress line padded or with a field more is text", () => {
+  const seen = [];
+  const t = stderrSplitter((n) => seen.push(n));
+  const long = Buffer.alloc(5000, 0x61);
+  assert.equal(t(long).length, 5000, "an over-long partial line: passed on");
+  assert.equal(t(Buffer.from(' {"v":1,"progress":{"done_bytes":1}}\n{"v":1,"progress":{"done_bytes":2,"x":1}}\n')).toString(), ' {"v":1,"progress":{"done_bytes":1}}\n{"v":1,"progress":{"done_bytes":2,"x":1}}\n');
+  assert.deepEqual(seen, []);
+  assert.equal(t(Buffer.from('{"v":1,"progress":{"done_bytes":7}}\n')).length, 0);
+  assert.deepEqual(seen, [7]);
+});
+
+test("stderrSplitter (Codex at 14e7e88): the tail of an over-long line is text even when it looks like progress; progress values up to 20 digits are never audit text", () => {
+  const seen = [];
+  const t = stderrSplitter((n) => seen.push(n));
+  const head = t(Buffer.alloc(4097, 0x61));
+  const tail = t(Buffer.from('{"v":1,"progress":{"done_bytes":7}}\n'));
+  assert.deepEqual(seen, [], "the rest of a line that began as text is text");
+  assert.equal(head.length + tail.length, 4097 + 36, "every byte kept for the audit");
+  const after = t(Buffer.from('{"v":1,"progress":{"done_bytes":8}}\n'));
+  assert.deepEqual([seen, after.length], [[8], 0], "the next whole line is progress again");
+  const u = stderrSplitter((n) => seen.push(n));
+  const big = u(Buffer.from('{"v":1,"progress":{"done_bytes":9999999999999999}}\n{"v":1,"progress":{"done_bytes":10000000000000000}}\n{"v":1,"progress":{"done_bytes":18446744073709551615}}\n'));
+  assert.equal(big.length, 0, "no progress line (any u64) reaches the audit text");
+  const over = u(Buffer.from('{"v":1,"progress":{"done_bytes":18446744073709551616}}\n'));
+  assert.equal(over.toString(), '{"v":1,"progress":{"done_bytes":18446744073709551616}}\n', "a value beyond u64::MAX is not the engine's: kept as text");
+  assert.deepEqual(seen, [8], "values beyond a safe integer are dropped, not reported");
+});
+
+test("stderrAudit (Codex at 06d4436): a chunk that was all progress keeps no entry; text after it, and the 64 KiB cap, as before", () => {
+  let calls = 0;
+  const a = stderrAudit(() => { calls++; });
+  for (let i = 1; i <= 3000; i++) a.add(Buffer.from(`{"v":1,"progress":{"done_bytes":${i}}}\n`));
+  assert.equal(a.parts(), 0, "3000 progress chunks: nothing held");
+  a.add(Buffer.from("warning: a diagnostic\n"));
+  assert.deepEqual([calls, a.parts(), a.text()], [3000, 1, "warning: a diagnostic\n"]);
+  const c = stderrAudit(undefined, 10);
+  c.add(Buffer.from("0123456789abc\n"));
+  c.add(Buffer.from("more\n"));
+  assert.deepEqual([c.text(), c.parts()], ["0123456789", 1], "past the cap: dropped, not held");
 });

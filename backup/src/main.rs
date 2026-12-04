@@ -15,6 +15,7 @@ mod error;
 mod logcap;
 mod ops;
 mod parent;
+mod redact;
 mod s3;
 
 use std::{
@@ -94,7 +95,8 @@ fn main() -> ExitCode {
             }
             (v, ExitCode::SUCCESS)
         }
-        Err(f) => (json!({ "ok": false, "error": { "code": f.code, "message": f.message } }), ExitCode::FAILURE),
+        // (no destination secret in the message: redact.rs)
+        Err(f) => (json!({ "ok": false, "error": { "code": f.code, "message": redact::scrub(&f.message) } }), ExitCode::FAILURE),
     };
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{out}");

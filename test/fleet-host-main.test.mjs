@@ -1453,7 +1453,7 @@ test("stopSave: after a SIGTERM the save runs once, with the lock still held, an
     assert.deepEqual(calls, [], "nothing is saved before the SIGTERM");
     h.term();
     assert.equal((await run).code, code, state);
-    assert.deepEqual(calls, [{ pin: null, host: null }], `${state}: an unpaired host saves with no pin or host (the save says saved:null)`);
+    assert.deepEqual(calls, [{ pin: null, host: null, restored: true }], `${state}: an unpaired host saves with no pin or host (the save says saved:null)`);
     assert.ok(h.log.indexOf("stopSave") < h.log.indexOf("release"), "the save runs before the lock is released");
   }
 });
@@ -1481,7 +1481,7 @@ test("stopSave (PAIRED): a clean drain saves with the pin and the certificate's 
   await until(() => h.lines.some((l) => l.serving));
   h.term();
   assert.equal((await run).code, 0);
-  assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host }]);
+  assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host, restored: true }]);
   assert.deepEqual(h.log.slice(-3), ["storeClose", "stopSave", "release"]);
 });
 
@@ -1506,4 +1506,49 @@ test("stopSave: never after an unproven drain or containment (exit 3, member pro
   g.term();
   assert.equal((await run2).code, 3);
   assert.equal(called, 0);
+});
+
+// ---- user mode's start-restore hook (user-restore.mjs)
+
+test("startRestore (PAIRED): it runs before the inputs and before 'serving'; a stop after it saves with restored: true", async () => {
+  const { id } = await paired();
+  const h = harness({ id });
+  const calls = [];
+  h.d.startRestore = async (x) => { h.log.push("startRestore"); calls.push(x); return { code: 0 }; };
+  h.d.stopSave = async (x) => { calls.push(x); return { code: 0 }; };
+  const run = hostRun(h.d);
+  await until(() => h.lines.some((l) => l.serving));
+  assert.ok(h.log.indexOf("startRestore") < h.log.indexOf("inputs"), "restored before any input starts");
+  h.term();
+  assert.equal((await run).code, 0);
+  assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host }, { pin: id.pin, host: id.cert.body.host, restored: true }]);
+});
+
+test("startRestore that fails: never serves, no input starts, the drain runs, exit 4, and no save", async () => {
+  const { id } = await paired();
+  const h = harness({ id });
+  let saved = 0;
+  h.d.startRestore = async () => ({ code: 4 });
+  h.d.stopSave = async () => { saved++; return { code: 0 }; };
+  const r = await hostRun(h.d);
+  assert.equal(r.code, 4);
+  assert.ok(!h.lines.some((l) => l.serving), "never serving");
+  assert.ok(!h.log.includes("inputs"), "no input started");
+  assert.ok(h.log.includes("storeClose") && h.log.includes("release"), "drained and released");
+  assert.equal(saved, 0);
+});
+
+test("SIGTERM while the restore runs (or waits for the key): no serving, and the stop's save is told nothing was restored", async () => {
+  const { id } = await paired();
+  const h = harness({ id });
+  const calls = [];
+  let started = false;
+  h.d.startRestore = () => { started = true; return new Promise(() => {}); };
+  h.d.stopSave = async (x) => { calls.push(x); return { code: 0 }; };
+  const run = hostRun(h.d);
+  await until(() => started);
+  h.term();
+  assert.equal((await run).code, 0);
+  assert.ok(!h.lines.some((l) => l.serving));
+  assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host, restored: false }]);
 });

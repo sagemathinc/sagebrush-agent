@@ -239,3 +239,15 @@ test("the Worker's state and keys can't yield an unverifiable or malformed recei
   W.st.held = [W.K1];
   assert.equal((await W.send()).status, 200);
 });
+
+test("a grant from the store that is neither null nor an object is a fault, never a receipt saying no grant", async () => {
+  const W = await world();
+  for (const g of [undefined, false, 0, "", [], "x", 1]) {
+    W.st.grant = g;
+    assert.equal((await W.send()).status, 500, JSON.stringify(g) ?? "undefined");
+  }
+  W.st.grant = { gen: 1 };
+  assert.equal((await W.send()).status, 500, "an object with no digest");
+  W.st.grant = null;
+  assert.equal((await W.send()).status, 200);
+});

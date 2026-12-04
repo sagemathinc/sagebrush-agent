@@ -324,3 +324,23 @@ test("a stored certificate for another host is a fault", async () => {
   const r = await W.put(W.A, await W.listOf(W.A));
   assert.equal(r.status, 500);
 });
+
+test("authentication's own faults: a failing admission store or a bad source bound is the handler's 500, never a rejection", async () => {
+  const W = await world();
+  const l = await W.listOf(W.A);
+  let r = await W.put(W.A, l, { c: W.ctx({ peek: async () => { throw new Error("D1 down"); } }) });
+  assert.equal(r.status, 500);
+  r = await W.put(W.A, l, { c: W.ctx({ sourceFailLimit: 1 }) });
+  assert.equal(r.status, 500);
+  r = await W.get(W.C, W.A, { c: W.ctx({ peek: async () => { throw new Error("D1 down"); } }) });
+  assert.equal(r.status, 500);
+  assert.equal(W.st.spends, 0);
+});
+
+test("a fault after the signature verified (the host's bucket) is a 500 and is not charged to the source", async () => {
+  const W = await world();
+  const bucket = async (k, limit) => { if (k.startsWith("candidates-put:")) throw new Error("D1 down"); const c = (W.st.counts.get(k) ?? 0) + 1; W.st.counts.set(k, c); return c <= limit; };
+  const r = await W.put(W.A, await W.listOf(W.A), { c: W.ctx({ bucket }) });
+  assert.equal(r.status, 500);
+  assert.equal(W.st.counts.get("candidates-src:198.51.100.7") ?? 0, 0);
+});

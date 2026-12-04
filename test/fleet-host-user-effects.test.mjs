@@ -216,3 +216,31 @@ test("review round 1 (b): at the host's start, the agents that were active come 
   assert.equal(h.replies(C).find((x) => x.type === "cli_error").code, "claude_download");
   await h.close();
 });
+
+test("security review N2 on #341: at the host's start, an agent fenced or masked while its binary resolves is not activated", async () => {
+  const h = await setup({ resolveCli: async () => ({ bin: "/cache/claude/bin", version: "9", source: "pinned" }) });
+  const [A, B] = [newId(), newId()];
+  h.agents.set(A, { config: entry(A), active: true });
+  h.agents.set(B, { config: entry(B), active: true });
+  const slow = (onWait) => async () => { await onWait(); return { bin: "/cache/claude/bin", version: "9", source: "pinned" }; };
+  fs.mkdirSync(h.fenceDir, { recursive: true });
+  await reactivateAgents({ s: h.s, agents: { active: () => [A], get: (a) => h.agents.get(a) }, turns: h.turns, fenceDir: h.fenceDir, resolveCliFn: slow(async () => { raiseFence("agent", A, { dir: h.fenceDir }); }) });
+  assert.ok(!h.turns.active(A), "fenced meanwhile");
+  await reactivateAgents({ s: h.s, agents: { active: () => [B], get: (a) => h.agents.get(a) }, turns: h.turns, fenceDir: h.fenceDir, resolveCliFn: slow(async () => { h.agents.set(B, { masked: true }); }) });
+  assert.ok(!h.turns.active(B), "masked meanwhile");
+  await h.close();
+});
+
+test("tests review on #341: the host's own start (userDeps' effects) brings active agents back with the resolved binary, never the CLI's name", async () => {
+  const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
+  const s = tmpDir("sb-user-restart-");
+  const resolveCli = async (runtime) => ({ bin: `/cache/${runtime.cli}/bin`, version: "9", source: "pinned" });
+  const d = await userDeps(s, { terminated: new Promise(() => {}), out: () => {}, listen: [], resolveCli });
+  const A = newId();
+  d.agents.set(A, { config: entry(A), active: true });
+  const stop = d.inputs({});
+  d.effects({ store: null, adapters: {} });
+  await until(() => d.turns.active(A));
+  assert.equal(d.turns.binOf(A), "/cache/claude/bin");
+  await stop();
+});

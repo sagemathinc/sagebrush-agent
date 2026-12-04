@@ -143,3 +143,54 @@ test("security review C1: a verified copy in a cache whose own directories aren'
   assert.equal(cachedClaude({ env: empty, pin: PIN, platform: "linux-x64" }), null);
   assert.ok(!existsSync(toolCacheRoot("claude", empty)), "no cache directory made by a lookup");
 });
+
+test("review (final round at 28982cd): a fresh account with no cache folder installs; a cache base others can write is refused claude_cache", { skip: !linux }, async () => {
+  const fresh = { XDG_CACHE_HOME: join(tmpDir("sb-tool-fresh-"), "no", "such", "cache") };
+  const bin = await ensureClaude({ env: fresh, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null, musl: false });
+  assert.deepEqual(readFileSync(bin), CLAUDE);
+  const env = scratchEnv();
+  chmodSync(env.XDG_CACHE_HOME, 0o775);
+  await assert.rejects(ensureClaude({ env, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null, musl: false }), (e) => e.code === "claude_cache" && /others can change/.test(e.message));
+  // (sticky, as /tmp: others can't rename what's ours in it, so it's fine)
+  chmodSync(env.XDG_CACHE_HOME, 0o1777);
+  assert.ok(await ensureClaude({ env, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null, musl: false }));
+});
+
+test("review (final round at 28982cd): a stopped waiter leaves a shared download at once; the others still get it; the download stops only when no one waits", { skip: !linux }, async () => {
+  const env = scratchEnv();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let aborted = false;
+  const f = async (url, init) => { init?.signal?.addEventListener("abort", () => { aborted = true; }); await gate; return new Response(ARCHIVE, { status: 200 }); };
+  const a = new AbortController(), b = new AbortController();
+  const pa = ensureClaude({ env, pin: PIN, platform: "linux-x64", fetchFn: f, binary: () => null, signal: a.signal, musl: false });
+  const pb = ensureClaude({ env, pin: PIN, platform: "linux-x64", fetchFn: f, binary: () => null, signal: b.signal, musl: false });
+  a.abort();
+  await assert.rejects(pa, (e) => e.name === "AbortError", "the stopped one leaves at once");
+  assert.equal(aborted, false, "the download goes on for the other");
+  release();
+  assert.ok((await pb).endsWith("/claude"));
+  // (everyone stopped: the download is cancelled)
+  const env2 = scratchEnv();
+  let aborted2 = false;
+  const f2 = async (url, init) => new Promise((_, reject) => { init?.signal?.addEventListener("abort", () => { aborted2 = true; reject(Object.assign(new Error("aborted"), { name: "AbortError" })); }); });
+  const c = new AbortController();
+  const pc = ensureClaude({ env: env2, pin: PIN, platform: "linux-x64", fetchFn: f2, binary: () => null, signal: c.signal, musl: false });
+  c.abort();
+  await assert.rejects(pc);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(aborted2, true);
+});
+
+test("review (final round at 28982cd): Linux without glibc gets claude_platform, never the glibc build; the proposal is never written over the pin, by a hard link either", { skip: !linux }, async () => {
+  await assert.rejects(ensureClaude({ env: scratchEnv(), pin: PIN, platform: "linux-x64", fetchFn: server({}), binary: () => null, musl: true }), (e) => e.code === "claude_platform" && /musl/.test(e.message));
+  const { checkOut: toolCheckOut } = await import("../scripts/tool-pin.mjs");
+  const checkOut = (out, pinFile) => toolCheckOut("claude", out, pinFile);
+  const { linkSync } = await import("node:fs");
+  const dir = tmpDir("sb-pin-link-");
+  const pinFile = join(dir, "claude-pin.json"), link = join(dir, "proposal.json");
+  writeFileSync(pinFile, "{}");
+  linkSync(pinFile, link);
+  assert.throws(() => checkOut(link, pinFile), /can't be written over lib\/claude-pin.json/);
+  assert.equal(checkOut(join(dir, "other.json"), pinFile), join(dir, "other.json"));
+});

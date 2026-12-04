@@ -276,6 +276,16 @@ test("user mode reads start_restore when the start reaches the restore (after th
   const r = await d.startRestore({ pin: { aud: DEV_AUD }, signal: new AbortController().signal });
   assert.equal(r.code, 0);
   assert.deepEqual(out.at(-1), { v: 1, restored: null });
+  // (a host.json that is there but can't be read is never "restore off": the start fails, so nothing empty is served)
+  realFs.rmSync(join(env.s, "host.json"));
+  mkdirSync(join(env.s, "host.json"));
+  assert.deepEqual(await d.startRestore({ pin: { aud: DEV_AUD }, signal: new AbortController().signal }), { code: 4 });
+  assert.deepEqual(out.at(-1), { v: 1, restore_failed: "error" });
+  // (and a missing one is every option off: no restore, no line)
+  realFs.rmdirSync(join(env.s, "host.json"));
+  const before = out.length;
+  assert.deepEqual(await d.startRestore({ pin: { aud: DEV_AUD }, signal: new AbortController().signal }), { code: 0 });
+  assert.equal(out.length, before);
 });
 
 test("the host's own state inside the home is never replaced: ~/.local is merged into, ~/.local/state/sagebrush untouched", async () => {

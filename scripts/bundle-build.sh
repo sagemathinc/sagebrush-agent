@@ -6,8 +6,8 @@
 #   scripts/bundle-build.sh OUT.tgz      (from a clean checkout; node and npm on PATH)
 # - npm runs with an empty environment (HOME a fresh directory, no user or global npmrc), the public registry named
 #   explicitly, --ignore-scripts and --omit=dev: nothing the build machine's settings choose, and no package's
-#   install scripts. A dependency that declares one (preinstall, install, postinstall) fails the build, since the bundle
-#   must work without it.
+#   install scripts. A dependency that needs one (a preinstall, install or postinstall script, or a binding.gyp that
+#   npm would build) fails the build, since the bundle must work without it (scripts/bundle-install-scripts.mjs).
 # - The tarball: names sorted, every mtime the commit's time, uid/gid 0, modes u+rwX,go+rX,go-w, gzip -n.
 # - It prints the file count and the sha256, for matching the CI run's artifact.
 set -eu
@@ -28,17 +28,7 @@ run_npm pack --pack-destination "$work/pack" >/dev/null 2>&1
 tar -xzf "$work/pack"/*.tgz -C "$work"
 (cd "$work/package" && run_npm ci --omit=dev >/dev/null)
 # (a dependency whose install scripts the bundle skipped: refused, never shipped half-installed)
-bad=$(cd "$work/package" && "$node" -e '
-  const fs = require("fs"), path = require("path");
-  const out = [];
-  const walk = (d) => { for (const n of fs.readdirSync(d)) { const p = path.join(d, n);
-    if (n.startsWith("@")) { walk(p); continue; }
-    let j; try { j = JSON.parse(fs.readFileSync(path.join(p, "package.json"), "utf8")); } catch { continue; }
-    const s = j.scripts || {};
-    if (s.preinstall || s.install || s.postinstall) out.push(j.name);
-    if (fs.existsSync(path.join(p, "node_modules"))) walk(path.join(p, "node_modules")); } };
-  walk("node_modules");
-  process.stdout.write(out.join(" "));')
+bad=$("$node" "$root/scripts/bundle-install-scripts.mjs" "$work/package/node_modules")
 [ -z "$bad" ] || { echo "bundle-build: dependencies with install scripts the bundle would skip: $bad" >&2; exit 1; }
 tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' --format=gnu \
   -C "$work" -cf - package | gzip -9n > "$out"

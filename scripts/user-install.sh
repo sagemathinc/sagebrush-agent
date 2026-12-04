@@ -45,6 +45,8 @@ for h in "$node_sha" "$bundle_sha" "$engine_sha"; do
 done
 case $prefix in /*) ;; *) die usage "--prefix must be an absolute path" ;; esac
 case $prefix in */..|*/../*|*/.|*/./*) die usage "--prefix must not contain . or .. components" ;; esac
+# (the prefix is written into the launcher's shell text: only characters that mean nothing to sh there)
+case $prefix in *[!A-Za-z0-9._/+-]*) die usage "--prefix may hold only A-Z a-z 0-9 . _ / + -" ;; esac
 prefix=${prefix%/}
 [ -n "$prefix" ] || die usage "--prefix must not be /"
 case $node_in in *.tar.xz) node_z=J ;; *.tar.gz|*.tgz) node_z=z ;; *) die usage "--node: a .tar.xz or .tar.gz" ;; esac
@@ -82,8 +84,12 @@ fi
 mkdir -p -- "$prefix"
 [ ! -L "$prefix" ] || die untrusted_path "the prefix is a link: $prefix"
 
-tmp='' stage=''
-cleanup() { [ -z "$tmp" ] || rm -rf -- "$tmp"; [ -z "$stage" ] || rm -rf -- "$stage"; }
+tmp='' stage='' moving='' moved_aside=''
+# (an interrupted run that had moved a previous part aside puts it back before the staging directory goes)
+cleanup() {
+  if [ -n "$moved_aside" ] && [ -e "$moved_aside" ] && [ ! -e "$prefix/$moving" ] && [ ! -L "$prefix/$moving" ]; then mv -- "$moved_aside" "$prefix/$moving" 2>/dev/null || true; fi
+  [ -z "$tmp" ] || rm -rf -- "$tmp"; [ -z "$stage" ] || rm -rf -- "$stage"
+}
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 tmp=$(mktemp -d "$prefix/.install-tmp.XXXXXX")
@@ -93,7 +99,7 @@ chmod 0700 "$stage"
 
 # (S2: the copy, never the original, is hashed and used)
 take() { # NAME FILE SHA
-  cp -- "$2" "$tmp/$1" || die io "can't copy $2"
+  cp -- "$2" "$tmp/$1" 2>/dev/null || die io "can't copy $2"
   got=$(sha256sum -- "$tmp/$1" | cut -d' ' -f1)
   [ "$got" = "$3" ] || die hash_mismatch "$2: sha256 $got, expected $3"
 }
@@ -121,13 +127,15 @@ bad=$(names_ok "$tmp/bundle.tgz" z); [ -z "$bad" ] || die unsafe_member "agent b
 bad=$(kinds_ok "$tmp/node.tar" "$node_z"); [ -z "$bad" ] || die unsafe_member "Node tarball: $bad"
 bad=$(kinds_ok "$tmp/bundle.tgz" z); [ -z "$bad" ] || die unsafe_member "agent bundle: $bad"
 mkdir "$stage/node" "$stage/agent"
-tar -x"$node_z"f "$tmp/node.tar" -C "$stage/node" --no-same-owner --no-same-permissions --strip-components=1 || die extract_failed "Node tarball: extraction failed"
-tar -xzf "$tmp/bundle.tgz" -C "$stage/agent" --no-same-owner --no-same-permissions --strip-components=1 || die extract_failed "agent bundle: extraction failed"
+# (tar's own messages kept out of the one line: the reason is the word, and the last line tar said)
+tar -x"$node_z"f "$tmp/node.tar" -C "$stage/node" --no-same-owner --no-same-permissions --strip-components=1 2>"$tmp/tar.err" || die extract_failed "Node tarball: $(tail -n 1 "$tmp/tar.err")"
+tar -xzf "$tmp/bundle.tgz" -C "$stage/agent" --no-same-owner --no-same-permissions --strip-components=1 2>"$tmp/tar.err" || die extract_failed "agent bundle: $(tail -n 1 "$tmp/tar.err")"
 
 # (S3: the extracted tree: links stay inside it and are relative; nothing but directories, regular files and links;
 #  no hard link, no setuid or setgid file)
 tree_ok() { # ROOT
-  r=$1
+  # (the root's real path: links are resolved to real paths, so it is compared as one too, whatever links lie above it)
+  r=$(realpath -- "$1")
   odd=$(find "$r" ! -type d ! -type f ! -type l -print -quit); [ -z "$odd" ] || { echo "not a file, directory or link: ${odd#$r/}"; return; }
   odd=$(find "$r" -type f -links +1 -print -quit); [ -z "$odd" ] || { echo "a hard link: ${odd#$r/}"; return; }
   odd=$(find "$r" -perm /6000 -print -quit); [ -z "$odd" ] || { echo "setuid or setgid: ${odd#$r/}"; return; }
@@ -162,10 +170,23 @@ chmod -R u+rwX,go+rX,go-w "$stage/node" "$stage/agent" "$stage/bin"
 [ "$uid" != 0 ] || chown -R -h 0:0 "$stage/node" "$stage/agent" "$stage/bin"
 "$stage/node/bin/node" --version >/dev/null 2>&1 || die node_broken "Node doesn't run on this machine"
 
-# (S5: each part moved into place by rename; what was there before is moved aside first, then removed)
-place() { # NAME
-  if [ -e "$prefix/$1" ] || [ -L "$prefix/$1" ]; then mv -- "$prefix/$1" "$stage/old-$1"; fi
-  mv -- "$stage/$2" "$prefix/$1"
+# (S5: each part moved into place by rename. What was there before is moved aside first and put back if the new one
+#  can't be moved in, so a failure leaves it as it was. SB_USER_INSTALL_TEST_FAIL_PLACE=<name>: tests only, that move
+#  fails, as a full or read-only directory would make it)
+place() { # NAME STAGED
+  old=''
+  moving=$1
+  if [ -e "$prefix/$1" ] || [ -L "$prefix/$1" ]; then
+    old="$stage/old-$1"
+    moved_aside=$old
+    mv -- "$prefix/$1" "$old" 2>/dev/null || die io "can't move the previous $1 aside"
+  fi
+  if [ "${SB_USER_INSTALL_TEST_FAIL_PLACE:-}" = "$1" ] || ! mv -- "$stage/$2" "$prefix/$1" 2>/dev/null; then
+    [ -z "$old" ] || mv -- "$old" "$prefix/$1" 2>/dev/null || die io "can't move $1 into place, nor put the previous one back"
+    moved_aside=''
+    die io "can't move $1 into place; the previous one is back"
+  fi
+  moved_aside=
 }
 place node node
 place sagebrush-agent agent

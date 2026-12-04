@@ -44,7 +44,7 @@ function fixtures({ bundleEdit, nodeEdit, pin } = {}) {
 }
 const args = (f, o = {}) => ["--node", o.node ?? f.node, o.nodeSha ?? sha(f.node), "--bundle", o.bundle ?? f.bundle, o.bundleSha ?? sha(f.bundle),
   "--engine", o.engine ?? f.engine, o.engineSha ?? sha(f.engine), "--prefix", o.prefix ?? f.prefix];
-const run = (a, { sudo = false } = {}) => spawnSync(sudo ? "sudo" : "sh", sudo ? ["-n", "/bin/sh", SCRIPT, ...a] : [SCRIPT, ...a], { encoding: "utf8" });
+const run = (a, { sudo = false, env } = {}) => spawnSync(sudo ? "sudo" : "sh", sudo ? ["-n", "/bin/sh", SCRIPT, ...a] : [SCRIPT, ...a], { encoding: "utf8", ...(env ? { env: { ...process.env, ...env } } : {}) });
 const leftovers = (prefix) => (existsSync(prefix) ? readdirSync(prefix).filter((n) => n.startsWith(".install-")) : []);
 const refused = (r, re) => { assert.equal(r.status, 1, r.stdout + r.stderr); assert.match(r.stderr, re); assert.equal(r.stderr.trim().split("\n").length, 1, "one line"); };
 
@@ -130,6 +130,42 @@ test("the prefix: absolute, no . or .. component, not /", { skip: !linux }, () =
   refused(run(args(f, { prefix: "rel/dir" })), /^user-install: usage: .*absolute/);
   refused(run(args(f, { prefix: `${f.root}/opt/../sb` })), /\. or \.\./);
   refused(run(["--node", f.node, sha(f.node)]), /usage/);
+});
+
+test("a prefix under a symlinked directory installs: links in the tree are checked against the tree's real path (security review N1)", { skip: !linux }, () => {
+  const f = fixtures();
+  // (a link above the prefix's parent, as macOS's /var or a linked home; the parent itself must not be a link)
+  mkdirSync(join(f.root, "real", "sub"), { recursive: true });
+  symlinkSync(join(f.root, "real"), join(f.root, "lnk"));
+  const prefix = join(f.root, "lnk", "sub", "sb");
+  const r = run(args(f, { prefix }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readlinkSync(join(f.root, "real", "sub", "sb", "node/bin/npm")), "../lib/npm-cli.js");
+  assert.ok(existsSync(join(f.root, "real", "sub", "sb", "sagebrush-agent/node_modules/.bin/dep")));
+});
+
+test("the prefix holds only characters that mean nothing to sh in the launcher (security review N2)", { skip: !linux }, () => {
+  const f = fixtures();
+  for (const bad of ['sb"x', "sb$x", "sb`x", "sb\\x", "sb x", "sb;x"]) refused(run(args(f, { prefix: join(f.root, "opt", bad) })), /^user-install: usage: --prefix may hold only/);
+  assert.equal(run(args(f, { prefix: join(f.root, "opt", "s-b_1.2+x") })).status, 0);
+});
+
+test("a damaged tarball (its hash right, its bytes cut short) is extract_failed, in one line with tar's own last word", { skip: !linux }, () => {
+  const f = fixtures();
+  const cut = join(f.root, "cut.tgz");
+  writeFileSync(cut, readFileSync(f.bundle).subarray(0, 200));
+  refused(run(args(f, { bundle: cut, bundleSha: sha(cut) })), /^user-install: extract_failed: agent bundle: /);
+  assert.deepEqual(leftovers(f.prefix), []);
+});
+
+test("a part that can't be moved into place puts the previous one back (security review N3)", { skip: !linux }, () => {
+  const f = fixtures();
+  assert.equal(run(args(f)).status, 0);
+  writeFileSync(join(f.prefix, "sagebrush-agent", "PREVIOUS"), "x");
+  const r = run(args(f), { env: { SB_USER_INSTALL_TEST_FAIL_PLACE: "sagebrush-agent" } });
+  refused(r, /^user-install: io: can't move sagebrush-agent into place; the previous one is back/);
+  assert.ok(existsSync(join(f.prefix, "sagebrush-agent", "PREVIOUS")), "the previous install is in place");
+  assert.deepEqual(leftovers(f.prefix), []);
 });
 
 const sudoOk = linux && process.env.SB_TEST_SUDO === "1" && spawnSync("sudo", ["-n", "true"]).status === 0;

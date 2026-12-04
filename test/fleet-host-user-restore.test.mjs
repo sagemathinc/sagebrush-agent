@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileS
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
-import { STAGE_DIR, parseRestoreFile, startRestore } from "../lib/fleet/host/user-restore.mjs";
+import { STAGE_DIR, STAGE_MARK, STAGE_RECORDS, parseRestoreFile, startRestore } from "../lib/fleet/host/user-restore.mjs";
 
 const NOW = 1_800_000_000_000;
 const REPO = "e".repeat(64), OTHER = "f".repeat(64);
@@ -30,7 +30,7 @@ function setup({ snapshot = SNAP, file } = {}) {
 }
 
 async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = "pw", whenKey, answers = {}, staleMs, nowFn, signal, fsx } = {}) {
-  const lines = [], calls = [], ticks = [];
+  const lines = [], calls = [], ticks = [], signals = [];
   let held = key;
   const r = await startRestore({
     s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), isTmpfs: () => true,
@@ -38,8 +38,9 @@ async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = "p
     repoKey: () => held, whenKey: whenKey ?? (async () => { held = "pw"; }),
     say: (x) => lines.push(x), now: nowFn ?? (() => NOW), sleep: async () => {}, staleMs, signal, ...(fsx ? { fsx } : {}),
     every: (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; }, clearEvery: () => {},
-    run: async (req, { ctx }) => {
+    run: async (req, { ctx, signal: sg }) => {
       calls.push(req);
+      signals.push(sg);
       const a = answers[req.op];
       if (typeof a === "function") return a(req, ctx, ticks);
       if (a) return a;
@@ -48,7 +49,7 @@ async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = "p
       return { ok: false, code: "request_invalid" };
     },
   });
-  return { r, lines, calls, ticks };
+  return { r, lines, calls, ticks, signals };
 }
 
 /** An engine restore that writes the snapshot's home into dest, as the real one does (its entries at the top). */
@@ -361,4 +362,129 @@ test("restore.json is only taken from the agent's own private handoff directory:
   const out3 = await restore({ ...env3, shm: inHome });
   assert.deepEqual(out3.lines.slice(-2), [{ warning: "handoff_not_private" }, { restore_failed: "error" }]);
   assert.equal(readFileSync(join(inHome, "restore.json"), "utf8"), "the member's own too");
+});
+
+test("a start stopped while the repository is checked says nothing: each engine call gets the stop, and a late zero-snapshot answer isn't 'restored'", async () => {
+  for (const op of ["repo", "snapshots"]) {
+    const env = setup({ snapshot: op === "repo" ? null : SNAP });
+    const stop = new AbortController();
+    const answer = op === "repo" ? { ok: true, value: { repo_id: REPO, snapshots: 0 } } : { ok: true, value: { snapshots: [snap(SNAP, env.home)] } };
+    const { r, lines, calls, signals } = await restore(env, { signal: stop.signal, answers: { [op]: () => { stop.abort(); return answer; } } });
+    assert.equal(r.code, 4, op);
+    assert.equal(r.aborted, true, op);
+    assert.ok(!lines.some((l) => l.restored !== undefined || l.restore_failed), `${op}: no end line`);
+    assert.ok(signals.every((sg) => sg === stop.signal), `${op}: every engine call got the stop`);
+    assert.ok(!calls.some((c) => c.op === "restore"), `${op}: no restore after the stop`);
+  }
+});
+
+test("a summary-less snapshot's byte count walks names by their bytes: a two-byte file named with a raw 0xff is 2", async () => {
+  const env = setup();
+  const lossy = Buffer.concat([Buffer.from("g"), Buffer.from([0xff])]);
+  const writeRaw = (req, _ctx, ticks) => {
+    writeFileSync(Buffer.concat([Buffer.from(`${req.dest}/`), lossy]), "ab");
+    for (const t of ticks) t.fn();
+    writeFileSync(req.digests, "[]");
+    return { ok: true, value: { snapshot: req.snapshot, skipped_special: 0, digests_sha256: "d".repeat(64) } };
+  };
+  const { summary: _drop, ...bare } = snap(SNAP, env.home);
+  const { r, lines } = await restore(env, { answers: { snapshots: { ok: true, value: { snapshots: [bare] } }, restore: writeRaw } });
+  assert.equal(r.code, 0);
+  assert.deepEqual(lines.at(-1), { restored: { snapshot: SNAP, bytes: 2 } });
+  assert.equal(readFileSync(Buffer.concat([Buffer.from(`${env.home}/`), lossy]), "utf8"), "ab");
+});
+
+test("a member's directory with the staging prefix and a file named as the mark is never cleared: only staging the host recorded making", async () => {
+  const env = setup();
+  const theirs = join(env.home, `${STAGE_DIR}-abc123`);
+  mkdirSync(theirs);
+  writeFileSync(join(theirs, STAGE_MARK), "");
+  writeFileSync(join(theirs, "diary.txt"), "personal");
+  const { r, lines } = await restore(env, { answers: { restore: { ok: false, code: "no_space" } } });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { restore_failed: "no_space" });
+  assert.equal(readFileSync(join(theirs, "diary.txt"), "utf8"), "personal");
+  // (the host's own, recorded, marked and holding no original: cleared at the next start, and its record with it)
+  const env2 = setup();
+  const mine = join(env2.home, `${STAGE_DIR}-XyZ789`);
+  mkdirSync(join(mine, "home"), { recursive: true });
+  writeFileSync(join(mine, STAGE_MARK), "");
+  mkdirSync(join(env2.s, STAGE_RECORDS));
+  writeFileSync(join(env2.s, STAGE_RECORDS, `${STAGE_DIR}-XyZ789`), "");
+  // (a recorded name whose entry has no mark now: not the host's staging any more, so left as it is)
+  const unmarked = join(env2.home, `${STAGE_DIR}-Unm4rk`);
+  mkdirSync(unmarked);
+  writeFileSync(join(unmarked, "work.txt"), "the member's");
+  writeFileSync(join(env2.s, STAGE_RECORDS, `${STAGE_DIR}-Unm4rk`), "");
+  const out = await restore(env2, { answers: { restore: { ok: false, code: "no_space" } } });
+  assert.deepEqual(out.lines.at(-1), { restore_failed: "no_space" });
+  assert.ok(!existsSync(mine), "cleared");
+  assert.equal(readFileSync(join(unmarked, "work.txt"), "utf8"), "the member's");
+  assert.deepEqual(readdirSync(join(env2.s, STAGE_RECORDS)), [`${STAGE_DIR}-Unm4rk`], "only the cleared one's record goes");
+});
+
+test("a rollback that couldn't put an original back keeps it: a later start that fails (no_space) never deletes the staging holding it", async () => {
+  const env = setup();
+  mkdirSync(join(env.home, "a"));
+  writeFileSync(join(env.home, "a", "orig"), "the only copy");
+  const fsx = { ...realFs, renameSync: (from, to) => {
+    const f = String(from), t = String(to);
+    if (f.includes(`/${STAGE_DIR}-`) && f.endsWith("/home/a") && t === join(env.home, "a")) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    if (f.endsWith("/aside/0")) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    return realFs.renameSync(from, to);
+  } };
+  const first = await restore(env, { fsx, answers: { restore: writes({ "a/new": "new" }) } });
+  assert.equal(first.r.code, 4);
+  assert.ok(first.lines.some((l) => l.warning === "restore_rollback_incomplete"));
+  const [kept] = readdirSync(env.home).filter((n) => n.startsWith(`${STAGE_DIR}-`));
+  assert.equal(readFileSync(join(env.home, kept, "aside", "0", "orig"), "utf8"), "the only copy");
+  // (the retry: a fresh restore.json, and an engine that fails)
+  writeFileSync(join(env.shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(env.shm, "restore.json"), 0o600);
+  const again = await restore(env, { answers: { restore: { ok: false, code: "no_space" } } });
+  assert.deepEqual(again.lines.at(-1), { restore_failed: "no_space" }, JSON.stringify(again.lines));
+  assert.ok(again.lines.some((l) => l.warning === "restore_originals_kept"));
+  assert.equal(readFileSync(join(env.home, kept, "aside", "0", "orig"), "utf8"), "the only copy", "the original survives the retry");
+});
+
+test("a link above the host's state (~/.local -> elsewhere) is never replaced: the restore fails and rolls back, the state and lock still reachable", async () => {
+  const root = tmpDir("sb-user-restore-linkabove-");
+  const home = join(root, "home"), elsewhere = join(root, "elsewhere", "local"), shm = join(root, "shm");
+  for (const d of [home, join(elsewhere, "state", "sagebrush"), shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  realFs.symlinkSync(elsewhere, join(home, ".local"));
+  const s = join(home, ".local", "state", "sagebrush");
+  writeFileSync(join(s, "lock"), "held");
+  mkdirSync(join(s, "backup-cache")); // (the cache there too: both kept paths resolve outside the home)
+  writeFileSync(join(home, "z.txt"), "orig z");
+  writeFileSync(join(shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(shm, "restore.json"), 0o600);
+  const lines = [];
+  const r = await startRestore({
+    s, home, shm, cache: join(s, "backup-cache"), isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => "pw", whenKey: async () => {},
+    say: (x) => lines.push(x), now: () => NOW, sleep: async () => {}, every: () => 1, clearEvery: () => {},
+    run: async (req, { ctx }) => {
+      if (req.op === "repo") return { ok: true, value: { repo_id: REPO, snapshots: 1 } };
+      if (req.op === "snapshots") return { ok: true, value: { snapshots: [snap(SNAP, home)] } };
+      return writes({ ".local/share/notes": "the student's", "z.txt": "new z" })(req, ctx, []);
+    },
+  });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { restore_failed: "error" });
+  assert.ok(realFs.lstatSync(join(home, ".local")).isSymbolicLink(), "the link is still there");
+  assert.equal(readFileSync(join(s, "lock"), "utf8"), "held", "the configured lock path still reaches the lock");
+  assert.ok(existsSync(join(s, "backup-cache")), "and the configured cache path its cache");
+  assert.equal(readFileSync(join(home, "z.txt"), "utf8"), "orig z", "rolled back");
+});
+
+test("user mode's restoreOff: host.json's start_restore off (or absent) is true, on is false, unreadable is null", async () => {
+  const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
+  const env = setup();
+  const d = await userDeps(env.s, { terminated: new Promise(() => {}), out: () => {}, listen: [], shm: env.shm, home: env.home, isTmpfs: () => true });
+  assert.equal(d.restoreOff(), true, "no host.json");
+  const hostJson = (o) => { writeFileSync(join(env.s, "host.json"), JSON.stringify(o)); chmodSync(join(env.s, "host.json"), 0o600); };
+  hostJson({ start_restore: false });
+  assert.equal(d.restoreOff(), true);
+  hostJson({ start_restore: true });
+  assert.equal(d.restoreOff(), false);
+  realFs.rmSync(join(env.s, "host.json"));
+  mkdirSync(join(env.s, "host.json"));
+  assert.equal(d.restoreOff(), null);
 });

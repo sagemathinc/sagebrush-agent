@@ -1571,6 +1571,37 @@ test("stopSave: SIGTERM during startup (before the inputs): containment proven f
   }
 });
 
+test("a stop before the restore was reached: restore off, the home is saved as without one; on, nothing restored; unknown, the save decides", async () => {
+  const { id } = await paired();
+  for (const [off, restored] of [[true, true], [false, false], [null, undefined]]) {
+    const calls = [];
+    let recovering = false, asked = 0, started = false;
+    const h = harness({ id, contain: [true], supervisor: () => ({ recover: () => { recovering = true; return new Promise(() => {}); } }) });
+    h.d.startRestore = () => { started = true; return { code: 0 }; };
+    h.d.restoreOff = () => { asked++; return off; };
+    h.d.stopSave = async (x) => { calls.push(x); return { code: 0 }; };
+    const run = hostRun(h.d);
+    await until(() => recovering);
+    h.term();
+    assert.equal((await run).code, 0, `off ${off}`);
+    assert.equal(started, false, "the restore was never reached");
+    assert.equal(asked, 1);
+    assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host, restored }], `off ${off}`);
+  }
+  // (once the restore was tried, its own answer stands: a stopped one is never 'restored', whatever host.json says now)
+  const calls = [];
+  let started = false;
+  const h = harness({ id });
+  h.d.startRestore = () => { started = true; return new Promise(() => {}); };
+  h.d.restoreOff = () => true;
+  h.d.stopSave = async (x) => { calls.push(x); return { code: 0 }; };
+  const run = hostRun(h.d);
+  await until(() => started);
+  h.term();
+  await run;
+  assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host, restored: false }]);
+});
+
 test("startRestore: SIGTERM aborts it and waits for it to settle; a revocation proven meanwhile ends it as host_ended", async () => {
   const { id } = await paired();
   // (SIGTERM: the signal is aborted, and the run waits for the restore to finish settling before the stop goes on; the

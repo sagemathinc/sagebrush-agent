@@ -1835,6 +1835,12 @@ fn progress_lines() {
 /// bytes passed through both ways. Each request is rewritten to `Connection: close` (that header is never signed), so
 /// every connection carries exactly one request and every request is logged.
 fn logging_forwarder(upstream: u16) -> (u16, Arc<Mutex<Vec<String>>>) {
+    faulting_forwarder(upstream, |_| false)
+}
+
+/// logging_forwarder, and every request whose "METHOD path" `fault` picks is answered 500 instead of forwarded: a
+/// read the store fails.
+fn faulting_forwarder(upstream: u16, fault: fn(&str) -> bool) -> (u16, Arc<Mutex<Vec<String>>>) {
     use std::net::Shutdown;
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -1856,7 +1862,12 @@ fn logging_forwarder(upstream: u16) -> (u16, Arc<Mutex<Vec<String>>>) {
                 let mut lines = text.split("\r\n");
                 let first = lines.next().unwrap_or("").to_string();
                 let mut parts = first.split(' ');
-                lg.lock().unwrap().push(format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or("")));
+                let line = format!("{} {}", parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                lg.lock().unwrap().push(line.clone());
+                if fault(&line) {
+                    let _ = write!(c, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
                 let mut out = format!("{first}\r\n");
                 for h in lines.filter(|h| !h.is_empty() && !h.to_ascii_lowercase().starts_with("connection:")) {
                     out.push_str(h);
@@ -1917,6 +1928,14 @@ fn stop_saves_and_a_restore_never_delete() {
     let r = run(&h, json!({ "op": "restore", "snapshot": last, "dest": dst, "digests": dig }));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(fs::read(walk_find(&dst, "notes.txt").expect("restored")).unwrap(), b"second");
+    // (a user-mode start restores the saved home itself, by its path in the snapshot: its entries land at the top of
+    //  dest, ready to be moved into the home)
+    let (dst2, dig2) = staged("nodelete-dst2");
+    let rel = home.to_str().unwrap().trim_start_matches('/').to_string();
+    let r2 = run(&h, json!({ "op": "restore", "snapshot": last, "path": rel, "dest": dst2, "digests": dig2 }));
+    assert_eq!(r2["ok"], true, "{r2}");
+    assert_eq!(fs::read(dst2.join("notes.txt")).unwrap(), b"second", "the home's own entries at the top of dest");
+    assert!(dst2.join("work").join("a.py").is_file());
 
     let log = log.lock().unwrap().clone();
     assert!(log.len() > 10, "the forwarder saw the traffic: {log:?}");
@@ -1935,4 +1954,74 @@ fn stop_saves_and_a_restore_never_delete() {
         assert!(rest == "config" || ["keys/", "data/", "index/", "snapshots/"].iter().any(|d| rest.starts_with(d)),
             "a key outside the repository's own: {l}");
     }
+}
+
+/// repo: the repository's own id (from the config only the key opens) and its snapshot count; a wrong key can't
+/// read it. A user-mode host's start checks the id against the chain's binding and tells an empty repo from one with
+/// saves.
+#[test]
+fn repo_reports_its_id_and_snapshot_count() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "repoinfo");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let empty = run(&h, json!({ "op": "repo" }));
+    assert_eq!(empty["ok"], true, "{empty}");
+    let id = empty["repo_id"].as_str().unwrap().to_string();
+    assert!(id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    assert_eq!(empty["snapshots"], 0);
+    let src = tmpdir("repoinfo-src");
+    fs::write(src.join("f"), b"x").unwrap();
+    assert_eq!(run(&h, json!({ "op": "backup", "sources": [src], "host": "h1" }))["ok"], true);
+    let one = run(&h, json!({ "op": "repo" }));
+    assert_eq!((one["repo_id"].as_str().unwrap(), one["snapshots"].as_u64()), (id.as_str(), Some(1)), "{one}");
+    // (another key: the config doesn't open, so neither the id nor the count is read)
+    fs::remove_file(h.state.join("host.key")).unwrap();
+    write_private(&h.state.join("host.key"), "not-the-password\n");
+    let wrong = run(&h, json!({ "op": "repo" }));
+    assert_eq!(wrong["ok"], false, "{wrong}");
+}
+
+/// A fresh machine's first stop with nothing written (sagebrush-gpu #258): a new repository and an EMPTY home still
+/// make a snapshot, so the stop ends with saved{snapshot}, never "nothing new"; and a second save of the same empty
+/// home makes another.
+#[test]
+fn an_empty_home_first_save_makes_a_snapshot() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "emptyhome");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let home = tmpdir("emptyhome-home");
+    let first = run(&h, json!({ "op": "backup", "sources": [home], "host": "sagebrush-host" }));
+    assert_eq!(first["ok"], true, "{first}");
+    let again = run(&h, json!({ "op": "backup", "sources": [home], "host": "sagebrush-host" }));
+    assert_eq!(again["ok"], true, "{again}");
+    assert_ne!(snapshot_id(&first), snapshot_id(&again));
+    assert_eq!(run(&h, json!({ "op": "repo" }))["snapshots"], 2);
+}
+
+/// repo with a snapshot file that can't be read: corrupt bytes, or a GET the store fails (the library's loader skips a
+/// snapshot it can't fetch): never a short count, never "empty": list_failed, so a start can't take a repository with
+/// saves for an empty one.
+#[test]
+fn repo_fails_when_a_listed_snapshot_cant_be_read() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "repofault");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let src = tmpdir("repofault-src");
+    fs::write(src.join("f"), b"x").unwrap();
+    let b = run(&h, json!({ "op": "backup", "sources": [src], "host": "h1" }));
+    assert_eq!(b["ok"], true, "{b}");
+    // (every snapshot GET fails at the store; the listing still names it)
+    let (port, _log) = faulting_forwarder(w.s3, |l| l.starts_with("GET /qual/repofault/snapshots/"));
+    let dest = json!({
+        "type": "s3", "endpoint": format!("http://127.0.0.1:{port}"), "bucket": "qual",
+        "prefix": "repofault", "region": "us-east-1", "credential": { "secret": "dest-1" }
+    });
+    fs::remove_file(h.state.join("dest.json")).unwrap();
+    write_private(&h.state.join("dest.json"), &dest.to_string());
+    let r = run(&h, json!({ "op": "repo" }));
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(code(&r), "list_failed", "{r}");
 }

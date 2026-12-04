@@ -462,6 +462,16 @@ test("procList: a status that can't be read (not a process that ended) is an unk
   assert.deepEqual(procList({ root }), [{ pid: 9, ppid: null, uids: null, unknown: true, zombie: false }]);
 });
 
+test("a stop after a restore that didn't complete saves nothing, even with a key: saved:null, inputs still taken", async () => {
+  const env = setup({ stop: STOP, cred: CRED });
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST,
+    restored: false, isTmpfs: () => true, now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 0);
+  assert.deepEqual(lines.at(-1), { saved: null });
+  assert.ok(!existsSync(join(env.s, "stop.json")) && !existsSync(join(env.shm, "save.json")));
+});
+
 test("the sweep kills nothing when the host's ancestry can't be traced (an unreadable parent); pid 1 is always spared", async () => {
   const sleep = async () => {};
   const killed = [];
@@ -577,6 +587,15 @@ test("a paired host whose host.json can't be read at the stop is save_failed err
   const d3 = await userDeps(env3.s, { terminated: new Promise(() => {}), out: (l) => out3.push(JSON.parse(l)), listen: [], shm: env3.shm, home: env3.home });
   assert.equal((await d3.stopSave({ pin: null })).code, 0);
   assert.deepEqual(out3.at(-1), { v: 1, saved: null });
+});
+
+test("a start whose restore didn't complete still says saved:null at the stop, even when host.json can't be read then", async () => {
+  const env = setup({ stop: STOP, cred: CRED });
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, configError: true, restored: false,
+    host: HOST, isTmpfs: () => true, now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 0);
+  assert.deepEqual(lines.at(-1), { saved: null });
 });
 
 test("a handoff path owned by another user, or a plain file in its place, is never the handoff: save_failed error, nothing taken", async () => {

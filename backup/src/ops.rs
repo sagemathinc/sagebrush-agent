@@ -69,6 +69,9 @@ pub enum Request {
         of: u32,
     },
     Snapshots {},
+    /// The repository's own id and how many snapshots it holds: a user-mode host's start checks the id against the
+    /// chain's binding, and tells an empty repository from one with saves (plans/host-stop-save-protocol.md (2)).
+    Repo {},
     Dump {
         snapshot: String,
         path: String,
@@ -180,6 +183,7 @@ pub fn run(ctx: &Ctx, req: Request) -> Result<Value> {
         Request::Readback { snapshot } => readback(ctx, &snapshot),
         Request::CheckData { part, of } => check_data(ctx, part, of),
         Request::Snapshots {} => snapshots(ctx),
+        Request::Repo {} => repo_info(ctx),
         Request::Dump { snapshot, path } => dump(ctx, &snapshot, &path),
         Request::Restore { snapshot, path, dest, digests } => restore(ctx, &snapshot, path.as_deref(), &dest, &digests),
         Request::Forget { snapshots } => forget(ctx, &snapshots),
@@ -446,6 +450,14 @@ fn snapshots(ctx: &Ctx) -> Result<Value> {
     let repo = ctx.open(false)?;
     let all = repo.get_all_snapshots().map_err(lib("list_failed"))?;
     Ok(json!({ "snapshots": all.iter().map(snapshot_json).collect::<Vec<_>>() }))
+}
+
+/// The repository's id (from its config, which only the key opens) and its snapshot count.
+fn repo_info(ctx: &Ctx) -> Result<Value> {
+    let repo = ctx.open(false)?;
+    let id = full(*repo.config().id);
+    let snapshots = repo.get_all_snapshots().map_err(lib("list_failed"))?.len();
+    Ok(json!({ "repo_id": id, "snapshots": snapshots }))
 }
 
 /// One small file from a snapshot, as UTF-8 text (the host manifest is read this way).

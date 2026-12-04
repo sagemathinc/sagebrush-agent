@@ -260,3 +260,67 @@ test("rates: a failing source is bounded before any work; each host's PUTs and G
   for (let i = 0; i < CANDIDATES_RATE_GET.limit; i++) assert.equal((await W.get(W.C, W.A)).status, 200);
   assert.equal(errorOf(await W.get(W.C, W.A)), "rate");
 });
+
+// (more rows: the bounds' edges, each route's own bucket, and the store's faults)
+const S = async (W, h, l, q = {}, over = {}, c) => { const r = await W.put(h, l, { q, over, c }); return [r.status, errorOf(r)]; };
+
+test("future ts refused with clock_skew and the service time", async () => {
+  const W = await world(); const l = await W.listOf(W.A);
+  const r = await W.put(W.A, l, { q: { ts: NOW + 300_001 } });
+  assert.deepEqual([r.status, errorOf(r)], [401, "clock_skew"]);
+  assert.equal(JSON.parse(text(r.body)).service_time_ms, NOW);
+});
+test("skew window edges accepted", async () => {
+  const W = await world();
+  assert.equal((await W.put(W.A, await W.listOf(W.A, { rev: 1 }), { q: { ts: NOW - 300_000 } })).status, 200);
+  assert.equal((await W.put(W.A, await W.listOf(W.A, { rev: 2 }), { q: { ts: NOW + 300_000 } })).status, 200);
+});
+test("a cap field is bad_form", async () => {
+  const W = await world(); const l = await W.listOf(W.A);
+  assert.deepEqual(await S(W, W.A, l, { cap: newId() }), [400, "bad_form"]);
+});
+test("idem+op fields are bad_form", async () => {
+  const W = await world(); const l = await W.listOf(W.A);
+  assert.deepEqual(await S(W, W.A, l, { idem: nonce(), op: String(NOW) }), [400, "bad_form"]);
+});
+test("one host's GETs leave its PUT budget alone", async () => {
+  const W = await world();
+  assert.equal((await W.put(W.A, await W.listOf(W.A))).status, 200);
+  for (let i = 0; i < CANDIDATES_RATE_PUT.limit + 2; i++) assert.equal((await W.get(W.A, W.A)).status, 200);
+  assert.equal((await W.put(W.A, await W.listOf(W.A, { rev: 2 }))).status, 200);
+});
+test("the PUT bucket is per host, not per source", async () => {
+  const W = await world();
+  for (let i = 0; i < CANDIDATES_RATE_PUT.limit; i++) await W.put(W.A, await W.listOf(W.A, { rev: i + 1 }));
+  assert.equal(errorOf(await W.put(W.A, await W.listOf(W.A, { rev: 50 }))), "rate");
+  assert.equal((await W.put(W.C, await W.listOf(W.C, { peers: [W.A] }))).status, 200, "another host from the same source");
+  assert.equal(errorOf(await W.put(W.A, await W.listOf(W.A, { rev: 51 }), { over: { source: "203.0.113.9" } })), "rate", "a new source doesn't reset the host's bucket");
+});
+test("GET over http is 403", async () => {
+  const W = await world();
+  assert.equal((await W.put(W.A, await W.listOf(W.A))).status, 200);
+  assert.equal((await W.get(W.C, W.A, { over: { scheme: "http" } })).status, 403);
+});
+test("size boundary: MAX bytes is not 'limit', MAX+1 is", async () => {
+  const W = await world();
+  const r = await W.put(W.A, new Uint8Array(384 * 1024).fill(32));
+  assert.notEqual(errorOf(r), "limit");
+  assert.equal(errorOf(await W.put(W.A, new Uint8Array(384 * 1024 + 1).fill(32))), "limit");
+});
+test("an unknown store answer is a 500", async () => {
+  const W = await world();
+  const c = W.ctx(); c.candidates.put = async () => "weird";
+  assert.equal((await W.put(W.A, await W.listOf(W.A), { c })).status, 500);
+});
+test("a store fault in authentication is a 500, not a refusal", async () => {
+  const W = await world();
+  const c = W.ctx({ host: async () => { throw new Error("D1 down"); } });
+  const r = await W.put(W.A, await W.listOf(W.A), { c });
+  assert.equal(r.status, 500);
+});
+test("a stored certificate for another host is a fault", async () => {
+  const W = await world();
+  W.st.certs.set(W.A.host, W.C.bytes);
+  const r = await W.put(W.A, await W.listOf(W.A));
+  assert.equal(r.status, 500);
+});

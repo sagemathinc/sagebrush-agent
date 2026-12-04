@@ -147,6 +147,33 @@ test("the generator: every build recipe (scripts/*-build.sh) and every script it
   assert.deepEqual(buildRecipeGaps(EXPLICIT, [["scripts/new-build.sh", "true\n"]]), ["scripts/new-build.sh (a build recipe)"]);
 });
 
+/**
+ * The scripts that build a release artifact OUTSIDE the lease's release, by decision, each with its reason. The census
+ * below needs every artifact-building script to be a lease member or listed here, so none is left out by its name alone.
+ */
+const NOT_LEASE = Object.freeze({
+  "scripts/bundle.sh": "the user-mode host's agent bundle: a separate artifact pinned by its sha256 (a pod's pins.json, a release's own asset), never part of the root release release-install.sh installs and the lease qualifies",
+});
+/** A script that builds a release artifact: it runs cargo's build (directly or as "$CARGO") or npm pack. */
+const buildsArtifact = (src) => /"\$CARGO" build\b|\bcargo (?:zig)?build\b|\b(?:run_)?npm pack\b/.test(src);
+
+test("every script that builds a release artifact is a lease member, or in NOT_LEASE with its reason", () => {
+  const scripts = fs.readdirSync(join(REPO, "scripts")).filter((f) => f.endsWith(".sh")).sort().map((f) => `scripts/${f}`);
+  const builders = scripts.filter((p) => buildsArtifact(fs.readFileSync(join(REPO, p), "utf8")));
+  // (the scan finds the two lease recipes and the bundle: it isn't blind)
+  for (const p of ["scripts/launcher-build.sh", "scripts/backup-build.sh", "scripts/bundle.sh"]) assert.ok(builders.includes(p), `${p} is found`);
+  for (const p of builders) assert.ok(EXPLICIT.includes(p) || Object.hasOwn(NOT_LEASE, p), `${p} builds a release artifact: a lease member, or in NOT_LEASE`);
+  for (const [p, why] of Object.entries(NOT_LEASE)) {
+    assert.ok(builders.includes(p), `${p}: listed, and still builds an artifact`);
+    assert.ok(!EXPLICIT.includes(p), `${p}: not both`);
+    assert.ok(why.length > 20, `${p}: a reason`);
+  }
+  // (controls: an unlisted script that builds is caught, whatever its name)
+  assert.equal(buildsArtifact('npm pack --pack-destination "$d"'), true);
+  assert.equal(buildsArtifact('"$CARGO" build --release'), true);
+  assert.equal(buildsArtifact("echo nothing built"), false);
+});
+
 test("the generator: each of the twelve declarations matches exactly one flagged line of this tree", () => {
   assert.equal(DECLARED.length, 12);
   for (const d of DECLARED) {

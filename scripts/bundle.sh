@@ -1,0 +1,44 @@
+#!/bin/sh
+# The agent as one self-contained, pinned file (the boot-install plan's agent bundle; the coordinator's ruling, Dec 4
+# 2026): this checkout's package (npm pack) with its production dependencies installed from the shrinkwrap, packed so
+# that the same commit gives the same bytes. A host is installed from it by scripts/user-install.sh, with no npm and no
+# registry at install time.
+#   scripts/bundle.sh OUT.tgz      (from a clean checkout; node and npm on PATH)
+# - Built from the commit's own files (git archive HEAD): nothing untracked or modified can reach the package.
+# - Not a release build recipe of the root (lease) path: the bundle is a user-mode host's install, outside that release.
+# - npm runs with an empty environment (HOME a fresh directory, no user or global npmrc), the public registry named
+#   explicitly, --ignore-scripts and --omit=dev: nothing the build machine's settings choose, and no package's
+#   install scripts. A dependency that needs one (a preinstall, install or postinstall script, or a binding.gyp that
+#   npm would build) fails the build, since the bundle must work without it (scripts/bundle-install-scripts.mjs).
+# - The tarball: names sorted, every mtime the commit's time, uid/gid 0, modes u+rwX,go+rX,go-w, gzip -n.
+# - It prints the file count and the sha256, for matching the CI run's artifact.
+set -eu
+# (no ambient archiver options: TAR_OPTIONS could drop a member, GZIP change the bytes)
+unset TAR_OPTIONS GZIP XZ_OPT XZ_DEFAULTS
+out=${1:?usage: scripts/bundle.sh OUT.tgz}
+case $out in /*) ;; *) out=$(pwd)/$out ;; esac
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+[ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "bundle: the checkout has changes" >&2; exit 1; }
+epoch=$(git log -1 --format=%ct)
+node=$(command -v node) npm=$(command -v npm)
+work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/sb-bundle.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/home" "$work/pack" "$work/src"
+# (the commit's files only)
+git archive --format=tar HEAD | tar -xf - -C "$work/src"
+: > "$work/npmrc-user"; : > "$work/npmrc-global"
+run_npm() { env -i HOME="$work/home" PATH="$(dirname "$node"):/usr/bin:/bin" npm_config_userconfig="$work/npmrc-user" npm_config_globalconfig="$work/npmrc-global" \
+  "$npm" --registry=https://registry.npmjs.org/ --ignore-scripts --no-audit --no-fund --no-update-notifier "$@"; }
+(cd "$work/src" && run_npm pack --pack-destination "$work/pack" >/dev/null 2>&1)
+tar -xzf "$work/pack"/*.tgz -C "$work"
+(cd "$work/package" && run_npm ci --omit=dev >/dev/null)
+# (a dependency whose install scripts the bundle skipped: refused, never shipped half-installed)
+bad=$("$node" "$work/src/scripts/bundle-install-scripts.mjs" "$work/package/node_modules")
+[ "$bad" = none ] || { echo "bundle: dependencies with install scripts the bundle would skip: ${bad:-(the check printed nothing)}" >&2; exit 1; }
+# (tar to a file first: a member it can't read fails the build, rather than being dropped behind a pipe's status)
+tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' --format=gnu \
+  -C "$work" -cf "$work/bundle.tar" package || { echo "bundle: tar failed" >&2; exit 1; }
+gzip -9n < "$work/bundle.tar" > "$out"
+count=$(tar -tzf "$out" | wc -l)
+echo "bundle: $(basename "$out") files=$count sha256=$(sha256sum "$out" | cut -d' ' -f1)"

@@ -31,7 +31,7 @@ import { stdinChunks } from "../lib/stdio.mjs";
 import { pairOrigin, readPairLine } from "../lib/pair-stdin.mjs";
 import { stdioOutput } from "../lib/stdout-thread.mjs";
 import { platformKey } from "../lib/codex-fetch.mjs";
-import { baseUrlSet, lazySdkResolver, CLAUDE_PIN, CLAUDE_PINNED, claudeBinary, claudeMode, ensureClaude, claudeSignedIn, claudeVersionProblem, cliCreateServer, cliDeleteSession, cliQuery, sdkGuard, SETUP_TEXT } from "../lib/claude-cli.mjs";
+import { baseUrlSet, lazySdkResolver, sdkOrMissing, CLAUDE_PIN, CLAUDE_PINNED, claudeBinary, claudeMode, ensureClaude, claudeSignedIn, claudeVersionProblem, cliCreateServer, cliDeleteSession, cliQuery, sdkGuard, SETUP_TEXT } from "../lib/claude-cli.mjs";
 
 
 // (r2 §6: Claude is never pointed at another endpoint from here; refused before anything starts)
@@ -166,8 +166,9 @@ if (process.env.SAGEBRUSH_AGENT_FAKE === "1") {
   process.exit(2);
 } else {
   // SDK mode: only where the environment selects an API key or a cloud provider; each query is held until the SDK's
-  // initialize answer shows that credential and no Claude login (sdkGuard).
-  const sdk = await import("@anthropic-ai/claude-agent-sdk");
+  // initialize answer shows that credential and no Claude login (sdkGuard). Without the SDK (the pod flavor), each of
+  // these says claude_not_installed when a turn reaches it, and the agent still starts.
+  const sdk = await sdkOrMissing();
   query = sdkGuard(sdk.query, claude.select);
   deleteSession = sdk.deleteSession;
   createServer = (spec) => sdk.createSdkMcpServer({ name: spec.name, version: spec.version, tools: spec.tools.map(([name, description, shape, handler]) => sdk.tool(name, description, shape, handler)) });

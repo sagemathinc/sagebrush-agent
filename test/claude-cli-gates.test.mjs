@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { accountProblem, CLAUDE_NOT_INSTALLED, claudeBinary, claudeVersionProblem, cliCreateServer, cliQuery, lazySdkResolver, NOT_INSTALLED_TEXT, sdkGuard, turnBinary } from "../lib/claude-cli.mjs";
+import { accountProblem, CLAUDE_NOT_INSTALLED, claudeBinary, claudeVersionProblem, cliCreateServer, cliQuery, lazySdkResolver, NOT_INSTALLED_TEXT, sdkOrMissing, sdkGuard, turnBinary } from "../lib/claude-cli.mjs";
 import { permissionRules } from "../lib/server.mjs";
 import { briefOptions } from "../lib/brief.mjs";
 import { fakeAnthropic, toolResults } from "./fake-anthropic.mjs";
@@ -316,4 +316,14 @@ test("a failed turn names a closed install code when it has one (claude_not_inst
   for (const c of [undefined, "EACCES", "claude_whatever", "agent_error x"]) assert.deepEqual(codes(c), ["agent_error", "agent_error"], String(c));
   const { nativeMode } = await import("../lib/server.mjs");
   await assert.rejects(nativeMode("/", { resolveSettings: async () => { throw Object.assign(new Error("not installed"), { code: CLAUDE_NOT_INSTALLED }); }, filterEscalatingDefaultMode: (s) => s }), (e) => e.code === CLAUDE_NOT_INSTALLED);
+});
+
+test("SDK mode (an API key or a cloud provider) without the SDK: the agent starts; each entry point a turn reaches says claude_not_installed", async () => {
+  const sdk = await sdkOrMissing(async () => { throw Object.assign(new Error("Cannot find package"), { code: "ERR_MODULE_NOT_FOUND" }); });
+  const typed = (e) => e.code === CLAUDE_NOT_INSTALLED && e.message === NOT_INSTALLED_TEXT;
+  for (const f of ["query", "createSdkMcpServer", "tool"]) assert.throws(() => sdk[f]({}), typed, f);
+  await assert.rejects(sdk.deleteSession("s"), typed);
+  const real = { query: () => "q" };
+  assert.equal(await sdkOrMissing(async () => real), real);
+  await assert.rejects(sdkOrMissing(async () => { throw Object.assign(new Error("boom"), { code: "EACCES" }); }), (e) => e.code === "EACCES");
 });

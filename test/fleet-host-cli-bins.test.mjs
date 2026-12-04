@@ -1,0 +1,86 @@
+// Which binary a host agent's CLI runs (lib/fleet/host/cli-bins.mjs): the pinned release, installed on first use, by
+// default; the CLI on PATH only by the runtime's "bin": "path"; the OpenCode pin. A stand-in for fetch serves a made-up
+// archive; no network.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { gzipSync } from "node:zlib";
+import { ensureOpencode, OPENCODE_PIN, pathVersion, resolveCli } from "../lib/fleet/host/cli-bins.mjs";
+import { validRuntime } from "../lib/fleet/host/user-clis.mjs";
+import { PLATFORMS } from "../scripts/tool-pin.mjs";
+import { tmpDir } from "./tmp-dirs.mjs";
+
+const sha = (b) => createHash("sha256").update(b).digest("hex");
+function member(name, data, mode = 0o644) {
+  const h = Buffer.alloc(512);
+  h.write(name, 0, 100);
+  h.write(mode.toString(8).padStart(7, "0") + "\0", 100);
+  h.write("0000000\0", 108);
+  h.write("0000000\0", 116);
+  h.write(data.length.toString(8).padStart(11, "0") + "\0", 124);
+  h.write("00000000000\0", 136);
+  h.write("0", 156);
+  h.write("ustar\0", 257);
+  h.write("00", 263);
+  h.write("        ", 148);
+  let sum = 0;
+  for (const b of h) sum += b;
+  h.write(sum.toString(8).padStart(6, "0") + "\0 ", 148);
+  return Buffer.concat([h, data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+}
+const OC = Buffer.from("#!/bin/sh\necho 1.19.6\n"), PKG = Buffer.from('{"name":"opencode-linux-x64"}');
+const ARCHIVE = gzipSync(Buffer.concat([member("package/bin/opencode", OC, 0o755), member("package/package.json", PKG), Buffer.alloc(1024)]));
+const URL0 = "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz";
+const PIN = { version: "1.19.6", platforms: { "linux-x64": { url: URL0, size: ARCHIVE.length, sha256: sha(ARCHIVE), bin: "bin/opencode", files: { "bin/opencode": { size: OC.length, sha256: sha(OC), exec: true }, "package.json": { size: PKG.length, sha256: sha(PKG) } } } } };
+const server = (routes) => { const f = async (url) => { f.calls.push(url); return routes[url] ? new Response(routes[url], { status: 200 }) : new Response("no", { status: 404 }); }; f.calls = []; return f; };
+
+test("the OpenCode pin: 1.19.6, every platform from npm's opencode-<platform> package (windows for win32), one executable bin/opencode", () => {
+  assert.equal(OPENCODE_PIN.version, "1.19.6");
+  assert.deepEqual(Object.keys(OPENCODE_PIN.platforms).sort(), [...PLATFORMS].sort());
+  for (const [p, e] of Object.entries(OPENCODE_PIN.platforms)) {
+    const npm = p.replace(/^win32-/, "windows-");
+    assert.equal(e.url, `https://registry.npmjs.org/opencode-${npm}/-/opencode-${npm}-1.19.6.tgz`, p);
+    assert.match(e.sha256, /^[0-9a-f]{64}$/, p);
+    assert.match(e.integrity, /^sha512-/, p);
+    const bin = p.startsWith("win32-") ? "bin/opencode.exe" : "bin/opencode";
+    assert.equal(e.bin, bin, p);
+    assert.equal(e.files[bin].sha256, e.binSha256, p);
+  }
+});
+
+test("OpenCode on first use: fetched once from its pinned URL into its own cache, then served from it", { skip: process.platform !== "linux" }, async () => {
+  const env = { XDG_CACHE_HOME: tmpDir("sb-oc-cache-") };
+  const f = server({ [URL0]: ARCHIVE });
+  const a = await ensureOpencode({ env, pin: PIN, platform: "linux-x64", fetchFn: f });
+  assert.match(a.bin, /\/sagebrush-agent\/opencode\/1\.19\.6-linux-x64\/bin\/opencode$/);
+  assert.equal(a.version, "1.19.6");
+  assert.deepEqual(readFileSync(a.bin), OC);
+  assert.deepEqual(await ensureOpencode({ env, pin: PIN, platform: "linux-x64", fetchFn: f }), a);
+  assert.equal(f.calls.length, 1);
+  await assert.rejects(ensureOpencode({ env, pin: PIN, platform: "freebsd-x64", fetchFn: f }), (e) => e.code === "opencode_platform");
+});
+
+test("resolveCli: the pinned one by default (each CLI by its own installer); PATH only with bin: \"path\", its own --version named", async () => {
+  const seen = [];
+  const pinned = { claude: async () => ({ bin: "/c/claude", version: "2.1.330" }), codex: async (o) => { seen.push(o); return { bin: "/c/codex", version: "0.171.0" }; }, opencode: async () => ({ bin: "/c/opencode", version: "1.19.6" }) };
+  assert.deepEqual(await resolveCli({ cli: "claude" }, { pinned }), { bin: "/c/claude", version: "2.1.330", source: "pinned" });
+  const onProgress = () => {};
+  assert.deepEqual(await resolveCli({ cli: "codex" }, { pinned, onProgress }), { bin: "/c/codex", version: "0.171.0", source: "pinned" });
+  assert.equal(seen[0].onProgress, onProgress, "progress passed through");
+  assert.deepEqual(await resolveCli({ cli: "opencode", bin: "path" }, { pinned, version: () => "opencode 1.0.0" }), { bin: "opencode", version: "opencode 1.0.0", source: "path" });
+  // (what a PATH binary says: its first line, cut; nothing when it doesn't run)
+  assert.equal(pathVersion("x", { run: () => ({ status: 0, stdout: "codex-cli 0.9.0\nmore\n" }) }), "codex-cli 0.9.0");
+  assert.equal(pathVersion("x", { run: () => ({ error: new Error("ENOENT") }) }), null);
+});
+
+test("validRuntime: bin may only be \"path\"; absent, the pinned binary", () => {
+  assert.deepEqual(validRuntime({ cli: "codex", bin: "path" }), { cli: "codex", model: null, args: [], bin: "path" });
+  assert.deepEqual(validRuntime({ cli: "codex" }), { cli: "codex", model: null, args: [] });
+  for (const bin of ["/usr/bin/codex", "pinned", "", null, true]) assert.equal(validRuntime({ cli: "codex", bin }), null, String(bin));
+});
+
+test("the pins and the resolver ship with the agent (package.json files)", () => {
+  const files = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).files;
+  for (const f of ["lib/opencode-pin.json", "lib/claude-pin.json", "lib/tool-fetch.mjs"]) assert.ok(files.includes(f), f);
+});

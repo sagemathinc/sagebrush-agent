@@ -10,7 +10,7 @@ import { gzipSync } from "node:zlib";
 import { cachedClaude, CLAUDE_PINNED, claudeBinary, claudeCacheDir, ensureClaude } from "../lib/claude-cli.mjs";
 import { FETCH } from "../lib/codex-fetch.mjs";
 import { ensurePinned, toolCacheRoot, ToolFetchError } from "../lib/tool-fetch.mjs";
-import { PLATFORMS } from "../scripts/claude-pin.mjs";
+import { PLATFORMS } from "../scripts/tool-pin.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const sha = (b) => createHash("sha256").update(b).digest("hex");

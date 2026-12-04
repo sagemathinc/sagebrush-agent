@@ -1,0 +1,106 @@
+{
+ "comment": "The OpenCode sagebrush-agent runs on a host (lib/fleet/host/user-clis.mjs): per platform, npm's platform package opencode-<platform>@version (windows for win32), its size, sha256, integrity and every file, installed on first use (lib/tool-fetch.mjs). From scripts/tool-pin.mjs, by a reviewed edit only.",
+ "version": "1.19.6",
+ "platforms": {
+  "linux-x64": {
+   "url": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz",
+   "size": 79341276,
+   "sha256": "378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff",
+   "integrity": "sha512-SUQS023u46+2+wMUej1Cm8VSFpHUd2c6cO4m2r7suRaCgrdIjR1iXr7ebl31xb/gHzaYS65xnj1fxRqHpzhU1A==",
+   "bin": "bin/opencode",
+   "binSha256": "aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173",
+   "files": {
+    "package.json": {
+     "size": 137,
+     "sha256": "818c683dafca45e85c092c4f4e378be094864b38863f0740b2472605253ab7bd",
+     "exec": true
+    },
+    "bin/opencode": {
+     "size": 215845040,
+     "sha256": "aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173",
+     "exec": true
+    }
+   }
+  },
+  "linux-arm64": {
+   "url": "https://registry.npmjs.org/opencode-linux-arm64/-/opencode-linux-arm64-1.19.6.tgz",
+   "size": 78132480,
+   "sha256": "a5931cbf47a2ddd72b966e2e46b7752902026f54d088736337a524ee198232e3",
+   "integrity": "sha512-WnlZe6BgxKMeauniWrfiKNSq2tkz4FGwAdsBMeN5WPwsxURVu6Qm2eQuv1SvmJYGEmNKxyVfX3m1worvcP+c9Q==",
+   "bin": "bin/opencode",
+   "binSha256": "0dc19cfbfaa07fbde5a8b574aab2319e898e2215a138618d7a7bd41ae7dee567",
+   "files": {
+    "package.json": {
+     "size": 141,
+     "sha256": "10ebd526d32d82144d2e3dc25a3dbc8cbb3891c1acd2d7252367ea67e5feba5d",
+     "exec": true
+    },
+    "bin/opencode": {
+     "size": 212651000,
+     "sha256": "0dc19cfbfaa07fbde5a8b574aab2319e898e2215a138618d7a7bd41ae7dee567",
+     "exec": true
+    }
+   }
+  },
+  "darwin-x64": {
+   "url": "https://registry.npmjs.org/opencode-darwin-x64/-/opencode-darwin-x64-1.19.6.tgz",
+   "size": 68832741,
+   "sha256": "e278a37fee89eacbc830b11e9626df476aa66cf1b1e6ee2427da8d639164df3e",
+   "integrity": "sha512-70AIcsjh9ywsh+cuRmSkMziKm/doJ0u9J/5BvU/ZCBpRYPWlKupGNWFRNua3xfjMqSjGuAmbQI2HjFpN+1OPyg==",
+   "bin": "bin/opencode",
+   "binSha256": "fb9971ed709d4e3c2c2b51d83295b375754a62f61dbfedf097b56b2144cbd060",
+   "files": {
+    "package.json": {
+     "size": 139,
+     "sha256": "1dd6c14b0603139f6dbe6dba7e211f064057dd5bca74a21a0c6e3c452c794593",
+     "exec": true
+    },
+    "bin/opencode": {
+     "size": 195440480,
+     "sha256": "fb9971ed709d4e3c2c2b51d83295b375754a62f61dbfedf097b56b2144cbd060",
+     "exec": true
+    }
+   }
+  },
+  "darwin-arm64": {
+   "url": "https://registry.npmjs.org/opencode-darwin-arm64/-/opencode-darwin-arm64-1.19.6.tgz",
+   "size": 64025014,
+   "sha256": "7abf8124df8dcb4c8dc08811fdc686acc4bbed6417869e5fe7982420836b3cd8",
+   "integrity": "sha512-GZjEsOTlr/e8fUF+lsFtTJGNIyHfUZcN9+iN6uXAbsH6t1PJABZrWE+5Lu2raX7g/EUXXCCB9NJ9L0AyMcWkKA==",
+   "bin": "bin/opencode",
+   "binSha256": "caf965f08f58574a79a9b5b579856d1cf443e8ed55d310e3529ddd5ae8cf5698",
+   "files": {
+    "package.json": {
+     "size": 143,
+     "sha256": "36d1b39163552e95a93bc525a70c44705d0c69e6fc87bb4eb99d1521753f8158",
+     "exec": true
+    },
+    "bin/opencode": {
+     "size": 182133568,
+     "sha256": "caf965f08f58574a79a9b5b579856d1cf443e8ed55d310e3529ddd5ae8cf5698",
+     "exec": true
+    }
+   }
+  },
+  "win32-x64": {
+   "url": "https://registry.npmjs.org/opencode-windows-x64/-/opencode-windows-x64-1.19.6.tgz",
+   "size": 79835475,
+   "sha256": "193569560a6e3fbb2977737ac3a7b7a05b7f262dec9bef29974967ffdacb1d7a",
+   "integrity": "sha512-qCh34hNhX4yaNmOfXZXjxbai5Y/HXgTgWKaTk/5TfDEAs+0QWr9OFiebJU/J3tvZnCLktjsEMAXJsoYwKI2mxg==",
+   "bin": "bin/opencode.exe",
+   "binSha256": "9a735720499bfaed8fc62db6f45123aebff929f33af885038068e8068da51cf5",
+   "files": {
+    "package.json": {
+     "size": 139,
+     "sha256": "419204d33890c0b1309ca842b564c0e7f41a3f6fbf28843fc2b05ca7833a7fbb",
+     "exec": true
+    },
+    "bin/opencode.exe": {
+     "size": 213026184,
+     "sha256": "9a735720499bfaed8fc62db6f45123aebff929f33af885038068e8068da51cf5",
+     "exec": true
+    }
+   }
+  }
+ }
+}

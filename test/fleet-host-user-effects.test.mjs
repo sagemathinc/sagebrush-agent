@@ -25,16 +25,17 @@ const verify = (bytes) => ({ body: JSON.parse(String(bytes)), digest: sha256b64(
 const bodyOf = (bytes) => JSON.parse(String(bytes));
 const entry = (agent, client = "claude") => ({ agent, client, tags: [], config: { x: 1 } });
 
-async function setup() {
+async function setup({ resolveCli } = {}) {
   const s = tmpDir("sb-user-fx-");
   const store = await HostStore.open(join(s, "state"));
   const procs = new Procs(join(s, "run")), agents = new UserAgents(join(s, "run"));
+  // (with a resolver to test: no spawn seam, so the host resolves the agent's binary; no message is sent, nothing runs)
   const turns = new TurnHost({ stateDir: s, procs, marks: new TurnMarks(join(s, "turns")), homeOf: (a) => join(s, "agents", a, "home"),
-    spawnFn: (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], o) });
+    ...(resolveCli ? {} : { spawnFn: (bin, argv, o) => spawn(process.execPath, [FAKE, ...argv], o) }) });
   const audits = [];
   const adapters = { appendIntent: async () => {}, openIntents: async () => [], audit: (r) => { audits.push(r); } };
   const fenceDir = join(s, "fence");
-  const fx = userEffects({ store, adapters, agents, procs, turns, fenceDir, s, caCheck: () => true }); // (the fake CLIs: no CA bundle needed)
+  const fx = userEffects({ store, adapters, agents, procs, turns, fenceDir, s, caCheck: () => true, ...(resolveCli ? { resolveCli } : {}) }); // (the fake CLIs: no CA bundle needed)
   const sup = new Supervisor({ store, fx, verify, bodyOf, fenceDir, restoreState: () => null });
   const replies = (a) => { try { return readFileSync(join(s, "agents", a, "replies.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)); } catch { return []; } };
   return { s, store, sup, fx, procs, agents, turns, audits, fenceDir, replies, close: async () => { turns.stop(); await sup.close(); await store.close(); } };
@@ -116,4 +117,55 @@ test("the qualification check passes on the user mode's version form; the state 
   const first = m();
   assert.match(first, /^[0-9a-f]{32}\n$/);
   assert.equal(m(), first, "made once");
+});
+
+test("install on first use: an agent's start resolves its CLI's pinned binary, saying how far the install got and then which binary and version run", async () => {
+  const calls = [];
+  const h = await setup({ resolveCli: async (runtime, { onProgress }) => {
+    calls.push(runtime);
+    onProgress(16, 64); onProgress(64, 64);
+    return { bin: `/cache/${runtime.cli}/bin`, version: "9.9.9", source: "pinned" };
+  } });
+  const A = newId();
+  const r = await h.sup.submit({ kind: "grant", bytes: bytesOf({ gen: 1, agents: [entry(A)] }) });
+  assert.equal(r.status, "applied", JSON.stringify(r));
+  assert.ok(h.agents.get(A).active && h.turns.active(A));
+  assert.deepEqual(calls.map((c) => c.cli), ["claude"]);
+  const recs = h.replies(A).map(({ at, ...x }) => x);
+  assert.deepEqual(recs, [
+    { type: "installing", cli: "claude", got: 16, size: 64 },
+    { type: "installing", cli: "claude", got: 64, size: 64 },
+    { type: "cli_bin", cli: "claude", bin: "/cache/claude/bin", version: "9.9.9", source: "pinned" },
+  ]);
+  await h.close();
+});
+
+test("install on first use: a failed install refuses the start preflight_missing, its closed code in a cli_error line; the grant still applies", async () => {
+  const h = await setup({ resolveCli: async () => { throw Object.assign(new Error("Claude Code couldn't be downloaded"), { code: "claude_download" }); } });
+  const A = newId();
+  const r = await h.sup.submit({ kind: "grant", bytes: bytesOf({ gen: 1, agents: [entry(A)] }) });
+  assert.equal(r.status, "applied", JSON.stringify(r));
+  assert.equal(h.store.registry.agent(A).start_failed, "preflight_missing");
+  assert.ok(!h.agents.get(A).active);
+  const err = h.replies(A).find((x) => x.type === "cli_error");
+  assert.equal(err.code, "claude_download");
+  assert.equal(err.cli, "claude");
+  // (an error without a closed code is named as the CLI's install failing, never passed through)
+  const h2 = await setup({ resolveCli: async () => { throw Object.assign(new Error("odd"), { code: "EWHATEVER" }); } });
+  const B = newId();
+  await h2.sup.submit({ kind: "grant", bytes: bytesOf({ gen: 1, agents: [entry(B)] }) });
+  assert.equal(h2.replies(B).find((x) => x.type === "cli_error").code, "claude_install");
+  await h.close();
+  await h2.close();
+});
+
+test("install on first use: an agent whose runtime opts into PATH (bin: \"path\") gets the PATH binary from the resolver, said as such", async () => {
+  const h = await setup({ resolveCli: async (runtime) => ({ bin: runtime.cli, version: runtime.bin === "path" ? "codex-cli 0.1.0" : "x", source: runtime.bin === "path" ? "path" : "pinned" }) });
+  const C = newId();
+  fs.writeFileSync(join(h.s, "runtimes.json"), JSON.stringify({ [C]: { cli: "codex", bin: "path" } }));
+  const r = await h.sup.submit({ kind: "grant", bytes: bytesOf({ gen: 1, agents: [entry(C, "codex")] }) });
+  assert.equal(r.status, "applied", JSON.stringify(r));
+  const { at, ...said } = h.replies(C).find((x) => x.type === "cli_bin");
+  assert.deepEqual(said, { type: "cli_bin", cli: "codex", bin: "codex", version: "codex-cli 0.1.0", source: "path" });
+  await h.close();
 });

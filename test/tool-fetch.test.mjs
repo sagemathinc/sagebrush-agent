@@ -220,3 +220,29 @@ test("tests review on #340: a fresh account with a login umask of 0002 installs 
   assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: files(`me:x:${uid}:${gid}::/h:/bin/sh\n`, `users:x:${gid}:\n`) }), false, "a group named otherwise");
   assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: files(`me:x:${uid}:${gid}::/h:/bin/sh\n`, "") }), false, "not in the group file");
 });
+
+test("automated review at 915dc80: a cache under a folder others can write (anywhere above it, not sticky) is refused; a warm cache on musl is never used; the proposal never clobbers a file at a temp name", { skip: !linux }, async () => {
+  const { mkdirSync, statSync } = await import("node:fs");
+  const open = tmpDir("sb-tool-anc-");
+  chmodSync(open, 0o777); // (world-writable, not sticky: anyone could rename what's in it)
+  const env = { XDG_CACHE_HOME: join(open, "cache") };
+  mkdirSync(env.XDG_CACHE_HOME, { mode: 0o700 });
+  assert.throws(() => privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude" }), (e) => e.code === "claude_cache" && e.message.includes(open));
+  chmodSync(open, 0o1777); // (sticky, as /tmp: fine)
+  privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude" });
+  // (a warm cache: returned on glibc, never on musl)
+  const warm = scratchEnv();
+  const bin = await ensureClaude({ env: warm, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null, musl: false });
+  assert.equal(cachedClaude({ env: warm, pin: PIN, platform: "linux-x64", musl: false }), bin);
+  assert.equal(cachedClaude({ env: warm, pin: PIN, platform: "linux-x64", musl: true }), null);
+  // (the proposal: a file already at a .tmp sibling is left as it was)
+  const { writeProposal } = await import("../scripts/claude-pin.mjs");
+  const dir = tmpDir("sb-pin-tmp-");
+  const target = join(dir, "proposal.json");
+  writeFileSync(`${target}.tmp`, "mine");
+  writeProposal(target, { proposal: true });
+  assert.equal(readFileSync(`${target}.tmp`, "utf8"), "mine");
+  assert.deepEqual(JSON.parse(readFileSync(target, "utf8")), { proposal: true });
+  assert.deepEqual(readdirSync(dir).sort(), ["proposal.json", "proposal.json.tmp"], "no temp left behind");
+  void statSync;
+});

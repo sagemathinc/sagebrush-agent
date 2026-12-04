@@ -7,7 +7,7 @@
 //
 //   node scripts/claude-pin.mjs <sdk-version> <out.json> [platform]   (one platform only, to add it to an existing pin)
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -28,6 +28,14 @@ export function checkOut(out, pinFile = PIN_FILE) {
   try { const a = statSync(target), b = statSync(pinFile); same ||= a.dev === b.dev && a.ino === b.ino; } catch {}
   if (same) throw new Error("the proposal can't be written over lib/claude-pin.json: that file changes only by a reviewed edit");
   return target;
+}
+
+/** The proposal written to `target`: a new file put in place by rename (whatever else shares the old one's bytes keeps
+ *  them), from a temp name of its own made exclusively (never a file already there by that name). */
+export function writeProposal(target, obj) {
+  const tmp = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { flag: "wx" });
+  renameSync(tmp, target);
 }
 
 async function entry(version, platform, work) {
@@ -63,9 +71,7 @@ async function main([version, out, only]) {
       platforms[p] = await entry(version, p, work);
       console.log(`${p}: ${platforms[p].size} B, ${Object.keys(platforms[p].files).length} files, claude ${platforms[p].binSha256}`);
     }
-    // (a new file put in place by rename: whatever else shares the old one's bytes keeps them)
-    writeFileSync(`${target}.tmp`, JSON.stringify({ proposal: true, sdkVersion: version, platforms }, null, 2) + "\n");
-    renameSync(`${target}.tmp`, target);
+    writeProposal(target, { proposal: true, sdkVersion: version, platforms });
   } finally { rmSync(work, { recursive: true, force: true }); }
 }
 

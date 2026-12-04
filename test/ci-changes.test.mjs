@@ -170,10 +170,13 @@ test("CLI: a push, a git failure, or a missing commit runs everything", () => {
 
 /** Every job the change gate can skip, and the output it is gated on: ONE map, for every row below that reads test.yml. */
 const GATED_JOBS = Object.freeze({ backup: "backup", "backup-release": "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" });
-/** The output a test.yml line gates on (needs.changes.outputs.X or outputs['X']), or null; a comment line gates nothing. */
+/** A test.yml line without its comment: a whole-line comment, or a ` #` comment after the value. */
+const uncommented = (line) => (/^\s*#/.test(line) ? "" : line.replace(/\s+#.*$/, ""));
+/** The output a test.yml line gates on, in any spelling (needs.changes.outputs.X, needs.changes.outputs['X'],
+ *  needs['changes']['outputs']['X'], or a mix), or null; what a comment says gates nothing. */
 const gatedOn = (line) => {
-  if (/^\s*#/.test(line)) return null;
-  const m = /needs\.changes\.outputs(?:\.([A-Za-z0-9_-]+)|\[\s*['"]([A-Za-z0-9_-]+)['"]\s*\])/.exec(line);
+  const seg = (name) => `(?:\\.${name}|\\[\\s*['"]${name}['"]\\s*\\])`;
+  const m = new RegExp(`needs${seg("changes")}${seg("outputs")}(?:\\.([A-Za-z0-9_-]+)|\\[\\s*['"]([A-Za-z0-9_-]+)['"]\\s*\\])`).exec(uncommented(line));
   return m ? (m[1] ?? m[2]) : null;
 };
 /** test.yml's lines under one job (from its `  name:` line to the next job's). */
@@ -279,7 +282,7 @@ test("each slow job runs unless the gate ran and said false for THAT job (a fail
 
 test("the backup jobs keep what they check: cargo-deny's download hashed against a literal before it's unpacked, and the prefix contract run against the release build", () => {
   const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split(/\r?\n/);
-  const backup = jobLines(yml, "backup").join("\n");
+  const backup = jobLines(yml, "backup").map(uncommented).join("\n");
   const at = (s) => backup.indexOf(s);
   const curl = at('-o "$RUNNER_TEMP/cargo-deny.tgz" https://github.com/EmbarkStudios/cargo-deny/releases/download/0.18.9/cargo-deny-0.18.9-x86_64-unknown-linux-musl.tar.gz');
   const check = /echo "[0-9a-f]{64}  \$RUNNER_TEMP\/cargo-deny\.tgz" \| sha256sum -c -/.exec(backup);
@@ -287,7 +290,7 @@ test("the backup jobs keep what they check: cargo-deny's download hashed against
   const deny = at("cargo deny --manifest-path backup/Cargo.toml");
   assert.ok(curl >= 0 && check && untar >= 0 && deny >= 0, "the download, its check, the unpack and the run are all there");
   assert.ok(curl < check.index && check.index < untar && untar < deny, "downloaded, checked, then unpacked, then run");
-  const release = jobLines(yml, "backup-release").join("\n");
+  const release = jobLines(yml, "backup-release").map(uncommented).join("\n");
   assert.match(release, /SB_TEST_BACKUP_BIN="\$RUNNER_TEMP\/backup-1" node scripts\/tmp-guard\.mjs -- node --test test\/fleet-host-prefix-contract\.test\.mjs/);
 });
 

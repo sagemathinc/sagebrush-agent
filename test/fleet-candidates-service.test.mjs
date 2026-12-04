@@ -29,8 +29,8 @@ async function fleetOf() {
   const genesis = seal("sb.device-chain.v1", sN, { fleet, aud: AUD, seq: 0, prev: "", op: "genesis", at_ms: 1, auth_time_ms: 1,
     device: { id: nId, alg: "ed25519", key: b64(N.raw), name: "mac", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(rec.raw) } }, N);
   const chain = (await apply(null, genesis, { aud: AUD, fleet })).state;
-  const mkHost = async () => {
-    const host = newId(), H = key(), encKey = await deriveKeyPair(new Uint8Array(32).fill(n++ & 255));
+  const mkHost = async (host = newId()) => {
+    const H = key(), encKey = await deriveKeyPair(new Uint8Array(32).fill(n++ & 255));
     const fp = await hostFingerprint(host, H.raw, encKey.raw);
     const bytes = seal("sb.host-cert.v1", sN, { fleet, aud: AUD, chain_seq: 0, host, sign_key: b64(H.raw), enc_key: b64(encKey.raw), fingerprint: b64(fp), name: "box", at_ms: 1 }, N);
     const cert = await verifyHostCert(bytes, { aud: AUD, fleet, chain });
@@ -49,6 +49,7 @@ async function world() {
     hosts: new Map(all.map((h) => [h.host, { fleet: h.fleet, sign_key: h.H.raw, revoked: false }])),
     gens: new Map(all.map((h) => [h.host, 1])),
     certs: new Map(all.map((h) => [h.host, h.bytes])),
+    hashes: new Map(all.map((h) => [h.host, h.cert.hash])),
     chains: new Map([[F.fleet, F.chain], [G.fleet, G.chain]]),
     lists: new Map(), nonces: new Map(), counts: new Map(),
     spends: 0, reads: 0, writes: 0, failSpend: false, race: null,
@@ -71,16 +72,17 @@ async function world() {
       },
     },
     hostCert: async (_f, h) => { st.reads++; return st.certs.get(h) ?? null; },
+    certHash: async (_f, h) => st.hashes.get(h) ?? null,
     chain: async (f) => st.chains.get(f) ?? null,
     candidates: {
       get: async (f, h) => st.lists.get(`${f}/${h}`) ?? null,
       // (the contract's one compare: written when none is held or the held rev is lower)
-      put: async ({ fleet, host, rev, bytes, not_after_ms }) => {
+      put: async ({ fleet, host, cert, rev, bytes, not_after_ms }) => {
         st.writes++;
         if (st.race) st.race();
         const k = `${fleet}/${host}`, cur = st.lists.get(k);
-        if (cur && cur.rev >= rev) return cur.rev === rev && text(cur.bytes) === text(bytes) ? "same" : "stale";
-        st.lists.set(k, { rev, bytes, not_after_ms });
+        if (cur && cur.cert === cert && cur.rev >= rev) return cur.rev === rev && text(cur.bytes) === text(bytes) ? "same" : "stale";
+        st.lists.set(k, { cert, rev, bytes, not_after_ms });
         return "written";
       },
     },
@@ -178,7 +180,7 @@ test("PUT: the request's authentication: host, generation, signature over the bo
 test("PUT: a newer list landing between the read and the write wins; a store fault is a 503", async () => {
   const W = await world();
   const l2 = await W.listOf(W.A, { rev: 2 }), l3 = await W.listOf(W.A, { rev: 3 });
-  W.st.race = () => { W.st.race = null; W.st.lists.set(`${W.F.fleet}/${W.A.host}`, { rev: 3, bytes: l3, not_after_ms: NOW + 3_600_000 }); };
+  W.st.race = () => { W.st.race = null; W.st.lists.set(`${W.F.fleet}/${W.A.host}`, { cert: W.A.cert.hash, rev: 3, bytes: l3, not_after_ms: NOW + 3_600_000 }); };
   const r = await W.put(W.A, l2);
   assert.deepEqual([r.status, errorOf(r)], [409, "stale_generation"]);
   assert.equal(W.st.lists.get(`${W.F.fleet}/${W.A.host}`).rev, 3);
@@ -343,4 +345,21 @@ test("a fault after the signature verified (the host's bucket) is a 500 and is n
   const r = await W.put(W.A, await W.listOf(W.A), { c: W.ctx({ bucket }) });
   assert.equal(r.status, 500);
   assert.equal(W.st.counts.get("candidates-src:198.51.100.7") ?? 0, 0);
+});
+
+test("re-paired under the same id: the new certificate's first list replaces the old one's, whatever its rev; an old list is never served", async () => {
+  const W = await world();
+  assert.equal((await W.put(W.A, await W.listOf(W.A, { rev: 9_007_199_254_740_991 }))).status, 200);
+  // (A re-paired: a new certificate and sign key under the same host id, as the writers leave the rows)
+  const A2 = await W.F.mkHost(W.A.host);
+  W.st.hosts.set(A2.host, { fleet: A2.fleet, sign_key: A2.H.raw, revoked: false });
+  W.st.certs.set(A2.host, A2.bytes);
+  W.st.hashes.set(A2.host, A2.cert.hash);
+  let r = await W.get(W.C, A2);
+  assert.deepEqual([r.status, errorOf(r)], [404, "not_found"], "the old certificate's list isn't the re-paired host's");
+  r = await W.put(A2, await W.listOf(A2, { rev: 1 }));
+  assert.deepEqual(JSON.parse(text(r.body)), { rev: 1, stored: "written" });
+  r = await W.get(W.C, A2);
+  assert.equal(r.status, 200);
+  assert.equal(W.st.lists.get(`${W.F.fleet}/${A2.host}`).cert, A2.cert.hash);
 });

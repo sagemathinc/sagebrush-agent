@@ -105,7 +105,7 @@ test("paired 2: the same agent's identity (an agent-scope session) is refused op
   const d = await userDeps((await import("./tmp-dirs.mjs")).tmpDir("sb-dispatch-hub-"), { terminated: new Promise(() => {}), out: () => {}, listen: [] });
   // (its hooks read state or subscribe; none takes a pid, socket, fd or session object to adopt. checkRepo takes only a
   //  repository key and id: the repository-key put's check, repo-check.mjs)
-  assert.deepEqual(Object.keys(d.hub).sort(), ["agentKnown", "binding", "checkRepo", "engineOn", "grantChanged", "grantHandlers", "handlers", "isOwnerLive", "on", "onGrant", "providers", "recheck", "recheckOne", "repoKey", "repoKeys", "retire", "sessions", "sweep", "whenRepoKey"]);
+  assert.deepEqual(Object.keys(d.hub).sort(), ["agentKnown", "binding", "checkRepo", "engineOn", "grantChanged", "grantHandlers", "handlers", "isOwnerLive", "keyNamed", "on", "onGrant", "providers", "recheck", "recheckOne", "repoKey", "repoKeys", "restoring", "retire", "sessions", "sweep", "whenRepoKey"]);
   assert.equal(d.hub.isOwnerLive({ closed: false }), false, "a session the listener didn't admit is no owner");
 });
 

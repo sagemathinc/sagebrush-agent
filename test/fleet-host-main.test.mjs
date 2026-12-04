@@ -140,7 +140,9 @@ function harness(o = {}) {
     hostInfo: { ramMb: 8192, cpus: 4 },
     inputs: (x) => {
       ev("inputs"); made.submit = x.submit; made.inputsCtx = x;
+      if (x.restoring === true) ev("inputsRestoring");
       const stop = o.inputsStop ? () => o.inputsStop(ev, made) : o.inputsDrainMs ? () => { ev("inputsStop"); return new Promise((r) => setTimeout(() => { ev("inputsDrained"); r(); }, o.inputsDrainMs)); } : () => ev("inputsStop");
+      stop.served = () => ev("served");
       if (o.inputsExtra) Object.assign(stop, o.inputsExtra(ev));
       return stop;
     },
@@ -1510,7 +1512,7 @@ test("stopSave: never after an unproven drain or containment (exit 3, member pro
 
 // ---- user mode's start-restore hook (user-restore.mjs)
 
-test("startRestore (PAIRED): it runs before the inputs and before 'serving'; a stop after it saves with restored: true", async () => {
+test("startRestore (PAIRED): the inputs start first, restoring (the listener takes the repo key), then the restore, then served() and 'serving'; a stop after it saves with restored: true", async () => {
   const { id } = await paired();
   const h = harness({ id });
   const calls = [];
@@ -1518,14 +1520,18 @@ test("startRestore (PAIRED): it runs before the inputs and before 'serving'; a s
   h.d.stopSave = async ({ lock: _lock, ...x }) => { calls.push(x); return { code: 0 }; };
   const run = hostRun(h.d);
   await until(() => h.lines.some((l) => l.serving));
-  assert.ok(h.log.indexOf("startRestore") < h.log.indexOf("inputs"), "restored before any input starts");
+  const at = (e) => h.log.indexOf(e);
+  assert.ok(at("inputsRestoring") >= 0 && at("inputsRestoring") < at("startRestore"), "the inputs up, restoring, before the restore");
+  assert.ok(at("startRestore") < at("served"), "served only after the restore");
+  assert.equal(h.log.filter((e) => e === "inputs").length, 1, "the inputs started once");
+  assert.equal(h.made.inputsCtx.restoring, true);
   h.term();
   assert.equal((await run).code, 0);
   assert.deepEqual(calls.map(({ signal, ...x }) => x), [{ pin: id.pin, host: id.cert.body.host }, { pin: id.pin, host: id.cert.body.host, restored: true }]);
   assert.ok(calls[0].signal instanceof AbortSignal, "the restore can be stopped");
 });
 
-test("startRestore that fails: never serves, no input starts, the drain runs, exit 4, and no save", async () => {
+test("startRestore that fails: never serves (the inputs stay restoring, never served()), the drain runs, exit 4, and no save", async () => {
   const { id } = await paired();
   const h = harness({ id });
   let saved = 0;
@@ -1535,9 +1541,63 @@ test("startRestore that fails: never serves, no input starts, the drain runs, ex
   const r = await Promise.race([hostRun(h.d), new Promise((res) => setTimeout(() => res({ code: "hung: served after a failed restore" }), 5000).unref())]);
   assert.equal(r.code, 4);
   assert.ok(!h.lines.some((l) => l.serving), "never serving");
-  assert.ok(!h.log.includes("inputs"), "no input started");
+  assert.ok(h.log.includes("inputsRestoring") && !h.log.includes("served"), "the inputs only ever restoring: never served");
+  assert.ok(h.log.indexOf("inputsStop") < h.log.indexOf("storeClose"), "the restoring inputs drained");
   assert.ok(h.log.includes("storeClose") && h.log.includes("release"), "drained and released");
   assert.equal(saved, 0);
+});
+
+test("a revocation proven while the restore runs: the restoring inputs are drained at once (a revoked host has none), never served(), and nothing serves", async () => {
+  const { id } = await paired();
+  const h = harness({ id });
+  let finish;
+  h.d.startRestore = () => new Promise((r) => { finish = r; });
+  const run = hostRun(h.d);
+  await until(() => typeof finish === "function");
+  assert.ok(h.log.includes("inputsRestoring") && !h.log.includes("inputsStop"));
+  h.made.sup.revoked = true;
+  finish({ code: 0 });
+  await until(() => h.log.includes("inputsStop"));
+  assert.ok(!h.log.includes("served") && !h.lines.some((l) => l.serving), "never served");
+  h.term();
+  await run;
+  assert.equal(h.log.filter((e) => e === "inputsStop").length, 1, "drained once");
+});
+
+test("a revocation proven while the restore is being aborted: the restoring inputs are drained at once, before the abort settles (review 12)", async () => {
+  const { id } = await paired();
+  // (the abort's bounded wait takes real time here, as it does in a host: up to 3 s)
+  const h = harness({ id, sleep: (ms) => new Promise((r) => { setTimeout(r, Math.min(ms, 3000)).unref?.(); }) });
+  let sig = null, settled = false;
+  h.d.startRestore = ({ signal: sg }) => { sig = sg; return new Promise((res) => sg.addEventListener("abort", () => setTimeout(() => { settled = true; res({ code: 4, aborted: true }); }, 1500))); };
+  h.d.stopSave = async () => assert.fail("no save after a revocation");
+  const run = hostRun(h.d);
+  await until(() => sig !== null);
+  h.made.sup.submit = async () => { h.made.sup.revoked = true; return { status: "revoked", proven: true }; };
+  await h.made.sync.submit({ kind: "chain-adopt", authority: "host" });
+  await until(() => h.log.includes("inputsStop"));
+  assert.equal(settled, false, "drained while the restore's abort is still pending");
+  assert.equal((await run).code, 3);
+  assert.equal(h.log.filter((e) => e === "inputsStop").length, 1, "drained once");
+});
+
+test("SIGTERM first, then a revocation proven while the restore is being aborted: the restoring inputs are drained then, before the abort settles (final round 4)", async () => {
+  const { id } = await paired();
+  const h = harness({ id, sleep: (ms) => new Promise((r) => { setTimeout(r, Math.min(ms, 3000)).unref?.(); }) });
+  let sig = null, settled = false;
+  h.d.startRestore = ({ signal: sg }) => { sig = sg; return new Promise((res) => sg.addEventListener("abort", () => setTimeout(() => { settled = true; res({ code: 4, aborted: true }); }, 1500))); };
+  h.d.stopSave = async () => ({ code: 0 });
+  const run = hostRun(h.d);
+  await until(() => sig !== null);
+  h.term();
+  await until(() => sig.aborted);
+  assert.ok(!h.log.includes("inputsStop"), "SIGTERM alone waits for the abort before the drain");
+  h.made.sup.submit = async () => { h.made.sup.revoked = true; return { status: "revoked", proven: true }; };
+  await h.made.sync.submit({ kind: "chain-adopt", authority: "host" });
+  await until(() => h.log.includes("inputsStop"));
+  assert.equal(settled, false, "drained while the abort is still pending");
+  await run;
+  assert.equal(h.log.filter((e) => e === "inputsStop").length, 1, "drained once");
 });
 
 test("SIGTERM while the restore runs (or waits for the key): no serving, and the stop's save is told nothing was restored", async () => {

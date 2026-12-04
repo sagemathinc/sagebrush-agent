@@ -6,7 +6,7 @@ right allows message.send and nothing else.
 
 from __future__ import annotations
 
-from .core import key_id, refuse, sha256b64
+from .core import is_id, key_id, refuse, sha256b64
 from .envelope import body_validator, open_envelope
 
 HOST_MESSAGE_TYPE = "sb.host-message.v1"
@@ -38,6 +38,54 @@ def verify_host_message(data: bytes, ctx):
 
 def _entry(grant, agent):
     return next((a for a in grant["agents"] if a["agent"] == agent), None)
+
+
+def network_def(d):
+    """A network definition's own form (networkDef): ("full", None), ("star", (host, agent)), or None when malformed.
+    "full" only when the topology is absent or said, and then no hub at all; "star" with a hub object of exactly a host
+    and an agent, each an id; anything else is malformed. Only built-in dicts and strings (what JSON gives): a subclass
+    could answer for entries it doesn't hold, or compare equal to what it isn't."""
+    if type(d) is not dict:
+        return None
+    topology = d["topology"] if "topology" in d else "full"
+    if type(topology) is str and topology == "full":
+        return None if "hub" in d else ("full", None)
+    if not (type(topology) is str and topology == "star"):
+        return None
+    h = d.get("hub")
+    # (closed, as the schema's: exactly a host and an agent, each read once; any other key is malformed)
+    if type(h) is not dict or len(h) != 2:
+        return None
+    host, agent = h.get("host"), h.get("agent")
+    if type(host) is not str or type(agent) is not str or not is_id(host) or not is_id(agent):
+        return None
+    return ("star", (host, agent))
+
+
+def pair_allowed(tag, frm, to, grants) -> bool:
+    """Whether network `tag` lets `frm` message `to` (each { host, agent }) under every grant body given (all must list
+    it, each definition well formed, and all define it alike, hub host and agent both): the same rule as pairAllowed."""
+    if not isinstance(grants, list) or not grants:
+        return False
+
+    def find(g):
+        tags = g.get("tags") if isinstance(g, dict) else None
+        if not isinstance(tags, list):
+            return None
+        # (the grant's ONE entry for the network: a grant listing it twice defines it ambiguously, and admits nothing)
+        found = [x for x in tags if isinstance(x, dict) and x.get("tag") == tag]
+        return found[0] if len(found) == 1 else None
+
+    defs = [find(g) for g in grants]
+    if any(d is None for d in defs):
+        return False
+    nets = [network_def(d) for d in defs]
+    if any(n is None for n in nets) or any(n != nets[0] for n in nets):
+        return False
+    topology, hub = nets[0]
+    if topology == "full":
+        return True
+    return any((side["host"], side["agent"]) == hub for side in (frm, to))
 
 
 def check_agent_message(m, ctx):
@@ -72,16 +120,26 @@ def check_agent_message(m, ctx):
         return {"deliver": False, "fetch": {"chain": fetch_chain, "grant": fetch_grant}}
     if sg["body"]["host"] != m["from_host"] or rg["body"]["host"] != m["to_host"]:
         refuse("not_granted", "a grant of another host")
-    for g in (sg["body"], rg["body"]):
+    # (ctx itself, never a copy: its callbacks see it as the caller made it)
+    return check_agent_rights(m, ctx, sg["body"], rg["body"])
+
+
+def check_agent_rights(m, ctx, sg=None, rg=None):
+    """The rights half of check_agent_message, the same for a pair on one host: ctx { sender_grant, recipient_grant
+    (grant bodies), now, sent_in_window(agent), active(agent) }; sg and rg, when given, are the grant bodies instead of
+    ctx's. The same checks, in the same order, as checkAgentRights."""
+    sg = ctx["sender_grant"] if sg is None else sg
+    rg = ctx["recipient_grant"] if rg is None else rg
+    for g in (sg, rg):
         if ctx["now"] < g["not_before_ms"] or (g["not_after_ms"] is not None and ctx["now"] >= g["not_after_ms"]):
             refuse("grant_expired")
-    frm, to = _entry(sg["body"], m["from_agent"]), _entry(rg["body"], m["to_agent"])
+    frm, to = _entry(sg, m["from_agent"]), _entry(rg, m["to_agent"])
     if not frm or "messages" not in frm["broker"]:
         refuse("not_granted", "the sender hasn't the messages right")
     if not to or "messages" not in to["broker"]:
         refuse("not_granted", "the recipient hasn't opted in to messages")
-    if not any(t in to["tags"] for t in frm["tags"]):
-        refuse("not_granted", "the agents share no tag")
+    if not any(t in to["tags"] and pair_allowed(t, {"host": sg["host"], "agent": m["from_agent"]}, {"host": rg["host"], "agent": m["to_agent"]}, [sg, rg]) for t in frm["tags"]):
+        refuse("not_granted", "the agents share no network that lets them talk")
     if ctx["active"](m["to_agent"]) is not True:
         refuse("not_granted", "the recipient isn't active on this host")
     if ctx["sent_in_window"](m["from_agent"]) >= MESSAGE_RATE_PER_MIN:

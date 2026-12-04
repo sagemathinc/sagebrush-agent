@@ -12,6 +12,7 @@ import { test } from "./host-linux-only.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import { CODE_KEY, DEST, HANDLE, HOST_KEY, JOURNAL, NEW_KEY, attach, backupAttachCommand, checkInput, parseInput } from "../lib/fleet/host/backup-attach.mjs";
+import { killHolder, killHolderNow } from "./kill-holder.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const UID = typeof process.getuid === "function" ? process.getuid() : -1; // (Linux-only rows; off Linux the file only loads)
@@ -95,6 +96,7 @@ test("the input's closed shape: each field missing, extra or malformed refuses (
     (x) => { x.dest.endpoint = "https://a\tb"; }, (x) => { x.dest.bucket = ""; }, (x) => { x.dest.bucket = "b".repeat(64); }, (x) => { x.dest.prefix = "a\nb"; },
     (x) => { x.dest.region = "r".repeat(65); }, (x) => { x.dest.region = 1; }, (x) => { x.credential.access_key_id = "a\u007f"; },
     (x) => { x.credential.extra = 1; }, (x) => { x.credential.access_key_id = ""; }, (x) => { x.credential.secret_access_key = 5; },
+    (x) => { x.credential.secret_access_key = "s3cr\u00e9t"; }, (x) => { x.credential.secret_access_key = "s3cr t"; }, (x) => { x.credential.access_key_id = "AKID\u2603"; },
     (x) => { x.backup_code = CODE.toLowerCase(); }, (x) => { x.backup_code = CODE.slice(1); }, (x) => { x.backup_code = `${CODE}\n`; }, (x) => { x.backup_code = "ABCDEFGHIJKLMNOPQRSTUVWXY1"; },
   ];
   for (const f of bad) { const x = input(); f(x); refused(() => checkInput(x), "bad_form"); }
@@ -432,16 +434,6 @@ test("the command holds the backup/restore exclusion: held by another, attach is
   assert.deepEqual(w.repo.calls, []);
 });
 
-/** Kill the flock child holding `path` (the command's real exclusion), then let its death be seen. */
-function killHolder(path) {
-  let n = 0;
-  for (const pid of readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p))) {
-    let cmd;
-    try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { continue; }
-    if (cmd[0].endsWith("flock") && cmd.includes(path)) { process.kill(Number(pid), "SIGKILL"); n += 1; }
-  }
-  assert.ok(n > 0, `a holder of ${path} was found`);
-}
 const settle = () => new Promise((r) => { setTimeout(r, 200); });
 
 // The exclusion lost INSIDE each awaited binary call (the call itself then answering normally): outcome_unknown, no
@@ -550,19 +542,6 @@ test("each effect checks the lock first: lost right after the previous effect, n
   }
 });
 
-/** Kill the flock child holding `path` and wait (synchronously) until it is dead: for a loss inside a synchronous step. */
-function killHolderNow(path) {
-  const pids = [];
-  for (const pid of readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p))) {
-    let cmd;
-    try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { continue; }
-    if (cmd[0].endsWith("flock") && cmd.includes(path)) { process.kill(Number(pid), "SIGKILL"); pids.push(pid); }
-  }
-  assert.ok(pids.length > 0, `a holder of ${path} was found`);
-  const dead = (pid) => { try { const s = readFileSync(`/proc/${pid}/stat`, "utf8"); return /\) [ZX] /.test(s); } catch { return true; } };
-  const until = Date.now() + 5000;
-  while (!pids.every(dead)) if (Date.now() > until) assert.fail("the holder didn't die");
-}
 
 // The exclusion lost INSIDE each admission (answering "not enabled" / "no restore"): outcome_unknown, no binary call,
 // and nothing created: no backup directory, state or secrets.

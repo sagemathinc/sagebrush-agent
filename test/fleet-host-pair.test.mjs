@@ -3,6 +3,7 @@
 // verifyRequest with gen 1 and the BODY's sign_key; POST /host/pair/result, verified with the pairing's STORED key
 // (another key or host: not_found); the approved, expired and pending states; and the existing paged chain read. On a
 // temporary root with the shared fixtures' honest chain; certificates sealed by the fixtures' native device.
+import { AUDIENCES } from "../lib/fleet/envelope.mjs";
 import assert from "node:assert/strict";
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +15,7 @@ import { parseChainTarget } from "../lib/fleet/core/chain-service.mjs";
 import { classify, firstBoot, hostPaths, resetIdentity } from "../lib/fleet/host/identity.mjs";
 import { realIo } from "../lib/fleet/host/store.mjs";
 import * as PAIR from "../lib/fleet/host/pair.mjs";
+import { showFingerprint } from "../lib/fleet/core/verify.mjs";
 import { PAIRING, PAIR_ROUTE, realService, POLL_MS, RESULT_ROUTE, RESUME_HORIZON_MS, addPairing, fleetFp, normalizeFleetFp, pairCommand, readIntent } from "../lib/fleet/host/pair.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
@@ -1275,4 +1277,91 @@ test("d3r17: the poll waits out a rate refusal's retry_after_s (as the chain rea
     assert.deepEqual(r.line, { v: 1, paired: true }, String(after));
     assert.equal(waits[0], expect, `retry_after_s ${after}`);
   }
+});
+
+// ---- --no-tty: a machine runs the command (a pod's PID-1 agent), at every start
+
+test("--no-tty: the code goes to stdout at once as one JSON line, the words to stderr, nothing is asked; paired as usual; --fleet is required", async () => {
+  const h = setup({ pageSize: 2 });
+  const stdout = [], stderr = [];
+  let lineBeforeApproval = null, linesAtFirstPoll = null;
+  const result = h.svc.result;
+  h.svc.result = async (...a) => { linesAtFirstPoll ??= stdout.length; return result(...a); };
+  const r = await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], { stdout: (s) => stdout.push(s), stderr: (s) => stderr.push(s),
+    onSleep: async () => { lineBeforeApproval ??= stdout.length; await approveSoon(h)(); } });
+  assert.deepEqual(r, { code: 0, line: { v: 1, paired: true } });
+  assert.equal(await h.state(), "PAIRED");
+  assert.equal(lineBeforeApproval, 1, "the code line is out before the first sleep");
+  assert.equal(linesAtFirstPoll, 1, "and before the first poll is sent");
+  assert.equal(stdout.length, 1, "exactly one line");
+  const rec = h.svc.only();
+  assert.ok(stdout[0].endsWith("\n") && !stdout[0].slice(0, -1).includes("\n"), "one JSON line");
+  const j = JSON.parse(stdout[0]);
+  assert.deepEqual(Object.keys(j).sort(), ["pairing", "v"]);
+  assert.equal(j.v, 1);
+  assert.deepEqual(Object.keys(j.pairing).sort(), ["code", "expires_ms", "host_fingerprint"]);
+  assert.equal(j.pairing.code, `${rec.code.slice(0, 4)}-${rec.code.slice(4)}`);
+  assert.equal(j.pairing.expires_ms, rec.expires, "the service's own expiry");
+  assert.match(j.pairing.host_fingerprint, /^[a-z2-7]{4}(-[a-z2-7]{4}){4}$/);
+  assert.equal(j.pairing.host_fingerprint, showFingerprint(unb64(rec.fingerprint)), "the fingerprint the service was given, not just its form");
+  assert.ok(stderr.join("").includes("Pairing code"), "the words on stderr");
+  assert.deepEqual(h.out, [], "the injected terminal is never used");
+  for (const argv of [["--no-tty"], ["--service", AUD, "--no-tty"], ["--fleet", FP, "--no-tty", "--no-tty"]]) assert.equal((await pairCommand(argv, {})).code, 2, JSON.stringify(argv));
+});
+
+test("--no-tty on a host already paired (its home restored on a new machine): paired at once, nothing sent; another fleet or service is not_granted; without --no-tty it stays in_progress", async () => {
+  const h = setup();
+  assert.equal((await h.run(undefined, { onSleep: approveSoon(h) })).code, 0);
+  const sent = h.svc.log.length;
+  const quiet = { stdout: () => {}, stderr: () => {} };
+  assert.deepEqual((await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, paired: true });
+  const defaultService = AUD === AUDIENCES[0];
+  assert.deepEqual((await h.run(["--fleet", FP, "--no-tty"], quiet)).line, defaultService ? { v: 1, paired: true } : { v: 1, refused: "not_granted" },
+    "no --service: the default service, compared with the pin's (SEC review at 5f5ad9f)");
+  const other = FP.replace(/^(.)(.)/, (m, a, b) => `${a}${b === "a" ? "b" : "a"}`);
+  assert.deepEqual((await h.run(["--fleet", other, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, refused: "not_granted" }, "another fleet");
+  assert.deepEqual((await h.run(undefined, {})).line, { v: 1, refused: "in_progress" }, "interactive: unchanged");
+  assert.equal(h.svc.log.length, sent, "nothing sent by any of them");
+});
+
+test("--no-tty after a crash between the identity's commit and the intent's removal, against another service than the default: not_granted on every restart, the intent kept, nothing sent (Codex at 5d3d357)", async () => {
+  if (AUD === AUDIENCES[0]) return; // (the fixtures' service must not be the default for this case)
+  const h = setup();
+  const real = (await import("../lib/fleet/host/identity.mjs")).pairWrite;
+  const r = await h.run(undefined, { onSleep: approveSoon(h), pairWrite: async (...a) => { await real(...a); throw new Error("crash"); } });
+  assert.deepEqual(r.line, { v: 1, refused: "outcome_unknown" });
+  assert.equal(await h.state(), "PAIRED");
+  assert.ok(h.intentBytes(), "the attempt's intent left behind");
+  h.svc.log.length = 0;
+  const quiet = { stdout: () => {}, stderr: () => {} };
+  for (let i = 0; i < 2; i++) assert.deepEqual((await h.run(["--fleet", FP, "--no-tty"], quiet)).line, { v: 1, refused: "not_granted" }, `restart ${i + 1}`);
+  assert.ok(h.intentBytes(), "kept");
+  assert.deepEqual(h.svc.log, [], "nothing sent");
+  assert.deepEqual((await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], quiet)).line, { v: 1, paired: true }, "naming the attempt's service: paired, as before");
+});
+
+test("--no-tty with no --service and a PENDING attempt (not committed) of another service than the default: not_granted, the intent kept, nothing sent, never a poll (SEC review at 979e4d8, R1)", async () => {
+  if (AUD === AUDIENCES[0]) return; // (the fixtures' service must not be the default for this case)
+  const h = setup();
+  const x = await leftAttempt(h); // (an attempt of AUD with its pairing id saved, the run killed as its code was shown)
+  assert.equal(x.origin, AUD);
+  const before = h.intentBytes();
+  h.svc.log.length = 0;
+  const r = await h.run(["--fleet", FP, "--no-tty"], { stdout: () => {}, stderr: () => {} });
+  assert.deepEqual(r.line, { v: 1, refused: "not_granted" });
+  assert.ok(h.intentBytes()?.equals(before), "the intent kept, unchanged");
+  assert.deepEqual(h.svc.log, [], "nothing sent: no re-POST, no poll");
+});
+
+test("--no-tty on a paired host: the ownership lock lost after the reads reports outcome_unknown, never paired; nothing sent (Codex at 8a303d2)", async () => {
+  const h = setup();
+  assert.equal((await h.run(undefined, { onSleep: approveSoon(h) })).code, 0);
+  h.svc.log.length = 0;
+  let held = true;
+  const real = (pp) => classify(pp, { machineId: machine, brokerUid: UID, rootUid: UID });
+  const r = await h.run(["--fleet", FP, "--service", AUD, "--no-tty"], { stdout: () => {}, stderr: () => {},
+    lock: async () => ({ release() {}, held: () => held }),
+    classify: async (pp) => { const st = await real(pp); held = false; return st; } });
+  assert.deepEqual(r, { code: 1, line: { v: 1, refused: "outcome_unknown" } });
+  assert.deepEqual(h.svc.log, [], "nothing sent");
 });

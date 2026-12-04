@@ -26,7 +26,7 @@ use crate::{
     config::{password_file, State},
     error::{lib, Fail, Result},
     logcap,
-    s3::S3Backend,
+    s3::{S3Backend, UploadPlan, IN_FLIGHT_MIB_MAX, IN_FLIGHT_MIB_MIN, UPLOADS_MAX},
 };
 
 /// A dump (the manifest is read this way) is at most this big.
@@ -50,6 +50,16 @@ pub enum Request {
         parent: Option<String>,
         #[serde(default)]
         excludes: Vec<String>,
+        /// Pack uploads in flight at once, 1 to 32 (default 32). Absent means the default; null is refused.
+        #[serde(default, deserialize_with = "present")]
+        uploads: Option<usize>,
+        /// The packs' bytes in flight at most, in MiB, 64 to 1024 (default 768): lower on a pod with little memory.
+        #[serde(default, deserialize_with = "present")]
+        inflight_mib: Option<u64>,
+        /// The save's time, in milliseconds from now: no pack upload runs past it, and a save that doesn't finish by
+        /// then fails with no snapshot.
+        #[serde(default, deserialize_with = "present")]
+        deadline_ms: Option<u64>,
     },
     Readback {
         snapshot: String,
@@ -88,6 +98,15 @@ pub enum Request {
     },
 }
 
+/// An optional field that, when present, must be a value: `"x": null` is refused (request_invalid), never read as absent.
+fn present<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
 pub struct Ctx {
     pub state: State,
     pub cache: Option<PathBuf>,
@@ -95,8 +114,12 @@ pub struct Ctx {
 
 impl Ctx {
     fn backends(&self) -> Result<(RepositoryBackends, Arc<S3Backend>)> {
+        self.backends_with(UploadPlan::default())
+    }
+
+    fn backends_with(&self, plan: UploadPlan) -> Result<(RepositoryBackends, Arc<S3Backend>)> {
         let d = self.state.destination()?;
-        let be = Arc::new(S3Backend::new(&d)?);
+        let be = Arc::new(S3Backend::new(&d, plan)?);
         Ok((RepositoryBackends::new(be.clone(), None), be))
     }
 
@@ -116,15 +139,21 @@ impl Ctx {
     /// Open an existing repository. A missing one is an error here, never created: only `init` creates one, so a
     /// mistyped destination can't silently start a new, empty repository (design §8).
     fn open(&self, cached: bool) -> Result<Repository<OpenStatus>> {
-        let (backends, be) = self.backends()?;
+        Ok(self.open_with(cached, UploadPlan::default())?.0)
+    }
+
+    /// `open`, with this run's upload plan; the backend too, for its upload counters.
+    fn open_with(&self, cached: bool, plan: UploadPlan) -> Result<(Repository<OpenStatus>, Arc<S3Backend>)> {
+        let (backends, be) = self.backends_with(plan)?;
         if !has_config(&be)? {
             return Err(Fail::new("repository_missing", "there is no repository at this destination (only `init` creates one)"));
         }
         let pass = self.state.host_password()?;
-        Repository::new(&self.options(cached), &backends)
+        let repo = Repository::new(&self.options(cached), &backends)
             .map_err(lib("destination_unavailable"))?
             .open(&Credentials::password(pass))
-            .map_err(lib("open_failed"))
+            .map_err(lib("open_failed"))?;
+        Ok((repo, be))
     }
 }
 
@@ -145,7 +174,9 @@ pub fn run(ctx: &Ctx, req: Request) -> Result<Value> {
     match req {
         Request::Init {} => init(ctx),
         Request::AddKey { password_file: p } => add_key(ctx, &p),
-        Request::Backup { sources, host, tags, parent, excludes } => backup(ctx, &sources, &host, &tags, parent.as_deref(), &excludes),
+        Request::Backup { sources, host, tags, parent, excludes, uploads, inflight_mib, deadline_ms } => {
+            backup(ctx, &sources, &host, &tags, parent.as_deref(), &excludes, upload_plan(uploads, inflight_mib, deadline_ms)?)
+        }
         Request::Readback { snapshot } => readback(ctx, &snapshot),
         Request::CheckData { part, of } => check_data(ctx, part, of),
         Request::Snapshots {} => snapshots(ctx),
@@ -196,7 +227,33 @@ fn check_tag(t: &str) -> Result<()> {
     }
 }
 
-fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: Option<&str>, excludes: &[String]) -> Result<Value> {
+/// A save's upload plan from its request: uploads 1 to 32, the bytes in flight 64 MiB to 1 GiB, a deadline 1 ms to 7
+/// days away.
+fn upload_plan(uploads: Option<usize>, inflight_mib: Option<u64>, deadline_ms: Option<u64>) -> Result<UploadPlan> {
+    let mut plan = UploadPlan::default();
+    if let Some(n) = uploads {
+        if !(1..=UPLOADS_MAX).contains(&n) {
+            return Err(Fail::new("request_invalid", "uploads must be 1 to 32"));
+        }
+        plan.uploads = n;
+    }
+    if let Some(m) = inflight_mib {
+        if !(IN_FLIGHT_MIB_MIN..=IN_FLIGHT_MIB_MAX).contains(&m) {
+            return Err(Fail::new("request_invalid", "inflight_mib must be 64 to 1024"));
+        }
+        plan.max_bytes = m << 20;
+    }
+    if let Some(ms) = deadline_ms {
+        if !(1..=7 * 24 * 3600 * 1000).contains(&ms) {
+            return Err(Fail::new("request_invalid", "deadline_ms must be 1 ms to 7 days"));
+        }
+        plan.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    }
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: Option<&str>, excludes: &[String], plan: UploadPlan) -> Result<Value> {
     if sources.is_empty() || sources.iter().any(|p| !p.is_absolute()) {
         return Err(Fail::new("request_invalid", "sources must be absolute paths, at least one"));
     }
@@ -222,7 +279,8 @@ fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: O
     if let Some(p) = parent {
         check_id(p)?;
     }
-    let repo = ctx.open(true)?.to_indexed_ids().map_err(lib("index_failed"))?;
+    let (repo, be) = ctx.open_with(true, plan)?;
+    let repo = repo.to_indexed_ids().map_err(lib("index_failed"))?;
     let mut snap = SnapshotOptions::default().host(host.to_string());
     if !tags.is_empty() {
         snap = snap.add_tags(&tags.join(",")).map_err(lib("request_invalid"))?;
@@ -257,8 +315,58 @@ fn backup(ctx: &Ctx, sources: &[PathBuf], host: &str, tags: &[String], parent: O
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    let made = repo.backup(&opts, &source, snap).map_err(lib("backup_failed"))?;
-    Ok(json!({ "snapshot": snapshot_json(&made), "cache_full": logcap::cache_full() }))
+    // (the save's progress while it runs: one stderr line a second, the bytes of the packs stored so far; the host reads
+    //  only these lines from stderr as progress, and the count only grows)
+    let progress = Progress::start(be.uploads().clone());
+    let made = repo.backup(&opts, &source, snap).map_err(lib("backup_failed"));
+    progress.stop();
+    let made = made?;
+    // (the snapshot is written only after every pack upload succeeded: s3.rs Uploads; this drain finds none left)
+    be.uploads().drain().map_err(|why| Fail::new("backup_failed", why))?;
+    let up = be.uploads();
+    Ok(json!({ "snapshot": snapshot_json(&made), "cache_full": logcap::cache_full(), "uploaded_bytes": up.done_bytes(), "uploads_peak": up.peak() }))
+}
+
+/// A save's progress lines on stderr, `{"v":1,"progress":{"done_bytes":N}}`, one a second until stopped (and one when
+/// it stops), N being the bytes of the packs stored so far (s3.rs Uploads::done_bytes: it only grows).
+struct Progress {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Progress {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn line(done: u64) {
+        use std::io::Write;
+        // (written by hand, in this key order: the host matches the whole line exactly, and serde_json sorts keys)
+        let _ = writeln!(std::io::stderr(), "{{\"v\":1,\"progress\":{{\"done_bytes\":{done}}}}}");
+    }
+
+    fn start(up: std::sync::Arc<crate::s3::Uploads>) -> Self {
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let s = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let (m, cv) = &*s;
+            let mut done = m.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                Self::line(up.done_bytes());
+                done = cv.wait_timeout(done, Self::EVERY).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            drop(done);
+            Self::line(up.done_bytes());
+        });
+        Self { stop, thread: Some(thread) }
+    }
+
+    fn stop(mut self) {
+        let (m, cv) = &*self.stop;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// An id as all 64 hex digits (rustic's Display shortens it to 8).
@@ -1067,5 +1175,18 @@ mod tests {
         assert_eq!(posix_mode((1 << 23) | 0o600), 0o4600);
         assert_eq!(posix_mode((1 << 22) | 0o700), 0o2700);
         assert_eq!(posix_mode((1 << 31) | (1 << 20) | 0o700), 0o1700);
+    }
+
+    #[test]
+    fn a_request_s_inflight_mib_becomes_the_plan_s_bytes_bound() {
+        use crate::s3::{IN_FLIGHT_BYTES, UPLOADS_DEFAULT};
+        let p = upload_plan(None, Some(64), None).unwrap();
+        assert_eq!(p.max_bytes, 64 << 20);
+        assert_eq!(upload_plan(None, Some(1024), None).unwrap().max_bytes, 1 << 30);
+        let d = upload_plan(None, None, None).unwrap();
+        assert_eq!((d.uploads, d.max_bytes, d.deadline), (UPLOADS_DEFAULT, IN_FLIGHT_BYTES, None));
+        for bad in [63, 1025] {
+            assert!(upload_plan(None, Some(bad), None).is_err(), "{bad}");
+        }
     }
 }

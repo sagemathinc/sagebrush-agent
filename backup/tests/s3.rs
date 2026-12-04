@@ -17,7 +17,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -821,6 +821,237 @@ fn redirects_are_refused() {
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the redirect target got no connection");
 }
 
+/// A loopback stand-in for S3 that records each request's head (exactly as received) and answers 403: what the binary sends,
+/// without a server that speaks STS. With `echo`, the 403's plain-text body is the request's head as received, as an
+/// endpoint that echoes the request into its error does (AWS's SignatureDoesNotMatch echoes the canonical request).
+fn recording_endpoint_with(echo: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let h = heads.clone();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut s = s;
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            h.lock().unwrap().push(String::from_utf8_lossy(&got).into_owned());
+            // (with echo, a HEAD (whose answer has no body) is told 404, so the request after it gets the echoing 403)
+            if echo && got.starts_with(b"HEAD ") {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+            // (the echo also gives the token's percent-encodings in lowercase and mixed-case hex: the same bytes)
+            let body = if echo { [got.clone(), b"\nencoded: jwt%2fECHOtoken.Zz9%2bq%3d jwt%2FECHOtoken.Zz9%2bq%3D\njson: {\"t\":\"jwt\\/ECHOtoken.Zz9+q=\"}\n".to_vec()].concat() } else { Vec::new() };
+            let _ = write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        }
+    });
+    (port, heads)
+}
+
+fn recording_endpoint() -> (u16, Arc<Mutex<Vec<String>>>) {
+    recording_endpoint_with(false)
+}
+
+/// A host whose destination is `port` on loopback, with `credential` as its credential file.
+fn host_at(port: u16, name: &str, credential: &str) -> Host {
+    let base = tmpdir(name);
+    let h = Host { state: base.join("state"), secrets: base.join("secrets"), cache: base.join("cache"), prefix: "t".into() };
+    for d in [&h.state, &h.secrets, &h.cache] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_private(
+        &h.state.join("dest.json"),
+        &json!({ "type": "s3", "endpoint": format!("http://127.0.0.1:{port}"), "bucket": "qual", "prefix": "t",
+                 "region": "auto", "credential": { "secret": "d" } })
+        .to_string(),
+    );
+    write_private(&h.secrets.join("d"), credential);
+    write_private(&h.state.join("host.key"), "pw\n");
+    h
+}
+
+/// A temporary credential's session_token goes on every request as `x-amz-security-token`, signed (named in the
+/// Authorization header's SignedHeaders); without one, no request carries the header; a null, empty or
+/// non-visible-ASCII token is refused before any request is sent.
+#[test]
+fn a_session_token_is_signed_into_every_request_and_a_bad_one_is_refused_unsent() {
+    const TOKEN: &str = "jwt/eyJhbGciOi.J9-x_y";
+    let (port, heads) = recording_endpoint();
+    let h = host_at(port, "sts", &json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": TOKEN }).to_string());
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], false, "the stand-in refuses every request");
+    let got = heads.lock().unwrap().clone();
+    assert!(!got.is_empty(), "the binary sent requests");
+    for head in &got {
+        // (the header's name in any case, its value byte for byte: the token's own case is part of it)
+        let value = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("x-amz-security-token")).map(|(_, v)| v.trim().to_string()));
+        assert_eq!(value.as_deref(), Some(TOKEN), "the token on every request, exactly: {head}");
+        let signed = head.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).unwrap_or_else(|| panic!("no authorization: {head}"));
+        assert!(signed.to_ascii_lowercase().contains("x-amz-security-token"), "the token is signed: {signed}");
+    }
+    let (port, heads) = recording_endpoint();
+    let h = host_at(port, "sts-none", r#"{"access_key_id":"k","secret_access_key":"s"}"#);
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], false);
+    let got = heads.lock().unwrap().clone();
+    assert!(!got.is_empty() && got.iter().all(|head| !head.to_ascii_lowercase().contains("x-amz-security-token")), "no token, no header: {got:?}");
+    for (what, bad) in [
+        ("null", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": null })),
+        ("empty", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "" })),
+        ("a newline", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "a\nx-evil: 1" })),
+        ("a space", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "a b" })),
+        ("a number", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": 7 })),
+    ] {
+        let (port, heads) = recording_endpoint();
+        let h = host_at(port, "sts-bad", &bad.to_string());
+        let v = run(&h, json!({ "op": "init" }));
+        assert_eq!(code(&v), "config_invalid", "{what}: {v}");
+        thread::sleep(Duration::from_millis(50));
+        assert!(heads.lock().unwrap().is_empty(), "{what}: refused before any request");
+    }
+}
+
+/// An error body that echoes the request (its headers, the session token among them) never puts a destination secret in
+/// the result's message or on stderr: both are redacted (redact.rs), and the echo does reach the message otherwise.
+#[test]
+fn an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr() {
+    const TOKEN: &str = "jwt/ECHOtoken.Zz9+q=";
+    const SECRET: &str = "SECRETsk-echo-77";
+    let (port, heads) = recording_endpoint_with(true);
+    let h = host_at(port, "sts-echo", &json!({ "access_key_id": "k", "secret_access_key": SECRET, "session_token": TOKEN }).to_string());
+    let pid = std::process::id().to_string();
+    let mut c = Command::new(BIN)
+        .args(["--state", h.state.to_str().unwrap(), "--secrets", h.secrets.to_str().unwrap(), "--cache", h.cache.to_str().unwrap(), "--parent-pid", &pid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(json!({ "op": "init" }).to_string().as_bytes()).unwrap();
+    let out = c.wait_with_output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!heads.lock().unwrap().is_empty(), "the stand-in was asked");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.to_ascii_lowercase().contains("x-amz-security-token"), "the echoed request reached the message (else this row tests nothing): {msg}");
+    assert!(msg.contains("[redacted]"), "{msg}");
+    assert!(msg.contains("encoded: [redacted] [redacted]"), "both encoded copies reached the message, and were redacted: {msg}");
+    assert!(msg.contains(r#"json: {\"t\":\"[redacted]\"}"#) || msg.contains(r#"json: {"t":"[redacted]"}"#), "the JSON-escaped copy reached the message, and was redacted: {msg}");
+    for (what, text) in [("the result", stdout.as_ref()), ("stderr", stderr.as_ref())] {
+        for secret in [TOKEN, SECRET, "jwt%2FECHOtoken.Zz9%2Bq%3D", "jwt%2fECHOtoken.Zz9%2bq%3d", "jwt%2FECHOtoken.Zz9%2bq%3D", r"jwt\/ECHOtoken", "ECHOtoken.Zz9"] {
+            assert!(!text.contains(secret), "{what} holds a secret ({secret}): {text}");
+        }
+    }
+}
+
+/// A loopback stand-in for a new, empty S3 bucket that records each request's method and path: HEAD and GET answer 404
+/// (nothing there yet), a list answers an empty result, and a PUT is read to its end and answered 200.
+fn put_recording_endpoint() -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let rec = seen.clone();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let rec = rec.clone();
+            thread::spawn(move || {
+                let mut s = s;
+                let (mut got, mut buf) = (Vec::new(), [0u8; 8192]);
+                let head_end = loop {
+                    if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") { break i + 4; }
+                    match s.read(&mut buf) { Ok(0) | Err(_) => return, Ok(n) => got.extend_from_slice(&buf[..n]) }
+                };
+                let head = String::from_utf8_lossy(&got[..head_end]).to_string();
+                let mut line = head.lines().next().unwrap_or("").split(' ');
+                let (method, target) = (line.next().unwrap_or("").to_string(), line.next().unwrap_or("").to_string());
+                let len: usize = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok())).unwrap_or(0);
+                while got.len() < head_end + len {
+                    match s.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => got.extend_from_slice(&buf[..n]) }
+                }
+                let path = target.split('?').next().unwrap_or("").to_string();
+                rec.lock().unwrap().push((method.clone(), path));
+                let _ = match method.as_str() {
+                    "PUT" => write!(s, "HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    "GET" if target.contains("list-type=2") => {
+                        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated><KeyCount>0</KeyCount></ListBucketResult>";
+                        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    _ => write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                };
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// init's writes, every one as sent: exactly the config and one key, and no directory marker of any kind (a marker is a
+/// PUT too, so restoring any one of them, keys/ included, makes a third). The listing-based row below can't see a marker
+/// whose directory exists anyway.
+#[test]
+fn init_puts_exactly_the_config_and_one_key() {
+    let (port, seen) = put_recording_endpoint();
+    let h = host_at(port, "init-puts", r#"{"access_key_id":"k","secret_access_key":"s"}"#);
+    let v = run(&h, json!({ "op": "init" }));
+    let puts: Vec<String> = seen.lock().unwrap().iter().filter(|(m, _)| m == "PUT").map(|(_, p)| p.clone()).collect();
+    assert_eq!(puts.len(), 2, "init sent exactly two PUTs: {puts:?} (result {v})");
+    assert!(puts.iter().any(|p| p.ends_with("/t/config")), "the config: {puts:?}");
+    assert!(puts.iter().any(|p| p.rsplit_once("/t/keys/").is_some_and(|(_, id)| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))), "one key: {puts:?}");
+    assert!(puts.iter().all(|p| !p.ends_with('/')), "no directory marker: {puts:?}");
+}
+
+/// The names directly under a repository prefix, as the filer lists them (files and directories alike).
+fn prefix_names(w: &Weed, path: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(&http_body(w.filer, &format!("/buckets/qual/{path}?limit=1000"))).unwrap_or(Value::Null);
+    let mut out: Vec<String> = v["Entries"].as_array().cloned().unwrap_or_default().iter()
+        .map(|e| e["FullPath"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+/// init writes the config and a key and nothing else: no directory markers (issue #291: 262 sequential marker PUTs made
+/// init take 45-70 s against a far region). A repository without markers saves and restores, and so does one made
+/// with them (as every repository before this was): listing skips anything but a file.
+#[test]
+fn init_writes_only_the_config_and_a_key_and_repositories_with_or_without_markers_save_and_restore() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    for (prefix, markers) in [("nomark", false), ("marked", true)] {
+        let h = host(&w, prefix);
+        assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true, "{prefix}");
+        assert_eq!(prefix_names(&w, &format!("{prefix}/")), vec!["config".to_string(), "keys".to_string()], "{prefix}: only the config and keys/ after init");
+        assert_eq!(prefix_names(&w, &format!("{prefix}/keys/")).len(), 1, "{prefix}: one key");
+        if markers {
+            // (an older repository: the 6 type directories and data/00..ff, made as the filer makes directories)
+            let mut dirs: Vec<String> = ["data", "index", "snapshots", "keys", "locks"].iter().map(|d| d.to_string()).collect();
+            dirs.extend((0u8..=255).map(|i| format!("data/{i:02x}")));
+            for d in &dirs {
+                let st = http_status(w.filer, "POST", &format!("/buckets/qual/{prefix}/{d}/"));
+                assert!(matches!(st, Some(200..=201 | 409)), "{prefix}: mkdir {d} (409: already there): {st:?}");
+            }
+            assert_eq!(prefix_names(&w, &format!("{prefix}/data/")).len(), 256, "{prefix}: the markers are there");
+        }
+        let src = tmpdir("init-src");
+        fs::write(src.join("a"), b"hello, init").unwrap();
+        let v = run(&h, json!({ "op": "backup", "sources": [src.clone()], "host": "h1" }));
+        assert_eq!(v["ok"], true, "{prefix}: {v}");
+        let snap = snapshot_ids(&h);
+        assert_eq!(snap.len(), 1, "{prefix}: {snap:?}");
+        let (dst, dig) = staged("init-dst");
+        let r = run(&h, json!({ "op": "restore", "snapshot": snap[0], "dest": dst.clone(), "digests": dig }));
+        assert_eq!(r["ok"], true, "{prefix}: {r}");
+        let got = walk_find(&dst, "a").map(|p| fs::read(p).unwrap());
+        assert_eq!(got.as_deref(), Some(&b"hello, init"[..]), "{prefix}: the file restored");
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+}
+
 fn walk_find(dir: &Path, name: &str) -> Option<PathBuf> {
     for e in fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
@@ -1456,4 +1687,146 @@ fn restore_an_empty_source() {
     let (r, dest, _) = restore(&snap, &rel(&empty), "re-lost");
     assert_eq!(code(&r), "restore_failed", "{r}");
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+}
+
+/// `n` incompressible bytes (xorshift64*), so the save makes several full packs.
+#[cfg(feature = "test-upload-hooks")]
+fn noise(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        out.extend_from_slice(&x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// Parallel pack uploads (the security review's rows): several packs in flight, never more than the plan's; one failed pack or a
+/// passed deadline means no snapshot (the previous one stays the newest) and the next save still works; the bytes
+/// stored are counted.
+#[cfg(feature = "test-upload-hooks")]
+#[test]
+fn parallel_pack_uploads() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "parallel");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let src = tmpdir("parallel-src");
+    const MB: usize = 1 << 20;
+    fs::write(src.join("one"), noise(1, 160 * MB)).unwrap();
+
+    // --- the request's plan is checked ---
+    for (k, v) in [("uploads", json!(0)), ("uploads", json!(33)), ("inflight_mib", json!(63)), ("inflight_mib", json!(1025)), ("deadline_ms", json!(0)), ("deadline_ms", json!(8u64 * 24 * 3600 * 1000)), ("uploads", Value::Null), ("inflight_mib", Value::Null), ("deadline_ms", Value::Null)] {
+        let mut req = json!({ "op": "backup", "sources": [src], "host": "h1" });
+        req[k] = v.clone();
+        assert_eq!(code(&run(&h, req)), "request_invalid", "{k}={v}");
+    }
+
+    // --- several packs in flight, at most the plan's 3; every byte stored and read back ---
+    let s1 = run_env(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "uploads": 3 }), &[("SB_TEST_PUT_DELAY_MS", "400")]);
+    assert_eq!(s1["ok"], true, "{s1}");
+    let peak = s1["uploads_peak"].as_u64().unwrap();
+    assert!((2..=3).contains(&peak), "in flight at once: {peak}");
+    assert!(s1["uploaded_bytes"].as_u64().unwrap() >= 160 * MB as u64, "{s1}");
+    let first = snapshot_id(&s1);
+    assert_eq!(run(&h, json!({ "op": "readback", "snapshot": first }))["ok"], true);
+    assert_eq!(snapshot_ids(&h), vec![first.clone()]);
+
+    // --- one failed pack: no snapshot, the previous one stays the newest ---
+    fs::write(src.join("two"), noise(2, 120 * MB)).unwrap();
+    let bad = run_env(&h, json!({ "op": "backup", "sources": [src], "host": "h1" }), &[("SB_TEST_FAIL_PACK", "2"), ("SB_TEST_PUT_DELAY_MS", "100")]);
+    assert_eq!(code(&bad), "backup_failed", "{bad}");
+    assert_eq!(snapshot_ids(&h), vec![first.clone()], "no snapshot from the failed save");
+
+    // --- a save that runs past its deadline: no snapshot either ---
+    let late = run_env(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "deadline_ms": 300 }), &[("SB_TEST_PUT_DELAY_MS", "2000")]);
+    assert_eq!(code(&late), "backup_failed", "{late}");
+    assert_eq!(snapshot_ids(&h), vec![first.clone()], "no snapshot from the late save");
+
+    // --- the next save works (the failed saves' stored packs are only unreferenced data) and reads back ---
+    let s2 = run(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "parent": first }));
+    assert_eq!(s2["ok"], true, "{s2}");
+    let second = snapshot_id(&s2);
+    assert_eq!(run(&h, json!({ "op": "readback", "snapshot": second }))["ok"], true);
+    let mut both = vec![first, second];
+    both.sort();
+    assert_eq!(snapshot_ids(&h), both);
+    // --- an unchanged save (no pack to send) whose deadline has passed: no snapshot either ---
+    let expired = run(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "parent": both[0].clone(), "deadline_ms": 1 }));
+    assert_eq!(code(&expired), "backup_failed", "{expired}");
+    assert_eq!(snapshot_ids(&h), both, "no snapshot from the expired save");
+    let _ = fs::remove_dir_all(&src);
+}
+
+/// A save's progress (ops.rs Progress): one stderr line a second while it runs and one when it stops, each
+/// {"v":1,"progress":{"done_bytes":N}}, N never going down and ending at the result's uploaded_bytes.
+#[cfg(feature = "test-upload-hooks")]
+#[test]
+fn progress_lines() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "progress");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let src = tmpdir("progress-src");
+    fs::write(src.join("one"), noise(3, 100 << 20)).unwrap();
+    let pid = std::process::id().to_string();
+    let mut c = Command::new(BIN)
+        .env("SB_TEST_PUT_DELAY_MS", "700")
+        .args(["--state", h.state.to_str().unwrap(), "--secrets", h.secrets.to_str().unwrap(), "--cache", h.cache.to_str().unwrap(), "--parent-pid", &pid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(json!({ "op": "backup", "sources": [src], "host": "h1", "uploads": 2 }).to_string().as_bytes()).unwrap();
+    // (stderr read as it arrives, each line with the moment it came: the cadence is measured between lines)
+    let mut err = c.stderr.take().unwrap();
+    let reader = thread::spawn(move || {
+        let (mut got, mut buf, mut one) = (Vec::new(), Vec::new(), [0u8; 1]);
+        while err.read(&mut one).map(|n| n == 1).unwrap_or(false) {
+            buf.push(one[0]);
+            if one[0] == b'\n' { got.push((Instant::now(), std::mem::take(&mut buf))); }
+        }
+        (got, buf)
+    });
+    let out = c.wait_with_output().unwrap();
+    let exited = Instant::now();
+    let (lines, unterminated) = reader.join().unwrap();
+    // (every line, the last included, ends in LF: a final line without it never reaches the host as progress)
+    assert!(unterminated.is_empty(), "stderr ends mid-line: {:?}", String::from_utf8_lossy(&unterminated));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let mut progress = Vec::new();
+    for (at, raw) in &lines {
+        let l = String::from_utf8_lossy(raw);
+        if !l.contains("progress") { continue; }
+        // (exactly the text the host matches, key order included and LF-terminated: backup-binary.mjs PROGRESS_LINE)
+        let digits = l.strip_prefix("{\"v\":1,\"progress\":{\"done_bytes\":").and_then(|r| r.strip_suffix("}}\n")).unwrap_or_else(|| panic!("not the line's exact text: {l:?}"));
+        assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0')), "{l:?}");
+        progress.push((*at, digits.parse::<u64>().unwrap()));
+    }
+    let done: Vec<u64> = progress.iter().map(|p| p.1).collect();
+    assert!(done.len() >= 3, "a line a second over a save of several seconds, and the last: {done:?}");
+    assert!(done.windows(2).all(|p| p[0] <= p[1]), "never goes down: {done:?}");
+    assert!(done[0] < *done.last().unwrap(), "it moved: {done:?}");
+    // (and the periodic lines themselves move, before the stop: a count stuck at 0 until the last line is no progress)
+    let periodic = &done[..done.len() - 1];
+    assert!(periodic[0] < *periodic.last().unwrap(), "the periodic lines show the bytes as they're stored: {done:?}");
+    assert_eq!(*done.last().unwrap(), v["uploaded_bytes"].as_u64().unwrap(), "the last is the result's uploaded_bytes");
+    // (the cadence: one a second, never a burst and never slower; the last line, at the stop, comes within a tick of
+    //  the one before it, possibly sooner. Each gap is allowed half a second either way, for the reader's own stalls (a
+    //  late line makes the next gap short by as much), and their mean, which a stall doesn't move, is held to 15%)
+    let gaps: Vec<f64> = progress.windows(2).map(|p| p[1].0.duration_since(p[0].0).as_secs_f64()).collect();
+    let (steady, last) = gaps.split_at(gaps.len() - 1);
+    assert!(steady.iter().all(|g| (0.5..=1.5).contains(g)), "about one a second: {gaps:?}");
+    let mean = steady.iter().sum::<f64>() / steady.len() as f64;
+    assert!((0.85..=1.15).contains(&mean), "one a second on average: {mean} over {gaps:?}");
+    assert!(last[0] <= 1.5, "the last line comes at the stop, within a tick: {gaps:?}");
+    // (the stop line is there, and it is the stop: the process exits right after it, not after more silence)
+    let tail = exited.duration_since(progress.last().unwrap().0).as_secs_f64();
+    assert!(tail <= 1.5, "the process exits within a tick of its last line: {tail} s after it");
+    let _ = fs::remove_dir_all(&src);
 }

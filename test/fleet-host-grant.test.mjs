@@ -557,3 +557,20 @@ test("hold 2 (0b7c359): a marker write interrupted (superseded/1 empty, or a pre
   assert.equal(s.highwater.gen, 1);
   await s.close();
 });
+
+test("a grant's networks, in the host's own verifier (the same checkNetworks every grant verifier runs): a star needs its hub, a full network has none; a hub on this host is one of its agents in that network; a hub on another host is checked for its form only", () => {
+  const net = (t, over = {}) => grant({ tags: [{ tag, name: "course-1", ...t }], ...over });
+  const here = { host, agent }, away = { host: newId(), agent: newId() };
+  // (the controls: full by default, full by name, a star with its hub here, a star with its hub on another host)
+  for (const t of [{}, { topology: "full" }, { topology: "star", hub: here }, { topology: "star", hub: away }]) assert.ok(verifyGrant(net(t), ctx()).body, JSON.stringify(t));
+  refused(() => verifyGrant(net({ topology: "star" }), ctx()), "bad_form");
+  refused(() => verifyGrant(net({ topology: "full", hub: here }), ctx()), "bad_form");
+  refused(() => verifyGrant(net({ hub: here }), ctx()), "bad_form");
+  refused(() => verifyGrant(net({ topology: "star", hub: { host, agent: newId() } }), ctx()), "bad_form");
+  const outside = newId();
+  const second = { ...body().agents[0], agent: outside, name: "worker-2", tags: [] };
+  refused(() => verifyGrant(net({ topology: "star", hub: { host, agent: outside } }, { agents: [body().agents[0], second] }), ctx()), "bad_form");
+  // (the schema's own refusals: a topology it doesn't know, a bare-id hub)
+  refused(() => verifyGrant(net({ topology: "ring", hub: here }), ctx()), "bad_form");
+  refused(() => verifyGrant(net({ topology: "star", hub: agent }), ctx()), "bad_form");
+});

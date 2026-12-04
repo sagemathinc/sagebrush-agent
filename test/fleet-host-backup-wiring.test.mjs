@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "./host-linux-only.mjs";
+import { killHolderNow } from "./kill-holder.mjs";
 import { FleetError } from "../lib/fleet/index.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { backupCommand, realRunDeps } from "../lib/fleet/host/backup-cli.mjs";
@@ -44,7 +45,7 @@ function fakeStore(file) {
       const mf = join(req.sources[0], "manifest.json");
       s.snaps.push({ id, time: new Date(T0 + s.n * 1000).toISOString(), tree, host: req.host, paths: req.sources, tags: req.tags, summary: null,
         text: existsSync(mf) ? readFileSync(mf, "utf8") : null });
-      out = { ok: true, value: { snapshot: strip(s.snaps.at(-1)), cache_full: false } };
+      out = { ok: true, value: { snapshot: strip(s.snaps.at(-1)), cache_full: false, uploaded_bytes: 0, uploads_peak: 0 } };
     } else if (req.op === "readback") {
       const x = s.snaps.find((y) => y.id === req.snapshot);
       out = x ? { ok: true, value: { snapshot: strip(x), findings: 0 } } : { ok: false, code: "snapshot_missing" };
@@ -336,25 +337,6 @@ test("the host id: made once (local- and 26 base32, root 0600, exclusive), then 
 
 // ---- A1: the run proves its locks for its whole life ----
 
-/** Kill the flock child holding `path` (the run's real exclusion) and wait until it is dead. */
-function killHolderNow(path) {
-  const pids = [];
-  for (const pid of readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p))) {
-    let cmd;
-    try { cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { continue; }
-    if (cmd[0].endsWith("flock") && cmd.includes(path)) { process.kill(Number(pid), "SIGKILL"); pids.push(pid); }
-  }
-  assert.ok(pids.length > 0, `a holder of ${path} was found`);
-  // (its child inherited the locked file: killed too, so the lock is really free once this returns)
-  for (const pid of readdirSync("/proc").filter((p) => /^[0-9]+$/.test(p))) {
-    let st;
-    try { st = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch { continue; }
-    if (pids.includes(st.slice(st.lastIndexOf(")") + 2).split(" ")[1])) { try { process.kill(Number(pid), "SIGKILL"); pids.push(pid); } catch { /* gone */ } }
-  }
-  const dead = (pid) => { try { return /\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return true; } };
-  const until = Date.now() + 5000;
-  while (!pids.every(dead)) if (Date.now() > until) assert.fail("the holder didn't die");
-}
 
 // The exclusion's REAL holder killed inside each await class (the call itself answering normally): failed lock_lost
 // (exit 3), no later binary call, the state as it stood; the next run proceeds.

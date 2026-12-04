@@ -19,12 +19,12 @@ const hex = (b) => createHash("sha256").update(b).digest("hex");
 const notGranted = (e) => e instanceof FleetError && e.code === "not_granted";
 
 /** A release whose bin/sagebrush-agent-backup is a script that marks each run and answers `snapshots`. */
-function release({ pinOf = (b) => hex(b), mode = 0o755 } = {}) {
+function release({ pinOf = (b) => hex(b), mode = 0o755, extra = "" } = {}) {
   const r = tmpDir("sb-bpin-");
   chmodSync(r, 0o755);
   for (const d of ["bin", "lib", "lib/fleet", "lib/fleet/host"]) { mkdirSync(join(r, d), { mode: 0o755 }); chmodSync(join(r, d), 0o755); }
   const marker = join(r, "ran");
-  const bytes = Buffer.from(`#!/bin/sh\ncat >/dev/null\necho x >> ${marker}\necho '{"ok":true,"snapshots":[]}'\n`);
+  const bytes = Buffer.from(`#!/bin/sh\ncat >/dev/null\necho x >> ${marker}\n${extra}echo '{"ok":true,"snapshots":[]}'\n`);
   writeFileSync(join(r, BACKUP_BIN), bytes);
   chmodSync(join(r, BACKUP_BIN), mode);
   writeFileSync(join(r, BACKUP_PIN), `${pinOf(bytes)}  sagebrush-agent-backup\n`);
@@ -113,4 +113,13 @@ test("the census: only realBackupBinary reaches runBackupOp in production; the b
   assert.deepEqual(census(extra("lib/fleet/host/y.mjs", 'import { runBackupOp } from "./backup-binary.mjs";')), ["lib/fleet/host/y.mjs: calls runBackupOp"]);
   assert.deepEqual(census(extra("lib/fleet/host/z.mjs", 'spawn(`${release}/bin/sagebrush-agent-backup`, argv);')), ["lib/fleet/host/z.mjs: names the binary"]);
   assert.deepEqual(census(extra("launcher/src/other.rs", 'Command::new("sagebrush-agent-backup")')), ["launcher/src/other.rs: names the binary"]);
+});
+
+test("the pinned runner passes a caller's onProgress through: the binary's progress lines reach it, never the audit's stderr (Codex at 14e7e88)", async () => {
+  const x = release({ extra: `echo '{"v":1,"progress":{"done_bytes":7}}' >&2\n` });
+  const seen = [];
+  const r = await realBackupBinary(x.r, { rootUid: UID })({ op: "snapshots" }, { ms: 10_000, onProgress: (n) => seen.push(n) });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(seen, [7]);
+  assert.equal(r.stderr, "");
 });

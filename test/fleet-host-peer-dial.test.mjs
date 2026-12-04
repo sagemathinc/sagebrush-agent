@@ -17,6 +17,8 @@ import { EventEmitter } from "node:events";
 import { EARLY_FRAMES_MAX, PEER_RACE_MS, PeerUnreachable, SUPERSEDED, dialPeer, liveSession, peerPrologue, peerSessions, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
+// (these rows admit no browser: a browser record reaching the recheck is refused)
+const noBrowsers = () => { throw new FleetError("bad_form", "no browser in these rows"); };
 let n = 60;
 const key = () => keyFromSeed(new Uint8Array(32).fill(n++));
 const AD = new Uint8Array(0);
@@ -46,7 +48,7 @@ async function hostOn(t, F, h, { revoked = new Set(), freshness = null, peerLive
   const peerLive = live ?? ((c) => { if (revoked.has(c.body.host)) throw new FleetError("host_revoked", "revoked"); });
   const peers = peerSessions({ self });
   const L = await startListener({ listen: ["127.0.0.1:0"], ephemeral: true, self, encKey: h.encKey, cert: h.cert, chain: () => F.chain, store: openChannelStore(dir, lock),
-    live: () => {}, peerLive, onSession: (s) => { accepted.push(s); peers.add(s); }, log: (e) => events.push(e), freshness, intervalMs: 3_600_000 });
+    live: () => {}, peerLive, recheckRecord: noBrowsers, onSession: (s) => { accepted.push(s); peers.add(s); }, log: (e) => events.push(e), freshness, intervalMs: 3_600_000 });
   t.after(async () => { await L.close(); await lock.release(); rmSync(dir, { recursive: true, force: true }); });
   const url = `ws://127.0.0.1:${L.addresses()[0].port}`;
   const dial = (to, extra = {}) => dialPeer({ self, encKey: h.encKey, certBytes: h.bytes, target: { certBytes: to.bytes, url: to.url }, chain: F.chain, peerLive, freshness, handshakeMs: 2000, ...extra });
@@ -245,7 +247,7 @@ test("a real simultaneous dial between two hosts: both end with exactly one live
 });
 
 test("the user mode's hub (startHostListener): accepted peer sessions go through hub.peers; a newer one replaces the older (4009), and one that loses a simultaneous dial is closed (4009) and never reaches a handler", async (t) => {
-  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
   const F = await fleetOf();
   // (other's host id above this host's, so the simultaneous dial below is decided for this host's own dial)
   const me = await F.mkHost();
@@ -257,7 +259,8 @@ test("the user mode's hub (startHostListener): accepted peer sessions go through
   const store = { grants: { currentBytes: () => null, highwater: { gen: 0 } } };
   const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store, sync: { snapshot: () => F.chain, sync: async () => ({ status: "current" }) } };
   const seen = [];
-  const hub = { handlers: new Set([(s) => seen.push(s)]), sessions: new Set() };
+  const hub = makeHub(); // (the user mode's own hub: the listener also serves its streams sessions)
+  hub.handlers.add((s) => seen.push(s));
   const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, stop: grantReader, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
   t.after(() => L.close());
   me.url = `ws://127.0.0.1:${L.addresses()[0].port}`;
@@ -427,7 +430,7 @@ async function heldResponder(t, F, B, gate, got) {
 }
 
 test("hub.dial publishes nothing a pending dial no longer may: the peer removed from the chain while message 2 was held (refused, no session, no handler); the listener closed during the dial's freshness read (no session, no handler); and the chain is read after that re-read, so a peer it enrolls connects on the first dial", async (t) => {
-  const { startHostListener, UserAgents } = await import("../lib/fleet/host/user-mode.mjs");
+  const { startHostListener, UserAgents, makeHub } = await import("../lib/fleet/host/user-mode.mjs");
   const F = await fleetOf(), G = await fleetOf();
   const me = await F.mkHost(), other = await F.mkHost();
   let chainNow = F.chain, onSync = async () => {};
@@ -437,7 +440,8 @@ test("hub.dial publishes nothing a pending dial no longer may: the peer removed 
     const x = { pin: { aud: AUD, fleet: F.fleet }, cert: me.cert, certBytes: me.bytes, keys: { enc: me.encKey }, store: { grants: { currentBytes: () => null, highwater: { gen: 0 } } },
       sync: { snapshot: () => chainNow, sync: async () => { await onSync(); return { status: "current" }; } } };
     const seen = [];
-    const hub = { handlers: new Set([(s) => seen.push(s)]), sessions: new Set() };
+    const hub = makeHub(); // (the user mode's own hub: the listener also serves its streams sessions)
+    hub.handlers.add((s) => seen.push(s));
     const L = await startHostListener(x, { s: dir, agents: new UserAgents(join(dir, "run")), hub, stop: grantReader, uid: process.getuid(), out: () => {}, listenOverride: ["127.0.0.1:0"], ephemeral: true });
     return { L, hub, seen };
   };
@@ -567,6 +571,72 @@ test("the handoff's backlog is bounded too (deterministic, no socket timing): a 
   liveSession(late, { kind: "peer", reply: fakeReply(), at: 0, early: frames(EARLY_FRAMES_MAX) });
   late.emit("message", enc("one more"));
   assert.equal(late.closedWith, 1008, "one more arrival on a full backlog closes it");
+});
+
+test("keepalive: pings a peer that answers keep the session open; a peer gone silent (no pong for deadMs) has its socket ended and the session closed; no ping after the close, and a second keepalive adds none", async () => {
+  const pinged = (answer) => {
+    const ws = fakeWs();
+    ws.pings = 0;
+    ws.ping = () => { ws.pings++; if (answer()) queueMicrotask(() => ws.emit("pong")); };
+    return ws;
+  };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  let answering = true;
+  const ws = pinged(() => answering);
+  const s = liveSession(ws, { kind: "peer", reply: fakeReply(), at: 0 });
+  const closes = [];
+  s.onClose(() => closes.push("closed"));
+  s.keepalive(10, 60);
+  s.keepalive(10, 60); // (a second call: no second timer)
+  await wait(150);
+  assert.equal(s.closed, false, "answered: open");
+  assert.ok(ws.pings >= 5 && ws.pings <= 16, `one timer's pings (${ws.pings})`);
+  answering = false;
+  await wait(150);
+  assert.equal(s.closed, true, "silent past deadMs: closed");
+  assert.equal(ws.closedWith, 1006, "the socket terminated, not a close handshake with a gone peer");
+  await wait(5);
+  assert.deepEqual(closes, ["closed"]);
+  const after = ws.pings;
+  await wait(60);
+  assert.equal(ws.pings, after, "no ping after the close");
+  // (the deadline is its own: with pings far apart, a silent peer is ended deadMs after the start, not at a later tick)
+  const ws3 = pinged(() => false);
+  const s3 = liveSession(ws3, { kind: "peer", reply: fakeReply(), at: 0 });
+  s3.keepalive(400, 40);
+  await wait(150);
+  assert.equal(s3.closed, true, "ended at its deadline, before the first ping tick");
+  // (a session already closed starts none)
+  const ws2 = pinged(() => true);
+  const s2 = liveSession(ws2, { kind: "peer", reply: fakeReply(), at: 0 });
+  s2.close(1000);
+  s2.keepalive(10, 60);
+  await wait(50);
+  assert.equal(ws2.pings, 0);
+});
+
+test("keepalive with deadMs 0 (a browser page's): pings, but a session silent past any deadline is never ended by it", async () => {
+  const ws = fakeWs();
+  ws.pings = 0;
+  ws.ping = () => { ws.pings++; }; // (no pong, no frame: an idle page behind a proxy that drops pongs)
+  const s = liveSession(ws, { kind: "browser", reply: fakeReply(), at: 0 });
+  s.keepalive(10, 0);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(s.closed, false);
+  assert.ok(ws.pings >= 5);
+  s.close(1000);
+});
+
+test("keepalive: a peer whose pongs never arrive (a proxy drops them) but who keeps sending frames is not cut; once it is silent too, it is", async () => {
+  const ws = fakeWs();
+  ws.ping = () => {}; // (no pong, ever)
+  const s = liveSession(ws, { kind: "browser", reply: fakeReply(), at: 0 });
+  s.keepalive(10, 60);
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let i = 0; i < 10; i++) { ws.emit("message", new Uint8Array([1])); await wait(20); } // (200 ms of traffic, past deadMs)
+  assert.equal(s.closed, false, "talking: open");
+  await wait(150);
+  assert.equal(s.closed, true, "silent past deadMs: closed");
 });
 
 test("dialPeer's own collection is bounded (deterministic): message 2 and EARLY_FRAMES_MAX + 1 frames in one synchronous burst, before the handoff can run, refuse the dial (limit) and end the socket; exactly the bound is handed over", async (t) => {

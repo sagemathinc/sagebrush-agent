@@ -62,12 +62,20 @@ const writes = (files) => (req, _ctx, ticks) => {
   return { ok: true, value: { snapshot: req.snapshot, skipped_special: 0, digests_sha256: "d".repeat(64) } };
 };
 
-test("never bound (at a fresh head): restored:null, no key needed, no engine call", async () => {
+test("never bound (at a fresh head): restored:null, no engine call, but only once the key is held (#258: a host that serves can always make its first save)", async () => {
   const env = setup();
-  const { r, lines, calls } = await restore(env, { binding: "never", key: null, whenKey: () => new Promise(() => {}) });
+  const { r, lines, calls } = await restore(env, { binding: "never" });
   assert.equal(r.code, 0);
   assert.deepEqual(lines, [{ restored: null }]);
   assert.equal(calls.length, 0);
+  // (no key yet: waiting_for_key first, then restored:null once it arrives; never serving without one)
+  const waited = await restore(setup(), { binding: "never", key: null });
+  assert.deepEqual(waited.lines, [{ restoring: "waiting_for_key" }, { restored: null }]);
+  let started = false;
+  const p = restore(setup(), { binding: "never", key: null, whenKey: () => new Promise(() => {}) }).then(() => { started = true; });
+  await new Promise((res) => setTimeout(res, 30));
+  assert.equal(started, false, "no restored line while no key is held");
+  void p;
 });
 
 test("ended is repo_ended; stale past its bound is stale_chain; a stale answer that turns fresh goes on", async () => {

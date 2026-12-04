@@ -1970,3 +1970,21 @@ fn repo_reports_its_id_and_snapshot_count() {
     let wrong = run(&h, json!({ "op": "repo" }));
     assert_eq!(wrong["ok"], false, "{wrong}");
 }
+
+/// A fresh machine's first stop with nothing written (sagebrush-gpu #258): a new repository and an EMPTY home still
+/// make a snapshot, so the stop ends with saved{snapshot}, never "nothing new"; and a second save of the same empty
+/// home makes another.
+#[test]
+fn an_empty_home_first_save_makes_a_snapshot() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "emptyhome");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let home = tmpdir("emptyhome-home");
+    let first = run(&h, json!({ "op": "backup", "sources": [home], "host": "sagebrush-host" }));
+    assert_eq!(first["ok"], true, "{first}");
+    let again = run(&h, json!({ "op": "backup", "sources": [home], "host": "sagebrush-host" }));
+    assert_eq!(again["ok"], true, "{again}");
+    assert_ne!(snapshot_id(&first), snapshot_id(&again));
+    assert_eq!(run(&h, json!({ "op": "repo" }))["snapshots"], 2);
+}

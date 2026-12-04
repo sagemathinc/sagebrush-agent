@@ -470,6 +470,8 @@ test("a stop after a restore that didn't complete saves nothing, even with a key
   assert.equal(r.code, 0);
   assert.deepEqual(lines.at(-1), { saved: null });
   assert.ok(!existsSync(join(env.s, "stop.json")) && !existsSync(join(env.shm, "save.json")));
+});
+
 test("the sweep kills nothing when the host's ancestry can't be traced (an unreadable parent); pid 1 is always spared", async () => {
   const sleep = async () => {};
   const killed = [];

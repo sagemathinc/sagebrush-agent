@@ -52,7 +52,11 @@ if [ -n "${VERSION:-}" ]; then
 fi
 [ "$flavor" != pod ] || "$node" "$work/src/scripts/bundle-prune.mjs" "$work/package" @anthropic-ai/claude-agent-sdk >/dev/null
 (cd "$work/package" && run_npm ci --omit=dev >/dev/null)
-if [ "$flavor" = pod ] && [ -e "$work/package/node_modules/@anthropic-ai" ]; then echo "bundle: the pod flavor still holds @anthropic-ai" >&2; exit 1; fi
+# (anywhere in it, nested too: a kept dependency's own @anthropic-ai package is refused, not shipped)
+if [ "$flavor" = pod ]; then
+  sdk=$(find "$work/package" -path '*/node_modules/@anthropic-ai' -print -quit)
+  [ -z "$sdk" ] || { echo "bundle: the pod flavor still holds ${sdk#$work/}" >&2; exit 1; }
+fi
 # (a dependency whose install scripts the bundle skipped: refused, never shipped half-installed)
 bad=$("$node" "$work/src/scripts/bundle-install-scripts.mjs" "$work/package/node_modules")
 [ "$bad" = none ] || { echo "bundle: dependencies with install scripts the bundle would skip: ${bad:-(the check printed nothing)}" >&2; exit 1; }

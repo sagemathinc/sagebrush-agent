@@ -368,6 +368,15 @@ test("the state directory inside the home is excluded by its literal path; one t
     run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } });
   assert.equal((await go(s)).code, 0);
   assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [s, join(s, "backup-cache")]);
+  // (the agent CLIs' install cache in the home: left out too, re-fetched on first use, never saved and restored)
+  reqs.length = 0;
+  put(join(shm, "save.json"), JSON.stringify(CRED));
+  const tools = join(home, ".cache", "sagebrush-agent");
+  mkdirSync(tools, { recursive: true, mode: 0o700 });
+  assert.equal((await stopSave({ s, home, shm, cache: join(s, "backup-cache"), toolCache: tools, pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+    now: () => NOW, say: (x) => reqs.push(x), every: () => 0, clearEvery: () => {},
+    run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } })).code, 0);
+  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [s, join(s, "backup-cache"), tools]);
   for (const bad of ["a,b", "a[1]", "a*"]) {
     const sb = join(home, bad);
     mkdirSync(sb, { mode: 0o700 });

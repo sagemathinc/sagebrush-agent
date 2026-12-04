@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { resolveCli } from "../lib/fleet/host/cli-bins.mjs";
 import { pinAgeDays, STALE_DAYS } from "../lib/tool-fetch.mjs";
-import { compare, latest, SOURCES } from "../scripts/pin-bump.mjs";
+import { compare, exitCode, latest, npmInstallArgs, SOURCES, versionOrder } from "../scripts/pin-bump.mjs";
 
 const DAY = 86_400_000;
 const at = (d) => Date.parse(`${d}T00:00:00Z`);
@@ -42,11 +42,32 @@ test("the weekly check: npm's latest of each tool's package, and which pins are 
   assert.deepEqual(newest, { claude: { version: "0.3.336", claudeCodeVersion: "2.1.336" }, codex: { version: "0.174.0" }, opencode: { version: "1.19.6" } });
   const pins = { claude: { sdkVersion: "0.3.330", pinnedAt: "2026-11-21" }, codex: { version: "0.174.0", pinnedAt: "2026-10-01" }, opencode: { version: "1.19.6", pinnedAt: "2026-12-04" } };
   assert.deepEqual(compare(pins, newest, at("2026-12-04")), [
-    { tool: "claude", pinned: "0.3.330", latest: "0.3.336", age: 13, behind: true, stale: false },
-    { tool: "codex", pinned: "0.174.0", latest: "0.174.0", age: 64, behind: false, stale: true },
-    { tool: "opencode", pinned: "1.19.6", latest: "1.19.6", age: 0, behind: false, stale: false },
+    { tool: "claude", pinned: "0.3.330", latest: "0.3.336", age: 13, behind: true, ahead: false, stale: false },
+    { tool: "codex", pinned: "0.174.0", latest: "0.174.0", age: 64, behind: false, ahead: false, stale: true },
+    { tool: "opencode", pinned: "1.19.6", latest: "1.19.6", age: 0, behind: false, ahead: false, stale: false },
   ]);
   await assert.rejects(latest({ fetchFn: async () => new Response(JSON.stringify({ version: "latest" })) }), /isn't a release version/);
   // (a pin with no date can't be shown fresh: stale)
   assert.equal(compare({ ...pins, opencode: { version: "1.19.6" } }, newest, at("2026-12-04"))[2].stale, true);
+});
+
+test("review round 1: the exit status, a withdrawn latest never moving a pin down, npm's install without scripts, the guards on npm's answer, the date form", async () => {
+  const row = (o) => ({ behind: false, ahead: false, stale: false, ...o });
+  assert.equal(exitCode([row({}), row({})]), 0);
+  assert.equal(exitCode([row({ stale: true })]), 1, "stale alone");
+  assert.equal(exitCode([row({ behind: true })]), 1);
+  assert.equal(exitCode([row({ ahead: true })]), 1);
+  // (npm's latest older than the pin: ahead, not behind; apply moves only what's behind)
+  const [c] = compare({ claude: { sdkVersion: "0.3.340", pinnedAt: "2026-12-01" }, codex: { version: "1.0.0" }, opencode: { version: "1.0.0" } },
+    { claude: { version: "0.3.336" }, codex: { version: "1.0.0" }, opencode: { version: "1.0.0" } }, at("2026-12-04"));
+  assert.equal(c.behind, false);
+  assert.equal(c.ahead, true);
+  assert.equal(versionOrder("0.10.0", "0.9.9"), 1, "numeric, not text");
+  assert.equal(versionOrder("1.2.3", "1.2.3"), 0);
+  assert.deepEqual(npmInstallArgs("@anthropic-ai/claude-agent-sdk", "0.3.336"), ["install", "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund", "@anthropic-ai/claude-agent-sdk@0.3.336"]);
+  const answer = (o) => async (url) => new Response(JSON.stringify(url.includes("claude-agent-sdk") ? o : { version: "1.0.0" }));
+  await assert.rejects(latest({ fetchFn: answer({ version: "0.4.0-beta.1", claudeCodeVersion: "2.2.0" }) }), /isn't a release version/, "a prerelease");
+  await assert.rejects(latest({ fetchFn: answer({ version: "0.3.336" }) }), /doesn't name the Claude Code release/);
+  await assert.rejects(latest({ fetchFn: answer({ version: "0.3.336", claudeCodeVersion: "next" }) }), /doesn't name the Claude Code release/);
+  for (const d of ["2026-1-5", "2026/01/05", "20260105"]) assert.equal(pinAgeDays({ pinnedAt: d }), null, d);
 });

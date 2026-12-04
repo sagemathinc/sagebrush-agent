@@ -33,18 +33,34 @@ export async function latest({ fetchFn = fetch } = {}) {
   for (const [tool, s] of Object.entries(SOURCES)) {
     const m = await (await fetchFn(`https://registry.npmjs.org/${s.pkg}/latest`)).json();
     if (typeof m?.version !== "string" || !/^\d+\.\d+\.\d+$/.test(m.version)) throw new Error(`${tool}: npm's latest isn't a release version`);
+    if (tool === "claude" && !(typeof m.claudeCodeVersion === "string" && /^\d+\.\d+\.\d+$/.test(m.claudeCodeVersion))) throw new Error("claude: npm's latest SDK doesn't name the Claude Code release it ships");
     out[tool] = { version: m.version, ...(tool === "claude" ? { claudeCodeVersion: m.claudeCodeVersion } : {}) };
   }
   return out;
 }
 
-/** Each pin's state against npm's latest: [{ tool, pinned, latest, age, behind, stale }]. */
+/** -1, 0 or 1 as release version a is older than, the same as or newer than b (x.y.z only). */
+export function versionOrder(a, b) {
+  const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  return 0;
+}
+
+/** Each pin's state against npm's latest: [{ tool, pinned, latest, age, behind, ahead, stale }]. ahead: npm's latest is
+ *  OLDER than the pin (a release withdrawn): said, never applied, so a pin never moves down. */
 export function compare(pins, newest, now = Date.now()) {
   return Object.entries(SOURCES).map(([tool, s]) => {
     const pinned = pins[tool]?.[s.key] ?? null, age = pinAgeDays(pins[tool], now);
-    return { tool, pinned, latest: newest[tool].version, age, behind: pinned !== newest[tool].version, stale: age === null || age > STALE_DAYS };
+    const order = pinned === null ? -1 : versionOrder(pinned, newest[tool].version);
+    return { tool, pinned, latest: newest[tool].version, age, behind: order < 0, ahead: order > 0, stale: age === null || age > STALE_DAYS };
   });
 }
+
+/** check's exit status: 1 when any pin is behind, ahead or stale (each needs a person or the job), else 0. */
+export const exitCode = (rows) => (rows.some((r) => r.behind || r.ahead || r.stale) ? 1 : 0);
+
+/** npm's arguments for moving the SDK dependency: exact, and never running a package's install scripts. */
+export const npmInstallArgs = (pkg, v) => ["install", "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund", `${pkg}@${v}`];
 
 const readPin = (tool) => JSON.parse(readFileSync(join(ROOT, PIN_FILES[tool]), "utf8"));
 const today = () => new Date().toISOString().slice(0, 10);
@@ -57,7 +73,7 @@ function apply(tool, newest) {
     if (tool === "codex") node(["scripts/codex-pin.mjs", v, prop]);
     else {
       if (tool === "claude") {
-        execFileSync("npm", ["install", "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund", `${SOURCES.claude.pkg}@${v}`], { cwd: ROOT, stdio: "inherit" });
+        execFileSync("npm", npmInstallArgs(SOURCES.claude.pkg, v), { cwd: ROOT, stdio: "inherit" });
       }
       node(["scripts/tool-pin.mjs", tool, v, prop]);
     }
@@ -73,8 +89,8 @@ async function main([cmd]) {
   if (cmd !== "check" && cmd !== "apply") { console.error("usage: node scripts/pin-bump.mjs check|apply"); process.exit(2); }
   const newest = await latest();
   const rows = compare(Object.fromEntries(Object.keys(SOURCES).map((t) => [t, readPin(t)])), newest);
-  for (const r of rows) console.log(`${r.tool}: pinned ${r.pinned} (${r.age ?? "?"} days), npm ${r.latest}${r.behind ? "  BEHIND" : ""}${r.stale ? "  STALE" : ""}`);
-  if (cmd === "check") process.exit(rows.some((r) => r.behind || r.stale) ? 1 : 0);
+  for (const r of rows) console.log(`${r.tool}: pinned ${r.pinned} (${r.age ?? "?"} days), npm ${r.latest}${r.behind ? "  BEHIND" : ""}${r.ahead ? "  AHEAD (npm's latest is older: not moved)" : ""}${r.stale ? "  STALE" : ""}`);
+  if (cmd === "check") process.exit(exitCode(rows));
   for (const r of rows) if (r.behind) { console.log(`${r.tool}: ${r.pinned} -> ${r.latest}`); apply(r.tool, newest); }
 }
 

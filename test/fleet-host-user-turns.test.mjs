@@ -337,4 +337,8 @@ test("groupExists: the kernel's answer for a group of our own, while it runs and
   await done;
   await until(() => !groupExists(p.pid));
   assert.equal(groupCounts([p.pid]).get(p.pid), 0);
+  // (a group of another user's: EPERM, so it is there; only ESRCH says it isn't)
+  const throws = (code) => () => { throw Object.assign(new Error(code), { code }); };
+  assert.equal(groupExists(7002, throws("EPERM")), true);
+  assert.equal(groupExists(7002, throws("ESRCH")), false);
 });

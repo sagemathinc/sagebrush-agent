@@ -3,7 +3,9 @@
 # 2026): this checkout's package (npm pack) with its production dependencies installed from the shrinkwrap, packed so
 # that the same commit gives the same bytes. A host is installed from it by scripts/user-install.sh, with no npm and no
 # registry at install time.
-#   scripts/bundle.sh OUT.tgz      (from a clean checkout; node and npm on PATH)
+#   [VERSION=X] scripts/bundle.sh OUT.tgz      (from a clean checkout; node and npm on PATH)
+# - VERSION: the release's version (a tag's, without its v), stamped into the packed copy's package.json and
+#   npm-shrinkwrap.json, never into the checkout: a pre-release's version isn't committed.
 # - Built from the commit's own files (git archive HEAD): nothing untracked or modified can reach the package.
 # - Not a release build recipe of the root (lease) path: the bundle is a user-mode host's install, outside that release.
 # - npm runs with an empty environment (HOME a fresh directory, no user or global npmrc), the public registry named
@@ -16,6 +18,14 @@ set -eu
 # (no ambient archiver options: TAR_OPTIONS could drop a member, GZIP change the bytes)
 unset TAR_OPTIONS GZIP XZ_OPT XZ_DEFAULTS
 out=${1:?usage: scripts/bundle.sh OUT.tgz}
+# (VERSION, checked first: SemVer exactly as written, no leading zeros, no build metadata; npm would otherwise normalize
+#  it, and the release's check of the stamped version against its tag would only catch that after the build)
+id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+if [ -n "${VERSION:-}" ]; then
+  case $VERSION in *[!0-9A-Za-z.-]*) echo "bundle: VERSION is not a version: $VERSION" >&2; exit 1 ;; esac
+  printf '%s\n' "$VERSION" | grep -Exq "(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-$id(\.$id)*)?" \
+    || { echo "bundle: VERSION is not a version: $VERSION" >&2; exit 1; }
+fi
 case $out in /*) ;; *) out=$(pwd)/$out ;; esac
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -32,6 +42,9 @@ run_npm() { env -i HOME="$work/home" PATH="$(dirname "$node"):/usr/bin:/bin" npm
   "$npm" --registry=https://registry.npmjs.org/ --ignore-scripts --no-audit --no-fund --no-update-notifier "$@"; }
 (cd "$work/src" && run_npm pack --pack-destination "$work/pack" >/dev/null 2>&1)
 tar -xzf "$work/pack"/*.tgz -C "$work"
+if [ -n "${VERSION:-}" ]; then
+  (cd "$work/package" && run_npm version "$VERSION" --no-git-tag-version --allow-same-version >/dev/null)
+fi
 (cd "$work/package" && run_npm ci --omit=dev >/dev/null)
 # (a dependency whose install scripts the bundle skipped: refused, never shipped half-installed)
 bad=$("$node" "$work/src/scripts/bundle-install-scripts.mjs" "$work/package/node_modules")

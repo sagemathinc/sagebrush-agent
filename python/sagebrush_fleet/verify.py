@@ -547,6 +547,8 @@ def verify_repo_offer(data: bytes, key: bytes, ctx):
         body_validator("repo-offer")(body)
         if signer["kind"] != "host" or signer["id"] != ctx["cert"]["body"]["host"] or body["host"] != signer["id"]:
             refuse("bad_signature")
+        if signer["key"] != key_id("ed25519", ctx["cert"]["sign_raw"]):
+            refuse("bad_signature", "not the certified host key")
         return ctx["cert"]["sign_raw"]
 
     env = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})

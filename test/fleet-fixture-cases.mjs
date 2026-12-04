@@ -250,11 +250,19 @@ export async function checkFixtures(core, F) {
   if (RS) {
     const sc = await core.replayChain(RS.chain.map(enc), ctx);
     const rcert = await core.verifyHostCert(enc(RS.host_cert), { ...ctx, chain: sc });
-    for (const c of RS.keys) check("repo_keys", c.name, await result(() => core.verifyRepoKey(enc(c.bytes), core.unb64(c.key), { ...ctx, chain: sc, host: RS.host, now: F.now_ms })), c.expect);
+    // (an accepted statement's returned body is the signed one, key for key: the release returns it, the offer returns
+    //  { body, bound })
+    const sorted = (v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
+    const same = (a, b) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
+    for (const c of RS.keys) {
+      let out = null;
+      const got = await result(async () => { out = await core.verifyRepoKey(enc(c.bytes), core.unb64(c.key), { ...ctx, chain: sc, host: RS.host, now: F.now_ms }); });
+      check("repo_keys", c.name, got === "ok" ? `ok ${same(out, JSON.parse(c.bytes).body)}` : got, c.expect === "ok" ? "ok true" : c.expect);
+    }
     for (const c of RS.offers) {
       let out = null;
       const got = await result(async () => { out = await core.verifyRepoOffer(enc(c.bytes), core.unb64(c.key), { ...ctx, chain: sc, cert: rcert, project: F.repo_bindings.project, machine: c.machine ?? "machine-c", now: F.now_ms }); });
-      check("repo_offers", c.name, got === "ok" ? `ok ${out.bound}` : got, c.expect === "ok" ? `ok ${c.bound}` : c.expect);
+      check("repo_offers", c.name, got === "ok" ? `ok ${out.bound} ${same(out.body, JSON.parse(c.bytes).body)}` : got, c.expect === "ok" ? `ok ${c.bound} true` : c.expect);
     }
   }
   // backup repo bindings (pod-e2e-backup.md K1): what a host's checkRepoKey answers, and each key's fingerprint

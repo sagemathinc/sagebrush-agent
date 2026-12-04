@@ -27,7 +27,7 @@ from sagebrush_fleet.hpke import Recipient, Sender, receive_export, send_export 
 
 FIXTURES = ROOT / "test" / "fixtures"
 # (the JavaScript checker's case counts: a fixture file that loses cases fails here, not silently)
-COUNTS = {"fleet": 647, "hpke": 34}
+COUNTS = {"fleet": 652, "hpke": 34}
 
 
 def load(name):
@@ -369,16 +369,24 @@ class FleetFixtures(Cases):
         RS = self.F["repo_statements"]
         chain = replay([enc(x) for x in RS["chain"]], self.ctx)
         cert = verify_host_cert(enc(RS["host_cert"]), {**self.ctx, "chain": chain})
-        self.each("repo_keys", ((c["name"], result(lambda c=c: verify_repo_key(enc(c["bytes"]), unb64(c["key"]), {**self.ctx, "chain": chain, "host": RS["host"], "now": self.F["now_ms"]})), c["expect"])
-                                for c in RS["keys"]))
+        # (an accepted statement's returned body is the signed one: the release returns it, the offer returns { body, bound })
+        def key(c):
+            out = {}
+            got = result(lambda: out.setdefault("r", verify_repo_key(enc(c["bytes"]), unb64(c["key"]), {**self.ctx, "chain": chain, "host": RS["host"], "now": self.F["now_ms"]})))
+            return f"ok {'true' if out['r'] == json.loads(c['bytes'])['body'] else 'false'}" if got == "ok" else got
+
+        self.each("repo_keys", ((c["name"], key(c), "ok true" if c["expect"] == "ok" else c["expect"]) for c in RS["keys"]))
 
         def offer(c):
             out = {}
             got = result(lambda: out.setdefault("r", verify_repo_offer(enc(c["bytes"]), unb64(c["key"]), {
                 **self.ctx, "chain": chain, "cert": cert, "project": self.F["repo_bindings"]["project"], "machine": c.get("machine", "machine-c"), "now": self.F["now_ms"]})))
-            return f"ok {'true' if out['r']['bound'] else 'false'}" if got == "ok" else got
+            if got != "ok":
+                return got
+            same = "true" if out["r"]["body"] == json.loads(c["bytes"])["body"] else "false"
+            return f"ok {'true' if out['r']['bound'] else 'false'} {same}"
 
-        self.each("repo_offers", ((c["name"], offer(c), f"ok {'true' if c['bound'] else 'false'}" if c["expect"] == "ok" else c["expect"]) for c in RS["offers"]))
+        self.each("repo_offers", ((c["name"], offer(c), f"ok {'true' if c['bound'] else 'false'} true" if c["expect"] == "ok" else c["expect"]) for c in RS["offers"]))
 
     def test_repo_bindings(self):
         RB = self.F["repo_bindings"]

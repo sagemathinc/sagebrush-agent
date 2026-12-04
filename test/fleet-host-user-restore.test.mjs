@@ -353,4 +353,12 @@ test("restore.json is only taken from the agent's own private handoff directory:
   assert.equal(out.r.code, 4);
   assert.deepEqual(out.lines.at(-1), { restore_failed: "error" });
   assert.equal(readFileSync(join(mine, "restore.json"), "utf8"), "the member's own");
+  // (a real private directory, but inside the home)
+  const env3 = setup();
+  const inHome = join(env3.home, "handoff");
+  mkdirSync(inHome, { mode: 0o700 });
+  writeFileSync(join(inHome, "restore.json"), "the member's own too"); chmodSync(join(inHome, "restore.json"), 0o600);
+  const out3 = await restore({ ...env3, shm: inHome });
+  assert.deepEqual(out3.lines.slice(-2), [{ warning: "handoff_not_private" }, { restore_failed: "error" }]);
+  assert.equal(readFileSync(join(inHome, "restore.json"), "utf8"), "the member's own too");
 });

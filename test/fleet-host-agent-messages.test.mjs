@@ -4,6 +4,7 @@
 // a peer host refuses, delivered into the same inbox record. No process is killed anywhere.
 import assert from "node:assert/strict";
 import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1244,6 +1245,37 @@ test("deliverMany: one batch to many agents and many messages to one agent, each
   assert.equal(again[0].seq, r[0].seq);
   assert.equal(again[1].error?.code, "bad_form");
   assert.equal(readdirSync(join(s, "inbox", A)).length, 50);
+});
+
+test("an outcome batch whose done directory can't be synced finishes none of them: each message stays pending, its pending file kept (an outcome at its name, not yet durable, could be lost with the power), and is recorded at the next try; a healthy batch is finished and survives a load", async () => {
+  for (const fail of [false, true]) {
+    const s = tmpDir("sb-outcome-sync-"), outbox = new Outbox(s, { self: SELF.host });
+    const ms = [1, 2, 3].map((i) => outbox.enqueue({ from_agent: newId(), to_host: SELF.host, to_agent: newId(), text: `o${i}` }));
+    const done = fs.realpathSync(join(s, "outbox", "done"));
+    const real = fs.fsyncSync;
+    let failed = 0;
+    // (patched for the modules' namespace imports too: syncBuiltinESMExports)
+    fs.fsyncSync = (fd) => { if (fail && fs.readlinkSync(`/proc/self/fd/${fd}`) === done) { failed++; throw Object.assign(new Error("EIO"), { code: "EIO" }); } return real(fd); };
+    syncBuiltinESMExports();
+    try {
+      const run = outbox.finishMany(ms.map((m) => ({ id: m.id, status: "delivered" })));
+      if (fail) await assert.rejects(run, (e) => e.code === "EIO"); else assert.equal((await run).length, 3);
+    } finally { fs.fsyncSync = real; syncBuiltinESMExports(); }
+    if (!fail) {
+      for (const m of ms) assert.equal(new Outbox(s, { self: SELF.host }).outcome(m.id)?.status, "delivered");
+      continue;
+    }
+    assert.equal(failed, 1, "one directory sync for the batch");
+    for (const m of ms) {
+      assert.equal(outbox.outcome(m.id)?.status, "pending", "not finished on an uncertain sync");
+      assert.ok(existsSync(join(s, "outbox", "pending", `${m.id}.json`)), "its pending file kept");
+    }
+    // (the next try, the disk healthy: recorded durably, then the pending files go; a load agrees)
+    for (const m of ms) assert.equal(outbox.finish(m.id, "delivered"), true);
+    const again = new Outbox(s, { self: SELF.host });
+    for (const m of ms) assert.equal(again.outcome(m.id)?.status, "delivered");
+    assert.equal(readdirSync(join(s, "outbox", "pending")).length, 0);
+  }
 });
 
 test("staged sends (Outbox.stage): one group written together; none pending (seen by the sender) before its file is durable, each counted by the caps while staged; a group whose files can't be written is refused, nothing left that a load would carry", async () => {

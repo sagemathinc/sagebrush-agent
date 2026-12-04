@@ -17,7 +17,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -821,6 +821,134 @@ fn redirects_are_refused() {
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the redirect target got no connection");
 }
 
+/// A loopback stand-in for S3 that records each request's head (exactly as received) and answers 403: what the binary sends,
+/// without a server that speaks STS. With `echo`, the 403's plain-text body is the request's head as received, as an
+/// endpoint that echoes the request into its error does (AWS's SignatureDoesNotMatch echoes the canonical request).
+fn recording_endpoint_with(echo: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let h = heads.clone();
+    thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut s = s;
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            h.lock().unwrap().push(String::from_utf8_lossy(&got).into_owned());
+            // (with echo, a HEAD (whose answer has no body) is told 404, so the request after it gets the echoing 403)
+            if echo && got.starts_with(b"HEAD ") {
+                let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                continue;
+            }
+            // (the echo also gives the token's percent-encodings in lowercase and mixed-case hex: the same bytes)
+            let body = if echo { [got.clone(), b"\nencoded: jwt%2fECHOtoken.Zz9%2bq%3d jwt%2FECHOtoken.Zz9%2bq%3D\njson: {\"t\":\"jwt\\/ECHOtoken.Zz9+q=\"}\n".to_vec()].concat() } else { Vec::new() };
+            let _ = write!(s, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        }
+    });
+    (port, heads)
+}
+
+fn recording_endpoint() -> (u16, Arc<Mutex<Vec<String>>>) {
+    recording_endpoint_with(false)
+}
+
+/// A host whose destination is `port` on loopback, with `credential` as its credential file.
+fn host_at(port: u16, name: &str, credential: &str) -> Host {
+    let base = tmpdir(name);
+    let h = Host { state: base.join("state"), secrets: base.join("secrets"), cache: base.join("cache"), prefix: "t".into() };
+    for d in [&h.state, &h.secrets, &h.cache] {
+        fs::create_dir_all(d).unwrap();
+    }
+    write_private(
+        &h.state.join("dest.json"),
+        &json!({ "type": "s3", "endpoint": format!("http://127.0.0.1:{port}"), "bucket": "qual", "prefix": "t",
+                 "region": "auto", "credential": { "secret": "d" } })
+        .to_string(),
+    );
+    write_private(&h.secrets.join("d"), credential);
+    write_private(&h.state.join("host.key"), "pw\n");
+    h
+}
+
+/// A temporary credential's session_token goes on every request as `x-amz-security-token`, signed (named in the
+/// Authorization header's SignedHeaders); without one, no request carries the header; a null, empty or
+/// non-visible-ASCII token is refused before any request is sent.
+#[test]
+fn a_session_token_is_signed_into_every_request_and_a_bad_one_is_refused_unsent() {
+    const TOKEN: &str = "jwt/eyJhbGciOi.J9-x_y";
+    let (port, heads) = recording_endpoint();
+    let h = host_at(port, "sts", &json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": TOKEN }).to_string());
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], false, "the stand-in refuses every request");
+    let got = heads.lock().unwrap().clone();
+    assert!(!got.is_empty(), "the binary sent requests");
+    for head in &got {
+        // (the header's name in any case, its value byte for byte: the token's own case is part of it)
+        let value = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("x-amz-security-token")).map(|(_, v)| v.trim().to_string()));
+        assert_eq!(value.as_deref(), Some(TOKEN), "the token on every request, exactly: {head}");
+        let signed = head.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).unwrap_or_else(|| panic!("no authorization: {head}"));
+        assert!(signed.to_ascii_lowercase().contains("x-amz-security-token"), "the token is signed: {signed}");
+    }
+    let (port, heads) = recording_endpoint();
+    let h = host_at(port, "sts-none", r#"{"access_key_id":"k","secret_access_key":"s"}"#);
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], false);
+    let got = heads.lock().unwrap().clone();
+    assert!(!got.is_empty() && got.iter().all(|head| !head.to_ascii_lowercase().contains("x-amz-security-token")), "no token, no header: {got:?}");
+    for (what, bad) in [
+        ("null", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": null })),
+        ("empty", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "" })),
+        ("a newline", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "a\nx-evil: 1" })),
+        ("a space", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": "a b" })),
+        ("a number", json!({ "access_key_id": "k", "secret_access_key": "s", "session_token": 7 })),
+    ] {
+        let (port, heads) = recording_endpoint();
+        let h = host_at(port, "sts-bad", &bad.to_string());
+        let v = run(&h, json!({ "op": "init" }));
+        assert_eq!(code(&v), "config_invalid", "{what}: {v}");
+        thread::sleep(Duration::from_millis(50));
+        assert!(heads.lock().unwrap().is_empty(), "{what}: refused before any request");
+    }
+}
+
+/// An error body that echoes the request (its headers, the session token among them) never puts a destination secret in
+/// the result's message or on stderr: both are redacted (redact.rs), and the echo does reach the message otherwise.
+#[test]
+fn an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr() {
+    const TOKEN: &str = "jwt/ECHOtoken.Zz9+q=";
+    const SECRET: &str = "SECRETsk-echo-77";
+    let (port, heads) = recording_endpoint_with(true);
+    let h = host_at(port, "sts-echo", &json!({ "access_key_id": "k", "secret_access_key": SECRET, "session_token": TOKEN }).to_string());
+    let pid = std::process::id().to_string();
+    let mut c = Command::new(BIN)
+        .args(["--state", h.state.to_str().unwrap(), "--secrets", h.secrets.to_str().unwrap(), "--cache", h.cache.to_str().unwrap(), "--parent-pid", &pid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(json!({ "op": "init" }).to_string().as_bytes()).unwrap();
+    let out = c.wait_with_output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!heads.lock().unwrap().is_empty(), "the stand-in was asked");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["ok"], false, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.to_ascii_lowercase().contains("x-amz-security-token"), "the echoed request reached the message (else this row tests nothing): {msg}");
+    assert!(msg.contains("[redacted]"), "{msg}");
+    assert!(msg.contains("encoded: [redacted] [redacted]"), "both encoded copies reached the message, and were redacted: {msg}");
+    assert!(msg.contains(r#"json: {\"t\":\"[redacted]\"}"#) || msg.contains(r#"json: {"t":"[redacted]"}"#), "the JSON-escaped copy reached the message, and was redacted: {msg}");
+    for (what, text) in [("the result", stdout.as_ref()), ("stderr", stderr.as_ref())] {
+        for secret in [TOKEN, SECRET, "jwt%2FECHOtoken.Zz9%2Bq%3D", "jwt%2fECHOtoken.Zz9%2bq%3d", "jwt%2FECHOtoken.Zz9%2bq%3D", r"jwt\/ECHOtoken", "ECHOtoken.Zz9"] {
+            assert!(!text.contains(secret), "{what} holds a secret ({secret}): {text}");
+        }
+    }
+}
+
 fn walk_find(dir: &Path, name: &str) -> Option<PathBuf> {
     for e in fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
@@ -1527,5 +1655,75 @@ fn parallel_pack_uploads() {
     let expired = run(&h, json!({ "op": "backup", "sources": [src], "host": "h1", "parent": both[0].clone(), "deadline_ms": 1 }));
     assert_eq!(code(&expired), "backup_failed", "{expired}");
     assert_eq!(snapshot_ids(&h), both, "no snapshot from the expired save");
+    let _ = fs::remove_dir_all(&src);
+}
+
+/// A save's progress (ops.rs Progress): one stderr line a second while it runs and one when it stops, each
+/// {"v":1,"progress":{"done_bytes":N}}, N never going down and ending at the result's uploaded_bytes.
+#[cfg(feature = "test-upload-hooks")]
+#[test]
+fn progress_lines() {
+    let Some(bin) = weed() else { return };
+    let w = start_weed(&bin);
+    let h = host(&w, "progress");
+    assert_eq!(run(&h, json!({ "op": "init" }))["ok"], true);
+    let src = tmpdir("progress-src");
+    fs::write(src.join("one"), noise(3, 100 << 20)).unwrap();
+    let pid = std::process::id().to_string();
+    let mut c = Command::new(BIN)
+        .env("SB_TEST_PUT_DELAY_MS", "700")
+        .args(["--state", h.state.to_str().unwrap(), "--secrets", h.secrets.to_str().unwrap(), "--cache", h.cache.to_str().unwrap(), "--parent-pid", &pid])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(json!({ "op": "backup", "sources": [src], "host": "h1", "uploads": 2 }).to_string().as_bytes()).unwrap();
+    // (stderr read as it arrives, each line with the moment it came: the cadence is measured between lines)
+    let mut err = c.stderr.take().unwrap();
+    let reader = thread::spawn(move || {
+        let (mut got, mut buf, mut one) = (Vec::new(), Vec::new(), [0u8; 1]);
+        while err.read(&mut one).map(|n| n == 1).unwrap_or(false) {
+            buf.push(one[0]);
+            if one[0] == b'\n' { got.push((Instant::now(), std::mem::take(&mut buf))); }
+        }
+        (got, buf)
+    });
+    let out = c.wait_with_output().unwrap();
+    let exited = Instant::now();
+    let (lines, unterminated) = reader.join().unwrap();
+    // (every line, the last included, ends in LF: a final line without it never reaches the host as progress)
+    assert!(unterminated.is_empty(), "stderr ends mid-line: {:?}", String::from_utf8_lossy(&unterminated));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let mut progress = Vec::new();
+    for (at, raw) in &lines {
+        let l = String::from_utf8_lossy(raw);
+        if !l.contains("progress") { continue; }
+        // (exactly the text the host matches, key order included and LF-terminated: backup-binary.mjs PROGRESS_LINE)
+        let digits = l.strip_prefix("{\"v\":1,\"progress\":{\"done_bytes\":").and_then(|r| r.strip_suffix("}}\n")).unwrap_or_else(|| panic!("not the line's exact text: {l:?}"));
+        assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0')), "{l:?}");
+        progress.push((*at, digits.parse::<u64>().unwrap()));
+    }
+    let done: Vec<u64> = progress.iter().map(|p| p.1).collect();
+    assert!(done.len() >= 3, "a line a second over a save of several seconds, and the last: {done:?}");
+    assert!(done.windows(2).all(|p| p[0] <= p[1]), "never goes down: {done:?}");
+    assert!(done[0] < *done.last().unwrap(), "it moved: {done:?}");
+    // (and the periodic lines themselves move, before the stop: a count stuck at 0 until the last line is no progress)
+    let periodic = &done[..done.len() - 1];
+    assert!(periodic[0] < *periodic.last().unwrap(), "the periodic lines show the bytes as they're stored: {done:?}");
+    assert_eq!(*done.last().unwrap(), v["uploaded_bytes"].as_u64().unwrap(), "the last is the result's uploaded_bytes");
+    // (the cadence: one a second, never a burst and never slower; the last line, at the stop, comes within a tick of
+    //  the one before it, possibly sooner. Each gap is allowed half a second either way, for the reader's own stalls (a
+    //  late line makes the next gap short by as much), and their mean, which a stall doesn't move, is held to 15%)
+    let gaps: Vec<f64> = progress.windows(2).map(|p| p[1].0.duration_since(p[0].0).as_secs_f64()).collect();
+    let (steady, last) = gaps.split_at(gaps.len() - 1);
+    assert!(steady.iter().all(|g| (0.5..=1.5).contains(g)), "about one a second: {gaps:?}");
+    let mean = steady.iter().sum::<f64>() / steady.len() as f64;
+    assert!((0.85..=1.15).contains(&mean), "one a second on average: {mean} over {gaps:?}");
+    assert!(last[0] <= 1.5, "the last line comes at the stop, within a tick: {gaps:?}");
+    // (the stop line is there, and it is the stop: the process exits right after it, not after more silence)
+    let tail = exited.duration_since(progress.last().unwrap().0).as_secs_f64();
+    assert!(tail <= 1.5, "the process exits within a tick of its last line: {tail} s after it");
     let _ = fs::remove_dir_all(&src);
 }

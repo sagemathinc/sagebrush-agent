@@ -96,6 +96,7 @@ test("the input's closed shape: each field missing, extra or malformed refuses (
     (x) => { x.dest.endpoint = "https://a\tb"; }, (x) => { x.dest.bucket = ""; }, (x) => { x.dest.bucket = "b".repeat(64); }, (x) => { x.dest.prefix = "a\nb"; },
     (x) => { x.dest.region = "r".repeat(65); }, (x) => { x.dest.region = 1; }, (x) => { x.credential.access_key_id = "a\u007f"; },
     (x) => { x.credential.extra = 1; }, (x) => { x.credential.access_key_id = ""; }, (x) => { x.credential.secret_access_key = 5; },
+    (x) => { x.credential.secret_access_key = "s3cr\u00e9t"; }, (x) => { x.credential.secret_access_key = "s3cr t"; }, (x) => { x.credential.access_key_id = "AKID\u2603"; },
     (x) => { x.backup_code = CODE.toLowerCase(); }, (x) => { x.backup_code = CODE.slice(1); }, (x) => { x.backup_code = `${CODE}\n`; }, (x) => { x.backup_code = "ABCDEFGHIJKLMNOPQRSTUVWXY1"; },
   ];
   for (const f of bad) { const x = input(); f(x); refused(() => checkInput(x), "bad_form"); }

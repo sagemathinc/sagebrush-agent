@@ -69,20 +69,21 @@ const readPin = (tool) => JSON.parse(readFileSync(join(ROOT, PIN_FILES[tool]), "
 const today = () => new Date().toISOString().slice(0, 10);
 const node = (args) => execFileSync(process.execPath, args, { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] });
 
-function apply(tool, newest) {
+/** Moves one pin to npm's latest. run: { node(args), npm(args) } (the real ones by default; tests stand in). */
+export function apply(tool, newest, { root = ROOT, run = { node, npm: (args) => execFileSync("npm", args, { cwd: root, stdio: "inherit" }) } } = {}) {
   const work = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "pin-bump-"));
   try {
-    const prop = join(work, "proposal.json"), old = readPin(tool), v = newest[tool].version;
+    const prop = join(work, "proposal.json"), old = JSON.parse(readFileSync(join(root, PIN_FILES[tool]), "utf8")), v = newest[tool].version;
     // (the new pin is made first, every platform fetched and checked; only then is anything in the checkout changed:
     //  a failure leaves the SDK dependency and the pin as they were, never one moved without the other)
-    if (tool === "codex") node(["scripts/codex-pin.mjs", v, prop]);
-    else node(["scripts/tool-pin.mjs", tool, v, prop]);
-    if (tool === "claude") execFileSync("npm", npmInstallArgs(SOURCES.claude.pkg, v), { cwd: ROOT, stdio: "inherit" });
+    if (tool === "codex") run.node(["scripts/codex-pin.mjs", v, prop]);
+    else run.node(["scripts/tool-pin.mjs", tool, v, prop]);
+    if (tool === "claude") run.npm(npmInstallArgs(SOURCES.claude.pkg, v));
     const p = JSON.parse(readFileSync(prop, "utf8"));
     const next = tool === "claude"
       ? { comment: old.comment, claudeCodeVersion: newest.claude.claudeCodeVersion, sdkVersion: v, pinnedAt: today(), platforms: p.platforms }
       : { comment: old.comment, version: v, pinnedAt: today(), platforms: p.platforms };
-    writeFileSync(join(ROOT, PIN_FILES[tool]), JSON.stringify(next, null, 1) + "\n");
+    writeFileSync(join(root, PIN_FILES[tool]), JSON.stringify(next, null, 1) + "\n");
   } finally { rmSync(work, { recursive: true, force: true }); }
 }
 

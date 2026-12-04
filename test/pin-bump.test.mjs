@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { resolveCli } from "../lib/fleet/host/cli-bins.mjs";
 import { pinAgeDays, STALE_DAYS } from "../lib/tool-fetch.mjs";
-import { compare, exitCode, latest, npmInstallArgs, refreshDate, SOURCES, versionOrder } from "../scripts/pin-bump.mjs";
+import { apply, compare, exitCode, latest, npmInstallArgs, refreshDate, SOURCES, versionOrder } from "../scripts/pin-bump.mjs";
 
 const DAY = 86_400_000;
 const at = (d) => Date.parse(`${d}T00:00:00Z`);
@@ -90,4 +90,27 @@ test("review round 1 (d): an error answer from npm is never a release; impossibl
   writeFileSync(join(root, "lib", "opencode-pin.json"), JSON.stringify(pin, null, 1) + "\n");
   refreshDate("opencode", { root, day: "2026-12-04" });
   assert.deepEqual(JSON.parse(readFileSync(join(root, "lib", "opencode-pin.json"), "utf8")), { ...pin, pinnedAt: "2026-12-04" });
+});
+
+test("review round 1 (d): a Claude bump makes the new pin before it moves the SDK dependency; the pin's failure leaves both as they were; done, the pin is the new one", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpDir } = await import("./tmp-dirs.mjs");
+  const root = tmpDir("sb-pin-apply-");
+  mkdirSync(join(root, "lib"));
+  const old = { comment: "c", claudeCodeVersion: "2.1.330", sdkVersion: "0.3.330", pinnedAt: "2026-11-21", platforms: {} };
+  writeFileSync(join(root, "lib", "claude-pin.json"), JSON.stringify(old, null, 1) + "\n");
+  const newest = { claude: { version: "0.3.336", claudeCodeVersion: "2.1.336" } };
+  const calls = [];
+  // (the platform fetch fails: npm never runs, the pin is untouched)
+  assert.throws(() => apply("claude", newest, { root, run: { node: () => { calls.push("pin"); throw new Error("404"); }, npm: () => { calls.push("npm"); } } }), /404/);
+  assert.deepEqual(calls, ["pin"]);
+  assert.deepEqual(JSON.parse(readFileSync(join(root, "lib", "claude-pin.json"), "utf8")), old);
+  // (it works: the pin first, then npm, then the new pin written)
+  calls.length = 0;
+  apply("claude", newest, { root, run: { node: (args) => { calls.push("pin"); writeFileSync(args.at(-1), JSON.stringify({ platforms: { "linux-x64": { url: "u" } } })); }, npm: (args) => { calls.push(`npm ${args.at(-1)}`); } } });
+  assert.deepEqual(calls, ["pin", "npm @anthropic-ai/claude-agent-sdk@0.3.336"]);
+  const now = JSON.parse(readFileSync(join(root, "lib", "claude-pin.json"), "utf8"));
+  assert.equal(now.sdkVersion, "0.3.336");
+  assert.equal(now.claudeCodeVersion, "2.1.336");
 });

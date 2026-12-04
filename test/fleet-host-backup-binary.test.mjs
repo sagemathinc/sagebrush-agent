@@ -346,3 +346,10 @@ test("restore: refused unless the caller allows it (only a user-mode host's star
   assert.equal(parseResult(JSON.stringify({ ok: true, snapshot: "b".repeat(64), skipped_special: 2, digests_sha256: "c".repeat(64) }), 0, null, "", "restore").ok, true);
   assert.equal(parseResult(JSON.stringify({ ok: true, snapshot: "b".repeat(64), skipped_special: 2 }), 0, null, "", "restore").ok, false);
 });
+
+test("restore requests match the binary's own parser: the snapshot a string (an array that stringifies to one is refused), a path absent, null or relative", () => {
+  const ok = { op: "restore", snapshot: "a".repeat(64), dest: "/h/.r/home", digests: "/h/.r/digests.json" };
+  assert.throws(() => checkRequest({ ...ok, snapshot: ["a".repeat(64)] }, { allowRestore: true }), /not a valid restore request/);
+  assert.equal(checkRequest({ ...ok, path: null }, { allowRestore: true }).path, null);
+  assert.equal(checkRequest({ ...ok, path: "home/s" }, { allowRestore: true }).path, "home/s");
+});

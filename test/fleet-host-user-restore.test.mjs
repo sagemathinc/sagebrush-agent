@@ -3,6 +3,7 @@
 // positive proof, and the restored entries moved into the home.
 
 import assert from "node:assert/strict";
+import * as realFs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
@@ -28,14 +29,14 @@ function setup({ snapshot = SNAP, file } = {}) {
   return { s, home, shm };
 }
 
-async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = "pw", whenKey, answers = {}, staleMs, nowFn } = {}) {
+async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = "pw", whenKey, answers = {}, staleMs, nowFn, signal, fsx } = {}) {
   const lines = [], calls = [], ticks = [];
   let held = key;
   const r = await startRestore({
     s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), isTmpfs: () => true,
     binding: typeof binding === "function" ? binding : async () => binding,
     repoKey: () => held, whenKey: whenKey ?? (async () => { held = "pw"; }),
-    say: (x) => lines.push(x), now: nowFn ?? (() => NOW), sleep: async () => {}, staleMs,
+    say: (x) => lines.push(x), now: nowFn ?? (() => NOW), sleep: async () => {}, staleMs, signal, ...(fsx ? { fsx } : {}),
     every: (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; }, clearEvery: () => {},
     run: async (req, { ctx }) => {
       calls.push(req);
@@ -110,7 +111,8 @@ test("restore.json: missing is storage; without the recorded snapshot, or with a
 
 test("the repository must be the binding's: another repo id, or one that doesn't open, fails; an unreachable store is storage", async () => {
   assert.deepEqual((await restore(setup(), { answers: { repo: { ok: true, value: { repo_id: OTHER, snapshots: 1 } } } })).lines.at(-1), { restore_failed: "repo_mismatch" });
-  assert.deepEqual((await restore(setup(), { answers: { repo: { ok: false, code: "open_failed" } } })).lines.at(-1), { restore_failed: "repo_mismatch" });
+  // (a repository that won't open: a store failing mid-open, as the engine reports it; never served)
+  assert.deepEqual((await restore(setup(), { answers: { repo: { ok: false, code: "open_failed" } } })).lines.at(-1), { restore_failed: "storage" });
   assert.deepEqual((await restore(setup(), { answers: { repo: { ok: false, code: "repository_missing" } } })).lines.at(-1), { restore_failed: "repo_mismatch" });
   assert.deepEqual((await restore(setup(), { answers: { repo: { ok: false, code: "destination_unavailable" } } })).lines.at(-1), { restore_failed: "storage" });
 });
@@ -127,7 +129,7 @@ test("bound with no recorded save: empty ONLY on positive proof (opened, the bin
   assert.equal(listing.r.code, 4);
   assert.ok(listing.lines.at(-1).restore_failed, "a failing listing is restore_failed");
   // (4) a repository that doesn't open, or isn't the binding's: never empty
-  assert.deepEqual((await restore(setup({ snapshot: null }), { answers: { repo: { ok: false, code: "open_failed" } } })).lines.at(-1), { restore_failed: "repo_mismatch" });
+  assert.deepEqual((await restore(setup({ snapshot: null }), { answers: { repo: { ok: false, code: "open_failed" } } })).lines.at(-1), { restore_failed: "storage" });
   assert.deepEqual((await restore(setup({ snapshot: null }), { answers: { repo: { ok: true, value: { repo_id: OTHER, snapshots: 0 } } } })).lines.at(-1), { restore_failed: "repo_mismatch" });
 });
 
@@ -151,11 +153,11 @@ test("a restore: the saved home's path restored into a staging dir in the home, 
   assert.equal(r.code, 0);
   const req = calls.find((c) => c.op === "restore");
   assert.equal(req.path, env.home.replace(/^\/+/, ""));
-  assert.equal(req.dest, join(env.home, STAGE_DIR, "home"));
+  assert.ok(req.dest.startsWith(join(env.home, `${STAGE_DIR}-`)) && req.dest.endsWith("/home"), req.dest);
   assert.equal(readFileSync(join(env.home, ".bashrc"), "utf8"), "the student's");
   assert.equal(readFileSync(join(env.home, "work", "a.py"), "utf8"), "print(1)");
   assert.equal(readFileSync(join(env.home, "kept.txt"), "utf8"), "not in the snapshot");
-  assert.ok(!existsSync(join(env.home, STAGE_DIR)), "the staging directory is gone");
+  assert.deepEqual(readdirSync(env.home).filter((n) => n.startsWith(STAGE_DIR)), [], "the staging directory is gone");
   assert.ok(lines.some((l) => l.restoring?.total_bytes === 11), "progress against the snapshot's size");
   assert.deepEqual(lines.at(-1), { restored: { snapshot: SNAP, bytes: 11 } });
   assert.deepEqual(readdirSync(env.shm), [], "the credential and its staging are gone from the tmpfs");
@@ -169,10 +171,110 @@ test("a restore that fails: no_space and others as their words; nothing moved in
   assert.deepEqual(readdirSync(env.home).filter((n) => n !== STAGE_DIR), []);
 });
 
-test("a snapshot holding an entry named like the staging directory: never moved over the staging directory itself", async () => {
+test("a member's entry named like the staging directory is the member's: the snapshot's version installed, the fresh one replaced", async () => {
   const env = setup();
-  const { r } = await restore(env, { answers: { restore: writes({ [`${STAGE_DIR}/x`]: "odd", "notes.txt": "hi" }) } });
+  mkdirSync(join(env.home, STAGE_DIR));
+  writeFileSync(join(env.home, STAGE_DIR, "x"), "the image's");
+  const { r } = await restore(env, { answers: { restore: writes({ [`${STAGE_DIR}/x`]: "the student's", "notes.txt": "hi" }) } });
   assert.equal(r.code, 0);
+  assert.equal(readFileSync(join(env.home, STAGE_DIR, "x"), "utf8"), "the student's");
   assert.equal(readFileSync(join(env.home, "notes.txt"), "utf8"), "hi");
-  assert.ok(!existsSync(join(env.home, STAGE_DIR)), "the staging directory is gone, and nothing was moved onto it");
+  assert.deepEqual(readdirSync(env.home).filter((n) => n.startsWith(`${STAGE_DIR}-`)), [], "the host's own staging is gone");
+});
+// ---- round 1's findings (TESTS and Codex)
+
+test("a failed snapshots listing is restore_failed, the home untouched (never 'restored')", async () => {
+  const env = setup();
+  writeFileSync(join(env.home, "mine.txt"), "x");
+  const { r, lines, calls } = await restore(env, { answers: { snapshots: { ok: false, code: "list_failed" } } });
+  assert.equal(r.code, 4);
+  assert.ok(lines.at(-1).restore_failed, JSON.stringify(lines.at(-1)));
+  assert.ok(!calls.some((c) => c.op === "restore"));
+  assert.deepEqual(readdirSync(env.home), ["mine.txt"]);
+});
+
+test("a stopped start: the engine call gets the signal; once stopped nothing is moved in and nothing is said", async () => {
+  const env = setup();
+  const stop = new AbortController();
+  let seen = null;
+  const { r, lines } = await restore(env, { signal: stop.signal, answers: { restore: (req, ctx, ticks) => { stop.abort(); return writes({ "notes.txt": "hi" })(req, ctx, ticks); } },
+    run: undefined });
+  assert.equal(r.code, 4);
+  assert.equal(r.aborted, true);
+  assert.ok(!lines.some((l) => l.restored !== undefined || l.restore_failed), "no end line from a stopped start");
+  assert.ok(!existsSync(join(env.home, "notes.txt")), "nothing moved in");
+  assert.deepEqual(readdirSync(env.home).filter((n) => n.startsWith(STAGE_DIR)), []);
+  void seen;
+});
+
+test("a move that fails part way puts everything back: the originals intact, nothing of the snapshot in the home", async () => {
+  const env = setup();
+  writeFileSync(join(env.home, "a.txt"), "orig a");
+  writeFileSync(join(env.home, "b.txt"), "orig b");
+  let installs = 0;
+  const fsx = { ...realFs, renameSync: (from, to) => {
+    if (String(from).includes(`/${STAGE_DIR}-`) && String(from).includes("/home/") && !String(to).includes(`/${STAGE_DIR}-`) && ++installs === 2) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    return realFs.renameSync(from, to);
+  } };
+  const { r, lines } = await restore(env, { fsx, answers: { restore: writes({ "a.txt": "new a", "b.txt": "new b" }) } });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { restore_failed: "error" });
+  assert.equal(readFileSync(join(env.home, "a.txt"), "utf8"), "orig a");
+  assert.equal(readFileSync(join(env.home, "b.txt"), "utf8"), "orig b");
+  assert.deepEqual(readdirSync(env.home).filter((n) => n.startsWith(STAGE_DIR)), [], "rolled back: staging gone");
+});
+
+test("names are moved by their own bytes: a name that isn't UTF-8 and a different one that decodes alike both survive", async () => {
+  const env = setup();
+  const lossy = Buffer.concat([Buffer.from("f"), Buffer.from([0xff])]);   // (raw 0xff: not UTF-8)
+  writeFileSync(join(env.home, "f\ufffd"), "the fresh one");               // (U+FFFD, what 0xff decodes to)
+  const writeRaw = (req, _ctx, ticks) => {
+    writeFileSync(Buffer.concat([Buffer.from(`${req.dest}/`), lossy]), "the saved one");
+    for (const t of ticks) t.fn();
+    writeFileSync(req.digests, "[]");
+    return { ok: true, value: { snapshot: req.snapshot, skipped_special: 0, digests_sha256: "d".repeat(64) } };
+  };
+  const { r } = await restore(env, { answers: { restore: writeRaw } });
+  assert.equal(r.code, 0);
+  assert.equal(readFileSync(join(env.home, "f\ufffd"), "utf8"), "the fresh one");
+  assert.equal(readFileSync(Buffer.concat([Buffer.from(`${env.home}/`), lossy]), "utf8"), "the saved one");
+});
+
+test("a staging write that fails leaves no key or credential behind", async () => {
+  const env = setup();
+  const fsx = { ...realFs, writeFileSync: (p, ...a) => { if (String(p).endsWith("/secrets/dest")) throw Object.assign(new Error("EIO"), { code: "EIO" }); return realFs.writeFileSync(p, ...a); } };
+  const { r, lines } = await restore(env, { fsx });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { restore_failed: "error" });
+  assert.deepEqual(readdirSync(env.shm), [], "no staged key or credential");
+});
+
+test("a full home filesystem is no_space; the byte count is what was restored, not what was already there", async () => {
+  const env = setup();
+  const fsx = { ...realFs, mkdtempSync: (p, ...a) => { if (String(p).includes(STAGE_DIR)) throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); return realFs.mkdtempSync(p, ...a); } };
+  assert.deepEqual((await restore(env, { fsx })).lines.at(-1), { restore_failed: "no_space" });
+  const env2 = setup();
+  writeFileSync(join(env2.home, "unrelated"), "12345678");
+  const nosummary = { ok: true, value: { snapshots: [{ ...snap(SNAP, env2.home), summary: null }] } };
+  const { lines } = await restore(env2, { answers: { snapshots: nosummary, restore: writes({ "two": "ab" }) } });
+  assert.deepEqual(lines.at(-1), { restored: { snapshot: SNAP, bytes: 2 } });
+});
+
+test("user mode reads start_restore when the start reaches the restore (after the lock): a setting written late is the one acted on; off, nothing is said", async () => {
+  const { userDeps } = await import("../lib/fleet/host/user-mode.mjs");
+  const { DEV_AUD } = await import("../lib/fleet/host/listener.mjs");
+  const env = setup();
+  const out = [];
+  const d = await userDeps(env.s, { terminated: new Promise(() => {}), out: (l) => out.push(JSON.parse(l)), listen: [], shm: env.shm, home: env.home, isTmpfs: () => true });
+  const hostJson = (o) => { writeFileSync(join(env.s, "host.json"), JSON.stringify(o)); chmodSync(join(env.s, "host.json"), 0o600); };
+  // (off: the start goes on, no restore line)
+  hostJson({ start_restore: false });
+  assert.deepEqual(await d.startRestore({ pin: { aud: DEV_AUD }, signal: new AbortController().signal }), { code: 0 });
+  assert.deepEqual(out, []);
+  // (turned on after the host's dependencies were built: still acted on, here a DEV binding that says the repo ended)
+  hostJson({ start_restore: true, dev_binding: "never", dev_repo_key: true });
+  writeFileSync(join(env.s, "repo.key"), "k\n"); chmodSync(join(env.s, "repo.key"), 0o600);
+  const r = await d.startRestore({ pin: { aud: DEV_AUD }, signal: new AbortController().signal });
+  assert.equal(r.code, 0);
+  assert.deepEqual(out.at(-1), { v: 1, restored: null });
 });

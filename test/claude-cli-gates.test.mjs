@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { accountProblem, CLAUDE_NOT_INSTALLED, claudeBinary, claudeVersionProblem, cliCreateServer, cliQuery, NOT_INSTALLED_TEXT, sdkGuard, turnBinary } from "../lib/claude-cli.mjs";
+import { accountProblem, CLAUDE_NOT_INSTALLED, claudeBinary, claudeVersionProblem, cliCreateServer, cliQuery, lazySdkResolver, NOT_INSTALLED_TEXT, sdkGuard, turnBinary } from "../lib/claude-cli.mjs";
 import { permissionRules } from "../lib/server.mjs";
 import { briefOptions } from "../lib/brief.mjs";
 import { fakeAnthropic, toolResults } from "./fake-anthropic.mjs";
@@ -280,4 +280,26 @@ test("no Claude Agent SDK (the pod flavor): no binary, and a turn fails at once 
   assert.equal(ran, 0);
   // (a binary that is there but isn't the pinned one: not this code; the caller says why)
   assert.throws(() => turnBinary({ resolve: (n) => `/x/${n}`, run: () => ({ status: 0, stdout: "0.0.1 (Claude Code)" }) }), (e) => e.code === undefined && /not the pinned/.test(e.message));
+});
+
+test("the SDK's settings resolver, loaded at first use: absent (the pod flavor), the typed not-installed error; present, the SDK's own; another failure as it is", async () => {
+  const missing = lazySdkResolver(async () => { throw Object.assign(new Error("Cannot find package"), { code: "ERR_MODULE_NOT_FOUND" }); });
+  await assert.rejects(missing.resolveSettings({ cwd: "/" }), (e) => e.code === CLAUDE_NOT_INSTALLED && e.message === NOT_INSTALLED_TEXT);
+  let loads = 0;
+  const sdk = { resolveSettings: async (o) => ({ cwd: o.cwd, permissions: {} }), filterEscalatingDefaultMode: (s) => ({ ...s, filtered: true }) };
+  const ok = lazySdkResolver(async () => { loads++; return sdk; });
+  assert.deepEqual(ok.filterEscalatingDefaultMode(await ok.resolveSettings({ cwd: "/w" })), { cwd: "/w", permissions: {}, filtered: true });
+  await ok.resolveSettings({ cwd: "/w" });
+  assert.equal(loads, 1, "loaded once");
+  const odd = lazySdkResolver(async () => { throw Object.assign(new Error("boom"), { code: "EACCES" }); });
+  await assert.rejects(odd.resolveSettings({}), (e) => e.code === "EACCES");
+});
+
+test("a failed turn names a closed install code when it has one (claude_not_installed and the install's own), else agent_error", async () => {
+  const { Turn } = await import("../lib/turns.mjs");
+  const codes = (code) => new Turn("t").failed("m", code).map((e) => e.code);
+  for (const c of ["claude_not_installed", "claude_platform", "claude_cache", "claude_download", "claude_archive"]) assert.deepEqual(codes(c), [c, c], c);
+  for (const c of [undefined, "EACCES", "claude_whatever", "agent_error x"]) assert.deepEqual(codes(c), ["agent_error", "agent_error"], String(c));
+  const { nativeMode } = await import("../lib/server.mjs");
+  await assert.rejects(nativeMode("/", { resolveSettings: async () => { throw Object.assign(new Error("not installed"), { code: CLAUDE_NOT_INSTALLED }); }, filterEscalatingDefaultMode: (s) => s }), (e) => e.code === CLAUDE_NOT_INSTALLED);
 });

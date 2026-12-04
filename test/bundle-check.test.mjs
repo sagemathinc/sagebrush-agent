@@ -29,6 +29,7 @@ function bundle(edit) {
   return out;
 }
 const check = (...a) => spawnSync("sh", [CHECK, ...a], { encoding: "utf8" });
+const checkIn = (cwd, env, ...a) => spawnSync("sh", [CHECK, ...a], { encoding: "utf8", cwd, env: { ...process.env, ...env } });
 
 test("a bundle that loads, prints its usage and holds the installer passes, in both flavors and with its tag", { skip: process.platform === "win32" }, () => {
   const b = bundle();
@@ -52,4 +53,24 @@ test("the pod flavor: an @anthropic-ai package anywhere in it fails the check; t
     assert.match(r.stderr, /the pod bundle holds .*@anthropic-ai/, at);
     assert.equal(check(b, "full").status, 0, at);
   }
+});
+
+test("review round 3: by a relative path too; a CLI that prints its usage and then crashes; a dependency only an ancestor directory has; an inherited tar exclusion", { skip: process.platform === "win32" }, () => {
+  const b = bundle();
+  const { dirname: dn, basename: bn } = { dirname: (p) => p.slice(0, p.lastIndexOf("/")), basename: (p) => p.slice(p.lastIndexOf("/") + 1) };
+  const rel = checkIn(dn(b), {}, bn(b), "pod");
+  assert.equal(rel.status, 0, rel.stderr);
+  // (usage printed, then a crash: exit 1, not 2)
+  assert.notEqual(check(bundle((p) => writeFileSync(join(p, "bin/sagebrush-agent.mjs"), "console.error('usage: sagebrush-agent host run'); process.exit(1);\n")), "full").status, 0, "usage then crash");
+  // (the bundle lacks dep; the directory it's extracted under has one: refused, never taken from there)
+  const above = tmpDir("sb-bundle-check-above-");
+  mkdirSync(join(above, "node_modules/dep"), { recursive: true });
+  writeFileSync(join(above, "node_modules/dep/package.json"), JSON.stringify({ name: "dep", version: "1.0.0", main: "index.js" }));
+  writeFileSync(join(above, "node_modules/dep/index.js"), "module.exports = 1;\n");
+  const lacking = bundle((p) => rmSync(join(p, "node_modules/dep"), { recursive: true }));
+  const r = checkIn(above, { RUNNER_TEMP: above }, lacking, "full");
+  assert.notEqual(r.status, 0, "a dependency from an ancestor");
+  // (an @anthropic-ai package in a pod bundle, with TAR_OPTIONS set to leave it out of the extraction: still found)
+  const sdk = bundle((p) => { mkdirSync(join(p, "node_modules/@anthropic-ai/sdk"), { recursive: true }); writeFileSync(join(p, "node_modules/@anthropic-ai/sdk/package.json"), "{}"); });
+  assert.equal(checkIn(process.cwd(), { TAR_OPTIONS: "--exclude=@anthropic-ai" }, sdk, "pod").status, 1);
 });

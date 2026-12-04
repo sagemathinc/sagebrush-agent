@@ -12,6 +12,10 @@
 set -eu
 bundle=${1:?usage: scripts/bundle-check.sh BUNDLE.tgz FLAVOR [TAG]} flavor=${2:?usage: scripts/bundle-check.sh BUNDLE.tgz FLAVOR [TAG]} tag=${3:-}
 case $flavor in full|pod) ;; *) echo "bundle-check: FLAVOR is full or pod, not $flavor" >&2; exit 2 ;; esac
+# (the archive by its absolute path: the checks below run from inside the extracted copy; and no ambient tar options,
+#  which could leave a member out of what's checked)
+case $bundle in /*) ;; *) bundle=$(pwd)/$bundle ;; esac
+unset TAR_OPTIONS GZIP XZ_OPT XZ_DEFAULTS
 node=$(command -v node)
 x=$(mktemp -d "${RUNNER_TEMP:-/tmp}/sb-bundle-check.XXXXXX")
 trap 'rm -rf -- "$x"' EXIT
@@ -23,7 +27,12 @@ env -i HOME="$x" PATH=/usr/bin:/bin "$node" --input-type=module -e '
   const tag = process.argv[1];
   if (tag && `v${pkg.version}` !== tag) throw new Error(`version ${pkg.version}, tag ${tag}`);
   const deps = Object.keys(pkg.dependencies ?? {});
-  for (const d of deps) await import(d);
+  // (each from the node_modules of the bundle itself, never one a directory above it happens to have)
+  for (const d of deps) {
+    const at = import.meta.resolve(d);
+    if (!at.startsWith(`file://${process.cwd()}/node_modules/`)) throw new Error(`${d} resolves outside the bundle: ${at}`);
+    await import(d);
+  }
   await import("./lib/fleet/host/user-mode.mjs");
   // (the pod flavor: no Claude Code, said as such: a turn fails with the typed not-installed error)
   if (process.argv[2] === "pod") {
@@ -31,8 +40,10 @@ env -i HOME="$x" PATH=/usr/bin:/bin "$node" --input-type=module -e '
     if (claudeBinary() !== null || claudeVersionProblem(null) !== NOT_INSTALLED_TEXT) throw new Error("the pod flavor finds a Claude Code");
   }
   console.log(`bundle-check: ${deps.length} dependencies and the user-mode host load`);' "$tag" "$flavor"
-usage=$(env -i HOME="$x" PATH=/usr/bin:/bin "$node" bin/sagebrush-agent.mjs host --help 2>&1 || true)
+# (its usage, and exit status 2 as for any usage: a CLI that prints its usage and then crashes fails here)
+st=0; usage=$(env -i HOME="$x" PATH=/usr/bin:/bin "$node" bin/sagebrush-agent.mjs host --help 2>&1) || st=$?
 case $usage in "usage: sagebrush-agent host "*) ;; *) echo "bundle-check: no usage: $usage" >&2; exit 1 ;; esac
+[ "$st" = 2 ] || { echo "bundle-check: host --help exited $st, not 2" >&2; exit 1; }
 test -f scripts/user-install.sh || { echo "bundle-check: no scripts/user-install.sh" >&2; exit 1; }
 if [ "$flavor" = pod ]; then
   sdk=$(find . -path '*/node_modules/@anthropic-ai' -print -quit)

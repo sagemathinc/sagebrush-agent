@@ -315,8 +315,8 @@ test("the staging directory must be this user's own real directory on a tmpfs: a
   const r = await stopSave({ s: env.s, home: env.home, shm: linked, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST,
     isTmpfs: () => true, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
   assert.equal(r.code, 4);
-  assert.deepEqual(lines.slice(-2), [{ warning: "staging_not_private_tmpfs" }, { save_failed: "error" }]);
-  assert.deepEqual(readdirSync(disk), [], "nothing staged on the disk");
+  assert.deepEqual(lines.slice(-2), [{ warning: "handoff_not_private" }, { save_failed: "error" }]);
+  assert.deepEqual(readdirSync(disk), ["save.json"], "nothing staged on the disk, and nothing there read or deleted");
   // (a real directory, but not on a tmpfs)
   const env2 = setup({ stop: STOP, cred: CRED });
   const lines2 = [];
@@ -498,8 +498,8 @@ test("a handoff directory inside the home is refused: the staged key and credent
   const r = await stopSave({ s, home, shm, cache: join(s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
     now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
   assert.equal(r.code, 4);
-  assert.deepEqual(lines.slice(-2), [{ warning: "staging_in_home" }, { save_failed: "error", stop_file: "missing" }]);
-  assert.deepEqual(readdirSync(shm), [], "nothing staged in the home");
+  assert.deepEqual(lines.slice(-2), [{ warning: "handoff_not_private" }, { save_failed: "error", stop_file: "missing" }]);
+  assert.deepEqual(readdirSync(shm), ["save.json"], "nothing staged in the home, and the member's file there kept");
 });
 
 test("a key that is there but can't be read is save_failed, never 'nothing to save': an I/O error opening or reading it, or not a private file", async () => {
@@ -533,4 +533,67 @@ test("a key that is there but can't be read is save_failed, never 'nothing to sa
   assert.equal((await stopSave({ s: none.s, home: none.home, shm: none.shm, pin: { aud: DEV_AUD }, devRepoKey: true, isTmpfs: () => true, now: () => NOW,
     say: (x) => l2.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") })).code, 0);
   assert.deepEqual(l2.at(-1), { saved: null });
+});
+
+test("a handoff directory that isn't this user's private real one is never read from or deleted in: a link into the home, or one others can read", async () => {
+  // (a link to a directory in the home, holding a member's file named save.json)
+  const root = tmpDir("sb-user-save-handoff-");
+  const home = join(root, "home"), s = join(root, "state"), mine = join(home, "notes"), shm = join(root, "shm-link");
+  for (const d of [home, s, mine]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  writeFileSync(join(s, "repo.key"), "k\n"); chmodSync(join(s, "repo.key"), 0o600);
+  writeFileSync(join(mine, "save.json"), "the member's own"); chmodSync(join(mine, "save.json"), 0o600);
+  symlinkSync(mine, shm);
+  const lines = [];
+  const r = await stopSave({ s, home, shm, cache: join(s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+    now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines, [{ warning: "handoff_not_private" }, { save_failed: "error", stop_file: "missing" }]);
+  assert.equal(readFileSync(join(mine, "save.json"), "utf8"), "the member's own");
+  // (a real directory others can read: its save.json is left as it is)
+  const env = setup({ stop: STOP, cred: CRED });
+  chmodSync(env.shm, 0o755);
+  const out = await save(env);
+  assert.equal(out.r.code, 4);
+  assert.deepEqual(out.lines, [{ warning: "handoff_not_private" }, { save_failed: "error" }]);
+  assert.equal(out.calls.length, 0);
+  assert.ok(existsSync(join(env.shm, "save.json")), "not taken");
+  // (unpaired, the same directory is still not touched, and there is nothing to save)
+  const env2 = setup({ stop: STOP, cred: CRED, key: null });
+  chmodSync(env2.shm, 0o755);
+  const out2 = await save(env2, { pin: null });
+  assert.deepEqual(out2.lines.at(-1), { saved: null });
+  assert.ok(existsSync(join(env2.shm, "save.json")));
+});
+
+test("a paired host whose host.json can't be read at the stop is save_failed error, never saved:null; unpaired, nothing changes", async () => {
+  const env = setup({ stop: STOP, cred: CRED });
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, configError: true,
+    host: HOST, isTmpfs: () => true, now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { save_failed: "error" });
+  // (through the host's own wiring: a host.json that is there but not a readable file, with a pin)
+  const env2 = setup({ stop: STOP, cred: CRED });
+  mkdirSync(join(env2.s, "host.json"));
+  const out = [];
+  const d = await userDeps(env2.s, { terminated: new Promise(() => {}), out: (l) => out.push(JSON.parse(l)), listen: [], shm: env2.shm, home: env2.home });
+  const r2 = await d.stopSave({ pin: { aud: DEV_AUD }, host: HOST });
+  assert.equal(r2.code, 4);
+  assert.deepEqual(out.at(-1), { v: 1, save_failed: "error" });
+  // (unpaired, an unreadable config changes nothing: there is no key to save with)
+  const env3 = setup({ stop: STOP, cred: CRED, key: null });
+  mkdirSync(join(env3.s, "host.json"));
+  const out3 = [];
+  const d3 = await userDeps(env3.s, { terminated: new Promise(() => {}), out: (l) => out3.push(JSON.parse(l)), listen: [], shm: env3.shm, home: env3.home });
+  assert.equal((await d3.stopSave({ pin: null })).code, 0);
+  assert.deepEqual(out3.at(-1), { v: 1, saved: null });
+});
+
+test("a start whose restore didn't complete still says saved:null at the stop, even when host.json can't be read then", async () => {
+  const env = setup({ stop: STOP, cred: CRED });
+  const lines = [];
+  const r = await stopSave({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, configError: true, restored: false,
+    host: HOST, isTmpfs: () => true, now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
+  assert.equal(r.code, 0);
+  assert.deepEqual(lines.at(-1), { saved: null });
 });

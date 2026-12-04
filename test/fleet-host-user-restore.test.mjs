@@ -332,3 +332,25 @@ test("a move that fails after merging into a directory it had to make (above a c
   assert.ok(!existsSync(join(home, ".cache")), "the directory the merge made is gone");
   assert.equal(readFileSync(join(home, "z.txt"), "utf8"), "orig z");
 });
+
+test("restore.json is only taken from the agent's own private handoff directory: one others can read, or a link into the home, is never read from or deleted in", async () => {
+  const env = setup();
+  chmodSync(env.shm, 0o755);
+  const { r, lines, calls } = await restore(env);
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.slice(-2), [{ warning: "handoff_not_private" }, { restore_failed: "error" }]);
+  assert.equal(calls.length, 0);
+  assert.ok(existsSync(join(env.shm, "restore.json")), "not taken");
+  // (a link to a directory in the home, holding a member's file of that name)
+  const env2 = setup();
+  const mine = join(env2.home, "notes");
+  mkdirSync(mine, { mode: 0o700 });
+  writeFileSync(join(mine, "restore.json"), "the member's own"); chmodSync(join(mine, "restore.json"), 0o600);
+  realFs.rmSync(join(env2.shm, "restore.json"));
+  realFs.rmdirSync(env2.shm);
+  realFs.symlinkSync(mine, env2.shm);
+  const out = await restore(env2);
+  assert.equal(out.r.code, 4);
+  assert.deepEqual(out.lines.at(-1), { restore_failed: "error" });
+  assert.equal(readFileSync(join(mine, "restore.json"), "utf8"), "the member's own");
+});

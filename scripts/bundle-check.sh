@@ -23,6 +23,7 @@ tar -xzf "$bundle" -C "$x"
 cd "$x/package"
 env -i HOME="$x" PATH=/usr/bin:/bin "$node" --input-type=module -e '
   import { readFileSync } from "node:fs";
+  import { pathToFileURL } from "node:url";
   const pkg = JSON.parse(readFileSync("package.json", "utf8"));
   const tag = process.argv[1];
   if (tag && `v${pkg.version}` !== tag) throw new Error(`version ${pkg.version}, tag ${tag}`);
@@ -30,7 +31,7 @@ env -i HOME="$x" PATH=/usr/bin:/bin "$node" --input-type=module -e '
   // (each from the node_modules of the bundle itself, never one a directory above it happens to have)
   for (const d of deps) {
     const at = import.meta.resolve(d);
-    if (!at.startsWith(`file://${process.cwd()}/node_modules/`)) throw new Error(`${d} resolves outside the bundle: ${at}`);
+    if (!at.startsWith(pathToFileURL(`${process.cwd()}/node_modules/`).href)) throw new Error(`${d} resolves outside the bundle: ${at}`);
     await import(d);
   }
   await import("./lib/fleet/host/user-mode.mjs");

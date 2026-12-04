@@ -423,3 +423,41 @@ test("the sweep finishes before the save reads anything: a late sweep holds the 
   assert.equal((await save).code, 0);
   assert.deepEqual(seen.slice(-2), ["swept", { v: 1, saved: null }]);
 });
+
+// ---- the final round's findings
+
+test("a home that is a link: the save and its exclusions use the canonical paths, so host state inside it is still left out", async () => {
+  const root = tmpDir("sb-user-save-link-");
+  const real = join(root, "real-home"), s = join(real, ".local", "state", "sagebrush"), shm = join(root, "shm"), link = join(root, "home");
+  for (const d of [real, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  symlinkSync(real, link);
+  writeFileSync(join(s, "repo.key"), "k\n"); chmodSync(join(s, "repo.key"), 0o600);
+  writeFileSync(join(shm, "save.json"), JSON.stringify(CRED)); chmodSync(join(shm, "save.json"), 0o600);
+  const reqs = [];
+  // (the host is given the link as its home, and its state directory through the link too)
+  const r = await stopSave({ s: join(link, ".local", "state", "sagebrush"), home: link, shm, cache: join(link, ".local", "state", "sagebrush", "backup-cache"),
+    pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true, now: () => NOW, say: () => {}, every: () => 0, clearEvery: () => {},
+    run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } });
+  assert.equal(r.code, 0);
+  const b = reqs.find((x) => x.op === "backup");
+  assert.deepEqual(b.sources, [real], "the canonical home is saved");
+  assert.ok(b.excludes?.includes(s), `the canonical state directory is excluded: ${JSON.stringify(b.excludes)}`);
+});
+
+test("the sweep can't prove the uid empty while a process it can't read is there; one that goes away is fine", async () => {
+  const sleep = async () => {};
+  let t = 0;
+  const stuck = await sweepUid({ uid: 1000, self: 30, sleep, now: () => (t += 1000), ms: 5000, kill: () => {},
+    list: () => [{ pid: 30, ppid: 1, uids: [1000, 1000, 1000, 1000] }, { pid: 88, ppid: null, uids: null, unknown: true }] });
+  assert.equal(stuck.proven, false, "an unreadable process isn't assumed to be someone else's");
+  let procs = [{ pid: 30, ppid: 1, uids: [1000, 1000, 1000, 1000] }, { pid: 88, ppid: null, uids: null, unknown: true }];
+  const gone = await sweepUid({ uid: 1000, self: 30, sleep, list: () => procs, kill: (pid) => { procs = procs.filter((p) => p.pid !== pid); } });
+  assert.equal(gone.proven, true);
+});
+
+test("procList: a status that can't be read (not a process that ended) is an unknown entry, never skipped", () => {
+  const root = tmpDir("sb-user-save-proc2-");
+  mkdirSync(join(root, "9"));
+  mkdirSync(join(root, "9", "status")); // (reading it fails with EISDIR, as EACCES would)
+  assert.deepEqual(procList({ root }), [{ pid: 9, ppid: null, uids: null, unknown: true, zombie: false }]);
+});

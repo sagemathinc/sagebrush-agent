@@ -207,8 +207,9 @@ in_txn=1
 for k in 1 2 3; do
   eval "dest=\$prefix/\$part_dest_$k src=\$part_src_$k name=\$part_dest_$k"
   if [ -e "$dest" ] || [ -L "$dest" ]; then
-    mv -T -- "$dest" "$stage/old-$k" 2>/dev/null || { rollback; die io "can't move the previous $name aside; the previous install is back"; }
+    # (recorded before the move: an interrupt between the two still finds it, and the rollback moves back only what is there)
     eval "part_old_$k=\$stage/old-$k"
+    mv -T -- "$dest" "$stage/old-$k" 2>/dev/null || { rollback; die io "can't move the previous $name aside; the previous install is back"; }
   fi
   if [ "${SB_USER_INSTALL_TEST_FAIL_PLACE:-}" = "$name" ] || ! mv -T -- "$src" "$dest" 2>/dev/null; then
     rollback; die io "can't move $name into place; the previous install is back"

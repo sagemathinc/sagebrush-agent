@@ -1,0 +1,52 @@
+// Pins can't go stale (the coordinator's condition on install on first use): each pin's date, the host saying a pin
+// is stale where it runs (cli_bin's stale), and the weekly bump's check against npm's latest (scripts/pin-bump.mjs).
+// A stand-in for fetch; no network.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { resolveCli } from "../lib/fleet/host/cli-bins.mjs";
+import { pinAgeDays, STALE_DAYS } from "../lib/tool-fetch.mjs";
+import { compare, latest, SOURCES } from "../scripts/pin-bump.mjs";
+
+const DAY = 86_400_000;
+const at = (d) => Date.parse(`${d}T00:00:00Z`);
+
+test("every pin carries the day it was pinned", () => {
+  for (const f of ["claude", "codex", "opencode"]) {
+    const pin = JSON.parse(readFileSync(new URL(`../lib/${f}-pin.json`, import.meta.url), "utf8"));
+    assert.match(pin.pinnedAt, /^\d{4}-\d{2}-\d{2}$/, f);
+    assert.ok(pinAgeDays(pin) >= 0, f);
+  }
+});
+
+test("pinAgeDays: whole days since pinnedAt; none, or not a date: null", () => {
+  assert.equal(pinAgeDays({ pinnedAt: "2026-11-01" }, at("2026-12-01") + 5 * 3600_000), 30);
+  assert.equal(pinAgeDays({}, Date.now()), null);
+  assert.equal(pinAgeDays({ pinnedAt: "yesterday" }, Date.now()), null);
+  assert.equal(STALE_DAYS, 30);
+});
+
+test("the host says a pin past 30 days is stale where it runs, with its date; a fresh one only its date", async () => {
+  const pinned = { codex: async () => ({ bin: "/c/codex", version: "0.171.0" }) };
+  const old = await resolveCli({ cli: "codex" }, { pinned, pins: { codex: { pinnedAt: "2026-11-01" } }, now: at("2026-12-02") });
+  assert.deepEqual(old, { bin: "/c/codex", version: "0.171.0", source: "pinned", pinned_at: "2026-11-01", stale: true });
+  const fresh = await resolveCli({ cli: "codex" }, { pinned, pins: { codex: { pinnedAt: "2026-11-01" } }, now: at("2026-11-20") });
+  assert.deepEqual(fresh, { bin: "/c/codex", version: "0.171.0", source: "pinned", pinned_at: "2026-11-01" });
+});
+
+test("the weekly check: npm's latest of each tool's package, and which pins are behind or stale", async () => {
+  const seen = [];
+  const fetchFn = async (url) => { seen.push(url); return new Response(JSON.stringify(url.includes("claude-agent-sdk") ? { version: "0.3.336", claudeCodeVersion: "2.1.336" } : url.includes("codex") ? { version: "0.174.0" } : { version: "1.19.6" })); };
+  const newest = await latest({ fetchFn });
+  assert.deepEqual(seen.sort(), Object.values(SOURCES).map((s) => `https://registry.npmjs.org/${s.pkg}/latest`).sort());
+  assert.deepEqual(newest, { claude: { version: "0.3.336", claudeCodeVersion: "2.1.336" }, codex: { version: "0.174.0" }, opencode: { version: "1.19.6" } });
+  const pins = { claude: { sdkVersion: "0.3.330", pinnedAt: "2026-11-21" }, codex: { version: "0.174.0", pinnedAt: "2026-10-01" }, opencode: { version: "1.19.6", pinnedAt: "2026-12-04" } };
+  assert.deepEqual(compare(pins, newest, at("2026-12-04")), [
+    { tool: "claude", pinned: "0.3.330", latest: "0.3.336", age: 13, behind: true, stale: false },
+    { tool: "codex", pinned: "0.174.0", latest: "0.174.0", age: 64, behind: false, stale: true },
+    { tool: "opencode", pinned: "1.19.6", latest: "1.19.6", age: 0, behind: false, stale: false },
+  ]);
+  await assert.rejects(latest({ fetchFn: async () => new Response(JSON.stringify({ version: "latest" })) }), /isn't a release version/);
+  // (a pin with no date can't be shown fresh: stale)
+  assert.equal(compare({ ...pins, opencode: { version: "1.19.6" } }, newest, at("2026-12-04"))[2].stale, true);
+});

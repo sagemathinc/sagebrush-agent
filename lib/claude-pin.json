@@ -2,6 +2,7 @@
  "comment": "The Claude Code sagebrush-agent runs: claudeCodeVersion is what `claude --version` must say; per platform, npm's platform tarball of the Claude Agent SDK that ships it (@anthropic-ai/claude-agent-sdk-<platform>@sdkVersion), its size, sha256, integrity and every file, installed on first use where the SDK isn't (lib/tool-fetch.mjs). From scripts/tool-pin.mjs claude, by a reviewed edit only.",
  "claudeCodeVersion": "2.1.330",
  "sdkVersion": "0.3.330",
+ "pinnedAt": "2026-11-21",
  "platforms": {
   "linux-x64": {
    "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-0.3.330.tgz",

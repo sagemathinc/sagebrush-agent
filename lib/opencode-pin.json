@@ -1,6 +1,7 @@
 {
  "comment": "The OpenCode sagebrush-agent runs on a host (lib/fleet/host/user-clis.mjs): per platform, npm's platform package opencode-<platform>@version (windows for win32), its size, sha256, integrity and every file, installed on first use (lib/tool-fetch.mjs). From scripts/tool-pin.mjs, by a reviewed edit only.",
  "version": "1.19.6",
+ "pinnedAt": "2026-12-04",
  "platforms": {
   "linux-x64": {
    "url": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz",

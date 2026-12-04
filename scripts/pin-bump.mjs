@@ -1,0 +1,81 @@
+#!/usr/bin/env node
+// The weekly pin bump (the coordinator's condition on install on first use, Dec 4 2026: pins can't go stale). For each
+// agent CLI the agent installs on first use (Claude Code, Codex, OpenCode), npm's latest release against the pin.
+//
+//   node scripts/pin-bump.mjs check   lists each pin, its age and npm's latest; exit 1 when any is behind or stale
+//   node scripts/pin-bump.mjs apply   moves every pin that's behind to npm's latest, in this checkout:
+//     - claude: the Claude Agent SDK dependency (package.json and npm-shrinkwrap.json, via npm --ignore-scripts), then
+//       lib/claude-pin.json from scripts/tool-pin.mjs, with the Claude Code version that SDK release ships;
+//     - codex: lib/codex-pin.json from scripts/codex-pin.mjs; opencode: lib/opencode-pin.json from scripts/tool-pin.mjs;
+//     each with pinnedAt today.
+// The job that runs apply runs the agent's tests on the result and opens a PR only when they pass; the PR is the
+// reviewed edit (a Codex bump also passes its protocol contract, test/codex-contract rows, or it doesn't merge).
+
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { pinAgeDays, STALE_DAYS } from "../lib/tool-fetch.mjs";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const PIN_FILES = { claude: "lib/claude-pin.json", codex: "lib/codex-pin.json", opencode: "lib/opencode-pin.json" };
+/** Each tool: its npm package whose latest is the release to pin, and the pin's version key. */
+export const SOURCES = Object.freeze({
+  claude: { pkg: "@anthropic-ai/claude-agent-sdk", key: "sdkVersion" },
+  codex: { pkg: "@openai/codex", key: "version" },
+  opencode: { pkg: "opencode-ai", key: "version" },
+});
+
+/** npm's latest release of each tool: { claude: { version, claudeCodeVersion }, codex: { version }, opencode: { version } }. */
+export async function latest({ fetchFn = fetch } = {}) {
+  const out = {};
+  for (const [tool, s] of Object.entries(SOURCES)) {
+    const m = await (await fetchFn(`https://registry.npmjs.org/${s.pkg}/latest`)).json();
+    if (typeof m?.version !== "string" || !/^\d+\.\d+\.\d+$/.test(m.version)) throw new Error(`${tool}: npm's latest isn't a release version`);
+    out[tool] = { version: m.version, ...(tool === "claude" ? { claudeCodeVersion: m.claudeCodeVersion } : {}) };
+  }
+  return out;
+}
+
+/** Each pin's state against npm's latest: [{ tool, pinned, latest, age, behind, stale }]. */
+export function compare(pins, newest, now = Date.now()) {
+  return Object.entries(SOURCES).map(([tool, s]) => {
+    const pinned = pins[tool]?.[s.key] ?? null, age = pinAgeDays(pins[tool], now);
+    return { tool, pinned, latest: newest[tool].version, age, behind: pinned !== newest[tool].version, stale: age === null || age > STALE_DAYS };
+  });
+}
+
+const readPin = (tool) => JSON.parse(readFileSync(join(ROOT, PIN_FILES[tool]), "utf8"));
+const today = () => new Date().toISOString().slice(0, 10);
+const node = (args) => execFileSync(process.execPath, args, { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] });
+
+function apply(tool, newest) {
+  const work = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "pin-bump-"));
+  try {
+    const prop = join(work, "proposal.json"), old = readPin(tool), v = newest[tool].version;
+    if (tool === "codex") node(["scripts/codex-pin.mjs", v, prop]);
+    else {
+      if (tool === "claude") {
+        execFileSync("npm", ["install", "--save-exact", "--ignore-scripts", "--no-audit", "--no-fund", `${SOURCES.claude.pkg}@${v}`], { cwd: ROOT, stdio: "inherit" });
+      }
+      node(["scripts/tool-pin.mjs", tool, v, prop]);
+    }
+    const p = JSON.parse(readFileSync(prop, "utf8"));
+    const next = tool === "claude"
+      ? { comment: old.comment, claudeCodeVersion: newest.claude.claudeCodeVersion, sdkVersion: v, pinnedAt: today(), platforms: p.platforms }
+      : { comment: old.comment, version: v, pinnedAt: today(), platforms: p.platforms };
+    writeFileSync(join(ROOT, PIN_FILES[tool]), JSON.stringify(next, null, 1) + "\n");
+  } finally { rmSync(work, { recursive: true, force: true }); }
+}
+
+async function main([cmd]) {
+  if (cmd !== "check" && cmd !== "apply") { console.error("usage: node scripts/pin-bump.mjs check|apply"); process.exit(2); }
+  const newest = await latest();
+  const rows = compare(Object.fromEntries(Object.keys(SOURCES).map((t) => [t, readPin(t)])), newest);
+  for (const r of rows) console.log(`${r.tool}: pinned ${r.pinned} (${r.age ?? "?"} days), npm ${r.latest}${r.behind ? "  BEHIND" : ""}${r.stale ? "  STALE" : ""}`);
+  if (cmd === "check") process.exit(rows.some((r) => r.behind || r.stale) ? 1 : 0);
+  for (const r of rows) if (r.behind) { console.log(`${r.tool}: ${r.pinned} -> ${r.latest}`); apply(r.tool, newest); }
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await main(process.argv.slice(2));

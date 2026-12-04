@@ -64,9 +64,9 @@ test("OpenCode on first use: fetched once from its pinned URL into its own cache
 test("resolveCli: the pinned one by default (each CLI by its own installer); PATH only with bin: \"path\", its own --version named", async () => {
   const seen = [];
   const pinned = { claude: async () => ({ bin: "/c/claude", version: "2.1.330" }), codex: async (o) => { seen.push(o); return { bin: "/c/codex", version: "0.171.0" }; }, opencode: async () => ({ bin: "/c/opencode", version: "1.19.6" }) };
-  assert.deepEqual(await resolveCli({ cli: "claude" }, { pinned }), { bin: "/c/claude", version: "2.1.330", source: "pinned" });
+  assert.deepEqual(await resolveCli({ cli: "claude" }, { pinned, pins: {} }), { bin: "/c/claude", version: "2.1.330", source: "pinned" });
   const onProgress = () => {};
-  assert.deepEqual(await resolveCli({ cli: "codex" }, { pinned, onProgress }), { bin: "/c/codex", version: "0.171.0", source: "pinned" });
+  assert.deepEqual(await resolveCli({ cli: "codex" }, { pinned, pins: {}, onProgress }), { bin: "/c/codex", version: "0.171.0", source: "pinned" });
   assert.equal(seen[0].onProgress, onProgress, "progress passed through");
   assert.deepEqual(await resolveCli({ cli: "opencode", bin: "path" }, { pinned, version: () => "opencode 1.0.0" }), { bin: "opencode", version: "opencode 1.0.0", source: "path" });
   // (what a PATH binary says: its first line, cut; nothing when it doesn't run)

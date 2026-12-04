@@ -9,11 +9,13 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import net from "node:net";
 import { test } from "./host-linux-only.mjs";
-import { b64, newId, keyFromSeed, seal, applyChainEntry as apply, hostFingerprint, verifyHostCert, canonText, enc } from "../lib/fleet/index.mjs";
+import { b64, newId, keyFromSeed, seal, sealAdd, applyChainEntry as apply, hostFingerprint, verifyHostCert, canonText, enc } from "../lib/fleet/index.mjs";
 import { lockDir } from "../lib/fleet/host/store.mjs";
 import { openChannelStore, prologueBytes } from "../lib/fleet/channel/accept.mjs";
 import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { openBrowserSession } from "../lib/fleet/core/verify.mjs";
+import { SYNC_MS } from "../lib/fleet/host/chain-sync.mjs";
+import { GRANT_REREAD_MS } from "../lib/fleet/host/user-mode.mjs";
 import { BOUNDS, BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
@@ -285,6 +287,68 @@ test("SEC P1 (pre-auth, round 1 C1): a handshake that sends a valid message 1 bu
   assert.equal(c.status, 101, "its place freed");
   c.ws.terminate();
   assert.ok(s.events.some((e) => e.why === "verify_timeout"));
+});
+
+/** A setup whose chain the re-read advances: `cur.c` is the host's chain, and admit() moves it to `cur.next` once set. */
+async function aheadSetup(t, { bounds, admitHold = null, recheckHold = null, live = () => {} } = {}) {
+  const cur = { c: null, next: null };
+  const s = await setup(t, { bounds, live: (r, sc) => live(cur, r, sc), extra: (chain) => {
+    cur.c = chain;
+    return {
+      chain: () => cur.c,
+      recheckRecord: async (x) => { if (recheckHold) await recheckHold; return openBrowserSession(x.recordBytes, x.suite, { aud: AUD, fleet: cur.c.fleet ?? undefined, chain: cur.c, now: Date.now() }); },
+      freshness: { admit: async () => { if (admitHold) await admitHold; if (cur.next) cur.c = cur.next; return true; }, fresh: () => true, refresh: async () => true },
+    };
+  } });
+  // (a second native device, added at seq 1: the host's local chain doesn't have it until the re-read)
+  const D = key(), dId = newId();
+  const add = sealAdd(s.sN, { fleet: s.fleet, aud: AUD, seq: s.chain.seq + 1, prev: s.chain.head, op: "add", at_ms: Date.now(), auth_time_ms: Date.now(),
+    device: { id: dId, alg: "ed25519", key: b64(D.raw), name: "pod", tier: "native" } }, s.N, D);
+  cur.next = (await apply(s.chain, add, { aud: AUD, fleet: s.fleet })).state;
+  const sD = { kind: "device", id: dId, alg: "ed25519", key: D.key };
+  const aheadSession = () => { const x = s.session({ chain_seq: cur.next.seq }); return { ...x, record: seal("sb.browser-session.v1", sD, x.body, D) }; };
+  return { s, cur, aheadSession };
+}
+
+test("Codex final (2): a record signed at a chain seq past the local head is checked after the re-read, as on main, and admitted when the re-read brings that seq", async (t) => {
+  const { s, aheadSession } = await aheadSetup(t);
+  const r = await browserOpen(s, aheadSession());
+  assert.ok(r.ws, `admitted, not refused before the re-read: ${JSON.stringify(r)}`);
+  r.ws.close();
+});
+
+test("Codex final (2): such a record stays evictable until the re-read is done: with the bound full, a new open evicts it rather than being refused", async (t) => {
+  let release;
+  const admitHold = new Promise((r) => (release = r));
+  const { s, aheadSession } = await aheadSetup(t, { bounds: { pending: 1, handshakeMs: 2000 }, admitHold });
+  t.after(() => release());
+  const a = await sendMessage1(s, aheadSession());
+  await new Promise((r) => setTimeout(r, 150)); // (past the local checks, waiting on the re-read)
+  const c = await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN });
+  assert.equal(c.status, 101, "the new open takes the place");
+  assert.deepEqual(await a.closed, { closed: 1008 }, "the unverified one is evicted");
+  c.ws.terminate();
+});
+
+test("Codex final (2): once its re-read has brought the seq, it is being verified like any other and is never evicted: with the bound full, a new open is refused", async (t) => {
+  let release;
+  const recheckHold = new Promise((r) => (release = r));
+  t.after(() => release());
+  // (the chain replaced while the record is accepted, so the listener rechecks it against the new one: held there)
+  let swapped = false;
+  const live = (cur) => { if (!swapped) { swapped = true; cur.c = { ...cur.c }; } };
+  const { s, aheadSession } = await aheadSetup(t, { bounds: { pending: 1, handshakeMs: 2000 }, recheckHold, live });
+  const a = await sendMessage1(s, aheadSession());
+  await new Promise((r) => setTimeout(r, 150)); // (past the re-read, held in the recheck)
+  assert.equal((await open(s.port, `${BROWSER_PATH}?${query(s, s.session())}`, { origin: ORIGIN })).status, 404, "refused, not evicting it");
+  release();
+  const m2 = await a.closed;
+  assert.ok(m2 instanceof Uint8Array, `it gets message 2: ${JSON.stringify(m2)}`);
+  a.ws.terminate();
+});
+
+test("Codex final (3): verifyMs covers the re-read's own bounds (a chain page and the grant re-read), so a slow re-read that succeeds still admits", () => {
+  assert.ok(BOUNDS.verifyMs > SYNC_MS + GRANT_REREAD_MS, `${BOUNDS.verifyMs} vs ${SYNC_MS} + ${GRANT_REREAD_MS}`);
 });
 
 test("SEC P1 (pre-auth, round 1 C1): a flood of junk message 1 (with a 2 s freshness re-read for honest ones) never starves an honest handshake: a retry completes in under 15 s", async (t) => {

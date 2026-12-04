@@ -68,7 +68,7 @@
     "lib/turn-bounds.mjs",
     "lib/runner-pin.json",
     "lib/tzdata/",
-    "README.md",
+    "README.md","scripts/user-install.sh",
     "CHANGELOG.md",
     "npm-shrinkwrap.json"
   ],

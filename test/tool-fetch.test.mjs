@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { cachedClaude, CLAUDE_PINNED, claudeBinary, claudeCacheDir, ensureClaude } from "../lib/claude-cli.mjs";
 import { FETCH } from "../lib/codex-fetch.mjs";
-import { ensurePinned, toolCacheRoot, ToolFetchError } from "../lib/tool-fetch.mjs";
+import { ensurePinned, ownPrivateGroup, privateCache, toolCacheRoot, ToolFetchError } from "../lib/tool-fetch.mjs";
 import { PLATFORMS } from "../scripts/claude-pin.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
@@ -149,8 +149,13 @@ test("review (final round at 28982cd): a fresh account with no cache folder inst
   const bin = await ensureClaude({ env: fresh, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null, musl: false });
   assert.deepEqual(readFileSync(bin), CLAUDE);
   const env = scratchEnv();
+  // (group-writable: refused unless the group is the account's own private group; world-writable: refused)
   chmodSync(env.XDG_CACHE_HOME, 0o775);
-  await assert.rejects(ensureClaude({ env, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null, musl: false }), (e) => e.code === "claude_cache" && /others can change/.test(e.message));
+  const root = toolCacheRoot("claude", env);
+  assert.throws(() => privateCache(root, { what: "Claude Code", prefix: "claude", privateGroup: () => false }), (e) => e.code === "claude_cache" && /others can change/.test(e.message));
+  privateCache(root, { what: "Claude Code", prefix: "claude", privateGroup: () => true });
+  chmodSync(env.XDG_CACHE_HOME, 0o777);
+  assert.throws(() => privateCache(root, { what: "Claude Code", prefix: "claude", privateGroup: () => true }), (e) => e.code === "claude_cache");
   // (sticky, as /tmp: others can't rename what's ours in it, so it's fine)
   chmodSync(env.XDG_CACHE_HOME, 0o1777);
   assert.ok(await ensureClaude({ env, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null, musl: false }));
@@ -192,4 +197,22 @@ test("review (final round at 28982cd): Linux without glibc gets claude_platform,
   linkSync(pinFile, link);
   assert.throws(() => checkOut(link, pinFile), /can't be written over lib\/claude-pin.json/);
   assert.equal(checkOut(join(dir, "other.json"), pinFile), join(dir, "other.json"));
+});
+
+test("tests review on #340: a fresh account with a login umask of 0002 installs (the base is made 0700); its own private group, read from passwd and group files, is told from a shared one", { skip: !linux }, async () => {
+  const old = process.umask(0o002);
+  try {
+    const fresh = { XDG_CACHE_HOME: join(tmpDir("sb-tool-umask-"), "no", "cache") };
+    const bin = await ensureClaude({ env: fresh, pin: PIN, platform: "linux-x64", fetchFn: server({ [URL0]: ARCHIVE }), binary: () => null, musl: false });
+    assert.deepEqual(readFileSync(bin), CLAUDE);
+    const { statSync } = await import("node:fs");
+    assert.equal(statSync(fresh.XDG_CACHE_HOME).mode & 0o777, 0o700, "the base it made is 0700, whatever the umask");
+  } finally { process.umask(old); }
+  const gid = process.getgid(), uid = process.getuid();
+  const files = (passwd, group) => (f) => (f === "/etc/passwd" ? passwd : group);
+  assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: files(`me:x:${uid}:${gid}::/h:/bin/sh\n`, `me:x:${gid}:\n`) }), true);
+  assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: files(`me:x:${uid}:${gid}::/h:/bin/sh\nyou:x:${uid + 1}:${gid}::/h2:/bin/sh\n`, `me:x:${gid}:\n`) }), false, "another account's primary group too");
+  assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: files(`me:x:${uid}:${gid}::/h:/bin/sh\n`, `staff:x:${gid}:you\n`) }), false, "another member listed");
+  assert.equal(ownPrivateGroup(gid + 1, { uid, user: "me", read: files("", "") }), false, "not this account's group");
+  assert.equal(ownPrivateGroup(gid, { uid, user: "me", read: () => { throw new Error("EACCES"); } }), false, "unreadable: no");
 });

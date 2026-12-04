@@ -15,6 +15,8 @@ import { userBackupBinary } from "../lib/fleet/host/backup-binary.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
 const NOW = 1_800_000_000_000;
+// (a repository key: 32 bytes; a DEV repo.key holds it as its rustic password, base64url)
+const KEY_TEXT = Buffer.alloc(32, 5).toString("base64url");
 const ID = "a".repeat(64), TREE = "b".repeat(64);
 const snap = (id = ID) => ({ id, time: "t", tree: TREE, host: "sagebrush-host", paths: ["/h"], tags: [], summary: { files_new: 1, files_changed: 0, files_unmodified: 0, total_files_processed: 1, total_bytes_processed: 1234, data_added_packed: 99 } });
 const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/x/m/y/z", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
@@ -27,7 +29,7 @@ function setup(o = {}) {
   const put = (p, t, mode = 0o600) => { writeFileSync(p, t); chmodSync(p, mode); };
   if (o.stop !== undefined) put(join(s, "stop.json"), typeof o.stop === "string" ? o.stop : JSON.stringify(o.stop));
   if (o.cred !== undefined) put(join(shm, "save.json"), typeof o.cred === "string" ? o.cred : JSON.stringify(o.cred), o.mode ?? 0o600);
-  if (o.key !== null) { writeFileSync(join(s, "repo.key"), `${o.key ?? "the-repo-password"}\n`); chmodSync(join(s, "repo.key"), 0o600); }
+  if (o.key !== null) { writeFileSync(join(s, "repo.key"), `${o.key ?? KEY_TEXT}\n`); chmodSync(join(s, "repo.key"), 0o600); }
   return { s, home, shm };
 }
 
@@ -72,7 +74,7 @@ test("a stop with its file, a credential and a key: one backup of the home, said
   assert.ok(ms > req.deadline_ms && ms < 600_000);
   assert.deepEqual(files.dest, { type: "s3", endpoint: CRED.endpoint, bucket: CRED.bucket, prefix: CRED.prefix, region: "auto", credential: { secret: "dest" } });
   assert.deepEqual(files.secret, { access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st" });
-  assert.equal(files.key, "the-repo-password\n");
+  assert.equal(files.key, `${KEY_TEXT}\n`);
   // (progress every 5 s, from the engine's count)
   assert.equal(ticks[0].ms, SAVE_PROGRESS_MS);
   assert.deepEqual(lines.filter((l) => l.saving), [{ saving: { done_bytes: 20, total_bytes: null } }]);
@@ -208,7 +210,7 @@ process.stdout.write(JSON.stringify({ ok: true, snapshot: ${JSON.stringify(snap(
   assert.ok(seen.argv[1].startsWith(`${env.shm}/save-`) && seen.argv[3].startsWith(`${env.shm}/save-`), "the engine's state and secrets are on the tmpfs");
   assert.deepEqual(seen.env, [], "nothing of the credential in the engine's environment");
   assert.equal(seen.secret.session_token, "TOKEN-st");
-  assert.equal(seen.key, "the-repo-password\n");
+  assert.equal(seen.key, `${KEY_TEXT}\n`);
   assert.deepEqual(readdirSync(env.shm), [], "the engine's tmpfs directory is gone after");
 });
 
@@ -358,7 +360,7 @@ test("the state directory inside the home is excluded by its literal path; one t
   const home = join(root, "home"), s = join(home, ".local", "state", "sagebrush"), shm = join(root, "shm");
   for (const d of [home, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
   const put = (p, t) => { writeFileSync(p, t); chmodSync(p, 0o600); };
-  put(join(s, "repo.key"), "k\n");
+  put(join(s, "repo.key"), `${KEY_TEXT}\n`);
   put(join(shm, "save.json"), JSON.stringify(CRED));
   const reqs = [];
   const go = (sdir) => stopSave({ s: sdir, home, shm, cache: join(sdir, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
@@ -369,7 +371,7 @@ test("the state directory inside the home is excluded by its literal path; one t
   for (const bad of ["a,b", "a[1]", "a*"]) {
     const sb = join(home, bad);
     mkdirSync(sb, { mode: 0o700 });
-    put(join(sb, "repo.key"), "k\n");
+    put(join(sb, "repo.key"), `${KEY_TEXT}\n`);
     put(join(shm, "save.json"), JSON.stringify(CRED));
     reqs.length = 0;
     const r = await go(sb);
@@ -431,7 +433,7 @@ test("a home that is a link: the save and its exclusions use the canonical paths
   const real = join(root, "real-home"), s = join(real, ".local", "state", "sagebrush"), shm = join(root, "shm"), link = join(root, "home");
   for (const d of [real, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
   symlinkSync(real, link);
-  writeFileSync(join(s, "repo.key"), "k\n"); chmodSync(join(s, "repo.key"), 0o600);
+  writeFileSync(join(s, "repo.key"), `${KEY_TEXT}\n`); chmodSync(join(s, "repo.key"), 0o600);
   writeFileSync(join(shm, "save.json"), JSON.stringify(CRED)); chmodSync(join(shm, "save.json"), 0o600);
   const reqs = [];
   // (the host is given the link as its home, and its state directory through the link too)
@@ -492,7 +494,7 @@ test("a handoff directory inside the home is refused: the staged key and credent
   const root = tmpDir("sb-user-save-shminhome-");
   const home = join(root, "home"), s = join(root, "state"), shm = join(home, "handoff");
   for (const d of [home, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
-  writeFileSync(join(s, "repo.key"), "k\n"); chmodSync(join(s, "repo.key"), 0o600);
+  writeFileSync(join(s, "repo.key"), `${KEY_TEXT}\n`); chmodSync(join(s, "repo.key"), 0o600);
   writeFileSync(join(shm, "save.json"), JSON.stringify(CRED)); chmodSync(join(shm, "save.json"), 0o600);
   const lines = [];
   const r = await stopSave({ s, home, shm, cache: join(s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
@@ -540,7 +542,7 @@ test("a handoff directory that isn't this user's private real one is never read 
   const root = tmpDir("sb-user-save-handoff-");
   const home = join(root, "home"), s = join(root, "state"), mine = join(home, "notes"), shm = join(root, "shm-link");
   for (const d of [home, s, mine]) mkdirSync(d, { recursive: true, mode: 0o700 });
-  writeFileSync(join(s, "repo.key"), "k\n"); chmodSync(join(s, "repo.key"), 0o600);
+  writeFileSync(join(s, "repo.key"), `${KEY_TEXT}\n`); chmodSync(join(s, "repo.key"), 0o600);
   writeFileSync(join(mine, "save.json"), "the member's own"); chmodSync(join(mine, "save.json"), 0o600);
   symlinkSync(mine, shm);
   const lines = [];
@@ -617,4 +619,16 @@ test("a handoff path owned by another user, or a plain file in its place, is nev
   assert.equal(out.r.code, 4);
   assert.deepEqual(out.lines, [{ warning: "handoff_not_private" }, { save_failed: "error" }]);
   assert.equal(readFileSync(env2.shm, "utf8"), "not a directory");
+});
+
+test("a DEV repo.key that isn't a 32-byte key (base64url) is unreadable: save_failed error, never a save with it", async () => {
+  for (const [text, what] of [["k", "plain text"], [Buffer.alloc(31, 5).toString("base64url"), "31 bytes"], [Buffer.alloc(33, 5).toString("base64url"), "33 bytes"],
+    [`${KEY_TEXT.slice(0, -1)}9`, "non-canonical last character"], [`${KEY_TEXT}=`, "padded"], [KEY_TEXT.replace(/[A-Za-z]/, "+"), "the standard alphabet"]]) {
+    const env = setup({ stop: STOP, cred: CRED, key: text });
+    const { r, lines, calls } = await save(env);
+    assert.equal(r.code, 4, what);
+    assert.deepEqual(lines.at(-1), { save_failed: "error" }, what);
+    assert.ok(lines.some((l) => l.warning === "dev_repo_key_unreadable"), `${what}: said why`);
+    assert.equal(calls.length, 0, `${what}: no engine call`);
+  }
 });

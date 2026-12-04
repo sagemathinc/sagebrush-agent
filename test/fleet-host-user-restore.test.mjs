@@ -11,6 +11,8 @@ import { tmpDir } from "./tmp-dirs.mjs";
 import { STAGE_DIR, STAGE_MARK, STAGE_RECORDS, parseRestoreFile, startRestore } from "../lib/fleet/host/user-restore.mjs";
 
 const NOW = 1_800_000_000_000;
+// (a repository key: its 32 bytes, as save and restore hold it; a DEV repo.key holds its base64url)
+const KEYB = new Uint8Array(32).fill(5), KEY_TEXT = Buffer.from(KEYB).toString("base64url");
 const REPO = "e".repeat(64), OTHER = "f".repeat(64);
 const SNAP = "a".repeat(64), SNAP2 = "b".repeat(64);
 const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/x/m/y/z", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
@@ -29,13 +31,13 @@ function setup({ snapshot = SNAP, file } = {}) {
   return { s, home, shm };
 }
 
-async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = "pw", whenKey, answers = {}, staleMs, nowFn, signal, fsx } = {}) {
+async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = KEYB, whenKey, answers = {}, staleMs, nowFn, signal, fsx } = {}) {
   const lines = [], calls = [], ticks = [], signals = [];
   let held = key;
   const r = await startRestore({
     s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), isTmpfs: () => true,
     binding: typeof binding === "function" ? binding : async () => binding,
-    repoKey: () => held, whenKey: whenKey ?? (async () => { held = "pw"; }),
+    repoKey: () => held, whenKey: whenKey ?? (async () => { held = KEYB; }),
     say: (x) => lines.push(x), now: nowFn ?? (() => NOW), sleep: async () => {}, staleMs, signal, ...(fsx ? { fsx } : {}),
     every: (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; }, clearEvery: () => {},
     run: async (req, { ctx, signal: sg }) => {
@@ -275,7 +277,7 @@ test("user mode reads start_restore when the start reaches the restore (after th
   assert.deepEqual(out, []);
   // (turned on after the host's dependencies were built: still acted on, here a DEV binding that says the repo ended)
   hostJson({ start_restore: true, dev_binding: "never", dev_repo_key: true });
-  writeFileSync(join(env.s, "repo.key"), "k\n"); chmodSync(join(env.s, "repo.key"), 0o600);
+  writeFileSync(join(env.s, "repo.key"), `${KEY_TEXT}\n`); chmodSync(join(env.s, "repo.key"), 0o600);
   const r = await d.startRestore({ pin: { aud: DEV_AUD }, signal: new AbortController().signal });
   assert.equal(r.code, 0);
   assert.deepEqual(out.at(-1), { v: 1, restored: null });
@@ -301,7 +303,7 @@ test("the host's own state inside the home is never replaced: ~/.local is merged
   writeFileSync(join(shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(shm, "restore.json"), 0o600);
   const lines = [];
   const r = await startRestore({
-    s, home, shm, cache: join(s, "backup-cache"), isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => "pw", whenKey: async () => {},
+    s, home, shm, cache: join(s, "backup-cache"), isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => KEYB, whenKey: async () => {},
     say: (x) => lines.push(x), now: () => NOW, sleep: async () => {}, every: (fn) => { fn(); return 1; }, clearEvery: () => {},
     run: async (req, { ctx }) => {
       if (req.op === "repo") return { ok: true, value: { repo_id: REPO, snapshots: 1 } };
@@ -333,7 +335,7 @@ test("a move that fails after merging into a directory it had to make (above a c
   } };
   const lines = [];
   const r = await startRestore({
-    s, home, shm, cache, fsx, isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => "pw", whenKey: async () => {},
+    s, home, shm, cache, fsx, isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => KEYB, whenKey: async () => {},
     say: (x) => lines.push(x), now: () => NOW, sleep: async () => {}, every: () => 1, clearEvery: () => {},
     run: async (req, { ctx }) => {
       if (req.op === "repo") return { ok: true, value: { repo_id: REPO, snapshots: 1 } };
@@ -471,7 +473,7 @@ test("a link above the host's state (~/.local -> elsewhere) is never replaced: t
   writeFileSync(join(shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(shm, "restore.json"), 0o600);
   const lines = [];
   const r = await startRestore({
-    s, home, shm, cache: join(s, "backup-cache"), isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => "pw", whenKey: async () => {},
+    s, home, shm, cache: join(s, "backup-cache"), isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => KEYB, whenKey: async () => {},
     say: (x) => lines.push(x), now: () => NOW, sleep: async () => {}, every: () => 1, clearEvery: () => {},
     run: async (req, { ctx }) => {
       if (req.op === "repo") return { ok: true, value: { repo_id: REPO, snapshots: 1 } };

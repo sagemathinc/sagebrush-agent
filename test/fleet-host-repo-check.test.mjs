@@ -88,6 +88,10 @@ test("G1: the repository's id is the binding's derived engine id; another reposi
   assert.notEqual(IDS[REPO], IDS[OTHER]);
   assert.equal(await checker(setup(), OPENED(2, OTHER)).check(KEY, { repo_id: REPO }), "mismatch", "another repository");
   assert.equal(await checker(setup(), { ok: true, value: { repo_id: REPO, snapshots: 2 } }).check(KEY, { repo_id: REPO }), "mismatch", "the binding's own id, not derived, is never a match");
+  // (the derived id exactly: an engine id that differs only in case, or is cut short, is another repository)
+  assert.equal(await checker(setup(), { ok: true, value: { repo_id: IDS[REPO].toUpperCase(), snapshots: 2 } }).check(KEY, { repo_id: REPO }), "mismatch", "uppercase");
+  assert.equal(await checker(setup(), { ok: true, value: { repo_id: IDS[REPO].slice(0, 63), snapshots: 2 } }).check(KEY, { repo_id: REPO }), "mismatch", "truncated");
+  assert.equal(await checker(setup(), { ok: true, value: { repo_id: `${IDS[REPO]}0`, snapshots: 2 } }).check(KEY, { repo_id: REPO }), "mismatch", "one too long");
   assert.equal(await checker(setup(), OPENED(0)).check(KEY, { repo_id: REPO }), "mismatch", "control recorded a save the repo lacks");
   assert.equal(await checker(setup({ snapshot: null }), OPENED(0)).check(KEY, { repo_id: REPO }), "ok", "bound, never saved");
   const missing = { ok: false, code: "repository_missing" };
@@ -103,7 +107,7 @@ test("no restore.json (a re-key to a serving host): ok on the binding alone, no 
   assert.equal(keyUnproven(env.s, KEY), true);
   assert.equal(keyUnproven(env.s, KEY_B), false, "per key");
   assert.deepEqual(readdirSync(join(env.s, UNPROVEN_DIR)), [keyTag(KEY)]);
-  assert.ok(!readdirSync(join(env.s, UNPROVEN_DIR))[0].includes(Buffer.from(KEY).toString("base64url")), "named by a hash, never the key");
+  assert.ok(!readdirSync(join(env.s, UNPROVEN_DIR))[0].includes(repoPassword(KEY)), "named by a hash, never the key or its password");
   // (a later check that does open the repository with it proves it)
   writeFileSync(join(env.shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(env.shm, "restore.json"), 0o600);
   assert.equal(await check(KEY, { repo_id: REPO }), "ok");
@@ -179,6 +183,16 @@ test("bad inputs are invalid, never a pass: an empty or missing key, a repo_id t
   assert.equal(keyUnproven(env.s, KEY), false, "a refused check records nothing");
 });
 
+test("a key's unproven mark is named by its 32 bytes only: any other form is refused, never a mark that nothing looks up", () => {
+  const env = setup({ file: null });
+  for (const bad of [repoPassword(KEY), new Uint8Array(31), new Uint8Array(33), Array.from(KEY)]) {
+    assert.throws(() => keyTag(bad), TypeError);
+    assert.throws(() => markKeyUnproven(env.s, bad), TypeError);
+  }
+  assert.equal(existsSync(join(env.s, UNPROVEN_DIR)), false);
+  assert.equal(keyUnproven(env.s, null), false);
+});
+
 test("peekFile: a private file is read and left; a link or another mode is refused and left; none is null", () => {
   const dir = tmpDir("sb-repo-check-peek-");
   const p = join(dir, "f");
@@ -196,7 +210,7 @@ test("peekFile: a private file is read and left; a link or another mode is refus
 // ---- K3 at the save and the restore, per key ---------------------------------------------------------------------
 
 const STOP = { v: 1, stop: { deadline_at_ms: NOW + 600_000, uploads: 8 } };
-const SAVE_KEY = "the-repo-password";
+const SAVE_KEY = new Uint8Array(32).fill(3);
 function saveEnv() {
   const root = tmpDir("sb-repo-check-save-");
   const s = join(root, "state"), home = join(root, "home"), shm = join(root, "shm");
@@ -204,7 +218,7 @@ function saveEnv() {
   const put = (p, t) => { writeFileSync(p, t); chmodSync(p, 0o600); };
   put(join(s, "stop.json"), JSON.stringify(STOP));
   put(join(shm, "save.json"), JSON.stringify(CRED));
-  put(join(s, "repo.key"), `${SAVE_KEY}\n`);
+  put(join(s, "repo.key"), `${repoPassword(SAVE_KEY)}\n`);
   return { s, home, shm };
 }
 async function save(env, answers) {
@@ -254,15 +268,35 @@ test("K3: a restore that opens the repository proves ITS key, never another's; a
   const run = (repo) => async (req) => (req.op === "repo" ? repo : req.op === "snapshots" ? { ok: true, value: { snapshots: [] } } : { ok: false, code: "request_invalid" });
   for (const [repo, proven] of [[{ ok: true, value: { repo_id: "a".repeat(64), snapshots: 0 } }, true], [{ ok: false, code: "open_failed" }, false]]) {
     const env = setup({ snapshot: null });
-    markKeyUnproven(env.s, "pw");
+    markKeyUnproven(env.s, SAVE_KEY);
     markKeyUnproven(env.s, KEY_B);
     const lines = [];
     await startRestore({ s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), isTmpfs: () => true,
-      binding: async () => ({ repo_id: "a".repeat(64), key_fp: "k" }), repoKey: () => "pw", whenKey: async () => {}, say: (x) => lines.push(x),
+      binding: async () => ({ repo_id: "a".repeat(64), key_fp: "k" }), repoKey: () => SAVE_KEY, whenKey: async () => {}, say: (x) => lines.push(x),
       now: () => NOW, sleep: async () => {}, every: () => 1, clearEvery: () => {}, run: run(repo) });
-    assert.equal(keyUnproven(env.s, "pw"), !proven, JSON.stringify(lines.at(-1)));
+    assert.equal(keyUnproven(env.s, SAVE_KEY), !proven, JSON.stringify(lines.at(-1)));
     assert.equal(keyUnproven(env.s, KEY_B), true, "another key's mark is never cleared by this restore");
   }
+});
+
+test("end to end: a put with no restore.json, then a save with that same key whose repository won't open, is repo_key_unproven, held, never an init", async () => {
+  const env = saveEnv();
+  // (the save holds the key as its rustic password: here a DEV key file, as the put's key would be once wired (G3))
+  writeFileSync(join(env.s, "repo.key"), `${repoPassword(KEY)}\n`); chmodSync(join(env.s, "repo.key"), 0o600);
+  const c = checker({ ...env, shm: join(env.s, "no-handoff") });
+  assert.equal(await c.check(KEY, { repo_id: REPO }), "ok");
+  assert.equal(c.calls.length, 0, "accepted without the open proof");
+  for (const code of ["open_failed", "repository_missing"]) {
+    const { r, lines, calls } = await save(env, [{ ok: false, code }]);
+    assert.equal(r.code, 4, code);
+    assert.deepEqual(lines.at(-1), { save_failed: "repo_key_unproven" }, code);
+    assert.deepEqual(calls, ["backup"], `${code}: never an init with the unproven key`);
+    writeFileSync(join(env.s, "stop.json"), JSON.stringify(STOP)); chmodSync(join(env.s, "stop.json"), 0o600);
+    writeFileSync(join(env.shm, "save.json"), JSON.stringify(CRED)); chmodSync(join(env.shm, "save.json"), 0o600);
+  }
+  // (and once a save opens the repository with it, the key is proven)
+  assert.equal((await save(env, [SAVED])).r.code, 0);
+  assert.equal(keyUnproven(env.s, KEY), false);
 });
 
 test("user mode: hub.checkRepo is the repository check, made once", async () => {

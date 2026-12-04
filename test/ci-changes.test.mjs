@@ -168,15 +168,37 @@ test("CLI: a push, a git failure, or a missing commit runs everything", () => {
   assert.deepEqual(cli(r.dir, { EVENT: "pull_request", BASE: base, HEAD: base }), only());
 });
 
+/** Every job the change gate can skip, and the output it is gated on: ONE map, for every row below that reads test.yml. */
+const GATED_JOBS = Object.freeze({ backup: "backup", "backup-release": "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" });
+/** A test.yml line without its comment: a whole-line comment, or a ` #` comment after the value. */
+const uncommented = (line) => (/^\s*#/.test(line) ? "" : line.replace(/\s+#.*$/, ""));
+/** The output a test.yml line gates on, in any spelling (needs.changes.outputs.X, needs.changes.outputs['X'],
+ *  needs['changes']['outputs']['X'], or a mix), or null; what a comment says gates nothing. */
+const gatedOn = (line) => {
+  const seg = (name) => `(?:\\.${name}|\\[\\s*['"]${name}['"]\\s*\\])`;
+  const m = new RegExp(`needs${seg("changes")}${seg("outputs")}(?:\\.([A-Za-z0-9_-]+)|\\[\\s*['"]([A-Za-z0-9_-]+)['"]\\s*\\])`).exec(uncommented(line));
+  return m ? (m[1] ?? m[2]) : null;
+};
+/** test.yml's lines under one job (from its `  name:` line to the next job's). */
+const jobLines = (yml, name) => {
+  const i = yml.findIndex((l) => l === `  ${name}:`);
+  if (i < 0) return [];
+  const j = yml.findIndex((l, k) => k > i && /^  [A-Za-z0-9_-]+:\s*$/.test(l));
+  return yml.slice(i + 1, j < 0 ? undefined : j);
+};
+
 test("every script a gated job's steps run (and every script those run) is an input of that job: OWN or its closure agrees with test.yml", () => {
   const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split(/\r?\n/);
-  const JOB = { backup: "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
+  const JOB = GATED_JOBS;
   const named = (text) => [...text.matchAll(/scripts\/[A-Za-z0-9._-]+/g)].map((m) => m[0]);
-  let job = null;
+  let job = null, name = null;
   const found = Object.fromEntries(Object.values(JOB).map((k) => [k, new Set()]));
   for (const line of yml) {
     const head = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
-    if (head) { job = JOB[head[1]] ?? null; continue; }
+    if (head) { name = head[1]; job = JOB[name] ?? null; continue; }
+    // (every job the gate can skip is one this row follows: a new gated job (a split, say) must be added to JOB)
+    const gated = gatedOn(line);
+    if (gated) assert.equal(job, gated, `${name}: gated on outputs.${gated} but not in GATED_JOBS`);
     // (a step's working-directory would make its bare script names relative to it, which this row doesn't follow:
     //  a gated job that uses one must change this row and the gate together)
     if (job) assert.ok(!/working-directory/.test(line), `${job}: a working-directory in a gated job (the gate's inputs need updating)`);
@@ -238,18 +260,38 @@ test("a %-escaped relative specifier resolves as Node resolves it (a URL): the d
 
 test("each slow job runs unless the gate ran and said false for THAT job (a failed gate or a missing output runs it)", () => {
   const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split(/\r?\n/);
-  const JOB = { backup: "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
-  const seen = {};
+  const JOB = GATED_JOBS;
+  const seen = {}, needs = {};
   let job = null;
   for (const line of yml) {
     const head = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
     if (head) { job = head[1]; continue; }
+    // (a job gated on any output, in either spelling, is one of GATED_JOBS: none is checked by half)
+    const gated = gatedOn(line);
+    if (gated) assert.ok(Object.hasOwn(JOB, job), `${job}: gated on outputs.${gated} but not in GATED_JOBS`);
     const m = /^    if: (.*)$/.exec(line);
     if (m && JOB[job]) seen[job] = m[1];
+    const n = /^    needs: (.*)$/.exec(line);
+    if (n && JOB[job]) needs[job] = n[1].trim();
   }
   for (const [name, key] of Object.entries(JOB)) {
+    assert.equal(needs[name], "changes", `${name} needs the gate`);
     assert.equal(seen[name], `\${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.${key} != 'false') }}`, `${name} is gated on its own output`);
   }
+});
+
+test("the backup jobs keep what they check: cargo-deny's download hashed against a literal before it's unpacked, and the prefix contract run against the release build", () => {
+  const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split(/\r?\n/);
+  const backup = jobLines(yml, "backup").map(uncommented).join("\n");
+  const at = (s) => backup.indexOf(s);
+  const curl = at('-o "$RUNNER_TEMP/cargo-deny.tgz" https://github.com/EmbarkStudios/cargo-deny/releases/download/0.18.9/cargo-deny-0.18.9-x86_64-unknown-linux-musl.tar.gz');
+  const check = /echo "[0-9a-f]{64}  \$RUNNER_TEMP\/cargo-deny\.tgz" \| sha256sum -c -/.exec(backup);
+  const untar = at('tar -xzf "$RUNNER_TEMP/cargo-deny.tgz"');
+  const deny = at("cargo deny --manifest-path backup/Cargo.toml");
+  assert.ok(curl >= 0 && check && untar >= 0 && deny >= 0, "the download, its check, the unpack and the run are all there");
+  assert.ok(curl < check.index && check.index < untar && untar < deny, "downloaded, checked, then unpacked, then run");
+  const release = jobLines(yml, "backup-release").map(uncommented).join("\n");
+  assert.match(release, /SB_TEST_BACKUP_BIN="\$RUNNER_TEMP\/backup-1" node scripts\/tmp-guard\.mjs -- node --test test\/fleet-host-prefix-contract\.test\.mjs/);
 });
 
 test("a relative specifier's URL query or fragment names the same file", () => {

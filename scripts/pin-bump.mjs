@@ -31,7 +31,10 @@ export const SOURCES = Object.freeze({
 export async function latest({ fetchFn = fetch } = {}) {
   const out = {};
   for (const [tool, s] of Object.entries(SOURCES)) {
-    const m = await (await fetchFn(`https://registry.npmjs.org/${s.pkg}/latest`)).json();
+    const res = await fetchFn(`https://registry.npmjs.org/${s.pkg}/latest`);
+    // (an error answer is never a release to pin, whatever its body says)
+    if (!res.ok) throw new Error(`${tool}: npm answered ${res.status}`);
+    const m = await res.json();
     if (typeof m?.version !== "string" || !/^\d+\.\d+\.\d+$/.test(m.version)) throw new Error(`${tool}: npm's latest isn't a release version`);
     if (tool === "claude" && !(typeof m.claudeCodeVersion === "string" && /^\d+\.\d+\.\d+$/.test(m.claudeCodeVersion))) throw new Error("claude: npm's latest SDK doesn't name the Claude Code release it ships");
     out[tool] = { version: m.version, ...(tool === "claude" ? { claudeCodeVersion: m.claudeCodeVersion } : {}) };
@@ -70,19 +73,24 @@ function apply(tool, newest) {
   const work = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "pin-bump-"));
   try {
     const prop = join(work, "proposal.json"), old = readPin(tool), v = newest[tool].version;
+    // (the new pin is made first, every platform fetched and checked; only then is anything in the checkout changed:
+    //  a failure leaves the SDK dependency and the pin as they were, never one moved without the other)
     if (tool === "codex") node(["scripts/codex-pin.mjs", v, prop]);
-    else {
-      if (tool === "claude") {
-        execFileSync("npm", npmInstallArgs(SOURCES.claude.pkg, v), { cwd: ROOT, stdio: "inherit" });
-      }
-      node(["scripts/tool-pin.mjs", tool, v, prop]);
-    }
+    else node(["scripts/tool-pin.mjs", tool, v, prop]);
+    if (tool === "claude") execFileSync("npm", npmInstallArgs(SOURCES.claude.pkg, v), { cwd: ROOT, stdio: "inherit" });
     const p = JSON.parse(readFileSync(prop, "utf8"));
     const next = tool === "claude"
       ? { comment: old.comment, claudeCodeVersion: newest.claude.claudeCodeVersion, sdkVersion: v, pinnedAt: today(), platforms: p.platforms }
       : { comment: old.comment, version: v, pinnedAt: today(), platforms: p.platforms };
     writeFileSync(join(ROOT, PIN_FILES[tool]), JSON.stringify(next, null, 1) + "\n");
   } finally { rmSync(work, { recursive: true, force: true }); }
+}
+
+/** A pin that is still npm's latest: its pinnedAt set to today, the rest of the file as it is. */
+export function refreshDate(tool, { root = ROOT, day = today() } = {}) {
+  const f = join(root, PIN_FILES[tool]);
+  const pin = JSON.parse(readFileSync(f, "utf8"));
+  writeFileSync(f, JSON.stringify({ ...pin, pinnedAt: day }, null, 1) + "\n");
 }
 
 async function main([cmd]) {
@@ -92,6 +100,8 @@ async function main([cmd]) {
   for (const r of rows) console.log(`${r.tool}: pinned ${r.pinned} (${r.age ?? "?"} days), npm ${r.latest}${r.behind ? "  BEHIND" : ""}${r.ahead ? "  AHEAD (npm's latest is older: not moved)" : ""}${r.stale ? "  STALE" : ""}`);
   if (cmd === "check") process.exit(exitCode(rows));
   for (const r of rows) if (r.behind) { console.log(`${r.tool}: ${r.pinned} -> ${r.latest}`); apply(r.tool, newest); }
+  // (stale but already npm's latest: still the release to run, as checked today; its date is moved, nothing else)
+  for (const r of rows) if (!r.behind && !r.ahead && r.stale) { console.log(`${r.tool}: ${r.pinned} is npm's latest; pinnedAt today`); refreshDate(r.tool); }
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await main(process.argv.slice(2));

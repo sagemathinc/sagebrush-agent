@@ -15,7 +15,7 @@ import { FleetError, newId, sha256b64 } from "../lib/fleet/index.mjs";
 import { Supervisor } from "../lib/fleet/host/executor.mjs";
 import { HostStore } from "../lib/fleet/host/host-store.mjs";
 import { raiseFence } from "../lib/fleet/host/fence.mjs";
-import { Procs, TurnHost, TurnMarks, UserAgents, sendLocal, userContainSys, userEffects } from "../lib/fleet/host/user-mode.mjs";
+import { Procs, reactivateAgents, TurnHost, TurnMarks, UserAgents, sendLocal, userContainSys, userEffects } from "../lib/fleet/host/user-mode.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const FAKE = fileURLToPath(new URL("./fixtures/host-user/fake-claude.mjs", import.meta.url));
@@ -168,5 +168,51 @@ test("install on first use: an agent whose runtime opts into PATH (bin: \"path\"
   assert.equal(r.status, "applied", JSON.stringify(r));
   const { at, ...said } = h.replies(C).find((x) => x.type === "cli_bin");
   assert.deepEqual(said, { type: "cli_bin", cli: "codex", bin: "codex", version: "codex-cli 0.1.0", source: "path" });
+  await h.close();
+});
+
+test("review round 1 (b): an install outliving its start (the signal aborted), or one the agent is fenced during, activates nothing", async () => {
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  const ac = new AbortController();
+  const h = await setup({ resolveCli: async () => { await slow; return { bin: "/cache/claude/bin", version: "9", source: "pinned" }; } });
+  const A = newId();
+  h.agents.set(A, { config: entry(A) });
+  const started = h.fx.start(A, 1000, ac.signal);
+  ac.abort();
+  release();
+  await started;
+  assert.ok(!h.turns.active(A), "given up: not activated");
+  const B = newId();
+  h.agents.set(B, { config: entry(B) });
+  let release2;
+  const slow2 = new Promise((r) => { release2 = r; });
+  const h2 = await setup({ resolveCli: async () => { await slow2; return { bin: "/cache/claude/bin", version: "9", source: "pinned" }; } });
+  h2.agents.set(B, { config: entry(B) });
+  const s2 = h2.fx.start(B, 1000);
+  fs.mkdirSync(h2.fenceDir, { recursive: true });
+  raiseFence("agent", B, { dir: h2.fenceDir });
+  release2();
+  await s2;
+  assert.ok(!h2.turns.active(B), "fenced meanwhile: not activated");
+  await h.close();
+  await h2.close();
+});
+
+test("review round 1 (b): at the host's start, the agents that were active come back with the binary their resolve gives, never the CLI's name", async () => {
+  const h = await setup({ resolveCli: async (runtime) => ({ bin: `/cache/${runtime.cli}/bin`, version: "9", source: "pinned" }) });
+  const [A, B] = [newId(), newId()];
+  h.agents.set(A, { config: entry(A), active: true });
+  h.agents.set(B, { config: entry(B), active: true });
+  await reactivateAgents({ s: h.s, agents: h.agents, turns: h.turns, fenceDir: h.fenceDir, resolveCliFn: async (runtime) => ({ bin: `/cache/${runtime.cli}/bin`, version: "9", source: "pinned" }) });
+  assert.equal(h.turns.binOf(A), "/cache/claude/bin");
+  assert.equal(h.turns.binOf(B), "/cache/claude/bin");
+  // (one that can't be resolved stays inactive, its cli_error said)
+  const C = newId();
+  h.agents.set(C, { config: entry(C), active: true });
+  h.turns.deactivate?.(A);
+  await reactivateAgents({ s: h.s, agents: { active: () => [C], get: (a) => h.agents.get(a) }, turns: h.turns, fenceDir: h.fenceDir, resolveCliFn: async () => { throw Object.assign(new Error("no"), { code: "claude_download" }); } });
+  assert.ok(!h.turns.active(C));
+  assert.equal(h.replies(C).find((x) => x.type === "cli_error").code, "claude_download");
   await h.close();
 });

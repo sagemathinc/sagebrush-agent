@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { resolveCli } from "../lib/fleet/host/cli-bins.mjs";
 import { pinAgeDays, STALE_DAYS } from "../lib/tool-fetch.mjs";
-import { compare, exitCode, latest, npmInstallArgs, SOURCES, versionOrder } from "../scripts/pin-bump.mjs";
+import { compare, exitCode, latest, npmInstallArgs, refreshDate, SOURCES, versionOrder } from "../scripts/pin-bump.mjs";
 
 const DAY = 86_400_000;
 const at = (d) => Date.parse(`${d}T00:00:00Z`);
@@ -70,4 +70,24 @@ test("review round 1: the exit status, a withdrawn latest never moving a pin dow
   await assert.rejects(latest({ fetchFn: answer({ version: "0.3.336" }) }), /doesn't name the Claude Code release/);
   await assert.rejects(latest({ fetchFn: answer({ version: "0.3.336", claudeCodeVersion: "next" }) }), /doesn't name the Claude Code release/);
   for (const d of ["2026-1-5", "2026/01/05", "20260105"]) assert.equal(pinAgeDays({ pinnedAt: d }), null, d);
+});
+
+test("review round 1 (d): an error answer from npm is never a release; impossible or future pin dates have no age, and the host says stale; a pin still at npm's latest gets today's date, nothing else", async () => {
+  const fetchFn = async (url) => new Response(JSON.stringify({ version: "9.9.9", claudeCodeVersion: "9.9.9" }), { status: url.includes("codex") ? 503 : 200 });
+  await assert.rejects(latest({ fetchFn }), /codex: npm answered 503/);
+  for (const d of ["2026-02-30", "2026-13-01", "2099-01-01"]) assert.equal(pinAgeDays({ pinnedAt: d }, at("2026-12-04")), null, d);
+  const pinned = { codex: async () => ({ bin: "/c/codex", version: "x" }) };
+  for (const pin of [{ pinnedAt: "2099-01-01" }, {}, { pinnedAt: "2026-02-30" }]) {
+    const r = await resolveCli({ cli: "codex" }, { pinned, pins: { codex: pin }, now: at("2026-12-04") });
+    assert.equal(r.stale, true, JSON.stringify(pin));
+  }
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpDir } = await import("./tmp-dirs.mjs");
+  const root = tmpDir("sb-pin-refresh-");
+  mkdirSync(join(root, "lib"));
+  const pin = { comment: "c", version: "1.2.3", pinnedAt: "2026-01-01", platforms: { "linux-x64": { url: "u" } } };
+  writeFileSync(join(root, "lib", "opencode-pin.json"), JSON.stringify(pin, null, 1) + "\n");
+  refreshDate("opencode", { root, day: "2026-12-04" });
+  assert.deepEqual(JSON.parse(readFileSync(join(root, "lib", "opencode-pin.json"), "utf8")), { ...pin, pinnedAt: "2026-12-04" });
 });

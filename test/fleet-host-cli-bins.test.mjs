@@ -4,9 +4,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
-import { ensureOpencode, onPath, OPENCODE_PIN, PINNED, probeVersion, resolveCli } from "../lib/fleet/host/cli-bins.mjs";
+import { ensureOpencode, onPath, OPENCODE_PIN, pathCandidates, PINNED, probeVersion, resolveCli } from "../lib/fleet/host/cli-bins.mjs";
 import { validRuntime } from "../lib/fleet/host/user-clis.mjs";
 import { PLATFORMS } from "../scripts/tool-pin.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
@@ -119,4 +120,29 @@ test("review round 1 (b): a fresh machine with no cache folder at all: the first
   const f = server({ [URL0]: ARCHIVE });
   const a = await ensureOpencode({ env, pin: PIN, platform: "linux-x64", fetchFn: f });
   assert.deepEqual(readFileSync(a.bin), OC);
+});
+
+test("automated final round at c7c014d (2, 4): a PATH entry with a link then \"..\" goes where the system goes; one that can't run at all (its interpreter missing) is passed over for the next", { skip: process.platform !== "linux" }, async () => {
+  const { chmodSync, mkdirSync, symlinkSync, writeFileSync } = await import("node:fs");
+  const root = tmpDir("sb-cli-path-");
+  // (shell scripts: node itself would tidy its script's path lexically, as the system doesn't)
+  const fake = (dir, v, shebang = "#!/bin/sh") => { mkdirSync(dir, { recursive: true }); const f = join(dir, "opencode"); writeFileSync(f, `${shebang}\necho ${v}\n`); chmodSync(f, 0o755); };
+  // (root/a/link -> root/b/c; PATH entry root/a/link/..: the system looks in root/b, not root/a)
+  fake(join(root, "a"), "1.0.0");
+  fake(join(root, "b"), "2.0.0");
+  mkdirSync(join(root, "b", "c"), { recursive: true });
+  symlinkSync(join(root, "b", "c"), join(root, "a", "link"));
+  const entryDir = `${join(root, "a", "link")}/..`;
+  const r = await resolveCli({ cli: "opencode", bin: "path" }, { env: { PATH: entryDir } });
+  assert.equal(r.version, "2.0.0");
+  assert.equal(r.bin, `${entryDir}/opencode`);
+  // (a script whose interpreter is missing, then a working one: the working one, as the system's own lookup runs)
+  fake(join(root, "broken"), "0.0.0", "#!/nonexistent/interpreter");
+  fake(join(root, "good"), "2.0.0");
+  const env = { PATH: `${join(root, "broken")}:${join(root, "good")}` };
+  assert.deepEqual(pathCandidates("opencode", env), [join(root, "broken", "opencode"), join(root, "good", "opencode")]);
+  const r2 = await resolveCli({ cli: "opencode", bin: "path" }, { env });
+  assert.deepEqual([r2.bin, r2.version], [join(root, "good", "opencode"), "2.0.0"]);
+  // (none that can run: <cli>_missing)
+  await assert.rejects(resolveCli({ cli: "opencode", bin: "path" }, { env: { PATH: join(root, "broken") } }), (e) => e.code === "opencode_missing");
 });

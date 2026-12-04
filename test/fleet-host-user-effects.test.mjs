@@ -244,3 +244,33 @@ test("tests review on #341: the host's own start (userDeps' effects) brings acti
   assert.equal(d.turns.binOf(A), "/cache/claude/bin");
   await stop();
 });
+
+test("automated final round at c7c014d (3, 5): a start given up while its binary resolves says no cli_bin; a recovery whose binary resolves after the drain activates nothing", async () => {
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  const ac = new AbortController();
+  const h = await setup({ resolveCli: async () => { await slow; return { bin: "/cache/claude/bin", version: "2.0.0", source: "path" }; } });
+  const A = newId();
+  h.agents.set(A, { config: entry(A) });
+  const started = h.fx.start(A, 1000, ac.signal);
+  ac.abort();
+  release();
+  await started;
+  assert.ok(!h.turns.active(A));
+  assert.equal(h.replies(A).filter((x) => x.type === "cli_bin").length, 0, "no cli_bin for a binary that never ran");
+  // (the drain returns while a recovery still resolves: nothing is activated after it, and no cli_bin said)
+  let release2;
+  const slow2 = new Promise((r) => { release2 = r; });
+  const B = newId();
+  h.agents.set(B, { config: entry(B), active: true });
+  const back = reactivateAgents({ s: h.s, agents: { active: () => [B], get: (a) => h.agents.get(a) }, turns: h.turns, fenceDir: h.fenceDir, resolveCliFn: async () => { await slow2; return { bin: "/cache/claude/bin", version: "9", source: "pinned" }; } });
+  assert.equal(await h.turns.drain(5_000), true);
+  release2();
+  await back;
+  assert.ok(!h.turns.active(B), "drained: not activated");
+  assert.equal(h.turns.binOf(B), null);
+  assert.equal(h.replies(B).filter((x) => x.type === "cli_bin").length, 0);
+  h.turns.activate(B, { cli: "claude", model: null, args: [] }, "/cache/claude/bin");
+  assert.ok(!h.turns.active(B), "no runner at all after the drain");
+  await h.close();
+});

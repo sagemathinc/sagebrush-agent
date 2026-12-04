@@ -305,3 +305,30 @@ test("the host's own state inside the home is never replaced: ~/.local is merged
   assert.equal(readFileSync(join(home, ".local", "bin", "tool"), "utf8"), "the image's", "merged: the image's other entries stay");
   assert.equal(readFileSync(join(home, "top.txt"), "utf8"), "hi");
 });
+
+test("a move that fails after merging into a directory it had to make (above a cache not there yet) removes that directory", async () => {
+  const root = tmpDir("sb-user-restore-made-");
+  const home = join(root, "home"), s = join(root, "state"), shm = join(root, "shm"), cache = join(home, ".cache", "sagebrush-backup");
+  for (const d of [home, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, "z.txt"), "orig z");
+  writeFileSync(join(shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(shm, "restore.json"), 0o600);
+  let installs = 0;
+  const fsx = { ...realFs, renameSync: (from, to) => {
+    if (String(to).endsWith("/z.txt") && String(from).includes(`/${STAGE_DIR}-`) && ++installs === 1) throw Object.assign(new Error("EIO"), { code: "EIO" });
+    return realFs.renameSync(from, to);
+  } };
+  const lines = [];
+  const r = await startRestore({
+    s, home, shm, cache, fsx, isTmpfs: () => true, binding: async () => ({ repo_id: REPO, key_fp: "k" }), repoKey: () => "pw", whenKey: async () => {},
+    say: (x) => lines.push(x), now: () => NOW, sleep: async () => {}, every: () => 1, clearEvery: () => {},
+    run: async (req, { ctx }) => {
+      if (req.op === "repo") return { ok: true, value: { repo_id: REPO, snapshots: 1 } };
+      if (req.op === "snapshots") return { ok: true, value: { snapshots: [snap(SNAP, home)] } };
+      return writes({ ".cache/other": "x", "z.txt": "new z" })(req, ctx, []);
+    },
+  });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { restore_failed: "error" });
+  assert.ok(!existsSync(join(home, ".cache")), "the directory the merge made is gone");
+  assert.equal(readFileSync(join(home, "z.txt"), "utf8"), "orig z");
+});

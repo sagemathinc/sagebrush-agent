@@ -1555,6 +1555,44 @@ test("SIGTERM while the restore runs (or waits for the key): no serving, and the
   assert.deepEqual(calls, [{ pin: id.pin, host: id.cert.body.host, restored: false }]);
 });
 
+test("recordStop: every SIGTERM stop records the restored gate for a held retry, before its save, even when containment is unproven (exit 3)", async () => {
+  const { id } = await paired();
+  for (const [proven, code] of [[true, 0], [false, 3]]) {
+    const log = [];
+    let recovering = false;
+    const h = harness({ id, contain: [proven], supervisor: () => ({ recover: () => { recovering = true; return new Promise(() => {}); } }) });
+    h.d.recordStop = (x) => log.push(["record", x]);
+    h.d.stopSave = async (x) => { log.push(["save", x.restored]); return { code: 0 }; };
+    h.d.restoreOff = () => true;
+    h.d.startRestore = async () => ({ code: 0 });
+    const run = hostRun(h.d);
+    await until(() => recovering);
+    h.term();
+    assert.equal((await run).code, code, `proven ${proven}`);
+    assert.deepEqual(log, proven ? [["record", { restored: true }], ["save", true]] : [["record", { restored: true }]], `proven ${proven}`);
+  }
+  // (a stopped restore records false; restore on but never reached, or a config that can't say, records false)
+  for (const [setup, want] of [
+    [(h) => { h.d.startRestore = () => new Promise(() => {}); }, false],
+    [(h) => { h.d.restoreOff = () => false; h.d.startRestore = async () => ({ code: 0 }); }, null],
+    [(h) => { h.d.restoreOff = () => null; h.d.startRestore = async () => ({ code: 0 }); }, null],
+  ]) {
+    const log = [];
+    let started = false, recovering = false;
+    const h = harness({ id, ...(want === null ? { supervisor: () => ({ recover: () => { recovering = true; return new Promise(() => {}); } }) } : {}) });
+    setup(h);
+    const inner = h.d.startRestore;
+    h.d.startRestore = (x) => { started = true; return inner(x); };
+    h.d.recordStop = (x) => log.push(x);
+    h.d.stopSave = async () => ({ code: 0 });
+    const run = hostRun(h.d);
+    await until(() => (want === null ? recovering : started));
+    h.term();
+    await run;
+    assert.deepEqual(log, [{ restored: false }]);
+  }
+});
+
 test("stopSave: SIGTERM during startup (before the inputs): containment proven first; unproven, exit 3 and no save", async () => {
   const { id } = await paired();
   for (const [proven, code, saves] of [[false, 3, 0], [true, 0, 1]]) {

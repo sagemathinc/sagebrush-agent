@@ -23,7 +23,7 @@ const FLEET = id(), PROJECT = "proj_7", MACHINE = "machine-a";
 const REPO = "e".repeat(64), OTHER = "f".repeat(64), SNAP = "a".repeat(64);
 const HELD = new Uint8Array(32).fill(7), DEVKEY = new Uint8Array(32).fill(5);
 const b64u = (k) => Buffer.from(k).toString("base64url");
-const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/x/m/y/z", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
+const CRED = { v: 1, endpoint: "https://r2.example", bucket: "homes-w", prefix: "p/prj_0123456789abcdefghjk/m/mbr_mnpqrstvwxyz01234567/mch_89abcdefghjkmnpqrstv/", access_key_id: "AKID", secret_access_key: "SECRET-sak", session_token: "TOKEN-st", expires_at: NOW + 3_600_000 };
 const PROD = { aud: "https://sagebrush.space" };
 const okSave = { ok: true, value: { snapshot: { id: SNAP, summary: { total_bytes_processed: 10 } }, cache_full: false, uploaded_bytes: 9, uploads_peak: 1 } };
 

@@ -8,8 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { test } from "./host-linux-only.mjs";
-import { DEFAULT_STOP_MS, SAVE_PROGRESS_MS, failWord, parseCredential, parseStop, stopSave } from "../lib/fleet/host/user-save.mjs";
-import { untilSigtermKept, userBackupEngine } from "../lib/fleet/host/user-mode.mjs";
+import { DEFAULT_STOP_MS, SAVE_PROGRESS_MS, failWord, parseCredential, parseStop, procList, stopSave, sweepUid } from "../lib/fleet/host/user-save.mjs";
+import { POD_UID, stopSweep, untilSigtermKept, userBackupEngine, userDeps } from "../lib/fleet/host/user-mode.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
 const NOW = 1_800_000_000_000;
@@ -205,4 +205,67 @@ process.stdout.write(JSON.stringify({ ok: true, snapshot: ${JSON.stringify(snap(
   assert.equal(seen.secret.session_token, "TOKEN-st");
   assert.equal(seen.key, "the-repo-password\n");
   assert.deepEqual(readdirSync(env.shm), [], "the engine's tmpfs directory is gone after");
+});
+
+// ---- the stop's sweep (pod plan N2): opt-in, the pod's uid only, never by default
+
+test("the sweep is never made by default: no host.json flag, and a real user-mode host's stop doesn't call it", async () => {
+  const lines = [];
+  let called = 0;
+  const sweep = async () => { called++; return { proven: true }; };
+  assert.equal(await stopSweep({ cfg: {}, uid: POD_UID, sweep, say: (x) => lines.push(x) }), "off");
+  assert.equal(await stopSweep({ cfg: { stop_sweep: false }, uid: POD_UID, sweep, say: (x) => lines.push(x) }), "off");
+  assert.equal(called, 0);
+  assert.deepEqual(lines, []);
+  // (and through the host's own wiring: a state directory without the flag, a stop's save, no sweep)
+  const env = setup({ stop: STOP, cred: CRED, key: null });
+  const out = [];
+  const d = await userDeps(env.s, { terminated: new Promise(() => {}), out: (l) => out.push(JSON.parse(l)), listen: [], shm: env.shm, home: env.home, sweep });
+  const r = await d.stopSave({ pin: null });
+  assert.equal(r.code, 0);
+  assert.equal(called, 0, "no sweep without the flag");
+  assert.deepEqual(out.at(-1), { v: 1, saved: null });
+});
+
+test("the sweep with the flag: refused as root or as any uid but the pod's; made as the pod's uid", async () => {
+  for (const uid of [0, 1001, process.getuid() === POD_UID ? 4242 : process.getuid()]) {
+    const lines = [];
+    let called = 0;
+    const r = await stopSweep({ cfg: { stop_sweep: true }, uid, sweep: async () => { called++; return { proven: true }; }, say: (x) => lines.push(x) });
+    assert.equal(r, "refused", `uid ${uid}`);
+    assert.equal(called, 0, `uid ${uid}`);
+    assert.deepEqual(lines, [{ warning: "sweep_refused" }]);
+  }
+  const lines = [];
+  assert.equal(await stopSweep({ cfg: { stop_sweep: true }, uid: POD_UID, sweep: async ({ uid }) => ({ proven: uid === POD_UID }), say: (x) => lines.push(x) }), "proven");
+  assert.deepEqual(lines, []);
+  assert.equal(await stopSweep({ cfg: { stop_sweep: true }, uid: POD_UID, sweep: async () => ({ proven: false }), say: (x) => lines.push(x) }), "unproven");
+  assert.deepEqual(lines, [{ warning: "sweep_unproven" }]);
+});
+
+test("sweepUid: kills only the uid's other processes, spares itself, its ancestors and zombies, and proves none left", async () => {
+  // (pid 10 the agent (root), 20 a shell of the member that started the host, 30 the host, 40 an ssh session, 41 its
+  //  child, 50 a nohup job, 60 another user's, 70 a zombie of the member)
+  let procs = [
+    { pid: 10, ppid: 1, uid: 0 }, { pid: 20, ppid: 10, uid: 1000 }, { pid: 30, ppid: 20, uid: 1000 }, { pid: 40, ppid: 1, uid: 1000 },
+    { pid: 41, ppid: 40, uid: 1000 }, { pid: 50, ppid: 1, uid: 1000 }, { pid: 60, ppid: 1, uid: 1001 }, { pid: 70, ppid: 1, uid: 1000, zombie: true },
+  ];
+  const killed = [];
+  const r = await sweepUid({ uid: 1000, self: 30, list: () => procs, kill: (pid) => { killed.push(pid); procs = procs.filter((p) => p.pid !== pid); }, sleep: async () => {} });
+  assert.deepEqual(r, { proven: true, killed: 3 });
+  assert.deepEqual(killed.sort(), [40, 41, 50]);
+  // (a process that won't go: unproven at the bound, never a hang)
+  let t = 0;
+  const stuck = await sweepUid({ uid: 1000, self: 30, list: () => [{ pid: 30, ppid: 1, uid: 1000 }, { pid: 99, ppid: 1, uid: 1000 }], kill: () => {}, sleep: async () => {}, now: () => (t += 1000), ms: 5000 });
+  assert.equal(stuck.proven, false);
+});
+
+test("procList reads uid, ppid and zombie state from a /proc stand-in, skipping what doesn't read", () => {
+  const root = mkdtempSync(join(tmpdir(), "user-save-proc-"));
+  const put = (pid, status) => { mkdirSync(join(root, String(pid))); if (status) writeFileSync(join(root, String(pid), "status"), status); };
+  put(5, "Name:\tsh\nState:\tS (sleeping)\nPPid:\t1\nUid:\t1000\t1000\t1000\t1000\n");
+  put(6, "Name:\tz\nState:\tZ (zombie)\nPPid:\t5\nUid:\t1000\t1000\t1000\t1000\n");
+  put(7, null);
+  mkdirSync(join(root, "self"));
+  assert.deepEqual(procList({ root }).sort((a, b) => a.pid - b.pid), [{ pid: 5, ppid: 1, uid: 1000, zombie: false }, { pid: 6, ppid: 5, uid: 1000, zombie: true }]);
 });

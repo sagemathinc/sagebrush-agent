@@ -173,3 +173,42 @@ test("rates and faults: the host's own bucket; a store fault is a 503, a malform
   assert.equal((await W.send()).status, 500);
   assert.equal((await W.send(poll(), { c: W.ctx({ peek: async () => { throw new Error("D1 down"); } }) })).status, 500);
 });
+
+test("a fault after the signature verified (the host's bucket) is a 500 and is not charged to the source", async () => {
+  const W = await world();
+  const bucket = async (k, limit) => { if (k.startsWith("fleet-head:")) throw new Error("D1 down"); const c = (W.st.counts.get(k) ?? 0) + 1; W.st.counts.set(k, c); return c <= limit; };
+  assert.equal((await W.send(poll(), { c: W.ctx({ bucket }) })).status, 500);
+  assert.equal(W.st.counts.get("fleet-head-src:198.51.100.7") ?? 0, 0);
+});
+
+// (more rows: the receipt's clock, the held key's id, each bucket's owner, the form's edges, and a key pinned past the head)
+const body = (r) => JSON.parse(text(r.body));
+
+test("receipt times come from the Worker's clock, not the poll's ts", async () => {
+  const W = await world();
+  const r = await W.send(poll(), { q: { ts: NOW + 299_000 } });
+  assert.equal(r.status, 200);
+  const rec = body(r).body;
+  assert.deepEqual([rec.issued_at_ms, rec.expires_at_ms], [NOW, NOW + 60_000], "issued at the Worker's now, 60 s life");
+});
+test("a held key with the in-force raw key but another id is not used", async () => {
+  const W = await world();
+  W.st.held = [{ ...W.K1, id: newId() }];
+  const r = await W.send();
+  assert.deepEqual([r.status, body(r).reason], [403, "service_key_not_held"]);
+});
+test("the bucket is the host's, not the source's", async () => {
+  const W = await world();
+  for (let i = 0; i < FLEET_HEAD_RATE.limit; i++) assert.equal((await W.send()).status, 200);
+  assert.equal(body(await W.send(poll(), { over: { source: "203.0.113.9" } })).error, "rate");
+});
+test("an authenticated poll never charges the source", async () => {
+  const W = await world();
+  assert.equal((await W.send()).status, 200);
+  assert.equal(W.st.counts.get("fleet-head-src:198.51.100.7") ?? 0, 0);
+  W.st.failChain = true;
+  assert.equal((await W.send()).status, 503);
+  assert.equal(W.st.counts.get("fleet-head-src:198.51.100.7") ?? 0, 0);
+});
+test("a cap field is bad_form", async () => { const W = await world(); assert.equal(body(await W.send(poll(), { q: { fields: { cap: newId() } } })).error, "bad_form"); });
+test("skew edge accepted", async () => { const W = await world(); assert.equal((await W.send(poll(), { q: { ts: NOW - 300_000 } })).status, 200); });

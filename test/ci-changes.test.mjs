@@ -170,13 +170,16 @@ test("CLI: a push, a git failure, or a missing commit runs everything", () => {
 
 test("every script a gated job's steps run (and every script those run) is an input of that job: OWN or its closure agrees with test.yml", () => {
   const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split(/\r?\n/);
-  const JOB = { backup: "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
+  const JOB = { backup: "backup", "backup-release": "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
   const named = (text) => [...text.matchAll(/scripts\/[A-Za-z0-9._-]+/g)].map((m) => m[0]);
-  let job = null;
+  let job = null, name = null;
   const found = Object.fromEntries(Object.values(JOB).map((k) => [k, new Set()]));
   for (const line of yml) {
     const head = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
-    if (head) { job = JOB[head[1]] ?? null; continue; }
+    if (head) { name = head[1]; job = JOB[name] ?? null; continue; }
+    // (every job the gate can skip is one this row follows: a new gated job (a split, say) must be added to JOB)
+    const gated = /needs\.changes\.outputs\.([a-z]+)/.exec(line);
+    if (gated) assert.equal(job, gated[1], `${name}: gated on outputs.${gated[1]} but not in this row's JOB map`);
     // (a step's working-directory would make its bare script names relative to it, which this row doesn't follow:
     //  a gated job that uses one must change this row and the gate together)
     if (job) assert.ok(!/working-directory/.test(line), `${job}: a working-directory in a gated job (the gate's inputs need updating)`);
@@ -238,7 +241,7 @@ test("a %-escaped relative specifier resolves as Node resolves it (a URL): the d
 
 test("each slow job runs unless the gate ran and said false for THAT job (a failed gate or a missing output runs it)", () => {
   const yml = fs.readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8").split(/\r?\n/);
-  const JOB = { backup: "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
+  const JOB = { backup: "backup", "backup-release": "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" };
   const seen = {};
   let job = null;
   for (const line of yml) {

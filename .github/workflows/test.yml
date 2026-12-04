@@ -137,7 +137,13 @@ jobs:
         with:
           node-version: 24.21.0
       - run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
-      - run: cargo install --locked cargo-deny@0.18.9
+      # (cargo-deny 0.18.9: its upstream release binary, pinned by SHA-256 (the release's own .sha256 agrees), in seconds
+      #  where building it took minutes)
+      - run: |
+          curl -fsSL --retry 3 --max-time 120 -o "$RUNNER_TEMP/cargo-deny.tgz" https://github.com/EmbarkStudios/cargo-deny/releases/download/0.18.9/cargo-deny-0.18.9-x86_64-unknown-linux-musl.tar.gz
+          echo "491d04e4c05d7c92582e3d40ec94126c52472a546326a6d29473a5a4e73babd2  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP" cargo-deny-0.18.9-x86_64-unknown-linux-musl/cargo-deny
+          install -m 0755 "$RUNNER_TEMP/cargo-deny-0.18.9-x86_64-unknown-linux-musl/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
       - run: cargo deny --manifest-path backup/Cargo.toml check licenses sources
       - run: node scripts/backup-third-party.mjs --check
       - run: cargo test --locked --manifest-path backup/Cargo.toml --bins
@@ -153,6 +159,24 @@ jobs:
       # The hook check's positive control: a build WITH every test-only hook holds every name the script lists.
       - run: cargo build --locked --manifest-path backup/Cargo.toml --features test-pause-before-start,test-walk-hooks,test-upload-hooks
       - run: scripts/backup-hook-trace.sh backup/target/debug/sagebrush-agent-backup present
+
+  # The backup binary's shipped build, beside the job above (the same gate), so the integration rows and the two
+  # release builds run at once rather than one after the other.
+  backup-release:
+    needs: changes
+    # (a failed gate, or one that wrote no output, runs the job: only a gate that ran and said false skips it)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.backup != 'false') }}
+    # (a pinned image: the backup binary's C toolchain is part of its pin; scripts/backup-build.sh)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.21.0
+      - run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
       # The shipped build (init/run d3 §4.1): scripts/backup-build.sh, static musl, run from two different directories,
       # must produce byte-identical binaries, equal to the pin the root installer and the pinned runner accept
       # (lib/fleet/host/backup.sha256), and checked to name no dynamic loader (the launcher refuses one that does).

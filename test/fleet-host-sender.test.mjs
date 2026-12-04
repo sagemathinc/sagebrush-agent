@@ -430,6 +430,22 @@ test("a receiver's rate is its sender's: that agent's messages to the host wait 
   assert.equal(s.frames.at(-1).id, a2.id);
 });
 
+test("a very long queue of waiting messages (128,000, within the outbox's broadcast-expanded bound) schedules its next wake, never overflowing the stack", async () => {
+  const r = rig();
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const A = newId();
+  const m = put(r, H, { from_agent: A });
+  r.snd.kick(H); await settle();
+  await r.answer(s, s.frames[0], "retry", { reason: "rate", retry_after_ms: 60_000 });
+  // (128,000 more of A's messages to H, all waiting with it)
+  const real = r.outbox.pending.bind(r.outbox), many = Array.from({ length: 128_000 }, (_, i) => ({ ...m, id: `${m.id}-${i}`, at_ms: m.at_ms + 1 + i }));
+  r.outbox.pending = (h = null) => (h === H ? [...real(h), ...many] : real(h));
+  r.snd.kick(H); await settle();
+  assert.deepEqual(r.timers.delays(), [60_000], "woken when the first may go");
+  assert.equal(s.frames.length, 1, "nothing sent early");
+});
+
 test("a sender's rate wait never passes its message's own end: a message that ends sooner expires at its time, not after the wait", async () => {
   const r = rig();
   const H = newId(), s = fakeSession(H);

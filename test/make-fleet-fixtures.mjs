@@ -659,7 +659,7 @@ export async function build() {
   chain.push(...bindChain);
 
   // ---- 10b. backup repo bindings (pod-e2e-backup.md K1): "repo" device-chain entries, one live binding per
-  // (project, machine), replaced only by naming the key_fp it replaces; then the lookups a host makes (checkRepoKey)
+  // (project, machine), replaced only by naming the live binding's seq; then the lookups a host makes (checkRepoKey)
   // and the key fingerprint's exact bytes. The repo chain is the honest chain plus three bindings and one replacement.
   const saved10b = { seq, head, n: entries.length };
   const restore10b = () => { entries.length = saved10b.n; seq = saved10b.seq; head = saved10b.head; };
@@ -671,25 +671,42 @@ export async function build() {
   const fpA = repoFp(RP, RM1, repoKeyBytes(31)), fpB = repoFp(RP, RM2, repoKeyBytes(32)), fpA2 = repoFp(RP, RM1, repoKeyBytes(33));
   const repoAt = (mach, n, fp, extra = {}) => DROP({ project: RP, machine: mach, repo_id: repoId(n), key_fp: fp, ...extra });
   pushNext(B, bId, "repo", repoAt(RM1, 1, fpA));
+  const seqA1 = seq - 1; // (machine a's first binding: `seq` is the next entry's)
   pushNext(N, nId, "repo", repoAt(RM2, 2, fpB));
   const repoChainFirst = [...entries];
-  pushNext(B, bId, "repo", repoAt(RM1, 3, fpA2, { replaces: fpA }));
+  pushNext(B, bId, "repo", repoAt(RM1, 3, fpA2, { replaces: seqA1 }));
+  const seqA2 = seq - 1; // (machine a's live binding on the repo chain)
   const repoChain = [...entries];
-  // (and a re-key of machine a: the same repo, a new key, replacing fpA2)
-  pushNext(N, nId, "repo", repoAt(RM1, 3, repoFp(RP, RM1, repoKeyBytes(37)), { replaces: fpA2 }));
+  const backToRepoChain = () => { entries.length = repoChain.length; seq = seqA2 + 1; head = sha256b64(signedBytes("sb.device-chain.v1", JSON.parse(repoChain.at(-1)).signer, JSON.parse(repoChain.at(-1)).body)); };
+  // (and a re-key of machine a: the same repo, a new key, replacing the live binding)
+  pushNext(N, nId, "repo", repoAt(RM1, 3, repoFp(RP, RM1, repoKeyBytes(37)), { replaces: seqA2 }));
   const repoRekeyed = [...entries];
-  entries.length -= 1; seq -= 1; head = sha256b64(signedBytes("sb.device-chain.v1", JSON.parse(repoChain.at(-1)).signer, JSON.parse(repoChain.at(-1)).body));
+  backToRepoChain();
+  // (and a move of machine a to another repo that keeps its key: the binding changes, its key_fp doesn't)
+  pushNext(N, nId, "repo", repoAt(RM1, 7, fpA2, { replaces: seqA2 }));
+  const seqA3 = seq - 1;
+  const repoSameKey = [...entries];
+  // (the appends at that chain's head, made before going back)
+  const sameKeyStale = next(N, nId, "repo", repoAt(RM1, 8, repoFp(RP, RM1, repoKeyBytes(38)), { replaces: seqA2 }));
+  const sameKeyLive = next(N, nId, "repo", repoAt(RM1, 8, repoFp(RP, RM1, repoKeyBytes(38)), { replaces: seqA3 }));
+  backToRepoChain();
   const onRepo = (name, by, byId, extra, expect, kind) => ({ name, entries: repoChain, append: next(by, byId, "repo", extra, kind), expect });
   chain.push(
     { name: "repo: the repo chain replays (two machines of one project, one replaced)", entries: repoChain, expect: "ok" },
     onRepo("repo: a third machine, by a browser device (no tier)", B, bId, repoAt("machine-c", 4, repoFp(RP, "machine-c", repoKeyBytes(34))), "ok"),
     onRepo("repo: the same machine in another project", N, nId, { ...repoAt(RM1, 5, repoFp("proj_8", RM1, repoKeyBytes(35))), project: "proj_8" }, "ok"),
     onRepo("repo: a bound machine again, without replaces (a 'first key' over a live binding)", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36))), "bad_form"),
-    onRepo("repo: replacing with a stale key_fp (the binding before the live one)", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: fpA }), "bad_form"),
-    onRepo("repo: replacing by the live key_fp", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: fpA2 }), "ok"),
-    onRepo("repo: the same binding again, replacing itself", N, nId, repoAt(RM1, 3, fpA2, { replaces: fpA2 }), "bad_form"),
-    onRepo("repo: a new key for the same repo (a re-key)", N, nId, repoAt(RM1, 3, repoFp(RP, RM1, repoKeyBytes(37)), { replaces: fpA2 }), "ok"),
-    onRepo("repo: replaces on a machine with no binding", N, nId, repoAt("machine-c", 4, repoFp(RP, "machine-c", repoKeyBytes(34)), { replaces: fpA }), "bad_form"),
+    onRepo("repo: replacing a stale binding (the one before the live one)", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA1 }), "bad_form"),
+    onRepo("repo: replacing the live binding by its seq", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 }), "ok"),
+    onRepo("repo: replaces naming a key_fp, not a seq", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: fpA2 }), "bad_form"),
+    onRepo("repo: replaces naming another machine's binding", N, nId, repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 - 1 }), "bad_form"),
+    onRepo("repo: the same binding again, replacing itself", N, nId, repoAt(RM1, 3, fpA2, { replaces: seqA2 }), "bad_form"),
+    onRepo("repo: a new key for the same repo (a re-key)", N, nId, repoAt(RM1, 3, repoFp(RP, RM1, repoKeyBytes(37)), { replaces: seqA2 }), "ok"),
+    onRepo("repo: replaces on a machine with no binding", N, nId, repoAt("machine-c", 4, repoFp(RP, "machine-c", repoKeyBytes(34)), { replaces: seqA1 }), "bad_form"),
+    // (the binding moved to another repo and kept its key: a device still replacing the binding it saw before is
+    //  stale, though the key_fp it would have named is unchanged)
+    { name: "repo: after a move that kept the key, replacing the binding before it", entries: repoSameKey, append: sameKeyStale, expect: "bad_form" },
+    { name: "repo: after a move that kept the key, replacing the live binding", entries: repoSameKey, append: sameKeyLive, expect: "ok" },
     onRepo("repo: by the recovery key", R2, null, repoAt("machine-c", 4, repoFp(RP, "machine-c", repoKeyBytes(34))), "device_unknown", "recovery"),
     onRepo("repo: no machine", N, nId, repoAt(undefined, 4, fpA), "bad_form"),
     onRepo("repo: a machine id with a slash", N, nId, repoAt("m/x", 4, fpA), "bad_form"),
@@ -702,7 +719,7 @@ export async function build() {
     onRepo("repo: an extra field", N, nId, repoAt("machine-c", 4, fpA, { key: b64(repoKeyBytes(34)) }), "bad_form"),
     // (the control plane's case: a service key signs no chain entry, so it can neither set nor replace a binding)
     { name: "repo: signed with a service key", entries: repoChain, append: rawSeal("sb.device-chain.v1", { kind: "service", id: s1Id, alg: "ed25519", key: S1.key },
-      body("repo", repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: fpA2 })), S1), expect: "bad_signature" },
+      body("repo", repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 })), S1), expect: "bad_signature" },
   );
   restore10b();
   // (the removed device on the transfers' removed chain, as the bindings' row does)

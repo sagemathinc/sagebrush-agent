@@ -295,12 +295,14 @@ def apply(state: ChainState | None, data: bytes, ctx):
             refuse("bad_form", "an unbind names a live binding")
         end_binding(body["binding"])
     elif op == "repo":
-        # (pod-e2e-backup.md K1: any live device; a binding is replaced only by naming the key_fp it replaces)
+        # (pod-e2e-backup.md K1: any live device; a binding is replaced only by naming the live binding's seq, which no
+        #  other binding shares, where a key_fp can repeat)
         device_signer()
         at = _repo_key(body["project"], body["machine"])
         cur = repos.get(at)
-        if (body.get("replaces") != cur.key_fp) if cur is not None else ("replaces" in body):
-            refuse("bad_form", "a repo binding replaces the live one, by its key_fp, or none")
+        r = body.get("replaces")
+        if (type(r) is not int or r != cur.seq) if cur is not None else ("replaces" in body):
+            refuse("bad_form", "a repo binding replaces the live one, by its seq, or none")
         if cur is not None and cur.repo_id == body["repo_id"] and cur.key_fp == body["key_fp"]:
             refuse("bad_form", "the same repo binding again")
         repos[at] = RepoBinding(body["repo_id"], body["key_fp"], seq)

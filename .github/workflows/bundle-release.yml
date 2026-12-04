@@ -100,6 +100,16 @@ jobs:
           done
           for name in sagebrush-agent-bundle-linux-x64.tgz sagebrush-agent-pod-bundle-linux-x64.tgz; do
             f="$RUNNER_TEMP/in/$name"
+            # (a rerun after a partial attach: an asset already there by this name is accepted only if its bytes are
+            #  these, never replaced)
+            have=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --jq ".[] | select(.name == \"$name\") | .id")
+            if [ -n "$have" ]; then
+              gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$have" > "$RUNNER_TEMP/have.tgz"
+              [ "$(sha256sum "$RUNNER_TEMP/have.tgz" | cut -d' ' -f1)" = "$(sha256sum "$f" | cut -d' ' -f1)" ] \
+                || { echo "$name is already on release $RELEASE_ID with other bytes" >&2; exit 1; }
+              echo "$name already attached to $TAG (release $RELEASE_ID), the same bytes"
+              continue
+            fi
             # (to the event's release by its id: a deleted one is a 404, an asset already there a 422, never replaced)
             size=$(gh api --method POST -H "Content-Type: application/gzip" --input "$f" --jq .size \
               "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name")

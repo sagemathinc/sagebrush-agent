@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { accountProblem, claudeBinary, cliCreateServer, cliQuery, sdkGuard } from "../lib/claude-cli.mjs";
+import { accountProblem, CLAUDE_NOT_INSTALLED, claudeBinary, claudeVersionProblem, cliCreateServer, cliQuery, NOT_INSTALLED_TEXT, sdkGuard, turnBinary } from "../lib/claude-cli.mjs";
 import { permissionRules } from "../lib/server.mjs";
 import { briefOptions } from "../lib/brief.mjs";
 import { fakeAnthropic, toolResults } from "./fake-anthropic.mjs";
@@ -266,4 +266,18 @@ test("cli gate: the SDK's settings resolver never opens Claude Code's auth files
   assert.ok(t.includes("settings.json"), "the trace sees settings reads");
   assert.ok(!/\.credentials\.json|\.claude\.json"/.test(t), "no auth file opened");
   assert.equal(t.split("\n").filter((l) => l.includes("execve(")).length, 1, "no helper was executed");
+});
+
+test("no Claude Agent SDK (the pod flavor): no binary, and a turn fails at once with the typed not-installed error, nothing run", () => {
+  const none = () => { throw Object.assign(new Error("Cannot find module"), { code: "MODULE_NOT_FOUND" }); };
+  assert.equal(claudeBinary({ platform: "linux", arch: "x64", resolve: none }), null);
+  let ran = 0;
+  assert.equal(claudeVersionProblem(null, { run: () => { ran++; return { status: 0, stdout: "" }; } }), NOT_INSTALLED_TEXT);
+  assert.equal(ran, 0);
+  assert.equal(CLAUDE_NOT_INSTALLED, "claude_not_installed");
+  // (a turn's start: the typed error, before anything is spawned)
+  assert.throws(() => turnBinary({ resolve: none, run: () => { ran++; return { status: 0, stdout: "" }; } }), (e) => e.code === CLAUDE_NOT_INSTALLED && e.message === NOT_INSTALLED_TEXT);
+  assert.equal(ran, 0);
+  // (a binary that is there but isn't the pinned one: not this code; the caller says why)
+  assert.throws(() => turnBinary({ resolve: (n) => `/x/${n}`, run: () => ({ status: 0, stdout: "0.0.1 (Claude Code)" }) }), (e) => e.code === undefined && /not the pinned/.test(e.message));
 });

@@ -59,6 +59,10 @@ test("attach: write only, no checkout, runs nothing from the repository, checks 
   const upload = a.indexOf('"https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name"');
   assert.ok(check >= 0 && upload > check, "the sha256 checks come before any upload");
   assert.ok(a.includes("for name in sagebrush-agent-bundle-linux-x64.tgz sagebrush-agent-pod-bundle-linux-x64.tgz; do"), "both uploaded");
+  // (security review N1 on the pod flavor: a rerun accepts an asset already there only with these bytes, then goes on)
+  const have = a.indexOf('have=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets"');
+  const same = a.indexOf('|| { echo "$name is already on release $RELEASE_ID with other bytes" >&2; exit 1; }');
+  assert.ok(have >= 0 && same > have && upload > same, "an existing asset is compared before the upload is tried");
   assert.match(a, /\n          RELEASE_ID: \$\{\{ github\.event\.release\.id \}\}\n/);
   assert.doesNotMatch(code(a), /gh release upload/);
   assert.ok(a.indexOf('[ "$size" = "$(stat -c %s "$f")" ]') > upload, "the uploaded size is checked");

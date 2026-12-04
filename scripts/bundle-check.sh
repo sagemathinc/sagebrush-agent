@@ -6,7 +6,8 @@
 #   /usr/bin:/bin);
 # - the CLI prints its usage (its exit status 2, as for any usage);
 # - the installer travels inside it (a caller that checked the bundle's sha256 runs covered bytes);
-# - FLAVOR pod: no Claude Agent SDK in it (no @anthropic-ai package anywhere), and not over 80 MB;
+# - FLAVOR pod: no Claude Agent SDK in it (no @anthropic-ai package anywhere; the agent finds no Claude Code and says
+#   it isn't installed), and not over 80 MB;
 # - TAG: the stamped version is the tag's.
 set -eu
 bundle=${1:?usage: scripts/bundle-check.sh BUNDLE.tgz FLAVOR [TAG]} flavor=${2:?usage: scripts/bundle-check.sh BUNDLE.tgz FLAVOR [TAG]} tag=${3:-}
@@ -24,7 +25,12 @@ env -i HOME="$x" PATH=/usr/bin:/bin "$node" --input-type=module -e '
   const deps = Object.keys(pkg.dependencies ?? {});
   for (const d of deps) await import(d);
   await import("./lib/fleet/host/user-mode.mjs");
-  console.log(`bundle-check: ${deps.length} dependencies and the user-mode host load`);' "$tag"
+  // (the pod flavor: no Claude Code, said as such: a turn fails with the typed not-installed error)
+  if (process.argv[2] === "pod") {
+    const { claudeBinary, claudeVersionProblem, NOT_INSTALLED_TEXT } = await import("./lib/claude-cli.mjs");
+    if (claudeBinary() !== null || claudeVersionProblem(null) !== NOT_INSTALLED_TEXT) throw new Error("the pod flavor finds a Claude Code");
+  }
+  console.log(`bundle-check: ${deps.length} dependencies and the user-mode host load`);' "$tag" "$flavor"
 usage=$(env -i HOME="$x" PATH=/usr/bin:/bin "$node" bin/sagebrush-agent.mjs host --help 2>&1 || true)
 case $usage in "usage: sagebrush-agent host "*) ;; *) echo "bundle-check: no usage: $usage" >&2; exit 1 ;; esac
 test -f scripts/user-install.sh || { echo "bundle-check: no scripts/user-install.sh" >&2; exit 1; }

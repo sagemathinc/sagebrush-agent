@@ -507,6 +507,7 @@ test("a key that is there but can't be read is save_failed, never 'nothing to sa
       isTmpfs: () => true, fsx: { ...realFs, ...patch }, now: () => NOW, say: (x) => lines.push(x), every: () => 0, clearEvery: () => {}, run: async () => assert.fail("no engine call") });
     assert.equal(r.code, 4, name);
     assert.deepEqual(lines.at(-1), { save_failed: "error" }, name);
+    assert.ok(lines.some((l) => l.warning === "dev_repo_key_unreadable"), `${name}: said why`);
   }
   // (a key file that isn't private: there, but not usable)
   const env = setup({ stop: STOP, cred: CRED });

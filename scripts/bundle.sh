@@ -18,6 +18,14 @@ set -eu
 # (no ambient archiver options: TAR_OPTIONS could drop a member, GZIP change the bytes)
 unset TAR_OPTIONS GZIP XZ_OPT XZ_DEFAULTS
 out=${1:?usage: scripts/bundle.sh OUT.tgz}
+# (VERSION, checked first: SemVer exactly as written, no leading zeros, no build metadata; npm would otherwise normalize
+#  it, and the release's check of the stamped version against its tag would only catch that after the build)
+id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+if [ -n "${VERSION:-}" ]; then
+  case $VERSION in *[!0-9A-Za-z.-]*) echo "bundle: VERSION is not a version: $VERSION" >&2; exit 1 ;; esac
+  printf '%s\n' "$VERSION" | grep -Exq "(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-$id(\.$id)*)?" \
+    || { echo "bundle: VERSION is not a version: $VERSION" >&2; exit 1; }
+fi
 case $out in /*) ;; *) out=$(pwd)/$out ;; esac
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -35,7 +43,6 @@ run_npm() { env -i HOME="$work/home" PATH="$(dirname "$node"):/usr/bin:/bin" npm
 (cd "$work/src" && run_npm pack --pack-destination "$work/pack" >/dev/null 2>&1)
 tar -xzf "$work/pack"/*.tgz -C "$work"
 if [ -n "${VERSION:-}" ]; then
-  printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || { echo "bundle: VERSION is not a version: $VERSION" >&2; exit 1; }
   (cd "$work/package" && run_npm version "$VERSION" --no-git-tag-version --allow-same-version >/dev/null)
 fi
 (cd "$work/package" && run_npm ci --omit=dev >/dev/null)

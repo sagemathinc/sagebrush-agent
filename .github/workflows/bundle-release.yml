@@ -2,11 +2,12 @@
 # bundle (scripts/bundle.sh, stamped with the tag's version) is built from the tagged commit and attached to
 # that release as sagebrush-agent-bundle-linux-x64.tgz. A host installs from it (scripts/user-install.sh) by its sha256.
 # Two jobs, so nothing that can write the release runs code from the repository or the bundle:
-# - build (contents: read, no secrets, no id-token): refuses a tag whose commit isn't on main; builds twice from two
-#   directories and compares, checks the
-#   bundled agent runs with nothing but Node, and hands over the bundle as an artifact with its sha256 as an output;
+# - build (contents: read, no secrets, no id-token): builds the commit the release event named (github.sha), refusing
+#   it if the tag has since moved or the commit isn't on main; builds twice from two directories and compares, checks
+#   the bundled agent runs with nothing but Node, and hands over the bundle as an artifact with its sha256 as an output;
 # - attach (contents: write only): no checkout; downloads that artifact, checks its sha256 against build's output, and
-#   uploads it to the release. It never replaces an asset already there.
+#   uploads it to the release the event named, by its id (never by tag: a release deleted and replaced under the same
+#   tag gets nothing). It never replaces an asset already there.
 name: bundle-release
 
 on:
@@ -28,7 +29,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          ref: ${{ github.event.release.tag_name }}
+          # (the commit the event named: a tag moved since names another, refused below)
+          ref: ${{ github.sha }}
           # (the history, so the tag's commit can be checked against main)
           fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -37,8 +39,12 @@ jobs:
       - id: bundle
         env:
           TAG: ${{ github.event.release.tag_name }}
+          SHA: ${{ github.sha }}
         run: |
           case $TAG in v[0-9]*) ;; *) echo "not a version tag: $TAG" >&2; exit 1 ;; esac
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "checked out $(git rev-parse HEAD), the event named $SHA" >&2; exit 1; }
+          now=$(git rev-parse --verify -q "refs/tags/$TAG^{commit}") || { echo "the tag $TAG is gone" >&2; exit 1; }
+          [ "$now" = "$SHA" ] || { echo "the tag $TAG moved: $now, the release was published at $SHA" >&2; exit 1; }
           # (built only from reviewed code: the tag's commit must be on main)
           git merge-base --is-ancestor HEAD origin/main || { echo "the tag $TAG isn't on main" >&2; exit 1; }
           export VERSION=${TAG#v}
@@ -86,11 +92,16 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
           WANT: ${{ needs.build.outputs.sha256 }}
         run: |
           f="$RUNNER_TEMP/in/sagebrush-agent-bundle-linux-x64.tgz"
           case $WANT in *[!0-9a-f]*|'') echo "no sha256 from build" >&2; exit 1 ;; esac
+          case $RELEASE_ID in *[!0-9]*|'') echo "no release id" >&2; exit 1 ;; esac
           got=$(sha256sum "$f" | cut -d' ' -f1)
           [ "$got" = "$WANT" ] || { echo "artifact sha256 $got, build said $WANT" >&2; exit 1; }
-          gh release upload "$TAG" "$f" -R "$GITHUB_REPOSITORY"
-          echo "attached sagebrush-agent-bundle-linux-x64.tgz sha256=$got to $TAG"
+          # (to the event's release by its id: a deleted one is a 404, an asset already there a 422, never replaced)
+          size=$(gh api --method POST -H "Content-Type: application/gzip" --input "$f" --jq .size \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=sagebrush-agent-bundle-linux-x64.tgz")
+          [ "$size" = "$(stat -c %s "$f")" ] || { echo "uploaded $size bytes of $(stat -c %s "$f")" >&2; exit 1; }
+          echo "attached sagebrush-agent-bundle-linux-x64.tgz sha256=$got to $TAG (release $RELEASE_ID)"

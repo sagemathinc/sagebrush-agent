@@ -162,20 +162,14 @@ test("the token travels only in net.token's body: in no frame the sidecar writes
   assert.ok(!out.includes(tk.slice(4)), "no token in the sidecar's output");
 });
 
-test("wired: the process's own net channel asks Rust for each open's token, and a refusal ends the session with no socket", { timeout: 5000 }, async () => {
-  // (no makeChannel: the real net channel; the record is the session's, for a trusted audience's relay)
+test("wired: the process has no channel by default (the relay is gone), so a session ends at its record and asks Rust for no token", { timeout: 5000 }, async () => {
+  // (no makeChannel: the process's own default)
   const t = await live({ real: true });
   const fields = { fleet: "f".repeat(22), aud: "https://sagebrush.space", session: "s-1", host: "o".repeat(22), agent: "a".repeat(22), browser_gen: 2, host_gen: 1 };
   await t.push({ ...START("wss://sagebrush.space"), host_static_pub: Buffer.alloc(32, 7).toString("base64url") });
   await t.push({ to: "net", kind: "net.record" }, Buffer.from(JSON.stringify({ v: 1, body: fields })));
-  // (the channel's first attempt is on its own clock: wait for it, in real time, bounded)
-  for (let i = 0; i < 200 && asks(t).length === 0 && t.ended().length === 0; i++) await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(t.ended(), [], "the channel didn't end before asking");
-  const [a] = asks(t);
-  assert.equal(a?.resume_n, 0, "the first open asks for resume_n 0");
-  assert.match(a.request, /^[A-Za-z0-9_-]{21}[AQgw]$/);
-  await t.push({ to: "net", kind: "net.token_refused", request: a.request, reason: "unauthenticated" });
   for (let i = 0; i < 200 && t.ended().length === 0; i++) await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(t.ended(), ["the channel ended"]);
-  assert.equal(asks(t).length, 1, "no second ask after the refusal");
+  assert.deepEqual(t.ended(), ["no channel in this build"]);
+  assert.equal(asks(t).length, 0, "no token asked");
 });
+

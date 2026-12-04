@@ -11,7 +11,6 @@ import { FleetError, b64, newId, keyFromSeed, seal, sealAdd, applyChainEntry as 
 import { lockDir, realIo } from "../lib/fleet/host/store.mjs";
 import { acceptMessage1, openChannelStore, prologueBytes, STORE_NAME } from "../lib/fleet/channel/accept.mjs";
 import { HOST_SCOPE_KEY, STREAMS_SLOT_SUFFIX, allowsStreams, openBrowserSession } from "../lib/fleet/core/verify.mjs";
-import { appRecord } from "../lib/fleet/core/relay.mjs";
 import { message2Outcome } from "../lib/fleet/channel/message2.mjs";
 import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
@@ -566,16 +565,3 @@ test("allowsStreams on acceptMessage1's result: true for a signed streams record
   assert.equal(allowsStreams({ ...legacy, mode: "streams" }), false, "a mode laid over a legacy result doesn't count");
 });
 
-test("the relay's appRecord: the open's agent is the session's key, @host for a host-scope record; mode and scope in the identity", async (t) => {
-  const s = await setup(t);
-  const ctx = { aud: AUD, fleet: s.fleet, chain: s.chain, now: NOW, currentGen: () => 3 };
-  const row = { host: s.host, account: "acct", account_session: "as" };
-  const f = (sess, agent) => ({ role: "app", fleet: s.fleet, session: sess.body.session, agent, browser_gen: sess.body.browser_gen, host_gen: 3, resume_n: 0 });
-  const h = s.session(HOST), legacy = s.session();
-  const he = await openBrowserSession(h.record, "chachapoly", ctx), le = await openBrowserSession(legacy.record, "chachapoly", ctx);
-  const got = appRecord(he, f(h, HOST_SCOPE_KEY), "req", ctx, row);
-  assert.deepEqual([got.agent, got.mode, got.scope], ["@host", "streams", "host"]);
-  assert.equal(await code(() => appRecord(he, f(h, s.agent), "req", ctx, row)), "bad_form", "a host record under an agent's open");
-  assert.deepEqual([appRecord(le, f(legacy, s.agent), "req", ctx, row).mode, appRecord(le, f(legacy, s.agent), "req", ctx, row).scope], ["drive", "agent"]);
-  assert.equal(await code(() => appRecord(le, f(legacy, HOST_SCOPE_KEY), "req", ctx, row)), "bad_form", "an agent's record under the @host open");
-});

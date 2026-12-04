@@ -41,14 +41,18 @@ async function world() {
   const H = key(), host = newId(), K1 = serviceKey();
   await F.pin(K1);
   const st = { now: NOW, held: [K1], hostRow: { fleet: F.fleet, sign_key: H.raw, revoked: false }, gen: 1, grant: null, nonces: new Map(), counts: new Map(), spends: 0, failChain: false };
+  // (every read names the polling host's own fleet, and host where it takes one: a read for another is the handler's
+  //  fault, so it throws here and the row's status shows it)
+  const own = (fl, h = host) => { if (fl !== F.fleet || h !== host) throw new Error(`a read for ${fl}/${h}`); };
   const ctx = (over = {}) => ({
     aud: AUD, get now() { return st.now; },
     host: async (h) => (h === host ? st.hostRow : null),
-    currentGen: async () => st.gen,
+    currentGen: async (fl, h) => { own(fl, h); return st.gen; },
     bucket: async (k, limit) => { const c = (st.counts.get(k) ?? 0) + 1; st.counts.set(k, c); return c <= limit; },
     peek: async (k, limit) => (st.counts.get(k) ?? 0) < limit,
     nonces: {
       spend: async ({ fleet, host: h, nonce: nc, now }) => {
+        own(fleet, h);
         st.spends++;
         for (const [k, t] of st.nonces) if (k.startsWith(`${fleet}/${h}/`) && t < now - CHAIN_NONCE_KEEP_MS) st.nonces.delete(k);
         const k = `${fleet}/${h}/${nc}`;
@@ -57,8 +61,8 @@ async function world() {
         return true;
       },
     },
-    chain: async () => { if (st.failChain) throw new Error("D1 down"); return F.state; },
-    grant: async () => st.grant,
+    chain: async (fl) => { own(fl); if (st.failChain) throw new Error("D1 down"); return F.state; },
+    grant: async (fl, h) => { own(fl, h); return st.grant; },
     get serviceKeys() { return st.held; },
     ...over,
   });

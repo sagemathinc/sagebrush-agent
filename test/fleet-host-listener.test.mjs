@@ -390,7 +390,11 @@ test("SEC P1 (pre-auth): a flood of idle connections never starves an honest han
       await new Promise((r) => setTimeout(r, 5));
     }
   })();
-  await new Promise((r) => setTimeout(r, 300)); // (the bound is full of idle sockets by now)
+  // (the flood really running before the honest attempts start: more than 20 idle sockets opened, so the bound has been
+  //  full and evicting for a while; bounded, so a flood that can't open fails the row rather than hanging it)
+  const w0 = Date.now();
+  while (opened <= 20 && Date.now() - w0 < 10_000) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(opened > 20, `the flood really ran (${opened} opened in 10 s)`);
   const t0 = Date.now();
   let got = null;
   while (!got && Date.now() - t0 < 15_000) {
@@ -402,7 +406,6 @@ test("SEC P1 (pre-auth): a flood of idle connections never starves an honest han
   for (const w of sockets) w.terminate();
   assert.ok(got, `the honest handshake completed under the flood (${opened} idle sockets opened)`);
   assert.ok(Date.now() - t0 < 15_000);
-  assert.ok(opened > 20, "the flood really ran");
   got.ws.close();
 });
 

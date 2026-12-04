@@ -279,7 +279,15 @@ test("no Claude Agent SDK (the pod flavor): no binary, and a turn fails at once 
   assert.throws(() => turnBinary({ resolve: none, cached: () => null, run: () => { ran++; return { status: 0, stdout: "" }; } }), (e) => e.code === CLAUDE_NOT_INSTALLED && e.message === NOT_INSTALLED_TEXT);
   assert.equal(ran, 0);
   // (a binary that is there but isn't the pinned one: not this code; the caller says why)
-  assert.throws(() => turnBinary({ resolve: (n) => `/x/${n}`, run: () => ({ status: 0, stdout: "0.0.1 (Claude Code)" }) }), (e) => e.code === undefined && /not the pinned/.test(e.message));
+  // (a binary that is there: the package's own file present)
+  const pkgDir = tmpDir("sb-sdk-pkg-");
+  writeFileSync(join(pkgDir, "package.json"), "{}");
+  writeFileSync(join(pkgDir, "claude"), "#!/bin/sh\n", { mode: 0o755 });
+  assert.throws(() => turnBinary({ resolve: () => join(pkgDir, "package.json"), run: () => ({ status: 0, stdout: "0.0.1 (Claude Code)" }) }), (e) => e.code === undefined && /not the pinned/.test(e.message));
+  // (review: a package whose binary is missing, an install cut short, never shadows a cached copy)
+  const bare = tmpDir("sb-sdk-pkg-");
+  writeFileSync(join(bare, "package.json"), "{}");
+  assert.equal(claudeBinary({ platform: "linux", arch: "x64", resolve: () => join(bare, "package.json"), cached: () => "/cache/claude" }), "/cache/claude");
 });
 
 test("a turn with no Claude Code installs it first; a failed install fails the turn with its closed code; one that's there is never installed again", { skip: process.platform === "win32" }, async () => {

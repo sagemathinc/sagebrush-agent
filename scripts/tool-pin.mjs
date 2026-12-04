@@ -8,7 +8,7 @@
 //   tools: claude (the Claude Agent SDK's platform package that ships Claude Code; <version> is the SDK's), opencode
 
 import { createHash } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,10 +26,12 @@ export const TOOLS = Object.freeze({
 });
 export const pinFile = (tool) => fileURLToPath(new URL(`../lib/${tool}-pin.json`, import.meta.url));
 
-export function checkOut(tool, out) {
-  const target = resolve(out), pin = pinFile(tool);
+export function checkOut(tool, out, pin = pinFile(tool)) {
+  const target = resolve(out);
   let same = target === pin;
   try { same ||= realpathSync(target) === realpathSync(pin); } catch {}
+  // (the same file by another name too: a hard link)
+  try { const a = statSync(target), b = statSync(pin); same ||= a.dev === b.dev && a.ino === b.ino; } catch {}
   if (same) throw new Error(`the proposal can't be written over lib/${tool}-pin.json: that file changes only by a reviewed edit`);
   return target;
 }
@@ -67,7 +69,9 @@ async function main([tool, version, out, only]) {
       platforms[p] = await entry(tool, version, p, work);
       console.log(`${p}: ${platforms[p].size} B, ${Object.keys(platforms[p].files).length} files, ${platforms[p].bin} ${platforms[p].binSha256}`);
     }
-    writeFileSync(target, JSON.stringify({ proposal: true, tool, [TOOLS[tool].versionKey]: version, platforms }, null, 2) + "\n");
+    // (a new file put in place by rename: whatever else shares the old one's bytes keeps them)
+    writeFileSync(`${target}.tmp`, JSON.stringify({ proposal: true, tool, [TOOLS[tool].versionKey]: version, platforms }, null, 2) + "\n");
+    renameSync(`${target}.tmp`, target);
   } finally { rmSync(work, { recursive: true, force: true }); }
 }
 

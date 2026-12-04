@@ -25,6 +25,8 @@ export PATH
 LC_ALL=C
 export LC_ALL
 umask 022
+# (and none of the archivers' ambient options: TAR_OPTIONS could exclude a member of a hash-checked archive)
+unset TAR_OPTIONS GZIP XZ_OPT XZ_DEFAULTS
 set -eu
 
 # (one line, whatever the detail holds: a newline in an argument is a space here)
@@ -86,6 +88,11 @@ if [ "$uid" = 0 ]; then
 fi
 mkdir -p -- "$prefix"
 [ ! -L "$prefix" ] || die untrusted_path "the prefix is a link: $prefix"
+# (one install into a prefix at a time: a failing run's rollback would otherwise undo another run's finished install.
+#  The lock goes with the process, however it ends)
+command -v flock >/dev/null || die usage "flock (util-linux) is needed"
+exec 9>>"$prefix/.user-install.lock"
+flock -n 9 || die io "another install into $prefix is running"
 
 tmp='' stage='' in_txn=0
 # (an interrupted run that was swapping the parts in puts every previous part back; then the staging and temp
@@ -111,7 +118,8 @@ take node.tar "$node_in" "$node_sha"
 take bundle.tgz "$bundle_in" "$bundle_sha"
 take engine "$engine_in" "$engine_sha"
 
-# (S3: names first, before anything is written: none absolute, none with a .. component)
+# (S3: names first, before anything is written: none absolute, none with a .. component; and, after extraction, none
+#  with a newline)
 names_ok() { # TARFILE Z
   tar -t"$2"f "$1" 2>/dev/null | while IFS= read -r n; do
     case $n in /*|..|../*|*/..|*/../*) echo "$n"; exit 0 ;; esac
@@ -134,12 +142,18 @@ mkdir "$stage/node" "$stage/agent"
 # (tar's own messages kept out of the one line: the reason is the word, and the last line tar said)
 tar -x"$node_z"f "$tmp/node.tar" -C "$stage/node" --no-same-owner --no-same-permissions --strip-components=1 2>"$tmp/tar.err" || die extract_failed "Node tarball: $(tail -n 1 "$tmp/tar.err")"
 tar -xzf "$tmp/bundle.tgz" -C "$stage/agent" --no-same-owner --no-same-permissions --strip-components=1 2>"$tmp/tar.err" || die extract_failed "agent bundle: $(tail -n 1 "$tmp/tar.err")"
+# (every directory readable by its owner before the walk: an unreadable one would hide its members from tree_ok)
+chmod -R u+rwX -- "$stage/node" "$stage/agent" 2>/dev/null || die extract_failed "can't make the extracted tree readable"
 
 # (S3: the extracted tree: links stay inside it and are relative; nothing but directories, regular files and links;
 #  no hard link, no setuid or setgid file)
+nl='
+'
 tree_ok() { # ROOT
   # (the root's real path: links are resolved to real paths, so it is compared as one too, whatever links lie above it)
   r=$(realpath -- "$1")
+  # (a name with a newline is refused first: the walk below reads one name per line)
+  odd=$(find "$r" -name "*$nl*" -print -quit); [ -z "$odd" ] || { echo "a name with a newline: ${odd#$r/}"; return; }
   odd=$(find "$r" ! -type d ! -type f ! -type l -print -quit); [ -z "$odd" ] || { echo "not a file, directory or link: ${odd#$r/}"; return; }
   odd=$(find "$r" -type f -links +1 -print -quit); [ -z "$odd" ] || { echo "a hard link: ${odd#$r/}"; return; }
   odd=$(find "$r" -perm /6000 -print -quit); [ -z "$odd" ] || { echo "setuid or setgid: ${odd#$r/}"; return; }
@@ -162,6 +176,8 @@ pinf="$stage/agent/lib/fleet/host/backup.sha256"
 [ -f "$pinf" ] && [ ! -L "$pinf" ] || die engine_pin "the bundle has no lib/fleet/host/backup.sha256"
 pin=$(head -c 64 -- "$pinf")
 pinsz=$(wc -c < "$pinf")
+# (a NUL would vanish from the shell's reading below, and the host refuses it: refused here)
+[ "$(tr -d '\000' < "$pinf" | wc -c)" -eq "$pinsz" ] || die engine_pin "the bundle's backup.sha256 holds a NUL"
 { [ "$pinsz" -eq 88 ] || [ "$pinsz" -eq 89 ]; } && printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{64}' \
   && [ "$(cat -- "$pinf")" = "$pin  sagebrush-agent-backup" ] || die engine_pin "the bundle's backup.sha256 is not one pin line"
 [ "$pin" = "$engine_sha" ] || die engine_pin "the engine's sha256 $engine_sha is not the bundle's pin $pin"
@@ -207,8 +223,9 @@ in_txn=1
 for k in 1 2 3; do
   eval "dest=\$prefix/\$part_dest_$k src=\$part_src_$k name=\$part_dest_$k"
   if [ -e "$dest" ] || [ -L "$dest" ]; then
-    mv -T -- "$dest" "$stage/old-$k" 2>/dev/null || { rollback; die io "can't move the previous $name aside; the previous install is back"; }
+    # (recorded before the move: an interrupt between the two still finds it, and the rollback moves back only what is there)
     eval "part_old_$k=\$stage/old-$k"
+    mv -T -- "$dest" "$stage/old-$k" 2>/dev/null || { rollback; die io "can't move the previous $name aside; the previous install is back"; }
   fi
   if [ "${SB_USER_INSTALL_TEST_FAIL_PLACE:-}" = "$name" ] || ! mv -T -- "$src" "$dest" 2>/dev/null; then
     rollback; die io "can't move $name into place; the previous install is back"

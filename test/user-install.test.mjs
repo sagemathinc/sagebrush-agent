@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, statSync, symlinkSync, writeFileSync, linkSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const SCRIPT = new URL("../scripts/user-install.sh", import.meta.url).pathname;
@@ -242,13 +243,56 @@ test("review 9, 10, 11: one stderr line and nothing staged left, for a read-only
   refused(run(["--bogus\nsecond line"]), /^user-install: usage: unknown argument: --bogus second line$/m);
 });
 
+test("review 2 (at 05a03e9), 4: TAR_OPTIONS can't drop a member of a checked archive", { skip: !linux }, () => {
+  const f = fixtures();
+  const r = run(args(f), { env: { TAR_OPTIONS: "--exclude=index.js" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(existsSync(join(f.prefix, "sagebrush-agent/node_modules/dep/index.js")), "the excluded member is installed");
+});
+
+test("review 2 (at 05a03e9), 6: a link hidden in an unreadable directory, and a name with a newline, are refused in one line", { skip: !linux || process.getuid() === 0 }, () => {
+  // (the directory mode 000 in the archive: its entry appended with --mode, then the link inside it)
+  const f = fixtures({ bundleEdit: (p) => { mkdirSync(join(p, "shut")); symlinkSync("../../../../etc/passwd", join(p, "shut", "evil")); } });
+  const t = join(f.root, "shut.tar"), src = join(f.root, "src");
+  tar(["-cf", t, "--exclude=package/shut", "package"], src);
+  tar(["-rf", t, "--mode=000", "--no-recursion", "package/shut"], src);
+  tar(["-rf", t, "package/shut/evil"], src);
+  writeFileSync(f.bundle, gzipSync(readFileSync(t)));
+  refused(run(args(f)), /^user-install: unsafe_member: agent bundle: a link out of the tree: shut\/evil/);
+  assert.ok(!existsSync(join(f.prefix, "sagebrush-agent")));
+  assert.deepEqual(leftovers(f.prefix), []);
+  const g = fixtures({ bundleEdit: (p) => symlinkSync("../dep/index.js", join(p, "node_modules/.bin/two\nlines")) });
+  refused(run(args(g)), /^user-install: unsafe_member: agent bundle: a name with a newline: /);
+  assert.deepEqual(leftovers(g.prefix), []);
+  // (and // is the root, refused as / is)
+  refused(run(args(g, { prefix: "//" })), /^user-install: usage: --prefix must not be \//);
+});
+
+test("review 3 (at 422b0b8), 2: a second install into a prefix while one runs is refused, never overlapped", { skip: !linux }, () => {
+  const f = fixtures();
+  mkdirSync(f.prefix);
+  // (the lock held by another process for the whole run)
+  const r = spawnSync("flock", [join(f.prefix, ".user-install.lock"), "sh", SCRIPT, ...args(f)], { encoding: "utf8" });
+  refused(r, /^user-install: io: another install into .* is running$/m);
+  assert.ok(!existsSync(join(f.prefix, "sagebrush-agent")));
+  assert.deepEqual(leftovers(f.prefix), []);
+  // (and once it's free, the install goes ahead)
+  assert.equal(run(args(f)).status, 0);
+});
+
+test("review 3 (at 422b0b8), backlog: a pin with a NUL is refused, as the host refuses it", { skip: !linux }, () => {
+  const f = fixtures({ bundleEdit: (p) => { const q = join(p, "lib/fleet/host/backup.sha256"); writeFileSync(q, readFileSync(q, "utf8").replace("\n", "\0")); } });
+  refused(run(args(f)), /^user-install: engine_pin: .*NUL/);
+});
+
 const sudoOk = linux && process.env.SB_TEST_SUDO === "1" && spawnSync("sudo", ["-n", "true"]).status === 0;
 test("S1/B4 as root: inputs and the prefix's parent must be root-only; installed root-owned", { skip: !sudoOk && "SB_TEST_SUDO=1 with passwordless sudo" }, () => {
   const f = fixtures();
   // (the fixtures, as the user made them, are not root-owned: refused)
   refused(run(args(f), { sudo: true }), /^user-install: untrusted_path: .*not root-only/);
   // (root-owned copies under a root-only directory)
-  const safe = "/opt/sb-user-install-test-" + process.pid;
+  // (directly under /: a runner's /opt need not be root-only)
+  const safe = "/sb-user-install-test-" + process.pid;
   const sh = (cmd) => { const r = spawnSync("sudo", ["-n", "/bin/sh", "-c", cmd], { encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); };
   sh(`mkdir -m 0755 ${safe} ${safe}/in && cp ${f.node} ${f.bundle} ${f.engine} ${safe}/in/ && chmod 0644 ${safe}/in/*`);
   try {

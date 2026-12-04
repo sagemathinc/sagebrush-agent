@@ -156,7 +156,8 @@ tree_ok() { # ROOT
   odd=$(find "$r" -name "*$nl*" -print -quit); [ -z "$odd" ] || { echo "a name with a newline: ${odd#$r/}"; return; }
   odd=$(find "$r" ! -type d ! -type f ! -type l -print -quit); [ -z "$odd" ] || { echo "not a file, directory or link: ${odd#$r/}"; return; }
   odd=$(find "$r" -type f -links +1 -print -quit); [ -z "$odd" ] || { echo "a hard link: ${odd#$r/}"; return; }
-  odd=$(find "$r" -perm /6000 -print -quit); [ -z "$odd" ] || { echo "setuid or setgid: ${odd#$r/}"; return; }
+  # (files only: a directory takes setgid from a setgid parent, and the archive's own modes were checked from its listing)
+  odd=$(find "$r" -type f -perm /6000 -print -quit); [ -z "$odd" ] || { echo "setuid or setgid: ${odd#$r/}"; return; }
   find "$r" -type l | while IFS= read -r l; do
     t=$(readlink -- "$l")
     case $t in /*) echo "an absolute link: ${l#$r/} -> $t"; exit 0 ;; esac
@@ -226,11 +227,14 @@ for k in 1 2 3; do
     # (recorded before the move: an interrupt between the two still finds it, and the rollback moves back only what is there)
     eval "part_old_$k=\$stage/old-$k"
     mv -T -- "$dest" "$stage/old-$k" 2>/dev/null || { rollback; die io "can't move the previous $name aside; the previous install is back"; }
+    [ "${SB_USER_INSTALL_TEST_TERM_AT:-}" != "$name-aside" ] || kill -TERM $$
   fi
+  # (likewise the new part, recorded before it moves in: the rollback's move out finds nothing if it never did)
+  eval "part_new_$k=1"
   if [ "${SB_USER_INSTALL_TEST_FAIL_PLACE:-}" = "$name" ] || ! mv -T -- "$src" "$dest" 2>/dev/null; then
     rollback; die io "can't move $name into place; the previous install is back"
   fi
-  eval "part_new_$k=1"
+  [ "${SB_USER_INSTALL_TEST_TERM_AT:-}" != "$name-in" ] || kill -TERM $$
 done
 # (Node as installed, from its place: one that doesn't run there is never left installed)
 if [ "${SB_USER_INSTALL_TEST_FAIL_PLACE:-}" = node-run ] || ! "$prefix/node/bin/node" --version >/dev/null 2>&1; then

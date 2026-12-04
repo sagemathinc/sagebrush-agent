@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
-import { ensureOpencode, OPENCODE_PIN, pathVersion, resolveCli } from "../lib/fleet/host/cli-bins.mjs";
+import { ensureOpencode, onPath, OPENCODE_PIN, PINNED, probeVersion, resolveCli } from "../lib/fleet/host/cli-bins.mjs";
 import { validRuntime } from "../lib/fleet/host/user-clis.mjs";
 import { PLATFORMS } from "../scripts/tool-pin.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
@@ -68,10 +68,9 @@ test("resolveCli: the pinned one by default (each CLI by its own installer); PAT
   const onProgress = () => {};
   assert.deepEqual(await resolveCli({ cli: "codex" }, { pinned, onProgress }), { bin: "/c/codex", version: "0.171.0", source: "pinned" });
   assert.equal(seen[0].onProgress, onProgress, "progress passed through");
-  assert.deepEqual(await resolveCli({ cli: "opencode", bin: "path" }, { pinned, version: () => "opencode 1.0.0" }), { bin: "opencode", version: "opencode 1.0.0", source: "path" });
+  assert.deepEqual(await resolveCli({ cli: "opencode", bin: "path" }, { pinned, which: () => "/usr/local/bin/opencode", probe: async () => "opencode 1.0.0" }), { bin: "/usr/local/bin/opencode", version: "opencode 1.0.0", source: "path" });
   // (what a PATH binary says: its first line, cut; nothing when it doesn't run)
-  assert.equal(pathVersion("x", { run: () => ({ status: 0, stdout: "codex-cli 0.9.0\nmore\n" }) }), "codex-cli 0.9.0");
-  assert.equal(pathVersion("x", { run: () => ({ error: new Error("ENOENT") }) }), null);
+
 });
 
 test("validRuntime: bin may only be \"path\"; absent, the pinned binary", () => {
@@ -83,4 +82,41 @@ test("validRuntime: bin may only be \"path\"; absent, the pinned binary", () => 
 test("the pins and the resolver ship with the agent (package.json files)", () => {
   const files = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).files;
   for (const f of ["lib/opencode-pin.json", "lib/claude-pin.json", "lib/tool-fetch.mjs"]) assert.ok(files.includes(f), f);
+});
+
+test("review round 1 (b): PATH by its absolute path only, nothing there is <cli>_missing; the version asked without blocking and cut off; Claude Code's own version checked", { skip: process.platform !== "linux" }, async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const dir = tmpDir("sb-cli-path-");
+  const bin = join(dir, "abs"), rel = join(dir, "rel");
+  mkdirSync(bin); mkdirSync(rel);
+  writeFileSync(join(bin, "opencode"), "#!/bin/sh\necho opencode 2.0.0\n", { mode: 0o755 });
+  writeFileSync(join(rel, "opencode"), "#!/bin/sh\necho opencode 1.0.0\n", { mode: 0o755 });
+  // (a relative entry is never used; the absolute one is, and its version is the one said)
+  // (the relative entry names a real folder from this process's directory: it would be found if relative ones counted)
+  const { relative } = await import("node:path");
+  const relEntry = relative(process.cwd(), rel);
+  assert.equal(onPath("opencode", { PATH: `${relEntry}:${bin}` }), join(bin, "opencode"));
+  assert.equal(onPath("opencode", { PATH: relEntry }), null);
+  const r = await resolveCli({ cli: "opencode", bin: "path" }, { env: { PATH: `${relEntry}:${bin}` } });
+  assert.deepEqual(r, { bin: join(bin, "opencode"), version: "opencode 2.0.0", source: "path" });
+  await assert.rejects(resolveCli({ cli: "codex", bin: "path" }, { env: { PATH: bin } }), (e) => e.code === "codex_missing");
+  // (a --version that never ends: killed at the limit, null; the event loop keeps running meanwhile)
+  writeFileSync(join(bin, "stuck"), "#!/bin/sh\ntrap '' TERM\nsleep 30\n", { mode: 0o755 });
+  let ticks = 0;
+  const iv = setInterval(() => { ticks++; }, 10);
+  const t0 = Date.now();
+  assert.equal(await probeVersion(join(bin, "stuck"), { limitMs: 300 }), null);
+  clearInterval(iv);
+  assert.ok(Date.now() - t0 < 3000 && ticks >= 10, `not blocking: ${ticks} ticks in ${Date.now() - t0} ms`);
+  // (Claude Code that isn't the pinned release, even from node_modules: refused claude_version)
+  await assert.rejects(PINNED.claude({ binary: () => "/x/claude", probe: async () => "0.0.1 (Claude Code)", env: {} }), (e) => e.code === "claude_version");
+});
+
+test("review round 1 (b): a fresh machine with no cache folder at all: the first use makes it and installs", { skip: process.platform !== "linux" }, async () => {
+  const { join } = await import("node:path");
+  const env = { XDG_CACHE_HOME: join(tmpDir("sb-oc-fresh-"), "no", "cache", "yet") };
+  const f = server({ [URL0]: ARCHIVE });
+  const a = await ensureOpencode({ env, pin: PIN, platform: "linux-x64", fetchFn: f });
+  assert.deepEqual(readFileSync(a.bin), OC);
 });

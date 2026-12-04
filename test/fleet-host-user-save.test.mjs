@@ -377,6 +377,23 @@ test("the state directory inside the home is excluded by its literal path; one t
     now: () => NOW, say: (x) => reqs.push(x), every: () => 0, clearEvery: () => {},
     run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } })).code, 0);
   assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [s, join(s, "backup-cache"), tools]);
+  // (review round 1 (b): a CLI cache that is a link (here, to the member's own folder) is never excluded; one that
+  //  can't be named literally, or isn't there, is simply saved: the save goes on)
+  const work = join(home, "work");
+  mkdirSync(work, { recursive: true });
+  writeFileSync(join(work, "doc.txt"), "mine");
+  const linked = join(home, ".cache2");
+  mkdirSync(linked, { recursive: true });
+  symlinkSync(work, join(linked, "sagebrush-agent"));
+  for (const toolCache of [join(linked, "sagebrush-agent"), join(home, "c,d", "sagebrush-agent"), join(home, "missing", "sagebrush-agent")]) {
+    reqs.length = 0;
+    put(join(shm, "save.json"), JSON.stringify(CRED));
+    if (toolCache.includes("c,d")) mkdirSync(toolCache, { recursive: true });
+    assert.equal((await stopSave({ s, home, shm, cache: join(s, "backup-cache"), toolCache, pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+      now: () => NOW, say: (x) => reqs.push(x), every: () => 0, clearEvery: () => {},
+      run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } })).code, 0, toolCache);
+    assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [s, join(s, "backup-cache")], toolCache);
+  }
   for (const bad of ["a,b", "a[1]", "a*"]) {
     const sb = join(home, bad);
     mkdirSync(sb, { mode: 0o700 });

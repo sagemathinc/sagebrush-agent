@@ -52,8 +52,14 @@ jobs:
       # (the bumped tree's own dependencies, then the whole suite, as the test workflow runs it)
       - if: steps.diff.outputs.changed == 'true'
         run: npm ci --ignore-scripts
+      # (its counts, and each test it skipped with the reason, go into the PR's summary: a PR never claims a test ran
+      #  that didn't)
       - if: steps.diff.outputs.changed == 'true'
-        run: node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs"
+        run: |
+          set -o pipefail
+          node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs" 2>&1 | tee suite.log
+          { echo; echo "The test suite in the bump job:"; grep -E '^ℹ (tests|pass|fail|cancelled|skipped|todo) ' suite.log || true
+            echo "Skipped there:"; grep -E '^\s*﹣ ' suite.log || echo "  none"; } >> pin-bump-summary.txt
         env:
           # (the installer's root rows too, as the test workflow runs them on ubuntu)
           SB_TEST_SUDO: "1"
@@ -127,7 +133,7 @@ jobs:
           git commit -am "pins: weekly bump to npm's latest ($(date -u +%Y-%m-%d))"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${branch}"
           {
-            echo "The weekly pin bump (.github/workflows/pin-bump.yml, run ${GITHUB_RUN_ID}). The whole test suite passed on this change in the bump job, which had no write credential."
+            echo "The weekly pin bump (.github/workflows/pin-bump.yml, run ${GITHUB_RUN_ID}). The test suite passed on this change in the bump job, which had no write credential; its counts, and every test it skipped with the reason, are in the summary below."
             echo
             echo "Never merged automatically: it needs a security review and CI like any other PR. CI doesn't start by itself on a PR this workflow opens: close and reopen it to run CI."
             echo

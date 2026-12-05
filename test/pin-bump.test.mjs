@@ -307,6 +307,22 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
   assert.equal((y.match(/persist-credentials: false/g) ?? []).length, 2, "both checkouts keep no credential");
   // (automated review at 1088509 (1): both jobs check out main, so a manual run from another branch carries none of its commits)
   assert.equal((y.match(/\n          ref: main\n          persist-credentials: false\n/g) ?? []).length, 2, "both checkouts: main");
+  // (tests review on #348: the suite runs whenever there is a change, under the same condition as the upload the pr job
+  //  consumes, so a PR can never say "the whole suite passed" for a run that skipped it)
+  const changed = "if: steps.diff.outputs.changed == 'true'";
+  // (the bump job's steps, each from its "- " line; the three that matter, by what they run)
+  const steps = y.slice(y.indexOf("\n  bump:\n"), y.indexOf("\n  pr:\n")).split("\n      - ").slice(1);
+  const at = (re) => steps.findIndex((t) => re.test(t));
+  // (the second install: the bumped tree's own; the first runs before the bump)
+  const [install, suite, upload] = [steps.findLastIndex((t) => /run: npm ci --ignore-scripts/.test(t)), at(/node --test --test-force-exit "test\/\*\.test\.mjs"/), at(/uses: actions\/upload-artifact@/)];
+  assert.ok(install >= 0 && suite > install && upload > suite, "install, then the suite, then the upload");
+  for (const i of [install, suite, upload]) assert.ok(steps[i].startsWith(changed), `one condition on: ${steps[i].split("\n")[1] ?? steps[i]}`);
+  // (tests review on #349: the suite fails the job, and runs the root rows as the test workflow does)
+  assert.doesNotMatch(steps[suite], /continue-on-error/, "the suite's failure fails the job");
+  assert.match(steps[suite], /\n        env:\n(?:          #[^\n]*\n)*          SB_TEST_SUDO: "1"(?:\n|$)/, "the suite runs the root rows");
+  // (security N4 on #348: the summary's lines from the bumped code's output carry no backtick)
+  assert.equal((steps[suite].match(/suite\.log \| tr -d '`'/g) ?? []).length, 2, "both summary greps strip backticks");
+  assert.equal(y.split(changed).length - 1, 3, "only those three steps are conditional");
   for (const l of y.split("\n").filter((x) => /npm ci/.test(x) && !/^\s*#/.test(x))) assert.match(l, /npm ci --ignore-scripts$/, l);
   assert.match(y, /\n  bump:\n[\s\S]*?\n    permissions:\n      contents: read\n    outputs:/, "bump: exactly contents: read");
   assert.match(y, /\n  pr:\n[\s\S]*?\n    permissions:\n      contents: write\n      pull-requests: write\n    steps:/, "pr: exactly contents and pull-requests write");

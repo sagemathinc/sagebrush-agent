@@ -58,8 +58,9 @@ jobs:
         run: |
           set -o pipefail
           node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs" 2>&1 | tee suite.log
-          { echo; echo "The test suite in the bump job:"; grep -E '^ℹ (tests|pass|fail|cancelled|skipped|todo) ' suite.log || true
-            echo "Skipped there:"; grep -E '^\s*﹣ ' suite.log || echo "  none"; } >> pin-bump-summary.txt
+          # (the bumped code's own output, so no backtick: it could close the PR body's code fence (security N4))
+          { echo; echo "The test suite in the bump job:"; grep -E '^ℹ (tests|pass|fail|cancelled|skipped|todo) ' suite.log | tr -d '`' || true
+            echo "Skipped there:"; grep -E '^\s*﹣ ' suite.log | tr -d '`' || echo "  none"; } >> pin-bump-summary.txt
         env:
           # (the installer's root rows too, as the test workflow runs them on ubuntu)
           SB_TEST_SUDO: "1"

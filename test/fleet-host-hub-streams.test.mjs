@@ -482,3 +482,18 @@ test("user mode runs the listener's WebSocket keepalive on peers (with its deadl
   for (const kind of ["peer", "browser", "drive"]) keepAliveFor({ kind, keepalive: (...a) => calls.push([kind, ...a]) });
   assert.deepEqual(calls, [["peer"], ["browser", undefined, 0]]);
 });
+
+test("replies (automated review at cc8a532, 1): an open re-verifies the signer against the chain now, as kernel and terminal do: a device removed since the last recheck is refused, audited not-owner", async () => {
+  const w = world({ clock: manualClock() }), hub = hubOf(), runs = [], lines = [];
+  const H = serveStreams(hub, { providers: new Map([["replies", echo(runs)]]), agentExists: (a) => a === "a", audit: (l) => lines.push(l), host: "h1", streamsOpts: { clock: w.clock } });
+  const { s, cl } = w.session({ scope: "host" });
+  hub.admit(s);
+  const open = async (c, type, meta) => { const r = code(() => c.open(type, meta)); await w.run(); return r; };
+  assert.equal(await open(cl, "replies", { agent: "a" }), "ok", "the signer still in the chain");
+  const n = hub.rechecks;
+  assert.ok(n >= 1, "rechecked");
+  hub.chainOwner = false; // (removed from the chain; the session's cached flag still says live)
+  assert.equal(await open(cl, "replies", { agent: "a" }), "forbidden");
+  assert.deepEqual(lines.at(-1), { op: "stream", device: "dev1", host: "h1", scope: "host", type: "replies", outcome: "refuse", reason: "not-owner" });
+  H.stop();
+});

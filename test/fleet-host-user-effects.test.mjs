@@ -274,3 +274,19 @@ test("automated final round at c7c014d (3, 5): a start given up while its binary
   assert.ok(!h.turns.active(B), "no runner at all after the drain");
   await h.close();
 });
+
+test("automated final round at f649614 (2, 3): the resolver is asked from the agent's home; a start of an agent already running resolves and says nothing again, its runner keeping its binary", async () => {
+  const calls = [];
+  const h = await setup({ resolveCli: async (runtime, o) => { calls.push(o.cwd); return { bin: `/v${calls.length}/opencode`, version: `${calls.length}.0.0`, source: "path" }; } });
+  const A = newId();
+  h.agents.set(A, { config: entry(A) });
+  fs.mkdirSync(join(h.s, "agents", A, "home"), { recursive: true });
+  await h.fx.start(A, 1000);
+  assert.deepEqual(calls, [join(h.s, "agents", A, "home")]);
+  assert.equal(h.turns.binOf(A), "/v1/opencode");
+  await h.fx.start(A, 1000);
+  assert.equal(calls.length, 1, "not resolved again");
+  assert.equal(h.turns.binOf(A), "/v1/opencode");
+  assert.deepEqual(h.replies(A).filter((x) => x.type === "cli_bin").map((x) => x.bin), ["/v1/opencode"]);
+  await h.close();
+});

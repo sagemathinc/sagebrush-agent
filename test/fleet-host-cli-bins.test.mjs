@@ -147,3 +147,17 @@ test("automated final round at c7c014d (2, 4): a PATH entry with a link then \".
   // (none that can run: <cli>_missing)
   await assert.rejects(resolveCli({ cli: "opencode", bin: "path" }, { env: { PATH: join(root, "broken") } }), (e) => e.code === "opencode_missing");
 });
+
+test("automated final round at f649614 (2): PATH's binary is asked its version from where the turns run (cwd), as a shim that picks its release by folder answers them", { skip: process.platform !== "linux" }, async () => {
+  const { chmodSync, mkdirSync, writeFileSync } = await import("node:fs");
+  const root = tmpDir("sb-cli-cwd-");
+  mkdirSync(join(root, "bin"));
+  const shim = join(root, "bin", "opencode");
+  writeFileSync(shim, "#!/bin/sh\nif [ -f ./marker ]; then echo 2.0.0; else echo 1.0.0; fi\n");
+  chmodSync(shim, 0o755);
+  mkdirSync(join(root, "home"));
+  writeFileSync(join(root, "home", "marker"), "");
+  const env = { PATH: join(root, "bin") };
+  assert.equal((await resolveCli({ cli: "opencode", bin: "path" }, { env, cwd: join(root, "home") })).version, "2.0.0");
+  assert.equal((await resolveCli({ cli: "opencode", bin: "path" }, { env, cwd: root })).version, "1.0.0");
+});

@@ -169,3 +169,22 @@ test("automated final round at 01821ce: a platform lookup that names another rel
     assert.deepEqual(["package.json", "npm-shrinkwrap.json"].map((f) => readFileSync(join(root, f), "utf8")), before);
   }
 });
+
+test("the weekly job (.github/workflows/pin-bump.yml): the bumped code runs only with a read-only token; the job that can write runs none of it and takes only the pin files (B1)", () => {
+  const y = readFileSync(new URL("../.github/workflows/pin-bump.yml", import.meta.url), "utf8");
+  const job = (name) => { const m = new RegExp(`\\n  ${name}:\\n([\\s\\S]*?)(?=\\n  [a-z]+:\\n|$)`).exec(y); assert.ok(m, name); return m[1]; };
+  assert.match(y, /\npermissions: \{\}\n/, "no permissions by default");
+  const bump = job("bump"), pr = job("pr");
+  assert.match(bump, /permissions:\n\s+contents: read\n\s+outputs:/, "bump: contents: read, and nothing else");
+  assert.doesNotMatch(bump, /write/, "bump: no write permission");
+  assert.match(bump, /persist-credentials: false/);
+  assert.match(bump, /pin-bump\.mjs apply/);
+  assert.match(bump, /node --test/, "bump: the whole suite runs on the result");
+  assert.match(pr, /contents: write/);
+  assert.match(pr, /needs: bump/);
+  // (the writing job runs nothing from the bumped tree: no npm, no node, no script of the repository)
+  for (const line of pr.split("\n").filter((l) => !/^\s*#/.test(l))) assert.doesNotMatch(line, /(?:^|[\s;&|(])(?:npm|npx|node)\s|\bscripts\//, line);
+  assert.match(pr, /lib\/\(claude\|codex\|opencode\)-pin\\\.json\|package\\\.json\|npm-shrinkwrap\\\.json/, "pr: the file allowlist");
+  assert.match(pr, /gh pr create/);
+  assert.doesNotMatch(y, /gh pr merge|--auto\b|auto-merge/, "never merged automatically");
+});

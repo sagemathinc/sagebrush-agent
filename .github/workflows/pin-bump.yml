@@ -1,0 +1,111 @@
+# The weekly pin bump (pins can't go stale: the coordinator's condition on install on first use, Dec 4 2026). Two jobs,
+# so the bumped code never runs with a write credential (security review B1):
+# - bump: read-only token. scripts/pin-bump.mjs apply moves every pin that's behind npm's latest (and the Claude Agent
+#   SDK with it, npm --ignore-scripts), or refreshes the date of a stale pin that is still the latest; then the whole
+#   test suite runs on the result. Its output is a patch, uploaded as an artifact; nothing is pushed.
+# - pr: the only job with write permissions. It runs nothing from the bumped tree: it checks out main, refuses a
+#   patch that touches anything but the pin files and the SDK's two dependency files, applies it, and opens a pull
+#   request. The PR is never merged automatically: it goes through review like any other.
+# A pull request opened with this workflow's token doesn't start the test workflow by itself (GitHub's rule for
+# GITHUB_TOKEN); its owner closes and reopens it, or pushes to it, to run CI there.
+name: pin-bump
+
+on:
+  schedule:
+    - cron: "23 16 * * 1" # Mondays, 16:23 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pin-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.21.0
+      - run: npm ci --ignore-scripts
+      # (the state before: each pin, its age and npm's latest; behind or stale exits 1, which is why apply runs)
+      - run: node scripts/pin-bump.mjs check || true
+      - run: node scripts/pin-bump.mjs apply
+      - id: diff
+        run: |
+          git diff --binary > pin-bump.patch
+          if [ -s pin-bump.patch ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; else echo "changed=false" >> "$GITHUB_OUTPUT"; fi
+          node scripts/pin-bump.mjs check > pin-bump-summary.txt 2>&1 || true
+          git diff --stat >> pin-bump-summary.txt
+          cat pin-bump-summary.txt
+      # (the bumped tree's own dependencies, then the whole suite, as the test workflow runs it)
+      - if: steps.diff.outputs.changed == 'true'
+        run: npm ci --ignore-scripts
+      - if: steps.diff.outputs.changed == 'true'
+        run: node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs"
+      - if: steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pin-bump
+          path: |
+            pin-bump.patch
+            pin-bump-summary.txt
+          retention-days: 14
+
+  pr:
+    needs: bump
+    if: needs.bump.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pin-bump
+          path: ${{ runner.temp }}/pin-bump
+      # (only these files may change; anything else in the patch refuses the whole run)
+      - name: check the patch's files
+        env:
+          PATCH: ${{ runner.temp }}/pin-bump/pin-bump.patch
+        run: |
+          git apply --check "$PATCH"
+          bad=$(git apply --numstat "$PATCH" | cut -f3 | grep -vxE 'lib/(claude|codex|opencode)-pin\.json|package\.json|npm-shrinkwrap\.json' || true)
+          if [ -n "$bad" ]; then echo "the patch touches files it may not: $bad"; exit 1; fi
+      - name: open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATCH: ${{ runner.temp }}/pin-bump/pin-bump.patch
+          SUMMARY: ${{ runner.temp }}/pin-bump/pin-bump-summary.txt
+          REPO: ${{ github.repository }}
+        run: |
+          branch="pin-bump/$(date -u +%Y-%m-%d)-${GITHUB_RUN_ID}"
+          git apply "$PATCH"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -am "pins: weekly bump to npm's latest ($(date -u +%Y-%m-%d))"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${branch}"
+          {
+            echo "The weekly pin bump (.github/workflows/pin-bump.yml, run ${GITHUB_RUN_ID}). The whole test suite passed on this change in the bump job, which had no write credential."
+            echo
+            echo "Never merged automatically: it needs a security review and CI like any other PR. CI doesn't start by itself on a PR this workflow opens: close and reopen it to run CI."
+            echo
+            echo '```'
+            cat "$SUMMARY"
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --repo "$REPO" --base main --head "$branch" --title "pins: weekly bump to npm's latest ($(date -u +%Y-%m-%d))" --body-file "$RUNNER_TEMP/body.md"

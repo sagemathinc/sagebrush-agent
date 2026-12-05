@@ -170,6 +170,38 @@ test("automated final round at 01821ce: a platform lookup that names another rel
   }
 });
 
+test("a Claude bump leaves package.json as it was but for the SDK's version line, however npm rewrites the file; npm changing more than that refuses the bump (the weekly job's PR step takes only that line)", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpDir } = await import("./tmp-dirs.mjs");
+  const root = tmpDir("sb-pin-pkgline-");
+  mkdirSync(join(root, "lib"));
+  writeFileSync(join(root, "lib", "claude-pin.json"), JSON.stringify({ comment: "c", claudeCodeVersion: "2.1.330", sdkVersion: "0.3.330", pinnedAt: "2026-11-21", platforms: {} }, null, 1) + "\n");
+  const original = '{\n  "name": "x",\n  "files": ["bin/", "README.md"],\n  "dependencies": {\n    "@anthropic-ai/claude-agent-sdk": "0.3.330",\n    "ws": "8.22.0"\n  }\n}\n';
+  writeFileSync(join(root, "package.json"), original);
+  deps2(root, "0.3.330");
+  writeFileSync(join(root, "package.json"), original);
+  const newest = { claude: { version: "0.3.336", claudeCodeVersion: "2.1.336" } };
+  const node = (args) => { writeFileSync(args.at(-1), JSON.stringify({ platforms: {} })); };
+  // (npm reflows the whole file, as it does the "files" list)
+  const reflow = (extra = {}) => () => {
+    const o = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    o.dependencies[SDK] = "0.3.336"; Object.assign(o, extra);
+    writeFileSync(join(root, "package.json"), JSON.stringify(o, null, 4) + "\n");
+    const w = JSON.parse(readFileSync(join(root, "npm-shrinkwrap.json"), "utf8")); w.packages[`node_modules/${SDK}`].version = "0.3.336";
+    writeFileSync(join(root, "npm-shrinkwrap.json"), JSON.stringify(w, null, 2) + "\n");
+  };
+  apply("claude", newest, { root, run: { node, npm: reflow() } });
+  assert.equal(readFileSync(join(root, "package.json"), "utf8"), original.replace('"0.3.330"', '"0.3.336"'), "only the version line changed");
+  // (npm adding anything else: refused, everything put back)
+  writeFileSync(join(root, "package.json"), original);
+  deps2(root, "0.3.330"); writeFileSync(join(root, "package.json"), original);
+  const pin = readFileSync(join(root, "lib", "claude-pin.json"), "utf8");
+  assert.throws(() => apply("claude", { claude: { version: "0.3.337", claudeCodeVersion: "2.1.337" } }, { root, run: { node, npm: () => { reflow({ scripts: { postinstall: "x" } })(); const o = JSON.parse(readFileSync(join(root, "package.json"), "utf8")); o.dependencies[SDK] = "0.3.337"; writeFileSync(join(root, "package.json"), JSON.stringify(o)); const w = JSON.parse(readFileSync(join(root, "npm-shrinkwrap.json"), "utf8")); w.packages[`node_modules/${SDK}`].version = "0.3.337"; writeFileSync(join(root, "npm-shrinkwrap.json"), JSON.stringify(w)); } } }), /changed more than/);
+  assert.equal(readFileSync(join(root, "package.json"), "utf8"), original, "put back");
+  assert.equal(readFileSync(join(root, "lib", "claude-pin.json"), "utf8"), pin, "the pin put back");
+});
+
 test("the weekly job (.github/workflows/pin-bump.yml): the bumped code runs only with a read-only token; the job that can write runs none of it and takes only the pin files (B1)", () => {
   const y = readFileSync(new URL("../.github/workflows/pin-bump.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n"); // (a Windows checkout's line ends)
   const job = (name) => { const m = new RegExp(`\\n  ${name}:\\n([\\s\\S]*?)(?=\\n  [a-z]+:\\n|$)`).exec(y); assert.ok(m, name); return m[1]; };

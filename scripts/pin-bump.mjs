@@ -96,6 +96,14 @@ export function apply(tool, newest, { root = ROOT, run = { node, npm: (args) => 
         const wrap = JSON.parse(readFileSync(join(root, "npm-shrinkwrap.json"), "utf8"));
         const name = SOURCES.claude.pkg;
         if (pkg.dependencies?.[name] !== v || wrap.packages?.[`node_modules/${name}`]?.version !== v) throw new Error(`npm didn't record ${name}@${v} in package.json and npm-shrinkwrap.json`);
+        // (package.json as it was but for the SDK's version line: npm rewrites the whole file (it reflows lists), and the
+        //  weekly job's PR step takes a package.json change only if it is that one line)
+        const [pkgPath, pkgText] = deps[0];
+        const line = new RegExp(`("${name.replace(/[/.]/g, "\\$&")}": ")[^"]+(")`);
+        if (!line.test(pkgText)) throw new Error(`package.json has no ${name} line to move`);
+        const next = pkgText.replace(line, `$1${v}$2`);
+        if (JSON.stringify(JSON.parse(next)) !== JSON.stringify(pkg)) throw new Error("package.json: npm changed more than the SDK's version");
+        writeFileSync(pkgPath, next);
       } catch (e) { back(); throw e; }
     }
   } finally { rmSync(work, { recursive: true, force: true }); }

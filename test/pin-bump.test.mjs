@@ -3,12 +3,21 @@
 // A stand-in for fetch; no network.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { writeFileSync as wfs } from "node:fs";
+import { join as pjoin } from "node:path";
 import { test } from "node:test";
 import { resolveCli } from "../lib/fleet/host/cli-bins.mjs";
 import { pinAgeDays, STALE_DAYS } from "../lib/tool-fetch.mjs";
 import { apply, compare, exitCode, latest, npmInstallArgs, refreshDate, SOURCES, versionOrder } from "../scripts/pin-bump.mjs";
 
 const DAY = 86_400_000;
+const SDK = "@anthropic-ai/claude-agent-sdk";
+/** A checkout's package.json and npm-shrinkwrap.json at SDK release v (also npm's stand-in, moving both to v). */
+function deps2(root, v) {
+  wfs(pjoin(root, "package.json"), JSON.stringify({ dependencies: { [SDK]: v } }, null, 2) + "\n");
+  wfs(pjoin(root, "npm-shrinkwrap.json"), JSON.stringify({ packages: { [`node_modules/${SDK}`]: { version: v } } }, null, 2) + "\n");
+}
+async function deps(root, v = "0.3.330") { deps2(root, v); }
 const at = (d) => Date.parse(`${d}T00:00:00Z`);
 
 test("every pin carries the day it was pinned", () => {
@@ -100,6 +109,7 @@ test("review round 1 (d): a Claude bump makes the new pin before it moves the SD
   mkdirSync(join(root, "lib"));
   const old = { comment: "c", claudeCodeVersion: "2.1.330", sdkVersion: "0.3.330", pinnedAt: "2026-11-21", platforms: {} };
   writeFileSync(join(root, "lib", "claude-pin.json"), JSON.stringify(old, null, 1) + "\n");
+  await deps(root);
   const newest = { claude: { version: "0.3.336", claudeCodeVersion: "2.1.336" } };
   const calls = [];
   // (the platform fetch fails: npm never runs, the pin is untouched)
@@ -108,7 +118,7 @@ test("review round 1 (d): a Claude bump makes the new pin before it moves the SD
   assert.deepEqual(JSON.parse(readFileSync(join(root, "lib", "claude-pin.json"), "utf8")), old);
   // (it works: the pin first, then npm, then the new pin written)
   calls.length = 0;
-  apply("claude", newest, { root, run: { node: (args) => { calls.push("pin"); writeFileSync(args.at(-1), JSON.stringify({ platforms: { "linux-x64": { url: "u" } } })); }, npm: (args) => { calls.push(`npm ${args.at(-1)}`); } } });
+  apply("claude", newest, { root, run: { node: (args) => { calls.push("pin"); writeFileSync(args.at(-1), JSON.stringify({ platforms: { "linux-x64": { url: "u" } } })); }, npm: (args) => { calls.push(`npm ${args.at(-1)}`); deps2(root, "0.3.336"); } } });
   assert.deepEqual(calls, ["pin", "npm @anthropic-ai/claude-agent-sdk@0.3.336"]);
   const now = JSON.parse(readFileSync(join(root, "lib", "claude-pin.json"), "utf8"));
   assert.equal(now.sdkVersion, "0.3.336");
@@ -137,6 +147,7 @@ test("automated final round at 01821ce: a platform lookup that names another rel
   const old = { comment: "c", claudeCodeVersion: "2.1.330", sdkVersion: "0.3.330", pinnedAt: "2026-11-21", platforms: {} };
   const pinPath = join(root, "lib", "claude-pin.json");
   writeFileSync(pinPath, JSON.stringify(old, null, 1) + "\n");
+  await deps(root);
   const newest = { claude: { version: "0.3.336", claudeCodeVersion: "2.1.336" } };
   const node = (args) => { writeFileSync(args.at(-1), JSON.stringify({ platforms: { "linux-x64": { url: "u" } } })); };
   const calls = [];
@@ -148,4 +159,13 @@ test("automated final round at 01821ce: a platform lookup that names another rel
   chmodSync(pinPath, 0o644);
   assert.throws(() => apply("claude", newest, { root, run: { node, npm: () => { throw new Error("npm failed"); } } }), /npm failed/);
   assert.deepEqual(JSON.parse(readFileSync(pinPath, "utf8")), old, "the pin put back");
+  // (automated final round at 3d487f8 (2, 3): npm moves only the manifest (a read-only shrinkwrap), or nothing (save=false),
+  //  yet exits 0: refused, and the pin, manifest and shrinkwrap are all as they were)
+  const before = ["package.json", "npm-shrinkwrap.json"].map((f) => readFileSync(join(root, f), "utf8"));
+  const onlyManifest = () => { writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { [SDK]: "0.3.336" } })); };
+  for (const npm of [onlyManifest, () => {}]) {
+    assert.throws(() => apply("claude", newest, { root, run: { node, npm } }), /didn't record/);
+    assert.deepEqual(JSON.parse(readFileSync(pinPath, "utf8")), old);
+    assert.deepEqual(["package.json", "npm-shrinkwrap.json"].map((f) => readFileSync(join(root, f), "utf8")), before);
+  }
 });

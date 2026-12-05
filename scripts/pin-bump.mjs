@@ -86,7 +86,17 @@ export function apply(tool, newest, { root = ROOT, run = { node, npm: (args) => 
       : { comment: old.comment, version: v, pinnedAt: today(), platforms: p.platforms };
     writeFileSync(pinPath, JSON.stringify(next, null, 1) + "\n");
     if (tool === "claude") {
-      try { run.npm(npmInstallArgs(SOURCES.claude.pkg, v)); } catch (e) { writeFileSync(pinPath, oldText); throw e; }
+      // (the manifest and shrinkwrap as they were, put back with the pin if npm fails or doesn't record the release
+      //  in both: npm's own config (save=false) or a file it can't write never leaves the versions apart)
+      const deps = ["package.json", "npm-shrinkwrap.json"].map((f) => [join(root, f), readFileSync(join(root, f), "utf8")]);
+      const back = () => { writeFileSync(pinPath, oldText); for (const [f, t] of deps) writeFileSync(f, t); };
+      try {
+        run.npm(npmInstallArgs(SOURCES.claude.pkg, v));
+        const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+        const wrap = JSON.parse(readFileSync(join(root, "npm-shrinkwrap.json"), "utf8"));
+        const name = SOURCES.claude.pkg;
+        if (pkg.dependencies?.[name] !== v || wrap.packages?.[`node_modules/${name}`]?.version !== v) throw new Error(`npm didn't record ${name}@${v} in package.json and npm-shrinkwrap.json`);
+      } catch (e) { back(); throw e; }
     }
   } finally { rmSync(work, { recursive: true, force: true }); }
 }

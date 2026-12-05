@@ -8,10 +8,14 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cliQuery } from "../lib/claude-cli.mjs";
+import { CLAUDE_PIN, cliQuery } from "../lib/claude-cli.mjs";
 import { CLAUDE_PATH_REASONS, ClaudePathError, minimalEnv } from "../lib/claude-path.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
+// (the stand-in answers as the pinned release does, whatever lib/claude-pin.json says: a pin bump never breaks these rows;
+//  OTHER is a release the pin isn't)
+const SAYS = `echo '${CLAUDE_PIN} (Claude Code)'`;
+const OTHER = CLAUDE_PIN.replace(/\d+$/, (n) => String(Number(n) + 1));
 const AGENT = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 // (the chat CLI, where --claude-path is parsed: the entry above only dispatches to it)
 const CHAT = fileURLToPath(new URL("../bin/sagebrush-agent-chat.mjs", import.meta.url));
@@ -59,7 +63,7 @@ test("claude-path wire: a refused path exits 3 with its reason word alone on std
 test("claude-path wire: no fallback: a refused --claude-path never runs the bundled Claude Code or a claude on PATH", { skip }, () => {
   const b = base();
   const marker = join(b, "path-claude-ran");
-  exe(b, "claude", `#!/bin/sh\ntouch ${marker}\necho '2.1.330 (Claude Code)'\n`);
+  exe(b, "claude", `#!/bin/sh\ntouch ${marker}\n${SAYS}\n`);
   const r = spawnSync(process.execPath, [AGENT, "--pair-stdin", "--origin", ORIGIN, "--port", "0", "--claude-path", join(b, "nope")],
     { env: { ...ENV, PATH: `${b}:${ENV.PATH}` }, encoding: "utf8", input: PAIR, timeout: 20_000 });
   assert.equal(r.status, 3);
@@ -77,7 +81,7 @@ test("claude-path wire: an API key or provider with --claude-path is refused (it
 
 test("claude-path wire: on a host with a sane root, a good chosen binary is bound and the agent listens; version variants refuse", { skip: skipBind, timeout: 60_000 }, async () => {
   const b = base();
-  const good = exe(b, "claude", "#!/bin/sh\necho '2.1.330 (Claude Code)'\n");
+  const good = exe(b, "claude", `#!/bin/sh\n${SAYS}\n`);
   const listened = await new Promise((resolve) => {
     const c = spawn(process.execPath, [AGENT, "--pair-stdin", "--origin", ORIGIN, "--port", "0", "--claude-path", good], { env: ENV, stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -86,7 +90,7 @@ test("claude-path wire: on a host with a sane root, a good chosen binary is boun
     setTimeout(() => { c.kill(); resolve(out); }, 30_000);
   });
   assert.match(listened, /^\{"v":1,"listening":\d+\}\n$/);
-  for (const [body, word] of [["echo '2.1.331 (Claude Code)'", "version_mismatch"], ["echo '2.1.330 (Claude Code) '", "version_unknown"], ["exit 1", "no_answer"]]) {
+  for (const [body, word] of [[`echo '${OTHER} (Claude Code)'`, "version_mismatch"], [`echo '${CLAUDE_PIN} (Claude Code) '`, "version_unknown"], ["exit 1", "no_answer"]]) {
     const f = exe(b, `c${word}`, `#!/bin/sh\n${body}\n`);
     const r = run(["--pair-stdin", "--origin", ORIGIN, "--port", "0", "--claude-path", f], { input: PAIR });
     assert.equal(r.status, 3, word);

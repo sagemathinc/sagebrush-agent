@@ -453,3 +453,25 @@ test("automated final round at 1f05c81: a long unfinished line truncated and the
   assert.equal(st2.sent.filter((m) => m.t === "skipped").length, 0);
   st2.close("cancel");
 });
+
+test("automated final round at 11bf674: a resume from a cursor whose first caught_up waits for credit while the file is rewritten resets and replays", async () => {
+  const h = setup();
+  const f = h.file();
+  fs.writeFileSync(f, '{"n":1}\n{"n":2}\n');
+  const st = fakeStream();
+  const send = st.send.bind(st);
+  let release = null;
+  st.send = (b) => {
+    if (release === null && JSON.parse(new TextDecoder().decode(b)).t === "caught_up") return new Promise((r) => { release = () => r(send(b)); });
+    return send(b);
+  };
+  h.p({}).run(st, { agent: A, from: 16 });
+  await h.tick();
+  assert.equal(typeof release, "function");
+  fs.writeFileSync(f, '{"n":10}\n{"n":20}\n{"n":30}\n');
+  release();
+  await h.tick();
+  await h.tick();
+  assert.deepEqual(st.sent.map((m) => m.t === "rec" ? `${m.rec.n}@${m.next}` : m.t === "caught_up" ? `caught_up@${m.next}` : m.t), ["caught_up@16", "reset", "10@9", "20@18", "30@27"]);
+  st.close("cancel");
+});

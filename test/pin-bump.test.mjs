@@ -260,6 +260,11 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
   for (const [what, make] of Object.entries(refused)) assert.notEqual(run(make), 0, `refused: ${what}`);
   // (and the jobs' own settings, exactly)
   assert.equal((y.match(/persist-credentials: false/g) ?? []).length, 2, "both checkouts keep no credential");
+  // (tests review on #348: the suite runs whenever there is a change, under the same condition as the upload the pr job
+  //  consumes, so a PR can never say "the whole suite passed" for a run that skipped it)
+  const changed = "if: steps.diff.outputs.changed == 'true'";
+  assert.ok(y.includes(`      - ${changed}\n        run: npm ci --ignore-scripts\n      - ${changed}\n        run: node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs"\n      - ${changed}\n        uses: actions/upload-artifact@`), "install, suite and upload: one condition, in that order");
+  assert.equal(y.split(changed).length - 1, 3, "only those three steps are conditional");
   for (const l of y.split("\n").filter((x) => /npm ci/.test(x) && !/^\s*#/.test(x))) assert.match(l, /npm ci --ignore-scripts$/, l);
   assert.match(y, /\n  bump:\n[\s\S]*?\n    permissions:\n      contents: read\n    outputs:/, "bump: exactly contents: read");
   assert.match(y, /\n  pr:\n[\s\S]*?\n    permissions:\n      contents: write\n      pull-requests: write\n    steps:/, "pr: exactly contents and pull-requests write");

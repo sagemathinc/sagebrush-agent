@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { writeFileSync as wfs } from "node:fs";
-import { join as pjoin } from "node:path";
+import { join, join as pjoin } from "node:path";
 import { test } from "node:test";
 import { resolveCli } from "../lib/fleet/host/cli-bins.mjs";
 import { pinAgeDays, STALE_DAYS } from "../lib/tool-fetch.mjs";
@@ -200,4 +200,114 @@ test("a Claude bump leaves package.json as it was but for the SDK's version line
   assert.throws(() => apply("claude", { claude: { version: "0.3.337", claudeCodeVersion: "2.1.337" } }, { root, run: { node, npm: () => { reflow({ scripts: { postinstall: "x" } })(); const o = JSON.parse(readFileSync(join(root, "package.json"), "utf8")); o.dependencies[SDK] = "0.3.337"; writeFileSync(join(root, "package.json"), JSON.stringify(o)); const w = JSON.parse(readFileSync(join(root, "npm-shrinkwrap.json"), "utf8")); w.packages[`node_modules/${SDK}`].version = "0.3.337"; writeFileSync(join(root, "npm-shrinkwrap.json"), JSON.stringify(w)); } } }), /changed more than/);
   assert.equal(readFileSync(join(root, "package.json"), "utf8"), original, "put back");
   assert.equal(readFileSync(join(root, "lib", "claude-pin.json"), "utf8"), pin, "the pin put back");
+});
+
+test("the weekly job (.github/workflows/pin-bump.yml): the bumped code runs only with a read-only token; the job that can write runs none of it and takes only the pin files (B1)", () => {
+  const y = readFileSync(new URL("../.github/workflows/pin-bump.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n"); // (a Windows checkout's line ends)
+  const job = (name) => { const m = new RegExp(`\\n  ${name}:\\n([\\s\\S]*?)(?=\\n  [a-z]+:\\n|$)`).exec(y); assert.ok(m, name); return m[1]; };
+  assert.match(y, /\npermissions: \{\}\n/, "no permissions by default");
+  const bump = job("bump"), pr = job("pr");
+  assert.match(bump, /permissions:\n\s+contents: read\n\s+outputs:/, "bump: contents: read, and nothing else");
+  assert.doesNotMatch(bump, /write/, "bump: no write permission");
+  assert.match(bump, /persist-credentials: false/);
+  assert.match(bump, /pin-bump\.mjs apply/);
+  assert.match(bump, /node --test/, "bump: the whole suite runs on the result");
+  // (automated final round at 1d7a192, backlog: the suite's failure still fails the step through the tee, and its
+  //  counts and skipped tests go into the summary the PR shows)
+  assert.match(bump, /set -o pipefail\n\s+node scripts\/tmp-guard\.mjs -- node --test [^\n]*\| tee suite\.log\n/, "bump: the suite's status survives the tee");
+  assert.match(bump, /Skipped there:"; grep -E '\^\\s\*﹣ ' suite\.log/, "bump: each skipped test in the summary");
+  assert.match(bump, /grep -E '\^ℹ \(tests\|pass\|fail\|cancelled\|skipped\|todo\) ' suite\.log/, "bump: the suite's counts in the summary");
+  assert.match(pr, /contents: write/);
+  assert.match(pr, /needs: bump/);
+  // (the writing job runs nothing from the bumped tree: no npm, no node, no script of the repository)
+  for (const line of pr.split("\n").filter((l) => !/^\s*#/.test(l))) assert.doesNotMatch(line, /(?:^|[\s;&|(])(?:npm|npx|node)\s|\bscripts\//, line);
+  assert.match(pr, /lib\/\(claude\|codex\|opencode\)-pin\\\.json\|package\\\.json\|npm-shrinkwrap\\\.json/, "pr: the file allowlist");
+  assert.match(pr, /gh pr create/);
+  assert.doesNotMatch(y, /gh pr merge|--auto\b|auto-merge/, "never merged automatically");
+});
+
+test("tests review on #348: the pr job's own checks, run with bash on crafted patches: only a version move of the allowed files passes", { skip: process.platform !== "linux" }, async () => {
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const { mkdirSync, symlinkSync, chmodSync } = await import("node:fs");
+  const { tmpDir } = await import("./tmp-dirs.mjs");
+  const y = readFileSync(new URL("../.github/workflows/pin-bump.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n"); // (a Windows checkout's line ends)
+  // (a step's run: block, by its name, as the runner gets it: the block's lines less their indentation)
+  const runOf = (name) => {
+    const at = y.indexOf(`- name: ${name}\n`);
+    assert.ok(at >= 0, name);
+    const lines = y.slice(at).split("\n");
+    const r = lines.findIndex((l) => /^\s+run: \|$/.test(l));
+    const body = [];
+    let indent = null;
+    for (const l of lines.slice(r + 1)) {
+      if (l.trim() === "") { body.push(""); continue; }
+      const n = l.length - l.trimStart().length;
+      if (indent === null) indent = n;
+      if (n < indent) break;
+      body.push(l.slice(indent));
+    }
+    return body.join("\n");
+  };
+  const checks = `${runOf("check the patch's files")}\n${runOf("check the dependency changes")}\n`;
+  // (a small checkout: the files the job may change, as main has them, committed)
+  const repo = tmpDir("sb-pin-job-"), patchDir = tmpDir("sb-pin-patch-"); // (the patch outside the checkout, in a directory the run removes)
+  const git = (...a) => execFileSync("git", a, { cwd: repo, encoding: "utf8" });
+  git("init", "-q");
+  git("config", "user.email", "t@example.invalid"); git("config", "user.name", "t");
+  mkdirSync(join(repo, "lib"));
+  for (const f of ["package.json", "npm-shrinkwrap.json", "lib/claude-pin.json", "lib/codex-pin.json", "lib/opencode-pin.json"]) wfs(join(repo, f), readFileSync(new URL(`../${f}`, import.meta.url)));
+  // (files the job may not change, there on main: only the file allowlist refuses a change to them)
+  mkdirSync(join(repo, "x"));
+  wfs(join(repo, "README.md"), "readme\n");
+  wfs(join(repo, "x", "package.json"), "{}\n");
+  git("add", "-A"); git("commit", "-qm", "main");
+  const sdk = "@anthropic-ai/claude-agent-sdk";
+  const edit = (f, fn) => wfs(join(repo, f), fn(readFileSync(join(repo, f), "utf8")));
+  // (the SDK's version as main has it now, and one above it: never a fixed number, so a real bump of main's SDK
+  //  can't make the version move a no-op (automated final round at 1d7a192 (3)))
+  const cur = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")).dependencies[sdk];
+  const next = cur.replace(/\d+$/, (n) => String(Number(n) + 1000));
+  const bumpSdk = () => {
+    const was = [readFileSync(join(repo, "package.json"), "utf8"), readFileSync(join(repo, "lib/claude-pin.json"), "utf8")];
+    edit("package.json", (t) => t.replace(`"${sdk}": "${cur}"`, `"${sdk}": "${next}"`));
+    edit("npm-shrinkwrap.json", (t) => { const w = JSON.parse(t); const e = w.packages[`node_modules/${sdk}`]; e.version = next; e.resolved = e.resolved.replace(cur, next); return JSON.stringify(w, null, 2) + "\n"; });
+    edit("lib/claude-pin.json", (t) => t.replace(`"sdkVersion": "${cur}"`, `"sdkVersion": "${next}"`));
+    // (each of the three files really moved)
+    assert.notEqual(readFileSync(join(repo, "package.json"), "utf8"), was[0], "the SDK's line moved");
+    assert.notEqual(readFileSync(join(repo, "lib/claude-pin.json"), "utf8"), was[1], "the pin moved");
+  };
+  // (each case: make the change, take it as a patch, put main back, run the checks on it)
+  const run = (make) => {
+    make();
+    const patch = join(patchDir, "case.patch");
+    git("add", "-A");
+    wfs(patch, git("diff", "--cached", "--binary"));
+    git("reset", "-q", "--hard");
+    git("clean", "-qfdx");
+    const r = spawnSync("bash", ["-e", "-c", checks], { cwd: repo, env: { ...process.env, PATCH: patch }, encoding: "utf8" });
+    git("reset", "-q", "--hard"); git("clean", "-qfdx");
+    return r.status;
+  };
+  assert.equal(run(bumpSdk), 0, "a version move of the SDK and its pin passes");
+  const refused = {
+    "a new file": () => { bumpSdk(); wfs(join(repo, "NEW.md"), "x\n"); },
+    "a change to a file outside the allowlist": () => { bumpSdk(); wfs(join(repo, "README.md"), "changed\n"); },
+    "a change to a nested package.json (the allowlist matches whole paths)": () => { bumpSdk(); wfs(join(repo, "x", "package.json"), '{"a":1}\n'); },
+    "a rename into an allowed name": () => { git("mv", "-f", "lib/codex-pin.json", "lib/claude-pin.json"); },
+    "a file made executable": () => { bumpSdk(); chmodSync(join(repo, "package.json"), 0o755); },
+    "a file turned into a link": () => { execFileSync("rm", [join(repo, "npm-shrinkwrap.json")]); symlinkSync("/etc/passwd", join(repo, "npm-shrinkwrap.json")); },
+    "another dependency moved": () => { bumpSdk(); edit("package.json", (t) => t.replace(/"ws": "[^"]+"/, '"ws": "9.0.0"')); },
+    "a script added": () => { bumpSdk(); edit("package.json", (t) => t.replace('"license":', '"scripts": { "postinstall": "true" },\n  "license":')); },
+    "a script added in the shrinkwrap": () => { bumpSdk(); edit("npm-shrinkwrap.json", (t) => t.replace(`"version": "${next}",`, `"version": "${next}",\n      "postinstall": "true",`)); },
+    "a package that gains an install script": () => { bumpSdk(); edit("npm-shrinkwrap.json", (x) => x.replace(`"version": "${next}",`, `"version": "${next}",\n      "hasInstallScript": true,`)); },
+    "a source off the registry": () => { bumpSdk(); edit("npm-shrinkwrap.json", (t) => t.replace(/"resolved": "https:\/\/registry\.npmjs\.org\/@anthropic-ai\/claude-agent-sdk\/-\//, '"resolved": "https://evil.example/')); },
+  };
+  for (const [what, make] of Object.entries(refused)) assert.notEqual(run(make), 0, `refused: ${what}`);
+  // (and the jobs' own settings, exactly)
+  assert.equal((y.match(/persist-credentials: false/g) ?? []).length, 2, "both checkouts keep no credential");
+  // (automated review at 1088509 (1): both jobs check out main, so a manual run from another branch carries none of its commits)
+  assert.equal((y.match(/\n          ref: main\n          persist-credentials: false\n/g) ?? []).length, 2, "both checkouts: main");
+  for (const l of y.split("\n").filter((x) => /npm ci/.test(x) && !/^\s*#/.test(x))) assert.match(l, /npm ci --ignore-scripts$/, l);
+  assert.match(y, /\n  bump:\n[\s\S]*?\n    permissions:\n      contents: read\n    outputs:/, "bump: exactly contents: read");
+  assert.match(y, /\n  pr:\n[\s\S]*?\n    permissions:\n      contents: write\n      pull-requests: write\n    steps:/, "pr: exactly contents and pull-requests write");
 });

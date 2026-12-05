@@ -10,7 +10,7 @@ import { gzipSync } from "node:zlib";
 import { cachedClaude, CLAUDE_PINNED, claudeBinary, claudeCacheDir, ensureClaude } from "../lib/claude-cli.mjs";
 import { FETCH } from "../lib/codex-fetch.mjs";
 import { ensurePinned, lookupDirs, ownPrivateGroup, privateCache, toolCacheRoot, ToolFetchError } from "../lib/tool-fetch.mjs";
-import { PLATFORMS } from "../scripts/claude-pin.mjs";
+import { PLATFORMS } from "../scripts/tool-pin.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -189,7 +189,8 @@ test("review (final round at 28982cd): a stopped waiter leaves a shared download
 
 test("review (final round at 28982cd): Linux without glibc gets claude_platform, never the glibc build; the proposal is never written over the pin, by a hard link either", { skip: !linux }, async () => {
   await assert.rejects(ensureClaude({ env: scratchEnv(), pin: PIN, platform: "linux-x64", fetchFn: server({}), binary: () => null, musl: true }), (e) => e.code === "claude_platform" && /musl/.test(e.message));
-  const { checkOut } = await import("../scripts/claude-pin.mjs");
+  const { checkOut: toolCheckOut } = await import("../scripts/tool-pin.mjs");
+  const checkOut = (out, pinFile) => toolCheckOut("claude", out, pinFile);
   const { linkSync } = await import("node:fs");
   const dir = tmpDir("sb-pin-link-");
   const pinFile = join(dir, "claude-pin.json"), link = join(dir, "proposal.json");
@@ -236,7 +237,7 @@ test("automated review at 915dc80: a cache under a folder others can write (anyw
   assert.equal(cachedClaude({ env: warm, pin: PIN, platform: "linux-x64", musl: false }), bin);
   assert.equal(cachedClaude({ env: warm, pin: PIN, platform: "linux-x64", musl: true }), null);
   // (the proposal: a file already at a .tmp sibling is left as it was)
-  const { writeProposal } = await import("../scripts/claude-pin.mjs");
+  const { writeProposal } = await import("../scripts/tool-pin.mjs");
   const dir = tmpDir("sb-pin-tmp-");
   const target = join(dir, "proposal.json");
   writeFileSync(`${target}.tmp`, "mine");

@@ -23,6 +23,7 @@
     "lib/claude-path.mjs",
     "lib/node-check.mjs",
     "lib/claude-pin.json",
+    "lib/opencode-pin.json",
     "lib/tags.mjs",
     "schema/tags.schema.json",
     "lib/fleet/",

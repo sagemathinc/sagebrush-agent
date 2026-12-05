@@ -368,6 +368,49 @@ test("the state directory inside the home is excluded by its literal path; one t
     run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } });
   assert.equal((await go(s)).code, 0);
   assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [s, join(s, "backup-cache")]);
+  // (the agent CLIs' install cache in the home: left out too, re-fetched on first use, never saved and restored)
+  reqs.length = 0;
+  put(join(shm, "save.json"), JSON.stringify(CRED));
+  const tools = join(home, ".cache", "sagebrush-agent");
+  mkdirSync(join(tools, "claude", "0.3.330-linux-x64"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(tools, "opencode", "1.19.6-linux-x64.bad-0123abcd"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(tools, "opencode", ".fetch-AbC123"), { recursive: true, mode: 0o700 });
+  chmodSync(join(tools, "claude"), 0o700);
+  chmodSync(join(tools, "opencode"), 0o700);
+  // (automated final round at f649614 (1): anything else in a tool's folder, as a document, is saved)
+  mkdirSync(join(tools, "opencode", "notes"), { mode: 0o700 });
+  writeFileSync(join(tools, "opencode", "notes", "doc.txt"), "mine");
+  writeFileSync(join(tools, "opencode", "doc.txt"), "mine");
+  assert.equal((await stopSave({ s, home, shm, cache: join(s, "backup-cache"), toolCache: tools, pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+    now: () => NOW, say: (x) => reqs.push(x), every: () => 0, clearEvery: () => {},
+    run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } })).code, 0);
+  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [s, join(s, "backup-cache"), join(tools, "claude", "0.3.330-linux-x64"), join(tools, "opencode", ".fetch-AbC123"), join(tools, "opencode", "1.19.6-linux-x64.bad-0123abcd")]);
+  // (review round 1 (b): a CLI cache that is a link (here, to the member's own folder) is never excluded; one that
+  //  can't be named literally, or isn't there, is simply saved: the save goes on)
+  const work = join(home, "work");
+  mkdirSync(work, { recursive: true });
+  writeFileSync(join(work, "doc.txt"), "mine");
+  const linked = join(home, ".cache2");
+  mkdirSync(linked, { recursive: true });
+  symlinkSync(work, join(linked, "sagebrush-agent"));
+  // (automated final round at c7c014d (1): a cache base that is a link to a workspace whose sagebrush-agent/ holds a
+  //  document, or the workspace itself as the base, or a tool folder the installer didn't make (not private): saved)
+  const ws = join(home, "ws");
+  mkdirSync(join(ws, "sagebrush-agent", "claude"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(ws, "sagebrush-agent", "doc.txt"), "mine");
+  symlinkSync(ws, join(home, ".cache3"));
+  const loose = join(home, "loose", "sagebrush-agent");
+  mkdirSync(join(loose, "opencode"), { recursive: true, mode: 0o755 });
+  chmodSync(join(loose, "opencode"), 0o755);
+  for (const toolCache of [join(linked, "sagebrush-agent"), join(home, "c,d", "sagebrush-agent"), join(home, "missing", "sagebrush-agent"), join(home, ".cache3", "sagebrush-agent"), loose]) {
+    reqs.length = 0;
+    put(join(shm, "save.json"), JSON.stringify(CRED));
+    if (toolCache.includes("c,d")) mkdirSync(join(toolCache, "claude"), { recursive: true, mode: 0o700 });
+    assert.equal((await stopSave({ s, home, shm, cache: join(s, "backup-cache"), toolCache, pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+      now: () => NOW, say: (x) => reqs.push(x), every: () => 0, clearEvery: () => {},
+      run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } })).code, 0, toolCache);
+    assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [s, join(s, "backup-cache")], toolCache);
+  }
   for (const bad of ["a,b", "a[1]", "a*"]) {
     const sb = join(home, bad);
     mkdirSync(sb, { mode: 0o700 });

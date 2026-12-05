@@ -46,10 +46,10 @@ function server(routes) {
 const linux = process.platform === "linux";
 const scratchEnv = () => ({ XDG_CACHE_HOME: tmpDir("sb-tool-cache-") });
 
-test("the Claude pin: Claude Code 2.1.330 from the SDK release package.json depends on, every platform from npm only, one executable claude per platform", () => {
+test("the Claude pin: the Claude Code release from the SDK release package.json depends on, every platform from npm only, one executable claude per platform", () => {
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   assert.equal(CLAUDE_PINNED.sdkVersion, pkg.dependencies["@anthropic-ai/claude-agent-sdk"], "the pin follows the SDK the agent depends on");
-  assert.equal(CLAUDE_PINNED.claudeCodeVersion, "2.1.330");
+  assert.match(CLAUDE_PINNED.claudeCodeVersion, /^\d+\.\d+\.\d+$/, "a release, whichever the weekly bump has pinned");
   assert.deepEqual(Object.keys(CLAUDE_PINNED.platforms).sort(), [...PLATFORMS].sort());
   for (const [p, e] of Object.entries(CLAUDE_PINNED.platforms)) {
     assert.equal(e.url, `https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-${p}/-/claude-agent-sdk-${p}-${CLAUDE_PINNED.sdkVersion}.tgz`, p);

@@ -36,12 +36,13 @@ const URL0 = "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64
 const PIN = { version: "1.19.6", platforms: { "linux-x64": { url: URL0, size: ARCHIVE.length, sha256: sha(ARCHIVE), bin: "bin/opencode", files: { "bin/opencode": { size: OC.length, sha256: sha(OC), exec: true }, "package.json": { size: PKG.length, sha256: sha(PKG) } } } } };
 const server = (routes) => { const f = async (url) => { f.calls.push(url); return routes[url] ? new Response(routes[url], { status: 200 }) : new Response("no", { status: 404 }); }; f.calls = []; return f; };
 
-test("the OpenCode pin: 1.19.6, every platform from npm's opencode-<platform> package (windows for win32), one executable bin/opencode", () => {
-  assert.equal(OPENCODE_PIN.version, "1.19.6");
+test("the OpenCode pin: a release, every platform from npm's opencode-<platform> package (windows for win32), one executable bin/opencode", () => {
+  // (whatever release the weekly bump has moved it to: a release version, and every URL of that version)
+  assert.match(OPENCODE_PIN.version, /^\d+\.\d+\.\d+$/);
   assert.deepEqual(Object.keys(OPENCODE_PIN.platforms).sort(), [...PLATFORMS].sort());
   for (const [p, e] of Object.entries(OPENCODE_PIN.platforms)) {
     const npm = p.replace(/^win32-/, "windows-");
-    assert.equal(e.url, `https://registry.npmjs.org/opencode-${npm}/-/opencode-${npm}-1.19.6.tgz`, p);
+    assert.equal(e.url, `https://registry.npmjs.org/opencode-${npm}/-/opencode-${npm}-${OPENCODE_PIN.version}.tgz`, p);
     assert.match(e.sha256, /^[0-9a-f]{64}$/, p);
     assert.match(e.integrity, /^sha512-/, p);
     const bin = p.startsWith("win32-") ? "bin/opencode.exe" : "bin/opencode";
@@ -65,9 +66,9 @@ test("OpenCode on first use: fetched once from its pinned URL into its own cache
 test("resolveCli: the pinned one by default (each CLI by its own installer); PATH only with bin: \"path\", its own --version named", async () => {
   const seen = [];
   const pinned = { claude: async () => ({ bin: "/c/claude", version: "2.1.330" }), codex: async (o) => { seen.push(o); return { bin: "/c/codex", version: "0.171.0" }; }, opencode: async () => ({ bin: "/c/opencode", version: "1.19.6" }) };
-  assert.deepEqual(await resolveCli({ cli: "claude" }, { pinned }), { bin: "/c/claude", version: "2.1.330", source: "pinned" });
+  assert.deepEqual(await resolveCli({ cli: "claude" }, { pinned, pins: {} }), { bin: "/c/claude", version: "2.1.330", source: "pinned", stale: true }, "no pin date to read: stale");
   const onProgress = () => {};
-  assert.deepEqual(await resolveCli({ cli: "codex" }, { pinned, onProgress }), { bin: "/c/codex", version: "0.171.0", source: "pinned" });
+  assert.deepEqual(await resolveCli({ cli: "codex" }, { pinned, pins: {}, onProgress }), { bin: "/c/codex", version: "0.171.0", source: "pinned", stale: true });
   assert.equal(seen[0].onProgress, onProgress, "progress passed through");
   assert.deepEqual(await resolveCli({ cli: "opencode", bin: "path" }, { pinned, which: () => "/usr/local/bin/opencode", probe: async () => "opencode 1.0.0" }), { bin: "/usr/local/bin/opencode", version: "opencode 1.0.0", source: "path" });
   // (what a PATH binary says: its first line, cut; nothing when it doesn't run)

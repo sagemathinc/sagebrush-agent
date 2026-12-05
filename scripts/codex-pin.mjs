@@ -25,11 +25,21 @@ export function checkOut(out) {
   return target;
 }
 
-async function entry(version, platform, triple, work) {
-  const meta = await (await fetch(`https://registry.npmjs.org/@openai/codex/${version}-${platform}`)).json();
-  const url = meta.dist.tarball;
+/** A registry answer, only when it is a success: an error status is never a release to pin, whatever its body. */
+export async function okFetch(url, fetchFn = fetch) {
+  const res = await fetchFn(url);
+  if (!res.ok) throw new Error(`${url}: the registry answered ${res.status}`);
+  return res;
+}
+
+/** One platform's pin entry for Codex `version`: only that exact release (its platform package says so), from npm. */
+export async function entry(version, platform, triple, work, fetchFn = fetch) {
+  const meta = await (await okFetch(`https://registry.npmjs.org/@openai/codex/${version}-${platform}`, fetchFn)).json();
+  if (meta?.version !== `${version}-${platform}`) throw new Error(`${platform}: the registry has no @openai/codex@${version}-${platform} (it answered ${JSON.stringify(meta?.version)})`);
+  const url = meta.dist?.tarball;
+  if (typeof url !== "string" || !url.startsWith("https://registry.npmjs.org/")) throw new Error(`${platform}: the tarball isn't on registry.npmjs.org: ${url}`);
   // (the registry doesn't say the size up front: the whole archive, then read as the agent will)
-  const bytes = Buffer.from(await (await fetch(url)).arrayBuffer());
+  const bytes = Buffer.from(await (await okFetch(url, fetchFn)).arrayBuffer());
   const size = bytes.length;
   const dir = mkdtempSync(join(work, `${platform}-`));
   const sink = tarSink(dir, null);

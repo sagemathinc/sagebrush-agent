@@ -1,6 +1,7 @@
 {
  "comment": "The Codex sagebrush-agent runs, per platform: npm's platform tarball for @openai/codex (the same bytes as OpenAI's GitHub release and the Homebrew cask), its size and sha256, and every file in it. From scripts/codex-pin.mjs, by a reviewed edit only.",
  "version": "0.171.0",
+ "pinnedAt": "2026-11-21",
  "platforms": {
   "linux-x64": {
    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.171.0-linux-x64.tgz",

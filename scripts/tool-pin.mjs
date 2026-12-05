@@ -44,13 +44,20 @@ export function writeProposal(target, obj) {
   renameSync(tmp, target);
 }
 
-async function entry(tool, version, platform, work) {
+/** A registry answer, only when it is a success: an error status is never a release to pin, whatever its body. */
+export async function okFetch(url, fetchFn = fetch) {
+  const res = await fetchFn(url);
+  if (!res.ok) throw new Error(`${url}: the registry answered ${res.status}`);
+  return res;
+}
+
+export async function entry(tool, version, platform, work, fetchFn = fetch) {
   const t = TOOLS[tool], name = t.pkg(platform);
-  const meta = await (await fetch(`https://registry.npmjs.org/${name}/${version}`)).json();
+  const meta = await (await okFetch(`https://registry.npmjs.org/${name}/${version}`, fetchFn)).json();
   if (meta.version !== version) throw new Error(`${platform}: the registry has no ${name}@${version}`);
   const url = meta.dist.tarball;
   if (!url.startsWith("https://registry.npmjs.org/")) throw new Error(`${platform}: the tarball isn't on registry.npmjs.org: ${url}`);
-  const bytes = Buffer.from(await (await fetch(url)).arrayBuffer());
+  const bytes = Buffer.from(await (await okFetch(url, fetchFn)).arrayBuffer());
   const dir = mkdtempSync(join(work, `${platform}-`));
   const sink = tarSink(dir, null);
   sink.write(gunzipSync(bytes));

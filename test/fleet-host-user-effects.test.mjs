@@ -124,7 +124,7 @@ test("install on first use: an agent's start resolves its CLI's pinned binary, s
   const h = await setup({ resolveCli: async (runtime, { onProgress }) => {
     calls.push(runtime);
     onProgress(16, 64); onProgress(64, 64);
-    return { bin: `/cache/${runtime.cli}/bin`, version: "9.9.9", source: "pinned" };
+    return { bin: `/cache/${runtime.cli}/bin`, version: "9.9.9", source: "pinned", pinned_at: "2026-11-01", stale: true };
   } });
   const A = newId();
   const r = await h.sup.submit({ kind: "grant", bytes: bytesOf({ gen: 1, agents: [entry(A)] }) });
@@ -136,7 +136,7 @@ test("install on first use: an agent's start resolves its CLI's pinned binary, s
   assert.deepEqual(recs, [
     { type: "installing", cli: "claude", got: 16, size: 64 },
     { type: "installing", cli: "claude", got: 64, size: 64 },
-    { type: "cli_bin", cli: "claude", bin: "/cache/claude/bin", version: "9.9.9", source: "pinned" },
+    { type: "cli_bin", cli: "claude", bin: "/cache/claude/bin", version: "9.9.9", source: "pinned", pinned_at: "2026-11-01", stale: true },
   ]);
   await h.close();
 });

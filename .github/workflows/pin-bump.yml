@@ -85,6 +85,25 @@ jobs:
           git apply --check "$PATCH"
           bad=$(git apply --numstat "$PATCH" | cut -f3 | grep -vxE 'lib/(claude|codex|opencode)-pin\.json|package\.json|npm-shrinkwrap\.json' || true)
           if [ -n "$bad" ]; then echo "the patch touches files it may not: $bad"; exit 1; fi
+          # (content changes only: no file made executable, turned into a link, created, deleted or renamed)
+          if git apply --summary "$PATCH" | grep -E 'mode|120000|rename|copy' >/dev/null; then
+            echo "the patch changes a file's mode or kind:"; git apply --summary "$PATCH"; exit 1
+          fi
+      # (and in the dependency files, only what a version move changes: package.json only the Claude Agent SDK's exact
+      #  version; the shrinkwrap's sources only on registry.npmjs.org; no scripts anywhere)
+      - name: check the dependency changes
+        env:
+          PATCH: ${{ runner.temp }}/pin-bump/pin-bump.patch
+        run: |
+          git apply "$PATCH"
+          pkg=$(git diff -U0 -- package.json | grep -E '^[+-][^+-]' | grep -vxE '[+-] +"@anthropic-ai/claude-agent-sdk": "[0-9]+\.[0-9]+\.[0-9]+",?' || true)
+          if [ -n "$pkg" ]; then echo "package.json changes more than the SDK's version:"; echo "$pkg"; exit 1; fi
+          src=$(git diff -U0 -- npm-shrinkwrap.json | grep -E '^\+[^+]' | grep -E '"resolved":' | grep -vE '"resolved": "https://registry\.npmjs\.org/' || true)
+          if [ -n "$src" ]; then echo "the shrinkwrap names a source off registry.npmjs.org:"; echo "$src"; exit 1; fi
+          if git diff -U0 -- package.json npm-shrinkwrap.json | grep -E '^\+[^+].*"(scripts|preinstall|install|postinstall|prepare)"' >/dev/null; then
+            echo "the dependency files gain scripts"; exit 1
+          fi
+          git checkout -- .
       - name: open the pull request
         env:
           GH_TOKEN: ${{ github.token }}

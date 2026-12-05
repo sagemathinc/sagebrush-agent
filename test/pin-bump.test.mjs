@@ -180,6 +180,11 @@ test("the weekly job (.github/workflows/pin-bump.yml): the bumped code runs only
   assert.match(bump, /persist-credentials: false/);
   assert.match(bump, /pin-bump\.mjs apply/);
   assert.match(bump, /node --test/, "bump: the whole suite runs on the result");
+  // (automated final round at 1d7a192, backlog: the suite's failure still fails the step through the tee, and its
+  //  counts and skipped tests go into the summary the PR shows)
+  assert.match(bump, /set -o pipefail\n\s+node scripts\/tmp-guard\.mjs -- node --test [^\n]*\| tee suite\.log\n/, "bump: the suite's status survives the tee");
+  assert.match(bump, /Skipped there:"; grep -E '\^\\s\*﹣ ' suite\.log/, "bump: each skipped test in the summary");
+  assert.match(bump, /grep -E '\^ℹ \(tests\|pass\|fail\|cancelled\|skipped\|todo\) ' suite\.log/, "bump: the suite's counts in the summary");
   assert.match(pr, /contents: write/);
   assert.match(pr, /needs: bump/);
   // (the writing job runs nothing from the bumped tree: no npm, no node, no script of the repository)
@@ -226,10 +231,18 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
   git("add", "-A"); git("commit", "-qm", "main");
   const sdk = "@anthropic-ai/claude-agent-sdk";
   const edit = (f, fn) => wfs(join(repo, f), fn(readFileSync(join(repo, f), "utf8")));
+  // (the SDK's version as main has it now, and one above it: never a fixed number, so a real bump of main's SDK
+  //  can't make the version move a no-op (automated final round at 1d7a192 (3)))
+  const cur = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")).dependencies[sdk];
+  const next = cur.replace(/\d+$/, (n) => String(Number(n) + 1000));
   const bumpSdk = () => {
-    edit("package.json", (t) => t.replace(`"${sdk}": "0.3.330"`, `"${sdk}": "0.3.336"`));
-    edit("npm-shrinkwrap.json", (t) => { const w = JSON.parse(t); const e = w.packages[`node_modules/${sdk}`]; e.version = "0.3.336"; e.resolved = e.resolved.replace("0.3.330", "0.3.336"); return JSON.stringify(w, null, 2) + "\n"; });
-    edit("lib/claude-pin.json", (t) => t.replace('"sdkVersion": "0.3.330"', '"sdkVersion": "0.3.336"'));
+    const was = [readFileSync(join(repo, "package.json"), "utf8"), readFileSync(join(repo, "lib/claude-pin.json"), "utf8")];
+    edit("package.json", (t) => t.replace(`"${sdk}": "${cur}"`, `"${sdk}": "${next}"`));
+    edit("npm-shrinkwrap.json", (t) => { const w = JSON.parse(t); const e = w.packages[`node_modules/${sdk}`]; e.version = next; e.resolved = e.resolved.replace(cur, next); return JSON.stringify(w, null, 2) + "\n"; });
+    edit("lib/claude-pin.json", (t) => t.replace(`"sdkVersion": "${cur}"`, `"sdkVersion": "${next}"`));
+    // (each of the three files really moved)
+    assert.notEqual(readFileSync(join(repo, "package.json"), "utf8"), was[0], "the SDK's line moved");
+    assert.notEqual(readFileSync(join(repo, "lib/claude-pin.json"), "utf8"), was[1], "the pin moved");
   };
   // (each case: make the change, take it as a patch, put main back, run the checks on it)
   const run = (make) => {
@@ -253,8 +266,8 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
     "a file turned into a link": () => { execFileSync("rm", [join(repo, "npm-shrinkwrap.json")]); symlinkSync("/etc/passwd", join(repo, "npm-shrinkwrap.json")); },
     "another dependency moved": () => { bumpSdk(); edit("package.json", (t) => t.replace(/"ws": "[^"]+"/, '"ws": "9.0.0"')); },
     "a script added": () => { bumpSdk(); edit("package.json", (t) => t.replace('"license":', '"scripts": { "postinstall": "true" },\n  "license":')); },
-    "a script added in the shrinkwrap": () => { bumpSdk(); edit("npm-shrinkwrap.json", (t) => t.replace('"version": "0.3.336",', '"version": "0.3.336",\n      "postinstall": "true",')); },
-    "a package that gains an install script": () => { bumpSdk(); edit("npm-shrinkwrap.json", (x) => x.replace('"version": "0.3.336",', '"version": "0.3.336",\n      "hasInstallScript": true,')); },
+    "a script added in the shrinkwrap": () => { bumpSdk(); edit("npm-shrinkwrap.json", (t) => t.replace(`"version": "${next}",`, `"version": "${next}",\n      "postinstall": "true",`)); },
+    "a package that gains an install script": () => { bumpSdk(); edit("npm-shrinkwrap.json", (x) => x.replace(`"version": "${next}",`, `"version": "${next}",\n      "hasInstallScript": true,`)); },
     "a source off the registry": () => { bumpSdk(); edit("npm-shrinkwrap.json", (t) => t.replace(/"resolved": "https:\/\/registry\.npmjs\.org\/@anthropic-ai\/claude-agent-sdk\/-\//, '"resolved": "https://evil.example/')); },
   };
   for (const [what, make] of Object.entries(refused)) assert.notEqual(run(make), 0, `refused: ${what}`);

@@ -23,8 +23,8 @@ test("kernel and terminal: never in agent scope (whatever else holds); in host s
   }
 });
 
-test("six stream types, closed: unknown types refused; agent scope gets chat and files for its own agent only, and fleet; host scope gets all six", () => {
-  assert.deepEqual(Object.keys(MATRIX).sort(), ["chat", "files", "fleet", "kernel", "repokey", "terminal"]);
+test("seven stream types, closed: unknown types refused; agent scope gets chat and files for its own agent only, and fleet; host scope gets all seven", () => {
+  assert.deepEqual(Object.keys(MATRIX).sort(), ["chat", "files", "fleet", "kernel", "replies", "repokey", "terminal"]);
   for (const t of ["", "Kernel", "agents", "shell", "x".repeat(17), 7, null, "__proto__", "constructor"]) assert.equal(decideOpen(t, H, on).reason, "unknown-type", String(t));
   for (const scope of [undefined, "both", "HOST"]) assert.equal(decideOpen("chat", { mode: "streams", scope, record: { mode: "streams" } }, on, { agent: "a" }).reason, "scope", String(scope));
   const ag = AG;

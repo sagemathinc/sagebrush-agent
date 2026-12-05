@@ -213,7 +213,7 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
   };
   const checks = `${runOf("check the patch's files")}\n${runOf("check the dependency changes")}\n`;
   // (a small checkout: the files the job may change, as main has them, committed)
-  const repo = tmpDir("sb-pin-job-");
+  const repo = tmpDir("sb-pin-job-"), patchDir = tmpDir("sb-pin-patch-"); // (the patch outside the checkout, in a directory the run removes)
   const git = (...a) => execFileSync("git", a, { cwd: repo, encoding: "utf8" });
   git("init", "-q");
   git("config", "user.email", "t@example.invalid"); git("config", "user.name", "t");
@@ -234,7 +234,7 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
   // (each case: make the change, take it as a patch, put main back, run the checks on it)
   const run = (make) => {
     make();
-    const patch = join(repo, "..", `${repo.split("/").pop()}.patch`);
+    const patch = join(patchDir, "case.patch");
     git("add", "-A");
     wfs(patch, git("diff", "--cached", "--binary"));
     git("reset", "-q", "--hard");
@@ -260,6 +260,8 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
   for (const [what, make] of Object.entries(refused)) assert.notEqual(run(make), 0, `refused: ${what}`);
   // (and the jobs' own settings, exactly)
   assert.equal((y.match(/persist-credentials: false/g) ?? []).length, 2, "both checkouts keep no credential");
+  // (automated review at 1088509 (1): both jobs check out main, so a manual run from another branch carries none of its commits)
+  assert.equal((y.match(/\n          ref: main\n          persist-credentials: false\n/g) ?? []).length, 2, "both checkouts: main");
   for (const l of y.split("\n").filter((x) => /npm ci/.test(x) && !/^\s*#/.test(x))) assert.match(l, /npm ci --ignore-scripts$/, l);
   assert.match(y, /\n  bump:\n[\s\S]*?\n    permissions:\n      contents: read\n    outputs:/, "bump: exactly contents: read");
   assert.match(y, /\n  pr:\n[\s\S]*?\n    permissions:\n      contents: write\n      pull-requests: write\n    steps:/, "pr: exactly contents and pull-requests write");

@@ -285,6 +285,11 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
   const [install, suite, upload] = [steps.findLastIndex((t) => /run: npm ci --ignore-scripts/.test(t)), at(/node --test --test-force-exit "test\/\*\.test\.mjs"/), at(/uses: actions\/upload-artifact@/)];
   assert.ok(install >= 0 && suite > install && upload > suite, "install, then the suite, then the upload");
   for (const i of [install, suite, upload]) assert.ok(steps[i].startsWith(changed), `one condition on: ${steps[i].split("\n")[1] ?? steps[i]}`);
+  // (tests review on #349: the suite fails the job, and runs the root rows as the test workflow does)
+  assert.doesNotMatch(steps[suite], /continue-on-error/, "the suite's failure fails the job");
+  assert.match(steps[suite], /\n        env:\n(?:          #[^\n]*\n)*          SB_TEST_SUDO: "1"(?:\n|$)/, "the suite runs the root rows");
+  // (security N4 on #348: the summary's lines from the bumped code's output carry no backtick)
+  assert.equal((steps[suite].match(/suite\.log \| tr -d '`'/g) ?? []).length, 2, "both summary greps strip backticks");
   assert.equal(y.split(changed).length - 1, 3, "only those three steps are conditional");
   for (const l of y.split("\n").filter((x) => /npm ci/.test(x) && !/^\s*#/.test(x))) assert.match(l, /npm ci --ignore-scripts$/, l);
   assert.match(y, /\n  bump:\n[\s\S]*?\n    permissions:\n      contents: read\n    outputs:/, "bump: exactly contents: read");

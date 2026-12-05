@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { decideOpen, MATRIX, PERSON_TYPES } from "../lib/fleet/host/dispatch.mjs";
 import { STREAM_TYPES } from "../lib/fleet/channel/frames.mjs";
 import { CAPS } from "../lib/fleet/channel/streams.mjs";
-import { LINE_MAX, MESSAGE_MAX, metaOk, PER_SESSION, repliesProvider, TAIL_BYTES } from "../lib/fleet/host/replies-provider.mjs";
+import { LINE_MAX, MESSAGE_MAX, metaOk, PER_SESSION, repliesProvider, TAIL_BYTES, tailStart } from "../lib/fleet/host/replies-provider.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
 const A = "a".repeat(26);
@@ -474,4 +474,27 @@ test("automated final round at 11bf674: a resume from a cursor whose first caugh
   await h.tick();
   assert.deepEqual(st.sent.map((m) => m.t === "rec" ? `${m.rec.n}@${m.next}` : m.t === "caught_up" ? `caught_up@${m.next}` : m.t), ["caught_up@16", "reset", "10@9", "20@18", "30@27"]);
   st.close("cancel");
+});
+
+test("security review N3: the look back for a long line's start yields between reads (the host stays responsive) and stops when the stream is gone", async () => {
+  const h = setup();
+  const f = h.file();
+  // (a record, then one unfinished line of 3.5 MiB: the look back from the tail window takes several reads)
+  fs.writeFileSync(f, '{"n":1}\n' + "x".repeat(3.5 * 1024 * 1024));
+  const size = fs.statSync(f).size;
+  let pauses = 0;
+  const r = await tailStart(f, size, { pause: async () => { pauses++; } });
+  assert.deepEqual(r, { pos: 8, skipping: size });
+  assert.ok(pauses >= 3, `a pause before each read back: ${pauses}`);
+  // (a timer due meanwhile runs during the look, not after it)
+  let ticked = false;
+  setTimeout(() => { ticked = true; }, 0);
+  let sawTick = false;
+  await tailStart(f, size, { pause: () => new Promise((res) => { setTimeout(() => { sawTick ||= ticked; res(); }, 1); }) });
+  assert.ok(sawTick, "the event loop ran during the look back");
+  // (stopped: the look ends at once)
+  let reads = 0;
+  const counting = { ...fs, readSync: (...a) => { reads++; return fs.readSync(...a); } };
+  await tailStart(f, size, { fsx: counting, pause: async () => {}, stopped: () => true });
+  assert.equal(reads, 1, "only the window was read");
 });

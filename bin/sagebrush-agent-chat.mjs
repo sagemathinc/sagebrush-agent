@@ -30,7 +30,8 @@ import { AgentServer, DEFAULT_ORIGINS, TEXT } from "../lib/server.mjs";
 import { stdinChunks } from "../lib/stdio.mjs";
 import { pairOrigin, readPairLine } from "../lib/pair-stdin.mjs";
 import { stdioOutput } from "../lib/stdout-thread.mjs";
-import { baseUrlSet, lazySdkResolver, sdkOrMissing, CLAUDE_PIN, claudeBinary, claudeMode, claudeSignedIn, claudeVersionProblem, cliCreateServer, cliDeleteSession, cliQuery, sdkGuard, SETUP_TEXT } from "../lib/claude-cli.mjs";
+import { platformKey } from "../lib/codex-fetch.mjs";
+import { baseUrlSet, lazySdkResolver, sdkOrMissing, CLAUDE_PIN, CLAUDE_PINNED, claudeBinary, claudeMode, ensureClaude, claudeSignedIn, claudeVersionProblem, cliCreateServer, cliDeleteSession, cliQuery, sdkGuard, SETUP_TEXT } from "../lib/claude-cli.mjs";
 
 
 // (r2 §6: Claude is never pointed at another endpoint from here; refused before anything starts)
@@ -226,7 +227,19 @@ async function listenLoopback({ appCode = null, onStop = null } = {}) {
 // (#1788, in a terminal: Claude Code that can't start, or isn't signed in, is said now, with the exact next step,
 //  instead of at the first message. The app (--pair-stdin) starts the agent itself: there a turn says it, the same words)
 if (!appCode && claude?.mode === "cli") {
-  const bin = claudeBinary();
+  let bin = claudeBinary();
+  // (none with the agent or in the cache: installed now, on first use, saying so as it goes; then checked as any)
+  if (!bin) {
+    const mb = (n) => Math.round(n / 1e6);
+    const entry = CLAUDE_PINNED.platforms?.[platformKey()];
+    if (entry) console.error(`Getting Claude Code ${CLAUDE_PIN} for this computer (${mb(entry.size)} MB, once)…`);
+    try {
+      bin = await ensureClaude({ onProgress: (got, size) => console.error(`  ${mb(got)} of ${mb(size)} MB`) });
+    } catch (e) {
+      console.error(`Claude Code couldn't be installed (${e.code ?? "error"}): ${e.message}`);
+      process.exit(3);
+    }
+  }
   const why = claudeVersionProblem(bin);
   if (why) {
     console.error(why);

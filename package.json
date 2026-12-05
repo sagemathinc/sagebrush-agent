@@ -36,6 +36,7 @@
     "lib/codex.mjs",
     "lib/codex-turns.mjs",
     "lib/codex-fetch.mjs",
+    "lib/tool-fetch.mjs",
     "lib/win-acl.mjs",
     "lib/win-job.mjs",
     "lib/codex-pin.json",

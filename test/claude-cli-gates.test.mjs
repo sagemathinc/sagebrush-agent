@@ -270,16 +270,39 @@ test("cli gate: the SDK's settings resolver never opens Claude Code's auth files
 
 test("no Claude Agent SDK (the pod flavor): no binary, and a turn fails at once with the typed not-installed error, nothing run", () => {
   const none = () => { throw Object.assign(new Error("Cannot find module"), { code: "MODULE_NOT_FOUND" }); };
-  assert.equal(claudeBinary({ platform: "linux", arch: "x64", resolve: none }), null);
+  assert.equal(claudeBinary({ platform: "linux", arch: "x64", resolve: none, cached: () => null }), null);
   let ran = 0;
   assert.equal(claudeVersionProblem(null, { run: () => { ran++; return { status: 0, stdout: "" }; } }), NOT_INSTALLED_TEXT);
   assert.equal(ran, 0);
   assert.equal(CLAUDE_NOT_INSTALLED, "claude_not_installed");
   // (a turn's start: the typed error, before anything is spawned)
-  assert.throws(() => turnBinary({ resolve: none, run: () => { ran++; return { status: 0, stdout: "" }; } }), (e) => e.code === CLAUDE_NOT_INSTALLED && e.message === NOT_INSTALLED_TEXT);
+  assert.throws(() => turnBinary({ resolve: none, cached: () => null, run: () => { ran++; return { status: 0, stdout: "" }; } }), (e) => e.code === CLAUDE_NOT_INSTALLED && e.message === NOT_INSTALLED_TEXT);
   assert.equal(ran, 0);
   // (a binary that is there but isn't the pinned one: not this code; the caller says why)
-  assert.throws(() => turnBinary({ resolve: (n) => `/x/${n}`, run: () => ({ status: 0, stdout: "0.0.1 (Claude Code)" }) }), (e) => e.code === undefined && /not the pinned/.test(e.message));
+  // (a binary that is there: the package's own file present)
+  const pkgDir = tmpDir("sb-sdk-pkg-");
+  writeFileSync(join(pkgDir, "package.json"), "{}");
+  // (named as claudeBinary looks for it here: claude.exe on Windows)
+  writeFileSync(join(pkgDir, process.platform === "win32" ? "claude.exe" : "claude"), "#!/bin/sh\n", { mode: 0o755 });
+  assert.throws(() => turnBinary({ resolve: () => join(pkgDir, "package.json"), run: () => ({ status: 0, stdout: "0.0.1 (Claude Code)" }) }), (e) => e.code === undefined && /not the pinned/.test(e.message));
+  // (review: a package whose binary is missing, an install cut short, never shadows a cached copy)
+  const bare = tmpDir("sb-sdk-pkg-");
+  writeFileSync(join(bare, "package.json"), "{}");
+  assert.equal(claudeBinary({ platform: "linux", arch: "x64", resolve: () => join(bare, "package.json"), cached: () => "/cache/claude" }), "/cache/claude");
+});
+
+test("a turn with no Claude Code installs it first; a failed install fails the turn with its closed code; one that's there is never installed again", { skip: process.platform === "win32" }, async () => {
+  const drain = async (q) => { for await (const _ of q) { /* (nothing) */ } };
+  let installs = 0;
+  const failing = async () => { installs++; throw Object.assign(new Error("Claude Code couldn't be downloaded"), { code: "claude_download" }); };
+  await assert.rejects(drain(cliQuery({ prompt: "hi", options: {} }, { binary: () => null, install: failing })), (e) => e.code === "claude_download");
+  assert.equal(installs, 1);
+  // (one that's there: no install; its version is checked as before)
+  const dir = tmpDir("sb-turn-bin-");
+  const bin = join(dir, "claude");
+  writeFileSync(bin, "#!/bin/sh\necho '0.0.1 (Claude Code)'\n", { mode: 0o755 });
+  await assert.rejects(drain(cliQuery({ prompt: "hi", options: {} }, { binary: () => bin, install: failing })), (e) => /not the pinned/.test(e.message));
+  assert.equal(installs, 1, "not installed again");
 });
 
 test("the SDK's settings resolver, loaded at first use: absent (the pod flavor), the typed not-installed error; present, the SDK's own; another failure as it is", async () => {

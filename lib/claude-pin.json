@@ -1,3 +1,142 @@
 {
-  "claudeCodeVersion": "2.1.330"
+ "comment": "The Claude Code sagebrush-agent runs: claudeCodeVersion is what `claude --version` must say; per platform, npm's platform tarball of the Claude Agent SDK that ships it (@anthropic-ai/claude-agent-sdk-<platform>@sdkVersion), its size, sha256, integrity and every file, installed on first use where the SDK isn't (lib/tool-fetch.mjs). From scripts/claude-pin.mjs, by a reviewed edit only.",
+ "claudeCodeVersion": "2.1.330",
+ "sdkVersion": "0.3.330",
+ "platforms": {
+  "linux-x64": {
+   "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-x64/-/claude-agent-sdk-linux-x64-0.3.330.tgz",
+   "size": 175385316,
+   "sha256": "30aaf1bd151255b26b0a3479c8c9fe17b31148e6bc4c07d3c86a615dd4b51816",
+   "integrity": "sha512-9w4uMdA3vNZXocwOUhivOGotXoRDxN/C/xPMkZMY9WPpKLAlj8upMZskNgPjQKlVRXhxPfNagcBijGPUH4WepA==",
+   "bin": "claude",
+   "binSha256": "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb",
+   "files": {
+    "claude": {
+     "size": 381121040,
+     "sha256": "f390eaa0814e6a1bff74cbb47acb74cb9c89d30ced809fe0af5af00c7bfe8ebb",
+     "exec": true
+    },
+    "package.json": {
+     "size": 282,
+     "sha256": "2c0d94ee5fbceba423c5bcf119af8dc5eb258d4aa18338872c58ac27e8e267e7"
+    },
+    "LICENSE.md": {
+     "size": 147,
+     "sha256": "8ce94b9478bb9868f9641f818e06cd722fbe55d4c22e2d2ed11971b20146173a"
+    },
+    "README.md": {
+     "size": 160,
+     "sha256": "310346d4c8006eef72f488dcc348bd2803a83a93111de5211954c8cae1f9d0fe"
+    }
+   }
+  },
+  "linux-arm64": {
+   "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-linux-arm64/-/claude-agent-sdk-linux-arm64-0.3.330.tgz",
+   "size": 176189563,
+   "sha256": "de7baa274a204209d21404202c222292d39ca53fc80c9261e7d5abaedde0a3cc",
+   "integrity": "sha512-2Q+kfzaoTvJv1rsyu+iR4UHDZ3nxiOfdXISk+2ydQShU9DqXNlgQAt3BdJMh0Yx4MrxB66TMphVvVQeRslwwhA==",
+   "bin": "claude",
+   "binSha256": "6016f90cac783e367fb1aa97c768a2efb94a0128a5b46b70fb3d8fcbbd9dd444",
+   "files": {
+    "claude": {
+     "size": 379971000,
+     "sha256": "6016f90cac783e367fb1aa97c768a2efb94a0128a5b46b70fb3d8fcbbd9dd444",
+     "exec": true
+    },
+    "package.json": {
+     "size": 288,
+     "sha256": "7bec56b20e553186c7266c44a784578c4decb4d1cead8970c162d4d688a53397"
+    },
+    "LICENSE.md": {
+     "size": 147,
+     "sha256": "8ce94b9478bb9868f9641f818e06cd722fbe55d4c22e2d2ed11971b20146173a"
+    },
+    "README.md": {
+     "size": 162,
+     "sha256": "52ff43c0a87bc38e1108533895cc91d5b9645e35ebc90e8cc3933515cfcb043d"
+    }
+   }
+  },
+  "darwin-x64": {
+   "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-x64/-/claude-agent-sdk-darwin-x64-0.3.330.tgz",
+   "size": 171085702,
+   "sha256": "3bbb9b29f6c3d4e413c6ecbafee654fa117b19b5d9805283322dfa758864a103",
+   "integrity": "sha512-woe+f9qeZYWML5fACibNyth0xMDf22riNRNDryIYuhdteh7IoWrK6zC31cC2MrZRoqDZcPVtfOLND79+iZbrLA==",
+   "bin": "claude",
+   "binSha256": "bbed99bb8a39bb3f94389c5c99d3d02cb75f3f983b5d1bc40b1b0d1efca84713",
+   "files": {
+    "claude": {
+     "size": 378707584,
+     "sha256": "bbed99bb8a39bb3f94389c5c99d3d02cb75f3f983b5d1bc40b1b0d1efca84713",
+     "exec": true
+    },
+    "package.json": {
+     "size": 268,
+     "sha256": "2b120f030bfb64a8e3a7ee519e0dbb5a54874a114742d2c2bd87f2d831d2e7c6"
+    },
+    "LICENSE.md": {
+     "size": 147,
+     "sha256": "8ce94b9478bb9868f9641f818e06cd722fbe55d4c22e2d2ed11971b20146173a"
+    },
+    "README.md": {
+     "size": 161,
+     "sha256": "237a2387ef8a84ea455708ceec524421bfe09d64eb19d1007bba3e189bcfc90d"
+    }
+   }
+  },
+  "darwin-arm64": {
+   "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-darwin-arm64/-/claude-agent-sdk-darwin-arm64-0.3.330.tgz",
+   "size": 164285736,
+   "sha256": "5b66e0d3dfaaec5d68998327e685aa37cc44d31d65332f09c2f53ba0a2080313",
+   "integrity": "sha512-J9nqvcfD2V90O5uoR8At66R51VYtSMKnxSmPc0S4A4F5oX1VbokcpJLXU1yVCOuTtzr/OIHjRr9nn2vKi/S6rQ==",
+   "bin": "claude",
+   "binSha256": "f7c5093b9dd6560d08af28bc27b123fb55091deae3180ac39df199522da86815",
+   "files": {
+    "claude": {
+     "size": 363855808,
+     "sha256": "f7c5093b9dd6560d08af28bc27b123fb55091deae3180ac39df199522da86815",
+     "exec": true
+    },
+    "package.json": {
+     "size": 274,
+     "sha256": "c1c5674466e78a25c033b4ca30ff8c9acfc9aff364862f4707b9b03614ed935c"
+    },
+    "LICENSE.md": {
+     "size": 147,
+     "sha256": "8ce94b9478bb9868f9641f818e06cd722fbe55d4c22e2d2ed11971b20146173a"
+    },
+    "README.md": {
+     "size": 163,
+     "sha256": "ae1f999f925076adcbeee77d5aa1190918c825820bba5bca05d18e9e7ee0557b"
+    }
+   }
+  },
+  "win32-x64": {
+   "url": "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk-win32-x64/-/claude-agent-sdk-win32-x64-0.3.330.tgz",
+   "size": 178243062,
+   "sha256": "dc35f4a7826cfa5297b99836cba971058b0590c670c03a3d04e9f78b0df33243",
+   "integrity": "sha512-ooThWbUXlXKTDgj2VgWBXQ/6vSOTaAbBDWPvvCGNHi20haoSkw4uPX9gczkX+HJuVTslvvLiYIfe8zleVPzi7A==",
+   "bin": "claude.exe",
+   "binSha256": "fa797c1bc7d4a3511da42622bae53a2b7f1276ae328c668f2bfef44635301caa",
+   "files": {
+    "claude.exe": {
+     "size": 387754656,
+     "sha256": "fa797c1bc7d4a3511da42622bae53a2b7f1276ae328c668f2bfef44635301caa",
+     "exec": true
+    },
+    "package.json": {
+     "size": 269,
+     "sha256": "66ea151be5bf0a56bb098ee9a285ebe7e5280ca3de8fa7588fb63d3bb9739c85"
+    },
+    "LICENSE.md": {
+     "size": 147,
+     "sha256": "8ce94b9478bb9868f9641f818e06cd722fbe55d4c22e2d2ed11971b20146173a"
+    },
+    "README.md": {
+     "size": 160,
+     "sha256": "79e897bd155349b82f84e7d8115c07daf1859813830ec8bbd45a61b2b1b22214"
+    }
+   }
+  }
+ }
 }

@@ -254,6 +254,7 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
     "another dependency moved": () => { bumpSdk(); edit("package.json", (t) => t.replace(/"ws": "[^"]+"/, '"ws": "9.0.0"')); },
     "a script added": () => { bumpSdk(); edit("package.json", (t) => t.replace('"license":', '"scripts": { "postinstall": "true" },\n  "license":')); },
     "a script added in the shrinkwrap": () => { bumpSdk(); edit("npm-shrinkwrap.json", (t) => t.replace('"version": "0.3.336",', '"version": "0.3.336",\n      "postinstall": "true",')); },
+    "a package that gains an install script": () => { bumpSdk(); edit("npm-shrinkwrap.json", (x) => x.replace('"version": "0.3.336",', '"version": "0.3.336",\n      "hasInstallScript": true,')); },
     "a source off the registry": () => { bumpSdk(); edit("npm-shrinkwrap.json", (t) => t.replace(/"resolved": "https:\/\/registry\.npmjs\.org\/@anthropic-ai\/claude-agent-sdk\/-\//, '"resolved": "https://evil.example/')); },
   };
   for (const [what, make] of Object.entries(refused)) assert.notEqual(run(make), 0, `refused: ${what}`);

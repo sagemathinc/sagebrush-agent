@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import * as realFs from "node:fs";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
@@ -31,14 +31,14 @@ function setup({ snapshot = SNAP, file } = {}) {
   return { s, home, shm };
 }
 
-async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = KEYB, whenKey, answers = {}, staleMs, nowFn, signal, fsx } = {}) {
+async function restore(env, { binding = { repo_id: REPO, key_fp: "k" }, key = KEYB, whenKey, answers = {}, staleMs, nowFn, signal, fsx, homeLinks } = {}) {
   const lines = [], calls = [], ticks = [], signals = [];
   let held = key;
   const r = await startRestore({
     s: env.s, home: env.home, shm: env.shm, cache: join(env.s, "backup-cache"), isTmpfs: () => true,
     binding: typeof binding === "function" ? binding : async () => binding,
     repoKey: () => (held instanceof Uint8Array ? new Uint8Array(held) : held), whenKey: whenKey ?? (async () => { held = KEYB; }),
-    say: (x) => lines.push(x), now: nowFn ?? (() => NOW), sleep: async () => {}, staleMs, signal, ...(fsx ? { fsx } : {}),
+    say: (x) => lines.push(x), now: nowFn ?? (() => NOW), sleep: async () => {}, staleMs, signal, ...(fsx ? { fsx } : {}), ...(homeLinks ? { homeLinks } : {}),
     every: (fn, ms) => { ticks.push({ fn, ms }); return ticks.length; }, clearEvery: () => {},
     run: async (req, { ctx, signal: sg }) => {
       calls.push(req);
@@ -167,6 +167,34 @@ test("a restore: the saved home's path restored into a staging dir in the home, 
   assert.ok(lines.some((l) => l.restoring?.total_bytes === 11), "progress against the snapshot's size");
   assert.deepEqual(lines.at(-1), { restored: { snapshot: SNAP, bytes: 11 } });
   assert.deepEqual(readdirSync(env.shm), [], "the credential and its staging are gone from the tmpfs");
+});
+
+test("GPU layout C: a snapshot's real ~/local is kept as local.saved-<date> and our link put back before serving; the restored line says so", async () => {
+  const env = setup();
+  const homeLinks = [{ name: "local", target: "/local/mbr_one" }];
+  const { r, lines } = await restore(env, { homeLinks, answers: { restore: writes({ "local/keep": "work", "notes.md": "n" }) } });
+  assert.equal(r.code, 0);
+  const date = new Date(NOW).toISOString().slice(0, 10);
+  assert.equal(readFileSync(join(env.home, `local.saved-${date}`, "keep"), "utf8"), "work");
+  assert.equal(readlinkSync(join(env.home, "local")), "/local/mbr_one");
+  assert.equal(lines.at(-1).restored.local_saved, `local.saved-${date}`);
+  // (without local_link in host.json: today's behaviour, the snapshot's ~/local as it was, no local_saved)
+  const plain = setup();
+  const p = await restore(plain, { answers: { restore: writes({ "local/keep": "work" }) } });
+  assert.equal(p.r.code, 0);
+  assert.ok(lstatSync(join(plain.home, "local")).isDirectory());
+  assert.equal(p.lines.at(-1).restored.local_saved, undefined);
+});
+
+test("GPU layout C: a rescue that can't be done safely fails the restore (held: nothing saved over the member's ~/local)", async () => {
+  const env = setup();
+  const date = new Date(NOW).toISOString().slice(0, 10);
+  for (let i = 1; i <= 16; i++) mkdirSync(join(env.home, `local.saved-${date}${i === 1 ? "" : `-${i}`}`));
+  const { r, lines } = await restore(env, { homeLinks: [{ name: "local", target: "/local/mbr_one" }], answers: { restore: writes({ "local/keep": "work" }) } });
+  assert.equal(r.code, 4);
+  assert.ok(lines.some((l) => l.warning === "home_link_rescue_failed"));
+  assert.deepEqual(lines.at(-1), { restore_failed: "error" });
+  assert.equal(readFileSync(join(env.home, "local", "keep"), "utf8"), "work", "the member's ~/local is untouched");
 });
 
 test("a restore that fails: no_space and others as their words; nothing moved into the home", async () => {

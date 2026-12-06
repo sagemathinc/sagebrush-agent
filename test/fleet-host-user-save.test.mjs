@@ -679,7 +679,7 @@ test("a DEV repo.key that isn't a 32-byte key (base64url) is unreadable: save_fa
 test("GPU layout C: host.json's backup_exclude takes \"~/<path>\" literals only; bad forms are refused", () => {
   const ok = ["~/local", "~/.cache", "~/team", "~/project", "~/AGENTS.md", "~/CLAUDE.md", "~/a/b c"];
   assert.deepEqual(HOST_JSON_EXTRA.backup_exclude(ok), ok);
-  for (const bad of [["local"], ["~"], ["~/"], ["/home/x/local"], ["~/a,b"], ["~/a*"], ["~/a?"], ["~/a[1]"], ["~/{a}"], ["~/a\\b"], ["~/!a"],
+  for (const bad of [["local"], ["~"], ["~/"], ["/home/x/local"], ["~/a,b"], ["~/a*"], ["~/a?"], ["~/a[1]"], ["~/{a}"], ["~/a\\b"], ["~/!a"], ["~/foo "], ["~/ foo"], ["~/a /b"], ["~/a/\tb"],
     ["~/../x"], ["~//x"], ["~/./x"], ["~/x/"], ["~/a\0b"], ["~/" + "x".repeat(255)], "~/local", [1], Array(65).fill("~/a")]) {
     assert.throws(() => HOST_JSON_EXTRA.backup_exclude(bad), undefined, JSON.stringify(bad));
   }

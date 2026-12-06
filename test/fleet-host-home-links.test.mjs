@@ -1,6 +1,7 @@
 // GPU layout C's ~/local after a restore (home-links.mjs), on a real filesystem: a real entry is kept under a new
 // name and our link put back; nothing is ever deleted, replaced or followed.
 import assert from "node:assert/strict";
+import * as realFs from "node:fs";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "./host-linux-only.mjs";
@@ -90,7 +91,7 @@ test("a taken name moves on to -2 and leaves the existing one alone; every name 
   assert.deepEqual(strays(full), []);
 });
 
-test("the round trip: a snapshot's real local/keep, restored, then saved and restored again, survives as local.saved-*/keep", () => {
+test("a second start after the rescue sets nothing aside, and local.saved-*/keep stays (the save/restore between is the engine's, not run here)", () => {
   const h = home();
   mkdirSync(join(h, "local"));
   writeFileSync(join(h, "local", "keep"), "work");
@@ -102,8 +103,8 @@ test("the round trip: a snapshot's real local/keep, restored, then saved and res
 });
 
 test("host.json's local_link: /local/<one plain segment> only", () => {
-  for (const ok of ["/local/mbr_one", "/local/a.b-c"]) assert.equal(HOST_JSON_EXTRA.local_link(ok), ok);
-  for (const bad of ["local/x", "/local/", "/local/a/b", "/local/.", "/local/..", "/tmp/x", "/local/a\nb", "/local/a\0b", 7, null, `/local/${"x".repeat(256)}`]) {
+  for (const ok of ["/local/mbr_one", "/local/a.b-c", `/local/${"é".repeat(127)}`]) assert.equal(HOST_JSON_EXTRA.local_link(ok), ok);
+  for (const bad of ["local/x", "/local/", "/local/a/b", "/local/.", "/local/..", "/tmp/x", "/local/a\nb", "/local/a\0b", "/local/a\x05b", "/local/\ud800", `/local/${"é".repeat(128)}`, 7, null, `/local/${"x".repeat(256)}`]) {
     assert.throws(() => HOST_JSON_EXTRA.local_link(bad), undefined, JSON.stringify(bad));
   }
 });
@@ -111,4 +112,39 @@ test("host.json's local_link: /local/<one plain segment> only", () => {
 test("user mode's start restore puts back ~/local only when host.json names local_link", () => {
   assert.deepEqual(homeLinksOf({ local_link: "/local/mbr_one", start_restore: true }), [{ name: "local", target: "/local/mbr_one" }]);
   for (const cfg of [{}, { start_restore: true }, null, undefined]) assert.deepEqual(homeLinksOf(cfg), []);
+});
+
+test("the host's own state under ~/local (XDG_STATE_HOME=~/local/state): the rescue refuses, nothing moved, the lock where it was", () => {
+  const h = home();
+  mkdirSync(join(h, "local", "state", "sagebrush"), { recursive: true });
+  writeFileSync(join(h, "local", "state", "sagebrush", "lock"), "held");
+  writeFileSync(join(h, "local", "keep"), "work");
+  const kept = [join(h, "local", "state", "sagebrush")];
+  assert.throws(() => rescueHomeLinks({ home: h, links, kept, now: () => NOW }), (e) => e.code === "home_link_rescue");
+  assert.equal(readFileSync(join(h, "local", "state", "sagebrush", "lock"), "utf8"), "held");
+  assert.ok(lstatSync(join(h, "local")).isDirectory() && !existsSync(join(h, `local.saved-${DATE}`)));
+  // (reached through a ~/local link: replacing the link would move where the configured path resolves; refused too)
+  const l = home();
+  const elsewhere = join(tmpDir("sb-home-links-x-"), "x");
+  mkdirSync(join(elsewhere, "state"), { recursive: true });
+  symlinkSync(elsewhere, join(l, "local"));
+  assert.throws(() => rescueHomeLinks({ home: l, links, kept: [join(l, "local", "state")], now: () => NOW }), (e) => e.code === "home_link_rescue");
+  assert.equal(readlinkSync(join(l, "local")), elsewhere, "the link untouched");
+  // (a kept path merely sharing the prefix, ~/localx, is not under ~/local)
+  const p = home();
+  mkdirSync(join(p, "local"));
+  assert.deepEqual(rescueHomeLinks({ home: p, links, kept: [join(p, "localx", "state")], now: () => NOW }), { local: `local.saved-${DATE}` });
+});
+
+test("a file's saved name taken between the check and link() (EEXIST): the next name, both files intact", () => {
+  const h = home();
+  writeFileSync(join(h, "local"), "mine");
+  const first = join(h, `local.saved-${DATE}`);
+  let raced = false;
+  const fsx = { ...realFs, linkSync: (a, b) => { if (!raced && b === first) { raced = true; writeFileSync(first, "theirs"); } return realFs.linkSync(a, b); } };
+  assert.deepEqual(rescueHomeLinks({ home: h, links, now: () => NOW, fsx }), { local: `local.saved-${DATE}-2` });
+  assert.ok(raced);
+  assert.equal(readFileSync(first, "utf8"), "theirs");
+  assert.equal(readFileSync(join(h, `local.saved-${DATE}-2`), "utf8"), "mine");
+  assert.ok(ours(h));
 });

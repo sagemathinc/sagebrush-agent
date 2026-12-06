@@ -197,6 +197,36 @@ test("GPU layout C: a rescue that can't be done safely fails the restore (held: 
   assert.equal(readFileSync(join(env.home, "local", "keep"), "utf8"), "work", "the member's ~/local is untouched");
 });
 
+test("GPU layout C: the host's state under ~/local (XDG_STATE_HOME=~/local/state) fails the restore, the lock still at its configured path", async () => {
+  const root = tmpDir("sb-user-restore-xdglocal-");
+  const home = join(root, "home"), s = join(home, "local", "state", "sagebrush"), shm = join(root, "shm");
+  for (const d of [s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  writeFileSync(join(s, "lock"), "held");
+  writeFileSync(join(shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(shm, "restore.json"), 0o600);
+  const { r, lines } = await restore({ s, home, shm }, { homeLinks: [{ name: "local", target: "/local/mbr_one" }], answers: { restore: writes({ "local/keep": "work" }) } });
+  assert.equal(r.code, 4);
+  assert.ok(lines.some((l) => l.warning === "home_link_rescue_failed"));
+  assert.deepEqual(lines.at(-1), { restore_failed: "error" });
+  assert.equal(readFileSync(join(s, "lock"), "utf8"), "held", "the lock is where it was configured");
+  assert.ok(lstatSync(join(home, "local")).isDirectory(), "~/local not moved");
+});
+
+test("GPU layout C: the host's state reached through a ~/local link (configured under ~/local): the link is never replaced, the restore fails", async () => {
+  const root = tmpDir("sb-user-restore-xdglink-");
+  const home = join(root, "home"), elsewhere = join(root, "scratch"), shm = join(root, "shm");
+  for (const d of [home, join(elsewhere, "state", "sagebrush"), shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  realFs.symlinkSync(elsewhere, join(home, "local"));
+  const s = join(home, "local", "state", "sagebrush");
+  mkdirSync(join(s, "backup-cache"));
+  writeFileSync(join(s, "lock"), "held");
+  writeFileSync(join(shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(shm, "restore.json"), 0o600);
+  const { r, lines } = await restore({ s, home, shm }, { homeLinks: [{ name: "local", target: "/local/mbr_one" }], answers: { restore: writes({ "notes.md": "n" }) } });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { restore_failed: "error" });
+  assert.equal(readlinkSync(join(home, "local")), elsewhere, "the link the state is reached through is untouched");
+  assert.equal(readFileSync(join(s, "lock"), "utf8"), "held");
+});
+
 test("a restore that fails: no_space and others as their words; nothing moved into the home", async () => {
   const env = setup();
   const { r, lines } = await restore(env, { answers: { restore: { ok: false, code: "no_space" } } });

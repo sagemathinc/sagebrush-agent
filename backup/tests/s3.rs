@@ -549,6 +549,10 @@ fn excludes_are_anchored_at_their_paths() {
     //  proj/kept-link is the only link)
     assert_eq!(list.matches("scratch.lock\",").count(), 1, "{list}");
     assert_eq!(list.matches("\"type\":\"symlink\"").count(), 1, "{list}");
+    // (the excluded directories themselves are absent, not only their contents: proj/'s lookalike is the only one)
+    for name in [".cache", "team", "local"] {
+        assert_eq!(list.matches(&format!("{name}\",\"type\":\"dir\"")).count(), 1, "only proj/{name} is listed: {list}");
+    }
 }
 
 /// Prune keeps the packs a forgotten snapshot freed (delayed deletion): every pack that existed before prune is still

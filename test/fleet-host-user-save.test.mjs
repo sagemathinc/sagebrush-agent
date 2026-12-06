@@ -9,9 +9,9 @@ import { tmpDir } from "./tmp-dirs.mjs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { test } from "./host-linux-only.mjs";
-import { DEFAULT_STOP_MS, SAVE_PROGRESS_MS, failWord, parseCredential, parseStop, procList, stopSave, sweepUid } from "../lib/fleet/host/user-save.mjs";
+import { DEFAULT_STOP_MS, HOME_EXCLUDE_BYTES, SAVE_PROGRESS_MS, failWord, parseCredential, parseStop, procList, stopSave, sweepUid } from "../lib/fleet/host/user-save.mjs";
 import { HOST_JSON_EXTRA, POD_UID, stopSweep, untilSigtermKept, userDeps, userStopSave } from "../lib/fleet/host/user-mode.mjs";
-import { userBackupBinary } from "../lib/fleet/host/backup-binary.mjs";
+import { MAX_REQUEST, checkRequest, userBackupBinary } from "../lib/fleet/host/backup-binary.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
 const NOW = 1_800_000_000_000;
@@ -679,7 +679,7 @@ test("a DEV repo.key that isn't a 32-byte key (base64url) is unreadable: save_fa
 test("GPU layout C: host.json's backup_exclude takes \"~/<path>\" literals only; bad forms are refused", () => {
   const ok = ["~/local", "~/.cache", "~/team", "~/project", "~/scratch.lock", "~/.boot-notes", "~/a/b c"];
   assert.deepEqual(HOST_JSON_EXTRA.backup_exclude(ok), ok);
-  for (const bad of [["local"], ["~"], ["~/"], ["/home/x/local"], ["~/a,b"], ["~/a*"], ["~/a?"], ["~/a[1]"], ["~/{a}"], ["~/a\\b"], ["~/!a"], ["~/foo "], ["~/ foo"], ["~/a /b"], ["~/a/\tb"],
+  for (const bad of [["local"], ["~"], ["~/"], ["/home/x/local"], ["~/a,b"], ["~/a*"], ["~/a?"], ["~/a[1]"], ["~/{a}"], ["~/a\\b"], ["~/!a"], ["~/foo "], ["~/ foo"], ["~/a /b"], ["~/a/\tb"], ["~/line\nbreak"], ["~/a\x01"], ["~/a\x7f"], ["~/\ud800"],
     ["~/../x"], ["~//x"], ["~/./x"], ["~/x/"], ["~/a\0b"], ["~/" + "x".repeat(255)], "~/local", [1], Array(65).fill("~/a")]) {
     assert.throws(() => HOST_JSON_EXTRA.backup_exclude(bad), undefined, JSON.stringify(bad));
   }
@@ -730,6 +730,49 @@ test("GPU layout C: the save leaves ~/local, ~/.cache, ~/team and ~/project out 
   assert.equal((await go(odd, { homeExcludes })).code, 0);
   assert.equal(reqs.find((x) => x.op === "backup").excludes, undefined);
   assert.ok(said.some((x) => x.warning === "home_exclude_unexcludable"), JSON.stringify(said));
+});
+
+test("GPU layout C: an exclude the backup request can't carry is saved, never a failed save (the final round's inputs)", async () => {
+  const root = tmpDir("sb-user-save-layoutc-carry-");
+  const s = join(root, "state"), shm = join(root, "shm");
+  for (const d of [s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  const put = (p, t) => { writeFileSync(p, t); chmodSync(p, 0o600); };
+  put(join(s, "repo.key"), `${KEY_TEXT}\n`);
+  const reqs = [], said = [];
+  // (the engine's own request check stands in front of the stub: a bad_form would be the failed save)
+  const go = (h, homeExcludes) => {
+    put(join(shm, "save.json"), JSON.stringify(CRED));
+    reqs.length = 0; said.length = 0;
+    return stopSave({ s, home: h, shm, cache: join(s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+      now: () => NOW, say: (x) => said.push(x), every: () => 0, clearEvery: () => {}, homeExcludes,
+      run: async (req) => { checkRequest(req); reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } });
+  };
+  const sent = () => reqs.find((x) => x.op === "backup").excludes ?? [];
+  const homeOf = (name) => { const h = join(root, name); mkdirSync(h, { mode: 0o700 }); return h; };
+  // (1) an accepted entry whose joined path is longer than the request takes (256): saved, the others still left out
+  const long = homeOf("long");
+  const tooLong = `~/${"x".repeat(256 - long.length)}`;
+  assert.equal(HOST_JSON_EXTRA.backup_exclude([tooLong, "~/team"]).length, 2, "the config takes it");
+  assert.equal((await go(long, [tooLong, "~/team"])).code, 0);
+  assert.deepEqual(sent(), [join(long, "team")]);
+  assert.ok(said.some((x) => x.warning === "home_exclude_unexcludable"), JSON.stringify(said));
+  // (2) a home with a newline in its path: no entry can be carried; all saved, the save completes
+  const nl = homeOf("h\nome");
+  assert.equal((await go(nl, ["~/team", "~/local"])).code, 0);
+  assert.deepEqual(sent(), []);
+  assert.ok(said.some((x) => x.warning === "home_exclude_unexcludable"));
+  // (3) 64 entries whose JSON is large (control characters in the home's name escape to 6 bytes each): those past
+  //     HOME_EXCLUDE_BYTES are saved, the request stays inside the binary's 64 KiB
+  const wide = homeOf(`h${"\x01".repeat(180)}`);
+  const many = Array.from({ length: 64 }, (_, i) => `~/omit${i}`);
+  assert.equal(HOST_JSON_EXTRA.backup_exclude(many).length, 64);
+  assert.equal((await go(wide, many)).code, 0);
+  const kept = sent();
+  assert.ok(kept.length > 0 && kept.length < 64, `${kept.length} carried`);
+  assert.deepEqual(kept, many.slice(0, kept.length).map((x) => join(wide, x.slice(2))), "the first ones, in order");
+  assert.ok(kept.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e)) + 1, 0) <= HOME_EXCLUDE_BYTES);
+  assert.ok(said.some((x) => x.warning === "home_exclude_over_budget"), JSON.stringify(said));
+  assert.ok(Buffer.byteLength(JSON.stringify(reqs.find((x) => x.op === "backup"))) <= MAX_REQUEST);
 });
 
 test("GPU layout C: user mode's stop save passes host.json's backup_exclude to the save", async () => {

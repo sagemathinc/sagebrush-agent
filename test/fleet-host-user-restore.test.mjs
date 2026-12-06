@@ -227,6 +227,21 @@ test("GPU layout C: the host's state reached through a ~/local link (configured 
   assert.equal(readFileSync(join(s, "lock"), "utf8"), "held");
 });
 
+test("GPU layout C: the engine cache reached through a foreign ~/local link: the restore fails, the link intact, the cache still reachable", async () => {
+  const root = tmpDir("sb-user-restore-cachelink-");
+  const home = join(root, "home"), s = join(root, "state"), elsewhere = join(root, "scratch"), shm = join(root, "shm");
+  for (const d of [home, s, join(elsewhere, "cache"), shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  writeFileSync(join(elsewhere, "cache", "marker"), "m");
+  realFs.symlinkSync(elsewhere, join(home, "local"));
+  realFs.symlinkSync(join(home, "local", "cache"), join(s, "backup-cache"));
+  writeFileSync(join(shm, "restore.json"), JSON.stringify({ ...CRED, snapshot: SNAP })); chmodSync(join(shm, "restore.json"), 0o600);
+  const { r, lines } = await restore({ s, home, shm }, { homeLinks: [{ name: "local", target: "/local/mbr_one" }], answers: { restore: writes({ "notes.md": "n" }) } });
+  assert.equal(r.code, 4);
+  assert.deepEqual(lines.at(-1), { restore_failed: "error" });
+  assert.equal(readlinkSync(join(home, "local")), elsewhere);
+  assert.equal(readFileSync(join(s, "backup-cache", "marker"), "utf8"), "m");
+});
+
 test("a restore that fails: no_space and others as their words; nothing moved into the home", async () => {
   const env = setup();
   const { r, lines } = await restore(env, { answers: { restore: { ok: false, code: "no_space" } } });

@@ -148,3 +148,35 @@ test("a file's saved name taken between the check and link() (EEXIST): the next 
   assert.equal(readFileSync(join(h, `local.saved-${DATE}-2`), "utf8"), "mine");
   assert.ok(ours(h));
 });
+
+test("ours is compared by bytes: a raw-byte target that decodes to U+FFFD isn't ours, and is replaced", () => {
+  const h = home();
+  realFs.symlinkSync(Buffer.from([...Buffer.from("/local/"), 0xff]), join(h, "local"));
+  const fffd = [{ name: "local", target: "/local/\uFFFD" }];
+  assert.deepEqual(rescueHomeLinks({ home: h, links: fffd, now: () => NOW }), {});
+  assert.ok(readlinkSync(join(h, "local"), { encoding: "buffer" }).equals(Buffer.from("/local/\uFFFD")), "now the configured bytes (ef bf bd)");
+});
+
+test("a host path reaching ~/local's target by another route (the cache linked into ~/local/cache): refused, the link intact", () => {
+  const h = home();
+  const elsewhere = join(tmpDir("sb-home-links-c-"), "x");
+  mkdirSync(join(elsewhere, "cache"), { recursive: true });
+  writeFileSync(join(elsewhere, "cache", "marker"), "m");
+  symlinkSync(elsewhere, join(h, "local"));
+  const stateDir = join(tmpDir("sb-home-links-s-"), "state");
+  mkdirSync(stateDir);
+  symlinkSync(join(h, "local", "cache"), join(stateDir, "backup-cache"));
+  const kept = [realFs.realpathSync(stateDir), realFs.realpathSync(join(stateDir, "backup-cache")), join(stateDir, "backup-cache")];
+  assert.throws(() => rescueHomeLinks({ home: h, links, kept, now: () => NOW }), (e) => e.code === "home_link_rescue");
+  assert.equal(readlinkSync(join(h, "local")), elsewhere);
+  assert.equal(readFileSync(join(stateDir, "backup-cache", "marker"), "utf8"), "m", "still reachable through backup-cache");
+});
+
+test("set aside, then our link can't be made (a quota): the failure carries where the member's ~/local now is", () => {
+  const h = home();
+  mkdirSync(join(h, "local"));
+  writeFileSync(join(h, "local", "keep"), "work");
+  const fsx = { ...realFs, symlinkSync: () => { throw Object.assign(new Error("quota"), { code: "EDQUOT" }); } };
+  assert.throws(() => rescueHomeLinks({ home: h, links, now: () => NOW, fsx }), (e) => e.code === "EDQUOT" && e.saved?.local === `local.saved-${DATE}`);
+  assert.equal(readFileSync(join(h, `local.saved-${DATE}`, "keep"), "utf8"), "work");
+});

@@ -677,7 +677,7 @@ test("a DEV repo.key that isn't a 32-byte key (base64url) is unreadable: save_fa
 });
 
 test("GPU layout C: host.json's backup_exclude takes \"~/<path>\" literals only; bad forms are refused", () => {
-  const ok = ["~/local", "~/.cache", "~/team", "~/project", "~/a/b c"];
+  const ok = ["~/local", "~/.cache", "~/team", "~/project", "~/AGENTS.md", "~/CLAUDE.md", "~/a/b c"];
   assert.deepEqual(HOST_JSON_EXTRA.backup_exclude(ok), ok);
   for (const bad of [["local"], ["~"], ["~/"], ["/home/x/local"], ["~/a,b"], ["~/a*"], ["~/a?"], ["~/a[1]"], ["~/{a}"], ["~/a\\b"], ["~/!a"],
     ["~/../x"], ["~//x"], ["~/./x"], ["~/x/"], ["~/a\0b"], ["~/" + "x".repeat(255)], "~/local", [1], Array(65).fill("~/a")]) {
@@ -694,7 +694,13 @@ test("GPU layout C: the save leaves ~/local, ~/.cache, ~/team and ~/project out 
   // (~/local is the member's link to its scratch outside the home: realpath would name /…/local/mbr, outside the home)
   symlinkSync(scratch, join(home, "local"));
   mkdirSync(join(home, ".cache"), { mode: 0o700 });
-  const homeExcludes = ["~/local", "~/.cache", "~/team", "~/project"];
+  // (files too: the boot-written instruction files, ~/AGENTS.md and ~/CLAUDE.md, are never saved)
+  writeFileSync(join(home, "AGENTS.md"), "boot");
+  writeFileSync(join(home, "CLAUDE.md"), "boot");
+  // (nested lookalikes are the member's own files: never named by an exclude, so saved)
+  for (const d of ["proj/.cache", "proj/local", "proj/team"]) { mkdirSync(join(home, d), { recursive: true }); writeFileSync(join(home, d, "keep"), "mine"); }
+  writeFileSync(join(home, "proj", "AGENTS.md"), "mine");
+  const homeExcludes = ["~/local", "~/.cache", "~/team", "~/project", "~/AGENTS.md", "~/CLAUDE.md"];
   const reqs = [], said = [];
   const go = (h, extra = {}) => {
     put(join(shm, "save.json"), JSON.stringify(CRED));
@@ -705,7 +711,10 @@ test("GPU layout C: the save leaves ~/local, ~/.cache, ~/team and ~/project out 
   };
   const literal = (h) => homeExcludes.map((x) => join(h, x.slice(2)));
   assert.equal((await go(home, { homeExcludes })).code, 0);
-  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, literal(home), "the link's literal path, not its target; absent ones too");
+  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, literal(home), "the link's literal path, not its target; files; absent ones too");
+  // (each exclude is one absolute path at the home's top level: nothing below proj/ is named (the engine anchors each
+  //  at its path; backup/tests/s3.rs excludes_are_anchored_at_their_paths checks that on the real binary))
+  assert.ok(reqs.find((x) => x.op === "backup").excludes.every((e) => e.startsWith(home + "/") && !e.slice(home.length + 1).includes("/") && !e.includes("/proj/")));
   // (a member who replaced the link with a real directory: still left out, by the same literal path)
   rmSync(join(home, "local"));
   mkdirSync(join(home, "local"), { mode: 0o700 });

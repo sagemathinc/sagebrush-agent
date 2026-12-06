@@ -3,14 +3,14 @@
 // the credential left behind.
 
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpDir } from "./tmp-dirs.mjs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { test } from "./host-linux-only.mjs";
 import { DEFAULT_STOP_MS, SAVE_PROGRESS_MS, failWord, parseCredential, parseStop, procList, stopSave, sweepUid } from "../lib/fleet/host/user-save.mjs";
-import { POD_UID, stopSweep, untilSigtermKept, userDeps } from "../lib/fleet/host/user-mode.mjs";
+import { HOST_JSON_EXTRA, POD_UID, stopSweep, untilSigtermKept, userDeps, userStopSave } from "../lib/fleet/host/user-mode.mjs";
 import { userBackupBinary } from "../lib/fleet/host/backup-binary.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
@@ -674,4 +674,76 @@ test("a DEV repo.key that isn't a 32-byte key (base64url) is unreadable: save_fa
     assert.ok(lines.some((l) => l.warning === "dev_repo_key_unreadable"), `${what}: said why`);
     assert.equal(calls.length, 0, `${what}: no engine call`);
   }
+});
+
+test("GPU layout C: host.json's backup_exclude takes \"~/<path>\" literals only; bad forms are refused", () => {
+  const ok = ["~/local", "~/.cache", "~/team", "~/project", "~/scratch.lock", "~/.boot-notes", "~/a/b c"];
+  assert.deepEqual(HOST_JSON_EXTRA.backup_exclude(ok), ok);
+  for (const bad of [["local"], ["~"], ["~/"], ["/home/x/local"], ["~/a,b"], ["~/a*"], ["~/a?"], ["~/a[1]"], ["~/{a}"], ["~/a\\b"], ["~/!a"], ["~/foo "], ["~/ foo"], ["~/a /b"], ["~/a/\tb"],
+    ["~/../x"], ["~//x"], ["~/./x"], ["~/x/"], ["~/a\0b"], ["~/" + "x".repeat(255)], "~/local", [1], Array(65).fill("~/a")]) {
+    assert.throws(() => HOST_JSON_EXTRA.backup_exclude(bad), undefined, JSON.stringify(bad));
+  }
+});
+
+test("GPU layout C: the save leaves ~/local, ~/.cache, ~/team and ~/project out by their literal paths below the home, never canonicalised", async () => {
+  const root = tmpDir("sb-user-save-layoutc-");
+  const home = join(root, "home"), s = join(root, "state"), shm = join(root, "shm"), scratch = join(root, "local", "mbr");
+  for (const d of [home, s, shm, scratch]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  const put = (p, t) => { writeFileSync(p, t); chmodSync(p, 0o600); };
+  put(join(s, "repo.key"), `${KEY_TEXT}\n`);
+  // (~/local is the member's link to its scratch outside the home: realpath would name /…/local/mbr, outside the home)
+  symlinkSync(scratch, join(home, "local"));
+  mkdirSync(join(home, ".cache"), { mode: 0o700 });
+  // (files too: a file entry, ~/scratch.lock or ~/.boot-notes, is left out)
+  writeFileSync(join(home, "scratch.lock"), "boot");
+  writeFileSync(join(home, ".boot-notes"), "boot");
+  // (nested lookalikes are the member's own files: never named by an exclude, so saved)
+  for (const d of ["proj/.cache", "proj/local", "proj/team"]) { mkdirSync(join(home, d), { recursive: true }); writeFileSync(join(home, d, "keep"), "mine"); }
+  writeFileSync(join(home, "proj", "scratch.lock"), "mine");
+  const homeExcludes = ["~/local", "~/.cache", "~/team", "~/project", "~/scratch.lock", "~/.boot-notes"];
+  const reqs = [], said = [];
+  const go = (h, extra = {}) => {
+    put(join(shm, "save.json"), JSON.stringify(CRED));
+    reqs.length = 0; said.length = 0;
+    return stopSave({ s, home: h, shm, cache: join(s, "backup-cache"), pin: { aud: DEV_AUD }, devRepoKey: true, host: HOST, isTmpfs: () => true,
+      now: () => NOW, say: (x) => said.push(x), every: () => 0, clearEvery: () => {}, ...extra,
+      run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } });
+  };
+  const literal = (h) => homeExcludes.map((x) => join(h, x.slice(2)));
+  assert.equal((await go(home, { homeExcludes })).code, 0);
+  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, literal(home), "the link's literal path, not its target; files; absent ones too");
+  // (each exclude is one absolute path at the home's top level: nothing below proj/ is named (the engine anchors each
+  //  at its path; backup/tests/s3.rs excludes_are_anchored_at_their_paths checks that on the real binary))
+  assert.ok(reqs.find((x) => x.op === "backup").excludes.every((e) => e.startsWith(home + "/") && !e.slice(home.length + 1).includes("/") && !e.includes("/proj/")));
+  // (a member who replaced the link with a real directory: still left out, by the same literal path)
+  rmSync(join(home, "local"));
+  mkdirSync(join(home, "local"), { mode: 0o700 });
+  writeFileSync(join(home, "local", "big.bin"), "x");
+  assert.equal((await go(home, { homeExcludes })).code, 0);
+  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, literal(home));
+  // (no backup_exclude in host.json: nothing new is excluded, as before)
+  assert.equal((await go(home)).code, 0);
+  assert.equal(reqs.find((x) => x.op === "backup").excludes, undefined);
+  // (a home whose own path can't be named literally: those entries are saved rather than fail the save, and it's said)
+  const odd = join(root, "h,ome");
+  mkdirSync(odd, { mode: 0o700 });
+  assert.equal((await go(odd, { homeExcludes })).code, 0);
+  assert.equal(reqs.find((x) => x.op === "backup").excludes, undefined);
+  assert.ok(said.some((x) => x.warning === "home_exclude_unexcludable"), JSON.stringify(said));
+});
+
+test("GPU layout C: user mode's stop save passes host.json's backup_exclude to the save", async () => {
+  const root = tmpDir("sb-user-save-layoutc-wire-");
+  const home = join(root, "home"), s = join(root, "state"), shm = join(root, "shm");
+  for (const d of [home, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  const put = (p, t) => { writeFileSync(p, t); chmodSync(p, 0o600); };
+  put(join(s, "repo.key"), `${KEY_TEXT}\n`);
+  put(join(s, "host.json"), JSON.stringify({ dev_repo_key: true, backup_exclude: ["~/local", "~/team"] }));
+  put(join(shm, "save.json"), JSON.stringify(CRED));
+  const reqs = [];
+  const r = await userStopSave({ s, uid: process.getuid(), home, shm, isTmpfs: () => true, pin: { aud: DEV_AUD }, host: HOST, restored: true, out: () => {},
+    every: () => 0, clearEvery: () => {},
+    run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } });
+  assert.equal(r.code, 0);
+  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [join(home, "local"), join(home, "team")]);
 });

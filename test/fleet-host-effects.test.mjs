@@ -330,10 +330,13 @@ test("start uses the lookup's agent only: another agent's entry is host-side", a
 });
 
 /** Poll until `pid` no longer exists (ESRCH), for at most `ms`. */
+// (a killed process is gone once it's absent or a zombie: a descendant whose parent died too is init's to reap, it still
+//  answers kill(pid, 0) until then, and on a loaded host that can take longer than the bound; as backup-binary's gone)
 async function gone(pid, ms = 2000) {
   const t = Date.now();
   for (;;) {
     try { process.kill(pid, 0); } catch (e) { if (e.code === "ESRCH") return true; throw e; }
+    try { if (/^\d+ \(.*\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"))) return true; } catch { return true; }
     if (Date.now() - t > ms) return false;
     await new Promise((r) => setTimeout(r, 20));
   }

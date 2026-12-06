@@ -499,17 +499,19 @@ test("security review N3: the look back for a long line's start yields between r
   assert.equal(reads, 1, "only the window was read");
 });
 
-test("tests review on #346: the look back's own default pause lets a due timer run before it ends; the provider stops it once the stream is closed", async () => {
+test("tests review on #346: the look back's own default pause yields to the event loop before it ends; the provider stops it once the stream is closed", async () => {
   const h = setup();
   const f = h.file();
   fs.writeFileSync(f, '{"n":1}\n' + "x".repeat(3.5 * 1024 * 1024));
   const size = fs.statSync(f).size;
-  // (no pause given: the default one must yield to the event loop, not just to the microtask queue)
-  let ticked = false;
-  setTimeout(() => { ticked = true; }, 0);
+  // (no pause given: the default one must yield to the event loop, not just to the microtask queue. A callback queued
+  //  with setImmediate before the look back starts runs at its first yield; a setTimeout(0) may not be due yet when a
+  //  fast scan ends, so it isn't the check (Codex review on #386))
+  let yielded = false;
+  setImmediate(() => { yielded = true; });
   const r = await tailStart(f, size);
   assert.deepEqual(r, { pos: 8, skipping: size });
-  assert.ok(ticked, "a timer due during the look back ran before it ended");
+  assert.ok(yielded, "an immediate queued before the look back ran before it ended");
   // (the provider: a stream closed right after it opens reads the tail window and stops; the look back's 1 MiB reads
   //  back over the long line never happen)
   let big = 0;

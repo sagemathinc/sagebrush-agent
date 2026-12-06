@@ -4,16 +4,17 @@
 // a peer host refuses, delivered into the same inbox record. No process is killed anywhere.
 import assert from "node:assert/strict";
 import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "./host-linux-only.mjs";
 import { FleetError, newId, MESSAGE_LIFE_MS, MESSAGE_RATE_PER_MIN, MESSAGE_SKEW_MS } from "../lib/fleet/index.mjs";
 import { CONNS_MAX, LINE_MAX, SUN_PATH_MAX, agentEndpoints, socketPath } from "../lib/fleet/host/agent-endpoint.mjs";
-import { agentSend, parseAddress } from "../lib/fleet/host/agent-send.mjs";
+import { BROADCASTS_PER_MIN, agentSend, parseAddress } from "../lib/fleet/host/agent-send.mjs";
 import { TOOLS, callTool, serveMcp } from "../lib/fleet/host/agent-mcp.mjs";
 import { MCP_NAME, argvOf, cliAdapter, toolArgs, toolEnv } from "../lib/fleet/host/user-clis.mjs";
-import { Outbox } from "../lib/fleet/host/outbox.mjs";
+import { BROADCAST_MAX, DONE_KEEP, Outbox, PENDING_PER_AGENT, recipientId } from "../lib/fleet/host/outbox.mjs";
 import { sender } from "../lib/fleet/host/sender.mjs";
 import { inboxFingerprint } from "../lib/fleet/host/turn-runner.mjs";
 import { CLAIM_MS, DeliveryLedger, peerMessages } from "../lib/fleet/host/peer-messages.mjs";
@@ -167,7 +168,7 @@ test("an agent's endpoint bounds its connections: a line over LINE_MAX or not JS
 
 // ---- the send -------------------------------------------------------------------------------------------------------
 
-test("an agent's send: its own messages right, read from the grant at each call (a revoked right refuses the next call), and its being active; the address <agent>@<host> or <agent> on this host; its status only of its own messages", () => {
+test("an agent's send: its own messages right, read from the grant at each call (a revoked right refuses the next call), and its being active; the address <agent>@<host> or <agent> on this host; its status only of its own messages", async () => {
   const s = tmpDir("sb-send-");
   const outbox = new Outbox(s, { self: SELF.host });
   const a = newId(), b = newId(), other = newId();
@@ -175,10 +176,10 @@ test("an agent's send: its own messages right, read from the grant at each call 
   const kicks = [];
   const api = agentSend({ self: SELF.host, outbox, sender: { kick: (h) => kicks.push(h) }, grantEntry: (x) => (x === a ? { agent: a, broker, tags: [] } : null), active: () => active });
   const H = newId();
-  const r = api.send(a, { to: `${b}@${H}`, text: "the run finished" });
+  const r = await api.send(a, { to: `${b}@${H}`, text: "the run finished" });
   assert.deepEqual(outbox.pending().map((m) => [m.id, m.from_agent, m.to_host, m.to_agent]), [[r.id, a, H, b]]);
   assert.deepEqual(kicks, [H]);
-  const r2 = api.send(a, { to: b, text: "same host" });
+  const r2 = await api.send(a, { to: b, text: "same host" });
   assert.equal(outbox.pending().find((m) => m.id === r2.id).to_host, SELF.host, "a bare agent id is on this host");
   assert.deepEqual(api.status(a, r.id), { status: "pending" });
   assert.deepEqual(api.status(other, r.id), { status: "unknown" }, "another agent's message");
@@ -296,7 +297,7 @@ test("the agent's MCP server: initialize, tools/list (message_send, message_stat
   assert.equal(init.result.serverInfo.name, MCP_NAME);
   assert.deepEqual(init.result.capabilities, { tools: {} });
   input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-  assert.deepEqual((await rpc(2, "tools/list")).result.tools.map((x) => x.name), ["message_send", "message_status"]);
+  assert.deepEqual((await rpc(2, "tools/list")).result.tools.map((x) => x.name), ["message_send", "message_broadcast", "message_status"]);
   const call = await rpc(3, "tools/call", { name: "message_send", arguments: { to: "B", text: "hi" } });
   assert.deepEqual(call.result.structuredContent, { id: "M1" });
   assert.equal(call.result.isError, undefined);
@@ -314,7 +315,7 @@ test("the agent's MCP server: initialize, tools/list (message_send, message_stat
   const gone = await callTool(socketPath(s, a), "message_send", { to: "B", text: "hi" });
   assert.equal(gone.isError, true);
   assert.match(gone.content[0].text, /^refused: unavailable/);
-  assert.deepEqual(TOOLS.map((x) => x.inputSchema.required), [["to", "text"], ["id"]]);
+  assert.deepEqual(TOOLS.map((x) => x.inputSchema.required), [["to", "text"], ["to", "text"], ["id"]]);
 });
 
 test("a turn's CLI is given the agent's tools: claude's --mcp-config and --allowedTools (each one value), codex's config overrides before its subcommand, opencode's inline config in its environment (never over the person's); no tools, no change", () => {
@@ -322,7 +323,7 @@ test("a turn's CLI is given the agent's tools: claude's --mcp-config and --allow
   const claude = argvOf({ cli: "claude", model: null, args: ["--x"] }, "sid", tools);
   const cfg = claude.find((x) => x.startsWith("--mcp-config="));
   assert.deepEqual(JSON.parse(cfg.slice("--mcp-config=".length)), { mcpServers: { sagebrush: { type: "stdio", command: tools.command, args: tools.args } } });
-  assert.ok(claude.includes("--allowedTools=mcp__sagebrush__message_send,mcp__sagebrush__message_status"));
+  assert.ok(claude.includes("--allowedTools=mcp__sagebrush__message_send,mcp__sagebrush__message_broadcast,mcp__sagebrush__message_status"));
   assert.deepEqual(claude.slice(-3), ["--x", "--resume", "sid"], "the person's args and the resume after them");
   const codex = argvOf({ cli: "codex", model: null, args: [] }, null, tools);
   assert.deepEqual(codex.slice(0, 5), ["-c", `mcp_servers.sagebrush.command="/usr/bin/node"`, "-c", `mcp_servers.sagebrush.args=${JSON.stringify(tools.args)}`, "exec"]);
@@ -466,7 +467,7 @@ test("a close after a reopen was asked wins: open, close, reopen (still waiting)
   assert.deepEqual((await ask(socketPath(s, a), { id: 2, op: "status", message: "x" })).result, { status: "unknown" });
 });
 
-test("text that isn't well-formed Unicode (a lone surrogate) is refused at the send, bad_form, whichever route it would take; supplementary characters are fine", () => {
+test("text that isn't well-formed Unicode (a lone surrogate) is refused at the send, bad_form, whichever route it would take; supplementary characters are fine", async () => {
   const s = tmpDir("sb-send-");
   const outbox = new Outbox(s, { self: SELF.host });
   const a = newId();
@@ -474,7 +475,7 @@ test("text that isn't well-formed Unicode (a lone surrogate) is refused at the s
   for (const to of [newId(), `${newId()}@${newId()}`]) {
     assert.throws(() => api.send(a, { to, text: "half \ud800 a pair" }), (e) => e.code === "bad_form", to);
     assert.throws(() => api.send(a, { to, text: "\udc00" }), (e) => e.code === "bad_form", to);
-    assert.ok(api.send(a, { to, text: "a pair 😀 is fine" }).id);
+    assert.ok((await api.send(a, { to, text: "a pair 😀 is fine" })).id);
   }
   assert.equal(outbox.pending().length, 2, "only the well-formed ones are queued");
 });
@@ -1169,4 +1170,458 @@ test("a delivery makes its inbox directory's own name durable too: when syncing 
   assert.equal(L.deliver({ from_host: host, id, agent, not_after_ms: 3_060_000, m }), 3_000_000);
   assert.equal(L.state(host, id), "done");
   assert.ok(parentSyncsAfter >= 1, "the retry synced the inbox directory's parent before recording done");
+});
+
+test("deliverMany keeps deliver's durability order across a batch, wherever a crash comes: during the pending append, partway through the files, during the directory sync, or during the done append; after the restart every done has its file, no file lacks its pending record, and re-delivering the batch leaves each message exactly once", async () => {
+  const CRASH = Object.assign(new Error("crash"), { code: "ECRASH" });
+  const mk = (n, host, agents) => Array.from({ length: n }, (_, i) => ({ from_host: host, id: newId(), agent: agents[i % agents.length], not_after_ms: 9_000_000,
+    m: { at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body: `batch ${i}`, from: { kind: "agent", name: "x@h" } } }));
+  // (a crash at `stage`: the n-th time it is reached, it throws CRASH; the ledger is then abandoned, as a process would be.
+  //  A power loss goes with it: a name linked since its directory's last sync is lost, see powerLoss)
+  const unsynced = new Set();
+  const powerLoss = () => { for (const p of unsynced) rmSync(p, { force: true }); unsynced.clear(); };
+  const crashing = (stage, n, inboxRoot) => {
+    let hits = 0;
+    const hit = (s) => { if (s === stage && ++hits === n) throw CRASH; };
+    const dirs = new Map();
+    const promises = { open: async (...a) => { hit("file"); return fs.promises.open(...a); } };
+    return new Proxy(fs, { get: (o, k) => {
+      if (k === "promises") return promises;
+      if (k === "openSync") return (p, ...r) => { const fd = o.openSync(p, ...r); dirs.set(fd, String(p)); return fd; };
+      if (k === "closeSync") return (fd) => { dirs.delete(fd); return o.closeSync(fd); };
+      if (k === "writeSync") return (fd, buf, ...r) => {
+        const text = String(buf);
+        if (text.includes('"k":"pending"')) hit("pending");
+        if (text.includes('"k":"done"')) hit("done");
+        return o.writeSync(fd, buf, ...r);
+      };
+      if (k === "fsyncSync") return (fd) => {
+        const d = String(dirs.get(fd) ?? "");
+        if (d.startsWith(inboxRoot)) hit("dir");
+        const r = o.fsyncSync(fd);
+        for (const p of unsynced) if (dirname(p) === d) unsynced.delete(p);
+        return r;
+      };
+      if (k === "linkSync") return (from, to) => { const r = o.linkSync(from, to); unsynced.add(String(to)); return r; };
+      return o[k];
+    } });
+  };
+  for (const [stage, n] of [["pending", 1], ["file", 3], ["dir", 1], ["done", 1]]) {
+    const s = tmpDir(`sb-batch-${stage}-`), pdir = join(s, "peer"), host = newId(), agents = [newId(), newId(), newId()];
+    const items = mk(9, host, agents);
+    const marks = { isDelivered: () => false };
+    const crashed = new DeliveryLedger(pdir, { stateDir: s, marks, now: () => 9_000_000 - 60_000, fsx: crashing(stage, n, join(s, "inbox")) });
+    await assert.rejects(crashed.deliverMany(items).then((r) => { if (r.some((x) => x.error?.code === "ECRASH")) throw CRASH; return r; }), (e) => e.code === "ECRASH", stage);
+    powerLoss();
+    // (after the restart: the journal's done lines each have a file; every file has its pending record)
+    const L = new DeliveryLedger(pdir, { stateDir: s, marks, now: () => 9_000_000 - 50_000 });
+    const files = () => agents.flatMap((a) => (existsSync(join(s, "inbox", a)) ? readdirSync(join(s, "inbox", a)).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(readFileSync(join(s, "inbox", a, f), "utf8")).body) : []));
+    const bodies = new Set(files());
+    for (const x of items) if (L.state(host, x.id) === "done") assert.ok(bodies.has(x.m.body), `${stage}: ${x.m.body} done with its file`);
+    for (const b of bodies) assert.ok(items.some((x) => x.m.body === b && L.state(host, x.id) !== null), `${stage}: ${b} has its record`);
+    // (re-delivered, as the sender's next attempt: each exactly once)
+    const r = await L.deliverMany(items);
+    assert.ok(r.every((x) => Number.isSafeInteger(x.seq)), `${stage}: ${JSON.stringify(r.filter((x) => !x.seq))}`);
+    assert.deepEqual(files().sort(), items.map((x) => x.m.body).sort(), `${stage}: exactly once`);
+  }
+});
+
+test("deliverMany: one batch to many agents and many messages to one agent, each at its own seq and once; an id it already holds (pending or done) goes through deliver's rules, an id held for another message is refused; the journal gets two appends for the whole fresh batch", async () => {
+  const s = tmpDir("sb-batch-"), pdir = join(s, "peer"), host = newId(), A = newId(), B = newId();
+  let appends = 0;
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "writeSync" ? (fd, buf, ...r) => { if (String(buf).includes('"k":')) appends++; return o.writeSync(fd, buf, ...r); } : o[k]) });
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => 8_000_000, fsx });
+  const m = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body, from: { kind: "agent", name: "x@h" } });
+  const items = [...Array.from({ length: 50 }, (_, i) => ({ from_host: host, id: newId(), agent: A, not_after_ms: 8_060_000, m: m(`a${i}`) })),
+    ...Array.from({ length: 20 }, (_, i) => ({ from_host: host, id: newId(), agent: B, not_after_ms: 8_060_000, m: m(`b${i}`) }))];
+  appends = 0;
+  const r = await L.deliverMany(items);
+  assert.equal(appends, 2, "one append of pending records, one of done records");
+  assert.ok(r.every((x) => Number.isSafeInteger(x.seq)));
+  assert.equal(new Set(r.filter((_, i) => items[i].agent === A).map((x) => x.seq)).size, 50, "A's at distinct seqs");
+  assert.equal(readdirSync(join(s, "inbox", A)).length, 50);
+  // (again: all already done, nothing written; and an id held for another message)
+  const again = await L.deliverMany([items[0], { ...items[1], m: m("other text") }]);
+  assert.equal(again[0].seq, r[0].seq);
+  assert.equal(again[1].error?.code, "bad_form");
+  assert.equal(readdirSync(join(s, "inbox", A)).length, 50);
+});
+
+test("deliverMany keeps an agent's messages in order: a batch at the tick of an earlier delivery lands after it, in the batch's order, and no later message of the batch is visible before an earlier one is linked", async () => {
+  const s = tmpDir("sb-batch-order-"), pdir = join(s, "peer"), host = newId(), A = newId(), S = 8_000_000;
+  let release, paused = 0;
+  const gate = new Promise((r) => { release = r; });
+  // (the first item's temporary held open until released: the second's is written meanwhile)
+  const promises = new Proxy(fs.promises, { get: (o, k) => (k === "open" ? async (t, ...r) => { if (String(t).endsWith(`${A}.${S + 1}.json`)) { paused++; await gate; } return o.open(t, ...r); } : o[k]) });
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "promises" ? promises : o[k]) });
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S, fsx });
+  const m = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body, from: { kind: "agent", name: "x@h" } });
+  assert.equal(L.deliver({ from_host: host, id: newId(), agent: A, not_after_ms: S + 60_000, m: m("prior") }), S);
+  const run = L.deliverMany(["first", "second"].map((body) => ({ from_host: host, id: newId(), agent: A, not_after_ms: S + 60_000, m: m(body) })));
+  for (let i = 0; i < 50 && !paused; i++) await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 50));
+  const inbox = () => readdirSync(join(s, "inbox", A)).filter((f) => f.endsWith(".json")).map((f) => [Number(f.slice(0, -5)), JSON.parse(readFileSync(join(s, "inbox", A, f), "utf8")).body]).sort((a, b) => a[0] - b[0]).map(([, b]) => b);
+  assert.deepEqual(inbox(), ["prior"], "the second isn't visible while the first is still being written");
+  release();
+  const r = await run;
+  assert.ok(r.every((x) => Number.isSafeInteger(x.seq)), JSON.stringify(r));
+  assert.deepEqual(inbox(), ["prior", "first", "second"]);
+});
+
+test("deliverMany never delivers late: an item whose end passes while it is being written isn't linked (answered for a retry, which finds it expired), and the others are delivered", async () => {
+  const s = tmpDir("sb-batch-late-"), pdir = join(s, "peer"), host = newId(), A = newId(), B = newId();
+  let clock = 8_000_000;
+  const promises = new Proxy(fs.promises, { get: (o, k) => (k === "open" ? async (t, ...r) => { if (String(t).includes(A)) clock += 120_000; return o.open(t, ...r); } : o[k]) });
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "promises" ? promises : o[k]) });
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => clock, fsx });
+  const m = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body, from: { kind: "agent", name: "x@h" } });
+  const late = { from_host: host, id: newId(), agent: A, not_after_ms: 8_060_000, m: m("late") };
+  const fine = { from_host: host, id: newId(), agent: B, not_after_ms: 9_000_000, m: m("fine") };
+  const r = await L.deliverMany([late, fine]);
+  assert.equal(r[0].error?.code, "expired");
+  assert.ok(!(r[0].error instanceof FleetError), "not final: the sender's next pass records it expired");
+  assert.ok(Number.isSafeInteger(r[1].seq));
+  assert.equal(existsSync(join(s, "inbox", A)) ? readdirSync(join(s, "inbox", A)).filter((f) => f.endsWith(".json")).length : 0, 0, "nothing written late");
+  assert.notEqual(L.settle(host, late.id), "done");
+});
+
+test("a reopen makes the outcomes it sees durable before it removes any pending file for them; if that sync fails, it removes none: the message is neither sent nor answered (unknown) until a load that can sync them answers it", () => {
+  const leftover = () => {
+    const s = tmpDir("sb-outcome-reopen-"), outbox = new Outbox(s, { self: SELF.host });
+    const m = outbox.enqueue({ from_agent: newId(), to_host: SELF.host, to_agent: newId(), text: "answered" });
+    // (its outcome at its name, as a crash after the rename and before the directory sync leaves it)
+    writeFileSync(join(s, "outbox", "done", `${m.id}.json`), JSON.stringify({ id: m.id, from_agent: m.from_agent, to_host: m.to_host, to_agent: m.to_agent, status: "delivered", reason: null, at_ms: Date.now() }));
+    return { s, m, done: fs.realpathSync(join(s, "outbox", "done")), pending: join(s, "outbox", "pending", `${m.id}.json`) };
+  };
+  // (the order: the done directory synced before the pending file goes)
+  const a = leftover(), ops = [];
+  const fsx = new Proxy(fs, { get: (o, k) => {
+    if (k === "fsyncSync") return (fd) => { if (fs.readlinkSync(`/proc/self/fd/${fd}`) === a.done) ops.push("sync done"); return o.fsyncSync(fd); };
+    if (k === "unlinkSync") return (p) => { if (String(p) === a.pending) ops.push("unlink pending"); return o.unlinkSync(p); };
+    return o[k];
+  } });
+  assert.equal(new Outbox(a.s, { self: SELF.host, fsx }).outcome(a.m.id)?.status, "delivered");
+  assert.ok(ops.indexOf("sync done") >= 0 && ops.indexOf("sync done") < ops.indexOf("unlink pending"), ops.join(", "));
+  // (that sync failing: nothing removed, the message unknown; the next load, healthy, answers it)
+  const b = leftover();
+  let failOnce = true;
+  const fsy = new Proxy(fs, { get: (o, k) => (k === "fsyncSync" ? (fd) => { if (failOnce && fs.readlinkSync(`/proc/self/fd/${fd}`) === b.done) { failOnce = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); } return o.fsyncSync(fd); } : o[k]) });
+  const reopened = new Outbox(b.s, { self: SELF.host, fsx: fsy });
+  assert.ok(existsSync(b.pending), "its pending file kept");
+  assert.equal(reopened.pending().length, 0, "not sent");
+  assert.equal(reopened.keeps(b.m.id), true, "unknown, kept");
+  const healthy = new Outbox(b.s, { self: SELF.host });
+  assert.equal(healthy.outcome(b.m.id)?.status, "delivered");
+  assert.equal(existsSync(b.pending), false, "removed once the outcome is durable");
+});
+
+test("a pending broadcast's recipients' outcomes are never pruned: a final refusal stays final through DONE_KEEP newer outcomes and reloads, and that recipient isn't carried again; an outcome unreadable at load isn't carried again either", async () => {
+  const s = tmpDir("sb-bcast-prune-"), outbox = new Outbox(s, { self: SELF.host });
+  const from = newId(), r1 = newId(), r2 = newId();
+  const b = outbox.enqueueBroadcast({ from_agent: from, to: [r1, r2].map((agent) => ({ host: SELF.host, agent })), text: "to two" });
+  const id1 = recipientId(b.id, SELF.host, r1), id2 = recipientId(b.id, SELF.host, r2);
+  await outbox.finishMany([{ id: id1, status: "refused", reason: "not_granted" }]);
+  // (DONE_KEEP newer outcomes of other messages)
+  for (let i = 0; i < DONE_KEEP + 5; i++) { const id = newId(); writeFileSync(join(s, "outbox", "done", `${id}.json`), JSON.stringify({ id, from_agent: newId(), to_host: SELF.host, to_agent: newId(), status: "delivered", reason: null, at_ms: Date.now() + 1000 + i })); }
+  new Outbox(s, { self: SELF.host });
+  const again = new Outbox(s, { self: SELF.host });
+  assert.ok(existsSync(join(s, "outbox", "done", `${id1}.json`)), "the refusal kept");
+  assert.deepEqual(again.pending().map((m) => m.id), [id2], "the refused recipient isn't carried again");
+  assert.equal(again.outcome(b.id).recipients[`${r1}@${SELF.host}`].status, "refused");
+  // (an unreadable outcome at load: that recipient is kept unknown, not carried)
+  const s2 = tmpDir("sb-bcast-unread-"), o2 = new Outbox(s2, { self: SELF.host });
+  const b2 = o2.enqueueBroadcast({ from_agent: from, to: [r1, r2].map((agent) => ({ host: SELF.host, agent })), text: "to two" });
+  const j1 = recipientId(b2.id, SELF.host, r1);
+  await o2.finishMany([{ id: j1, status: "refused", reason: "not_granted" }]);
+  const unreadable = join(s2, "outbox", "done", `${j1}.json`);
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "readFileSync" ? (p, ...r) => { if (String(p) === unreadable) throw Object.assign(new Error("EIO"), { code: "EIO" }); return o.readFileSync(p, ...r); } : o[k]) });
+  const o3 = new Outbox(s2, { self: SELF.host, fsx });
+  assert.deepEqual(o3.pending().map((m) => m.id), [recipientId(b2.id, SELF.host, r2)], "not carried while its outcome is unknown");
+  assert.equal(o3.keeps(j1), true);
+});
+
+test("parallel tool calls queue at the MCP side, never past the endpoint's connections: 32 simultaneous message_send calls through the real endpoint and staged sends are all accepted", async (t) => {
+  const s = tmpDir("sb-mcp-par-"), a = newId(), to = newId();
+  const outbox = new Outbox(s, { self: SELF.host });
+  const api = agentSend({ self: SELF.host, outbox, sender: { kick: () => {} }, grantEntry: (x) => (x === a ? { agent: a, broker: ["messages"], tags: [] } : null), active: () => true });
+  const ep = agentEndpoints({ stateDir: s, api: () => api });
+  t.after(() => ep.closeAll());
+  await ep.open(a);
+  const rs = await Promise.all(Array.from({ length: 32 }, (_, i) => callTool(socketPath(s, a), "message_send", { to, text: `p${i}` })));
+  assert.equal(rs.filter((r) => !r.isError).length, 32, JSON.stringify(rs.find((r) => r.isError)));
+  assert.equal(outbox.pending().length, 32);
+});
+
+test("deliverMany keeps order past a file the ledger doesn't know: a batch whose first seq another inbox message holds lands after it, in the batch's order", async () => {
+  const s = tmpDir("sb-batch-foreign-"), pdir = join(s, "peer"), host = newId(), A = newId(), S = 8_000_000;
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => S });
+  const m = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body, from: { kind: "agent", name: "x@h" } });
+  mkdirSync(join(s, "inbox", A), { recursive: true });
+  writeFileSync(join(s, "inbox", A, `${S}.json`), JSON.stringify({ seq: S, ...m("regular") }));
+  const r = await L.deliverMany(["first", "second"].map((body) => ({ from_host: host, id: newId(), agent: A, not_after_ms: S + 60_000, m: m(body) })));
+  assert.ok(r.every((x) => Number.isSafeInteger(x.seq)), JSON.stringify(r));
+  const inbox = readdirSync(join(s, "inbox", A)).filter((f) => f.endsWith(".json")).map((f) => [Number(f.slice(0, -5)), JSON.parse(readFileSync(join(s, "inbox", A, f), "utf8")).body]).sort((x, y) => x[0] - y[0]).map(([, b]) => b);
+  assert.deepEqual(inbox, ["regular", "first", "second"]);
+});
+
+test("deliverMany never delivers late the slow way either: an item sent to deliver by a taken seq, whose end passes while the batch writes, isn't delivered", async () => {
+  const s = tmpDir("sb-batch-slow-late-"), pdir = join(s, "peer"), host = newId(), A = newId(), B = newId(), S = 8_000_000;
+  let clock = S;
+  const promises = new Proxy(fs.promises, { get: (o, k) => (k === "open" ? async (t, ...r) => { if (String(t).includes(B)) clock += 120_000; return o.open(t, ...r); } : o[k]) });
+  const fsx = new Proxy(fs, { get: (o, k) => (k === "promises" ? promises : o[k]) });
+  const L = new DeliveryLedger(pdir, { stateDir: s, marks: { isDelivered: () => false }, now: () => clock, fsx });
+  const m = (body) => ({ at: "2026-12-03T00:00:00.000Z", thread: "peer:h:x", body, from: { kind: "agent", name: "x@h" } });
+  mkdirSync(join(s, "inbox", A), { recursive: true });
+  writeFileSync(join(s, "inbox", A, `${S}.json`), JSON.stringify({ seq: S, ...m("regular") }));
+  const late = { from_host: host, id: newId(), agent: A, not_after_ms: S + 60_000, m: m("late") };
+  const r = await L.deliverMany([late, { from_host: host, id: newId(), agent: B, not_after_ms: S + 900_000, m: m("fine") }]);
+  assert.equal(r[0].error?.code, "expired", JSON.stringify(r));
+  assert.ok(Number.isSafeInteger(r[1].seq));
+  assert.deepEqual(readdirSync(join(s, "inbox", A)).filter((f) => f.endsWith(".json")), [`${S}.json`], "only the regular message");
+});
+
+test("recovery keeps what it can't prove answered: with the outcomes' sync failing at reopen, pruning past DONE_KEEP removes no leftover pending file; an unreadable pending broadcast keeps its recipients' outcomes; an unreadable refusal isn't completed as unknown", async () => {
+  const filler = (s, n) => { for (let i = 0; i < n; i++) { const id = newId(); writeFileSync(join(s, "outbox", "done", `${id}.json`), JSON.stringify({ id, from_agent: newId(), to_host: SELF.host, to_agent: newId(), status: "delivered", reason: null, at_ms: Date.now() + 1000 + i })); } };
+  const failing = (pred) => new Proxy(fs, { get: (o, k) => (k === "fsyncSync" && pred.sync ? (fd) => { if (pred.sync(fd)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return o.fsyncSync(fd); }
+    : k === "readFileSync" && pred.read ? (p, ...r) => { if (pred.read(String(p))) throw Object.assign(new Error("EIO"), { code: "EIO" }); return o.readFileSync(p, ...r); } : o[k]) });
+  // (a leftover pending file whose outcome is old, DONE_KEEP newer outcomes, and the outcomes' sync failing once at reopen)
+  {
+    const s = tmpDir("sb-rec-prune-"), outbox = new Outbox(s, { self: SELF.host });
+    const m = outbox.enqueue({ from_agent: newId(), to_host: SELF.host, to_agent: newId(), text: "answered" });
+    writeFileSync(join(s, "outbox", "done", `${m.id}.json`), JSON.stringify({ id: m.id, from_agent: m.from_agent, to_host: m.to_host, to_agent: m.to_agent, status: "delivered", reason: null, at_ms: 1 }));
+    filler(s, DONE_KEEP + 5);
+    const done = fs.realpathSync(join(s, "outbox", "done"));
+    let once = true;
+    new Outbox(s, { self: SELF.host, fsx: failing({ sync: (fd) => once && fs.readlinkSync(`/proc/self/fd/${fd}`) === done && !(once = false) }) });
+    assert.ok(existsSync(join(s, "outbox", "pending", `${m.id}.json`)), "the leftover pending file kept");
+  }
+  // (a pending broadcast unreadable at reopen, with DONE_KEEP newer outcomes: its refusal is kept, and never carried after)
+  {
+    const s = tmpDir("sb-rec-bcast-"), outbox = new Outbox(s, { self: SELF.host });
+    const r1 = newId(), r2 = newId();
+    const b = outbox.enqueueBroadcast({ from_agent: newId(), to: [r1, r2].map((agent) => ({ host: SELF.host, agent })), text: "to two" });
+    const id1 = recipientId(b.id, SELF.host, r1);
+    await outbox.finishMany([{ id: id1, status: "refused", reason: "not_granted" }]);
+    filler(s, DONE_KEEP + 5);
+    const pend = join(s, "outbox", "pending", `${b.id}.json`);
+    new Outbox(s, { self: SELF.host, fsx: failing({ read: (p) => p === pend }) });
+    assert.ok(existsSync(join(s, "outbox", "done", `${id1}.json`)), "its refusal kept");
+    assert.deepEqual(new Outbox(s, { self: SELF.host }).pending().map((x) => x.id), [recipientId(b.id, SELF.host, r2)], "the refused recipient never carried");
+  }
+  // (a one-recipient broadcast whose refusal is unreadable at reopen: not completed as unknown; a healthy load completes it with the refusal)
+  {
+    const s = tmpDir("sb-rec-unknown-"), outbox = new Outbox(s, { self: SELF.host });
+    const r1 = newId();
+    const b = outbox.enqueueBroadcast({ from_agent: newId(), to: [{ host: SELF.host, agent: r1 }], text: "to one" });
+    const id1 = recipientId(b.id, SELF.host, r1);
+    // (its refusal recorded, the broadcast left pending as a crash before its summary would)
+    writeFileSync(join(s, "outbox", "done", `${id1}.json`), JSON.stringify({ id: id1, bid: b.id, from_agent: b.from_agent, to_host: SELF.host, to_agent: r1, status: "refused", reason: "not_granted", at_ms: Date.now() }));
+    const out = join(s, "outbox", "done", `${id1}.json`);
+    const o2 = new Outbox(s, { self: SELF.host, fsx: failing({ read: (p) => p === out }) });
+    assert.equal(o2.outcome(b.id)?.status, "pending", "not completed while a recipient is unknown");
+    assert.equal(o2.pending().length, 0, "and not carried");
+    const healthy = new Outbox(s, { self: SELF.host });
+    assert.equal(healthy.outcome(b.id)?.status, "done");
+    assert.equal(healthy.outcome(b.id).recipients[`${r1}@${SELF.host}`].status, "refused");
+  }
+});
+
+test("an outcome batch whose done directory can't be synced finishes none of them: each message stays pending, its pending file kept (an outcome at its name, not yet durable, could be lost with the power), and is recorded at the next try; a healthy batch is finished and survives a load", async () => {
+  for (const fail of [false, true]) {
+    const s = tmpDir("sb-outcome-sync-"), outbox = new Outbox(s, { self: SELF.host });
+    const ms = [1, 2, 3].map((i) => outbox.enqueue({ from_agent: newId(), to_host: SELF.host, to_agent: newId(), text: `o${i}` }));
+    const done = fs.realpathSync(join(s, "outbox", "done"));
+    const real = fs.fsyncSync;
+    let failed = 0;
+    // (patched for the modules' namespace imports too: syncBuiltinESMExports)
+    fs.fsyncSync = (fd) => { if (fail && fs.readlinkSync(`/proc/self/fd/${fd}`) === done) { failed++; throw Object.assign(new Error("EIO"), { code: "EIO" }); } return real(fd); };
+    syncBuiltinESMExports();
+    try {
+      const run = outbox.finishMany(ms.map((m) => ({ id: m.id, status: "delivered" })));
+      if (fail) await assert.rejects(run, (e) => e.code === "EIO"); else assert.equal((await run).length, 3);
+    } finally { fs.fsyncSync = real; syncBuiltinESMExports(); }
+    if (!fail) {
+      for (const m of ms) assert.equal(new Outbox(s, { self: SELF.host }).outcome(m.id)?.status, "delivered");
+      continue;
+    }
+    assert.equal(failed, 1, "one directory sync for the batch");
+    for (const m of ms) {
+      assert.equal(outbox.outcome(m.id)?.status, "pending", "not finished on an uncertain sync");
+      assert.ok(existsSync(join(s, "outbox", "pending", `${m.id}.json`)), "its pending file kept");
+    }
+    // (the next try, the disk healthy: recorded durably, then the pending files go; a load agrees)
+    for (const m of ms) assert.equal(outbox.finish(m.id, "delivered"), true);
+    const again = new Outbox(s, { self: SELF.host });
+    for (const m of ms) assert.equal(again.outcome(m.id)?.status, "delivered");
+    assert.equal(readdirSync(join(s, "outbox", "pending")).length, 0);
+  }
+});
+
+test("staged sends (Outbox.stage): one group written together; none pending (seen by the sender) before its file is durable, each counted by the caps while staged; a group whose files can't be written is refused, nothing left that a load would carry", async () => {
+  const s = tmpDir("sb-stage-");
+  const outbox = new Outbox(s, { self: SELF.host });
+  const a = newId(), to = newId();
+  const staged = Array.from({ length: 50 }, (_, i) => outbox.stage({ from_agent: a, to_host: SELF.host, to_agent: to, text: `s${i}` }));
+  assert.equal(outbox.pending().length, 0, "not pending before its file is durable");
+  const ms = await Promise.all(staged);
+  assert.deepEqual(outbox.pending().map((m) => m.id).sort(), ms.map((m) => m.id).sort());
+  assert.deepEqual(readdirSync(join(s, "outbox", "pending")).sort(), ms.map((m) => `${m.id}.json`).sort(), "each file at its name, no temporary left");
+  assert.equal(new Outbox(s, { self: SELF.host }).pending().length, 50, "a load carries them");
+  // (the caps count the staged: the agent's share full while its last ones are still being written)
+  const rest = Array.from({ length: PENDING_PER_AGENT - 50 }, (_, i) => outbox.stage({ from_agent: a, to_host: SELF.host, to_agent: to, text: `r${i}` }));
+  assert.throws(() => outbox.stage({ from_agent: a, to_host: SELF.host, to_agent: to, text: "one more" }), (e) => e.code === "limit" && e.retry_after_ms > 0);
+  await Promise.all(rest);
+  // (a write that fails: refused, not pending, and nothing a load would carry)
+  const b = newId(), dir = join(s, "outbox", "pending");
+  chmodSync(dir, 0o500);
+  let failed;
+  try { failed = await Promise.allSettled([1, 2, 3].map((i) => outbox.stage({ from_agent: b, to_host: SELF.host, to_agent: to, text: `f${i}` }))); } finally { chmodSync(dir, 0o700); }
+  assert.ok(failed.every((r) => r.status === "rejected"), "each refused");
+  assert.equal(outbox.pending().filter((m) => m.from_agent === b).length, 0);
+  assert.equal(new Outbox(s, { self: SELF.host }).pending().filter((m) => m.from_agent === b).length, 0);
+});
+
+test("same-host messages in batches (localMany, the sender's batch path): every message exactly once with its own outcome, a refused one refused; the rate counts the batch's own earlier admissions; an outcome batch that fails to record is recorded later, never sent again", async (t) => {
+  const s = tmpDir("sb-local-batch-");
+  const tag = newId(), senders = [newId(), newId(), newId()], recips = Array.from({ length: 40 }, newId), off = newId();
+  const grant = grantOf([...senders, ...recips, off].map((agent) => ({ agent, broker: ["messages"], tags: [tag] })));
+  let failFinish = 1;
+  const outbox = new Outbox(s, { self: SELF.host });
+  const realFinishMany = outbox.finishMany.bind(outbox);
+  outbox.finishMany = async (xs) => { if (failFinish-- > 0) throw Object.assign(new Error("EIO"), { code: "EIO" }); return realFinishMany(xs); };
+  const pm = peerMessages({ self: SELF, stateDir: s, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: (x) => x !== off, marks: { isDelivered: () => false }, keepLocal: (id) => outbox.keeps(id) });
+  const wakes = [];
+  const snd = sender({ self: SELF, outbox, timers: { set: (fn) => { wakes.push(fn); return wakes.length; }, clear: () => {} }, local: (m) => pm.local(m), localMany: (ms) => pm.localMany(ms),
+    localDelivered: (id) => pm.localDelivered(id), resolve: async () => null, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); },
+    chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+  t.after(() => snd.stop());
+  const ms = [];
+  for (const from of senders) for (const to of recips) ms.push(outbox.enqueue({ from_agent: from, to_host: SELF.host, to_agent: to, text: `${from} to ${to}` }));
+  const refused = outbox.enqueue({ from_agent: senders[0], to_host: SELF.host, to_agent: off, text: "to an inactive agent" });
+  snd.kick(SELF.host);
+  await snd.idle();
+  // (the first outcome batch failed to record: nothing sent twice, all recorded on the next pass)
+  wakes.at(-1)?.();
+  await snd.idle();
+  for (const m of ms) assert.equal(outbox.outcome(m.id)?.status, "delivered", m.text);
+  assert.deepEqual([outbox.outcome(refused.id)?.status, outbox.outcome(refused.id)?.reason], ["refused", "not_granted"]);
+  for (const r of recips) assert.equal(readdirSync(join(s, "inbox", r)).filter((f) => f.endsWith(".json")).length, senders.length, "each once");
+  // (the rate: 70 from one sender in one batch, 60 admitted, the rest retry rate)
+  const many = Array.from({ length: 70 }, (_, i) => ({ id: newId(), from_agent: senders[1], to_host: SELF.host, to_agent: recips[i % recips.length], text: `r${i}`, not_after_ms: Date.now() + 60_000 }));
+  const pm2 = peerMessages({ self: SELF, stateDir: tmpDir("sb-local-rate-"), chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: () => true, marks: { isDelivered: () => false }, keepLocal: () => true });
+  const rs = await pm2.localMany(many);
+  assert.equal(rs.filter((r) => r.status === "delivered").length, 60);
+  assert.ok(rs.slice(60).every((r) => r.status === "retry" && r.reason === "rate" && r.retry_after_ms > 0));
+});
+
+/** One host's messaging, same-host, through the real outbox, peerMessages, sender (batched) and agentSend. */
+function broadcastHost(t, agents, { stateDir = tmpDir("sb-bcast-"), activeSet, wrap = (fn) => fn, clock = null } = {}) {
+  const now = clock ? () => clock.now : Date.now;
+  const tag = newId();
+  const grant = grantOf(agents.map((agent) => ({ agent, broker: ["messages"], tags: [tag] })));
+  const outbox = new Outbox(stateDir, { self: SELF.host });
+  const pm = peerMessages({ self: SELF, stateDir, now, chain: () => ({ seq: 0, hashes: [""] }), peerLive: async () => {}, ownGrant: () => ({ gen: 1, body: grant }),
+    active: (x) => !activeSet || activeSet.has(x), marks: { isDelivered: () => false }, keepLocal: (id) => outbox.keeps(id) });
+  const snd = sender({ self: SELF, outbox, now, local: (m) => pm.local(m), localMany: wrap((ms) => pm.localMany(ms)), localDelivered: (id) => pm.localDelivered(id), resolve: async () => null,
+    timers: { set: () => 0, clear: () => {} }, hub: { peers: new Map() }, sign: async () => { throw new Error("never signed"); }, chain: () => ({ seq: 0, hashes: [""] }), ownGrant: async () => ({ gen: 1, digest: "d" }) });
+  t.after(() => snd.stop());
+  const api = agentSend({ self: SELF.host, outbox, sender: snd, now, grantEntry: (a) => grant.agents.find((e) => e.agent === a) ?? null, active: () => true });
+  const files = (a) => (existsSync(join(stateDir, "inbox", a)) ? readdirSync(join(stateDir, "inbox", a)).filter((f) => f.endsWith(".json")) : []);
+  return { stateDir, outbox, pm, snd, api, files };
+}
+
+test("a broadcast: ONE call to 100 agents of this host is ONE outbox record, delivered to each exactly once; its status gives every recipient's outcome; it counts once against the sender's rate (59 more sends pass, the next waits)", async (t) => {
+  const from = newId(), recips = Array.from({ length: 100 }, newId);
+  const H = broadcastHost(t, [from, ...recips]);
+  const t0 = performance.now();
+  const b = H.api.broadcast(from, { to: recips, text: "to everyone" });
+  assert.equal(b.recipients, 100);
+  assert.equal(readdirSync(join(H.stateDir, "outbox", "pending")).length, 1, "one record");
+  await H.snd.idle();
+  const ms = performance.now() - t0;
+  for (const r of recips) assert.equal(H.files(r).length, 1, "each once");
+  const st = H.api.status(from, b.id);
+  assert.equal(st.status, "done");
+  assert.equal(Object.keys(st.recipients).length, 100);
+  assert.ok(Object.values(st.recipients).every((x) => x.status === "delivered"));
+  assert.equal(readdirSync(join(H.stateDir, "outbox", "pending")).length, 0, "its record gone once all answered");
+  assert.ok(ms < 30_000, `delivered in ${Math.round(ms)} ms`);
+  // (counted once: 59 more messages pass in the same minute, the 60th after them waits for the rate)
+  const more = (await Promise.all(Array.from({ length: 60 }, (_, i) => H.api.send(from, { to: recips[i], text: `after ${i}` })))).map((r) => r.id);
+  await H.snd.idle();
+  assert.equal(more.filter((id) => H.api.status(from, id).status === "delivered").length, 59);
+  assert.equal(more.filter((id) => H.api.status(from, id).status === "pending").length, 1, "the 61st this minute waits");
+});
+
+test("broadcasts queued behind a full minute are released at most BROADCASTS_PER_MIN a minute, where they are delivered, not all at once; the count survives a restart (admissions are journaled before their deliveries)", async (t) => {
+  const from = newId(), recips = Array.from({ length: 20 }, newId), stateDir = tmpDir("sb-bcast-release-");
+  const clock = { now: Date.now() };
+  const H = broadcastHost(t, [from, ...recips], { stateDir, clock });
+  // (the sender's minute full: MESSAGE_RATE_PER_MIN messages delivered)
+  for (let i = 0; i < MESSAGE_RATE_PER_MIN; i++) await H.api.send(from, { to: recips[i % recips.length], text: `m${i}` });
+  await H.snd.idle();
+  // (30 broadcasts queued (straight into the outbox: the queue's own cap is agent-send's), none delivered yet)
+  const bs = Array.from({ length: 30 }, (_, i) => H.outbox.enqueueBroadcast({ from_agent: from, to: recips.map((agent) => ({ host: SELF.host, agent })), text: `b${i}` }));
+  H.snd.kick(SELF.host); await H.snd.idle();
+  const delivered = () => bs.filter((b) => H.api.status(from, b.id).status === "done").length;
+  const got = () => recips.reduce((n, r) => n + H.files(r).filter((f) => !f.startsWith(".")).length, 0) - MESSAGE_RATE_PER_MIN;
+  assert.equal(got(), 0, "none while the minute is full");
+  // (the minute passes: BROADCASTS_PER_MIN admitted, all their recipients delivered; the rest wait)
+  clock.now += 61_000;
+  H.snd.kick(SELF.host); await H.snd.idle();
+  assert.equal(delivered(), BROADCASTS_PER_MIN);
+  assert.equal(got(), BROADCASTS_PER_MIN * recips.length, "the release is bounded: not 30 broadcasts in one minute");
+  // (a restart within that minute admits none: the count is the journal's)
+  H.snd.stop();
+  const again = broadcastHost(t, [from, ...recips], { stateDir, clock });
+  again.snd.kick(SELF.host); await again.snd.idle();
+  assert.equal(bs.filter((b) => again.api.status(from, b.id).status === "done").length, BROADCASTS_PER_MIN, "none more after the restart");
+  // (each next minute, BROADCASTS_PER_MIN more, each recipient once)
+  for (let k = 2; k <= 3; k++) {
+    clock.now += 61_000;
+    again.snd.kick(SELF.host); await again.snd.idle();
+    assert.equal(bs.filter((b) => again.api.status(from, b.id).status === "done").length, k * BROADCASTS_PER_MIN);
+  }
+  for (const r of recips) assert.equal(again.files(r).length, MESSAGE_RATE_PER_MIN / recips.length + bs.length, "each once");
+});
+
+test("broadcast bounds: at most BROADCASTS_PER_MIN a minute (the next refused rate, saying when to retry), 1..BROADCAST_MAX recipients each once; a broadcast is ONE record toward PENDING_PER_AGENT, and a full share is refused limit with retry_after_ms", (t) => {
+  const from = newId(), recips = Array.from({ length: 3 }, newId);
+  const H = broadcastHost(t, [from, ...recips]);
+  H.snd.stop(); // (nothing carried: the records stay pending)
+  for (let i = 0; i < BROADCASTS_PER_MIN; i++) H.api.broadcast(from, { to: recips, text: `b${i}` });
+  assert.throws(() => H.api.broadcast(from, { to: recips, text: "one too many" }), (e) => e.code === "rate" && e.retry_after_ms > 0 && /retry after/.test(e.message));
+  assert.throws(() => H.api.broadcast(from, { to: [], text: "x" }), (e) => e.code === "bad_form");
+  assert.throws(() => H.api.broadcast(from, { to: Array.from({ length: BROADCAST_MAX + 1 }, newId), text: "x" }), (e) => e.code === "bad_form");
+  assert.throws(() => H.api.broadcast(newId(), { to: [recips[0], recips[0]], text: "x" }), (e) => e.code === "not_granted" || e.code === "bad_form");
+  assert.throws(() => H.outbox.enqueueBroadcast({ from_agent: from, to: [{ host: SELF.host, agent: recips[0] }, { host: SELF.host, agent: recips[0] }], text: "x" }), (e) => e.code === "bad_form", "a recipient twice");
+  // (the share: BROADCASTS_PER_MIN broadcasts count as that many records; fill the rest, then one more is busy)
+  for (let i = BROADCASTS_PER_MIN; i < PENDING_PER_AGENT; i++) H.outbox.enqueue({ from_agent: from, to_host: SELF.host, to_agent: recips[0], text: `m${i}` });
+  assert.throws(() => H.outbox.enqueue({ from_agent: from, to_host: SELF.host, to_agent: recips[0], text: "one more" }), (e) => e.code === "limit" && e.retry_after_ms > 0 && /retry after/.test(e.message));
+});
+
+test("a broadcast survives a restart partway: the recipients answered keep their outcomes, only the rest are carried by the next host, each delivered exactly once, and its summary is written once all are answered", async (t) => {
+  const from = newId(), recips = Array.from({ length: 30 }, newId), stateDir = tmpDir("sb-bcast-restart-");
+  // (the first host delivers 10 recipients, then stops (as a crash would) with the other 20 still pending)
+  const partway = (fn) => async (ms) => { const rs = await fn(ms.slice(0, 10)); return [...rs, ...ms.slice(10).map(() => ({ status: "retry", reason: "outcome_unknown" }))]; };
+  const first = broadcastHost(t, [from, ...recips], { stateDir, wrap: partway });
+  const b = first.api.broadcast(from, { to: recips, text: "partway" });
+  await first.snd.idle();
+  first.snd.stop();
+  const st1 = first.api.status(from, b.id);
+  assert.equal(st1.status, "pending");
+  assert.equal(Object.values(st1.recipients).filter((x) => x.status === "delivered").length, 10);
+  // (the next host loads the same state: the 10 keep their outcomes, the 20 are carried, none written twice)
+  const again = broadcastHost(t, [from, ...recips], { stateDir });
+  assert.equal(Object.values(again.api.status(from, b.id).recipients).filter((x) => x.status === "delivered").length, 10, "kept across the restart");
+  assert.equal(again.outbox.pending(SELF.host).length, 20, "only the rest carried");
+  again.snd.kick(SELF.host);
+  await again.snd.idle();
+  const st2 = again.api.status(from, b.id);
+  assert.equal(st2.status, "done");
+  assert.ok(Object.values(st2.recipients).every((x) => x.status === "delivered"));
+  for (const r of recips) assert.equal(again.files(r).length, 1, "each exactly once");
+  assert.equal(readdirSync(join(stateDir, "outbox", "pending")).length, 0);
 });

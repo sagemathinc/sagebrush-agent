@@ -116,6 +116,7 @@ test("retry: rate waits its retry_after_ms; grant_first sends this host's grant,
   r.snd.kick(H); await settle();
   await r.answer(s, s.frames[0], "retry", { reason: "rate", retry_after_ms: 60_000 });
   assert.deepEqual(r.timers.delays(), [60_000]);
+  r.advance(60_000);
   await r.timers.fire(60_000);
   assert.equal(s.frames.length, 2);
   await r.answer(s, s.frames[1], "retry", { reason: "grant_first" });
@@ -398,18 +399,68 @@ test("an outcome durably recorded stays recorded when the cleanup after it fails
   assert.deepEqual(new Outbox(r.dir, { self: SELF.host }).pending(), [], "and not after a reopen either");
 });
 
-test("a new message for a host waiting on a receiver's retry_after_ms waits too: no early resend, the wait stays as asked", async () => {
+test("a receiver's rate is its sender's: that agent's messages to the host wait as asked (no early resend, never past their own ends), while another agent's message to the same host goes at once", async () => {
   const r = rig();
   const H = newId(), s = fakeSession(H);
   r.sessions.set(H, s);
-  put(r, H);
+  const A = newId(), B = newId();
+  const a1 = put(r, H, { from_agent: A });
   r.snd.kick(H); await settle();
   await r.answer(s, s.frames[0], "retry", { reason: "rate", retry_after_ms: 60_000 });
-  r.advance(1);
-  put(r, H);
-  r.snd.kick(H); await settle();
-  assert.equal(s.frames.length, 1, "nothing sent early");
   assert.deepEqual(r.timers.delays(), [60_000]);
+  // (A's next message waits with it: nothing of A's sent early)
+  r.advance(1);
+  const a2 = put(r, H, { from_agent: A });
+  r.snd.kick(H); await settle();
+  assert.equal(s.frames.length, 1, "nothing of A's sent early");
+  // (B's message to the same host goes at once, and is delivered, while A waits)
+  r.advance(1);
+  const b = put(r, H, { from_agent: B });
+  r.snd.kick(H); await settle();
+  assert.deepEqual(s.frames.map((f) => f.id), [a1.id, b.id], "B's goes, not behind A's wait");
+  await r.answer(s, s.frames[1], "delivered");
+  assert.equal(r.outbox.outcome(b.id).status, "delivered");
+  assert.equal(r.outbox.outcome(a1.id).status, "pending");
+  assert.ok(r.timers.delays().every((d) => d <= 60_000), "A's wait stays as asked");
+  // (the wait over: A's messages go again, oldest first)
+  r.advance(60_000);
+  await r.timers.fire();
+  assert.equal(s.frames.at(-1).id, a1.id);
+  await r.answer(s, s.frames.at(-1), "delivered");
+  assert.equal(s.frames.at(-1).id, a2.id);
+});
+
+test("a very long queue of waiting messages (128,000, within the outbox's broadcast-expanded bound) schedules its next wake, never overflowing the stack", async () => {
+  const r = rig();
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const A = newId();
+  const m = put(r, H, { from_agent: A });
+  r.snd.kick(H); await settle();
+  await r.answer(s, s.frames[0], "retry", { reason: "rate", retry_after_ms: 60_000 });
+  // (128,000 more of A's messages to H, all waiting with it)
+  const real = r.outbox.pending.bind(r.outbox), many = Array.from({ length: 128_000 }, (_, i) => ({ ...m, id: `${m.id}-${i}`, at_ms: m.at_ms + 1 + i }));
+  r.outbox.pending = (h = null) => (h === H ? [...real(h), ...many] : real(h));
+  r.snd.kick(H); await settle();
+  assert.deepEqual(r.timers.delays(), [60_000], "woken when the first may go");
+  assert.equal(s.frames.length, 1, "nothing sent early");
+});
+
+test("a sender's rate wait never passes its message's own end: a message that ends sooner expires at its time, not after the wait", async () => {
+  const r = rig();
+  const H = newId(), s = fakeSession(H);
+  r.sessions.set(H, s);
+  const A = newId();
+  put(r, H, { from_agent: A });
+  r.advance(1);
+  const short = put(r, H, { from_agent: A, life_ms: 10_000 });
+  r.snd.kick(H); await settle();
+  await r.answer(s, s.frames[0], "retry", { reason: "rate", retry_after_ms: 60_000 });
+  assert.ok(Math.min(...r.timers.delays()) <= 10_000, `woken by the short one's end: ${r.timers.delays()}`);
+  r.advance(10_000);
+  await r.timers.fire(Math.min(...r.timers.delays()));
+  assert.equal(r.outbox.outcome(short.id).status, "expired", "expired at its end, not after the wait");
+  assert.equal(s.frames.length, 1, "nothing resent early");
 });
 
 test("a stop after a grant_first receipt, before the worker resumes: no grant is sent", async () => {

@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { test } from "./host-linux-only.mjs";
 import { DEFAULT_STOP_MS, SAVE_PROGRESS_MS, failWord, parseCredential, parseStop, procList, stopSave, sweepUid } from "../lib/fleet/host/user-save.mjs";
-import { HOST_JSON_EXTRA, POD_UID, stopSweep, untilSigtermKept, userDeps } from "../lib/fleet/host/user-mode.mjs";
+import { HOST_JSON_EXTRA, POD_UID, stopSweep, untilSigtermKept, userDeps, userStopSave } from "../lib/fleet/host/user-mode.mjs";
 import { userBackupBinary } from "../lib/fleet/host/backup-binary.mjs";
 import { DEV_AUD } from "../lib/fleet/host/listener.mjs";
 
@@ -721,4 +721,20 @@ test("GPU layout C: the save leaves ~/local, ~/.cache, ~/team and ~/project out 
   assert.equal((await go(odd, { homeExcludes })).code, 0);
   assert.equal(reqs.find((x) => x.op === "backup").excludes, undefined);
   assert.ok(said.some((x) => x.warning === "home_exclude_unexcludable"), JSON.stringify(said));
+});
+
+test("GPU layout C: user mode's stop save passes host.json's backup_exclude to the save", async () => {
+  const root = tmpDir("sb-user-save-layoutc-wire-");
+  const home = join(root, "home"), s = join(root, "state"), shm = join(root, "shm");
+  for (const d of [home, s, shm]) mkdirSync(d, { recursive: true, mode: 0o700 });
+  const put = (p, t) => { writeFileSync(p, t); chmodSync(p, 0o600); };
+  put(join(s, "repo.key"), `${KEY_TEXT}\n`);
+  put(join(s, "host.json"), JSON.stringify({ dev_repo_key: true, backup_exclude: ["~/local", "~/team"] }));
+  put(join(shm, "save.json"), JSON.stringify(CRED));
+  const reqs = [];
+  const r = await userStopSave({ s, uid: process.getuid(), home, shm, isTmpfs: () => true, pin: { aud: DEV_AUD }, host: HOST, restored: true, out: () => {},
+    every: () => 0, clearEvery: () => {},
+    run: async (req) => { reqs.push(req); return { ok: true, value: { snapshot: snap(), cache_full: false, uploaded_bytes: 1, uploads_peak: 1 } }; } });
+  assert.equal(r.code, 0);
+  assert.deepEqual(reqs.find((x) => x.op === "backup").excludes, [join(home, "local"), join(home, "team")]);
 });

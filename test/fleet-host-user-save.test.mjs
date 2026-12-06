@@ -677,7 +677,7 @@ test("a DEV repo.key that isn't a 32-byte key (base64url) is unreadable: save_fa
 });
 
 test("GPU layout C: host.json's backup_exclude takes \"~/<path>\" literals only; bad forms are refused", () => {
-  const ok = ["~/local", "~/.cache", "~/team", "~/project", "~/AGENTS.md", "~/CLAUDE.md", "~/a/b c"];
+  const ok = ["~/local", "~/.cache", "~/team", "~/project", "~/scratch.lock", "~/.boot-notes", "~/a/b c"];
   assert.deepEqual(HOST_JSON_EXTRA.backup_exclude(ok), ok);
   for (const bad of [["local"], ["~"], ["~/"], ["/home/x/local"], ["~/a,b"], ["~/a*"], ["~/a?"], ["~/a[1]"], ["~/{a}"], ["~/a\\b"], ["~/!a"], ["~/foo "], ["~/ foo"], ["~/a /b"], ["~/a/\tb"],
     ["~/../x"], ["~//x"], ["~/./x"], ["~/x/"], ["~/a\0b"], ["~/" + "x".repeat(255)], "~/local", [1], Array(65).fill("~/a")]) {
@@ -694,13 +694,13 @@ test("GPU layout C: the save leaves ~/local, ~/.cache, ~/team and ~/project out 
   // (~/local is the member's link to its scratch outside the home: realpath would name /…/local/mbr, outside the home)
   symlinkSync(scratch, join(home, "local"));
   mkdirSync(join(home, ".cache"), { mode: 0o700 });
-  // (files too: the boot-written instruction files, ~/AGENTS.md and ~/CLAUDE.md, are never saved)
-  writeFileSync(join(home, "AGENTS.md"), "boot");
-  writeFileSync(join(home, "CLAUDE.md"), "boot");
+  // (files too: a file entry, ~/scratch.lock or ~/.boot-notes, is left out)
+  writeFileSync(join(home, "scratch.lock"), "boot");
+  writeFileSync(join(home, ".boot-notes"), "boot");
   // (nested lookalikes are the member's own files: never named by an exclude, so saved)
   for (const d of ["proj/.cache", "proj/local", "proj/team"]) { mkdirSync(join(home, d), { recursive: true }); writeFileSync(join(home, d, "keep"), "mine"); }
-  writeFileSync(join(home, "proj", "AGENTS.md"), "mine");
-  const homeExcludes = ["~/local", "~/.cache", "~/team", "~/project", "~/AGENTS.md", "~/CLAUDE.md"];
+  writeFileSync(join(home, "proj", "scratch.lock"), "mine");
+  const homeExcludes = ["~/local", "~/.cache", "~/team", "~/project", "~/scratch.lock", "~/.boot-notes"];
   const reqs = [], said = [];
   const go = (h, extra = {}) => {
     put(join(shm, "save.json"), JSON.stringify(CRED));

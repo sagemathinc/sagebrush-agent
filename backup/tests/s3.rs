@@ -506,7 +506,7 @@ fn cache_full_is_a_warning() {
 
 /// Excludes are anchored at their absolute paths (GPU layout C, the host's backup_exclude): an excluded directory, a
 /// link (never followed) and a file at those paths are left out; a nested lookalike (proj/.cache, proj/local,
-/// proj/team, proj/AGENTS.md) is saved, as is a link the excludes don't name.
+/// proj/team, proj/scratch.lock) is saved, as is a link the excludes don't name.
 #[test]
 fn excludes_are_anchored_at_their_paths() {
     let Some(bin) = weed() else { return };
@@ -521,17 +521,17 @@ fn excludes_are_anchored_at_their_paths() {
     };
     put(".cache/excluded-cache", b"c");
     put("team/excluded-team", b"t");
-    put("AGENTS.md", b"excluded-agents");
+    put("scratch.lock", b"excluded-lock");
     put("proj/.cache/kept-cache", b"k");
     put("proj/local/kept-local", b"k");
     put("proj/team/kept-team", b"k");
-    put("proj/AGENTS.md", b"kept-agents");
+    put("proj/scratch.lock", b"kept-lock");
     put("notes.md", b"kept");
     let scratch = tmpdir("scratch");
     fs::write(scratch.join("excluded-scratch"), b"s").unwrap();
     std::os::unix::fs::symlink(&scratch, home.join("local")).unwrap();
     std::os::unix::fs::symlink(&scratch, home.join("proj").join("kept-link")).unwrap();
-    let excludes: Vec<String> = [".cache", "local", "team", "AGENTS.md"].iter().map(|n| home.join(n).to_string_lossy().into_owned()).collect();
+    let excludes: Vec<String> = [".cache", "local", "team", "scratch.lock"].iter().map(|n| home.join(n).to_string_lossy().into_owned()).collect();
     let b = run(&h, json!({ "op": "backup", "sources": [home], "host": "h1", "excludes": excludes }));
     assert_eq!(b["ok"], true, "{b}");
     let (dst, dig) = staged("anchored-restore");
@@ -539,15 +539,15 @@ fn excludes_are_anchored_at_their_paths() {
     assert_eq!(r["ok"], true, "{r}");
     let list = digests_of(&r, &dig);
     for kept in ["proj/.cache/kept-cache\",\"type\":\"file\"", "proj/local/kept-local\",\"type\":\"file\"", "proj/team/kept-team\",\"type\":\"file\"",
-        "proj/AGENTS.md\",\"type\":\"file\"", "notes.md\",\"type\":\"file\"", "proj/kept-link\",\"type\":\"symlink\""] {
+        "proj/scratch.lock\",\"type\":\"file\"", "notes.md\",\"type\":\"file\"", "proj/kept-link\",\"type\":\"symlink\""] {
         assert!(list.contains(kept), "a nested lookalike or an unnamed entry is saved: {kept}\n{list}");
     }
     for gone in ["excluded-cache\"", "excluded-team\"", "excluded-scratch\""] {
         assert!(!list.contains(gone), "an excluded path's contents are left out: {gone}\n{list}");
     }
-    // (the home-level AGENTS.md is left out; proj/AGENTS.md is the only one listed. The home-level link is left out:
+    // (the home-level scratch.lock is left out; proj/scratch.lock is the only one listed. The home-level link is left out:
     //  proj/kept-link is the only link)
-    assert_eq!(list.matches("AGENTS.md\",").count(), 1, "{list}");
+    assert_eq!(list.matches("scratch.lock\",").count(), 1, "{list}");
     assert_eq!(list.matches("\"type\":\"symlink\"").count(), 1, "{list}");
 }
 

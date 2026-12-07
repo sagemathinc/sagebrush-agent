@@ -131,7 +131,9 @@ test("Codex final: the write gets the key bytes that authenticated, even if the 
   const fresh = key();
   // (the store adapter returns a row it later refreshes IN PLACE with a replacement key at the same generation)
   const row = W.st.hosts.get(W.A.host);
-  W.st.race = () => { row.sign_key = fresh.raw; W.st.race = null; };
+  // (between authentication and the write: while the nonce is spent, the adapter refreshes the row in place)
+  const spend = W.ctx.nonces.spend;
+  W.ctx.nonces.spend = async (d) => { row.sign_key = fresh.raw; return spend(d); };
   const r = await handleHostRevoke(W.req(W.A), W.ctx);
   assert.equal(r.status, 409, "the replacement key never authenticated: stale");
   assert.equal(row.revoked, false);

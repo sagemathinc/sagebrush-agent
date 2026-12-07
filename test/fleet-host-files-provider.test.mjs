@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { filesAt, filesProvider, READ_MAX, WRITE_MAX, LIST_PAGE, segments } from "../lib/fleet/host/files-provider.mjs";
+import { filesAt, filesProvider, READ_MAX, WRITE_MAX, LIST_PAGE, STAGE_MAX, STAGE_OPEN, STAGE_IDLE_MS, segments } from "../lib/fleet/host/files-provider.mjs";
 
 const skip = process.platform === "win32" ? "POSIX paths and symlinks" : false;
 const tmp = (t) => { const d = fs.mkdtempSync(join(tmpdir(), "fleet-files-")); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
@@ -162,4 +162,88 @@ test("SEC at 6a82aad (N1): a read of a FIFO or a device never waits and is refus
   const s2 = fakeStream([{ id: 1, verb: "workspace.read", params: { path: "/null" } }]);
   await d({ scope: "host", record: {} }).run(s2, {});
   assert.deepEqual([s2.sent[0].ok, s2.sent[0].error], [false, "not_a_file"]);
+});
+
+// (staged writes: a file over WRITE_MAX saved in parts, ruled for before the rehearsal)
+const ID = "stage-abcdefghij01", ID2 = "stage-abcdefghij02";
+const part = (call, path, part, buf, extra = {}) => call("workspace.write", { path, content: { base64: buf.toString("base64") }, stage: { id: extra.id ?? ID, part, ...(extra.last ? { last: true } : {}) }, ...(extra.base !== undefined ? { base: extra.base } : {}) });
+const stageFiles = (dir) => fs.readdirSync(dir).filter((n) => n.includes(".sb-stage-"));
+
+test("staged write: parts in order make one file, renamed over only at the last; nothing visible before", { skip }, (t) => {
+  const root = tmp(t), call = filesAt(root);
+  const big = Buffer.alloc(WRITE_MAX * 2 + 100, 7); big[0] = 1; big[big.length - 1] = 9;
+  assert.deepEqual(part(call, "/big.bin", 0, big.subarray(0, WRITE_MAX)), { stage: ID, size: WRITE_MAX, next: 1 });
+  assert.deepEqual(part(call, "/big.bin", 1, big.subarray(WRITE_MAX, 2 * WRITE_MAX)), { stage: ID, size: 2 * WRITE_MAX, next: 2 });
+  assert.equal(call("workspace.stat", { path: "/big.bin" }), null, "not there until the last part");
+  assert.deepEqual(call("workspace.list", { folder: "/" }).entries.map((x) => x.path), [`/${stageFiles(root)[0]}`], "(a dot sibling meanwhile)");
+  const e = part(call, "/big.bin", 2, big.subarray(2 * WRITE_MAX), { last: true });
+  assert.deepEqual([e.path, e.size], ["/big.bin", big.length]);
+  assert.ok(fs.readFileSync(join(root, "big.bin")).equals(big));
+  assert.deepEqual(stageFiles(root), [], "the temporary file became the file");
+  // (over an existing file: base at part 0, the mode kept)
+  fs.chmodSync(join(root, "big.bin"), 0o600);
+  part(call, "/big.bin", 0, Buffer.from("ab"), { base: e.revision });
+  const e2 = part(call, "/big.bin", 1, Buffer.from("cd"), { last: true });
+  assert.equal(fs.readFileSync(join(root, "big.bin"), "utf8"), "abcd");
+  assert.equal(fs.statSync(join(root, "big.bin")).mode & 0o777, 0o600);
+  assert.equal(err(() => part(call, "/big.bin", 0, Buffer.from("x"), { last: true })), "conflict", "no base, the file exists");
+  assert.equal(part(call, "/big.bin", 0, Buffer.from("one"), { base: e2.revision, last: true }).size, 3, "one part, last: a whole write");
+});
+
+test("staged write: the base is checked at part 0 and again at the commit; a change meanwhile is conflict and nothing is left", { skip }, (t) => {
+  const root = tmp(t), call = filesAt(root);
+  const e = call("workspace.write", { path: "/f.txt", content: { text: "v1" } });
+  assert.equal(err(() => part(call, "/f.txt", 0, Buffer.from("x"), { base: "0-0" })), "conflict");
+  assert.deepEqual(stageFiles(root), [], "refused before any file");
+  part(call, "/f.txt", 0, Buffer.from("new "), { base: e.revision });
+  fs.writeFileSync(join(root, "f.txt"), "someone else's v2");
+  assert.equal(err(() => part(call, "/f.txt", 1, Buffer.from("text"), { last: true })), "conflict");
+  assert.equal(fs.readFileSync(join(root, "f.txt"), "utf8"), "someone else's v2", "never overwritten");
+  assert.deepEqual(stageFiles(root), [], "the stage dropped");
+  assert.equal(err(() => part(call, "/f.txt", 2, Buffer.from("x"), { last: true })), "bad_form", "and gone");
+});
+
+test("staged write: order, path, form and bounds; a failed part drops its stage", { skip }, (t) => {
+  let clock = 0;
+  const root = tmp(t), call = filesAt(root, { now: () => clock });
+  for (const stage of [{ id: "short", part: 0 }, { id: ID, part: -1 }, { id: ID, part: 1.5 }, { id: ID, part: 0, last: "yes" }, { id: ID, part: 0, x: 1 }, { id: `${ID}/`, part: 0 }, null])
+    assert.equal(err(() => call("workspace.write", { path: "/a", content: { text: "x" }, stage })), "bad_form", JSON.stringify(stage));
+  assert.equal(err(() => part(call, "/a", 1, Buffer.from("x"))), "bad_form", "no part 0");
+  part(call, "/a", 0, Buffer.from("x"));
+  assert.equal(err(() => part(call, "/a", 0, Buffer.from("x"))), "bad_form", "an open id is not reopened");
+  assert.equal(err(() => part(call, "/b", 1, Buffer.from("x"))), "bad_form", "another path");
+  assert.equal(err(() => part(call, "/a", 1, Buffer.from("x"), { base: "1-1" })), "bad_form", "base only at part 0");
+  assert.equal(err(() => part(call, "/a", 2, Buffer.from("x"))), "bad_form", "out of order");
+  assert.deepEqual(stageFiles(root), [], "out of order drops the stage");
+  part(call, "/a", 0, Buffer.from("x"));
+  assert.equal(err(() => part(call, "/a", 1, Buffer.alloc(WRITE_MAX + 1))), "too_large", "a part over WRITE_MAX");
+  assert.deepEqual(stageFiles(root), []);
+  // (at most STAGE_OPEN open a stream)
+  for (let i = 0; i < STAGE_OPEN; i++) part(call, `/s${i}`, 0, Buffer.from("x"), { id: `stage-open-${String(i).padStart(8, "0")}` });
+  assert.equal(err(() => part(call, "/s9", 0, Buffer.from("x"), { id: ID2 })), "too_large");
+  // (an idle stage is dropped)
+  clock += STAGE_IDLE_MS + 1;
+  part(call, "/s9", 0, Buffer.from("x"), { id: ID2 });
+  assert.equal(stageFiles(root).length, 1, "the idle ones removed");
+  assert.equal(err(() => part(call, "/s0", 1, Buffer.from("x"), { id: "stage-open-00000000" })), "bad_form", "expired");
+  call.close();
+  assert.deepEqual(stageFiles(root), [], "close removes what is left");
+});
+
+test("staged write: a stage over STAGE_MAX is too_large and dropped", { skip }, (t) => {
+  const root = tmp(t), call = filesAt(root), chunk = Buffer.alloc(WRITE_MAX);
+  const n = STAGE_MAX / WRITE_MAX;
+  for (let i = 0; i < n; i++) part(call, "/huge", i, chunk);
+  assert.equal(err(() => part(call, "/huge", n, Buffer.from("x"), { last: true })), "too_large");
+  assert.deepEqual(stageFiles(root), []);
+  assert.equal(call("workspace.stat", { path: "/huge" }), null);
+});
+
+test("staged write over the stream: the stream's end removes an unfinished stage", { skip }, async (t) => {
+  const home = tmp(t);
+  const p = filesProvider({ root: () => home, agentRoot: () => home, agentExists: () => false });
+  const s = fakeStream([{ id: 1, verb: "workspace.write", params: { path: "/u.bin", content: { text: "half" }, stage: { id: ID, part: 0 } } }]);
+  await p({ scope: "host", record: {} }).run(s, {});
+  assert.deepEqual(s.sent[0].result, { stage: ID, size: 4, next: 1 });
+  assert.deepEqual(stageFiles(home), [], "removed at the end");
 });

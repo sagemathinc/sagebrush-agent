@@ -32,7 +32,8 @@ function world() {
       st.writes.push(host);
       const h = st.hosts.get(host);
       if (!h || h.fleet !== f) throw new Error("no such pairing");
-      if (!(sign_key instanceof Uint8Array) || h.sign_key.length !== sign_key.length || !h.sign_key.every((b, i) => b === sign_key[i]) || st.gens.get(host) !== gen) return "stale";
+      if (!(sign_key instanceof Uint8Array) || h.sign_key.length !== sign_key.length || !h.sign_key.every((b, i) => b === sign_key[i])) return "stale";
+      if (!Number.isSafeInteger(gen) || gen < 1) throw new Error("gen");
       if (h.revoked) return "already";
       h.revoked = true; return "revoked";
     },
@@ -77,7 +78,7 @@ test("only the signer, only itself: a body naming another host, another key, or 
     ["a body with extra keys", W.req(W.A, { body: enc(JSON.stringify({ host: W.A.host, x: 1 })) }), 400, "bad_form"],
     ["an empty body", W.req(W.A, { body: new Uint8Array(0) }), 400, "bad_form"],
     ["an unknown host", (() => { const X = { host: newId(), H: key() }; return W.req(X, { gen: 1 }); })(), 401, "unknown_host"],
-    ["a stale generation", W.req(W.A, { gen: 2 }), 409, "stale_generation"],
+    ["a generation ahead of the current", W.req(W.A, { gen: 4 }), 409, "stale_generation"],
     ["another audience", W.req(W.A, { aud: "https://other.example" }), 401, null],
     ["a clock far off", W.req(W.A, { ts: NOW - 10 * 60_000 }), 401, "clock_skew"],
   ];
@@ -146,4 +147,42 @@ test("Codex final: the write gets the key bytes that authenticated, even if the 
 
 test("the rate's documented values: 6 a minute", () => {
   assert.deepEqual({ ...HOST_REVOKE_RATE }, { limit: 6, windowMs: 60_000 });
+});
+
+test("a stopped host's older generation: any from 1 up to the current revokes (same key); above the current is stale", async () => {
+  const W = world(); // (A's current generation is 3)
+  let seen = null;
+  const write = W.ctx.revokeHost;
+  W.ctx.revokeHost = async (d) => { seen = d.gen; return write(d); };
+  const r = await handleHostRevoke(W.req(W.A, { gen: 1 }), W.ctx);
+  assert.equal(r.status, 200);
+  assert.deepEqual(out(r), { already: false, revoked: true });
+  assert.equal(seen, 1, "the request's own generation goes to the store, for the record");
+  const W2 = world();
+  assert.equal((await handleHostRevoke(W2.req(W2.A, { gen: 2 }), W2.ctx)).status, 200);
+  const W3 = world();
+  const ahead = await handleHostRevoke(W3.req(W3.A, { gen: 4 }), W3.ctx);
+  assert.equal(ahead.status, 409);
+  assert.equal(out(ahead).error, "stale_generation");
+  assert.equal(W3.st.hosts.get(W3.A.host).revoked, false);
+});
+
+test("SEC O1: an older generation is honoured only under the CURRENT pairing's key: the previous pairing's key, after a re-pair, revokes nothing", async () => {
+  const W = world();
+  const previous = W.A.H;
+  // (the host was re-paired under the same id: a new key, the generation moved on)
+  const fresh = key();
+  W.st.hosts.set(W.A.host, { fleet: W.st.hosts.get(W.A.host).fleet, sign_key: fresh.raw, revoked: false });
+  W.st.gens.set(W.A.host, 5);
+  for (const gen of [1, 3, 5]) {
+    const r = await handleHostRevoke(W.req(W.A, { key: previous, gen }), W.ctx);
+    assert.equal(r.status, 401, `previous key at gen ${gen}`);
+    assert.equal(out(r).error, "bad_signature");
+  }
+  assert.equal(W.st.hosts.get(W.A.host).revoked, false, "the new pairing stands");
+  assert.deepEqual(W.st.writes, [], "no write at all");
+  // (and the current key at an older generation is honoured)
+  const r = await handleHostRevoke(W.req({ host: W.A.host, H: fresh }, { gen: 2 }), W.ctx);
+  assert.equal(r.status, 200);
+  assert.equal(W.st.hosts.get(W.A.host).revoked, true);
 });

@@ -25,11 +25,14 @@ function world() {
     bucket: async (k, limit) => { const c = (st.counts.get(k) ?? 0) + 1; st.counts.set(k, c); return c <= limit; },
     peek: async (k, limit) => (st.counts.get(k) ?? 0) < limit,
     nonces: { spend: async ({ fleet: f, host, nonce: nc }) => { const k = `${f}/${host}/${nc}`; if (st.nonces.has(k)) return false; st.nonces.add(k); return true; } },
-    revokeHost: async ({ fleet: f, host }) => {
+    // (one conditional statement, as the store's contract: only the pairing this request authenticated, by key and gen)
+    revokeHost: async ({ fleet: f, host, sign_key, gen }) => {
       if (st.failWrite) throw new Error("store");
+      st.race?.();
       st.writes.push(host);
       const h = st.hosts.get(host);
       if (!h || h.fleet !== f) throw new Error("no such pairing");
+      if (!(sign_key instanceof Uint8Array) || h.sign_key.length !== sign_key.length || !h.sign_key.every((b, i) => b === sign_key[i]) || st.gens.get(host) !== gen) return "stale";
       if (h.revoked) return "already";
       h.revoked = true; return "revoked";
     },
@@ -104,4 +107,21 @@ test("rate: at most HOST_REVOKE_RATE a minute per host, after authentication", a
   const r = await handleHostRevoke(W.req(W.A), W.ctx);
   assert.equal(r.status, 429);
   assert.equal(out(r).error, "rate");
+});
+
+test("Codex H1: the write revokes only the pairing that authenticated: a re-pair between authentication and the write is stale_generation, and the new pairing stays", async () => {
+  const W = world();
+  const fresh = key();
+  // (the host re-paired under the same id while the request was in flight: a new key, a new generation)
+  W.st.race = () => { W.st.hosts.set(W.A.host, { fleet: W.st.hosts.get(W.A.host).fleet, sign_key: fresh.raw, revoked: false }); W.st.gens.set(W.A.host, 4); W.st.race = null; };
+  const r = await handleHostRevoke(W.req(W.A), W.ctx);
+  assert.equal(r.status, 409);
+  assert.equal(out(r).error, "stale_generation");
+  assert.equal(W.st.hosts.get(W.A.host).revoked, false, "the new pairing is not revoked by the old key");
+  // (the store is given exactly what authenticated)
+  let seen = null;
+  const W2 = world();
+  W2.ctx.revokeHost = async (d) => { seen = d; return "revoked"; };
+  await handleHostRevoke(W2.req(W2.A), W2.ctx);
+  assert.deepEqual([seen.fleet, seen.host, seen.gen, Buffer.from(seen.sign_key).equals(Buffer.from(W2.A.H.raw))], [W2.st.hosts.get(W2.A.host).fleet, W2.A.host, 3, true]);
 });

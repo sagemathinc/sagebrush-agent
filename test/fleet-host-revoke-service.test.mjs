@@ -125,3 +125,23 @@ test("Codex H1: the write revokes only the pairing that authenticated: a re-pair
   await handleHostRevoke(W2.req(W2.A), W2.ctx);
   assert.deepEqual([seen.fleet, seen.host, seen.gen, Buffer.from(seen.sign_key).equals(Buffer.from(W2.A.H.raw))], [W2.st.hosts.get(W2.A.host).fleet, W2.A.host, 3, true]);
 });
+
+test("Codex final: the write gets the key bytes that authenticated, even if the store refreshes its row in place; a host lookup fault is 503", async () => {
+  const W = world();
+  const fresh = key();
+  // (the store adapter returns a row it later refreshes IN PLACE with a replacement key at the same generation)
+  const row = W.st.hosts.get(W.A.host);
+  W.st.race = () => { row.sign_key = fresh.raw; W.st.race = null; };
+  const r = await handleHostRevoke(W.req(W.A), W.ctx);
+  assert.equal(r.status, 409, "the replacement key never authenticated: stale");
+  assert.equal(row.revoked, false);
+  // (a store fault reading the host is the store's: 503, and not charged to the source as a failed authentication)
+  const W2 = world();
+  W2.ctx.host = async () => { throw new Error("db"); };
+  assert.equal((await handleHostRevoke(W2.req(W2.A), W2.ctx)).status, 503);
+  assert.equal(W2.st.counts.get("revoke-src:203.0.113.7") ?? 0, 0);
+});
+
+test("the rate's documented values: 6 a minute", () => {
+  assert.deepEqual({ ...HOST_REVOKE_RATE }, { limit: 6, windowMs: 60_000 });
+});

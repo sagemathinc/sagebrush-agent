@@ -247,3 +247,29 @@ test("staged write over the stream: the stream's end removes an unfinished stage
   assert.deepEqual(s.sent[0].result, { stage: ID, size: 4, next: 1 });
   assert.deepEqual(stageFiles(home), [], "removed at the end");
 });
+
+test("staged write (SEC A hardening): parts go through the fd held from part 0; a temporary name that is no longer that file is never renamed over", { skip }, (t) => {
+  const root = tmp(t), call = filesAt(root);
+  part(call, "/h.txt", 0, Buffer.from("mine "));
+  const [name] = stageFiles(root);
+  fs.renameSync(join(root, name), join(root, "moved-aside"));
+  fs.writeFileSync(join(root, name), "planted");
+  part(call, "/h.txt", 1, Buffer.from("and more"));
+  assert.equal(fs.readFileSync(join(root, "moved-aside"), "utf8"), "mine and more", "written through the fd, not the name");
+  assert.equal(err(() => part(call, "/h.txt", 2, Buffer.from("!"), { last: true })), "io");
+  assert.equal(call("workspace.stat", { path: "/h.txt" }), null, "the planted file never became the target");
+});
+
+test("staged write: a dropped stage and close() give back their fds", { skip: skip || (!fs.existsSync("/proc/self/fd") && "no /proc/self/fd") }, (t) => {
+  const root = tmp(t), call = filesAt(root), fds = () => fs.readdirSync("/proc/self/fd").length;
+  const before = fds();
+  part(call, "/a", 0, Buffer.from("x"));
+  assert.equal(err(() => part(call, "/a", 5, Buffer.from("x"))), "bad_form");
+  assert.equal(fds(), before, "out of order: the stage's fd closed");
+  part(call, "/b", 0, Buffer.from("x"), { id: ID });
+  part(call, "/c", 0, Buffer.from("x"), { id: ID2 });
+  part(call, "/b", 1, Buffer.from("y"), { last: true });
+  assert.equal(fds(), before + 1, "a commit closes its fd; one stage still open");
+  call.close();
+  assert.equal(fds(), before, "close() closes the rest");
+});

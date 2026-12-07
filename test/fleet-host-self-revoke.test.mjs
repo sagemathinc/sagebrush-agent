@@ -44,7 +44,7 @@ test("requestRevoke: the service revokes this host; a second request is already:
   assert.deepEqual(await requestRevoke(o), { ok: true, already: false });
   assert.equal(S.st.revoked, true);
   assert.deepEqual(await requestRevoke(o), { ok: true, already: true });
-  assert.deepEqual(await requestRevoke({ ...o, gen: 1 }), { ok: false, code: "stale_generation" });
+  assert.deepEqual(await requestRevoke({ ...o, gen: 3 }), { ok: false, code: "stale_generation" }, "a generation ahead of the current one (2)");
 });
 
 test("requestRevoke: only the service's own direct answer counts; https only; a hung service times out", async () => {
@@ -96,7 +96,7 @@ test("the command: already revoked here, nothing paired, a held state, a refusal
   const r3 = cli({ takeOwnership: async () => { throw Object.assign(new Error("held"), { code: "in_progress" }); } });
   assert.equal(await r3.run(), 3);
   assert.deepEqual(r3.lines, [{ v: 1, revoke_failed: "locked" }]);
-  const r4 = cli({ openStore: async () => ({ grants: { highwater: { gen: 1 } }, close: async () => {} }) });
+  const r4 = cli({ openStore: async () => ({ grants: { highwater: { gen: 3 } }, close: async () => {} }) });
   assert.equal(await r4.run(), 1);
   assert.deepEqual(r4.lines, [{ v: 1, revoke_failed: "stale_generation" }]);
   assert.deepEqual(r4.marks, [], "not marked when the service didn't confirm");

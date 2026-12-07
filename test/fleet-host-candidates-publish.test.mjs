@@ -1,0 +1,133 @@
+// The host's candidates publisher (candidates-publish.mjs), against the fleet service's own PUT handler
+// (candidates-service.mjs handleCandidatesPut): a list it puts is one the service stores, its rev keeps rising across
+// restarts, and failures retry without ever going quiet.
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { b64, newId, keyFromSeed, seal, hostFingerprint, applyChainEntry as apply, verifyHostCert, deriveKeyPair, openHostCandidates } from "../lib/fleet/index.mjs";
+import { CHAIN_NONCE_KEEP_MS } from "../lib/fleet/core/chain-service.mjs";
+import { handleCandidatesPut } from "../lib/fleet/core/candidates-service.mjs";
+import { CANDIDATES_LIFE_MS } from "../lib/fleet/core/candidates.mjs";
+import { REPUBLISH_MS, RETRY_MAX_MS, RETRY_MS, REV_FILE, browserCandidatesOf, candidatesPublisher, readRev } from "../lib/fleet/host/candidates-publish.mjs";
+
+const AUD = "https://dev.sagebrush.space";
+const NOW = 1_800_000_000_000;
+let n = 140;
+const key = () => keyFromSeed(new Uint8Array(32).fill(n++ & 255));
+const WAY_IN = [{ kind: "url", addr: "wss://pod1-7780.proxy.runpod.net" }];
+
+/** A fleet with one device, a certified host in it, and a service whose PUT is the real handler over an in-memory store. */
+async function world() {
+  const fleet = newId(), N = key(), nId = newId(), rec = key();
+  const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
+  const genesis = seal("sb.device-chain.v1", sN, { fleet, aud: AUD, seq: 0, prev: "", op: "genesis", at_ms: 1, auth_time_ms: 1,
+    device: { id: nId, alg: "ed25519", key: b64(N.raw), name: "mac", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(rec.raw) } }, N);
+  const chain = (await apply(null, genesis, { aud: AUD, fleet })).state;
+  const host = newId(), H = key(), encKey = await deriveKeyPair(new Uint8Array(32).fill(n++ & 255));
+  const fp = await hostFingerprint(host, H.raw, encKey.raw);
+  const certBytes = seal("sb.host-cert.v1", sN, { fleet, aud: AUD, chain_seq: 0, host, sign_key: b64(H.raw), enc_key: b64(encKey.raw), fingerprint: b64(fp), name: "gpu", at_ms: 1 }, N);
+  const cert = await verifyHostCert(certBytes, { aud: AUD, fleet, chain });
+  const st = { now: NOW, lists: new Map(), nonces: new Map(), counts: new Map(), puts: 0, fail: null };
+  const ctx = {
+    aud: AUD, get now() { return st.now; },
+    host: async (h) => (h === host ? { fleet, sign_key: H.raw, revoked: false } : null),
+    currentGen: async () => 1,
+    bucket: async (k, limit) => { const c = (st.counts.get(k) ?? 0) + 1; st.counts.set(k, c); return c <= limit; },
+    peek: async (k, limit) => (st.counts.get(k) ?? 0) < limit,
+    nonces: { spend: async ({ fleet: f, host: h, nonce: nc, now }) => {
+      for (const [k, t] of st.nonces) if (t < now - CHAIN_NONCE_KEEP_MS) st.nonces.delete(k);
+      const k = `${f}/${h}/${nc}`; if (st.nonces.has(k)) return false; st.nonces.set(k, now); return true;
+    } },
+    hostCert: async () => certBytes,
+    chain: async () => chain,
+    candidates: {
+      get: async (f, h) => st.lists.get(`${f}/${h}`) ?? null,
+      put: async ({ fleet: f, host: h, cert: c, rev, bytes, not_after_ms }) => {
+        const k = `${f}/${h}`, cur = st.lists.get(k);
+        if (cur && cur.cert === c && cur.rev >= rev) return "stale";
+        st.lists.set(k, { cert: c, rev, bytes, not_after_ms });
+        return "written";
+      },
+    },
+  };
+  // (the service as fetch sees it: the handler's answer as a Response)
+  const fetch = async (url, init) => {
+    st.puts++;
+    if (st.fail) return st.fail();
+    const u = new URL(url);
+    const r = await handleCandidatesPut({ method: init.method, target: u.pathname + u.search, scheme: "https", source: "203.0.113.9",
+      header: init.headers["sagebrush-sig"], body: new Uint8Array(init.body) }, ctx);
+    return new Response(r.body?.length ? r.body : null, { status: r.status });
+  };
+  const s = mkdtempSync(join(tmpdir(), "sb-cand-pub-"));
+  const timers = [];
+  const pub = (over = {}) => candidatesPublisher({
+    aud: AUD, origin: AUD, fleet, host, certHash: cert.hash, keys: { sign: H }, gen: () => 1, browser: browserCandidatesOf(WAY_IN), s, fetch,
+    now: () => st.now, setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimer: () => {}, ...over,
+  });
+  const held = () => st.lists.get(`${fleet}/${host}`);
+  return { st, s, pub, held, cert, fleet, host, chain, timers };
+}
+
+test("a published list is the one the service stores, and it opens as this host's, carrying the way in", async () => {
+  const W = await world();
+  const r = await W.pub().publish();
+  assert.deepEqual(r, { ok: true, rev: NOW });
+  const held = W.held();
+  assert.equal(held.rev, NOW);
+  assert.equal(held.not_after_ms, NOW + CANDIDATES_LIFE_MS);
+  const list = await openHostCandidates(held.bytes, { aud: AUD, fleet: W.fleet, cert: W.cert, hostRevoked: () => false, now: NOW, current: null });
+  assert.deepEqual(list.browser, [{ audience: "browser", kind: "url", addr: "wss://pod1-7780.proxy.runpod.net", proto: "wss" }]);
+  assert.equal(readRev(W.s), NOW, "the rev is kept once the service has it");
+});
+
+test("rev only rises: a restart with the clock set back still puts above the last, and the service takes it", async () => {
+  const W = await world();
+  assert.equal((await W.pub().publish()).ok, true);
+  W.st.now = NOW - 3_600_000; // (the clock moved back an hour; a fresh publisher, as after a restart)
+  const r = await W.pub().publish();
+  assert.deepEqual(r, { ok: true, rev: NOW + 1 });
+  assert.equal(W.held().rev, NOW + 1);
+  // (a rev file lost or behind the service's: refused once as stale, then the next try goes above it)
+  writeFileSync(join(W.s, REV_FILE), "5\n");
+  W.st.now = NOW + 10;
+  assert.deepEqual(await W.pub().publish(), { ok: true, rev: NOW + 10 });
+});
+
+test("no candidates configured: nothing is put; a bad host.json value is refused", async () => {
+  const W = await world();
+  const p = W.pub({ browser: [] });
+  assert.deepEqual(await p.publish(), { ok: false, code: "no_candidates" });
+  p.start();
+  assert.equal(W.timers.length, 0, "nothing scheduled");
+  assert.equal(W.st.puts, 0);
+  for (const bad of [null, {}, [{ kind: "url" }], [{ kind: "private", addr: "wss://a.example" }], [{ kind: "url", addr: "https://a.example" }],
+    [{ kind: "url", addr: "wss://127.0.0.1" }], [{ kind: "url", addr: "wss://a.example", x: 1 }], [WAY_IN[0], WAY_IN[0]], Array(17).fill(WAY_IN[0])]) {
+    assert.throws(() => browserCandidatesOf(bad), undefined, JSON.stringify(bad));
+  }
+  assert.equal(browserCandidatesOf([{ kind: "tunnel", addr: "wss://words.trycloudflare.com" }])[0].kind, "tunnel");
+});
+
+test("the cycle: republish well inside the list's life; a failure retries, doubling to a cap, and says so", async () => {
+  const W = await world();
+  const said = [];
+  const p = W.pub({ say: (x) => said.push(x) });
+  p.start();
+  assert.equal(W.timers.at(-1).ms, 0);
+  await W.timers.at(-1).fn();
+  assert.equal(W.timers.at(-1).ms, REPUBLISH_MS);
+  assert.ok(REPUBLISH_MS * 2 < CANDIDATES_LIFE_MS, "a failed republish still leaves time before the list runs out");
+  W.st.fail = () => new Response(null, { status: 503 });
+  const waits = [];
+  for (let i = 0; i < 8; i++) { await W.timers.at(-1).fn(); waits.push(W.timers.at(-1).ms); }
+  assert.equal(waits[0], RETRY_MS);
+  assert.equal(waits[1], RETRY_MS * 2);
+  assert.equal(waits.at(-1), RETRY_MAX_MS, "capped, never silent");
+  assert.ok(said.every((x) => x.warning === "candidates_publish_failed" && x.code === "status_503"));
+  W.st.fail = null;
+  await W.timers.at(-1).fn();
+  assert.equal(W.timers.at(-1).ms, REPUBLISH_MS, "back to the long period after a success");
+  await p.stop();
+});

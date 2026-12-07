@@ -65,7 +65,7 @@ function cli(over = {}) {
   const lines = [], marks = [];
   const w = { released: 0, S, lines, marks };
   const o = {
-    uid: 1000, paths: {}, out: (l) => lines.push(JSON.parse(l)), now: () => NOW,
+    uid: 1000, paths: { identity: "/state/identity" }, exists: () => false, out: (l) => lines.push(JSON.parse(l)), now: () => NOW,
     takeOwnership: async () => ({ release: async () => { w.released++; } }),
     classify: async () => ({ state: "PAIRED", pin: { aud: AUD, fleet: S.fleet }, cert: { body: { host: S.host } }, keys: { sign: S.H } }),
     machineId: () => "m", openStore: async () => ({ grants: { highwater: { gen: S.st.gen } }, close: async () => {} }),
@@ -108,4 +108,43 @@ test("the command: already revoked here, nothing paired, a held state, a refusal
   assert.equal(await rerun.run(), 0);
   assert.deepEqual(rerun.lines, [{ v: 1, revoked: true, already: true }]);
   assert.deepEqual(rerun.marks, [1]);
+});
+
+test("Codex (#454 r1): a pairing that could still resume is never reported as nothing to revoke: exit 1, no request", async () => {
+  for (const [state, exists, code] of [["FRESH", true, "pairing_pending"], ["PAIRING", false, "pairing_pending"], ["BROKEN", false, "identity_broken"], ["CLONE", false, "identity_clone"], ["RESETTING", false, "identity_resetting"]]) {
+    const w = cli({ classify: async () => ({ state, keys: {} }), exists: (p) => { assert.equal(p, "/state/identity/pairing.json"); return exists; } });
+    assert.equal(await w.run(), 1, state);
+    assert.deepEqual(w.lines, [{ v: 1, revoke_failed: code }], state);
+    assert.equal(w.S.st.calls, 0, state);
+  }
+  const fresh = cli({ classify: async () => ({ state: "FRESH", keys: {} }), exists: () => false });
+  assert.equal(await fresh.run(), 0, "keys with no saved attempt: nothing to revoke");
+  const none = cli({ classify: async () => ({ state: "NO_KEYS" }) });
+  assert.equal(await none.run(), 0);
+  assert.deepEqual(none.lines, [{ v: 1, revoked: false, nothing: "no_keys" }]);
+});
+
+test("Codex (#454 r1): the answer is read to 4 KiB and no further; a deadline during the body is timed_out", async () => {
+  const S = service();
+  const o = { origin: AUD, aud: AUD, host: S.host, key: S.H, gen: 2, now: () => NOW };
+  let pulled = 0;
+  const chunk = new Uint8Array(2048).fill(32);
+  const stream = new ReadableStream({ pull(c) { pulled++; c.enqueue(chunk); if (pulled >= 4) c.close(); } });
+  assert.deepEqual(await requestRevoke({ ...o, fetch: async () => new Response(stream, { status: 200 }) }), { ok: false, code: "oversize" });
+  assert.ok(pulled <= 4, "stopped at the cap, never past EOF-buffered");
+  let abortBody;
+  const slow = new ReadableStream({ start(c) { abortBody = (e) => c.error(e); } });
+  const r = await requestRevoke({ ...o, fetch: async (u, i) => { i.signal.addEventListener("abort", () => abortBody(Object.assign(new Error("aborted"), { name: "AbortError" }))); return new Response(slow, { status: 200 }); },
+    setTimer: (f) => { setTimeout(f, 5); return 1; }, clearTimer: () => {} });
+  assert.deepEqual(r, { ok: false, code: "timed_out" });
+});
+
+test("Codex (#454 r1): a lost ownership lock makes no local mark; an unexpected fault still answers in one line", async () => {
+  const w = cli({ takeOwnership: async () => ({ held: () => false, release: async () => {} }) });
+  assert.equal(await w.run(), 1);
+  assert.deepEqual(w.lines, [{ v: 1, revoked: true, already: false, local: "lock_lost" }]);
+  assert.deepEqual(w.marks, []);
+  const boom = cli({ classify: async () => ({ state: "PAIRED", pin: null, cert: null, keys: null }) });
+  assert.equal(await boom.run(), 1);
+  assert.deepEqual(boom.lines, [{ v: 1, revoke_failed: "error" }]);
 });

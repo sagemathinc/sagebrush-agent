@@ -3,6 +3,7 @@
 // with the documented exit code.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { join } from "node:path";
 import { b64, newId, keyFromSeed } from "../lib/fleet/index.mjs";
 import { handleHostRevoke } from "../lib/fleet/core/host-revoke-service.mjs";
 import { requestRevoke, userRevoke } from "../lib/fleet/host/self-revoke.mjs";
@@ -112,7 +113,7 @@ test("the command: already revoked here, nothing paired, a held state, a refusal
 
 test("Codex (#454 r1): a pairing that could still resume is never reported as nothing to revoke: exit 1, no request", async () => {
   for (const [state, exists, code] of [["FRESH", true, "pairing_pending"], ["PAIRING", false, "pairing_pending"], ["BROKEN", false, "identity_broken"], ["CLONE", false, "identity_clone"], ["RESETTING", false, "identity_resetting"]]) {
-    const w = cli({ classify: async () => ({ state, keys: {} }), exists: (p) => { assert.equal(p, "/state/identity/pairing.json"); return exists; } });
+    const w = cli({ classify: async () => ({ state, keys: {} }), exists: (p) => { assert.equal(p, join("/state/identity", "pairing.json")); return exists; } });
     assert.equal(await w.run(), 1, state);
     assert.deepEqual(w.lines, [{ v: 1, revoke_failed: code }], state);
     assert.equal(w.S.st.calls, 0, state);

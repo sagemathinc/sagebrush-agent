@@ -273,3 +273,15 @@ test("staged write: a dropped stage and close() give back their fds", { skip: sk
   call.close();
   assert.equal(fds(), before, "close() closes the rest");
 });
+
+test("caps from the caller (user mode's host.json): a stage over stageMax and a list over listMax are too_large", { skip }, (t) => {
+  const root = tmp(t), call = filesAt(root, { stageMax: 3, listMax: 2 });
+  assert.equal(err(() => part(call, "/a", 0, Buffer.from("abcd"))), "too_large");
+  let detail = null;
+  try { part(call, "/a", 0, Buffer.from("abcd")); } catch (e) { detail = e.detail; }
+  assert.deepEqual(detail, { size: 4, stage_max: 3 });
+  assert.equal(part(call, "/b", 0, Buffer.from("abc"), { last: true }).size, 3, "at the cap: written");
+  call("workspace.mkdir", { path: "/d/e" });
+  assert.equal(err(() => call("workspace.list", { folder: "/", recursive: true })), "too_large", "three entries (/b, /d, /d/e) over a list cap of two");
+  assert.equal(filesAt(root)("workspace.list", { folder: "/", recursive: true }).entries.length, 3, "the module's own caps when none is given");
+});

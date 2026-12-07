@@ -9,7 +9,8 @@ import fs from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpDir, removeTree } from "./tmp-dirs.mjs";
-import { userDeps, drainHost, HOST_JSON_EXTRA } from "../lib/fleet/host/user-mode.mjs";
+import { userDeps, drainHost, HOST_JSON_EXTRA, USER_CAPS, USER_CONFIG_MAX } from "../lib/fleet/host/user-mode.mjs";
+import { CONFIG_MAX } from "../lib/fleet/host/host-main.mjs";
 import { groupEnded, trackLeader } from "../lib/fleet/host/kernel-provider.mjs";
 import { spawn } from "node:child_process";
 
@@ -218,4 +219,37 @@ test("Codex final: a stale group that ended before the drain counts as gone, and
   const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders, turns: { drain: async () => true }, stop: null, engineMs: 300 });
   assert.deepEqual(r, { proven: true });
   assert.equal(leaders.stale.size, 0);
+});
+
+test("a one-person host's caps (William, Dec 6): pod-sized defaults, each a host.json key, checked; reaching the kernel table, the terminal and the files", async (t) => {
+  for (const [k, bad] of [["kernel_sessions_max", [0, 257, 1.5, "8"]], ["terminals_max", [0, 65]], ["files_stage_max_mb", [0, 65_537]], ["files_list_max", [999, 10_000_001]]]) {
+    for (const v of bad) assert.throws(() => HOST_JSON_EXTRA[k](v), undefined, `${k} ${JSON.stringify(v)}`);
+  }
+  assert.deepEqual(USER_CAPS, { kernel_sessions_max: 32, terminals_max: 16, files_stage_max_mb: 1024, files_list_max: 500_000 });
+  const d0 = await deps(state(t, {}), { terminated: new Promise(() => {}), out: noOut });
+  assert.equal(d0.kernelTable.maxSessions, 32, "the default, not a shared machine's 8");
+  assert.equal(d0.hub.providers.get("terminal").perSession, 16);
+  const d = await deps(state(t, { kernel_sessions_max: 3, terminals_max: 5, files_stage_max_mb: 1 }), { terminated: new Promise(() => {}), out: noOut });
+  assert.equal(d.kernelTable.maxSessions, 3);
+  assert.equal(d.hub.providers.get("terminal").perSession, 5);
+  // (the files provider's stage cap: 1 MiB here, so a stage of 1 MiB + 1 byte is refused with it)
+  const part = (n, len, last) => ({ id: n, verb: "workspace.write", params: { path: "/big", content: { base64: Buffer.alloc(len).toString("base64") }, stage: { id: "caps-stage-0000000001", part: n, ...(last ? { last } : {}) } } });
+  const s = fakeStream();
+  const run = d.hub.providers.get("files")({ scope: "host", record: {} }).run(s, {});
+  s.push(part(0, 512 * 1024)); s.push(part(1, 512 * 1024)); s.push(part(2, 1, true));
+  await until(() => s.sent.length === 3, "three answers");
+  s.end();
+  await within(run, "the files stream's end");
+  assert.deepEqual(s.sent.map((m) => m.ok), [true, true, false]);
+  assert.deepEqual(s.sent[2].detail, { size: 1024 * 1024 + 1, stage_max: 1024 * 1024 });
+});
+
+test("host.json in user mode may be larger than the root host's CONFIG_MAX (candidates, envs, links), up to USER_CONFIG_MAX", async (t) => {
+  assert.ok(USER_CONFIG_MAX > CONFIG_MAX);
+  const env = Object.fromEntries(Array.from({ length: 4 }, (_, i) => [`SB_BIG_${i}`, "x".repeat(4000)]));
+  const d = await deps(state(t, { kernel_env: env }), { terminated: new Promise(() => {}), out: noOut });
+  assert.ok(d.kernelTable, "a 16 KB host.json reads: the engine is on");
+  const lines = [];
+  const huge = await deps(state(t, JSON.stringify({ kernel_env: { A: "y".repeat(4000) }, pad: "z".repeat(USER_CONFIG_MAX) })), { terminated: new Promise(() => {}), out: (l) => lines.push(l) });
+  assert.equal(huge.kernelTable ?? null, null, "over USER_CONFIG_MAX: refused, no engine");
 });

@@ -876,3 +876,15 @@ test("#293 6: Stop sharing revokes every share the caller made: on the key's exi
   assert.ok(!old.shares.has("a1") && !fresh.shares.has("a1"), "both revoked");
   t.sessions.stop();
 });
+
+test("host.json's kernel_sessions_max: the table's cap in force; a session past it is refused in its words", async () => {
+  assert.equal(setup().sessions.maxSessions, MAX_SESSIONS, "none given: the module's");
+  const t = setup({ maxSessions: 2 });
+  assert.equal(t.sessions.maxSessions, 2);
+  const pages = ["a", "b"].map((c) => openPerson(t, { session: c.repeat(52) }));
+  await until(() => pages.every((x) => x.s.sent.some((m) => m.opened)), "two opened");
+  const third = openPerson(t, { session: "z".repeat(52) });
+  await within(third.ran, "the third's refusal");
+  assert.deepEqual(third.s.closes, [["error", "at most 2 named sessions on this host"]]);
+  t.sessions.stop();
+});

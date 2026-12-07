@@ -307,3 +307,17 @@ test("the page cancels while an input write waits on a full fd 5 (the helper rea
   assert.ok(signals.includes("SIGTERM"), `signals: ${signals}`);
   for (const pid of pids) assert.equal(alive(pid), false, "the stand-in helper is gone");
 });
+
+test("host.json's terminals_max: the provider's cap in force (else PER_SESSION); with 1, a second open is refused 'limit'", { skip: !BUN && "no bun" }, async () => {
+  assert.equal(terminalProvider({}).perSession, PER_SESSION);
+  assert.equal(terminalProvider({ perSession: 9 }).perSession, 9);
+  const sess = {};
+  const { provide } = setup({ perSession: 1 }, sess);
+  const p = provide(sess);
+  assert.equal(p.accept({}), true);
+  const s = fakeStream(); const run = p.run(s, {});
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(provide(sess).accept({}), "limit", "the second");
+  s.end();
+  await within(run, "the first's end");
+});

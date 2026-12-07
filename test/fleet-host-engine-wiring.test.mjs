@@ -232,7 +232,11 @@ test("a one-person host's caps (William, Dec 6): pod-sized defaults, each a host
   const d = await deps(state(t, { kernel_sessions_max: 3, terminals_max: 5, files_stage_max_mb: 1 }), { terminated: new Promise(() => {}), out: noOut });
   assert.equal(d.kernelTable.maxSessions, 3);
   assert.equal(d.hub.providers.get("terminal").perSession, 5);
-  // (the files provider's stage cap: 1 MiB here, so a stage of 1 MiB + 1 byte is refused with it)
+  // (the files provider's stage cap: 1 MiB here, so a stage of 1 MiB + 1 byte is refused with it; the host-scope root is
+  //  the home, so the row has its own, never the runner's)
+  const home = tmpDir("sb-caps-home-"), was = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => { process.env.HOME = was; removeTree(home); });
   const part = (n, len, last) => ({ id: n, verb: "workspace.write", params: { path: "/big", content: { base64: Buffer.alloc(len).toString("base64") }, stage: { id: "caps-stage-0000000001", part: n, ...(last ? { last } : {}) } } });
   const s = fakeStream();
   const run = d.hub.providers.get("files")({ scope: "host", record: {} }).run(s, {});
@@ -242,6 +246,7 @@ test("a one-person host's caps (William, Dec 6): pod-sized defaults, each a host
   await within(run, "the files stream's end");
   assert.deepEqual(s.sent.map((m) => m.ok), [true, true, false]);
   assert.deepEqual(s.sent[2].detail, { size: 1024 * 1024 + 1, stage_max: 1024 * 1024 });
+  assert.deepEqual(fs.readdirSync(home), [], "nothing left in the home");
 });
 
 test("host.json in user mode may be larger than the root host's CONFIG_MAX (candidates, envs, links), up to USER_CONFIG_MAX", async (t) => {

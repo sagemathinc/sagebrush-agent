@@ -1,0 +1,107 @@
+// The host self-revoke route (lib/fleet/core/host-revoke-service.mjs): only the signing host can revoke, only itself,
+// in one store write; a retry or a second stop succeeds (idempotent); bad requests are refused as on the other host
+// routes, and charged to their source.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { b64, newId, keyFromSeed, enc } from "../lib/fleet/index.mjs";
+import { signRequest } from "../lib/fleet/request.mjs";
+import { HOST_REVOKE_RATE, HOST_REVOKE_ROUTE, REVOKE_BODY_MAX, handleHostRevoke, hostRevokeBody } from "../lib/fleet/core/host-revoke-service.mjs";
+
+const AUD = "https://dev.sagebrush.space";
+const NOW = 1_800_000_000_000;
+let n = 40;
+const key = () => keyFromSeed(new Uint8Array(32).fill(n++ & 255));
+const nonce = () => b64(new Uint8Array(16).fill(n++ & 255)).slice(0, 22);
+const out = (r) => (r.body.length ? JSON.parse(new TextDecoder().decode(r.body)) : null);
+
+function world() {
+  const fleet = newId(), A = { host: newId(), H: key() }, B = { host: newId(), H: key() };
+  const st = { now: NOW, hosts: new Map([[A.host, { fleet, sign_key: A.H.raw, revoked: false }], [B.host, { fleet, sign_key: B.H.raw, revoked: false }]]),
+    gens: new Map([[A.host, 3], [B.host, 1]]), nonces: new Set(), counts: new Map(), writes: [], failWrite: false };
+  const ctx = {
+    aud: AUD, get now() { return st.now; },
+    host: async (h) => st.hosts.get(h) ?? null,
+    currentGen: async (_f, h) => st.gens.get(h),
+    bucket: async (k, limit) => { const c = (st.counts.get(k) ?? 0) + 1; st.counts.set(k, c); return c <= limit; },
+    peek: async (k, limit) => (st.counts.get(k) ?? 0) < limit,
+    nonces: { spend: async ({ fleet: f, host, nonce: nc }) => { const k = `${f}/${host}/${nc}`; if (st.nonces.has(k)) return false; st.nonces.add(k); return true; } },
+    revokeHost: async ({ fleet: f, host }) => {
+      if (st.failWrite) throw new Error("store");
+      st.writes.push(host);
+      const h = st.hosts.get(host);
+      if (!h || h.fleet !== f) throw new Error("no such pairing");
+      if (h.revoked) return "already";
+      h.revoked = true; return "revoked";
+    },
+  };
+  // (a request as the host's CLI sends it: signed at its current generation, the body naming itself)
+  const req = (who, o = {}) => {
+    const body = o.body ?? hostRevokeBody(who.host);
+    const header = o.header ?? signRequest({ aud: o.aud ?? AUD, method: "POST", target: HOST_REVOKE_ROUTE, body, host: who.host, key: o.key ?? who.H,
+      fields: { gen: o.gen ?? st.gens.get(who.host) ?? 1, ts: o.ts ?? st.now, nonce: o.nonce ?? nonce() } });
+    return { method: o.method ?? "POST", target: o.target ?? HOST_REVOKE_ROUTE, scheme: o.scheme ?? "https", source: "203.0.113.7", header, body };
+  };
+  return { st, ctx, A, B, req };
+}
+
+test("a host revokes itself: one store write, 200 {revoked, already: false}; then the pairing is revoked", async () => {
+  const W = world();
+  const r = await handleHostRevoke(W.req(W.A), W.ctx);
+  assert.equal(r.status, 200);
+  assert.deepEqual(out(r), { already: false, revoked: true });
+  assert.deepEqual(W.st.writes, [W.A.host]);
+  assert.equal(W.st.hosts.get(W.A.host).revoked, true);
+  assert.equal(W.st.hosts.get(W.B.host).revoked, false, "no other host touched");
+});
+
+test("idempotent: a retry, or a second stop, of a revoked host succeeds with already: true; an exact replay is refused by its nonce", async () => {
+  const W = world();
+  const first = W.req(W.A);
+  assert.equal((await handleHostRevoke(first, W.ctx)).status, 200);
+  const again = await handleHostRevoke(W.req(W.A), W.ctx);
+  assert.equal(again.status, 200);
+  assert.deepEqual(out(again), { already: true, revoked: true });
+  const replay = await handleHostRevoke(first, W.ctx);
+  assert.equal(replay.status, 409);
+  assert.equal(out(replay).error, "replay");
+});
+
+test("only the signer, only itself: a body naming another host, another key, or a non-canonical body is refused before any write", async () => {
+  const W = world();
+  const cases = [
+    ["another host in the body", W.req(W.A, { body: hostRevokeBody(W.B.host) }), 400, "bad_form"],
+    ["signed by another host's key", W.req(W.A, { key: W.B.H }), 401, "bad_signature"],
+    ["a body with extra keys", W.req(W.A, { body: enc(JSON.stringify({ host: W.A.host, x: 1 })) }), 400, "bad_form"],
+    ["an empty body", W.req(W.A, { body: new Uint8Array(0) }), 400, "bad_form"],
+    ["an unknown host", (() => { const X = { host: newId(), H: key() }; return W.req(X, { gen: 1 }); })(), 401, "unknown_host"],
+    ["a stale generation", W.req(W.A, { gen: 2 }), 409, "stale_generation"],
+    ["another audience", W.req(W.A, { aud: "https://other.example" }), 401, null],
+    ["a clock far off", W.req(W.A, { ts: NOW - 10 * 60_000 }), 401, "clock_skew"],
+  ];
+  for (const [what, req, status, code] of cases) {
+    const r = await handleHostRevoke(req, W.ctx);
+    assert.equal(r.status, status, what);
+    if (code) assert.equal(out(r).error, code, what);
+  }
+  assert.deepEqual(W.st.writes, [], "no write for any refused request");
+  assert.equal(W.st.counts.get("revoke-src:203.0.113.7"), cases.length, "each failed authentication charged to its source");
+});
+
+test("route, method, scheme and size: 404, 405, 403, 413; a store fault is 503", async () => {
+  const W = world();
+  assert.equal((await handleHostRevoke(W.req(W.A, { target: "/api/fleet/v1/host/revoke?x=1" }), W.ctx)).status, 404);
+  assert.equal((await handleHostRevoke(W.req(W.A, { method: "PUT" }), W.ctx)).status, 405);
+  assert.equal((await handleHostRevoke(W.req(W.A, { scheme: "http" }), W.ctx)).status, 403);
+  assert.equal((await handleHostRevoke(W.req(W.A, { body: new Uint8Array(REVOKE_BODY_MAX + 1) }), W.ctx)).status, 413);
+  W.st.failWrite = true;
+  assert.equal((await handleHostRevoke(W.req(W.A), W.ctx)).status, 503);
+  assert.equal(W.st.hosts.get(W.A.host).revoked, false);
+});
+
+test("rate: at most HOST_REVOKE_RATE a minute per host, after authentication", async () => {
+  const W = world();
+  for (let i = 0; i < HOST_REVOKE_RATE.limit; i++) assert.equal((await handleHostRevoke(W.req(W.A), W.ctx)).status, 200);
+  const r = await handleHostRevoke(W.req(W.A), W.ctx);
+  assert.equal(r.status, 429);
+  assert.equal(out(r).error, "rate");
+});

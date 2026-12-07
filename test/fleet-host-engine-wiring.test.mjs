@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpDir, removeTree } from "./tmp-dirs.mjs";
 import { userDeps, drainHost, HOST_JSON_EXTRA } from "../lib/fleet/host/user-mode.mjs";
-import { groupEnded, trackLeader } from "../lib/fleet/host/kernel-provider.mjs";
+import { groupEnded, trackLeader, findOnPath } from "../lib/fleet/host/kernel-provider.mjs";
 import { spawn } from "node:child_process";
 
 const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-pages.mjs", import.meta.url));
@@ -154,7 +154,9 @@ test("host.json's terminal_cmd and terminal_bun reach the terminal provider (ref
   assert.deepEqual(await run({ terminal_cmd: ["/bin/sh"], terminal_bun: "/nonexistent/sb-bun" }), [["error", "no terminal: terminal_bun in host.json is not an executable file"]]);
 });
 
-test("host.json's kernel_env reaches the terminal too, and terminal_env overrides it (a GPU machine's CUDA variables in its shells)", async (t) => {
+// (a real terminal runs under the bun helper: skipped where there is none, as the terminal provider's own rows are)
+const BUN = findOnPath("bun");
+test("host.json's kernel_env reaches the terminal too, and terminal_env overrides it (a GPU machine's CUDA variables in its shells)", { skip: !BUN && "no bun" }, async (t) => {
   const run = async (hostJson) => {
     const d = await deps(state(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "SB_T=%s;" "$SB_T"'], ...hostJson }), { terminated: new Promise(() => {}), out: noOut });
     const p = d.hub.providers.get("terminal")({ scope: "host", record: {} });

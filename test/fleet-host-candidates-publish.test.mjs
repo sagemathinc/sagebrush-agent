@@ -126,7 +126,7 @@ test("the cycle: republish well inside the list's life; a failure retries, doubl
   assert.equal(waits[0], RETRY_MS);
   assert.equal(waits[1], RETRY_MS * 2);
   assert.equal(waits.at(-1), RETRY_MAX_MS, "capped, never silent");
-  assert.ok(said.every((x) => x.warning === "candidates_publish_failed" && x.code === "status_503"));
+  assert.ok(said.length === 8 && said.every((x) => x.warning === "candidates_publish_failed" && x.code === "status_503"), "one warning per failed try");
   W.st.fail = null;
   await W.timers.at(-1).fn();
   assert.equal(W.timers.at(-1).ms, REPUBLISH_MS, "back to the long period after a success");
@@ -145,4 +145,70 @@ test("a lost rev file under a fixed clock behind the service's held rev: one pub
   assert.deepEqual(r, { ok: true, rev: high + 1 }, "recovered in the same publish, not one rev per retry");
   assert.equal(W.held().rev, high + 1);
   assert.equal(W.st.puts - puts, 3, "a stale put, one read of the held list, then the put above it");
+});
+
+test("Codex (#415): a 200 is published only when it is the service's own answer for THIS rev; a redirect or a wrong answer retries", async () => {
+  const W = await world();
+  const said = [];
+  const p = W.pub({ say: (x) => said.push(x) });
+  const before = readRev(W.s);
+  const html = () => new Response("<html>login</html>", { status: 200, headers: { "content-type": "text/html" } });
+  // (a 200 that came by way of a redirect, though its body looks like the service's answer)
+  const redirected = () => ({ status: 200, redirected: true, body: null, arrayBuffer: async () => new TextEncoder().encode(`{"rev":${NOW},"stored":"written"}`).buffer });
+  const wrongRev = () => new Response(JSON.stringify({ rev: NOW - 1, stored: "written" }), { status: 200 });
+  const asRedirect = () => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/" } });
+  for (const [fail, code] of [[html, "bad_answer"], [redirected, "status_200"], [wrongRev, "bad_answer"], [asRedirect, "status_302"]]) {
+    W.st.fail = fail;
+    p.start();
+    await W.timers.at(-1).fn();
+    assert.equal(said.at(-1)?.code, code, fail.name);
+    assert.ok(W.timers.at(-1).ms < REPUBLISH_MS, `${fail.name}: retried soon, not in six hours`);
+    assert.equal(readRev(W.s), before, `${fail.name}: no rev recorded as published`);
+  }
+  let seen = null;
+  W.st.fail = null;
+  const p2 = W.pub({ fetch: async (url, init) => { seen = init.redirect; return new Response(null, { status: 503 }); } });
+  await p2.publish();
+  assert.equal(seen, "manual", "redirects are never followed");
+});
+
+test("Codex (#415): stop() never waits on the service: a request still out is aborted, and the drain goes on at once", async () => {
+  const W = await world();
+  let signal = null;
+  // (an answer whose body never comes and ignores cancellation)
+  const hang = async (url, init) => { signal = init.signal; return { status: 503, redirected: false, body: { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) } }; };
+  const said = [];
+  const p = W.pub({ fetch: hang, say: (x) => said.push(x) });
+  p.start();
+  const cycle = W.timers.at(-1).fn();
+  for (let i = 0; i < 5 && !signal; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(signal, "the PUT is out");
+  const n = W.timers.length;
+  const stopped = await Promise.race([p.stop().then(() => "stopped"), new Promise((r) => setTimeout(() => r("waited"), 200))]);
+  assert.equal(stopped, "stopped", "stop() returned without the answer");
+  assert.equal(signal.aborted, true, "the request aborted");
+  assert.equal(W.timers.length, n, "nothing scheduled after stop");
+  assert.deepEqual(said, [], "no failure said for a stop");
+  void cycle;
+  // (a fetch that rejects once aborted, as fetch does: the cycle ends, and says and schedules nothing)
+  const W2 = await world();
+  const said2 = [];
+  const p2 = W2.pub({ say: (x) => said2.push(x), fetch: (url, init) => new Promise((_, no) => init.signal.addEventListener("abort", () => no(Object.assign(new Error("aborted"), { name: "AbortError" })))) });
+  p2.start();
+  const c2 = W2.timers.at(-1).fn();
+  await new Promise((r) => setImmediate(r));
+  const n2 = W2.timers.length;
+  await p2.stop();
+  await c2;
+  assert.deepEqual(said2, [], "an aborted request after stop is no failure");
+  assert.equal(W2.timers.length, n2, "and schedules no retry");
+});
+
+test("Codex (#415): an answer's body is read to a cap: a padded error is a bare status, not buffered", async () => {
+  const W = await world();
+  const pad = JSON.stringify({ error: "rate", pad: "x".repeat(128 * 1024) });
+  const r = await W.pub({ fetch: async () => new Response(pad, { status: 503 }) }).publish();
+  assert.deepEqual(r, { ok: false, code: "status_503" });
+  const small = await W.pub({ fetch: async () => new Response(JSON.stringify({ error: "rate" }), { status: 503 }) }).publish();
+  assert.deepEqual(small, { ok: false, code: "rate" }, "a small error is still read");
 });

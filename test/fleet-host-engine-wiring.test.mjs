@@ -154,6 +154,25 @@ test("host.json's terminal_cmd and terminal_bun reach the terminal provider (ref
   assert.deepEqual(await run({ terminal_cmd: ["/bin/sh"], terminal_bun: "/nonexistent/sb-bun" }), [["error", "no terminal: terminal_bun in host.json is not an executable file"]]);
 });
 
+test("host.json's kernel_env reaches the terminal too, and terminal_env overrides it (a GPU machine's CUDA variables in its shells)", async (t) => {
+  const run = async (hostJson) => {
+    const d = await deps(state(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "SB_T=%s;" "$SB_T"'], ...hostJson }), { terminated: new Promise(() => {}), out: noOut });
+    const p = d.hub.providers.get("terminal")({ scope: "host", record: {} });
+    let out = "", done = false, wake = null;
+    const s = {
+      id: 7, closes: [],
+      async send(b) { if (b[0] === 0) out += dec.decode(b.subarray(1)); },
+      close(reason, detail) { s.closes.push([reason, detail]); done = true; wake?.(); },
+      [Symbol.asyncIterator]() { return { next: () => done ? Promise.resolve({ done: true }) : new Promise((r) => { wake = () => r({ done: true }); }) }; },
+    };
+    await within(p.run(s, {}), "the terminal's run");
+    return out;
+  };
+  assert.match(await run({ kernel_env: { SB_T: "from-kernel" } }), /SB_T=from-kernel;/);
+  assert.match(await run({ kernel_env: { SB_T: "from-kernel" }, terminal_env: { SB_T: "from-terminal" } }), /SB_T=from-terminal;/);
+  assert.match(await run({}), /SB_T=;/, "neither: the host's own environment (no SB_T)");
+});
+
 test("the host's own drain (userDeps' inputs stop) stops the named sessions: the page closed 'the host is stopping', the engine's group gone", async (t) => {
   const d = await deps(state(t, { kernel_cmd: [process.execPath, "-e", STUBBORN] }), { terminated: new Promise(() => {}), out: noOut });
   const p = d.hub.providers.get("kernel")({ scope: "host", record: {} });

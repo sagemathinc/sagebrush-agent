@@ -262,3 +262,22 @@ test("Codex final: a stale group that ended before the drain counts as gone, and
   assert.deepEqual(r, { proven: true });
   assert.equal(leaders.stale.size, 0);
 });
+
+test("Codex (#427 final): host.json's env is the shell's alone, as given; the leader and helper run in the host's own; $0 is as configured", { skip: !BUN && "no bun" }, async (t) => {
+  // (1) BUN_OPTIONS in kernel_env doesn't reach the bun helper: the terminal still starts
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", "printf started"], kernel_env: { BUN_OPTIONS: "--version" } }), /started/);
+  // (2) an inherited SB_TERMINAL_TERM is the shell's ordinary variable: TERM stays the default, the variable stays
+  const had = process.env.SB_TERMINAL_TERM;
+  process.env.SB_TERMINAL_TERM = "ordinary";
+  t.after(() => { if (had === undefined) delete process.env.SB_TERMINAL_TERM; else process.env.SB_TERMINAL_TERM = had; });
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "TERM=<%s>;marker=<%s>" "$TERM" "$SB_TERMINAL_TERM"'] }), /TERM=<xterm-256color>;marker=<ordinary>/);
+  delete process.env.SB_TERMINAL_TERM;
+  // (3) a bare command's $0 is the name it was given, not its resolved path
+  assert.match(await termOut(t, { terminal_cmd: ["sh", "-c", 'case "$0" in sh) printf bare;; *) printf changed;; esac'] }), /bare/);
+  // (4) an empty TERM stays empty
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "<%s>" "$TERM"'], terminal_env: { TERM: "" } }), /<>/);
+  // (5) a configured S is the shell's, whatever the leader names its own variables
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'if [ "$S" = assigned ]; then printf S=assigned; else printf S=changed; fi'], terminal_env: { S: "assigned" } }), /S=assigned/);
+  // (the provider's reserved variable never reaches the shell)
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "spawn=<%s>" "$SB_TERMINAL_SPAWN"'], terminal_env: { X: "1" } }), /spawn=<>/);
+});

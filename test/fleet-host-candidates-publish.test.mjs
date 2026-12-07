@@ -2,13 +2,13 @@
 // (candidates-service.mjs handleCandidatesPut): a list it puts is one the service stores, its rev keeps rising across
 // restarts, and failures retry without ever going quiet.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpDir } from "./tmp-dirs.mjs";
 import { test } from "node:test";
 import { b64, newId, keyFromSeed, seal, hostFingerprint, applyChainEntry as apply, verifyHostCert, deriveKeyPair, openHostCandidates } from "../lib/fleet/index.mjs";
 import { CHAIN_NONCE_KEEP_MS } from "../lib/fleet/core/chain-service.mjs";
-import { handleCandidatesPut } from "../lib/fleet/core/candidates-service.mjs";
+import { handleCandidatesGet, handleCandidatesPut } from "../lib/fleet/core/candidates-service.mjs";
 import { CANDIDATES_LIFE_MS } from "../lib/fleet/core/candidates.mjs";
 import { REPUBLISH_MS, RETRY_MAX_MS, RETRY_MS, REV_FILE, browserCandidatesOf, candidatesPublisher, readRev } from "../lib/fleet/host/candidates-publish.mjs";
 
@@ -57,11 +57,12 @@ async function world() {
     st.puts++;
     if (st.fail) return st.fail();
     const u = new URL(url);
-    const r = await handleCandidatesPut({ method: init.method, target: u.pathname + u.search, scheme: "https", source: "203.0.113.9",
-      header: init.headers["sagebrush-sig"], body: new Uint8Array(init.body) }, ctx);
+    const handle = init.method === "GET" ? handleCandidatesGet : handleCandidatesPut;
+    const r = await handle({ method: init.method, target: u.pathname + u.search, scheme: "https", source: "203.0.113.9",
+      header: init.headers["sagebrush-sig"], body: init.body ? new Uint8Array(init.body) : new Uint8Array(0) }, ctx);
     return new Response(r.body?.length ? r.body : null, { status: r.status });
   };
-  const s = mkdtempSync(join(tmpdir(), "sb-cand-pub-"));
+  const s = tmpDir("sb-cand-pub-");
   const timers = [];
   const pub = (over = {}) => candidatesPublisher({
     aud: AUD, origin: AUD, fleet, host, certHash: cert.hash, keys: { sign: H }, gen: () => 1, browser: browserCandidatesOf(WAY_IN), s, fetch,
@@ -130,4 +131,18 @@ test("the cycle: republish well inside the list's life; a failure retries, doubl
   await W.timers.at(-1).fn();
   assert.equal(W.timers.at(-1).ms, REPUBLISH_MS, "back to the long period after a success");
   await p.stop();
+});
+
+test("a lost rev file under a fixed clock behind the service's held rev: one publish learns the held rev and puts just above it", async () => {
+  const W = await world();
+  W.st.now = NOW + 5_000_000; // (an earlier run, its clock ahead, put a high rev)
+  assert.equal((await W.pub().publish()).ok, true);
+  const high = W.held().rev;
+  writeFileSync(join(W.s, REV_FILE), "1\n"); // (the file lost or reset)
+  W.st.now = NOW; // (and this clock is behind the held rev, and stays put)
+  const puts = W.st.puts;
+  const r = await W.pub().publish();
+  assert.deepEqual(r, { ok: true, rev: high + 1 }, "recovered in the same publish, not one rev per retry");
+  assert.equal(W.held().rev, high + 1);
+  assert.equal(W.st.puts - puts, 3, "a stale put, one read of the held list, then the put above it");
 });

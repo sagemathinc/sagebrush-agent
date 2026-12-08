@@ -316,6 +316,16 @@ test("execProbe: a refused run (EACCES or EPERM) is <prefix>_cache_noexec, namin
   assert.deepEqual(readdirSync(root), [], "the probe leaves nothing behind");
 });
 
+test("execProbe: a umask of 0177 doesn't make a filesystem that runs programs look noexec (the probe's mode is set, not masked)", { skip: process.platform === "win32" }, (t) => {
+  const root = tmpDir("sb-exec-umask-");
+  try { execProbe(root, { what: "Codex", prefix: "codex" }); } catch { t.skip("this machine's temporary folder doesn't run programs"); return; }
+  const old = process.umask(0o177);
+  try {
+    assert.doesNotThrow(() => execProbe(root, { what: "Codex", prefix: "codex" }));
+  } finally { process.umask(old); }
+  assert.deepEqual(readdirSync(root), [], "the probe leaves nothing behind");
+});
+
 test("toolCacheRoot: an absolute SB_TOOL_CACHE replaces the base; a relative one is ignored", { skip: process.platform === "win32" }, () => {
   assert.equal(toolCacheRoot("codex", { SB_TOOL_CACHE: "/var/cache/sb", XDG_CACHE_HOME: "/x" }, "linux", "/home/u"), "/var/cache/sb/sagebrush-agent/codex");
   assert.equal(toolCacheRoot("codex", { SB_TOOL_CACHE: "rel/dir" }, "linux", "/home/u"), "/home/u/.cache/sagebrush-agent/codex");

@@ -334,6 +334,10 @@ test("no pin for this platform: refused before anything; the platforms and the c
   assert.equal(cacheRoot({ XDG_CACHE_HOME: "/x/c" }, "linux", "/h"), "/x/c/sagebrush-agent/codex");
   assert.equal(cacheRoot({ XDG_CACHE_HOME: "relative" }, "linux", "/h"), "/h/.cache/sagebrush-agent/codex");
   assert.equal(cacheRoot({}, "darwin", "/h"), "/h/Library/Caches/sagebrush-agent/codex");
+  // (SB_TOOL_CACHE, absolute, replaces the base on Linux and macOS, as for every pinned tool; a relative one is ignored)
+  assert.equal(cacheRoot({ SB_TOOL_CACHE: "/w/tc", XDG_CACHE_HOME: "/x/c" }, "linux", "/h"), "/w/tc/sagebrush-agent/codex");
+  assert.equal(cacheRoot({ SB_TOOL_CACHE: "/w/tc" }, "darwin", "/h"), "/w/tc/sagebrush-agent/codex");
+  assert.equal(cacheRoot({ SB_TOOL_CACHE: "rel" }, "linux", "/h"), "/h/.cache/sagebrush-agent/codex");
 });
 
 test("the shipped pin: five platforms, each an https registry.npmjs.org tarball with its bin in its manifest (executable, but for Windows's .exe)", T, async () => {

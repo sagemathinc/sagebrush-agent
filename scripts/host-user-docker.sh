@@ -14,9 +14,11 @@ set -euo pipefail
 IMAGE="node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20"
 pkg_of() { case "$1" in claude) echo "@anthropic-ai/claude-code";; codex) echo "@openai/codex";; opencode) echo "opencode-ai";; esac; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
-# (HOME is a tmpfs the container's user owns: a login mounted under it would otherwise leave it root's, unwritable)
+# (HOME is a tmpfs the container's user owns: a login mounted under it would otherwise leave it root's, unwritable;
+#  exec, since the pinned CLIs are installed on first use under HOME's tool cache and run from there: Docker's and
+#  podman's tmpfs default to noexec, where they can't be run at all)
 common=(--rm --init --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges -e HOME=/tmp/home
-  --tmpfs "/tmp/home:uid=$(id -u),gid=$(id -g),mode=0700" -v "$root:/src:ro")
+  --tmpfs "/tmp/home:uid=$(id -u),gid=$(id -g),mode=0700,exec" -v "$root:/src:ro")
 prelude='test "$(id -u)" != 0
   if command -v systemctl >/dev/null 2>&1; then echo "systemctl is present: not a plain container" >&2; exit 1; fi
   mkdir -p /tmp/home /tmp/w && cp -r /src/. /tmp/w && cd /tmp/w'

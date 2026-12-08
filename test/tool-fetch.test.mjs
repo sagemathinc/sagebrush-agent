@@ -3,7 +3,7 @@
 // fetch serves made-up archives; no network.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -330,6 +330,14 @@ test("toolCacheRoot: an absolute SB_TOOL_CACHE replaces the base; a relative one
   assert.equal(toolCacheRoot("codex", { SB_TOOL_CACHE: "/var/cache/sb", XDG_CACHE_HOME: "/x" }, "linux", "/home/u"), "/var/cache/sb/sagebrush-agent/codex");
   assert.equal(toolCacheRoot("codex", { SB_TOOL_CACHE: "rel/dir" }, "linux", "/home/u"), "/home/u/.cache/sagebrush-agent/codex");
   assert.equal(toolCacheRoot("codex", { SB_TOOL_CACHE: "/var/cache/sb" }, "darwin", "/Users/u"), "/var/cache/sb/sagebrush-agent/codex");
+});
+
+test("toolCacheRoot: an existing SB_TOOL_CACHE is taken as the kernel resolves it, a symlink before .. included", { skip: process.platform === "win32" }, () => {
+  // (t/link -> t/b/x: "t/link/../c" is t/b/c to the kernel, t/c by name)
+  const t = realpathSync(tmpDir("sb-tool-cache-real-"));
+  for (const d of ["b/x", "b/c", "c"]) mkdirSync(join(t, d), { recursive: true });
+  symlinkSync(join(t, "b", "x"), join(t, "link"));
+  assert.equal(toolCacheRoot("opencode", { SB_TOOL_CACHE: `${t}/link/../c` }, "linux", "/home/u"), join(t, "b", "c", "sagebrush-agent", "opencode"));
 });
 
 // (a real noexec mount this account can write, when the machine has one, e.g. /dev/shm in a container: the install is

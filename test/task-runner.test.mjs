@@ -91,6 +91,17 @@ function setup({ mode = "report", enabled = true, run = true, root = null, limit
   return { dir, fake, engine, store, runner, task, spawned, seen, done: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
+test("a runner cache that can't run programs: unavailable in fixed words naming SB_TOOL_CACHE, without the local path or mount (this reaches the model)", WIN_DELEGATE, async () => {
+  const h = setup({});
+  const err = Object.assign(new Error("the task runner can't run from its cache at /home/secret/.cache/sagebrush-agent/runner: /home/secret is mounted noexec. Set SB_TOOL_CACHE to an absolute directory where programs can run"), { code: "runner_cache_noexec" });
+  const r = new TaskRunner({ store: h.store, enabled: true, pin: PIN, platform: "linux-x64", ensure: async () => { throw err; } });
+  await assert.rejects(r.run(h.task, "nb dir/a.ipynb"), (e) => e.code === "unavailable" && /SB_TOOL_CACHE/.test(e.message) && !/secret|\/home\//.test(e.message));
+  // (any other refusal keeps its own words, as before)
+  const other = new TaskRunner({ store: h.store, enabled: true, pin: PIN, platform: "linux-x64", ensure: async () => { throw Object.assign(new Error("HTTP 404"), { code: "runner_download" }); } });
+  await assert.rejects(other.run(h.task, "nb dir/a.ipynb"), (e) => e.code === "unavailable" && /HTTP 404/.test(e.message));
+  h.done();
+});
+
 test("on from this version: RUNS_ENABLED is true; a runner turned off, or a task started without runs, refuses, saying why", WIN_DELEGATE, async () => {
   assert.equal(RUNS_ENABLED, true);
   const h = setup({ enabled: undefined });

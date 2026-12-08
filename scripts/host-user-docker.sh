@@ -10,6 +10,8 @@
 #       CLI (~/.claude and ~/.claude.json, or ~/.codex, mounted); opencode with --ollama needs none. This script never
 #       reads, copies or prints a credential.
 # The repository is mounted read-only and copied inside; the container is removed afterwards.
+# Runs under Docker, or podman as `docker` (podman-docker, or a link to podman), told apart by `docker info`. Not
+# covered: Docker's own CLI pointed at podman's socket, which would be taken for Docker (podman then refuses uid=).
 set -euo pipefail
 IMAGE="node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20"
 pkg_of() { case "$1" in claude) echo "@anthropic-ai/claude-code";; codex) echo "@openai/codex";; opencode) echo "opencode-ai";; esac; }
@@ -21,7 +23,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 #  --user does, not a subordinate uid that can't read this checkout's owner-only files)
 own="uid=$(id -u),gid=$(id -g)"; userns=()
 if docker info --format '{{json .}}' 2>/dev/null | grep -q buildahVersion; then own=U; userns=(--userns=keep-id); fi
-common=(--rm --init --user "$(id -u):$(id -g)" "${userns[@]}" --cap-drop ALL --security-opt no-new-privileges
+common=(--rm --init --user "$(id -u):$(id -g)" ${userns[@]+"${userns[@]}"} --cap-drop ALL --security-opt no-new-privileges
   -e HOME=/tmp/home --tmpfs "/tmp/home:$own,mode=0700,exec" -v "$root:/src:ro")
 # (one command per line: under sh -e a failure inside an && list doesn't stop the script, so a copy that failed went on
 #  from / with a misleading error)
@@ -50,7 +52,7 @@ if [ "${1:-}" = "--real-turn" ]; then
   # (the slim image has no CA certificates: a CLI that uses the system's roots, as codex does, gets this machine's,
   #  read-only; claude and opencode carry their own)
   certs=(); [ -d /etc/ssl/certs ] && certs=(-v /etc/ssl/certs:/etc/ssl/certs:ro)
-  docker run "${common[@]}" --network host "${certs[@]}" "${cred[@]}" -e NPM_CONFIG_PREFIX=/tmp/npm "$IMAGE" sh -euc "$prelude
+  docker run "${common[@]}" --network host ${certs[@]+"${certs[@]}"} ${cred[@]+"${cred[@]}"} -e NPM_CONFIG_PREFIX=/tmp/npm "$IMAGE" sh -euc "$prelude
     npm install -g --silent $pkg >/dev/null || { echo 'installing the $cli CLI failed' >&2; exit 1; }
     PATH=/tmp/npm/bin:\$PATH node scripts/host-user-real-turn.mjs $q"
 else

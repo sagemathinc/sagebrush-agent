@@ -22,9 +22,12 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 #  there: its U gives the tmpfs to the container's user instead. Rootless, keep-id makes that user this one, as Docker's
 #  --user does, not a subordinate uid that can't read this checkout's owner-only files. Podman is told by its own
 #  field, Host.BuildahVersion, which Docker's info doesn't have: its template fails there, so a word in a Docker
-#  daemon's labels can't be taken for it)
-own="uid=$(id -u),gid=$(id -g)"; userns=()
-if [ -n "$(docker info --format '{{.Host.BuildahVersion}}' 2>/dev/null || true)" ]; then own=U; userns=(--userns=keep-id); fi
+#  daemon's labels can't be taken for it. Only a query that succeeds with one version-shaped line counts: a wrapper's
+#  banner on stdout, or anything else, is Docker)
+own="uid=$(id -u),gid=$(id -g)"; userns=(); version_re='^[0-9]+(\.[0-9]+)+([-+~][0-9A-Za-z.]+)?$'
+if bv="$(docker info --format '{{.Host.BuildahVersion}}' 2>/dev/null)" && [[ "$bv" =~ $version_re ]]; then
+  own=U; userns=(--userns=keep-id)
+fi
 common=(--rm --init --user "$(id -u):$(id -g)" ${userns[@]+"${userns[@]}"} --cap-drop ALL --security-opt no-new-privileges
   -e HOME=/tmp/home --tmpfs "/tmp/home:$own,mode=0700,exec" -v "$root:/src:ro")
 # (one command per line: under sh -e a failure inside an && list doesn't stop the script, so a copy that failed went on

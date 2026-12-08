@@ -93,6 +93,7 @@ test("each fetch refusal is one line in the turn; nothing is started; the next m
     ["codex_archive", CODEX_TEXT.mismatch],
     ["codex_cache", CODEX_TEXT.cache],
     ["codex_platform", CODEX_TEXT.platform],
+    ["codex_cache_noexec", CODEX_TEXT.noexec],
   ]) {
     let calls = 0;
     const h = harness(() => { calls++; throw new CodexFetchError(code, code === "codex_download" ? "HTTP 404" : "secret /home/x path and details"); });

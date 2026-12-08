@@ -20,6 +20,8 @@ const CASES = {
   "a wrapper's banner on stdout, the query failing": { out: "Emulate Docker CLI using podman.\n", status: 1, podman: false },
   "a banner and a version on two lines": { out: "Emulate Docker CLI using podman.\n1.33.7\n", status: 0, podman: false },
   "a word, not a version": { out: "unknown\n", status: 0, podman: false },
+  "a version, the query failing": { out: "1.33.7\n", status: 1, podman: false },
+  "a version, then a warning line": { out: "1.33.7\nwarning\n", status: 0, podman: false },
   "podman": { out: "1.33.7\n", status: 0, podman: true },
   "podman with a suffixed version": { out: "1.39.0-dev\n", status: 0, podman: true },
 };

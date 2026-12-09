@@ -75,6 +75,22 @@ jobs:
           # (the installer's root rows: on ubuntu, whose runner has passwordless sudo)
           SB_TEST_SUDO: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
 
+  # The host's TypeScript (host/, the sagebrush-host binary's own code): prettier with its defaults, and oxlint with
+  # warnings as errors (host/.oxlintrc.json adds: no one-letter names).
+  host-format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.21.0
+      - run: npm ci --ignore-scripts
+      - run: npx prettier --check host/
+      - run: npx oxlint -c host/.oxlintrc.json --deny-warnings host/
+
   # The agent bundles (scripts/bundle.sh): the agent with its production dependencies, the one file a host is
   # installed from (scripts/user-install.sh), in both flavors: full (a person's own computer) and pod (no Claude Agent
   # SDK). Each built twice, from two directories, to the same bytes; file count and sha256 in the log; shown to run

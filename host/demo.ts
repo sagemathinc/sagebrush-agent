@@ -7,27 +7,54 @@
 // channel (Noise IK, a device-signed session record), exactly the wire protocol the real path uses.
 //
 // What is real: the host (lib/fleet/host, user mode), its listener, Noise, the device chain and grant verification,
-// host-scope dispatch, the terminal (Bun's PTY). What is a stand-in: the fleet service (chain and grant reads are
-// answered in process from the authority's state) and pairing (a printed code instead of the Keys page). The audience
-// is DEV's, and the listener binds 127.0.0.1 only. Nothing here is the real pairing path.
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+// host-scope dispatch, the terminal (its own PTY, paused rather than dropping output). What is a stand-in: the fleet
+// service (chain and grant reads are answered in process from the authority's state) and pairing (a printed code
+// instead of the Keys page). The audience is DEV's, and the listener binds 127.0.0.1 only. Nothing here is the real
+// pairing path.
+import { randomInt } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
-import { randomInt } from "node:crypto";
 import { b64, newId, random, unb64 } from "../lib/fleet/bytes.mjs";
-import { applyChainEntry, canonBytes, fleetFingerprint, hostFingerprint, keyFromSeed, newRecoveryCode, recoveryKey, replayChain,
-  seal, sealAdd, showFingerprint, signedBytes } from "../lib/fleet/index.mjs";
 import { parseChainTarget } from "../lib/fleet/core/chain-service.mjs";
 import { grantReadBody } from "../lib/fleet/core/grant-service.mjs";
+import { hostRun } from "../lib/fleet/host/host-main.mjs";
 import { classify } from "../lib/fleet/host/identity.mjs";
 import { pairCommand } from "../lib/fleet/host/pair.mjs";
-import { hostRun } from "../lib/fleet/host/host-main.mjs";
 import { userDeps, userPairDeps } from "../lib/fleet/host/user-mode.mjs";
+import {
+  applyChainEntry,
+  canonBytes,
+  fleetFingerprint,
+  hostFingerprint,
+  keyFromSeed,
+  newRecoveryCode,
+  recoveryKey,
+  replayChain,
+  seal,
+  sealAdd,
+  showFingerprint,
+  signedBytes,
+} from "../lib/fleet/index.mjs";
 
-const AUD = "https://dev.sagebrush.space";
-const CHAIN = "sb.device-chain.v1";
-const CODE_MS = 10 * 60_000;
+const AUDIENCE = "https://dev.sagebrush.space";
+const CHAIN_TYPE = "sb.device-chain.v1";
+const CODE_LIFETIME_MS = 10 * 60_000;
+const PAIRING_ATTEMPT_MS = 120_000;
+const DAY_MS = 86_400_000;
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const USAGE = `usage: sagebrush-host demo [--port 7780] [--page http://127.0.0.1:8770] [--verbose]
 
   DEMO ONLY. Runs a host and a one-person demo fleet on this machine, with no fleet service, and prints a pairing
@@ -35,178 +62,534 @@ const USAGE = `usage: sagebrush-host demo [--port 7780] [--page http://127.0.0.1
   the real browser channel. The host listens on 127.0.0.1:<port> only; pairing answers on 127.0.0.1:<port+1>.
   State: $XDG_STATE_HOME/sagebrush-host-demo (default ~/.local/state/sagebrush-host-demo). Delete it to start over.`;
 
-type Authority = { v: 1; fleet: string; root: { id: string; seed: string }; recovery: string; entries: string[]; cert: string | null; grant_gen: number; grant?: string; grant_until?: number };
-
-const txt = (b: Uint8Array) => new TextDecoder().decode(b);
-const enc = (s: string) => new TextEncoder().encode(s);
-const say = (s: string) => process.stdout.write(s + "\n");
-const fail = (msg: string): never => { process.stderr.write(`sagebrush-host demo: ${msg}\n`); process.exit(2); };
-
-function writeJson(path: string, v: unknown) {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(v, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
+/** The demo authority's state on disk: the fleet, its first device's seed, the chain, the host certificate, the grant. */
+interface Authority {
+  v: 1;
+  fleet: string;
+  root: { id: string; seed: string };
+  recovery: string;
+  entries: string[];
+  cert: string | null;
+  grant_gen: number;
+  grant?: string;
+  grant_until?: number;
 }
 
-function args(argv: string[]) {
-  const o = { port: 7780, page: "http://127.0.0.1:8770", verbose: false };
-  for (let i = 0; i < argv.length; i++) {
-    const [k, inline] = argv[i].split("=", 2);
-    const v = inline ?? argv[++i];
-    if (k === "--port") { o.port = Number(v); if (!Number.isInteger(o.port) || o.port < 1024 || o.port > 65534) fail("--port is 1024..65534"); }
-    else if (k === "--page") { if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(v ?? "")) fail("--page is http://127.0.0.1:<port> or http://localhost:<port>"); o.page = v; }
-    else if (k === "--verbose") { o.verbose = true; if (inline === undefined) i--; }
-    else if (k === "--help" || k === "-h") { say(USAGE); process.exit(0); }
-    else fail(`unknown argument ${argv[i]}\n${USAGE}`);
+interface Options {
+  port: number;
+  pageOrigin: string;
+  verbose: boolean;
+}
+
+const decodeText = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+const encodeText = (text: string) => new TextEncoder().encode(text);
+const say = (line: string) => process.stdout.write(line + "\n");
+const fail = (message: string): never => {
+  process.stderr.write(`sagebrush-host demo: ${message}\n`);
+  process.exit(2);
+};
+const showCode = (code: string) => `${code.slice(0, 4)}-${code.slice(4)}`;
+const labelOf = (text: string, fallback: string) =>
+  text
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, 32) || fallback;
+
+function writeJson(path: string, value: unknown) {
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  renameSync(temporary, path);
+}
+
+function parseOptions(argv: string[]): Options {
+  const options: Options = {
+    port: 7780,
+    pageOrigin: "http://127.0.0.1:8770",
+    verbose: false,
+  };
+  for (let index = 0; index < argv.length; index++) {
+    const [flag, inlineValue] = argv[index].split("=", 2);
+    if (flag === "--verbose") {
+      options.verbose = true;
+    } else if (flag === "--help" || flag === "-h") {
+      say(USAGE);
+      process.exit(0);
+    } else if (flag === "--port" || flag === "--page") {
+      const value = inlineValue ?? argv[++index] ?? "";
+      if (flag === "--port") {
+        options.port = Number(value);
+        if (
+          !Number.isInteger(options.port) ||
+          options.port < 1024 ||
+          options.port > 65534
+        )
+          fail("--port is 1024..65534");
+      } else {
+        if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(value))
+          fail("--page is http://127.0.0.1:<port> or http://localhost:<port>");
+        options.pageOrigin = value;
+      }
+    } else {
+      fail(`unknown argument ${argv[index]}\n${USAGE}`);
+    }
   }
-  return o;
+  return options;
 }
 
 /** The demo fleet: its genesis, made once (the fleet id, a recovery code, the authority's device key). */
 async function ensureFleet(path: string): Promise<Authority> {
   if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8"));
-  const now = Date.now(), fleet = newId(), code = newRecoveryCode();
-  const R = await recoveryKey(code, fleet);
-  const seed = random(32), N = keyFromSeed(seed), id = newId();
-  const signer = { kind: "device", id, alg: "ed25519", key: N.key };
-  const genesis = seal(CHAIN, signer, { fleet, aud: AUD, seq: 0, prev: "", at_ms: now, auth_time_ms: now, op: "genesis",
-    device: { id, alg: "ed25519", key: b64(N.raw), name: "demo-authority", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(R.raw) } }, N);
-  const a: Authority = { v: 1, fleet, root: { id, seed: b64(seed) }, recovery: code, entries: [txt(genesis)], cert: null, grant_gen: 0 };
-  writeJson(path, a);
-  return a;
+  const now = Date.now();
+  const fleet = newId();
+  const recoveryCode = newRecoveryCode();
+  const recovery = await recoveryKey(recoveryCode, fleet);
+  const seed = random(32);
+  const rootKey = keyFromSeed(seed);
+  const rootId = newId();
+  const signer = {
+    kind: "device",
+    id: rootId,
+    alg: "ed25519",
+    key: rootKey.key,
+  };
+  const genesis = seal(
+    CHAIN_TYPE,
+    signer,
+    {
+      fleet,
+      aud: AUDIENCE,
+      seq: 0,
+      prev: "",
+      at_ms: now,
+      auth_time_ms: now,
+      op: "genesis",
+      device: {
+        id: rootId,
+        alg: "ed25519",
+        key: b64(rootKey.raw),
+        name: "demo-authority",
+        tier: "native",
+      },
+      recovery_key: { alg: "ed25519", key: b64(recovery.raw) },
+    },
+    rootKey,
+  );
+  const authority: Authority = {
+    v: 1,
+    fleet,
+    root: { id: rootId, seed: b64(seed) },
+    recovery: recoveryCode,
+    entries: [decodeText(genesis)],
+    cert: null,
+    grant_gen: 0,
+  };
+  writeJson(path, authority);
+  return authority;
 }
 
 export async function demoMain(argv: string[]) {
-  const o = args(argv);
-  const base = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "sagebrush-host-demo");
-  const s = join(base, "host");
-  mkdirSync(s, { recursive: true, mode: 0o700 }); chmodSync(base, 0o700); chmodSync(s, 0o700);
-  const authPath = join(base, "authority.json");
-  const a = await ensureFleet(authPath);
-  const N = keyFromSeed(unb64(a.root.seed, 32));
-  const ROOT = { kind: "device", id: a.root.id, alg: "ed25519", key: N.key };
-  const entries = () => a.entries.map(enc);
-  const page = (target: string) => canonBytes({ entries: a.entries.slice(parseChainTarget(target) + 1), head: a.entries.length - 1 });
-  const name = (hostname().toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+/, "").slice(0, 32)) || "demo-host";
+  const options = parseOptions(argv);
+  const baseDir = join(
+    process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
+    "sagebrush-host-demo",
+  );
+  const stateDir = join(baseDir, "host");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  chmodSync(baseDir, 0o700);
+  chmodSync(stateDir, 0o700);
+  const authorityPath = join(baseDir, "authority.json");
+  const authority = await ensureFleet(authorityPath);
+  const rootKey = keyFromSeed(unb64(authority.root.seed, 32));
+  const rootSigner = {
+    kind: "device",
+    id: authority.root.id,
+    alg: "ed25519",
+    key: rootKey.key,
+  };
+  const chainEntries = () => authority.entries.map(encodeText);
+  const replay = () =>
+    replayChain(chainEntries(), { aud: AUDIENCE, fleet: authority.fleet });
+  const chainPage = (target: string) =>
+    canonBytes({
+      entries: authority.entries.slice(parseChainTarget(target) + 1),
+      head: authority.entries.length - 1,
+    });
+  const hostName = labelOf(hostname(), "demo-host");
 
   // ---- pairing the host into the demo fleet (once): today's pair command, the authority answering as the service
-  const pd = userPairDeps(s);
-  if (!existsSync(join(s, "identity", "host-cert"))) {
-    const svc: any = { host: null, pairing: newId() };
-    svc.pair = async (_o: string, body: Uint8Array) => { svc.host = JSON.parse(txt(body)); return { status: 200, json: { pairing: svc.pairing, code: "demodemo", expires_at_ms: Date.now() + 600_000 } }; };
-    svc.result = async () => {
-      const chain = await replayChain(entries(), { aud: AUD, fleet: a.fleet }); const b = svc.host;
-      const body = { fleet: a.fleet, aud: AUD, chain_seq: chain.seq, host: b.host, sign_key: b.sign_key, enc_key: b.enc_key,
-        fingerprint: b64(await hostFingerprint(b.host, unb64(b.sign_key, 32), unb64(b.enc_key, 32))), name, at_ms: Date.now() };
-      a.cert = b64(seal("sb.host-cert.v1", ROOT, body, N)); writeJson(authPath, a);
-      return { status: 200, json: { state: "approved", fleet: a.fleet, cert: a.cert } };
+  const pairDeps = userPairDeps(stateDir);
+  if (!existsSync(join(stateDir, "identity", "host-cert"))) {
+    const service: any = { request: null, pairing: newId() };
+    service.pair = async (_origin: string, body: Uint8Array) => {
+      service.request = JSON.parse(decodeText(body));
+      return {
+        status: 200,
+        json: {
+          pairing: service.pairing,
+          code: "demodemo",
+          expires_at_ms: Date.now() + 600_000,
+        },
+      };
     };
-    svc.chainPage = async (_o: string, t: string) => ({ bytes: page(t) });
-    const tty = { write: () => {}, ask: async () => null, close: () => {} };
-    const FP = showFingerprint(await fleetFingerprint(a.fleet, entries()[0]));
-    const r: any = await pairCommand(["--fleet", FP, "--service", AUD, "--name", name], { ...pd, tty, service: svc, sleep: async () => {}, signal: new AbortController().signal });
-    if (r.line?.paired !== true) fail(`pairing the host into the demo fleet failed: ${JSON.stringify(r.line)}`);
+    service.result = async () => {
+      const chain = await replay();
+      const request = service.request;
+      const certBody = {
+        fleet: authority.fleet,
+        aud: AUDIENCE,
+        chain_seq: chain.seq,
+        host: request.host,
+        sign_key: request.sign_key,
+        enc_key: request.enc_key,
+        fingerprint: b64(
+          await hostFingerprint(
+            request.host,
+            unb64(request.sign_key, 32),
+            unb64(request.enc_key, 32),
+          ),
+        ),
+        name: hostName,
+        at_ms: Date.now(),
+      };
+      authority.cert = b64(
+        seal("sb.host-cert.v1", rootSigner, certBody, rootKey),
+      );
+      writeJson(authorityPath, authority);
+      return {
+        status: 200,
+        json: {
+          state: "approved",
+          fleet: authority.fleet,
+          cert: authority.cert,
+        },
+      };
+    };
+    service.chainPage = async (_origin: string, target: string) => ({
+      bytes: chainPage(target),
+    });
+    const silentTty = {
+      write: () => {},
+      ask: async () => null,
+      close: () => {},
+    };
+    const fleetPrint = showFingerprint(
+      await fleetFingerprint(authority.fleet, chainEntries()[0]),
+    );
+    const paired: any = await pairCommand(
+      ["--fleet", fleetPrint, "--service", AUDIENCE, "--name", hostName],
+      {
+        ...pairDeps,
+        tty: silentTty,
+        service,
+        sleep: async () => {},
+        signal: new AbortController().signal,
+      },
+    );
+    if (paired.line?.paired !== true)
+      fail(
+        `pairing the host into the demo fleet failed: ${JSON.stringify(paired.line)}`,
+      );
   }
-  const id: any = await classify(pd.paths, { machineId: pd.machineId, brokerUid: pd.rootUid, rootUid: pd.rootUid });
-  const host = id.cert.body.host, hostKey = id.cert.body.enc_key;
+  const identity: any = await classify(pairDeps.paths, {
+    machineId: pairDeps.machineId,
+    brokerUid: pairDeps.rootUid,
+    rootUid: pairDeps.rootUid,
+  });
+  const hostId: string = identity.cert.body.host;
+  const hostKey: string = identity.cert.body.enc_key;
 
-  // ---- host.json: loopback listener, the demo page's origin admitted (DEV only), the terminal in $HOME
-  const cfgPath = join(s, "host.json");
-  const cfg = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8")) : {};
-  Object.assign(cfg, { listen: [`127.0.0.1:${o.port}`], dev_page_origins: [o.page] });
-  writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 }); chmodSync(cfgPath, 0o600);
+  // ---- host.json: loopback listener, the demo page's origin admitted (DEV only)
+  const configPath = join(stateDir, "host.json");
+  const config = existsSync(configPath)
+    ? JSON.parse(readFileSync(configPath, "utf8"))
+    : {};
+  Object.assign(config, {
+    listen: [`127.0.0.1:${options.port}`],
+    dev_page_origins: [options.pageOrigin],
+  });
+  writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  chmodSync(configPath, 0o600);
 
-  // ---- the grant: host_engine (the person may open terminals), no agents; a new generation each start
-  // (kept across restarts while it has a day left, so a paired page's host_gen stays current; /demo/status says it anyway)
+  // ---- the grant: host_engine (the person may open terminals), no agents. Kept across restarts while it has a day
+  //      left, so a paired page's host_gen stays current (/demo/status says it anyway)
   const now = Date.now();
-  if (!a.grant || !a.grant_until || a.grant_until - now < 86_400_000) {
-    a.grant_gen += 1;
-    const chain0 = await replayChain(entries(), { aud: AUD, fleet: a.fleet });
-    a.grant_until = now + 30 * 86_400_000;
-    a.grant = txt(seal("sb.host-grant.v1", ROOT, { agents: [], host_engine: true, at_ms: now - 2000, aud: AUD, auth_time_ms: now - 1000,
-      cert: id.cert.hash, chain_seq: chain0.seq, fleet: a.fleet, gen: a.grant_gen, host, not_after_ms: a.grant_until, not_before_ms: now - 300_000,
-      offline: { horizon_s: 3600, revocation_check_s: 900 }, subscriptions: [], tags: [] }, N));
-    writeJson(authPath, a);
+  if (
+    !authority.grant ||
+    !authority.grant_until ||
+    authority.grant_until - now < DAY_MS
+  ) {
+    authority.grant_gen += 1;
+    const chain = await replay();
+    authority.grant_until = now + 30 * DAY_MS;
+    authority.grant = decodeText(
+      seal(
+        "sb.host-grant.v1",
+        rootSigner,
+        {
+          agents: [],
+          host_engine: true,
+          at_ms: now - 2000,
+          aud: AUDIENCE,
+          auth_time_ms: now - 1000,
+          cert: identity.cert.hash,
+          chain_seq: chain.seq,
+          fleet: authority.fleet,
+          gen: authority.grant_gen,
+          host: hostId,
+          not_after_ms: authority.grant_until,
+          not_before_ms: now - 300_000,
+          offline: { horizon_s: 3600, revocation_check_s: 900 },
+          subscriptions: [],
+          tags: [],
+        },
+        rootKey,
+      ),
+    );
+    writeJson(authorityPath, authority);
   }
-  const gen = a.grant_gen, grant = a.grant;
-  const fetch = async (url: string) => {
-    const u = new URL(url);
-    if (u.pathname === "/api/fleet/v1/host/chain") return new Response(page(`${u.pathname}${u.search}`), { status: 200 });
-    if (u.pathname === "/api/fleet/v1/host/grant") return new Response(grantReadBody({ gen, bytes: grant, result: null }), { status: 200 });
+  const grantGeneration = authority.grant_gen;
+  const grantText = authority.grant;
+  const fleetServiceFetch = async (url: string) => {
+    const requested = new URL(url);
+    if (requested.pathname === "/api/fleet/v1/host/chain")
+      return new Response(
+        chainPage(`${requested.pathname}${requested.search}`),
+        { status: 200 },
+      );
+    if (requested.pathname === "/api/fleet/v1/host/grant")
+      return new Response(
+        grantReadBody({ gen: grantGeneration, bytes: grantText, result: null }),
+        { status: 200 },
+      );
     return new Response("{}", { status: 404 });
   };
 
-  let term: () => void = () => {};
-  const terminated = new Promise<void>((r) => { term = r; });
-  let pairSrvRef: { close(): void } | null = null;
-  const stop = () => { try { pairSrvRef?.close(); } catch { /* closed */ } term(); };
-  process.on("SIGINT", stop); process.on("SIGTERM", stop);
-  let sync: any = null, serving = false;
-  const d: any = await userDeps(s, { fetch, terminated, caCheck: () => true,
-    out: (l: string) => { if (o.verbose) process.stderr.write(l + "\n"); const x = JSON.parse(l); if (x.serving) serving = true; if (x.warning === "listener_failed") fail(`the listener couldn't start on 127.0.0.1:${o.port} (${x.code}): is another host running? use --port`); } });
-  const makeSync = d.makeSync;
-  d.makeSync = (opts: any) => (sync = makeSync(opts));
+  // ---- the host itself
+  let endHost: () => void = () => {};
+  const terminated = new Promise<void>((resolve) => {
+    endHost = resolve;
+  });
+  let pairingServer: ReturnType<typeof createServer> | null = null;
+  const stop = () => {
+    try {
+      pairingServer?.close();
+    } catch {
+      /* (closed) */
+    }
+    endHost();
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+  let chainSync: any = null;
+  let serving = false;
+  const hostDeps: any = await userDeps(stateDir, {
+    fetch: fleetServiceFetch,
+    terminated,
+    caCheck: () => true,
+    out: (line: string) => {
+      if (options.verbose) process.stderr.write(line + "\n");
+      const event = JSON.parse(line);
+      if (event.serving) serving = true;
+      if (event.warning === "listener_failed")
+        fail(
+          `the listener couldn't start on 127.0.0.1:${options.port} (${event.code}): is another host running? use --port`,
+        );
+    },
+  });
+  const makeSync = hostDeps.makeSync;
+  hostDeps.makeSync = (syncOptions: any) => (chainSync = makeSync(syncOptions));
 
   // ---- pairing a browser: a code, then the page's own key enrolled by the authority (the page countersigns)
-  let code = "", codeUntil = 0;
-  const newCode = () => { const A = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; code = Array.from({ length: 8 }, () => A[randomInt(A.length)]).join(""); codeUntil = Date.now() + CODE_MS; };
-  newCode();
-  const pending = new Map<string, { body: any; until: number }>();
-  const json = (res: ServerResponse, status: number, v: unknown) => {
-    res.writeHead(status, { "content-type": "application/json", "access-control-allow-origin": o.page, "cache-control": "no-store" });
-    res.end(JSON.stringify(v));
+  let code = "";
+  let codeUntil = 0;
+  const newCode = () => {
+    code = Array.from(
+      { length: 8 },
+      () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)],
+    ).join("");
+    codeUntil = Date.now() + CODE_LIFETIME_MS;
   };
-  const read = (req: IncomingMessage) => new Promise<any>((ok, no) => { let t = ""; req.on("data", (c) => { t += c; if (t.length > 4096) req.destroy(); }); req.on("end", () => { try { ok(JSON.parse(t)); } catch (e) { no(e); } }); });
-  const pairSrv = createServer(async (req, res) => {
-    if (req.headers.origin !== o.page) return json(res, 403, { error: "this page's origin isn't the demo page's (--page)" });
-    if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": o.page, "access-control-allow-methods": "POST", "access-control-allow-headers": "content-type", "access-control-max-age": "600" }); return res.end(); }
-    if (req.method !== "POST") return json(res, 405, { error: "POST only" });
-    try {
-      const q = await read(req);
-      if (req.url === "/demo/status") {
-        // (public facts only: what a paired page needs to open a session now; no code, no key)
-        return json(res, 200, { url: `ws://127.0.0.1:${o.port}/fleet/v1/channel`, aud: AUD, fleet: a.fleet, host, hostKey, host_gen: gen, host_name: name });
-      }
-      if (req.url === "/demo/pair/begin") {
-        const typed = String(q.code ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-        if (Date.now() > codeUntil) { newCode(); say(`The code expired. New pairing code: ${code.slice(0, 4)}-${code.slice(4)}`); return json(res, 410, { error: "That code expired. Use the new one printed in the host's terminal." }); }
-        if (typed !== code) return json(res, 403, { error: "That isn't the code printed by sagebrush-host demo." });
-        const key = unb64(String(q.device_key ?? ""), 32);
-        const state = await replayChain(entries(), { aud: AUD, fleet: a.fleet });
-        const t = Date.now();
-        const body = { fleet: a.fleet, aud: AUD, seq: state.seq + 1, prev: state.head, at_ms: t, auth_time_ms: t, op: "add",
-          device: { id: newId(), alg: "ed25519", key: b64(key), name: String(q.name ?? "demo-browser").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32) || "demo-browser", tier: "native" } };
-        const p = newId(); pending.set(p, { body, until: t + 120_000 });
-        return json(res, 200, { pending: p, to_sign: b64(signedBytes(CHAIN, ROOT, body)) });
-      }
-      if (req.url === "/demo/pair/finish") {
-        const p = pending.get(String(q.pending)); pending.delete(String(q.pending));
-        if (!p || Date.now() > p.until) return json(res, 410, { error: "That pairing attempt expired: start again." });
-        const sig2 = unb64(String(q.sig ?? ""), 64);
-        const bytes = sealAdd(ROOT, p.body, N, { sign: () => sig2 });
-        const state = await replayChain(entries(), { aud: AUD, fleet: a.fleet });
-        await applyChainEntry(state, bytes, { aud: AUD, fleet: a.fleet }); // (both signatures, the seq, the head: else it throws)
-        a.entries.push(txt(bytes)); writeJson(authPath, a);
-        if (sync) await sync.sync().catch(() => {});
-        newCode(); // (single use)
-        say(`Paired a browser (${p.body.device.name}). Next pairing code: ${code.slice(0, 4)}-${code.slice(4)}`);
-        return json(res, 200, { url: `ws://127.0.0.1:${o.port}/fleet/v1/channel`, aud: AUD, fleet: a.fleet, host, hostKey, host_gen: gen,
-          chain_seq: p.body.seq, device_id: p.body.device.id, host_name: name });
-      }
-      return json(res, 404, { error: "no such route" });
-    } catch (e: any) { return json(res, 400, { error: `refused: ${String(e?.message ?? e).slice(0, 160)}` }); }
+  newCode();
+  const pendingAdds = new Map<string, { body: any; until: number }>();
+  const channelUrl = `ws://127.0.0.1:${options.port}/fleet/v1/channel`;
+  const hostFacts = () => ({
+    url: channelUrl,
+    aud: AUDIENCE,
+    fleet: authority.fleet,
+    host: hostId,
+    hostKey,
+    host_gen: grantGeneration,
+    host_name: hostName,
   });
-  pairSrvRef = pairSrv;
-  await new Promise<void>((ok, no) => { pairSrv.once("error", (e: any) => no(fail(`pairing can't listen on 127.0.0.1:${o.port + 1} (${e.code})`))); pairSrv.listen(o.port + 1, "127.0.0.1", () => ok()); });
 
-  const run = hostRun(d);
-  const t0 = Date.now();
-  while (!serving && Date.now() - t0 < 30_000) await new Promise((r) => setTimeout(r, 50));
+  const reply = (response: ServerResponse, status: number, value: unknown) => {
+    response.writeHead(status, {
+      "content-type": "application/json",
+      "access-control-allow-origin": options.pageOrigin,
+      "cache-control": "no-store",
+    });
+    response.end(JSON.stringify(value));
+  };
+  const readJson = (request: IncomingMessage) =>
+    new Promise<any>((resolve, reject) => {
+      let text = "";
+      request.on("data", (chunk) => {
+        text += chunk;
+        if (text.length > 4096) request.destroy();
+      });
+      request.on("end", () => {
+        try {
+          resolve(JSON.parse(text));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+
+  const beginPairing = async (request: any) => {
+    const typed = String(request.code ?? "")
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "");
+    if (Date.now() > codeUntil) {
+      newCode();
+      say(`The code expired. New pairing code: ${showCode(code)}`);
+      return [
+        410,
+        {
+          error:
+            "That code expired. Use the new one printed in the host's terminal.",
+        },
+      ] as const;
+    }
+    if (typed !== code)
+      return [
+        403,
+        { error: "That isn't the code printed by sagebrush-host demo." },
+      ] as const;
+    const deviceKey = unb64(String(request.device_key ?? ""), 32);
+    const chain = await replay();
+    const at = Date.now();
+    const body = {
+      fleet: authority.fleet,
+      aud: AUDIENCE,
+      seq: chain.seq + 1,
+      prev: chain.head,
+      at_ms: at,
+      auth_time_ms: at,
+      op: "add",
+      device: {
+        id: newId(),
+        alg: "ed25519",
+        key: b64(deviceKey),
+        name: labelOf(String(request.name ?? ""), "demo-browser"),
+        tier: "native",
+      },
+    };
+    const pendingId = newId();
+    pendingAdds.set(pendingId, { body, until: at + PAIRING_ATTEMPT_MS });
+    return [
+      200,
+      {
+        pending: pendingId,
+        to_sign: b64(signedBytes(CHAIN_TYPE, rootSigner, body)),
+      },
+    ] as const;
+  };
+
+  const finishPairing = async (request: any) => {
+    const pendingId = String(request.pending);
+    const pendingAdd = pendingAdds.get(pendingId);
+    pendingAdds.delete(pendingId);
+    if (!pendingAdd || Date.now() > pendingAdd.until)
+      return [
+        410,
+        { error: "That pairing attempt expired: start again." },
+      ] as const;
+    const pageSignature = unb64(String(request.sig ?? ""), 64);
+    const entryBytes = sealAdd(rootSigner, pendingAdd.body, rootKey, {
+      sign: () => pageSignature,
+    });
+    // (both signatures, the seq and the head are checked here: a bad entry throws, and nothing is recorded)
+    await applyChainEntry(await replay(), entryBytes, {
+      aud: AUDIENCE,
+      fleet: authority.fleet,
+    });
+    authority.entries.push(decodeText(entryBytes));
+    writeJson(authorityPath, authority);
+    if (chainSync) await chainSync.sync().catch(() => {});
+    newCode(); // (single use)
+    say(
+      `Paired a browser (${pendingAdd.body.device.name}). Next pairing code: ${showCode(code)}`,
+    );
+    return [
+      200,
+      {
+        ...hostFacts(),
+        chain_seq: pendingAdd.body.seq,
+        device_id: pendingAdd.body.device.id,
+      },
+    ] as const;
+  };
+
+  pairingServer = createServer(async (request, response) => {
+    if (request.headers.origin !== options.pageOrigin)
+      return reply(response, 403, {
+        error: "this page's origin isn't the demo page's (--page)",
+      });
+    if (request.method === "OPTIONS") {
+      response.writeHead(204, {
+        "access-control-allow-origin": options.pageOrigin,
+        "access-control-allow-methods": "POST",
+        "access-control-allow-headers": "content-type",
+        "access-control-max-age": "600",
+      });
+      return response.end();
+    }
+    if (request.method !== "POST")
+      return reply(response, 405, { error: "POST only" });
+    try {
+      const body = await readJson(request);
+      // (/demo/status: public facts only, what a paired page needs to open a session now; no code, no key)
+      if (request.url === "/demo/status")
+        return reply(response, 200, hostFacts());
+      if (request.url === "/demo/pair/begin")
+        return reply(response, ...(await beginPairing(body)));
+      if (request.url === "/demo/pair/finish")
+        return reply(response, ...(await finishPairing(body)));
+      return reply(response, 404, { error: "no such route" });
+    } catch (error: any) {
+      return reply(response, 400, {
+        error: `refused: ${String(error?.message ?? error).slice(0, 160)}`,
+      });
+    }
+  });
+  await new Promise<void>((resolve) => {
+    pairingServer!.once("error", (error: any) =>
+      fail(
+        `pairing can't listen on 127.0.0.1:${options.port + 1} (${error.code})`,
+      ),
+    );
+    pairingServer!.listen(options.port + 1, "127.0.0.1", () => resolve());
+  });
+
+  const running = hostRun(hostDeps);
+  const startedAt = Date.now();
+  while (!serving && Date.now() - startedAt < 30_000)
+    await new Promise((resolve) => setTimeout(resolve, 50));
   if (!serving) fail("the host didn't start serving within 30 s");
-  say(`sagebrush-host demo: serving on 127.0.0.1:${o.port} as "${name}" (DEMO: a local fleet, no Sagebrush account involved).`);
-  say(`Open ${o.page}/ and type this pairing code: ${code.slice(0, 4)}-${code.slice(4)}`);
+  say(
+    `sagebrush-host demo: serving on 127.0.0.1:${options.port} as "${hostName}" (DEMO: a local fleet, no Sagebrush account involved).`,
+  );
+  say(
+    `Open ${options.pageOrigin}/ and type this pairing code: ${showCode(code)}`,
+  );
   say("Ctrl-C stops the host.");
-  const r: any = await run;
-  pairSrv.close();
-  process.exit(r?.code ?? 0);
+  const result: any = await running;
+  pairingServer.close();
+  process.exit(result?.code ?? 0);
 }

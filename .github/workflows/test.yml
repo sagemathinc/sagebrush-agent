@@ -59,6 +59,16 @@ jobs:
         with:
           node-version: 24.21.0
       - run: npm ci --ignore-scripts
+      # (Bun 1.4.5, pinned by sha256, on Linux: the host's terminal helper runs on it, and the terminal rows skip
+      #  without it; the same zip and hash the GPU agent pins)
+      - if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/bun.zip" https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
+          echo "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  $RUNNER_TEMP/bun.zip" | sha256sum -c -
+          unzip -q -j "$RUNNER_TEMP/bun.zip" bun-linux-x64/bun -d "$RUNNER_TEMP/bun"
+          test "$("$RUNNER_TEMP/bun/bun" --version)" = 1.4.5
+          echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
       # (and no test leaves its temporary directories behind: scripts/tmp-guard.mjs)
       - run: node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs"
         env:

@@ -31,8 +31,8 @@ const specifiers = (raw, src = uncomment(raw)) => [
 const device = { id: newId(), key: keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => i + 7)) };
 
 /** A host that admits one session per socket after checking the open; `onRecord` sees the opened record. */
-function testHost({ refuse = false, stall = false, answer = null } = {}) {
-  const hostKey = x25519Generate(), fleet = newId(), host = newId();
+function testHost({ refuse = false, stall = false, answer = null, keyRaw = null, fleet: given = null } = {}) {
+  const hostKey = x25519Generate(), fleet = given ?? newId(), host = newId();
   const seen = [];
   const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   const stalled = [], closes = [];
@@ -47,7 +47,7 @@ function testHost({ refuse = false, stall = false, answer = null } = {}) {
     ws.once("message", async (m1) => {
       try {
         const { payload } = R.readMessage1(new Uint8Array(m1));
-        const rec = await open(payload, { aud: AUD, fleet, resolveKey: () => device.key.raw });
+        const rec = await open(payload, { aud: AUD, fleet, resolveKey: () => keyRaw ?? device.key.raw });
         seen.push({ suite, prologue, record: rec });
         assert.equal(rec.body.suite ?? "chachapoly", suite, "the record's suite is the query's");
         for (const k of ["fleet", "aud", "session", "host", "browser_gen", "host_gen"]) assert.equal(rec.body[k], prologue[k], k);
@@ -605,6 +605,33 @@ test("bound: a binding not live now, or misshapen, is refused before anything is
   await no({ id: "nope", at_ms: T0 - 1000, not_after_ms: T0 + 1000 }, "not an id");
   await no({ id: f.binding, at_ms: T0 - 1000 }, "no end");
   await no(null, "null");
+  const ok3 = { id: f.binding, at_ms: T0 - 1000, not_after_ms: T0 + 1000 };
+  await no(Object.assign([], ok3), "an array carrying the fields");
+  await no({ ...ok3, extra: 1 }, "an extra field");
+  await no(Object.assign(Object.create({ extra: 1 }), ok3), "inherited fields");
+  await no(Object.assign(Object.create(ok3), {}), "the fields only inherited");
+  await no({ ...ok3, at_ms: -1 }, "a negative at_ms");
+  await no({ ...ok3, at_ms: 1.5 }, "a fractional at_ms");
   const d = JSON.parse(new TextDecoder().decode((await sessionRecord(boundOpts(f), app, T0)).record));
   assert.deepEqual([d.signer.kind, d.signer.id, d.body.not_before_ms, d.body.not_after_ms], ["device", f.nId, T0 - 60_000, T0 + RECORD_MS]);
+});
+
+test("bound, through openWebChannel: the binding is forwarded (the host admits the bound record); a binding not live, or misshapen, signs and connects nothing", async () => {
+  const f = await boundFleet(T0 - 1000, T0 + 86_400_000);
+  const h = await testHost({ keyRaw: f.C.raw, fleet: f.fleet });
+  try {
+    let signs = 0, connects = 0;
+    const key = { ...f.C, sign: (m) => { signs++; return f.C.sign(m); } };
+    const base = { url: h.url, connect: (u) => { connects++; return new WebSocket(u); }, aud: AUD, fleet: h.fleet, host: h.host, hostKey: h.hostKey, host_gen: 3, device: { id: f.nId, key }, now: () => T0 };
+    // (the test host opens the record with the bound key, then the real host verifier decides on the same bytes)
+    const ch = await openWebChannel({ ...base, binding: { id: f.binding, at_ms: T0 - 1000, not_after_ms: T0 + 86_400_000 } });
+    ch.close(); // (closed before any assertion: a failing row never leaves a socket holding the run open)
+    const rec = h.seen.at(-1).record;
+    assert.deepEqual([rec.signer.kind, rec.signer.id], ["bound", f.binding], "the binding reached the record");
+    assert.equal([signs, connects].join(), "1,1");
+    for (const binding of [{ id: f.binding, at_ms: T0 - 1000, not_after_ms: T0 }, Object.assign([], { id: f.binding, at_ms: T0 - 1000, not_after_ms: T0 + 1000 }), { id: f.binding, at_ms: -1, not_after_ms: T0 + 1000 }]) {
+      await assert.rejects(openWebChannel({ ...base, binding }), (e) => e.code === "bad_form");
+    }
+    assert.equal([signs, connects].join(), "1,1", "nothing more signed or connected");
+  } finally { h.close(); }
 });

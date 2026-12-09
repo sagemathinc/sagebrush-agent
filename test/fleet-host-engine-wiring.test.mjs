@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpDir, removeTree } from "./tmp-dirs.mjs";
 import { userDeps, drainHost, HOST_JSON_EXTRA } from "../lib/fleet/host/user-mode.mjs";
-import { groupEnded, trackLeader } from "../lib/fleet/host/kernel-provider.mjs";
+import { groupEnded, trackLeader, findOnPath } from "../lib/fleet/host/kernel-provider.mjs";
 import { spawn } from "node:child_process";
 
 const FAKE = fileURLToPath(new URL("./helpers/fake-gateway-pages.mjs", import.meta.url));
@@ -154,6 +154,49 @@ test("host.json's terminal_cmd and terminal_bun reach the terminal provider (ref
   assert.deepEqual(await run({ terminal_cmd: ["/bin/sh"], terminal_bun: "/nonexistent/sb-bun" }), [["error", "no terminal: terminal_bun in host.json is not an executable file"]]);
 });
 
+// (a real terminal runs under the bun helper: skipped where there is none, as the terminal provider's own rows are)
+const BUN = findOnPath("bun");
+// (one real terminal under host.json's keys: what its command printed)
+const termOut = async (t, hostJson) => {
+    const d = await deps(state(t, hostJson), { terminated: new Promise(() => {}), out: noOut });
+    const p = d.hub.providers.get("terminal")({ scope: "host", record: {} });
+    let out = "", done = false, wake = null;
+    const s = {
+      id: 7, closes: [],
+      async send(b) { if (b[0] === 0) out += dec.decode(b.subarray(1)); },
+      close(reason, detail) { s.closes.push([reason, detail]); done = true; wake?.(); },
+      [Symbol.asyncIterator]() { return { next: () => done ? Promise.resolve({ done: true }) : new Promise((r) => { wake = () => r({ done: true }); }) }; },
+    };
+    await within(p.run(s, {}), "the terminal's run");
+    return out;
+};
+test("host.json's kernel_env reaches the terminal too, and terminal_env overrides it (a GPU machine's CUDA variables in its shells)", { skip: !BUN && "no bun" }, async (t) => {
+  const run = (hostJson) => termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "SB_T=%s;" "$SB_T"'], ...hostJson });
+  // (the inherited case controlled: the runner's own SB_T, if any, set aside for the row)
+  const had = process.env.SB_T;
+  delete process.env.SB_T;
+  t.after(() => { if (had !== undefined) process.env.SB_T = had; });
+  assert.match(await run({ kernel_env: { SB_T: "from-kernel" } }), /SB_T=from-kernel;/);
+  assert.match(await run({ kernel_env: { SB_T: "from-kernel" }, terminal_env: { SB_T: "from-terminal" } }), /SB_T=from-terminal;/);
+  assert.match(await run({}), /SB_T=;/, "neither: the host's own environment (no SB_T)");
+  process.env.SB_T = "parent";
+  assert.match(await run({}), /SB_T=parent;/, "neither: the host's own environment, inherited");
+  delete process.env.SB_T;
+});
+
+test("Codex (#427): a bare terminal_cmd is found on the configured PATH, then the host's, and started by its path; host.json's TERM is the terminal's", { skip: !BUN && "no bun" }, async (t) => {
+  const venv = tmpDir("sb-term-venv-"), own = tmpDir("sb-term-own-");
+  t.after(() => { removeTree(venv); removeTree(own); });
+  // (a venv-only PATH with no sh in it: sh still found on the host's PATH, and runs under the configured PATH)
+  assert.match(await termOut(t, { terminal_cmd: ["sh", "-c", 'printf "PATH=%s;" "$PATH"'], kernel_env: { PATH: venv } }), new RegExp(`PATH=${venv};`));
+  // (a shell only on terminal_env's PATH: found there, though the host's PATH has none)
+  fs.writeFileSync(join(own, "only-here-sh"), '#!/bin/sh\nprintf "mine;"\n', { mode: 0o755 });
+  assert.match(await termOut(t, { terminal_cmd: ["only-here-sh"], terminal_env: { PATH: own } }), /mine;/);
+  const term = ["/bin/sh", "-c", 'printf "TERM=%s;X=%s;" "$TERM" "$SB_TERMINAL_TERM"'];
+  assert.match(await termOut(t, { terminal_cmd: term, terminal_env: { TERM: "dumb" } }), /TERM=dumb;X=;/, "an explicit TERM kept; the hand-off variable not left in the shell");
+  assert.match(await termOut(t, { terminal_cmd: term, terminal_env: { SB_Y: "1" } }), /TERM=xterm-256color;X=;/, "no TERM set: the terminal's own");
+});
+
 test("the host's own drain (userDeps' inputs stop) stops the named sessions: the page closed 'the host is stopping', the engine's group gone", async (t) => {
   const d = await deps(state(t, { kernel_cmd: [process.execPath, "-e", STUBBORN] }), { terminated: new Promise(() => {}), out: noOut });
   const p = d.hub.providers.get("kernel")({ scope: "host", record: {} });
@@ -218,4 +261,23 @@ test("Codex final: a stale group that ended before the drain counts as gone, and
   const r = await drainHost({ listening: Promise.resolve(null), kernelTable: null, leaders, turns: { drain: async () => true }, stop: null, engineMs: 300 });
   assert.deepEqual(r, { proven: true });
   assert.equal(leaders.stale.size, 0);
+});
+
+test("Codex (#427 final): host.json's env is the shell's alone, as given; the leader and helper run in the host's own; $0 is as configured", { skip: !BUN && "no bun" }, async (t) => {
+  // (1) BUN_OPTIONS in kernel_env doesn't reach the bun helper: the terminal still starts
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", "printf started"], kernel_env: { BUN_OPTIONS: "--version" } }), /started/);
+  // (2) an inherited SB_TERMINAL_TERM is the shell's ordinary variable: TERM stays the default, the variable stays
+  const had = process.env.SB_TERMINAL_TERM;
+  process.env.SB_TERMINAL_TERM = "ordinary";
+  t.after(() => { if (had === undefined) delete process.env.SB_TERMINAL_TERM; else process.env.SB_TERMINAL_TERM = had; });
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "TERM=<%s>;marker=<%s>" "$TERM" "$SB_TERMINAL_TERM"'] }), /TERM=<xterm-256color>;marker=<ordinary>/);
+  delete process.env.SB_TERMINAL_TERM;
+  // (3) a bare command's $0 is the name it was given, not its resolved path
+  assert.match(await termOut(t, { terminal_cmd: ["sh", "-c", 'case "$0" in sh) printf bare;; *) printf changed;; esac'] }), /bare/);
+  // (4) an empty TERM stays empty
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "<%s>" "$TERM"'], terminal_env: { TERM: "" } }), /<>/);
+  // (5) a configured S is the shell's, whatever the leader names its own variables
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'if [ "$S" = assigned ]; then printf S=assigned; else printf S=changed; fi'], terminal_env: { S: "assigned" } }), /S=assigned/);
+  // (the provider's reserved variable never reaches the shell)
+  assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "spawn=<%s>" "$SB_TERMINAL_SPAWN"'], terminal_env: { X: "1" } }), /spawn=<>/);
 });

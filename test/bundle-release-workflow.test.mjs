@@ -71,7 +71,8 @@ test("attach: write only, no checkout, runs nothing from the repository, checks 
   assert.ok(check >= 0 && upload > check, "the sha256 checks come before any upload");
   assert.ok(a.includes('for name in sagebrush-agent-bundle-linux-x64.tgz sagebrush-agent-pod-bundle-linux-x64.tgz "$AGENT" sagebrush-agent-backup; do'), "all four uploaded");
   // (the release must name the commit built, by its full sha, before anything is checked or uploaded)
-  const target = a.indexOf('[ "$TARGET" = "$SHA" ] || { echo "the release\'s target is $TARGET');
+  // (the whole guard, its exit included: without it the step would go on to upload)
+  const target = code(a).indexOf('[ "$TARGET" = "$SHA" ] || { echo "the release\'s target is $TARGET, not the commit built ($SHA)" >&2; exit 1; }');
   assert.ok(target >= 0 && target < check, "the release's target is checked first");
   assert.match(a, /\n          TARGET: \$\{\{ github\.event\.release\.target_commitish \}\}\n          SHA: \$\{\{ github\.sha \}\}\n/);
   // (the package's name from the tag, a version tag only)
@@ -151,7 +152,8 @@ test("engine: read-only, the event's commit on main, built twice and compared, e
   assert.ok(onMain >= 0 && moved >= 0 && head >= 0 && build > onMain && build > moved && build > head, "the commit checks come before the build");
   assert.ok(c.includes('(cd "$RUNNER_TEMP/bb/c" && scripts/backup-build.sh "$RUNNER_TEMP/backup-2")'));
   const cmp = c.indexOf('cmp "$RUNNER_TEMP/backup-1" "$RUNNER_TEMP/backup-2"');
-  const pin = c.indexOf('[ "$(cat lib/fleet/host/backup.sha256)" = "$got  sagebrush-agent-backup" ] ||');
+  const pinLine = `printf '%s  sagebrush-agent-backup\\n' "$got" | cmp -s - lib/fleet/host/backup.sha256 || { echo "the engine's sha256 $got isn't exactly the commit's pin line" >&2; exit 1; }`;
+  const pin = c.indexOf(pinLine);
   assert.ok(cmp > build && pin > cmp && pin < c.indexOf("actions/upload-artifact"), "compared, then held to the pin, before the upload");
   assert.ok(c.includes('scripts/backup-static-check-test.sh "$RUNNER_TEMP/backup-1"'));
   // (the same recipe as CI's backup-release job)
@@ -221,4 +223,36 @@ test("agent-pack.sh: packs with no scripts and empty npm configs, reads the vers
   const dirty = r.run("good", "1.2.6");
   assert.equal(dirty.status, 1); assert.match(dirty.stderr, /agent-pack: the checkout has changes/);
   assert.ok(!fs.existsSync(`${r.out}/sagebrush-agent-1.2.6.tgz`));
+});
+
+test("engine: the pin is compared byte for byte, as the installer reads it (two newlines, a NUL, a missing newline: refused)", { skip: process.platform === "win32" }, () => {
+  const e = code(job("engine"));
+  const line = e.split("\n").map((l) => l.trim()).find((l) => l.includes("cmp -s - lib/fleet/host/backup.sha256"));
+  assert.ok(line, "the pin check is found");
+  const got = "a".repeat(64);
+  const run = (bytes) => {
+    const dir = tmpDir("sb-engine-pin-");
+    fs.mkdirSync(`${dir}/lib/fleet/host`, { recursive: true });
+    fs.writeFileSync(`${dir}/lib/fleet/host/backup.sha256`, bytes);
+    return spawnSync("sh", ["-c", line], { cwd: dir, encoding: "utf8", env: { ...process.env, got } }).status;
+  };
+  const good = Buffer.from(`${got}  sagebrush-agent-backup\n`);
+  assert.equal(run(good), 0, "the exact pin line passes");
+  assert.notEqual(run(Buffer.concat([good, Buffer.from("\n")])), 0, "two trailing newlines");
+  assert.notEqual(run(Buffer.from(`${got}  sagebrush-agent-backup\0\n`)), 0, "a NUL before the newline");
+  assert.notEqual(run(Buffer.from(`${got}  sagebrush-agent-backup`)), 0, "no newline");
+  assert.notEqual(run(Buffer.from(`${"b".repeat(64)}  sagebrush-agent-backup\n`)), 0, "another sha");
+});
+
+test("attach: the release-target guard stops the step (target main, or another sha): nothing after it runs", { skip: process.platform === "win32" }, () => {
+  const a = code(job("attach"));
+  const line = a.split("\n").map((l) => l.trim()).find((l) => l.startsWith('[ "$TARGET" = "$SHA" ]'));
+  assert.ok(line, "the guard is found");
+  const sha = "c".repeat(40);
+  const run = (target) => spawnSync("sh", ["-c", `${line}\necho AFTER`], { encoding: "utf8", env: { ...process.env, TARGET: target, SHA: sha } });
+  for (const t of ["main", "master", "d".repeat(40), ""]) {
+    const r = run(t);
+    assert.equal(r.status, 1, t); assert.doesNotMatch(r.stdout, /AFTER/, `nothing after the guard runs (${t || "empty"})`);
+  }
+  assert.match(run(sha).stdout, /AFTER/, "the built sha passes");
 });

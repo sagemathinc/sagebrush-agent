@@ -127,7 +127,9 @@ jobs:
           cmp "$RUNNER_TEMP/backup-1" "$RUNNER_TEMP/backup-2"
           got=$(sha256sum < "$RUNNER_TEMP/backup-1" | cut -d' ' -f1)
           # (exactly the commit's pin, which the bundles ship and user-install.sh checks the engine against)
-          [ "$(cat lib/fleet/host/backup.sha256)" = "$got  sagebrush-agent-backup" ] || { echo "the engine's sha256 $got isn't the commit's pin" >&2; exit 1; }
+          # (byte for byte, as user-install.sh reads it: exactly one pin line, one newline, nothing else; $(cat) would drop
+          #  trailing newlines and a shell variable a NUL, so the file is compared whole)
+          printf '%s  sagebrush-agent-backup\n' "$got" | cmp -s - lib/fleet/host/backup.sha256 || { echo "the engine's sha256 $got isn't exactly the commit's pin line" >&2; exit 1; }
           scripts/backup-static-check-test.sh "$RUNNER_TEMP/backup-1"
           mkdir "$RUNNER_TEMP/out" && mv "$RUNNER_TEMP/backup-1" "$RUNNER_TEMP/out/sagebrush-agent-backup"
           echo "sha256=$got" >> "$GITHUB_OUTPUT"

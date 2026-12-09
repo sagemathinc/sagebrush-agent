@@ -199,6 +199,15 @@ class Chain(unittest.TestCase):
         self.assertEqual(code(lambda: device_key(st, native2, 5)), "device_removed", "signed before its removal")
         self.assertEqual(code(lambda: device_key(st, native2, 6)), "device_unknown", "signed at its removal")
 
+    def test_auth_window(self):
+        """The service's auth_time check (check_auth_time): at most 15 minutes old (AUTH_MAX_AGE_MS) and at most the
+        5-minute clock skew ahead (AUTH_SKEW_MS), on each side's edge."""
+        native = device_signer("device-native")
+        e = next_entry(CHAIN, native, {"op": "rotate-recovery", "recovery_key": fresh_key(9)})
+        at = F["now_ms"]
+        for now, want in [(at + 900_000, "ok"), (at + 900_001, "stale_auth"), (at - 300_000, "ok"), (at - 300_001, "stale_auth")]:
+            self.assertEqual(code(lambda: apply_chain_entry(CHAIN, e, {**CTX, "check_auth_time": True, "now": now})), want, f"chain, now = auth_time {now - at:+d}")
+
     def test_pin(self):
         ok = {"seq": 2, "hash": CHAIN.hashes[2]}
         self.assertEqual(code(lambda: replay([enc(x) for x in O["chain"]], CTX, ok)), "ok", "control")
@@ -565,6 +574,17 @@ class PairingCensus(unittest.TestCase):
         self.assertEqual(pairing_callers([("python/x.py", "def other():\n    return host_message.pair_allowed(t, a, b, g)\n")]), ["python/x.py:other"])
         self.assertEqual(pairing_callers([("python/x.py", "def other():\n    p = host_message.pair_allowed\n    return p(t)\n")]), ["python/x.py:reference@other"])
 
+
+
+class AuthWindow(unittest.TestCase):
+    def test_grant(self):
+        """verify.py's fresh_auth on a grant, both edges: 15 minutes old, 5 minutes ahead."""
+        g = O["grants"][0]
+        ctx = {**CTX, "chain": CHAIN, "cert": CERT, "current": None, "now": F["now_ms"], "check_auth_time": True}
+        now = F["now_ms"]
+        for auth, want in [(now - 900_000, "ok"), (now - 900_001, "stale_auth"), (now + 300_000, "ok"), (now + 300_001, "stale_auth")]:
+            data = resign(g["bytes"], lambda b, a=auth: b.update(auth_time_ms=a))
+            self.assertEqual(code(lambda: verify_grant(data, ctx)), want, f"grant, auth_time = now {auth - now:+d}")
 
 if __name__ == "__main__":
     unittest.main()

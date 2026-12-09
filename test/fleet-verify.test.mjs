@@ -218,7 +218,8 @@ test("approvals: the subject's hash, the operation, the requester, gen and life,
   assert.equal(await code(() => verifyApproval(ap(f.B), { ...ctx, current: { gen: 4, life: 3 } })), "approval_stale", "a revoke-and-resume since");
   assert.equal(await code(() => verifyApproval(ap(f.B, { not_after_ms: NOW + 600_001 }), ctx)), "bad_form");
   assert.equal(await code(() => verifyApproval(ap(f.B), { ...ctx, now: NOW + 600_000 })), "approval_stale", "expired");
-  // pairing a host needs a fresh sign-in (the service's check): at the 5-minute boundary, past it, and in the future
+  // pairing a host needs a fresh sign-in (the service's check): at the 15-minute boundary, past it, and in the future (the
+  // 5-minute clock skew: its edge and 1 ms past it)
   const pairing = newId(), hk = key(), host2 = newId();
   const pairSubject = { host: host2, sign_key: b64(hk.raw), enc_key: b64(new Uint8Array(32).fill(3)), fingerprint: b64(await hostFingerprint(host2, hk.raw, new Uint8Array(32).fill(3))), name: "new-box" };
   const pair = (auth) => f.sign("sb.approval.v1", f.N, { approval: newId(), kind: "host-pair", requester: { pairing }, subject: pairSubject,
@@ -226,7 +227,8 @@ test("approvals: the subject's hash, the operation, the requester, gen and life,
   const pctx = { ...ctx, expect: { kind: "host-pair", subject: pairSubject, requester: { pairing } }, current: null, checkAuthTime: true };
   assert.equal(await code(() => verifyApproval(pair(NOW - 15 * 60_000), pctx)), "ok", "exactly 15 minutes old");
   assert.equal(await code(() => verifyApproval(pair(NOW - 15 * 60_000 - 1), pctx)), "stale_auth");
-  assert.equal(await code(() => verifyApproval(pair(NOW + 15 * 60_000 + 1), pctx)), "stale_auth", "a sign-in in the future");
+  assert.equal(await code(() => verifyApproval(pair(NOW + 5 * 60_000), pctx)), "ok", "5 minutes ahead: the skew's edge");
+  assert.equal(await code(() => verifyApproval(pair(NOW + 5 * 60_000 + 1), pctx)), "stale_auth", "a sign-in more than 5 minutes in the future");
   assert.equal(await code(() => verifyApproval(pair(NOW - 3_600_000), { ...pctx, checkAuthTime: false })), "ok", "hosts can't check it");
   // other kinds need only a live session: an old auth_time doesn't refuse a spend-style approval
   assert.equal(await code(() => verifyApproval(ap(f.B, { auth_time_ms: NOW - 3_600_000 }), { ...ctx, checkAuthTime: true })), "ok");

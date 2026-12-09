@@ -176,12 +176,15 @@ test("service keys: half-open intervals by chain_seq; historical acks stay verif
   assert.equal(await code(() => serviceKeyAt(c.state, sv(id2, s2), k2seq + 1)), "device_unknown");
 });
 
-test("the service's auth_time check: a sign-in more than 15 minutes old is stale_auth", async () => {
+test("the service's auth_time check: a sign-in more than 15 minutes old, or more than 5 minutes ahead, is stale_auth", async () => {
   const c = chain(), nat = c.dev("native"), rec = key();
   await c.genesis(nat, rec);
   const e = c.sign(nat, "policy", { policy: { require_native_for_widening: true } });
   assert.equal(await code(() => apply(c.state, e, { ...c.ctx, checkAuthTime: true, now: 1000 + 15 * 60_000 })), "ok");
   assert.equal(await code(() => apply(c.state, e, { ...c.ctx, checkAuthTime: true, now: 1001 + 15 * 60_000 })), "stale_auth");
+  // (the future side is the 5-minute clock skew, not the 15-minute age)
+  assert.equal(await code(() => apply(c.state, e, { ...c.ctx, checkAuthTime: true, now: 1000 - 5 * 60_000 })), "ok");
+  assert.equal(await code(() => apply(c.state, e, { ...c.ctx, checkAuthTime: true, now: 999 - 5 * 60_000 })), "stale_auth");
 });
 
 test("a chain is bound to its own fleet and audience: another context can't extend it, and the state is unchanged", async () => {

@@ -34,6 +34,7 @@ import { hostRun } from "../lib/fleet/host/host-main.mjs";
 import { classify } from "../lib/fleet/host/identity.mjs";
 import { pairCommand } from "../lib/fleet/host/pair.mjs";
 import { userDeps, userPairDeps } from "../lib/fleet/host/user-mode.mjs";
+import { ensurePythonEnv } from "./python-env.ts";
 import {
   applyChainEntry,
   canonBytes,
@@ -310,6 +311,16 @@ export async function demoMain(argv: string[]) {
     listen: [`127.0.0.1:${options.port}`],
     dev_page_origins: [options.pageOrigin],
   });
+  // (the Python kernel: its own environment, made once; without it the terminal and files still work)
+  try {
+    const pythonEnv = await ensurePythonEnv(say);
+    config.kernel_cmd = pythonEnv.kernelCommand;
+  } catch (error: any) {
+    delete config.kernel_cmd;
+    say(
+      `No Python kernel this time (${String(error?.message ?? error).slice(0, 200)}); the terminal and files still work.`,
+    );
+  }
   writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", {
     mode: 0o600,
   });

@@ -14,7 +14,7 @@
 // (Linux only, as the host is; the terminal needs bun, as CI installs it)
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
@@ -36,6 +36,8 @@ const FAKE_FD = fileURLToPath(new URL("./helpers/fake-gateway-fd.mjs", import.me
 const BUN = findOnPath("bun", process.env.PATH ?? "");
 const enc = (s) => new TextEncoder().encode(s), dec = (b) => new TextDecoder().decode(b);
 const until = async (f, ms = 20_000, what = "") => { const end = Date.now() + ms; while (!(await f())) { if (Date.now() > end) throw new Error(`timed out: ${what}`); await new Promise((r) => { setTimeout(r, 50); }); } };
+/** Whether something accepts a TCP connection on 127.0.0.1:port now. */
+const accepts = (port) => new Promise((resolve) => { const c = connect(port, "127.0.0.1"); c.once("connect", () => { c.destroy(); resolve(true); }); c.once("error", () => resolve(false)); });
 const freePort = () => new Promise((resolve) => { const srv = createServer(); srv.listen(0, "127.0.0.1", () => { const { port } = srv.address(); srv.close(() => resolve(port)); }); });
 
 /** A fleet as the keys page makes it: a browser-tier genesis device, then its bind of the site page's key (7 days). */
@@ -103,6 +105,9 @@ test("the web path: a host paired from the keys page has no grant and refuses th
   try {
     await until(() => lines.some((l) => l.serving || l.refused), 20_000, "serving");
     assert.ok(lines.some((l) => l.state === "PAIRED" && l.serving), JSON.stringify(lines.slice(-5)));
+    // ("serving" can be said before the listener has bound its port: wait for the port itself, so a refusal below is
+    //  the host's answer and never a socket that wasn't there yet)
+    await until(() => accepts(port), 20_000, "the listener's port");
     // 2. the site page's channel, as the site opens it: from the DEV site origin, signed by the bound key
     const open = (origin = SITE) => openWebChannel({
       url: `ws://127.0.0.1:${port}/fleet/v1/channel`, connect: (u) => new WebSocket(u, { headers: { origin }, perMessageDeflate: false }),

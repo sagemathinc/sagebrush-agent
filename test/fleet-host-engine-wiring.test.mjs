@@ -281,3 +281,28 @@ test("Codex (#427 final): host.json's env is the shell's alone, as given; the le
   // (the provider's reserved variable never reaches the shell)
   assert.match(await termOut(t, { terminal_cmd: ["/bin/sh", "-c", 'printf "spawn=<%s>" "$SB_TERMINAL_SPAWN"'], terminal_env: { X: "1" } }), /spawn=<>/);
 });
+
+test("DEV stopgap (dev_engine_without_grant): host scope's grant is the current one always; with none, the stopgap only when asked AND on a dev host", async () => {
+  const { scopeGrantOf, DEV_ENGINE_GRANT } = await import("../lib/fleet/host/user-mode.mjs");
+  const { hostScopeAllowed } = await import("../lib/fleet/channel/accept.mjs");
+  const DEV = "https://dev.sagebrush.space", PROD = "https://sagebrush.space";
+  const real = { host_engine: true, agents: [] }, off = { host_engine: false, agents: [] };
+  assert.equal(scopeGrantOf(real, true, DEV), real, "a grant: always the grant");
+  assert.equal(scopeGrantOf(off, true, DEV), off, "a person's grant with the engine OFF wins over the stopgap");
+  assert.equal(hostScopeAllowed(scopeGrantOf(off, true, DEV)), false, "...and host scope stays off");
+  assert.equal(scopeGrantOf(null, true, DEV), DEV_ENGINE_GRANT, "no grant, asked, a dev host: the stopgap");
+  assert.equal(hostScopeAllowed(scopeGrantOf(null, true, DEV)), true);
+  assert.equal(hostScopeAllowed(scopeGrantOf(null, true, DEV), false), false, "allowHostScope false still narrows it");
+  assert.equal(scopeGrantOf(null, true, PROD), null, "a PROD host: never");
+  assert.equal(scopeGrantOf(null, false, DEV), null, "not asked: no");
+  assert.equal(scopeGrantOf(null, "true", DEV), null, "only the boolean true asks");
+  assert.equal(scopeGrantOf(null, true, "https://dev.sagebrush.space/"), null, "exactly the dev audience");
+  assert.deepEqual(Object.keys(DEV_ENGINE_GRANT), ["host_engine"], "the stopgap names no agents: an agent's rights still come only from a real grant");
+  assert.ok(Object.isFrozen(DEV_ENGINE_GRANT));
+});
+
+test("DEV stopgap: host.json's dev_engine_without_grant is a boolean, else refused", () => {
+  assert.equal(HOST_JSON_EXTRA.dev_engine_without_grant(true), true);
+  assert.equal(HOST_JSON_EXTRA.dev_engine_without_grant(false), false);
+  for (const v of ["true", 1, null, {}]) assert.throws(() => HOST_JSON_EXTRA.dev_engine_without_grant(v), /dev_engine_without_grant/);
+});

@@ -406,6 +406,11 @@ export async function demoMain(argv: string[]) {
       if (options.verbose) process.stderr.write(line + "\n");
       const event = JSON.parse(line);
       if (event.serving) serving = true;
+      if (event.refused === "busy")
+        fail(
+          "another sagebrush-host demo is already running on this machine's demo state (stop it first)",
+        );
+      if (event.refused) fail(`the host refused to start: ${event.refused}`);
       if (event.warning === "listener_failed")
         fail(
           `the listener couldn't start on 127.0.0.1:${options.port} (${event.code}): is another host running? use --port`,

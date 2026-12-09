@@ -16,7 +16,7 @@ import { initiator, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { openBrowserSession } from "../lib/fleet/core/verify.mjs";
 import { SYNC_MS } from "../lib/fleet/host/chain-sync.mjs";
 import { GRANT_REREAD_MS } from "../lib/fleet/host/user-mode.mjs";
-import { BOUNDS, BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
+import { BOUNDS, BROWSER_ORIGINS, BROWSER_PATH, CHANNEL_ORIGINS, PEER_PATH, parseListen, parseOpenQuery, peerPrologue, startListener } from "../lib/fleet/host/listener.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const ORIGIN = CHANNEL_ORIGINS[AUD];
@@ -24,7 +24,8 @@ let n = 140;
 const key = () => keyFromSeed(new Uint8Array(32).fill(n++));
 
 /** A fleet with a native device, two hosts (each a certificate and an X25519 key), an agent, the host's store. */
-async function setup(t, { bounds, live = () => {}, devPageOrigins, extra = () => ({}) } = {}) {
+async function setup(t, { bounds, live = () => {}, devPageOrigins, extra = () => ({}), aud: AUDX = AUD } = {}) {
+  const AUD = AUDX;
   const fleet = newId(), agent = newId(), ctx = { aud: AUD, fleet };
   const N = key(), nId = newId(), rec = key();
   const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
@@ -51,7 +52,7 @@ async function setup(t, { bounds, live = () => {}, devPageOrigins, extra = () =>
   const port = L.addresses()[0].port;
   let gen = 1;
   return {
-    fleet, agent, chain, me, other, store, sessions, events, revoked, L, port, sN, N, mkHost, grantState,
+    fleet, agent, chain, me, other, store, sessions, events, revoked, L, port, sN, N, mkHost, grantState, aud: AUD,
     session(extra = {}) {
       const app = x25519Generate();
       const now = Date.now();
@@ -65,7 +66,7 @@ async function setup(t, { bounds, live = () => {}, devPageOrigins, extra = () =>
   };
 }
 
-const query = (s, sess, resume_n = 0, suite = "chachapoly") => new URLSearchParams({ fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent,
+const query = (s, sess, resume_n = 0, suite = "chachapoly") => new URLSearchParams({ fleet: s.fleet, aud: s.aud ?? AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent,
   browser_gen: String(sess.body.browser_gen), host_gen: String(sess.body.host_gen), resume_n: String(resume_n), suite }).toString();
 
 /** Open a ws; resolves { ws, status } once open, or { status } on an HTTP refusal. */
@@ -86,7 +87,7 @@ const next = (ws, ms = 15_000) => new Promise((resolve) => {
 
 /** A browser's whole open: message 1 with the record, message 2 read. Resolves { ws, i2 } or { closed }. */
 async function browserOpen(s, sess, { resume_n = 0, origin = ORIGIN, suite = "chachapoly" } = {}) {
-  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n };
+  const p = { fleet: s.fleet, aud: s.aud ?? AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n };
   const o = await open(s.port, `${BROWSER_PATH}?${query(s, sess, resume_n, suite)}`, origin ? { origin } : {});
   if (o.status !== 101) return { status: o.status };
   const I = initiator({ s: sess.app, rs: s.me.encKey.raw, prologue: prologueBytes(p), suite });
@@ -134,13 +135,50 @@ test("the same session opened again gets the one authenticated resume_n answer a
   a.ws.close(); c.ws.close();
 });
 
+test("SEC (Dec 9 DEV allowance): a DEV host admits exactly the channel origin and the site origin, as exact strings; nothing like them", async (t) => {
+  const s = await setup(t);
+  assert.deepEqual([...BROWSER_ORIGINS["https://dev.sagebrush.space"]], ["https://channel-dev.sagebrush.space", "https://dev.sagebrush.space"]);
+  assert.ok(Object.isFrozen(BROWSER_ORIGINS) && Object.isFrozen(BROWSER_ORIGINS["https://dev.sagebrush.space"]), "the lists are frozen");
+  // (admitted: the whole open, message 2 read, through each of the two)
+  for (const origin of ["https://channel-dev.sagebrush.space", "https://dev.sagebrush.space"]) {
+    const b = await browserOpen(s, s.session(), { origin });
+    assert.ok(b.ws && b.i2, `${origin}: admitted`);
+    b.ws.close();
+  }
+  const q = query(s, s.session());
+  for (const [what, headers] of [
+    ["a subdomain of the site", { origin: "https://evil.dev.sagebrush.space" }],
+    ["the site as a prefix", { origin: "https://dev.sagebrush.space.evil.test" }],
+    ["http", { origin: "http://dev.sagebrush.space" }],
+    ["a trailing slash", { origin: "https://dev.sagebrush.space/" }],
+    ["another case", { origin: "https://DEV.sagebrush.space" }],
+    ["an explicit port", { origin: "https://dev.sagebrush.space:443" }],
+    ['"null"', { origin: "null" }],
+    ["no Origin", {}],
+    ["the PROD site", { origin: "https://sagebrush.space" }],
+    ["the PROD channel origin", { origin: "https://channel.sagebrush.space" }],
+  ]) assert.equal((await open(s.port, `${BROWSER_PATH}?${q}`, headers)).status, 404, what);
+});
+
+test("SEC (Dec 9): a PROD host admits only the PROD channel origin: not the PROD site, not DEV's site or channel origin", async (t) => {
+  const s = await setup(t, { aud: "https://sagebrush.space" });
+  assert.deepEqual([...BROWSER_ORIGINS["https://sagebrush.space"]], ["https://channel.sagebrush.space"]);
+  const b = await browserOpen(s, s.session(), { origin: "https://channel.sagebrush.space" });
+  assert.ok(b.ws && b.i2, "the PROD channel origin: admitted (the control)");
+  b.ws.close();
+  const q = query(s, s.session());
+  for (const origin of ["https://sagebrush.space", "https://dev.sagebrush.space", "https://channel-dev.sagebrush.space", "null"])
+    assert.equal((await open(s.port, `${BROWSER_PATH}?${q}`, { origin })).status, 404, origin);
+  // (dev_page_origins stays DEV only: a PROD host refuses to start with one)
+  await assert.rejects(setup(t, { aud: "https://sagebrush.space", devPageOrigins: ["http://127.0.0.1:5173"] }), /dev_page_origins|bad_form/);
+});
+
 test("refused before the upgrade, all alike (404): another or no Origin on the browser path, an Origin on the peer path, another path, a query that isn't the nine fields, a plain request", async (t) => {
   const s = await setup(t);
   const sess = s.session();
   const q = query(s, sess);
   for (const [what, path, headers] of [
     ["no Origin", `${BROWSER_PATH}?${q}`, {}],
-    ["the app origin", `${BROWSER_PATH}?${q}`, { origin: "https://dev.sagebrush.space" }],
     ["the PROD channel origin on DEV", `${BROWSER_PATH}?${q}`, { origin: CHANNEL_ORIGINS["https://sagebrush.space"] }],
     ["an Origin on the peer path", PEER_PATH, { origin: ORIGIN }],
     ["another path", "/fleet/v1/other", { origin: ORIGIN }],
@@ -228,7 +266,7 @@ test("SEC P1 (pre-auth): the default deadline for message 1 is a few seconds (4 
 
 /** A browser's open with a valid message 1 sent and nothing awaited: { ws, closed } (closed: its close code, when it comes). */
 async function sendMessage1(s, sess) {
-  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n: 0 };
+  const p = { fleet: s.fleet, aud: s.aud ?? AUD, session: sess.body.session, host: s.me.host, agent: sess.key ?? s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n: 0 };
   const o = await open(s.port, `${BROWSER_PATH}?${query(s, sess, 0, "chachapoly")}`, { origin: ORIGIN });
   if (o.status !== 101) return { status: o.status };
   const closed = next(o.ws);
@@ -678,7 +716,7 @@ test("SEC B at b0faba2 (1): a socket that closes while an awaited step is pendin
   s.port = L.addresses()[0].port;
   // the browser: message 1 sent, the re-read held, the client gone and its close seen by the listener, then the re-read answers fresh
   const sess = s.session();
-  const p = { fleet: s.fleet, aud: AUD, session: sess.body.session, host: s.me.host, agent: s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n: 0 };
+  const p = { fleet: s.fleet, aud: s.aud ?? AUD, session: sess.body.session, host: s.me.host, agent: s.agent, browser_gen: sess.body.browser_gen, host_gen: sess.body.host_gen, resume_n: 0 };
   const o = await open(s.port, `${BROWSER_PATH}?${query(s, sess)}`, { origin: ORIGIN });
   o.ws.send(initiator({ s: sess.app, rs: s.me.encKey.raw, prologue: prologueBytes(p), suite: "chachapoly" }).writeMessage1(sess.record));
   await entered.p;

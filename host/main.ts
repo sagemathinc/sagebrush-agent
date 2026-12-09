@@ -7,13 +7,15 @@ import {
   SELF_TERMINAL_HELPER,
 } from "../lib/fleet/host/compiled.mjs";
 
+// (in every mode, the PTY's exec step is this binary itself, under its own marker: the terminal now runs in the host
+//  process too, not only in the helper)
+const { ptyExecCommand } = await import("../lib/fleet/host/pty-linux.mjs");
+ptyExecCommand.argv = () => [process.execPath, SELF_PTY_EXEC];
+
 const argv = process.argv.slice(2);
 if (argv[0] === SELF_TERMINAL_HELPER) {
   // (the helper reads process.argv.slice(2) as <shell> [args...]: take our marker out first)
   process.argv.splice(2, 1);
-  // (the helper's PTY exec step is this binary too, under its own marker)
-  const { ptyExecCommand } = await import("../lib/fleet/host/pty-linux.mjs");
-  ptyExecCommand.argv = () => [process.execPath, SELF_PTY_EXEC];
   // (imported, not run as a script: import.meta.main is false here, so start it ourselves)
   await (await import("../lib/fleet/host/terminal-helper.mjs")).main();
 } else if (argv[0] === SELF_PTY_EXEC) {

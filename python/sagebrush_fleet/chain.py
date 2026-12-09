@@ -9,7 +9,8 @@ from .core import b64, check_public_key, concat, is_id, key_id, refuse, sha256, 
 from .envelope import body_validator, open_envelope
 
 RANK = {"browser": 1, "native": 2}
-AUTH_MS = 5 * 60_000
+# (a signed write's sign-in age: 15 minutes, as lib/fleet/core's AUTH_MS)
+AUTH_MS = 15 * 60_000
 DAY = 24 * 3600_000
 # (each purpose's one alg, device-binding-and-browser-channel-d1.md §2: an e2e-kem key is X25519, so it never signs)
 PURPOSE_ALG = {"channel-sign": "ed25519", "e2e-sign": "ed25519", "e2e-kem": "x25519"}

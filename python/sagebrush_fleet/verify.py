@@ -15,7 +15,8 @@ from .envelope import body_validator, open_envelope, opened, parse_envelope
 
 B32 = "abcdefghijklmnopqrstuvwxyz234567"
 TEN_MIN = 10 * 60_000
-AUTH_MS = 5 * 60_000
+# (a signed write's sign-in age: 15 minutes, as lib/fleet/core's AUTH_MS)
+AUTH_MS = 15 * 60_000
 
 
 def host_fingerprint(host: str, sign_raw: bytes, enc_raw: bytes) -> bytes:

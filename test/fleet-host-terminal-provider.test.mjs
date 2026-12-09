@@ -205,6 +205,31 @@ test("the command's controlling terminal is the PTY's slave, and neither the mas
   assert.deepEqual(s.closes, [["done", "exited 0"]]);
 });
 
+test("a process that left the session but kept the terminal doesn't hold the end (sec2 #507): exit, then done, within the drain's bound", { skip: !BUN && "no bun" }, async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  // (a duration of its own, so the escaped sleep can be found and ended afterwards)
+  s.push(data("setsid sleep 41 & sleep 0.3; echo started; exit 0\n"));
+  try {
+    await within(p.run(s), "the run", 30_000);
+    assert.match(s.out, /started/);
+    assert.deepEqual(s.ctrls, [{ t: "exit", code: 0, signal: null }]);
+    assert.deepEqual(s.closes, [["done", "exited 0"]]);
+  } finally {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      try { if (readFileSync(`/proc/${entry}/cmdline`, "utf8") === "sleep\u000041\u0000") process.kill(Number(entry), "SIGKILL"); } catch { /* (gone) */ }
+    }
+  }
+});
+
+test("the named command's environment is exactly as given: a variable called name is not the wrapper's (sec2 #507)", { skip: !BUN && "no bun" }, async () => {
+  const { p } = setup({ cmd: ["bash", "-c", 'printf "<%s|%s>" "$name" "$0"'], env: { name: "kept" } });
+  const s = fakeStream();
+  await within(p.run(s), "the run");
+  assert.match(s.out, /<kept\|bash>/);
+});
+
 test("no bun: refused in words", async () => {
   const { p } = setup({ bun: "relative/bun" });
   const s = fakeStream();

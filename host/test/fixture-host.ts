@@ -5,7 +5,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseChainTarget } from "../../lib/fleet/core/chain-service.mjs";
 import { grantReadBody } from "../../lib/fleet/core/grant-service.mjs";
-import { SELF_TERMINAL_HELPER } from "../../lib/fleet/host/compiled.mjs";
+import {
+  SELF_PTY_EXEC,
+  SELF_TERMINAL_HELPER,
+} from "../../lib/fleet/host/compiled.mjs";
 import { hostRun } from "../../lib/fleet/host/host-main.mjs";
 import { classify } from "../../lib/fleet/host/identity.mjs";
 import { pairCommand } from "../../lib/fleet/host/pair.mjs";
@@ -25,8 +28,13 @@ import {
 import fixtures from "../../test/fixtures/fleet-fixtures.json" with { type: "json" };
 
 // (as host/main.ts: the binary is its own terminal helper; the helper ends the process itself)
+if (process.argv[2] === SELF_PTY_EXEC) {
+  await (await import("../../lib/fleet/host/pty-exec.mjs")).main();
+}
 if (process.argv[2] === SELF_TERMINAL_HELPER) {
   process.argv.splice(2, 1);
+  const { ptyExecCommand } = await import("../../lib/fleet/host/pty-linux.mjs");
+  ptyExecCommand.argv = () => [process.execPath, SELF_PTY_EXEC];
   await (await import("../../lib/fleet/host/terminal-helper.mjs")).main();
   await new Promise(() => {});
 }

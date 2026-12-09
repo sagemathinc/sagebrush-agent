@@ -48,17 +48,23 @@ test("build: read-only, no credentials kept, and the tag's commit must be on mai
 
 test("attach: write only, no checkout, runs nothing from the repository, checks the sha256 first, never replaces an asset", () => {
   const a = job("attach");
-  assert.match(a, /\n    needs: build\n/);
+  assert.match(a, /\n    needs: \[build, engine\]\n/);
   assert.match(a, /\n    permissions:\n      contents: write\n    steps:/);
   assert.doesNotMatch(code(a), /actions\/checkout|scripts\/|\bnode\b|\bnpm\b|--clobber/);
-  // (both bundles' sha256s checked against build's outputs, before either is uploaded)
-  assert.match(a, /\n          WANT: \$\{\{ needs\.build\.outputs\.sha256 \}\}\n          WANT_POD: \$\{\{ needs\.build\.outputs\.pod_sha256 \}\}\n/);
-  assert.ok(a.includes('for pair in "sagebrush-agent-bundle-linux-x64.tgz $WANT" "sagebrush-agent-pod-bundle-linux-x64.tgz $WANT_POD"; do'));
+  // (all four sha256s checked against their build jobs' outputs, before any is uploaded)
+  assert.match(a, /\n          WANT: \$\{\{ needs\.build\.outputs\.sha256 \}\}\n          WANT_POD: \$\{\{ needs\.build\.outputs\.pod_sha256 \}\}\n          WANT_AGENT: \$\{\{ needs\.build\.outputs\.agent_sha256 \}\}\n          WANT_ENGINE: \$\{\{ needs\.engine\.outputs\.sha256 \}\}\n/);
+  assert.ok(a.includes('for pair in "sagebrush-agent-bundle-linux-x64.tgz $WANT" "sagebrush-agent-pod-bundle-linux-x64.tgz $WANT_POD" "$AGENT $WANT_AGENT" "sagebrush-agent-backup $WANT_ENGINE"; do'));
   const check = a.indexOf('[ "$got" = "$want" ]');
   // (review 2 at b056ba2, 3: to the event's release by its id, never by tag)
   const upload = a.indexOf('"https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name"');
   assert.ok(check >= 0 && upload > check, "the sha256 checks come before any upload");
-  assert.ok(a.includes("for name in sagebrush-agent-bundle-linux-x64.tgz sagebrush-agent-pod-bundle-linux-x64.tgz; do"), "both uploaded");
+  assert.ok(a.includes('for name in sagebrush-agent-bundle-linux-x64.tgz sagebrush-agent-pod-bundle-linux-x64.tgz "$AGENT" sagebrush-agent-backup; do'), "all four uploaded");
+  // (the release must name the commit built, by its full sha, before anything is checked or uploaded)
+  const target = a.indexOf('[ "$TARGET" = "$SHA" ] || { echo "the release\'s target is $TARGET');
+  assert.ok(target >= 0 && target < check, "the release's target is checked first");
+  assert.match(a, /\n          TARGET: \$\{\{ github\.event\.release\.target_commitish \}\}\n          SHA: \$\{\{ github\.sha \}\}\n/);
+  // (the package's name from the tag, a version tag only)
+  assert.ok(a.indexOf("AGENT=sagebrush-agent-${TAG#v}.tgz") > a.indexOf('case $TAG in v[0-9]*) ;; *) echo "not a version tag: $TAG" >&2; exit 1 ;; esac'));
   // (security review N1 on the pod flavor: a rerun accepts an asset already there only with these bytes, then goes on)
   const have = a.indexOf('have=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets"');
   const same = a.indexOf('|| { echo "$name is already on release $RELEASE_ID with other bytes" >&2; exit 1; }');
@@ -104,4 +110,41 @@ test("bundle.sh: VERSION is SemVer as written (no leading zero, no build metadat
   for (const v of ["0.8.19", "0.8.19-dev.b12156e", "1.0.0-rc.1", "0.8.19-dev.0a1", "10.20.30-x-y.0"]) {
     assert.doesNotMatch(run(v).stderr, /not a version/, v);
   }
+});
+
+test("the agent's npm package: packed twice from the two directories, compared, named by the tag's version, its sha256 an output", () => {
+  const b = code(job("build"));
+  const a = b.indexOf('name=$(cd "$RUNNER_TEMP/a" && scripts/agent-pack.sh "$RUNNER_TEMP/pack-a")');
+  const b2 = b.indexOf('[ "$(cd "$RUNNER_TEMP/b" && scripts/agent-pack.sh "$RUNNER_TEMP/pack-b")" = "$name" ]');
+  const cmp = b.indexOf('cmp "$RUNNER_TEMP/pack-a/$name" "$RUNNER_TEMP/pack-b/$name"');
+  assert.ok(a >= 0 && b2 > a && cmp > b2 && cmp < b.indexOf("actions/upload-artifact"), "two packs compared before the upload");
+  assert.ok(b.includes('[ "$name" = "sagebrush-agent-$VERSION.tgz" ]'));
+  assert.match(job("build"), /\n      agent_sha256: \$\{\{ steps\.bundle\.outputs\.agent_sha256 \}\}\n/);
+  // (the packer: no scripts, no user or global npm config, the version checked before anything)
+  const pack = fs.readFileSync(new URL("../scripts/agent-pack.sh", import.meta.url), "utf8");
+  assert.ok(pack.includes("--ignore-scripts") && pack.includes('npm_config_userconfig="$work/npmrc-user"'));
+  assert.ok(pack.indexOf("VERSION is not a version") < pack.indexOf("git archive --format=tar HEAD"));
+});
+
+test("engine: read-only, the event's commit on main, built twice and compared, exactly the commit's pin, before the upload", () => {
+  const e = job("engine");
+  assert.match(e, /\n    permissions:\n      contents: read\n    outputs:/);
+  assert.match(e, /persist-credentials: false/);
+  assert.match(e, /\n          ref: \$\{\{ github\.sha \}\}\n/);
+  const c = code(e);
+  const onMain = c.indexOf('git merge-base --is-ancestor HEAD origin/main ||'), moved = c.indexOf('[ "$now" = "$SHA" ] ||'), head = c.indexOf('[ "$(git rev-parse HEAD)" = "$SHA" ] ||');
+  const build = c.indexOf('scripts/backup-build.sh "$RUNNER_TEMP/backup-1"');
+  assert.ok(onMain >= 0 && moved >= 0 && head >= 0 && build > onMain && build > moved && build > head, "the commit checks come before the build");
+  assert.ok(c.includes('(cd "$RUNNER_TEMP/bb/c" && scripts/backup-build.sh "$RUNNER_TEMP/backup-2")'));
+  const cmp = c.indexOf('cmp "$RUNNER_TEMP/backup-1" "$RUNNER_TEMP/backup-2"');
+  const pin = c.indexOf('[ "$(cat lib/fleet/host/backup.sha256)" = "$got  sagebrush-agent-backup" ] ||');
+  assert.ok(cmp > build && pin > cmp && pin < c.indexOf("actions/upload-artifact"), "compared, then held to the pin, before the upload");
+  assert.ok(c.includes('scripts/backup-static-check-test.sh "$RUNNER_TEMP/backup-1"'));
+  // (the same recipe as CI's backup-release job)
+  const ci = fs.readFileSync(new URL("../.github/workflows/test.yml", import.meta.url), "utf8");
+  for (const l of ["rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0", "sudo scripts/pin-binutils.sh", "cargo fetch --locked --manifest-path backup/Cargo.toml"]) {
+    assert.ok(ci.includes(l) && c.includes(l), l);
+  }
+  assert.match(e, /\n      sha256: \$\{\{ steps\.engine\.outputs\.sha256 \}\}\n/);
+  for (const run of e.split(/\n      - /).filter((s) => /run: \|/.test(s))) assert.doesNotMatch(run.slice(run.indexOf("run: |")), /\$\{\{/);
 });

@@ -3,13 +3,20 @@
 # attached to that release: sagebrush-agent-bundle-linux-x64.tgz (full: a person's own computer) and
 # sagebrush-agent-pod-bundle-linux-x64.tgz (pod: no Claude Agent SDK). A host installs from one
 # (scripts/user-install.sh) by its sha256.
-# Two jobs, so nothing that can write the release runs code from the repository or the bundle:
+# The same run also builds the release's other two assets, which were made by hand before (supply-chain rule S1: no
+# hand-uploaded release asset): sagebrush-agent-<version>.tgz (scripts/agent-pack.sh: npm pack of the commit, stamped with
+# the tag's version) and sagebrush-agent-backup (the engine, scripts/backup-build.sh, its pinned toolchain), so a pinned
+# install takes all four from one release, every one built here from the tagged commit.
+# Three jobs, so nothing that can write the release runs code from the repository or the bundle:
 # - build (contents: read, no secrets, no id-token): builds the commit the release event named (github.sha), refusing
 #   it if the tag has since moved or the commit isn't on main; builds twice from two directories and compares, checks
 #   the bundled agent runs with nothing but Node (scripts/bundle-check.sh), and hands over the bundles as one artifact
-#   with their sha256s as outputs;
-# - attach (contents: write only): no checkout; downloads that artifact, checks each sha256 against build's outputs,
-#   and uploads both to the release the event named, by its id (never by tag: a release deleted and replaced under the same
+#   with their sha256s as outputs; and the agent's npm package, packed twice from two directories and compared;
+# - engine (contents: read, no secrets): the backup engine from the same commit, built as test.yml's backup-release job
+#   builds it (two directories, byte-identical, static), and refused unless its sha256 is exactly the pin the commit
+#   carries in lib/fleet/host/backup.sha256 (the pin the bundle ships and user-install.sh checks at install);
+# - attach (contents: write only): no checkout; refuses a release whose target isn't the commit built; downloads the
+#   artifacts, checks each of the four sha256s against its build job's outputs, and uploads all four to the release the event named, by its id (never by tag: a release deleted and replaced under the same
 #   tag gets nothing). It never replaces an asset already there.
 name: bundle-release
 
@@ -29,6 +36,7 @@ jobs:
     outputs:
       sha256: ${{ steps.bundle.outputs.sha256 }}
       pod_sha256: ${{ steps.bundle.outputs.pod_sha256 }}
+      agent_sha256: ${{ steps.bundle.outputs.agent_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -65,6 +73,14 @@ jobs:
             scripts/bundle-check.sh "$RUNNER_TEMP/out/$name" "$flavor" "$TAG"
             echo "$out=$(sha256sum "$RUNNER_TEMP/out/$name" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           done
+          # (the agent's npm package: packed twice, from the two directories, and compared)
+          mkdir "$RUNNER_TEMP/pack-a" "$RUNNER_TEMP/pack-b"
+          name=$(cd "$RUNNER_TEMP/a" && scripts/agent-pack.sh "$RUNNER_TEMP/pack-a")
+          [ "$(cd "$RUNNER_TEMP/b" && scripts/agent-pack.sh "$RUNNER_TEMP/pack-b")" = "$name" ]
+          [ "$name" = "sagebrush-agent-$VERSION.tgz" ] || { echo "packed $name, not sagebrush-agent-$VERSION.tgz" >&2; exit 1; }
+          cmp "$RUNNER_TEMP/pack-a/$name" "$RUNNER_TEMP/pack-b/$name"
+          mv "$RUNNER_TEMP/pack-a/$name" "$RUNNER_TEMP/out/$name"
+          echo "agent_sha256=$(sha256sum "$RUNNER_TEMP/out/$name" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sagebrush-agent-bundles-linux-x64
@@ -72,8 +88,58 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  engine:
+    if: github.repository == 'sagemathinc/sagebrush-agent'
+    # (a pinned image: the engine's C toolchain is part of its pin; scripts/backup-build.sh)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.engine.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - env:
+          TAG: ${{ github.event.release.tag_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          case $TAG in v[0-9]*) ;; *) echo "not a version tag: $TAG" >&2; exit 1 ;; esac
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || { echo "checked out $(git rev-parse HEAD), the event named $SHA" >&2; exit 1; }
+          now=$(git rev-parse --verify -q "refs/tags/$TAG^{commit}") || { echo "the tag $TAG is gone" >&2; exit 1; }
+          [ "$now" = "$SHA" ] || { echo "the tag $TAG moved: $now, the release was published at $SHA" >&2; exit 1; }
+          git merge-base --is-ancestor HEAD origin/main || { echo "the tag $TAG isn't on main" >&2; exit 1; }
+      - run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
+      # (each apt-get try bounded and retried, scripts/apt-install.sh; the builds' pinned binutils, by hash)
+      - run: sudo scripts/apt-install.sh musl-tools && rustup target add x86_64-unknown-linux-musl
+      - run: sudo scripts/pin-binutils.sh
+      - run: cargo fetch --locked --manifest-path backup/Cargo.toml
+      - id: engine
+        run: |
+          for d in "$RUNNER_TEMP/a" "$RUNNER_TEMP/bb/c"; do
+            mkdir -p "$d" && git archive HEAD backup scripts | tar -x -C "$d"
+          done
+          (cd "$RUNNER_TEMP/a" && scripts/backup-build.sh "$RUNNER_TEMP/backup-1")
+          (cd "$RUNNER_TEMP/bb/c" && scripts/backup-build.sh "$RUNNER_TEMP/backup-2")
+          cmp "$RUNNER_TEMP/backup-1" "$RUNNER_TEMP/backup-2"
+          got=$(sha256sum < "$RUNNER_TEMP/backup-1" | cut -d' ' -f1)
+          # (exactly the commit's pin, which the bundles ship and user-install.sh checks the engine against)
+          [ "$(cat lib/fleet/host/backup.sha256)" = "$got  sagebrush-agent-backup" ] || { echo "the engine's sha256 $got isn't the commit's pin" >&2; exit 1; }
+          scripts/backup-static-check-test.sh "$RUNNER_TEMP/backup-1"
+          mkdir "$RUNNER_TEMP/out" && mv "$RUNNER_TEMP/backup-1" "$RUNNER_TEMP/out/sagebrush-agent-backup"
+          echo "sha256=$got" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sagebrush-agent-engine-linux-x64
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 7
+
   attach:
-    needs: build
+    needs: [build, engine]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -83,22 +149,35 @@ jobs:
         with:
           name: sagebrush-agent-bundles-linux-x64
           path: ${{ runner.temp }}/in
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sagebrush-agent-engine-linux-x64
+          path: ${{ runner.temp }}/in
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
           RELEASE_ID: ${{ github.event.release.id }}
           WANT: ${{ needs.build.outputs.sha256 }}
           WANT_POD: ${{ needs.build.outputs.pod_sha256 }}
+          WANT_AGENT: ${{ needs.build.outputs.agent_sha256 }}
+          WANT_ENGINE: ${{ needs.engine.outputs.sha256 }}
+          TARGET: ${{ github.event.release.target_commitish }}
+          SHA: ${{ github.sha }}
         run: |
           case $RELEASE_ID in *[!0-9]*|'') echo "no release id" >&2; exit 1 ;; esac
-          # (both checked before either is uploaded)
-          for pair in "sagebrush-agent-bundle-linux-x64.tgz $WANT" "sagebrush-agent-pod-bundle-linux-x64.tgz $WANT_POD"; do
+          # (the release names the commit built, by its full sha: a branch name, or another commit, gets nothing)
+          [ "$TARGET" = "$SHA" ] || { echo "the release's target is $TARGET, not the commit built ($SHA)" >&2; exit 1; }
+          case $TAG in v[0-9]*) ;; *) echo "not a version tag: $TAG" >&2; exit 1 ;; esac
+          AGENT=sagebrush-agent-${TAG#v}.tgz
+          case $AGENT in *[!0-9A-Za-z.-]*) echo "not a version tag: $TAG" >&2; exit 1 ;; esac
+          # (all four checked before any is uploaded)
+          for pair in "sagebrush-agent-bundle-linux-x64.tgz $WANT" "sagebrush-agent-pod-bundle-linux-x64.tgz $WANT_POD" "$AGENT $WANT_AGENT" "sagebrush-agent-backup $WANT_ENGINE"; do
             name=${pair% *} want=${pair#* }
             case $want in *[!0-9a-f]*|'') echo "no sha256 from build for $name" >&2; exit 1 ;; esac
             got=$(sha256sum "$RUNNER_TEMP/in/$name" | cut -d' ' -f1)
             [ "$got" = "$want" ] || { echo "artifact $name sha256 $got, build said $want" >&2; exit 1; }
           done
-          for name in sagebrush-agent-bundle-linux-x64.tgz sagebrush-agent-pod-bundle-linux-x64.tgz; do
+          for name in sagebrush-agent-bundle-linux-x64.tgz sagebrush-agent-pod-bundle-linux-x64.tgz "$AGENT" sagebrush-agent-backup; do
             f="$RUNNER_TEMP/in/$name"
             # (a rerun after a partial attach: an asset already there by this name is accepted only if its bytes are
             #  these, never replaced)
@@ -111,7 +190,8 @@ jobs:
               continue
             fi
             # (to the event's release by its id: a deleted one is a 404, an asset already there a 422, never replaced)
-            size=$(gh api --method POST -H "Content-Type: application/gzip" --input "$f" --jq .size \
+            ctype=application/gzip; [ "$name" != sagebrush-agent-backup ] || ctype=application/octet-stream
+            size=$(gh api --method POST -H "Content-Type: $ctype" --input "$f" --jq .size \
               "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name")
             [ "$size" = "$(stat -c %s "$f")" ] || { echo "uploaded $size bytes of $(stat -c %s "$f")" >&2; exit 1; }
             echo "attached $name sha256=$(sha256sum "$f" | cut -d' ' -f1) to $TAG (release $RELEASE_ID)"

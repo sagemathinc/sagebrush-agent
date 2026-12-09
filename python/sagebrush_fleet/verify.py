@@ -15,7 +15,10 @@ from .envelope import body_validator, open_envelope, opened, parse_envelope
 
 B32 = "abcdefghijklmnopqrstuvwxyz234567"
 TEN_MIN = 10 * 60_000
-AUTH_MS = 5 * 60_000
+# (a signed write's sign-in: at most 15 minutes old and at most the 5-minute clock skew ahead, as lib/fleet/core's
+#  AUTH_MAX_AGE_MS and AUTH_SKEW_MS)
+AUTH_MAX_AGE_MS = 15 * 60_000
+AUTH_SKEW_MS = 5 * 60_000
 
 
 def host_fingerprint(host: str, sign_raw: bytes, enc_raw: bytes) -> bytes:
@@ -65,7 +68,7 @@ def in_force(body, now):
 
 
 def fresh_auth(ctx, body):
-    if ctx.get("check_auth_time") and not (ctx["now"] - body["auth_time_ms"] <= AUTH_MS and body["auth_time_ms"] <= ctx["now"] + AUTH_MS):
+    if ctx.get("check_auth_time") and not (ctx["now"] - body["auth_time_ms"] <= AUTH_MAX_AGE_MS and body["auth_time_ms"] <= ctx["now"] + AUTH_SKEW_MS):
         refuse("stale_auth")
 
 

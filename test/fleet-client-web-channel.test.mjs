@@ -9,14 +9,14 @@ import { createServer } from "node:net";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
-import { keyFromSeed, newId } from "../lib/fleet/index.mjs";
+import { applyChainEntry, b64, keyFromSeed, newId, seal as sealSync } from "../lib/fleet/index.mjs";
 import { open } from "../lib/fleet/core/envelope.mjs";
 import { canonText } from "../lib/fleet/core/canonical.mjs";
-import { HOST_SCOPE_KEY } from "../lib/fleet/core/verify.mjs";
+import { HOST_SCOPE_KEY, openBrowserSession } from "../lib/fleet/core/verify.mjs";
 import { responder, x25519Generate } from "../lib/fleet/channel/noise.mjs";
 import { prologueBytes } from "../lib/fleet/channel/prologue.mjs";
 import { CAPS, streams } from "../lib/fleet/channel/streams.mjs";
-import { closeReason, HELD, openWebChannel, socketSink, streamSocket } from "../lib/fleet/client/web-channel.mjs";
+import { closeReason, HELD, openWebChannel, RECORD_MS, sessionRecord, socketSink, streamSocket } from "../lib/fleet/client/web-channel.mjs";
 
 
 const AUD = "https://dev.sagebrush.space";
@@ -550,4 +550,61 @@ test("browser-safe: no node: import, ws or zod reaches web-channel.mjs", () => {
   };
   walk(new URL("../lib/fleet/client/web-channel.mjs", import.meta.url));
   assert.ok(seen.size > 8, "the walk reached streams, link, frames and the core");
+});
+
+// ---- a bound key's record (device-binding-and-browser-channel-d1.md §2): the site page's own key, bound by a device,
+// signs the session as kind "bound", its window clamped inside the binding's; the host's openBrowserSession decides
+
+const seedKey = (n) => keyFromSeed(Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + n) & 255));
+/** A fleet whose device N bound C (channel-sign) for [at, notAfter): { fleet, chain, binding, C, N, nId }. */
+async function boundFleet(at, notAfter) {
+  const fleet = newId(), N = seedKey(1), rec = seedKey(2), C = seedKey(3), nId = newId(), binding = newId(), ctx = { aud: AUD, fleet };
+  const sN = { kind: "device", id: nId, alg: "ed25519", key: N.key };
+  let chain = (await applyChainEntry(null, sealSync("sb.device-chain.v1", sN, { fleet, aud: AUD, seq: 0, prev: "", op: "genesis", at_ms: 1, auth_time_ms: 1,
+    device: { id: nId, alg: "ed25519", key: b64(N.raw), name: "mac", tier: "native" }, recovery_key: { alg: "ed25519", key: b64(rec.raw) } }, N), ctx)).state;
+  chain = (await applyChainEntry(chain, sealSync("sb.device-chain.v1", sN, { fleet, aud: AUD, seq: 1, prev: chain.head, op: "bind", at_ms: at, auth_time_ms: at,
+    binding, device: nId, bound: [{ purpose: "channel-sign", alg: "ed25519", key: b64(C.raw) }], not_after_ms: notAfter, request: b64(new Uint8Array(32).fill(5)) }, N), ctx)).state;
+  return { fleet, chain, binding, C, N, nId };
+}
+const boundOpts = (f, more = {}) => ({ aud: AUD, fleet: f.fleet, host: newId(), host_gen: 3, scope: "host", suite: "aesgcm", device: { id: f.nId, key: f.C }, ...more });
+const hostOpens = (f, record, now) => openBrowserSession(record, "aesgcm", { aud: AUD, fleet: f.fleet, chain: f.chain, now });
+const T0 = 1_800_000_000_000;
+
+test("bound: a record signed by the bound key, made just after the binding, is admitted by the host (kind bound, window clamped)", async () => {
+  const f = await boundFleet(T0 - 1000, T0 + 7 * 86_400_000);
+  const { record } = await sessionRecord(boundOpts(f, { binding: { id: f.binding, at_ms: T0 - 1000, not_after_ms: T0 + 7 * 86_400_000 } }), new Uint8Array(32).fill(9), T0);
+  const r = await hostOpens(f, record, T0);
+  assert.deepEqual([r.signer.kind, r.signer.id, r.binding.id, r.scope], ["bound", f.binding, f.binding, "host"]);
+  assert.equal(r.body.not_before_ms, T0 - 1000, "not_before is the binding's start, not a minute before now");
+  assert.equal(r.body.not_after_ms, T0 + RECORD_MS);
+  // (the control: the device record's window, a minute back, is refused under this young binding, so the clamp is needed)
+  const raw = await sessionRecord(boundOpts(f), new Uint8Array(32).fill(9), T0);
+  const unclamped = sealSync("sb.browser-session.v1", { kind: "bound", id: f.binding, alg: "ed25519", key: f.C.key }, JSON.parse(new TextDecoder().decode(raw.record)).body, f.C);
+  await assert.rejects(hostOpens(f, unclamped, T0), (e) => e.code === "grant_expired");
+});
+
+test("bound: a binding ending within the hour caps the record at its end; past it the host refuses (no widening)", async () => {
+  const end = T0 + 600_000;
+  const f = await boundFleet(T0 - 86_400_000, end);
+  const { record } = await sessionRecord(boundOpts(f, { binding: { id: f.binding, at_ms: T0 - 86_400_000, not_after_ms: end } }), new Uint8Array(32).fill(9), T0);
+  const r = await hostOpens(f, record, T0);
+  assert.equal(r.body.not_after_ms, end);
+  assert.equal(r.body.not_before_ms, T0 - 60_000);
+  await assert.rejects(hostOpens(f, record, end), (e) => e.code === "grant_expired", "at the binding's end the same record is refused");
+  // (a record whose window reaches past the binding's, signed by hand: still refused, whatever the signer did)
+  const body = { ...r.body, not_after_ms: end + 1 };
+  await assert.rejects(hostOpens(f, sealSync("sb.browser-session.v1", { kind: "bound", id: f.binding, alg: "ed25519", key: f.C.key }, body, f.C), T0), (e) => e.code === "grant_expired");
+});
+
+test("bound: a binding not live now, or misshapen, is refused before anything is signed; a device record is unchanged", async () => {
+  const f = await boundFleet(T0 - 1000, T0 + 86_400_000);
+  const app = new Uint8Array(32).fill(9);
+  const no = (binding, why) => assert.rejects(sessionRecord(boundOpts(f, { binding }), app, T0), (e) => e.code === "bad_form", why);
+  await no({ id: f.binding, at_ms: T0 - 2000, not_after_ms: T0 }, "ended at now");
+  await no({ id: f.binding, at_ms: T0 + 1, not_after_ms: T0 + 86_400_000 }, "not started");
+  await no({ id: "nope", at_ms: T0 - 1000, not_after_ms: T0 + 1000 }, "not an id");
+  await no({ id: f.binding, at_ms: T0 - 1000 }, "no end");
+  await no(null, "null");
+  const d = JSON.parse(new TextDecoder().decode((await sessionRecord(boundOpts(f), app, T0)).record));
+  assert.deepEqual([d.signer.kind, d.signer.id, d.body.not_before_ms, d.body.not_after_ms], ["device", f.nId, T0 - 60_000, T0 + RECORD_MS]);
 });

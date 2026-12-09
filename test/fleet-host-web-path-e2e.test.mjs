@@ -13,7 +13,7 @@
 //   5. SIGTERM's drain: exit 0.
 // (Linux only, as the host is; the terminal needs bun, as CI installs it)
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,7 @@ import { test } from "./host-linux-only.mjs";
 import { b64, canonBytes, fleetFingerprint, hostFingerprint, keyFromSeed, newId, replayChain, seal, showFingerprint, unb64 } from "../lib/fleet/index.mjs";
 import { random } from "../lib/fleet/core/index.mjs";
 import { parseChainTarget } from "../lib/fleet/core/chain-service.mjs";
-import { grantReadBody } from "../lib/fleet/core/grant-service.mjs";
+import { grantReadBody, parseGrantTarget } from "../lib/fleet/core/grant-service.mjs";
 import { classify } from "../lib/fleet/host/identity.mjs";
 import { pairCommand } from "../lib/fleet/host/pair.mjs";
 import { hostRun } from "../lib/fleet/host/host-main.mjs";
@@ -70,7 +70,7 @@ function pairService(f) {
   return { s, page };
 }
 
-test("the web path: a host paired from the keys page has no grant and refuses the site's channel; with the keys page's host_engine grant, the DEV site origin opens a kernel and a terminal", { timeout: 180_000 }, async (t) => {
+test("the web path: a host paired from the keys page has no grant and refuses the site's channel; with the keys page's host_engine grant, the DEV site origin opens a kernel and a terminal", { timeout: 300_000 }, async (t) => {
   const s = tmpDir("sb-web-path-e2e-");
   const f = await freshFleet();
   const { s: service, page } = pairService(f);
@@ -84,17 +84,29 @@ test("the web path: a host paired from the keys page has no grant and refuses th
   const host = id.cert.body.host, hostKey = unb64(id.cert.body.enc_key, 32);
   // (the engine: the fd stand-in as the kernel, bun's helper for the terminal)
   writeFileSync(join(s, "host.json"), JSON.stringify({ kernel_cmd: [process.execPath, FAKE_FD], ...(BUN ? { terminal_bun: BUN } : {}) }), { mode: 0o600 });
-  // the service's host routes: the chain, and the grant, none at first
+  // the service's host routes: the chain, and the grant (none at first; then { gen, text }). The grant route takes only
+  //  its own target grammar (parseGrantTarget, as the Worker's handler: anything else is 400 bad_form)
   const svc = { grant: null };
+  const asJson = (status, v) => new Response(JSON.stringify(v), { status, headers: { "content-type": "application/json" } });
   const fetch = async (url) => {
     const u = new URL(url);
     if (u.pathname === "/api/fleet/v1/host/chain") return new Response(page(`${u.pathname}${u.search}`), { status: 200 });
     if (u.pathname === "/api/fleet/v1/host/grant") {
-      if (!svc.grant) return new Response(JSON.stringify({ error: "no_grant" }), { status: 404, headers: { "content-type": "application/json" } });
-      return new Response(grantReadBody({ gen: 1, bytes: svc.grant, result: null }), { status: 200 });
+      let want;
+      try { want = parseGrantTarget(`${u.pathname}${u.search}`); } catch { return asJson(400, { error: "bad_form" }); }
+      if (!svc.grant || (want !== null && want !== svc.grant.gen)) return asJson(404, { error: "no_grant" });
+      return new Response(grantReadBody({ gen: svc.grant.gen, bytes: svc.grant.text, result: null }), { status: 200 });
     }
     return new Response("{}", { status: 404 });
   };
+  // (a grant as the keys page signs it, grantHostEngine's body; engine on or off)
+  const grantOf = async (gen, engine) => {
+    const now = Date.now(), chain = await replayChain(f.entries, { aud: AUD, fleet: f.fleet });
+    return { gen, text: dec(seal("sb.host-grant.v1", f.sN, { fleet: f.fleet, aud: AUD, chain_seq: chain.seq, host, gen, cert: id.cert.hash, at_ms: now, not_before_ms: now - 60_000,
+      not_after_ms: now + 30 * 86_400_000, auth_time_ms: now, agents: [], tags: [], subscriptions: [], offline: { revocation_check_s: 900, horizon_s: 3600 }, host_engine: engine }, f.N)) };
+  };
+  // (the generation the host has applied, from its own accepted hint: only its poll writes it)
+  const applied = () => { try { return JSON.parse(readFileSync(join(s, "grants", "accepted"), "utf8")).gen; } catch { return null; } };
   const port = await freePort();
   let term;
   const terminated = new Promise((r) => { term = r; });
@@ -109,22 +121,33 @@ test("the web path: a host paired from the keys page has no grant and refuses th
     //  the host's answer and never a socket that wasn't there yet)
     await until(() => accepts(port), 20_000, "the listener's port");
     // 2. the site page's channel, as the site opens it: from the DEV site origin, signed by the bound key
-    const open = (origin = SITE) => openWebChannel({
+    const open = (hostGen, origin = SITE) => openWebChannel({
       url: `ws://127.0.0.1:${port}/fleet/v1/channel`, connect: (u) => new WebSocket(u, { headers: { origin }, perMessageDeflate: false }),
-      aud: AUD, fleet: f.fleet, host, hostKey, host_gen: svc.grant ? 1 : 0, chain_seq: 1, device: { id: f.nId, key: f.S }, binding: { ...f.binding }, scope: "host", handshakeMs: 5000,
+      aud: AUD, fleet: f.fleet, host, hostKey, host_gen: hostGen, chain_seq: 1, device: { id: f.nId, key: f.S }, binding: { ...f.binding }, scope: "host", handshakeMs: 5000,
     });
-    const noGrant = await open().then(() => null, (e) => e);
-    assert.equal(noGrant?.code, "refused", `with no grant the host-scope open is refused (${noGrant?.code} ${noGrant?.message})`);
-    const stranger = await open("https://evil.test").then(() => null, (e) => e);
-    assert.ok(stranger && stranger.code !== undefined, "a stranger's Origin: refused");
-    assert.equal(stranger.code, "unreachable", "...before the upgrade (a bare 404)");
-    // 3. the keys page's grant (grantHostEngine's body), taken by the host's own poll
-    const now = Date.now(), chain = await replayChain(f.entries, { aud: AUD, fleet: f.fleet });
-    svc.grant = dec(seal("sb.host-grant.v1", f.sN, { fleet: f.fleet, aud: AUD, chain_seq: chain.seq, host, gen: 1, cert: id.cert.hash, at_ms: now, not_before_ms: now - 60_000,
-      not_after_ms: now + 30 * 86_400_000, auth_time_ms: now, agents: [], tags: [], subscriptions: [], offline: { revocation_check_s: 900, horizon_s: 3600 }, host_engine: true }, f.N));
-    // 4. the same open, once the host holds the grant
-    let ch = null;
-    await until(async () => { ch = await open().catch(() => null); return ch !== null; }, 120_000, "the host takes the grant and admits the site's channel");
+    // (the host's own reason for the latest refused browser open, from its log)
+    const refusedWhy = async () => { await until(() => lines.some((l) => l.listener?.refused === "browser"), 5000, "the host's refusal line"); const r = lines.filter((l) => l.listener?.refused === "browser").pop(); lines.length = 0; return r.listener.why; };
+    lines.length = 0;
+    // no grant at all: the site sends host_gen 0 (host-session.ts: no ack, no stored gen), which the protocol refuses
+    const noGrant = await open(0).then(() => null, (e) => e);
+    assert.equal(noGrant?.code, "refused", `no grant: refused (${noGrant?.code} ${noGrant?.message})`);
+    assert.equal(await refusedWhy(), "bad_form", "...by the host: host_gen 0 is no generation");
+    // a stranger's Origin: refused before the upgrade, with a bare 404
+    const stranger = await open(1, "https://evil.test").then(() => null, (e) => e);
+    assert.equal(stranger?.code, "unreachable", "a stranger's Origin: refused before the upgrade");
+    const raw = await new Promise((resolve) => { const w = new WebSocket(`ws://127.0.0.1:${port}/fleet/v1/channel?x=1`, { headers: { origin: "https://evil.test" } }); w.once("unexpected-response", (_q, res) => resolve(res.statusCode)); w.once("open", () => { w.close(); resolve(101); }); w.once("error", () => resolve(0)); });
+    assert.equal(raw, 404, "...the upgrade answered with HTTP 404");
+    // 3. a real grant with the engine OFF, applied by the host's own poll (its accepted hint), then the open: not_granted
+    svc.grant = await grantOf(1, false);
+    await until(() => applied() === 1, 120_000, "the host's poll applies gen 1");
+    lines.length = 0;
+    const off = await open(1).then(() => null, (e) => e);
+    assert.equal(off?.code, "refused", `engine off: refused (${off?.code} ${off?.message})`);
+    assert.equal(await refusedWhy(), "not_granted", "...by the host's permission check: host scope isn't granted");
+    // 4. the keys page's grant (engine on), applied by the host's own poll BEFORE any open: then exactly one open succeeds
+    svc.grant = await grantOf(2, true);
+    await until(() => applied() === 2, 120_000, "the host's poll applies gen 2 (no open meanwhile)");
+    const ch = await open(2);
     t.after(() => { try { ch.close(); } catch { /* (closed) */ } });
     // the kernel, opened as the site opens it (fleet-channel.ts openHostKernel: { lang }): one message and its answer
     const k = streamSocket(await ch.session.open("kernel", { lang: "python" }).catch((e) => { throw new Error(`${e.message}; host said: ${JSON.stringify(lines.filter((l) => l.stream || l.kernel || l.listener).slice(-6))}`); }));
@@ -137,12 +160,14 @@ test("the web path: a host paired from the keys page has no grant and refuses th
     // the terminal: a command and its output (bun's helper, a real shell)
     if (BUN) {
       const st = await ch.session.open("terminal", {});
+      // (only data frames, tag 0, are the shell's output: a control frame's payload never counts)
       let out = "";
-      (async () => { for await (const m of st) out += dec(m instanceof Uint8Array ? m.subarray(1) : enc(String(m))); })().catch(() => {});
+      (async () => { for await (const m of st) if (m instanceof Uint8Array && m[0] === 0) out += dec(m.subarray(1)); })().catch(() => {});
       await st.send(new Uint8Array([0, ...enc("echo WEB$((40+2))PATH; exit 0\n")]));
       await until(() => out.includes("WEB42PATH"), 20_000, "the terminal's output");
     } else t.diagnostic("no bun on PATH: the terminal leg skipped (CI installs bun)");
   } finally { term(); }
   const { code } = await run;
   assert.equal(code, 0, JSON.stringify(lines.slice(-5)));
+  assert.equal(await accepts(port), false, "the drain closed the listener: a fresh connection is refused");
 });

@@ -6,7 +6,7 @@ import { test } from "./host-linux-only.mjs";
 import { after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -275,6 +275,25 @@ test("the command starts with every signal at its default and none blocked (sec2
   assert.match(s.out, /SigBlk:\s+0000000000000000/, s.out);
   assert.match(s.out, /LOOP1DONE/, "the writer into head was ended by SIGPIPE");
   assert.match(s.out, /YES=141/, "yes ends by SIGPIPE (128 + 13), as on main");
+});
+
+test("a project's bunfig.toml preload in the terminal's directory runs once, as on main (Codex #507 final round)", { skip: !BUN && "no bun" }, async () => {
+  const workdir = tmpDir("sb-term-bunfig-");
+  writeFileSync(join(workdir, "bunfig.toml"), 'preload = ["./preload.mjs"]\n');
+  writeFileSync(join(workdir, "preload.mjs"), 'import { writeFileSync } from "node:fs"; writeFileSync("one-instance.lock", "", { flag: "wx" });\n');
+  const { p } = setup({ cmd: ["printf", "ran"], workdir });
+  const s = fakeStream();
+  await within(p.run(s), "the run");
+  assert.match(s.out, /ran/);
+  assert.deepEqual(s.closes, [["done", "exited 0"]]);
+});
+
+test("the command runs in the terminal's directory (the exec step changes to it just before execve)", { skip: !BUN && "no bun" }, async () => {
+  const workdir = tmpDir("sb-term-cwd-");
+  const { p } = setup({ cmd: ["/bin/pwd", "-P"], workdir });
+  const s = fakeStream();
+  await within(p.run(s), "the run");
+  assert.ok(s.out.includes(realpathSync(workdir)), s.out);
 });
 
 test("no bun: refused in words", async () => {

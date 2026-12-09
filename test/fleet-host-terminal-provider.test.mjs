@@ -6,11 +6,13 @@ import { test } from "./host-linux-only.mjs";
 import { after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpDir } from "./tmp-dirs.mjs";
 import { terminalProvider, parseControl, loginShell, killSessionDefault, trustedSid, OUT_MAX, PER_SESSION } from "../lib/fleet/host/terminal-provider.mjs";
 import { outputSender, HOLD_MAX } from "../lib/fleet/host/terminal-helper.mjs";
+import { createTerminalFlowControl, FLOW_DEFAULTS } from "../lib/fleet/host/terminal-flow.mjs";
 import { findOnPath } from "../lib/fleet/host/kernel-provider.mjs";
 
 const BUN = findOnPath("bun");
@@ -130,22 +132,76 @@ test("the page's close: the shell and a job that ignores HUP are gone (the tree 
   for (const pid of pids) await until(() => !alive(pid), "the leader ends");
 });
 
-test("output goes at the stream's credit: with none, the backlog is bounded (dropped, said once); the command still finishes", { skip: !BUN && "no bun" }, async () => {
+/** Whether a process whose command line is exactly `argv` is running (from /proc). */
+const running = (argv) => {
+  const want = argv.join("\0") + "\0";
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    try { if (readFileSync(`/proc/${entry}/cmdline`, "utf8") === want) return true; } catch { /* (gone) */ }
+  }
+  return false;
+};
+
+test("every byte arrives, at the page's pace: ~19 MB through a few messages of credit at a time; with no credit the command waits (blocked, not dropped)", { skip: !BUN && "no bun" }, async () => {
   const { p } = setup();
   const s = fakeStream();
-  s.credit = 1;
-  s.push(data("head -c 3000000 /dev/zero | tr '\\0' x; echo; echo END; exit 0\n"));
+  s.credit = 0;
+  const lines = 2_500_000;
+  // (the markers, B1GIN and E1ND, are computed by the shell, so the echo of the typed line never matches them)
+  s.push(data(`echo B$((1))GIN; seq 1 ${lines}; echo E$((1))ND; exit 0\n`));
   const run = p.run(s);
-  await new Promise((r) => setTimeout(r, 1500));
-  const n = s.out.length;
-  assert.ok(n < 200000, `held at the credit: ${n}`);
-  s.give(Infinity);
-  await within(run, "the run");
-  assert.match(s.out, /END/);
-  // (either way is bounded: the helper's fd 3 writes block it, so the PTY fills and the command waits, or, past
-  //  HOLD_MAX of backlog, output is dropped and said once)
-  assert.ok(/x{1000}/.test(s.out));
+  // the page takes nothing for 2 s: the producer must be blocked on its writes (still running), with nothing lost
+  await new Promise((resolve) => setTimeout(resolve, 2000));
+  assert.equal(s.out, "", "nothing taken without credit");
+  assert.ok(running(["seq", "1", String(lines)]), "the command is waiting on the terminal, not finished (its output wasn't dropped)");
+  // then a slow page: at most 8 messages every 2 ms
+  const feeder = setInterval(() => s.give(8), 2);
+  try { await within(run, "the run", 120_000); } finally { clearInterval(feeder); }
+  const text = s.out.replace(/\r\n/g, "\n");
+  const begin = text.indexOf("B1GIN\n"), end = text.indexOf("\nE1ND\n");
+  assert.ok(begin >= 0 && end > begin, `both markers arrived: ${JSON.stringify(text.slice(0, 200))} ... ${JSON.stringify(text.slice(-200))} (${text.length})`);
+  const body = text.slice(begin + "B1GIN\n".length, end);
+  const expected = Array.from({ length: lines }, (_, index) => index + 1).join("\n");
+  assert.equal(body.length, expected.length, "every byte arrived");
+  const digest = (t) => createHash("sha256").update(t).digest("hex");
+  assert.equal(digest(body), digest(expected), "every byte arrived, in order");
   assert.equal(s.maxInFlight, 1, "each send awaited before the next (credit)");
+  assert.deepEqual(s.closes, [["done", "exited 0"]]);
+});
+
+test("sustained-rate flow control (cocalc-ai's): a flood pauses the terminal for pauseMs, then resumes; ordinary output never pauses", () => {
+  let clock = 0, pausedAt = null;
+  const timers = [], calls = [];
+  const flow = createTerminalFlowControl({ ...FLOW_DEFAULTS, pause: () => { calls.push("pause"); pausedAt = clock; }, resume: () => calls.push("resume"),
+    now: () => clock, setTimer: (callback, delayMs) => { timers.push({ callback, at: clock + delayMs }); return timers.length; }, clearTimer: () => {} });
+  // ordinary output: 1 KB every 10 ms (100 KB/s, and under minBytes per window)
+  for (let step = 0; step < 20; step++) { clock += 10; flow.onData({ length: 1024 }); }
+  assert.deepEqual(calls, []);
+  // a flood: 64 KB every 10 ms (6.4 MB/s)
+  for (let step = 0; step < 6; step++) { clock += 10; flow.onData({ length: 65_536 }); }
+  assert.deepEqual(calls, ["pause"], "paused once");
+  assert.equal(flow.paused(), true);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].at - pausedAt, FLOW_DEFAULTS.pauseMs, "for pauseMs");
+  clock = timers[0].at;
+  timers.shift().callback();
+  assert.deepEqual(calls, ["pause", "resume"]);
+  assert.equal(flow.paused(), false);
+});
+
+test("the command's controlling terminal is the PTY's slave, and neither the master nor the helper's sockets leak into it", { skip: !BUN && "no bun" }, async () => {
+  const { p } = setup();
+  const s = fakeStream();
+  // (from inside the shell: its controlling tty (ps), its stdin's terminal (tty), and what its own fds point at)
+  s.push(data("echo CT=$(ps -o tty= -p $$ | tr -d ' ') TT=$(tty) ISATTY=$([ -t 0 ] && echo yes); echo LEAKS=$(for fd in /proc/$$/fd/*; do readlink $fd; done | grep -c -E 'ptmx|socket:'); exit 0\n"));
+  await within(p.run(s), "the run");
+  const text = s.out.replace(/\r/g, "");
+  const found = text.match(/CT=(\S+) TT=(\S+) ISATTY=(\S*)\n/);
+  assert.ok(found, text.slice(-300));
+  assert.match(found[1], /^pts\/\d+$/, "a controlling terminal");
+  assert.equal(`/dev/${found[1]}`, found[2], "and it is the terminal on its stdin: the PTY's slave");
+  assert.equal(found[3], "yes");
+  assert.match(text, /LEAKS=0\n/, "no /dev/ptmx (the master) and no socket (fds 3 and 5) among the shell's fds");
   assert.deepEqual(s.closes, [["done", "exited 0"]]);
 });
 
@@ -182,24 +238,20 @@ test("at most 4 terminals per host session: a fifth is refused 'limit', another 
   await within(Promise.all(runs), "every terminal's end");
 });
 
-test("the helper's output past HOLD_MAX unsent is dropped, not held, and said once when the page catches up", () => {
-  const writes = [];
-  const chan = { writableLength: 0, destroyed: false, write: (b) => writes.push(Buffer.from(b)) };
-  const send = outputSender(chan);
+test("the helper's output sender never drops: past HOLD_MAX unsent it pauses the terminal, and resumes once fd 3 drains", () => {
+  const written = [], calls = [], listeners = {};
+  const chan = { writableLength: 0, destroyed: false, write: (bytes) => written.push(Buffer.from(bytes)), once: (event, listener) => { listeners[event] = listener; } };
+  const send = outputSender(chan, { pause: () => calls.push("pause"), resume: () => calls.push("resume") });
   send(Buffer.from("a"));
   chan.writableLength = HOLD_MAX + 1; // (the page stopped taking: fd 3 backed up)
-  send(Buffer.from("b")); send(Buffer.from("c"));
-  chan.writableLength = 0; // (caught up)
-  send(Buffer.from("d")); send(Buffer.from("e"));
-  const bodies = writes.map((w) => w.subarray(5).toString());
-  assert.deepEqual(bodies, ["a", "\r\n[output dropped: the page fell behind]\r\n", "d", "e"]);
-  // (a drop at the very end, with no output after it: said by last(), before the exit frame)
-  const w2 = [];
-  const chan2 = { writableLength: HOLD_MAX + 1, destroyed: false, write: (b) => w2.push(Buffer.from(b)) };
-  const send2 = outputSender(chan2);
-  send2(Buffer.from("x"));
-  send2.last(); send2.last();
-  assert.deepEqual(w2.map((w) => w.subarray(5).toString()), ["\r\n[output dropped: the page fell behind]\r\n"]);
+  send(Buffer.from("b"));
+  send(Buffer.from("c"));
+  assert.deepEqual(calls, ["pause"], "paused once, however much more arrives meanwhile");
+  chan.writableLength = 0;
+  listeners.drain();
+  assert.deepEqual(calls, ["pause", "resume"]);
+  send(Buffer.from("d"));
+  assert.deepEqual(written.map((frameBytes) => frameBytes.subarray(5).toString()), ["a", "b", "c", "d"], "every buffer, in order: nothing dropped");
 });
 
 test("input after the helper is gone (a slow page, the shell printed and exited): the exit still arrives, then done, and run ends", { skip: !BUN && "no bun" }, async () => {

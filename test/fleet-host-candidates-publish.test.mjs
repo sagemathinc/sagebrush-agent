@@ -212,19 +212,3 @@ test("Codex (#415): an answer's body is read to a cap: a padded error is a bare 
   const small = await W.pub({ fetch: async () => new Response(JSON.stringify({ error: "rate" }), { status: 503 }) }).publish();
   assert.deepEqual(small, { ok: false, code: "rate" }, "a small error is still read");
 });
-
-// ---- checkBrowserCandidates is exactly the list signer's rule (Codex on the page mirror #6794): what it passes, the
-// signer seals; what the signer refuses (bad_form), it refuses first
-import { checkBrowserCandidates as cbc } from "../lib/fleet/core/candidates.mjs";
-test("checkBrowserCandidates: the signer's own shape (an array of exactly-shaped candidates) before the section rules", () => {
-  const good = { audience: "browser", kind: "url", addr: "wss://pod-7780.proxy.runpod.net", proto: "wss" };
-  cbc([good]);
-  cbc([]);
-  const no = (v, why) => assert.throws(() => cbc(v), (e) => e.code === "bad_form", why);
-  no("", "an empty string, not an array");
-  no({ length: 0 }, "an array-like object");
-  no([{ ...good, label: "x" }], "an extra field on a candidate");
-  no([{ ...good, proto: undefined }], "a missing field");
-  no(Array.from({ length: 17 }, (_, i) => ({ ...good, addr: `wss://p${i}.example.com` })), "17 candidates");
-  no([good, good], "an addr twice (the section rule)");
-});

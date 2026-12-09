@@ -611,6 +611,10 @@ test("bound: a binding not live now, or misshapen, is refused before anything is
   await no(Object.assign(Object.create({ extra: 1 }), ok3), "inherited fields");
   await no(Object.assign(Object.create(ok3), {}), "the fields only inherited");
   await no({ ...ok3, at_ms: -1 }, "a negative at_ms");
+  await no(Object.defineProperty({ ...ok3 }, "hidden", { value: 1, enumerable: false }), "a non-enumerable extra field");
+  await no({ ...ok3, [Symbol("x")]: 1 }, "a symbol extra field");
+  await no(Object.defineProperty({ id: ok3.id, at_ms: ok3.at_ms }, "not_after_ms", { get: () => ok3.not_after_ms, enumerable: true }), "a getter for a field");
+  await no(Object.defineProperty({ id: ok3.id, at_ms: ok3.at_ms }, "not_after_ms", { value: ok3.not_after_ms, enumerable: false }), "a field present but non-enumerable");
   await no({ ...ok3, at_ms: 1.5 }, "a fractional at_ms");
   const d = JSON.parse(new TextDecoder().decode((await sessionRecord(boundOpts(f), app, T0)).record));
   assert.deepEqual([d.signer.kind, d.signer.id, d.body.not_before_ms, d.body.not_after_ms], ["device", f.nId, T0 - 60_000, T0 + RECORD_MS]);

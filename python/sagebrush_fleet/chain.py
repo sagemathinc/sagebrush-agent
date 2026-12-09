@@ -9,7 +9,10 @@ from .core import b64, check_public_key, concat, is_id, key_id, refuse, sha256, 
 from .envelope import body_validator, open_envelope
 
 RANK = {"browser": 1, "native": 2}
-AUTH_MS = 5 * 60_000
+# (a signed write's sign-in: at most 15 minutes old and at most the 5-minute clock skew ahead, as lib/fleet/core's
+#  AUTH_MAX_AGE_MS and AUTH_SKEW_MS)
+AUTH_MAX_AGE_MS = 15 * 60_000
+AUTH_SKEW_MS = 5 * 60_000
 DAY = 24 * 3600_000
 # (each purpose's one alg, device-binding-and-browser-channel-d1.md §2: an e2e-kem key is X25519, so it never signs)
 PURPOSE_ALG = {"channel-sign": "ed25519", "e2e-sign": "ed25519", "e2e-kem": "x25519"}
@@ -136,7 +139,7 @@ def apply(state: ChainState | None, data: bytes, ctx):
     body_validator("device-chain")(body)
     if ctx.get("check_auth_time"):
         now = ctx["now"]
-        if not (now - body["auth_time_ms"] <= AUTH_MS and body["auth_time_ms"] <= now + AUTH_MS):
+        if not (now - body["auth_time_ms"] <= AUTH_MAX_AGE_MS and body["auth_time_ms"] <= now + AUTH_SKEW_MS):
             refuse("stale_auth")
 
     seq = state.seq + 1 if state is not None else 0

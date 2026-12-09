@@ -21,6 +21,12 @@ const job = (name) => {
   return `\n${lines.slice(i + 1, j < 0 ? undefined : j).join("\n")}`;
 };
 
+test("each job refuses a tag that isn't a version, before anything (the case exits)", () => {
+  // (the whole line: attach's package-name case ends the same way, so the suffix alone would match it)
+  const refuse = 'case $TAG in v[0-9]*) ;; *) echo "not a version tag: $TAG" >&2; exit 1 ;; esac';
+  for (const j of ["build", "engine", "attach"]) assert.ok(code(job(j)).indexOf(refuse) >= 0, j);
+});
+
 test("triggered by a published release only, with no permissions at the top", () => {
   const on = text.slice(text.indexOf("\non:"), text.indexOf("\npermissions:"));
   assert.match(on, /^\non:\n  release:\n    types: \[published\]\n$/);
@@ -55,6 +61,11 @@ test("attach: write only, no checkout, runs nothing from the repository, checks 
   assert.match(a, /\n          WANT: \$\{\{ needs\.build\.outputs\.sha256 \}\}\n          WANT_POD: \$\{\{ needs\.build\.outputs\.pod_sha256 \}\}\n          WANT_AGENT: \$\{\{ needs\.build\.outputs\.agent_sha256 \}\}\n          WANT_ENGINE: \$\{\{ needs\.engine\.outputs\.sha256 \}\}\n/);
   assert.ok(a.includes('for pair in "sagebrush-agent-bundle-linux-x64.tgz $WANT" "sagebrush-agent-pod-bundle-linux-x64.tgz $WANT_POD" "$AGENT $WANT_AGENT" "sagebrush-agent-backup $WANT_ENGINE"; do'));
   const check = a.indexOf('[ "$got" = "$want" ]');
+  const ca = code(a);
+  assert.ok(ca.includes(`case $RELEASE_ID in *[!0-9]*|'') echo "no release id" >&2; exit 1 ;; esac`), "a release id is digits");
+  assert.ok(ca.includes(`case $want in *[!0-9a-f]*|'') echo "no sha256 from build for $name" >&2; exit 1 ;; esac`), "an empty or non-hex output is refused");
+  assert.ok(ca.includes(`case $AGENT in *[!0-9A-Za-z.-]*) echo "not a version tag: $TAG" >&2; exit 1 ;; esac`), "the package name's characters");
+  assert.ok(ca.indexOf("case $want in") < check && check >= 0, "the output's shape before the compare");
   // (review 2 at b056ba2, 3: to the event's release by its id, never by tag)
   const upload = a.indexOf('"https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name"');
   assert.ok(check >= 0 && upload > check, "the sha256 checks come before any upload");
@@ -68,6 +79,9 @@ test("attach: write only, no checkout, runs nothing from the repository, checks 
   // (security review N1 on the pod flavor: a rerun accepts an asset already there only with these bytes, then goes on)
   const have = a.indexOf('have=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets"');
   const same = a.indexOf('|| { echo "$name is already on release $RELEASE_ID with other bytes" >&2; exit 1; }');
+  // (the comparison itself, right before its refusal: the bytes already there against these)
+  const cmpHave = a.indexOf(`[ "$(sha256sum "$RUNNER_TEMP/have.tgz" | cut -d' ' -f1)" = "$(sha256sum "$f" | cut -d' ' -f1)" ] \\\n                || { echo "$name is already on release`);
+  assert.ok(cmpHave > have && cmpHave < same, "the existing asset's bytes are compared, then refused on a difference");
   assert.ok(have >= 0 && same > have && upload > same, "an existing asset is compared before the upload is tried");
   assert.match(a, /\n          RELEASE_ID: \$\{\{ github\.event\.release\.id \}\}\n/);
   assert.doesNotMatch(code(a), /gh release upload/);
@@ -147,4 +161,64 @@ test("engine: read-only, the event's commit on main, built twice and compared, e
   }
   assert.match(e, /\n      sha256: \$\{\{ steps\.engine\.outputs\.sha256 \}\}\n/);
   for (const run of e.split(/\n      - /).filter((s) => /run: \|/.test(s))) assert.doesNotMatch(run.slice(run.indexOf("run: |")), /\$\{\{/);
+});
+
+test("agent-pack.sh: VERSION is SemVer as written, refused before anything is packed", { skip: process.platform === "win32" }, () => {
+  const script = new URL("../scripts/agent-pack.sh", import.meta.url).pathname;
+  const cwd = tmpDir("sb-pack-version-");
+  const run = (v) => spawnSync("sh", [script, cwd], { cwd, encoding: "utf8", env: { ...process.env, VERSION: v } });
+  for (const v of ["", "00.8.19", "0.8.19-dev.0123456", "0.8.19+build.5", "0.8", "v0.8.19", "0.8.19-", "0.8.19-dev..1", "0.8.19\n1.0.0", "0.8.19 x", "0.8.19/1"]) {
+    const r = run(v);
+    assert.equal(r.status, 1, JSON.stringify(v));
+    assert.match(r.stderr, /^agent-pack: VERSION is not a version: /, JSON.stringify(v));
+  }
+  for (const v of ["0.8.19", "0.8.19-dev.b12156e", "1.0.0-rc.1", "10.20.30-x-y.0"]) assert.doesNotMatch(run(v).stderr, /not a version/, v);
+});
+
+/** A temp git repository with a package.json, and a stub npm first on PATH whose pack obeys `mode` (a file beside it:
+ *  the script runs npm under env -i). Returns { repo, out, log, run(mode, version) }. */
+function packRig() {
+  const root = tmpDir("sb-pack-rig-"), repo = `${root}/repo`, bin = `${root}/bin`, out = `${root}/out`, log = `${root}/npm.log`;
+  for (const d of [repo, bin, out]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(`${repo}/package.json`, JSON.stringify({ name: "sagebrush-agent", version: "0.0.1" }));
+  fs.writeFileSync(`${repo}/a.txt`, "a\n");
+  const git = (...a) => assert.equal(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { cwd: repo }).status, 0, a.join(" "));
+  git("init", "-q"); git("add", "."); git("commit", "-qm", "x");
+  fs.writeFileSync(`${bin}/npm`, `#!/bin/sh
+here=$(dirname "$0")
+{ echo "ARGS $*"; echo "GLOBAL $npm_config_globalconfig $(wc -c < "$npm_config_globalconfig")"; echo "USER $npm_config_userconfig $(wc -c < "$npm_config_userconfig")"; } >> "${log}"
+for a in "$@"; do [ "$a" = pack ] && pack=1; [ "$a" = version ] && exit 0; done
+[ -n "\${pack:-}" ] || exit 0
+while [ $# -gt 0 ]; do [ "$1" = --pack-destination ] && dest=$2; shift; done
+mode=$(cat "$here/mode")
+[ "$mode" = none ] && exit 0
+v=$(cat "$here/want"); [ "$mode" = other ] && v=9.9.9
+mkdir -p "$here/p/package" && printf '{"name":"sagebrush-agent","version":"%s"}' "$v" > "$here/p/package/package.json"
+tar -czf "$dest/sagebrush-agent-$(cat "$here/want").tgz" -C "$here/p" package
+`, { mode: 0o755 });
+  const run = (mode, version) => {
+    fs.writeFileSync(`${bin}/mode`, mode); fs.writeFileSync(`${bin}/want`, version);
+    return spawnSync("sh", [new URL("../scripts/agent-pack.sh", import.meta.url).pathname, out], { cwd: repo, encoding: "utf8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, VERSION: version } });
+  };
+  return { repo, out, log, run };
+}
+
+test("agent-pack.sh: packs with no scripts and empty npm configs, reads the version back, refuses a dirty checkout or a missing pack", { skip: process.platform === "win32" }, () => {
+  const r = packRig();
+  const good = r.run("good", "1.2.3-dev.abc");
+  assert.equal(good.status, 0, good.stderr);
+  assert.equal(good.stdout.trim(), "sagebrush-agent-1.2.3-dev.abc.tgz");
+  assert.ok(fs.existsSync(`${r.out}/sagebrush-agent-1.2.3-dev.abc.tgz`));
+  const log = fs.readFileSync(r.log, "utf8").trim().split("\n");
+  const args = log.filter((l) => l.startsWith("ARGS "));
+  assert.ok(args.length >= 2 && args.every((l) => / --ignore-scripts( |$)/.test(l) && l.includes("--registry=https://registry.npmjs.org/")), log.join("\n"));
+  for (const l of log.filter((x) => /^(GLOBAL|USER) /.test(x))) assert.match(l, /^(GLOBAL|USER) \/\S+ 0$/, "each npm config is a named, empty file");
+  const other = r.run("other", "1.2.4");
+  assert.equal(other.status, 1); assert.match(other.stderr, /agent-pack: the packed version is 9\.9\.9, not 1\.2\.4/);
+  const none = r.run("none", "1.2.5");
+  assert.equal(none.status, 1); assert.match(none.stderr, /agent-pack: npm pack made no sagebrush-agent-1\.2\.5\.tgz/);
+  fs.appendFileSync(`${r.repo}/a.txt`, "changed\n");
+  const dirty = r.run("good", "1.2.6");
+  assert.equal(dirty.status, 1); assert.match(dirty.stderr, /agent-pack: the checkout has changes/);
+  assert.ok(!fs.existsSync(`${r.out}/sagebrush-agent-1.2.6.tgz`));
 });

@@ -267,6 +267,16 @@ test("a PTY whose slave can't be opened leaves no master behind (Codex #507)", {
   assert.equal(result.after, result.before, "no /dev/ptmx left open");
 });
 
+test("the command starts with every signal at its default and none blocked (sec2 #507): a writer into head ends", { skip: !BUN && "no bun" }, async () => {
+  const { p } = setup({ cmd: ["/bin/bash", "-c", "grep -E '^Sig(Ign|Blk):' /proc/self/status; (while :; do echo x; done) 2>/dev/null | head -1; echo LOOP$((1))DONE; yes | head -1 >/dev/null; echo YES=${PIPESTATUS[0]}"] });
+  const s = fakeStream();
+  await within(p.run(s), "the run", 20_000);
+  assert.match(s.out, /SigIgn:\s+0000000000000000/, s.out);
+  assert.match(s.out, /SigBlk:\s+0000000000000000/, s.out);
+  assert.match(s.out, /LOOP1DONE/, "the writer into head was ended by SIGPIPE");
+  assert.match(s.out, /YES=141/, "yes ends by SIGPIPE (128 + 13), as on main");
+});
+
 test("no bun: refused in words", async () => {
   const { p } = setup({ bun: "relative/bun" });
   const s = fakeStream();

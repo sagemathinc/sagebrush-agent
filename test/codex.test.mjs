@@ -601,3 +601,35 @@ test("the person's Stop with a steer not yet taken: the steer runs next, first (
     await a.until(() => a.calls("turn/start").some((m) => m.params.input[0].text === "after the stop"), "the steer's own turn");
   } finally { a.kill(); }
 });
+
+test("a steer Codex answers with a turn-id mismatch is never retried on another turn: one turn/steer, queued (ended), and it runs next", async () => {
+  const a = agent({ FAKE_CODEX_STEER_MISMATCH: "1" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "wait");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "s1", "for the running turn");
+    await a.until(() => receiptsOf(a, "s1").includes("queued:ended"), "the refused steer queued");
+    assert.equal(a.calls("turn/steer").length, 1, "never retried with another turn's id");
+    a.send({ jsonrpc: "2.0", method: "chat.interrupt", params: { conversation: "c1" } });
+    await a.until(() => a.calls("turn/start").length === 2, "the steer's own turn");
+    assert.equal(a.calls("turn/start")[1].params.input[0].text, "for the running turn");
+    assert.equal(a.calls("turn/steer").length, 1);
+  } finally { a.kill(); }
+});
+
+test("a steer after Stop, while the stopped turn is still ending, is never sent to Codex: queued (ended), and it runs next", async () => {
+  const a = agent();
+  try {
+    a.grant({ native: true });
+    a.say("c1", "deaf"); // (a turn Codex never ends, even when interrupted: the stopped turn lasts until the grace)
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    a.send({ jsonrpc: "2.0", method: "chat.interrupt", params: { conversation: "c1" } });
+    await a.until(() => a.calls("turn/interrupt").length === 1, "the interrupt sent");
+    steer(a, "c1", "s1", "after stop");
+    await a.until(() => receiptsOf(a, "s1").length, "the steer's receipt");
+    assert.deepEqual(receiptsOf(a, "s1"), ["queued:ended"]);
+    await a.until(() => a.calls("turn/start").some((m) => m.params.input[0].text === "after stop"), "the steer's own turn", 30000);
+    assert.equal(a.calls("turn/steer").length, 0, "nothing was steered into the stopped turn");
+  } finally { a.kill(); }
+});

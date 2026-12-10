@@ -11,7 +11,7 @@ import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { permissionDigest } from "../lib/canon.mjs";
-import { CODEX_TEXT, CODEX_VERSION, codexVersion } from "../lib/codex.mjs";
+import { CODEX_TEXT, CODEX_VERSION, codexVersion, steerRefusal } from "../lib/codex.mjs";
 import { PIN } from "../lib/codex-fetch.mjs";
 import { HINTS } from "../lib/codex-turns.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
@@ -718,6 +718,47 @@ test("refused steers run next in the order they were sent, before a message queu
     await a.until(() => started(a).length === 4, "A, B and Q run");
     assert.deepEqual(started(a).slice(1), ["A", "B", "Q"]);
   } finally { a.kill(); }
+});
+
+test("a message sent after the turn finished, while an earlier steer's answer is pending, is never sent to the finished turn: it queues, and runs after the refused steer (A, B)", async () => {
+  const a = agent({ FAKE_CODEX_STEER_DELAY_MS: "800" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "linger");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "sA", "A");
+    await a.until(() => a.calls("turn/steer").length === 1, "A sent");
+    await a.until(() => a.finished("c1"), "the turn finished");
+    steer(a, "c1", "sB", "B");
+    await a.until(() => started(a).length === 3, "A and B run");
+    assert.deepEqual(started(a).slice(1), ["A", "B"]);
+    assert.equal(a.calls("turn/steer").length, 1, "B was never sent as a turn/steer");
+    assert.ok(!receiptsOf(a, "sB").includes("steering"), "B never reported as steering");
+    assert.equal(rejectedOf(a, "sB").length, 0);
+  } finally { a.kill(); }
+});
+
+test("a steer whose answer is an error that isn't a refusal (Codex may have taken it) is rejected, never run again (at most once)", async () => {
+  const a = agent({ FAKE_CODEX_STEER_TAKEN_ERROR: "1" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "slowtool");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "s1", "Apply once");
+    await a.until(() => a.text("c1").includes("steered: Apply once"), "the turn took it");
+    await a.until(() => rejectedOf(a, "s1").length, "the steer rejected");
+    await a.until(() => a.finished("c1"), "the turn finished");
+    assert.ok(!receiptsOf(a, "s1").some((r) => r.startsWith("queued")), "never queued to run again");
+    assert.deepEqual(started(a), ["slowtool"]);
+  } finally { a.kill(); }
+});
+
+test("steerRefusal: only Codex's own refusals run next; a request with no answer in time, or Codex gone, is uncertain (null)", () => {
+  assert.equal(steerRefusal(new Error("no active turn to steer")), "ended");
+  assert.equal(steerRefusal(new Error("expected active turn id `a` but found `b`")), "ended");
+  assert.equal(steerRefusal(new Error("cannot steer a compact turn")), "not_steerable");
+  assert.equal(steerRefusal(new Error("Codex didn't answer turn/steer")), null);
+  assert.equal(steerRefusal(Object.assign(new Error("Codex exited"), { exited: true })), null);
 });
 
 test("a steer whose refusal comes after turn/completed still runs before a message queued after it", async () => {

@@ -548,7 +548,9 @@ test("R4g: a hostile body is one quoted string on the wire: newlines and a fake 
   const line = frameLine(frame({ kind: "agent", name: "b", at: "t", thread: "t1", seq: 1, body }));
   assert.equal(line.includes("\n"), false, "one stream-json line");
   const parsed = JSON.parse(line);
-  assert.deepEqual(Object.keys(parsed), ["type", "message", "parent_tool_use_id", "session_id"]);
+  assert.deepEqual(Object.keys(parsed), ["type", "message", "parent_tool_use_id", "session_id", "priority"]);
+  // (taken at the model's next step, never "now": a message mid-tool never cancels the tool; claude-steer-midtool-real)
+  assert.equal(parsed.priority, "next");
   assert.equal(parsed.type, "user");
   assert.equal(typeof parsed.message.content, "string");
 });

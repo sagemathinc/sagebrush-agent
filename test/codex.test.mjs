@@ -11,7 +11,7 @@ import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { permissionDigest } from "../lib/canon.mjs";
-import { CODEX_TEXT, CODEX_VERSION, codexVersion } from "../lib/codex.mjs";
+import { CODEX_TEXT, CODEX_VERSION, codexVersion, steerRefusal } from "../lib/codex.mjs";
 import { PIN } from "../lib/codex-fetch.mjs";
 import { HINTS } from "../lib/codex-turns.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
@@ -524,5 +524,253 @@ test("turn_info (W3): a thread's start info goes to the first live turn that get
     a.say("c1", "third");
     await a.until(() => a.finished("c1", 3), "a later turn of c1");
     assert.equal(a.events("c1").filter((e) => e.type === "turn_info").length, 1);
+  } finally { a.kill(); }
+});
+
+// ---- Steer (Dec 10 2026: a message to a running Codex turn joins it at the next step, and never cancels its tool)
+const receiptsOf = (a, id) => a.lines.filter((m) => m.method === "chat.receipt" && m.params.id === id).map((m) => m.params.state + (m.params.reason ? `:${m.params.reason}` : ""));
+const steer = (a, conversation, id, text) => a.send({ jsonrpc: "2.0", method: "chat.message", params: { conversation, id, text, author: "person", steer: true } });
+
+test("the hello offers chat.steer with Codex too (turn/steer)", async () => {
+  const a = agent();
+  try {
+    await a.until(() => a.lines.some((m) => m.method === "agent.ready"), "agent.ready");
+    assert.ok(a.lines.find((m) => m.method === "agent.ready").params.features.includes("chat.steer"));
+  } finally { a.kill(); }
+});
+
+test("a steer during a running Codex tool joins the turn: the tool ends on its own, the steer is taken after it, and nothing is interrupted", async () => {
+  const a = agent();
+  try {
+    a.grant({ native: true });
+    a.say("c1", "slowtool");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    await a.until(() => a.events("c1").some((e) => JSON.stringify(e).includes("cmd-slow")), "the slow command running");
+    steer(a, "c1", "s1", "STEER-TEXT also say hi");
+    await a.until(() => a.finished("c1"), "the turn's end");
+    assert.equal(finishedEvent(a, "c1").outcome, "completed");
+    assert.deepEqual(receiptsOf(a, "s1"), ["steering", "delivered"]);
+    const sent = a.calls("turn/steer");
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].params.input, [{ type: "text", text: "STEER-TEXT also say hi", text_elements: [] }]);
+    // (exactly the running turn: the id turn/start answered, which the fake checks, else it refuses the steer)
+    assert.match(sent[0].params.expectedTurnId, /^fturn-\d+$/);
+    assert.equal(a.calls("turn/interrupt").length, 0, "a steer never interrupts");
+    assert.match(a.text("c1"), /after SLOW-DONE, steered: STEER-TEXT also say hi/);
+    assert.ok(!/interrupted by user|doesn't want to proceed/i.test(JSON.stringify(a.lines)));
+    // (a steer runs no turn of its own)
+    assert.equal(a.calls("turn/start").length, 1);
+  } finally { a.kill(); }
+});
+
+test("a steer Codex refuses for a review turn runs next as a queued message (not_steerable)", async () => {
+  const a = agent();
+  try {
+    a.grant({ native: true });
+    a.say("c1", "review wait");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "s1", "later please");
+    await a.until(() => receiptsOf(a, "s1").includes("queued:not_steerable"), "the refused steer queued");
+    a.send({ jsonrpc: "2.0", method: "chat.interrupt", params: { conversation: "c1" } });
+    await a.until(() => a.calls("turn/start").length === 2, "the steer's own turn");
+    assert.equal(a.calls("turn/start")[1].params.input[0].text, "later please");
+  } finally { a.kill(); }
+});
+
+test("a steer sent before Codex names the turn waits for turn/start's answer, then joins that turn", async () => {
+  const a = agent({ FAKE_CODEX_START_DELAY_MS: "300" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "slowtool");
+    steer(a, "c1", "s1", "EARLY-STEER");
+    await a.until(() => a.finished("c1"), "the turn's end");
+    assert.deepEqual(receiptsOf(a, "s1"), ["steering", "delivered"]);
+    assert.match(a.text("c1"), /steered: EARLY-STEER/);
+    assert.equal(a.calls("turn/start").length, 1);
+  } finally { a.kill(); }
+});
+
+test("the person's Stop with a steer not yet taken: the steer runs next, first (as Claude's do)", async () => {
+  const a = agent({ FAKE_CODEX_START_DELAY_MS: "400" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "wait");
+    steer(a, "c1", "s1", "after the stop");
+    a.send({ jsonrpc: "2.0", method: "chat.interrupt", params: { conversation: "c1" } });
+    await a.until(() => receiptsOf(a, "s1").includes("queued:ended"), "the untaken steer queued");
+    await a.until(() => a.calls("turn/start").some((m) => m.params.input[0].text === "after the stop"), "the steer's own turn");
+  } finally { a.kill(); }
+});
+
+test("a steer Codex answers with a turn-id mismatch is never retried on another turn: one turn/steer, queued (ended), and it runs next", async () => {
+  const a = agent({ FAKE_CODEX_STEER_MISMATCH: "1" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "wait");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "s1", "for the running turn");
+    await a.until(() => receiptsOf(a, "s1").includes("queued:ended"), "the refused steer queued");
+    assert.equal(a.calls("turn/steer").length, 1, "never retried with another turn's id");
+    a.send({ jsonrpc: "2.0", method: "chat.interrupt", params: { conversation: "c1" } });
+    await a.until(() => a.calls("turn/start").length === 2, "the steer's own turn");
+    assert.equal(a.calls("turn/start")[1].params.input[0].text, "for the running turn");
+    assert.equal(a.calls("turn/steer").length, 1);
+  } finally { a.kill(); }
+});
+
+test("a steer after Stop, while the stopped turn is still ending, is never sent to Codex: queued (ended), and it runs next", async () => {
+  const a = agent();
+  try {
+    a.grant({ native: true });
+    a.say("c1", "deaf"); // (a turn Codex never ends, even when interrupted: the stopped turn lasts until the grace)
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    a.send({ jsonrpc: "2.0", method: "chat.interrupt", params: { conversation: "c1" } });
+    await a.until(() => a.calls("turn/interrupt").length === 1, "the interrupt sent");
+    steer(a, "c1", "s1", "after stop");
+    await a.until(() => receiptsOf(a, "s1").length, "the steer's receipt");
+    assert.deepEqual(receiptsOf(a, "s1"), ["queued:ended"]);
+    await a.until(() => a.calls("turn/start").some((m) => m.params.input[0].text === "after stop"), "the steer's own turn", 30000);
+    assert.equal(a.calls("turn/steer").length, 0, "nothing was steered into the stopped turn");
+  } finally { a.kill(); }
+});
+
+const rejectedOf = (a, id) => a.lines.filter((m) => m.method === "chat.rejected" && m.params.id === id).map((m) => m.params.reason?.code);
+const started = (a) => a.calls("turn/start").map((m) => m.params.input[0].text);
+const interrupt = (a, conversation) => a.send({ jsonrpc: "2.0", method: "chat.interrupt", params: { conversation } });
+
+test("a steer held while turn/start awaits its answer: after Stop it is never sent, and runs next", async () => {
+  const a = agent({ FAKE_CODEX_TURN_DELAY_MS: "400" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "wait");
+    await a.until(() => a.calls("turn/start").length, "turn/start asked");
+    steer(a, "c1", "s1", "held then stopped");
+    await a.until(() => receiptsOf(a, "s1").includes("steering"), "held");
+    interrupt(a, "c1");
+    await a.until(() => started(a).includes("held then stopped"), "the steer's own turn");
+    assert.equal(a.calls("turn/steer").length, 0);
+    assert.ok(receiptsOf(a, "s1").includes("queued:ended"));
+  } finally { a.kill(); }
+});
+
+test("a steer held while turn/start awaits its answer: after the grant is revoked or changed it is never sent, and is rejected", async () => {
+  const a = agent({ FAKE_CODEX_TURN_DELAY_MS: "400" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "wait");
+    await a.until(() => a.calls("turn/start").length, "turn/start asked");
+    steer(a, "c1", "s1", "held then revoked");
+    await a.until(() => receiptsOf(a, "s1").includes("steering"), "held");
+    a.grant({ native: true, folders: ["/other"] });
+    await a.until(() => rejectedOf(a, "s1").length, "the steer rejected");
+    assert.deepEqual(rejectedOf(a, "s1"), ["cancelled"]);
+    assert.equal(a.calls("turn/steer").length, 0);
+    assert.ok(!started(a).includes("held then revoked"));
+  } finally { a.kill(); }
+});
+
+for (const order of [["stop", "grant"], ["grant", "stop"]]) {
+  test(`Stop and a grant change (${order.join(" then ")}) with a steer awaiting Codex's answer: the refused steer is rejected (cancelled), and a fresh message runs`, async () => {
+    const a = agent({ FAKE_CODEX_STEER_DELAY_MS: "500" });
+    try {
+      a.grant({ native: true });
+      a.say("c1", "review wait");
+      await a.until(() => a.calls("turn/start").length, "the turn's start");
+      steer(a, "c1", "s1", "old guidance");
+      await a.until(() => a.calls("turn/steer").length === 1, "turn/steer sent");
+      for (const step of order) step === "stop" ? interrupt(a, "c1") : a.grant({ native: true, folders: ["/other"] });
+      await a.until(() => rejectedOf(a, "s1").length, "the old steer rejected");
+      assert.deepEqual(rejectedOf(a, "s1"), ["cancelled"]);
+      a.say("c1", "fresh message");
+      await a.until(() => started(a).includes(`fresh message`), "the fresh message's turn");
+      assert.ok(!started(a).includes("old guidance"));
+    } finally { a.kill(); }
+  });
+}
+
+test("a refusal that comes after the turn completed and the grant was replaced never restarts the old steer under the new grant", async () => {
+  const a = agent({ FAKE_CODEX_STEER_DELAY_MS: "800" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "linger");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "s1", "late guidance");
+    await a.until(() => a.calls("turn/steer").length === 1, "turn/steer sent");
+    await a.until(() => a.finished("c1"), "the turn completed");
+    a.grant({ native: true, folders: ["/other"] });
+    await a.until(() => rejectedOf(a, "s1").length, "the old steer rejected");
+    assert.ok(!started(a).includes("late guidance"));
+  } finally { a.kill(); }
+});
+
+test("refused steers run next in the order they were sent, before a message queued after them (A, B, Q)", async () => {
+  const a = agent();
+  try {
+    a.grant({ native: true });
+    a.say("c1", "review wait");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "sA", "A");
+    await a.until(() => receiptsOf(a, "sA").includes("queued:not_steerable"), "A refused");
+    steer(a, "c1", "sB", "B");
+    await a.until(() => receiptsOf(a, "sB").includes("queued:not_steerable"), "B refused");
+    a.say("c1", "Q");
+    interrupt(a, "c1");
+    await a.until(() => started(a).length === 4, "A, B and Q run");
+    assert.deepEqual(started(a).slice(1), ["A", "B", "Q"]);
+  } finally { a.kill(); }
+});
+
+test("a message sent after the turn finished, while an earlier steer's answer is pending, is never sent to the finished turn: it queues, and runs after the refused steer (A, B)", async () => {
+  const a = agent({ FAKE_CODEX_STEER_DELAY_MS: "800" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "linger");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "sA", "A");
+    await a.until(() => a.calls("turn/steer").length === 1, "A sent");
+    await a.until(() => a.finished("c1"), "the turn finished");
+    steer(a, "c1", "sB", "B");
+    await a.until(() => started(a).length === 3, "A and B run");
+    assert.deepEqual(started(a).slice(1), ["A", "B"]);
+    assert.equal(a.calls("turn/steer").length, 1, "B was never sent as a turn/steer");
+    assert.ok(!receiptsOf(a, "sB").includes("steering"), "B never reported as steering");
+    assert.equal(rejectedOf(a, "sB").length, 0);
+  } finally { a.kill(); }
+});
+
+test("a steer whose answer is an error that isn't a refusal (Codex may have taken it) is rejected, never run again (at most once)", async () => {
+  const a = agent({ FAKE_CODEX_STEER_TAKEN_ERROR: "1" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "slowtool");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "s1", "Apply once");
+    await a.until(() => a.text("c1").includes("steered: Apply once"), "the turn took it");
+    await a.until(() => rejectedOf(a, "s1").length, "the steer rejected");
+    await a.until(() => a.finished("c1"), "the turn finished");
+    assert.ok(!receiptsOf(a, "s1").some((r) => r.startsWith("queued")), "never queued to run again");
+    assert.deepEqual(started(a), ["slowtool"]);
+  } finally { a.kill(); }
+});
+
+test("steerRefusal: only Codex's own refusals run next; a request with no answer in time, or Codex gone, is uncertain (null)", () => {
+  assert.equal(steerRefusal(new Error("no active turn to steer")), "ended");
+  assert.equal(steerRefusal(new Error("expected active turn id `a` but found `b`")), "ended");
+  assert.equal(steerRefusal(new Error("cannot steer a compact turn")), "not_steerable");
+  assert.equal(steerRefusal(new Error("Codex didn't answer turn/steer")), null);
+  assert.equal(steerRefusal(Object.assign(new Error("Codex exited"), { exited: true })), null);
+});
+
+test("a steer whose refusal comes after turn/completed still runs before a message queued after it", async () => {
+  const a = agent({ FAKE_CODEX_STEER_DELAY_MS: "800" });
+  try {
+    a.grant({ native: true });
+    a.say("c1", "review linger");
+    await a.until(() => a.calls("turn/start").length, "the turn's start");
+    steer(a, "c1", "sA", "A");
+    await a.until(() => a.calls("turn/steer").length === 1, "A sent");
+    a.say("c1", "Q");
+    await a.until(() => started(a).length === 3, "A and Q run");
+    assert.deepEqual(started(a).slice(1), ["A", "Q"]);
   } finally { a.kill(); }
 });

@@ -20,7 +20,7 @@ const until = async (f, what, ms = 10000) => { const t = Date.now(); while (!f()
 
 // A fake model: each step is [tool, input] (called through the task server's real handler, with the SDK's message
 // shapes around it), or a function (awaited: the test's hook); then a successful result.  Every call's options are kept.
-function scripted(steps, seen = []) {
+function scripted(steps, seen = [], { meta = true } = {}) {
   return ({ prompt, options }) => {
     seen.push({ prompt, options });
     const tools = options.mcpServers[TASK_SERVER].handlers;
@@ -34,19 +34,20 @@ function scripted(steps, seen = []) {
         yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: i, content_block: { type: "tool_use", id, name: `mcp__${TASK_SERVER}__${name}`, input: {} } } };
         yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } } };
         yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: i } };
-        // (the handler's extra, as the pinned Claude Code passes it: the call's tool_use id in _meta)
-        const r = allowed.behavior === "allow" ? await tools[name](input, { _meta: { "claudecode/toolUseId": id } }) : { content: [{ type: "text", text: allowed.message }], isError: true };
+        // (the handler's extra: the call's tool_use id in _meta; or, as the pinned Claude Code passes it to an in-process
+        //  server's handler (seen Dec 10 2026 with a real model), its signal only)
+        const r = allowed.behavior === "allow" ? await tools[name](input, meta ? { _meta: { "claudecode/toolUseId": id } } : { signal: new AbortController().signal }) : { content: [{ type: "text", text: allowed.message }], isError: true };
         yield { type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: r.content, is_error: !!r.isError }] } };
       }
       yield { type: "result", subtype: "success", is_error: false, result: "ok", usage: { input_tokens: 1, output_tokens: 1 } };
     })();
   };
 }
-function setup({ steps, limits, free } = {}) {
+function setup({ steps, limits, free, meta } = {}) {
   const dir = tmpDir("sb-turns-");
   const store = new TaskStore({ root: join(dir, "tasks"), scope: "install-1", transcripts: join(dir, "projects") }).init();
   const seen = [];
-  const turns = new TaskTurns({ store, query: scripted(steps ?? [], seen), createServer: fakeCreateServer, ...(limits ? { limits } : {}), ...(free ? { free } : {}) });
+  const turns = new TaskTurns({ store, query: scripted(steps ?? [], seen, { meta: meta !== false }), createServer: fakeCreateServer, ...(limits ? { limits } : {}), ...(free ? { free } : {}) });
   const start = () => store.start(checkRequest("tasks.start", { title: "Make x two", prompt: "x should be 2", target: "local", run: false, docs: [{ path: "a.ipynb", kind: "notebook", content: NB }] })).task;
   const types = (task) => store.get({ task, after: 0 }).events.map((e) => e.event.type);
   return { dir, store, turns, seen, start, types, done: () => rmSync(dir, { recursive: true, force: true }) };
@@ -67,6 +68,26 @@ test("a turn edits the task's copy and proposes: the round's diff, the turn's ev
   assert.equal(ty.at(-1), "task_status");
   h.done();
 });
+
+// (Dec 10 2026, the first Delegate run with a real model: the pinned Claude Code gave propose's handler no call id, so
+//  its call never finished and the page showed it as unknown; the fake model's id had hidden it)
+for (const meta of [true, false]) {
+  test(`propose's own call finishes, ok, with the proposal: ${meta ? "the call's id passed" : "no id passed (the pinned Claude Code)"}`, WIN_DELEGATE, async () => {
+    const h = setup({ meta, steps: [["workspace_read", { path: "a.ipynb" }], ["workspace_write_notebook", { path: "a.ipynb", mode: "python", cells: [{ type: "code", source: "x = 2" }] }], ["propose", { summary: "x is two" }]] });
+    const task = h.start();
+    h.turns.begin(task, "start");
+    await until(() => h.store.state(task).status === "proposal", "the proposal");
+    await until(() => !h.turns.isRunning(task), "the turn over");
+    const ev = h.store.get({ task, after: 0 }).events.map((e) => e.event);
+    const started = ev.find((e) => e.type === "tool_call_started" && e.name === `mcp__${TASK_SERVER}__propose`);
+    assert.ok(started, `propose's call started: ${ev.map((e) => e.type).join(",")}`);
+    const fin = ev.filter((e) => e.type === "tool_call_finished" && e.call === started.call);
+    assert.equal(fin.length, 1, `propose's call finished once: ${ev.map((e) => e.type).join(",")}`);
+    assert.equal(fin[0].status, "ok");
+    assert.equal(ev.filter((e) => e.type === "turn_finished").length, 1);
+    h.done();
+  });
+}
 
 // (#1610: after "Proposal ready" the propose call kept spinning and the task's turn never ended: the proposal left the
 //  task not working, so nothing after it was recorded, neither the call's result nor the turn's end)

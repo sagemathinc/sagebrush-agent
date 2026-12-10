@@ -3,13 +3,13 @@
 // fetch serves made-up archives; no network.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { cachedClaude, CLAUDE_PINNED, claudeBinary, claudeCacheDir, ensureClaude } from "../lib/claude-cli.mjs";
 import { FETCH } from "../lib/codex-fetch.mjs";
-import { ensurePinned, lookupDirs, ownPrivateGroup, privateCache, toolCacheRoot, ToolFetchError } from "../lib/tool-fetch.mjs";
+import { ensurePinned, execProbe, lookupDirs, mountOf, ownPrivateGroup, privateCache, toolCacheRoot, ToolFetchError } from "../lib/tool-fetch.mjs";
 import { PLATFORMS } from "../scripts/tool-pin.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
@@ -286,3 +286,81 @@ test("automated review at 82cc1a4: a link on the way through a folder others can
   privateCache(toolCacheRoot("claude", env), { what: "Claude Code", prefix: "claude", platform: "win32", acl: (d) => { seen.push(d); return null; } });
   assert.deepEqual(seen, [[join(safe, "cache"), join(safe, "cache", "sagebrush-agent"), join(safe, "cache", "sagebrush-agent", "claude")]]);
 });
+
+// ---- a cache on a filesystem mounted noexec: refused at install, with a code that names the mount, not a pinned program
+//  that later "exits without starting" (the weekly real-turn smoke, Dec 8 2026: a container's tmpfs HOME)
+const MOUNTINFO = [
+  "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw",
+  "40 22 0:35 / /tmp/home rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw,mode=700",
+  "41 22 0:36 / /tmp/home\\040x rw,relatime - tmpfs tmpfs rw",
+].join("\n");
+
+test("mountOf: the longest mount point containing the path, its options; an octal escape read", () => {
+  assert.deepEqual(mountOf("/tmp/home/.cache/sagebrush-agent/codex", () => MOUNTINFO), { point: "/tmp/home", options: "rw,nosuid,nodev,noexec,relatime" });
+  assert.deepEqual(mountOf("/tmp/home x/y", () => MOUNTINFO), { point: "/tmp/home x", options: "rw,relatime" });
+  assert.equal(mountOf("/usr/bin", () => MOUNTINFO).point, "/");
+  assert.equal(mountOf("/x", () => { throw new Error("no proc"); }), null);
+});
+
+test("execProbe: a refused run (EACCES or EPERM) is <prefix>_cache_noexec, naming the mount and SB_TOOL_CACHE; anything else passes", { skip: process.platform === "win32" }, () => {
+  const root = tmpDir("sb-exec-probe-");
+  for (const code of ["EACCES", "EPERM"]) {
+    let e = null;
+    try { execProbe(root, { what: "Codex", prefix: "codex", run: () => ({ error: { code } }), mountinfo: () => MOUNTINFO.replace("/tmp/home ", `${root} `) }); } catch (x) { e = x; }
+    assert.ok(e instanceof ToolFetchError && e.code === "codex_cache_noexec", code);
+    assert.match(e.message, /is mounted noexec/);
+    assert.match(e.message, /SB_TOOL_CACHE/);
+  }
+  assert.doesNotThrow(() => execProbe(root, { what: "Codex", prefix: "codex", run: () => ({ status: 0 }) }));
+  assert.doesNotThrow(() => execProbe(root, { what: "Codex", prefix: "codex", run: () => ({ error: { code: "ENOENT" } }) }), "no /bin/sh: not this");
+  assert.deepEqual(readdirSync(root), [], "the probe leaves nothing behind");
+});
+
+test("execProbe: a umask of 0177 doesn't make a filesystem that runs programs look noexec (the probe's mode is set, not masked)", { skip: process.platform === "win32" }, (t) => {
+  const root = tmpDir("sb-exec-umask-");
+  try { execProbe(root, { what: "Codex", prefix: "codex" }); } catch { t.skip("this machine's temporary folder doesn't run programs"); return; }
+  const old = process.umask(0o177);
+  try {
+    assert.doesNotThrow(() => execProbe(root, { what: "Codex", prefix: "codex" }));
+  } finally { process.umask(old); }
+  assert.deepEqual(readdirSync(root), [], "the probe leaves nothing behind");
+});
+
+test("toolCacheRoot: an absolute SB_TOOL_CACHE replaces the base; a relative one is ignored", { skip: process.platform === "win32" }, () => {
+  assert.equal(toolCacheRoot("codex", { SB_TOOL_CACHE: "/var/cache/sb", XDG_CACHE_HOME: "/x" }, "linux", "/home/u"), "/var/cache/sb/sagebrush-agent/codex");
+  assert.equal(toolCacheRoot("codex", { SB_TOOL_CACHE: "rel/dir" }, "linux", "/home/u"), "/home/u/.cache/sagebrush-agent/codex");
+  assert.equal(toolCacheRoot("codex", { SB_TOOL_CACHE: "/var/cache/sb" }, "darwin", "/Users/u"), "/var/cache/sb/sagebrush-agent/codex");
+});
+
+test("toolCacheRoot: an existing SB_TOOL_CACHE is taken as the kernel resolves it, a symlink before .. included", { skip: process.platform === "win32" }, () => {
+  // (t/link -> t/b/x: "t/link/../c" is t/b/c to the kernel, t/c by name)
+  const t = realpathSync(tmpDir("sb-tool-cache-real-"));
+  for (const d of ["b/x", "b/c", "c"]) mkdirSync(join(t, d), { recursive: true });
+  symlinkSync(join(t, "b", "x"), join(t, "link"));
+  assert.equal(toolCacheRoot("opencode", { SB_TOOL_CACHE: `${t}/link/../c` }, "linux", "/home/u"), join(t, "b", "c", "sagebrush-agent", "opencode"));
+});
+
+// (a real noexec mount this account can write, when the machine has one, e.g. /dev/shm in a container: the install is
+//  refused with the clear code, and nothing is fetched)
+const noexecDir = (() => {
+  if (!linux) return null;
+  try {
+    for (const line of readFileSync("/proc/self/mountinfo", "utf8").split("\n")) {
+      const f = line.split(" ");
+      if (f.length < 6 || !/(^|,)noexec(,|$)/.test(f[5]) || !/^\/(dev\/shm|tmp|run\/user\/\d+)(\/|$)/.test(f[4])) continue;
+      const d = join(f[4], `sb-noexec-${process.pid}`);
+      try { mkdirSync(d, { mode: 0o700 }); return d; } catch { /* (not writable) */ }
+    }
+  } catch { /* (no proc) */ }
+  return null;
+})();
+test("ensurePinned on a real noexec mount: <prefix>_cache_noexec, and nothing fetched", { skip: noexecDir ? false : "no writable noexec mount on this machine" }, async () => {
+  let fetched = 0;
+  const root = toolCacheRoot("demo", { SB_TOOL_CACHE: noexecDir });
+  try {
+    await assert.rejects(ensurePinned({ root, name: "x", entry: ENTRY, what: "Demo", prefix: "demo", fetchFn: async (...a) => { fetched++; return server({ [URL0]: ARCHIVE })(...a); } }),
+      (e) => e.code === "demo_cache_noexec" && /noexec/.test(e.message));
+    assert.equal(fetched, 0);
+  } finally { rmSync(noexecDir, { recursive: true, force: true }); }
+});
+

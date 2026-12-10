@@ -153,6 +153,7 @@ test("the generator: every build recipe (scripts/*-build.sh) and every script it
  */
 const NOT_LEASE = Object.freeze({
   "scripts/bundle.sh": "the user-mode host's agent bundle: a separate artifact pinned by its sha256 (a pod's pins.json, a release's own asset), never part of the root release release-install.sh installs and the lease qualifies",
+  "scripts/agent-pack.sh": "the agent's npm package, sagebrush-agent-<version>.tgz: a release asset a pinned install (a pod's pins.json \"agent\") fetches by its sha256, built by bundle-release.yml beside the bundles; never part of the root release the lease qualifies",
 });
 /** A script that builds a release artifact: it runs cargo's build (directly or as "$CARGO") or npm pack. */
 const buildsArtifact = (src) => /"\$CARGO" build\b|\bcargo (?:zig)?build\b|\b(?:run_)?npm pack\b/.test(src);

@@ -61,6 +61,9 @@ test("the pins: Deno 2.9.6 for the four M1 platforms from npm only; the engine s
   if (process.platform === "win32") return; // (the POSIX places below are joined with the host's own separator)
   assert.match(runnerCacheRoot({}, "linux", "/h"), /^\/h\/\.cache\/sagebrush-agent\/runner$/);
   assert.match(runnerCacheRoot({}, "darwin", "/h"), /^\/h\/Library\/Caches\/sagebrush-agent\/runner$/);
+  // (SB_TOOL_CACHE, absolute, as for every pinned tool; a relative one is ignored)
+  assert.equal(runnerCacheRoot({ SB_TOOL_CACHE: "/w/tc", XDG_CACHE_HOME: "/x/c" }, "linux", "/h"), "/w/tc/sagebrush-agent/runner");
+  assert.equal(runnerCacheRoot({ SB_TOOL_CACHE: "rel" }, "linux", "/h"), "/h/.cache/sagebrush-agent/runner");
 });
 
 test("ensureRunner refuses where the pins can't serve, fetching nothing", async () => {

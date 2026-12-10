@@ -204,7 +204,7 @@ test("Stop with a steer not yet taken: the turn ends interrupted, and the steer 
   server.close();
 });
 
-test("a turn run by another agent (Codex) isn't steered: queued (codex), and it runs after", async () => {
+test("a turn run by a backend that can't steer isn't steered: queued (no_steer), and it runs after", async () => {
   const { server, port, code } = await start();
   let release;
   const held = new Promise((r) => (release = r));
@@ -220,13 +220,13 @@ test("a turn run by another agent (Codex) isn't steered: queued (codex), and it 
     },
   };
   const p = await paired(port, code);
-  assert.ok(!p.hello.result.features.includes("chat.steer"), "an agent running Codex never says it steers (K1)");
+  assert.ok(!p.hello.result.features.includes("chat.steer"), "a backend without steers never says it steers (K1)");
   assert.ok(p.hello.result.features.includes("chat.resume"));
   p.notify("chat.message", { conversation: "c1", id: "u1", author: "person", text: "first" });
   await until(() => ran.length === 1);
   p.notify("chat.message", { conversation: "c1", id: "u2", author: "person", text: "second", steer: true });
   await until(() => receipts(p.msgs, "u2").length === 1);
-  assert.deepEqual(receipts(p.msgs, "u2"), ["queued:codex"]);
+  assert.deepEqual(receipts(p.msgs, "u2"), ["queued:no_steer"]);
   release();
   await until(() => ran.length === 2);
   assert.deepEqual(ran, ["first", "second"]);
@@ -338,13 +338,15 @@ for (const order of ["Stop, then another grant", "another grant, then Stop"]) {
   });
 }
 
-test("K1: with --codex (a backend), features() (what the hello and agent.ready send) has no chat.steer; with Claude it does", async () => {
+test("K1: features() offers chat.steer with Claude and with Codex (turn/steer), never with a backend that can't steer", async () => {
   const { CodexBackend } = await import("../lib/codex.mjs");
   const server = new AgentServer({ log: () => {} });
   assert.ok(server.features().includes("chat.steer"));
   server.backend = new CodexBackend(server, { command: "/nonexistent-codex" });
-  assert.ok(!server.features().includes("chat.steer"));
-  assert.deepEqual(server.features(), ["notebook.edit", "permission.digest", "run.context", "chat.resume", "edit.turn", "chat.resume.tag", "workspace.image"]); // (a replay tag is the log's, any backend)
+  assert.ok(server.features().includes("chat.steer"));
+  assert.deepEqual(server.features(), ["notebook.edit", "permission.digest", "run.context", "chat.resume", "edit.turn", "chat.steer", "chat.resume.tag", "workspace.image"]); // (a replay tag is the log's, any backend)
   await server.backend.close?.(Date.now() + 1000);
+  server.backend = { close: async () => [], async runTurn() {} }; // (a backend that can't steer)
+  assert.ok(!server.features().includes("chat.steer"));
   server.close();
 });

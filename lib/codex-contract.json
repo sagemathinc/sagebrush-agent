@@ -6,7 +6,8 @@
     "config/read": ["includeLayers", "cwd"],
     "thread/start": ["cwd", "ephemeral", "developerInstructions", "dynamicTools", "approvalPolicy"],
     "turn/start": ["threadId", "input"],
-    "turn/interrupt": ["threadId", "turnId"]
+    "turn/interrupt": ["threadId", "turnId"],
+    "turn/steer": ["threadId", "expectedTurnId", "input"]
   },
   "responses": {
     "InitializeResponse": ["userAgent", "platformFamily"],

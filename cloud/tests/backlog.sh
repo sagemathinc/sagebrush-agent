@@ -74,9 +74,51 @@ PY
   ls C/x.conflict-* >/dev/null 2>&1 && [ "$(cat C/x.conflict-*)" = ours ] || fail "keep-both didn't keep ours beside"
 }
 
-for ITEM in ${ITEMS:-renames emptydirs missingbase}; do
+# (the folder's recorded base now names a snapshot that doesn't exist, as after retention dropped it)
+gone_base() { python3 - "$SBCLOUD_NAME" "$(cd "$1" && pwd -P)" <<'PY'
+import json,os,sys
+p=os.path.expanduser("~/.sb-cloud/%s.json"%sys.argv[1]); st=json.load(open(p))
+st[sys.argv[2]]["base"]="ab"*32; json.dump(st,open(p,"w"))
+PY
+}
+
+item_gonebase() { # with the base gone, every difference is a conflict: one-sided files, an emptied folder, folder modes; a 403 is no "gone"
+  local g
+  # (a file only HEAD has, i.e. deleted here or added there: a conflict; nothing changes on either side)
+  expect 0 $B pull --to C --delete || return 1
+  rm C/x; gone_base C; g=$(gen)
+  expect 4 $B sync C || return 1
+  grep -q "/x" err.txt || { tail -3 err.txt; fail "the one-sided x isn't listed"; return 1; }
+  [ "$(gen)" = "$g" ] && [ ! -e C/x ] || { fail "a one-sided difference was merged silently"; return 1; }
+  # (a file only here: a conflict too)
+  expect 0 $B pull --to D --delete || return 1
+  echo mine > D/only-here; gone_base D
+  expect 4 $B sync D || return 1
+  grep -q "only-here" err.txt || { tail -3 err.txt; fail "the local-only file isn't listed"; return 1; }
+  # (an emptied folder: a conflict, and it stays empty)
+  expect 0 $B pull --to E --delete || return 1
+  rm -rf E/* ; gone_base E
+  expect 4 $B sync E || return 1
+  [ -z "$(ls -A E)" ] || { fail "the emptied folder was filled from HEAD"; return 1; }
+  # (a folder mode that differs: a conflict; the local mode stays)
+  if [ "$(uname)" = Linux ] || [ "$(uname)" = Darwin ]; then
+    expect 0 $B pull --to F --delete || return 1
+    chmod 700 F/d; gone_base F
+    expect 4 $B sync F || return 1
+    grep -q "/d" err.txt || { tail -3 err.txt; fail "the folder mode difference isn't listed"; return 1; }
+    [ "$(stat -c %a F/d 2>/dev/null || stat -f %Lp F/d)" = 700 ] || { fail "the local folder mode changed"; return 1; }
+  fi
+  # (a permission error reading the base is an error, exit 1: not "gone", and no merge)
+  expect 0 $B pull --to G --delete || return 1
+  echo g > G/x; g=$(gen)
+  SBCLOUD_TEST_BASE_ERROR='S3Error { code: "AccessDenied", message: "policy not found" }' expect 1 $B sync G || return 1
+  ! grep -q "base_gone\|two-way" out.txt err.txt || { fail "a permission error was taken for a gone base"; return 1; }
+  [ "$(gen)" = "$g" ] || fail "sync moved HEAD after a permission error"
+}
+
+for ITEM in ${ITEMS:-renames emptydirs missingbase gonebase}; do
   if setup && "item_$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (backlog, items ${ITEMS:-renames emptydirs missingbase})"
+echo "PASS (backlog, items ${ITEMS:-renames emptydirs missingbase gonebase})"

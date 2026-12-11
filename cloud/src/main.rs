@@ -715,21 +715,90 @@ fn pull_done() -> jiff::Timestamp {
     jiff::Timestamp::now()
 }
 
-/// The folder's base, if its snapshot can still be read. One that is gone (retention dropped it) is None: the merge
-/// is then two-way, so every difference is a conflict and keep-both keeps both versions. Any other read error is an
-/// error.
-fn live_base(s: &Session, dir: &Path, out: &mut Out) -> Result<Option<String>> {
-    let Some(b) = base_of(s.c, dir) else { return Ok(None) };
-    match snapshot(s.repo()?, &b) {
-        Ok(_) => Ok(Some(b)),
-        Err(e) if format!("{e:#}").contains("NotFound") || format!("{e:#}").contains("not found") => {
+/// A folder's recorded base, as far as the repository still has it.
+enum BaseState {
+    /// The base snapshot and its tree can be read.
+    Live(String),
+    /// Recorded, but its snapshot or tree is gone (retention dropped it): the merge is two-way.
+    Gone,
+    /// Nothing recorded (never synced here).
+    Never,
+}
+
+impl BaseState {
+    fn live(&self) -> Option<&str> {
+        match self { Self::Live(b) => Some(b), _ => None }
+    }
+}
+
+/// Whether a read error says the object is gone, not merely unreadable: S3's NoSuchKey or OpenDAL's persistent
+/// NotFound for a snapshot, or a tree the index doesn't have. A permission error (403), even one whose message says
+/// "not found", is not.
+fn is_gone(msg: &str) -> bool {
+    !msg.contains("AccessDenied") && (msg.contains("NoSuchKey") || msg.contains("NotFound (persistent)") || (msg.contains("Tree ID") && msg.contains("not found in index")))
+}
+
+/// The folder's base: live only if its snapshot and its tree can be read (a snapshot can still be in the local cache
+/// after retention removed it and its tree). Gone (retention) only on a not-found error (`is_gone`); any other read
+/// error is an error. Tests: `SBCLOUD_TEST_BASE_ERROR=<message>` makes the read fail with that message.
+fn live_base(s: &Session, dir: &Path, out: &mut Out) -> Result<BaseState> {
+    let Some(b) = base_of(s.c, dir) else { return Ok(BaseState::Never) };
+    let read = (|| -> Result<()> {
+        if let Ok(m) = std::env::var("SBCLOUD_TEST_BASE_ERROR") {
+            bail!("{m}");
+        }
+        let repo = s.repo()?;
+        let snap = snapshot(repo, &b)?;
+        repo.node_from_snapshot_and_path(&snap, VOL).map_err(|e| anyhow!("{e}"))?;
+        Ok(())
+    })();
+    match read {
+        Ok(()) => Ok(BaseState::Live(b)),
+        Err(e) if is_gone(&format!("{e:#}")) => {
             out.say(format!("the base snapshot {} of {} is gone (retention dropped it?): merging two-way, so every \
                              difference is a conflict", short(&b), dir.display()));
             out.put("base_gone", &b);
-            Ok(None)
+            Ok(BaseState::Gone)
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.context(format!("reading the base snapshot {} of {}", short(&b), dir.display()))),
     }
+}
+
+/// Without a base (two-way), every difference between our backup's tree and HEAD's is a conflict: a file only one
+/// side has (it may be a deletion or an addition: no base to tell), a file both have differently, and a folder whose
+/// mode differs.
+fn two_way_conflicts(repo: &Repo, ours: rustic_core::TreeId, theirs: rustic_core::TreeId) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for c in repo.diff_trees(Some(ours), theirs).map_err(|e| anyhow!("{e}"))? {
+        out.push(match c {
+            rustic_core::TreeChange::Added(p) => format!("only in HEAD: {}", strip_vol(&p)),
+            rustic_core::TreeChange::Removed(p) => format!("only here: {}", strip_vol(&p)),
+            rustic_core::TreeChange::Modified(p) => format!("different: {}", strip_vol(&p)),
+            rustic_core::TreeChange::Renamed { from, to } => format!("only here: {}, only in HEAD: {}", strip_vol(&from), strip_vol(&to)),
+        });
+    }
+    // (folder modes: the leaf diff doesn't compare a non-empty folder's mode)
+    let dir_modes = |tree: rustic_core::TreeId| -> Result<BTreeMap<String, Option<u32>>> {
+        let mut root = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(""), rustic_core::repofile::NodeType::Dir, Default::default());
+        root.subtree = Some(tree);
+        let mut o = LsOptions::default();
+        o.recursive = true;
+        let mut m = BTreeMap::new();
+        for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
+            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+            if n.is_dir() {
+                m.insert(strip_vol(&p), n.meta.mode.map(|m| m & 0o7777));
+            }
+        }
+        Ok(m)
+    };
+    let (mo, mt) = (dir_modes(ours)?, dir_modes(theirs)?);
+    for (p, a) in &mo {
+        if mt.get(p).is_some_and(|b| b != a) && p != "/" {
+            out.push(format!("folder mode differs: {p}"));
+        }
+    }
+    Ok(out)
 }
 
 /// Whether files were deleted relative to snapshot `base`: its file count exceeds the unmodified + changed in `dry`.
@@ -773,7 +842,8 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
         push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
         return Ok(Ok(()));
     };
-    let base = live_base(s, &dir, out)?;
+    let bs = live_base(s, &dir, out)?;
+    let base = bs.live().map(str::to_string);
     if base.as_deref() == Some(head.snapshot.as_str()) {
         let dry = backup(s, &dir, Some(&head.snapshot), true, hash)?;
         if changes(&dry) == 0 && !deleted_since(s, &head.snapshot, &dry)? && !mode_changed(s, &dir, &head.snapshot)? {
@@ -784,12 +854,15 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
         return Ok(Ok(()));
     }
     let empty = std::fs::read_dir(&dir)?.next().is_none();
-    let clean = match &base {
-        Some(b) => {
+    let clean = match &bs {
+        BaseState::Live(b) => {
             let dry = backup(s, &dir, Some(b), true, hash)?;
             changes(&dry) == 0 && !deleted_since(s, b, &dry)? && !mode_changed(s, &dir, b)?
         }
-        None => empty,
+        // (an empty folder that was never synced takes HEAD; one whose base is gone was emptied by its owner, maybe:
+        //  no base to tell, so it goes through the two-way merge like any other difference)
+        BaseState::Never => empty,
+        BaseState::Gone => false,
     };
     if clean {
         out.say(format!("HEAD moved to {} (generation {}); no local changes: pulling", short(&head.snapshot), head.generation));
@@ -1238,7 +1311,7 @@ enum MergeStop {
 fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let head = s.head()?.head.clone();
-    let base = live_base(s, &dir, out)?;
+    let base = live_base(s, &dir, out)?.live().map(str::to_string);
     let Some(head) = head else { return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m))); };
     if base.as_deref() == Some(head.snapshot.as_str()) {
         // (HEAD hasn't moved: a plain push)
@@ -1258,6 +1331,18 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     let theirs = snapshot(repo, &head.snapshot)?.tree;
     let suffix = format!(".conflict-{}-{}", host().split('.').next().unwrap_or("host").chars().take(16).collect::<String>(),
         jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
+    if require_clean && base_tree.is_none() {
+        // (two-way: every difference is a conflict, a one-sided file and a folder mode included)
+        let paths = two_way_conflicts(repo, ours.tree, theirs)?;
+        if !paths.is_empty() {
+            out.put("conflicts", &paths);
+            return Ok(Err(MergeStop::Conflicts(format!(
+                "no base to merge against (two-way), and {} difference(s) with HEAD, each a conflict:\n    {}\n  choose: \
+                 `sb-cloud push {} --keep-both` (keep both versions), `sb-cloud pull --to {} --delete` (take HEAD), or \
+                 `sb-cloud push {} --force` (take yours).",
+                paths.len(), paths.join("\n    "), dir.display(), dir.display(), dir.display()))));
+        }
+    }
     if require_clean {
         let (_, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, true).map_err(|e| anyhow!("merge: {e}"))?;
         let conflicts: Vec<_> = conflicts.into_iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).collect();
@@ -1602,6 +1687,15 @@ fn main() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn only_a_real_not_found_means_the_base_is_gone() {
+        assert!(is_gone("Reading `snapshots/ab` failed ... NotFound (persistent) at read ... S3Error { code: \"NoSuchKey\" }"));
+        assert!(is_gone("Tree ID `c905d36a` not found in index"));
+        assert!(!is_gone("S3Error { code: \"AccessDenied\", message: \"policy not found\" }"));
+        assert!(!is_gone("PermissionDenied (persistent) at read: policy not found"));
+        assert!(!is_gone("connection reset; NotFound (temporary)"));
+    }
 
     #[test]
     fn norm_rel_drops_dots_and_refuses_parents() {

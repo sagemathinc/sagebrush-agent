@@ -715,6 +715,23 @@ fn pull_done() -> jiff::Timestamp {
     jiff::Timestamp::now()
 }
 
+/// The folder's base, if its snapshot can still be read. One that is gone (retention dropped it) is None: the merge
+/// is then two-way, so every difference is a conflict and keep-both keeps both versions. Any other read error is an
+/// error.
+fn live_base(s: &Session, dir: &Path, out: &mut Out) -> Result<Option<String>> {
+    let Some(b) = base_of(s.c, dir) else { return Ok(None) };
+    match snapshot(s.repo()?, &b) {
+        Ok(_) => Ok(Some(b)),
+        Err(e) if format!("{e:#}").contains("NotFound") || format!("{e:#}").contains("not found") => {
+            out.say(format!("the base snapshot {} of {} is gone (retention dropped it?): merging two-way, so every \
+                             difference is a conflict", short(&b), dir.display()));
+            out.put("base_gone", &b);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether files were deleted relative to snapshot `base`: its file count exceeds the unmodified + changed in `dry`.
 fn deleted_since(s: &Session, base: &str, dry: &SnapshotFile) -> Result<bool> {
     deleted_since_in(s.repo()?, base, dry)
@@ -756,7 +773,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
         push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
         return Ok(Ok(()));
     };
-    let base = base_of(s.c, &dir);
+    let base = live_base(s, &dir, out)?;
     if base.as_deref() == Some(head.snapshot.as_str()) {
         let dry = backup(s, &dir, Some(&head.snapshot), true, hash)?;
         if changes(&dry) == 0 && !deleted_since(s, &head.snapshot, &dry)? && !mode_changed(s, &dir, &head.snapshot)? {
@@ -1221,7 +1238,7 @@ enum MergeStop {
 fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let head = s.head()?.head.clone();
-    let base = base_of(s.c, &dir);
+    let base = live_base(s, &dir, out)?;
     let Some(head) = head else { return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m))); };
     if base.as_deref() == Some(head.snapshot.as_str()) {
         // (HEAD hasn't moved: a plain push)

@@ -55,9 +55,28 @@ item_emptydirs() { # empty-directory changes were ignored: an added empty folder
   expect 0 $B sync D || return 1; grep -q "up to date" out.txt || { tail -3 out.txt; fail "an untouched folder pulled from a tree edit isn't up to date"; }
 }
 
-for ITEM in ${ITEMS:-renames emptydirs}; do
+item_missingbase() { # a folder whose base snapshot is gone (retention) errored: sync reports the conflict, keep-both keeps both
+  echo base > A/x; expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  echo theirs > A/x; expect 0 $B push A || return 1; local g; g=$(gen)
+  echo ours > C/x
+  # (the folder's recorded base now names a snapshot that doesn't exist, as after retention dropped it)
+  python3 - "$SBCLOUD_NAME" "$(cd C && pwd -P)" <<'PY'
+import json,os,sys
+p=os.path.expanduser("~/.sb-cloud/%s.json"%sys.argv[1]); st=json.load(open(p))
+st[sys.argv[2]]["base"]="ab"*32; json.dump(st,open(p,"w"))
+PY
+  expect 4 $B sync C || return 1
+  grep -q "x" err.txt && grep -qi "two-way\|base.*gone" out.txt err.txt || { tail -3 out.txt err.txt; fail "the two-way fallback didn't report x"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "sync moved HEAD despite the conflict"; return 1; }
+  expect 0 $B push C --keep-both || return 1
+  expect 0 $B cat x || return 1; [ "$(cat out.txt)" = theirs ] || { fail "keep-both didn't keep theirs at x"; return 1; }
+  ls C/x.conflict-* >/dev/null 2>&1 && [ "$(cat C/x.conflict-*)" = ours ] || fail "keep-both didn't keep ours beside"
+}
+
+for ITEM in ${ITEMS:-renames emptydirs missingbase}; do
   if setup && "item_$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (backlog, items ${ITEMS:-renames emptydirs})"
+echo "PASS (backlog, items ${ITEMS:-renames emptydirs missingbase})"

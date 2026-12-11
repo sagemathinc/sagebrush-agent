@@ -90,6 +90,9 @@ enum Cmd {
     /// Files changed between two versions: REV is HEAD, HEAD~N, a snapshot id, or base:DIR (what DIR last matched).
     /// Default: base:. (or HEAD~1) to HEAD — "what did the others change since I last synced"
     Diff { from: Option<String>, to: Option<String> },
+    /// Delete the whole volume from the bucket: every snapshot, file and record, for everyone. It can't be undone.
+    /// NAME must be the volume's name (SBCLOUD_NAME) typed again, and --yes given; otherwise nothing is deleted
+    Destroy { name: String, #[arg(long)] yes: bool },
 }
 
 // ---------- configuration and credentials (never printed) ----------
@@ -1495,6 +1498,24 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
     Ok(())
 }
 
+/// Delete the volume (vols/<name>/ on the bucket: the repository, HEAD, the Trash, the bases) and this machine's
+/// records of it (folder state, key and index caches). Only with the name typed again and --yes.
+fn destroy(s: &Session, name: &str, yes: bool, out: &mut Out) -> Result<()> {
+    if name != s.c.name {
+        bail!("destroy: {name:?} is not this volume (SBCLOUD_NAME is {:?}); nothing was deleted", s.c.name);
+    }
+    if !yes {
+        bail!("destroy deletes volume {name:?} for everyone, every version, and can't be undone: add --yes to do it");
+    }
+    rt().block_on(async { s.op.delete_with("/").recursive(true).await }).map_err(|e| anyhow!("deleting volume {name:?}: {e}"))?;
+    for f in [state_path(s.c), s.c.key_cache(), s.c.index_cache(), s.c.key_cache().with_extension("pushing")] {
+        let _ = std::fs::remove_file(f);
+    }
+    out.say(format!("destroyed volume {name:?}"));
+    out.put("destroyed", name);
+    Ok(())
+}
+
 fn bases(s: &Session, out: &mut Out) -> Result<()> {
     let rows: Vec<serde_json::Value> = rt().block_on(async {
         let mut rows = vec![];
@@ -1531,7 +1552,7 @@ fn main() {
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
         let c = conf()?;
-        let s = Session::new(&c, !matches!(cli.cmd, Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases))?;
+        let s = Session::new(&c, !matches!(cli.cmd, Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases | Cmd::Destroy { .. }))?;
         let c = &s;
         Ok(match &cli.cmd {
             Cmd::Init => { init(c, &mut out)?; 0 }
@@ -1558,6 +1579,7 @@ fn main() {
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Bases => { bases(c, &mut out)?; 0 }
+            Cmd::Destroy { name, yes } => { destroy(c, name, *yes, &mut out)?; 0 }
             Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
             Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
                 Ok(()) => 0,

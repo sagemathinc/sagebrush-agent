@@ -4,7 +4,8 @@
 set -u
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 export SBCLOUD_NAME=e2e-$(date +%s) SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
-W=$(mktemp -d); cd "$W"; trap 'rm -rf "$W" ~/.sb-cloud/$SBCLOUD_NAME.json' EXIT
+# (the volume is destroyed on exit, pass or fail, so test volumes don't pile up on the bucket; SBCLOUD_KEEP=1 keeps it)
+W=$(mktemp -d); cd "$W"; trap '[ -n "${SBCLOUD_KEEP:-}" ] || $B destroy "$SBCLOUD_NAME" --yes >/dev/null 2>&1; rm -rf "$W" ~/.sb-cloud/$SBCLOUD_NAME.json' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { cat out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
 mkdir -p A/sub && echo one > A/a.txt && head -c 3000000 /dev/urandom > A/sub/big.bin

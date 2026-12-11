@@ -9,7 +9,10 @@ set -u
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 export SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
 ROOT=$(mktemp -d); STAMP=$(date +%s)
-trap 'chmod -R u+rwX "$ROOT" 2>/dev/null; rm -rf "$ROOT"; rm -f ~/.sb-cloud/cf-$STAMP-*.json' EXIT
+# (each item's volume is destroyed after the item, and the current one on exit; SBCLOUD_KEEP=1 keeps them)
+unset SBCLOUD_NAME  # (never an inherited volume: the trap below destroys the script's own volumes only)
+gone() { [ -n "${SBCLOUD_KEEP:-}" ] || [ -z "${SBCLOUD_NAME:-}" ] || $B destroy "$SBCLOUD_NAME" --yes >/dev/null 2>&1; }
+trap 'gone; chmod -R u+rwX "$ROOT" 2>/dev/null; rm -rf "$ROOT"; rm -f ~/.sb-cloud/cf-$STAMP-*.json' EXIT
 FAILED=""; ITEM=""
 fail() { echo "FAIL ($ITEM): $*"; return 1; }
 expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { tail -3 out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
@@ -165,7 +168,7 @@ item1c() { # (1, pinned for a merge's restore) the same, while the folder also h
 
 for ITEM in ${ITEMS:-1 1b 1c 2 3 4 5 6 7 8 9 10 11 12}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
-  cd "$ROOT"
+  cd "$ROOT"; gone
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
 echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 2 3 4 5 6 7 8 9 10 11 12})"

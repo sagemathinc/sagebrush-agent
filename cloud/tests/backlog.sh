@@ -74,9 +74,23 @@ PY
   ls C/x.conflict-* >/dev/null 2>&1 && [ "$(cat C/x.conflict-*)" = ours ] || fail "keep-both didn't keep ours beside"
 }
 
-for ITEM in ${ITEMS:-renames emptydirs missingbase}; do
+item_planconflicts() { # sync --plan hid conflicts: the plan names the paths both sides changed, and exits 4 like sync would
+  expect 0 $B pull --to C --delete || return 1
+  echo theirs > A/x; echo theirs-only > A/t; expect 0 $B push A || return 1; local g; g=$(gen)
+  echo ours-is-longer > C/x; echo ours-only > C/o
+  expect 4 $B sync C --plan --hash || return 1
+  grep -q "/x" err.txt out.txt || { tail -3 out.txt err.txt; fail "the plan didn't name x"; return 1; }
+  ! grep -q "/t\b\|/o\b" err.txt || { tail -3 err.txt; fail "the plan named a path only one side changed"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "the plan moved HEAD"; return 1; }
+  [ "$(cat C/x)" = ours-is-longer ] || { fail "the plan changed the folder"; return 1; }
+  # (with only different paths changed, the plan says the merge is clean, exit 0)
+  echo ours-is-longer > C/x.keep; cp A/x C/x
+  expect 0 $B sync C --plan || return 1
+}
+
+for ITEM in ${ITEMS:-renames emptydirs missingbase planconflicts}; do
   if setup && "item_$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (backlog, items ${ITEMS:-renames emptydirs missingbase})"
+echo "PASS (backlog, items ${ITEMS:-renames emptydirs missingbase planconflicts})"

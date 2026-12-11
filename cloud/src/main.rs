@@ -715,6 +715,69 @@ fn pull_done() -> jiff::Timestamp {
     jiff::Timestamp::now()
 }
 
+/// The paths a merge of `dir` with HEAD would stop on, for a dry run (no backup is stored, so the real merge can't
+/// run): those changed both locally since the base (by size and mtime, as `status` lists them) and in HEAD since the
+/// base (its tree diff), except paths both sides deleted, files theirs only renamed (an edit follows the rename),
+/// and files both sides changed to the same bytes (HEAD's version is read only for those, when the sizes match).
+/// Without a base (gone), every file that differs from HEAD is a conflict.
+fn plan_conflicts(s: &Session, dir: &Path, base: Option<&str>, head: &str) -> Result<Vec<String>> {
+    let repo = s.repo()?;
+    let hsnap = snapshot(repo, head)?;
+    // (path -> (local kind, theirs kind)), as /path
+    let ours: BTreeMap<String, char> = local_changes(s, dir, base.unwrap_or(head))?.into_iter().map(|(k, p)| (format!("/{p}"), k)).collect();
+    let mut theirs: BTreeMap<String, &'static str> = BTreeMap::new();
+    match base {
+        Some(b) => {
+            let bsnap = snapshot(repo, b)?;
+            for c in repo.diff_trees(Some(bsnap.tree), hsnap.tree).map_err(|e| anyhow!("{e}"))? {
+                match c {
+                    rustic_core::TreeChange::Added(p) => { theirs.insert(strip_vol(&p), "added"); }
+                    rustic_core::TreeChange::Removed(p) => { theirs.insert(strip_vol(&p), "removed"); }
+                    rustic_core::TreeChange::Modified(p) => { theirs.insert(strip_vol(&p), "modified"); }
+                    rustic_core::TreeChange::Renamed { from, to } => {
+                        theirs.insert(strip_vol(&from), "renamed");
+                        theirs.insert(strip_vol(&to), "added");
+                    }
+                }
+            }
+        }
+        // (two-way: the local list is already against HEAD. A file only one side has is kept (`+`: only ours; `-`:
+        //  only theirs); a file both have, differently, is a conflict)
+        None => {
+            for (p, k) in &ours {
+                if *k == 'M' {
+                    theirs.insert(p.clone(), "modified");
+                }
+            }
+        }
+    }
+    let mut out = vec![];
+    for (p, k) in &ours {
+        let Some(t) = theirs.get(p) else { continue };
+        match (k, *t) {
+            ('-', "removed") => continue,  // (both deleted it)
+            ('M', "renamed") => continue,  // (theirs moved it, ours edited it: the edit follows)
+            ('-', "renamed") => continue,  // (ours deleted what theirs moved: theirs' copy stays, nothing lost)
+            _ => {}
+        }
+        // (both have it now: the same bytes on both sides is no conflict)
+        if *k != '-' && *t != "removed" {
+            let local = dir.join(p.trim_start_matches('/'));
+            if let (Ok(md), Ok(node)) = (std::fs::metadata(&local), repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}{p}"))) {
+                if node.is_file() && md.is_file() && md.len() == node.meta.size {
+                    let f = repo.open_file(&node).map_err(|e| anyhow!("{e}"))?;
+                    let remote = repo.read_file_at(&f, 0, node.meta.size as usize).map_err(|e| anyhow!("{e}"))?;
+                    if std::fs::read(&local)? == remote.as_ref() {
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(format!("{p} (yours: {}, theirs: {t})", match k { '+' => "added", 'M' => "changed", _ => "deleted" }));
+    }
+    Ok(out)
+}
+
 /// The folder's base, if its snapshot can still be read. One that is gone (retention dropped it) is None: the merge
 /// is then two-way, so every difference is a conflict and keep-both keeps both versions. Any other read error is an
 /// error.
@@ -1249,6 +1312,17 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     if plan {
         out.say(format!("plan: merge with HEAD {} (generation {}) against base {}", short(&head.snapshot), head.generation,
             base.as_deref().map(short).unwrap_or("none")));
+        // (the paths the merge would stop on, found without writing anything: see plan_conflicts)
+        let conflicts = plan_conflicts(s, &dir, base.as_deref(), &head.snapshot)?;
+        out.put("conflicts", &conflicts);
+        if !conflicts.is_empty() {
+            if require_clean {
+                return Ok(Err(MergeStop::Conflicts(format!(
+                    "plan: both changed, and the merge would stop on {} conflict(s):\n    {}\n  (found by comparing files; \
+                     the real sync merges by content)", conflicts.len(), conflicts.join("\n    ")))));
+            }
+            out.say(format!("plan: {} path(s) both changed, kept both by --keep-both:\n    {}", conflicts.len(), conflicts.join("\n    ")));
+        }
         return Ok(Ok(()));
     }
     // (our backup's trees aren't in the index this session loaded: open the repository again, once)

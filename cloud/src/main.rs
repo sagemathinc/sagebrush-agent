@@ -1131,6 +1131,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
             let paths: Vec<String> = conflicts.iter().map(|c| match c {
                 rustic_core::MergeConflict::BothChanged { path, .. } => format!("both changed: {}", strip_vol(path)),
                 rustic_core::MergeConflict::DeletedVsChanged { path, .. } => format!("deleted vs changed: {}", strip_vol(path)),
+                rustic_core::MergeConflict::ModeBothChanged { path } => format!("both changed the mode of the directory {}", strip_vol(path)),
                 _ => format!("{c:?}"),
             }).collect();
             out.put("conflicts", &paths);
@@ -1150,6 +1151,8 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
                 format!("deleted on one side, changed on the other: {} ({kept} kept)", strip_vol(path)),
             rustic_core::MergeConflict::Renamed { from, to, by } =>
                 format!("renamed by {by}: {} -> {} (the other side's version followed)", strip_vol(from), strip_vol(to)),
+            rustic_core::MergeConflict::ModeBothChanged { path } =>
+                format!("both changed the mode of the directory {}: theirs kept", strip_vol(path)),
             _ => format!("{c:?}"),
         };
         out.say(format!("  {line}"));

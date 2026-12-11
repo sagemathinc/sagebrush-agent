@@ -143,9 +143,29 @@ item12() { # a permission-only change in a pulled folder was discarded: it reach
   [ "$(stat -c %a F/x 2>/dev/null || stat -f %Lp F/x)" = 755 ] || fail "the mode change did not reach HEAD"
 }
 
-for ITEM in ${ITEMS:-1 2 3 4 5 6 7 8 9 10 11 12}; do
+item1b() { # (1, pinned for sync's clean pull) theirs rewrote x to other bytes with the same size and mtime: sync brings them
+  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  touch -r A/x ref && printf 'TTTT\n' > A/x && touch -r ref A/x
+  expect 0 $B push A || return 1
+  expect 0 $B sync C || return 1
+  [ "$(cat C/x)" = TTTT ] || fail "sync's pull kept the old bytes (same size and mtime)"
+}
+
+item1c() { # (1, pinned for a merge's restore) the same, while the folder also has a change of its own: the merge brings them
+  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  touch -r A/x ref && printf 'TTTT\n' > A/x && touch -r ref A/x
+  expect 0 $B push A || return 1
+  echo mine > C/w
+  expect 0 $B sync C || return 1
+  [ "$(cat C/x)" = TTTT ] || { fail "the merge's restore kept the old bytes (same size and mtime)"; return 1; }
+  [ "$(cat C/w)" = mine ] || fail "the merge lost the folder's own change"
+}
+
+for ITEM in ${ITEMS:-1 1b 1c 2 3 4 5 6 7 8 9 10 11 12}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 2 3 4 5 6 7 8 9 10 11 12})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 2 3 4 5 6 7 8 9 10 11 12})"

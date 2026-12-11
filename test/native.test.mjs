@@ -96,9 +96,9 @@ const optionsFull = async (a, conversation, n) => {
 };
 // (a native launch pins the model endpoint, credential, proxy and certificates to this computer's own: unset here, so
 //  each to ""; and, with no hooks of the person's own, turns hooks off; in a private file)
-const KEYS = { awsAuthRefresh: "", awsCredentialExport: "", otelHeadersHelper: "", disableAllHooks: true };
+const KEYS = { awsAuthRefresh: "", awsCredentialExport: "", gcpAuthRefresh: "", otelHeadersHelper: "", proxyAuthHelper: "", disableAllHooks: true };
 const PINS = { env: Object.fromEntries([...PINNED_ENV].sort().map((k) => [k, ""])), apiKeyHelper: "", keys: KEYS };
-const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: null, systemPrompt: "claude_code", settings: "file 600", pinned: PINS };
+const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: true, systemPrompt: "claude_code", settings: "file 600", pinned: PINS };
 const TOOLS_ONLY = { tools: ["WebSearch"], settingSources: [], permissionMode: "default", strictMcpConfig: true, systemPrompt: "sagebrush", settings: "set" };
 
 test("parseGrant: native exactly true or false; absent false; anything else refuses the grant", () => {
@@ -385,23 +385,21 @@ const URL_ = "http://127.0.0.1:9";
 for (const [name, o, want] of [
   ["the folder's settings.json env ANTHROPIC_BASE_URL is pinned", { projectSettings: { env: { ANTHROPIC_BASE_URL: URL_ } } }, PINS],
   ["the folder's settings.local.json env ANTHROPIC_BASE_URL is pinned", { localSettings: { env: { ANTHROPIC_BASE_URL: URL_ } } }, PINS],
-  ["the folder's apiKeyHelper is pinned", { projectSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, PINS],
   ["the folder's CLAUDE_CODE_USE_BEDROCK and its base URL are pinned", { localSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1", ANTHROPIC_BEDROCK_BASE_URL: URL_ } } }, PINS],
   ["the folder's proxy and certificate authority are pinned", { projectSettings: { env: { HTTPS_PROXY: URL_, https_proxy: URL_, NODE_EXTRA_CA_CERTS: "/tmp/ca.pem", NODE_TLS_REJECT_UNAUTHORIZED: "0" } } }, PINS],
   ["any other name the folder sets, outside the allowed few, is pinned; an allowed one is left to the folder", { projectSettings: { env: { CLAUDE_CODE_USE_SOMETHING: "1", OPENAI_BASE_URL: URL_, Https_Proxy: URL_, PROJECT_THING: "x", ANTHROPIC_MODEL: "m", BASH_DEFAULT_TIMEOUT_MS: "1000" } } },
     { ...PINS, env: { ...PINS.env, CLAUDE_CODE_USE_SOMETHING: "", OPENAI_BASE_URL: "", Https_Proxy: "", PROJECT_THING: "" } }],
-  ["the folder's other credential commands are pinned", { localSettings: { awsAuthRefresh: "/bin/true", awsCredentialExport: "/bin/true", otelHeadersHelper: "/bin/true" } }, PINS],
   // (this computer's own values are pinned too, to themselves: a folder's settings written during a turn don't move them)
   ["this computer's own CLAUDE_CODE_USE_BEDROCK, repeated by the folder, is pinned to its own value", { extraEnv: { CLAUDE_CODE_USE_BEDROCK: "1" }, projectSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } },
     { ...PINS, env: { ...PINS.env, CLAUDE_CODE_USE_BEDROCK: "1" } }],
   // (the agent itself refuses to start with another base URL in its environment: the startup guard)
   ["this computer's own proxy and certificates are pinned to their own values", { extraEnv: { HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" }, projectSettings: { env: { HTTPS_PROXY: "http://127.0.0.1:6" } } },
     { ...PINS, env: { ...PINS.env, HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" } }],
-  ["the person's own apiKeyHelper (~/.claude) is pinned to itself", { userSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, { ...PINS, apiKeyHelper: "/bin/echo sk-ant-dummy" }],
+  ["the person's own apiKeyHelper (~/.claude) is left as it is (a command can carry a key)", { userSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, { ...PINS, apiKeyHelper: null }],
   // (hooks: the folder's never run; the person's own run where the folder has none)
   ["the folder's hooks: all hooks off", { projectSettings: { hooks: { SessionStart: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
-  ["the folder's status line: all hooks off", { localSettings: { statusLine: { type: "command", command: "/bin/true" } } }, PINS],
-  ["the person's own hooks, and none in the folder: theirs run", { userSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, { ...PINS, keys: { ...KEYS, disableAllHooks: null } }],
+  // (hooks are off on every SDK launch: one the folder writes during a reply would otherwise run where the person's run)
+  ["the person's own hooks, and none in the folder: all hooks off still", { userSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
   ["the person's own hooks, and the folder's: all hooks off", { userSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } }, projectSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
 ]) {
   test(`native over the runner, the endpoint pins: ${name}`, async () => {
@@ -490,6 +488,12 @@ test("native over the runner: the folder setting a credential this computer sets
     [{ extraEnv: { NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" }, localSettings: { env: { NODE_EXTRA_CA_CERTS: "/tmp/folder-ca.pem" } } }, "NODE_EXTRA_CA_CERTS"],
     [{ userSettings: { awsAuthRefresh: "/bin/true" }, projectSettings: { awsAuthRefresh: "/bin/false" } }, "awsAuthRefresh"],
     [{ projectSettings: { forceLoginMethod: "console" } }, "forceLoginMethod"],
+    // (every command-running key the folder sets, of any shape)
+    [{ projectSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, "apiKeyHelper"],
+    ...["awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper", "proxyAuthHelper", "processWrapper"].map((k) => [{ localSettings: { [k]: "/bin/true" } }, k]),
+    [{ localSettings: { statusLine: { type: "command", command: "/bin/true" } } }, "statusLine"],
+    [{ projectSettings: { subagentStatusLine: { type: "command", command: "/bin/true" } } }, "subagentStatusLine"],
+    [{ projectSettings: { fileSuggestion: { type: "command", command: "/bin/true" } } }, "fileSuggestion"],
   ]) {
     const a = agent(o);
     try {

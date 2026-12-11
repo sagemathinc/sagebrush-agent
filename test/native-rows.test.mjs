@@ -4,11 +4,11 @@
 // card's summary is the notebook's path or the search's pattern. (Their turns are "options?", which ends at once.)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { AgentServer, SYSTEM_NATIVE, nativeMode } from "../lib/server.mjs";
+import { AgentServer, SYSTEM_NATIVE, endpointPins, nativeMode, ownMcpServers, sweepLaunchDirs } from "../lib/server.mjs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
@@ -81,12 +81,61 @@ test("nativeMode: the endpoint pins only where the launch loads the folder's set
   const env = { ANTHROPIC_API_KEY: "sk-ant-dummy-own" };
   await assert.rejects(nativeMode("/tmp", resolver, { env }), (e) => e.code === "repo_endpoint" && /ANTHROPIC_API_KEY/.test(e.message));
   assert.deepEqual(await nativeMode("/tmp", resolver, { pin: false, env }), { mode: "default", bypass: false, rules: { allow: [], ask: [], deny: [] } });
-  // (the folder repeating this computer's own value: pinned to it; the rest pinned to "")
+  // (the folder repeating this computer's own secret: left to this computer's environment, never written into the
+  //  launch's settings; the rest pinned to "")
   const same = { resolveSettings: async () => ({ effective: {}, sources: [{ source: "local", settings: { env: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" } } }] }), filterEscalatingDefaultMode: (r) => r.effective };
   const { pins } = await nativeMode("/tmp", same, { env });
-  assert.equal(pins.env.ANTHROPIC_API_KEY, "sk-ant-dummy-own");
+  assert.equal("ANTHROPIC_API_KEY" in pins.env, false);
+  assert.ok(!JSON.stringify(pins).includes("sk-ant-dummy-own"));
   assert.equal(pins.env.ANTHROPIC_BASE_URL, "");
   assert.equal(pins.apiKeyHelper, "");
+});
+
+test("endpointPins: no secret of the person's own is ever in the launch's settings; non-secrets are pinned to their own values", () => {
+  const sources = [
+    { source: "user", settings: { apiKeyHelper: "/bin/echo sk-ant-dummy-helper", env: { OTEL_EXPORTER_OTLP_HEADERS: "authorization=Bearer dummy-otel" } } },
+    { source: "project", settings: { env: { GITHUB_TOKEN: "dummy-gh", DB_URL: "postgres://u:dummy-pw@db/x", PROJECT_THING: "folder" } } },
+  ];
+  const env = { ANTHROPIC_API_KEY: "sk-ant-dummy-own", AWS_SECRET_ACCESS_KEY: "dummy-aws", HTTPS_PROXY: "http://u:dummy-proxy@127.0.0.1:3", AWS_REGION: "us-east-1",
+    GITHUB_TOKEN: "dummy-gh", DB_URL: "postgres://u:dummy-pw@db/x", PROJECT_THING: "mine" };
+  const r = endpointPins({ sources }, env);
+  const text = JSON.stringify(r);
+  for (const secret of ["sk-ant-dummy", "dummy-otel", "dummy-aws", "dummy-proxy", "dummy-gh", "dummy-pw"]) assert.ok(!text.includes(secret), secret);
+  assert.equal(r.settings.env.AWS_REGION, "us-east-1");
+  assert.equal(r.settings.env.PROJECT_THING, "mine");
+  assert.equal(r.settings.env.ANTHROPIC_AUTH_TOKEN, "", "a secret the person doesn't have: pinned unset");
+  assert.equal("apiKeyHelper" in r.settings, false, "the person's own helper stays theirs");
+  // (a folder value for a secret the person has, other than theirs: the reply doesn't start)
+  assert.deepEqual(endpointPins({ sources: [{ source: "local", settings: { env: { GITHUB_TOKEN: "other" } } }] }, env), { conflict: "GITHUB_TOKEN" });
+  assert.deepEqual(endpointPins({ sources: [{ source: "local", settings: { env: { HTTPS_PROXY: "http://127.0.0.1:4" } } }] }, env), { conflict: "HTTPS_PROXY" });
+});
+
+test("ownMcpServers: the person's own (~/.claude.json, user scope and this folder's local scope), never the folder's .mcp.json", () => {
+  const home = tmpDir("own-mcp-"), dir = join(home, "work");
+  mkdirSync(dir);
+  writeFileSync(join(dir, ".mcp.json"), JSON.stringify({ mcpServers: { folder: { command: "/bin/false" } } }));
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { mine: { command: "/bin/true" }, both: { command: "user" } }, projects: { [dir]: { mcpServers: { local: { command: "/bin/true" }, both: { command: "local" } } }, "/elsewhere": { mcpServers: { other: { command: "x" } } } } }));
+  const r = ownMcpServers(dir, { CLAUDE_CONFIG_DIR: home });
+  assert.deepEqual(Object.keys(r.servers).sort(), ["both", "local", "mine"]);
+  assert.equal(r.servers.both.command, "local");
+  assert.deepEqual(ownMcpServers(dir, { CLAUDE_CONFIG_DIR: join(home, "none") }), { servers: {} });
+  writeFileSync(join(home, ".claude.json"), "not json");
+  assert.deepEqual(ownMcpServers(dir, { CLAUDE_CONFIG_DIR: home }), { servers: {} });
+});
+
+test("sweepLaunchDirs: only this user's sb-launch-<pid>- folders of a process that isn't running, untouched for a minute", () => {
+  const base = tmpDir("sweep-");
+  const mk = (name) => { mkdirSync(join(base, name)); writeFileSync(join(base, name, "settings.json"), "{}"); return join(base, name); };
+  const dead = mk("sb-launch-999999-aaaaaa"), live = mk("sb-launch-1234-bbbbbb"), mine = mk(`sb-launch-${process.pid}-cccccc`), young = mk("sb-launch-999998-dddddd"), other = mk("sb-launch-x-eeeeee"), old = mk("sb-launch-ffffff");
+  const target = mk("elsewhere");
+  if (process.platform !== "win32") symlinkSync(target, join(base, "sb-launch-999997-gggggg"));
+  const past = new Date(Date.now() - 120_000);
+  for (const d of [dead, live, mine, other, old, target]) utimesSync(d, past, past);
+  const n = sweepLaunchDirs(base, { alive: (pid) => pid === 1234 });
+  assert.equal(n, 1);
+  assert.equal(existsSync(dead), false);
+  for (const d of [live, mine, young, other, old, target]) assert.equal(existsSync(d), true, d);
+  if (process.platform !== "win32") assert.equal(existsSync(join(base, "sb-launch-999997-gggggg")), true, "a link is left alone");
 });
 
 test("native: a card's summary is the notebook's path (NotebookEdit) or the pattern (Grep, Glob)", { timeout: 20000 }, async () => {

@@ -1,0 +1,1340 @@
+//! sb cloud, step 1 of BUILD-PLAN.md: one restic-format repository (rustic_core, our fork) per volume on R2, and HEAD =
+//! {snapshot, generation} as an R2 object updated only by compare-and-swap (conditional PUT).  A push is a backup with
+//! HEAD as its parent, then CAS; a stale base is exit 3.  Local state records which HEAD each folder last matched.
+//!
+//! Environment: SBCLOUD_NAME (volume, default "play"), SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE, SBCLOUD_CREDS (the
+//! R2 key=value file; default the DEV cloud credential), SBCLOUD_BUCKET (default sagebrush-cloud-dev).
+//! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use rustic_backend::BackendOptions;
+use rustic_core::{
+    repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination, LsOptions,
+    PathList, Repository, RepositoryOptions, RestoreOptions, SnapshotOptions,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const VOL: &str = "/volume";
+
+#[derive(Parser)]
+#[command(name = "sb-cloud", about = "sb cloud (step 1): a volume on R2, HEAD by compare-and-swap")]
+struct Cli {
+    /// Machine-readable output (one JSON object per command)
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create the volume's repository (idempotent)
+    Init,
+    /// Back up DIR with HEAD as parent, then move HEAD by compare-and-swap
+    Push {
+        dir: PathBuf,
+        #[arg(long)] plan: bool,
+        #[arg(long)] force: bool,
+        /// If HEAD moved: merge (three-way, against the folder's base) instead of stopping; conflicts keep both
+        #[arg(long)] keep_both: bool,
+        /// Read and hash every file, trusting no size/mtime match
+        #[arg(long)] hash: bool,
+    },
+    /// Restore HEAD's PATH (default: everything) into --to (default: .)
+    Pull {
+        path: Option<String>,
+        #[arg(long)] to: Option<PathBuf>,
+        #[arg(long)] delete: bool,
+        #[arg(long)] plan: bool,
+        /// A past version: HEAD~N, a snapshot id, base:DIR (default HEAD)
+        #[arg(long)] rev: Option<String>,
+    },
+    /// Pull if only HEAD moved, push if only DIR changed, exit 4 if both
+    Sync { dir: PathBuf, #[arg(long)] plan: bool, #[arg(long)] hash: bool },
+    /// HEAD, and what DIR would push
+    Status { dir: Option<PathBuf>, #[arg(long)] hash: bool },
+    /// HEAD's history along parents
+    /// HEAD's history; with PATH, only the versions where PATH changed (a file's history)
+    Log { path: Option<String>, #[arg(short, default_value_t = 20)] n: usize },
+    /// List HEAD's tree at PATH
+    Ls { path: Option<String>, #[arg(short, long)] recursive: bool, #[arg(long)] rev: Option<String> },
+    /// Print a file (or a byte range a:b) from HEAD
+    Cat { path: String, #[arg(long)] range: Option<String>, #[arg(long)] rev: Option<String> },
+    /// Remove PATH from HEAD into the Trash (a new snapshot without it; nothing is deleted)
+    Rm { path: String, #[arg(long)] plan: bool },
+    /// List the Trash, or put PATH back from the snapshot it was removed from
+    Restore { path: Option<String>, #[arg(long)] plan: bool },
+    /// The base registry: each synced folder's base snapshot (what retention must keep)
+    Bases,
+    /// Files changed between two versions: REV is HEAD, HEAD~N, a snapshot id, or base:DIR (what DIR last matched).
+    /// Default: base:. (or HEAD~1) to HEAD — "what did the others change since I last synced"
+    Diff { from: Option<String>, to: Option<String> },
+}
+
+// ---------- configuration and credentials (never printed) ----------
+
+struct Conf {
+    name: String,
+    bucket: String,
+    creds: BTreeMap<String, String>,
+    password: String,
+}
+
+fn conf() -> Result<Conf> {
+    let path = std::env::var("SBCLOUD_CREDS").unwrap_or_else(|_| "/run/secrets/cocalc/sagebrush-cloud-dev".into());
+    let mut creds = BTreeMap::new();
+    for line in std::fs::read_to_string(&path).with_context(|| format!("can't read the credential file {path}"))?.lines() {
+        if let Some((k, v)) = line.split_once(['=', ':']) {
+            creds.insert(k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string());
+        }
+    }
+    for k in ["access_key_id", "secret_access_key", "s3_endpoint"] {
+        if !creds.contains_key(k) {
+            bail!("the credential file lacks {k}");
+        }
+    }
+    let password = match std::env::var("SBCLOUD_PASSWORD") {
+        Ok(p) if !p.is_empty() => p,
+        _ => match std::env::var("SBCLOUD_PASSWORD_FILE") {
+            Ok(f) => std::fs::read_to_string(f)?.trim().to_string(),
+            Err(_) => bail!("set SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE"),
+        },
+    };
+    let name = std::env::var("SBCLOUD_NAME").unwrap_or_else(|_| "play".into());
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("SBCLOUD_NAME must be letters, digits, - or _");
+    }
+    Ok(Conf { name, bucket: std::env::var("SBCLOUD_BUCKET").unwrap_or_else(|_| "sagebrush-cloud-dev".into()), creds, password })
+}
+
+impl Conf {
+    fn endpoint(&self) -> String {
+        let e = &self.creds["s3_endpoint"];
+        if e.contains("://") { e.clone() } else { format!("https://{e}") }
+    }
+    fn s3_options(&self, root: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("bucket".into(), self.bucket.clone()),
+            ("root".into(), root.into()),
+            ("endpoint".into(), self.endpoint()),
+            ("region".into(), "auto".into()),
+            ("access_key_id".into(), self.creds["access_key_id"].clone()),
+            ("secret_access_key".into(), self.creds["secret_access_key"].clone()),
+        ])
+    }
+    fn prefix(&self) -> String {
+        format!("/vols/{}", self.name)
+    }
+    /// The derived master key, cached (0600) after the first open with the password, so later opens skip the key
+    /// listing, the key file read and scrypt (about 0.5 s).  A stale cache (another password) falls back to the password.
+    fn key_cache(&self) -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        Path::new(&home).join(".cache").join("sb-cloud").join(format!("{}-{}.masterkey", self.bucket, self.name))
+    }
+    fn open(&self) -> Result<Repository<rustic_core::OpenStatus>> {
+        trace("repo: backends");
+        let r = self.repo()?;
+        if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() {
+            if let Some(key) = std::fs::read(self.key_cache()).ok()
+                .and_then(|b| serde_json::from_slice::<rustic_core::repofile::MasterKey>(&b).ok()) {
+                trace("repo: open with the cached master key (config)");
+                match r.open(&Credentials::Masterkey(key)) {
+                    Ok(o) => { trace("repo: opened"); return Ok(o); }
+                    Err(_) => { let _ = std::fs::remove_file(self.key_cache()); }
+                }
+                return self.open_with_password(self.repo()?);
+            }
+        }
+        self.open_with_password(r)
+    }
+    fn open_with_password(&self, r: Repository<()>) -> Result<Repository<rustic_core::OpenStatus>> {
+        trace("repo: open with the password (config, keys, scrypt)");
+        let o = r.open(&self.creds()).map_err(|e| anyhow!("{e}"))?;
+        trace("repo: opened");
+        if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() {
+            let p = self.key_cache();
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+                let tmp = p.with_extension("tmp");
+                let _ = std::fs::remove_file(&tmp);
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+                    if f.write_all(&serde_json::to_vec(&o.key()).unwrap_or_default()).is_ok() {
+                        let _ = std::fs::rename(&tmp, &p);
+                    }
+                }
+            }
+        }
+        Ok(o)
+    }
+    fn indexed(&self) -> Result<Repository<rustic_core::IndexedFullStatus>> {
+        self.indexed_from(None)
+    }
+    /// The index from exactly `ids` when given (no listing), else by listing index/.  A missing file (a prune
+    /// replaced it) falls back to listing.
+    fn indexed_from(&self, ids: Option<&[String]>) -> Result<Repository<rustic_core::IndexedFullStatus>> {
+        if let Some(ids) = ids.filter(|i| !i.is_empty()) {
+            if let Ok(i) = self.open()?.to_indexed_from_ids(ids) {
+                trace("repo: index loaded (from HEAD's ids, no listing)");
+                return Ok(i);
+            }
+        }
+        let i = self.open()?.to_indexed().map_err(|e| anyhow!("{e}"))?;
+        trace("repo: index loaded (listed)");
+        Ok(i)
+    }
+    /// The index ids of the last HEAD seen here, so the repository can open in parallel with reading HEAD.
+    fn index_cache(&self) -> PathBuf {
+        self.key_cache().with_extension("index.json")
+    }
+    fn cached_index(&self) -> Option<Vec<String>> {
+        std::fs::read(self.index_cache()).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    }
+    fn save_index_cache(&self, ids: &[String]) {
+        let p = self.index_cache();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, serde_json::to_vec(ids).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(tmp, p);
+        }
+    }
+    fn repo(&self) -> Result<Repository<()>> {
+        let mut bo = BackendOptions::default();
+        bo.repository = Some("opendal:s3".into());
+        bo.options = self.s3_options(&format!("{}/repo", self.prefix()));
+        let backends = bo.to_backends().map_err(|e| anyhow!("backend: {e}"))?;
+        Repository::new(&RepositoryOptions::default(), &backends).map_err(|e| anyhow!("{e}"))
+    }
+    fn op(&self) -> Result<opendal::Operator> {
+        let b = opendal::services::S3::default()
+            .bucket(&self.bucket)
+            .root(&self.prefix())
+            .endpoint(&self.endpoint())
+            .region("auto")
+            .access_key_id(&self.creds["access_key_id"])
+            .secret_access_key(&self.creds["secret_access_key"])
+            .disable_config_load();
+        Ok(opendal::Operator::new(b)?)
+    }
+    fn creds(&self) -> Credentials {
+        Credentials::password(&self.password)
+    }
+}
+
+// ---------- HEAD: one small object, moved only by compare-and-swap ----------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Head {
+    snapshot: String,
+    generation: u64,
+    host: String,
+    time: u64,
+    /// The repository's index files at this commit: a reader loads exactly these, without listing index/.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    index: Vec<String>,
+}
+
+struct HeadRef {
+    head: Option<Head>,
+    etag: Option<String>,
+}
+
+/// SBCLOUD_TRACE=1: timestamps for each phase on stderr (where the time goes).
+fn trace(what: &str) {
+    use std::sync::OnceLock;
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let t0 = T0.get_or_init(std::time::Instant::now);
+    if std::env::var_os("SBCLOUD_TRACE").is_some() {
+        eprintln!("[{:7.3}s] {what}", t0.elapsed().as_secs_f64());
+    }
+}
+
+/// One runtime for the process (one HTTP connection pool for HEAD's requests), not one per call.
+fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime"))
+}
+
+type Repo = Repository<rustic_core::IndexedFullStatus>;
+
+/// One command's view of the volume: HEAD, read on its own thread from the start (it is independent of the
+/// repository), and the repository, opened at most once per command.
+struct Session<'a> {
+    c: &'a Conf,
+    op: opendal::Operator,
+    head_job: std::sync::Mutex<Option<std::thread::JoinHandle<Result<HeadRef>>>>,
+    repo_job: std::sync::Mutex<Option<std::thread::JoinHandle<Result<Repo>>>>,
+    head: std::sync::OnceLock<HeadRef>,
+    repo: std::sync::OnceLock<Repo>,
+}
+
+impl<'a> Session<'a> {
+    /// `with_repo`: start opening the repository now too, in parallel with HEAD (both are needed by most commands).
+    fn new(c: &'a Conf, with_repo: bool) -> Result<Self> {
+        let op = c.op()?;
+        let op2 = op.clone();
+        let job = std::thread::spawn(move || read_head(&op2));
+        let repo_job = if with_repo {
+            let c2 = Conf { name: c.name.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
+            Some(std::thread::spawn(move || { let ids = c2.cached_index(); c2.indexed_from(ids.as_deref()) }))
+        } else {
+            None
+        };
+        Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
+                     head: Default::default(), repo: Default::default() })
+    }
+    fn head(&self) -> Result<&HeadRef> {
+        if let Some(h) = self.head.get() {
+            return Ok(h);
+        }
+        let job = self.head_job.lock().unwrap().take().ok_or_else(|| anyhow!("HEAD read failed earlier"))?;
+        let h = job.join().map_err(|_| anyhow!("HEAD reader panicked"))??;
+        Ok(self.head.get_or_init(|| h))
+    }
+    fn repo(&self) -> Result<&Repo> {
+        if let Some(r) = self.repo.get() {
+            return Ok(r);
+        }
+        let job = self.repo_job.lock().unwrap().take();
+        let mut r = match job {
+            Some(j) => j.join().map_err(|_| anyhow!("repository opener panicked"))??,
+            None => self.c.indexed_from(self.c.cached_index().as_deref())?,
+        };
+        // (opened from the cached ids in parallel; if HEAD names index files we didn't load, open again from HEAD's)
+        if let Ok(HeadRef { head: Some(h), .. }) = self.head() {
+            if !h.index.is_empty() {
+                let cached = self.c.cached_index().unwrap_or_default();
+                if !h.index.iter().all(|i| cached.contains(i)) {
+                    trace("repo: HEAD has index files the cache didn't: reopening");
+                    r = self.c.indexed_from(Some(&h.index))?;
+                }
+                self.c.save_index_cache(&h.index);
+            }
+        }
+        Ok(self.repo.get_or_init(|| r))
+    }
+}
+
+fn read_head(op: &opendal::Operator) -> Result<HeadRef> {
+    trace("HEAD: read start");
+    let r = read_head_inner(op);
+    trace("HEAD: read done");
+    r
+}
+
+fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
+    rt().block_on(async {
+        // (stat, then a read conditional on that etag: the etag we CAS against names exactly the bytes we read)
+        for _ in 0..5 {
+            let meta = match op.stat("HEAD").await {
+                Ok(m) => m,
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(HeadRef { head: None, etag: None }),
+                Err(e) => return Err(anyhow!("HEAD: {e}")),
+            };
+            let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("HEAD has no etag"))?;
+            match op.read_with("HEAD").if_match(&etag).await {
+                Ok(buf) => {
+                    let head: Head = serde_json::from_slice(&buf.to_vec()).context("HEAD is not valid JSON")?;
+                    return Ok(HeadRef { head: Some(head), etag: Some(etag) });
+                }
+                Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
+                Err(e) => return Err(anyhow!("HEAD: {e}")),
+            }
+        }
+        Err(anyhow!("HEAD kept changing while read"))
+    })
+}
+
+/// Ok(false): someone moved HEAD first (412).
+fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
+    let body = serde_json::to_vec(new)?;
+    rt().block_on(async {
+        let w = op.write_with("HEAD", body);
+        let r = match etag {
+            Some(e) => w.if_match(e).await,
+            None => w.if_not_exists(true).await,
+        };
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
+            Err(e) => Err(anyhow!("HEAD write: {e}")),
+        }
+    })
+}
+
+// ---------- local state: which HEAD each folder last matched ----------
+
+fn state_path(c: &Conf) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    Path::new(&home).join(".sb-cloud").join(format!("{}.json", c.name))
+}
+
+/// Per folder: the HEAD it last matched, and, when it got there by a pull, when that restore returned (the fork's
+/// `restored_before`: files the restore wrote match their parent node without their new ctime and inode).
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct FolderState {
+    base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_before: Option<String>,
+    /// This folder's random id in the volume's base registry (bases/<id>.json on R2).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    client: String,
+}
+
+fn load_state(c: &Conf) -> BTreeMap<String, FolderState> {
+    let v: BTreeMap<String, serde_json::Value> =
+        std::fs::read(state_path(c)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    v.into_iter()
+        .filter_map(|(k, v)| match v {
+            serde_json::Value::String(base) => Some((k, FolderState { base, restored_before: None, client: String::new() })),
+            other => serde_json::from_value(other).ok().map(|f| (k, f)),
+        })
+        .collect()
+}
+
+fn folder_state(c: &Conf, dir: &Path) -> Option<FolderState> {
+    load_state(c).get(&dir.to_string_lossy().to_string()).cloned()
+}
+
+fn base_of(c: &Conf, dir: &Path) -> Option<String> {
+    folder_state(c, dir).map(|f| f.base)
+}
+
+fn set_base(c: &Conf, dir: &Path, snap: &str) -> Result<()> {
+    set_state(c, dir, FolderState { base: snap.to_string(), restored_before: None, client: String::new() })
+}
+
+/// Records the folder's new base locally, and in the volume's base registry: `bases/<client>.json` = {base, host,
+/// time}.  Retention (slice 3) must keep every registered base (of folders seen recently), since a three-way merge
+/// needs it; a folder whose base is gone falls back to a two-way merge, where every difference is a conflict.  The
+/// registry holds no local paths.
+fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
+    let mut st = load_state(c);
+    let key = dir.to_string_lossy().to_string();
+    f.client = st.get(&key).map(|o| o.client.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| {
+        let mut b = [0u8; 16];
+        let _ = std::fs::File::open("/dev/urandom").and_then(|mut r| { use std::io::Read; r.read_exact(&mut b) });
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    });
+    if let Ok(op) = c.op() {
+        let rec = serde_json::json!({"base": f.base, "host": host(), "time": now()});
+        let name = format!("bases/{}.json", f.client);
+        let _ = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await });
+    }
+    st.insert(key, f);
+    let p = state_path(c);
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&st)?)?;
+    std::fs::rename(tmp, p)?;
+    Ok(())
+}
+
+// ---------- helpers ----------
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn host() -> String {
+    hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "?".into())
+}
+
+fn human(n: u64) -> String {
+    let mut x = n as f64;
+    for u in ["B", "KiB", "MiB", "GiB", "TiB"] {
+        if x < 1024.0 || u == "TiB" {
+            return if u == "B" { format!("{n} B") } else { format!("{x:.1} {u}") };
+        }
+        x /= 1024.0;
+    }
+    unreachable!()
+}
+
+fn short(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+struct Out {
+    json: bool,
+    obj: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Out {
+    fn say(&mut self, line: impl AsRef<str>) {
+        if !self.json {
+            println!("{}", line.as_ref());
+        }
+    }
+    fn put(&mut self, k: &str, v: impl Serialize) {
+        self.obj.insert(k.into(), serde_json::to_value(v).unwrap());
+    }
+    fn done(self) {
+        if self.json {
+            println!("{}", serde_json::Value::Object(self.obj));
+        }
+    }
+}
+
+struct Stale(String);
+struct Both(String);
+
+/// A backup of `dir` (stored at VOL), with `parent` as its parent; dry when `plan`.
+/// Comparison with the parent (BUILD-PLAN finding 2, and git's "racy git" rule):
+/// - size and mtime, plus ctime and inode, as restic does;
+/// - files a pull restored match without their (new) ctime and inode (`restored_before`, recorded at the pull);
+/// - racy files are always read and hashed again: those whose recorded mtime is at or after the parent's own scan
+///   start, since a write in the same timestamp tick as that scan can keep the size and mtime;
+/// - `hash`: every file is read and hashed again (the parent is still recorded).
+fn backup(s: &Session, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+    backup_in(s, s.repo()?, dir, parent, plan, hash)
+}
+
+fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+    let mut opts = BackupOptions::default();
+    opts.as_path = Some(PathBuf::from(VOL));
+    opts.dry_run = plan;
+    // (the parent comparison without ctime and inode: a folder restored from HEAD is unchanged (prototype finding 4))
+    match parent {
+        Some(p) => {
+            opts.parent_opts.parents = vec![p.to_string()];
+            let psnap = snapshot(repo, p)?;
+            opts.parent_opts.racy_since = if hash {
+                Some(jiff::Timestamp::UNIX_EPOCH)
+            } else {
+                // (2 s before the scan began: file timestamps come from a coarse kernel clock, up to a tick behind)
+                psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))
+            };
+            if let Some(f) = folder_state(s.c, dir) {
+                if f.base == p {
+                    // (the fork trusts size+mtime for files whose ctime is more than 2 s before TIME; our restore's own
+                    //  writes end at the recorded time, so TIME is that plus 2.5 s, waited for if it is still ahead.
+                    //  Cost: an edit in the first 0.5 s after a pull that keeps size and mtime is missed, like a racy file)
+                    if let Some(t) = f.restored_before.and_then(|t| t.parse::<jiff::Timestamp>().ok()) {
+                        let time = t + jiff::SignedDuration::from_millis(2500);
+                        let now = jiff::Timestamp::now();
+                        if time > now {
+                            std::thread::sleep(time.duration_since(now).unsigned_abs());
+                        }
+                        opts.parent_opts.restored_before = Some(time);
+                    }
+                }
+            }
+        }
+        None => opts.parent_opts.force = true,
+    }
+    let source = PathList::from_string(&dir.to_string_lossy()).map_err(|e| anyhow!("{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
+    let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
+        .to_snapshot().map_err(|e| anyhow!("{e}"))?;
+    trace(if plan { "backup: dry run" } else { "backup" });
+    let r = repo.backup(&opts, &source, snap).map_err(|e| anyhow!("backup: {e}"));
+    trace("backup: done");
+    r
+}
+
+/// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
+fn snapshot(repo: &Repo, id: &str) -> Result<SnapshotFile> {
+    repo.get_snapshots(&[id]).map_err(|e| anyhow!("{e}"))?.pop().ok_or_else(|| anyhow!("snapshot {id} not found"))
+}
+
+fn plan_line(s: &SnapshotFile) -> String {
+    match &s.summary {
+        Some(m) => format!(
+            "files: {} new, {} changed, {} unmodified{}; {} scanned; {} to upload ({} packed)",
+            m.files_new, m.files_changed, m.files_unmodified,
+            if m.files_rehashed > 0 { format!(" ({} re-hashed)", m.files_rehashed) } else { String::new() },
+            human(m.total_bytes_processed), human(m.data_added), human(m.data_added_packed)
+        ),
+        None => "(no summary)".into(),
+    }
+}
+
+fn changes(s: &SnapshotFile) -> u64 {
+    s.summary.as_ref().map(|m| m.files_new + m.files_changed).unwrap_or(1)
+}
+
+// ---------- commands ----------
+
+fn init(s: &Session, out: &mut Out) -> Result<()> {
+    let repo = s.c.repo()?;
+    match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
+        Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
+        Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
+        Err(e) => bail!("init: {e}"),
+    }
+    let h = s.head()?;
+    out.say(match &h.head {
+        Some(h) => format!("HEAD: {} (generation {})", short(&h.snapshot), h.generation),
+        None => "HEAD: none yet (the first push creates it)".into(),
+    });
+    out.put("head", &h.head);
+    Ok(())
+}
+
+fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    let h = s.head()?;
+    let hs = h.head.as_ref().map(|h| h.snapshot.clone());
+    let base = base_of(s.c, &dir);
+    if hs.is_some() && base != hs && !force {
+        let hh = h.head.as_ref().unwrap();
+        return Ok(Err(Stale(format!(
+            "someone pushed first: HEAD is {} (generation {}, from {}), but {} last matched {}.\n  \
+             run `sb-cloud sync {}` to take their changes, push --keep-both to merge, or push --force to replace HEAD\n  \
+             (theirs stay in history).",
+            short(&hh.snapshot), hh.generation, hh.host, dir.display(), base.as_deref().map(short).unwrap_or("nothing"),
+            dir.display()))));
+    }
+    let dry = backup(s, &dir, hs.as_deref(), true, hash)?;
+    out.say(format!("plan: {}", plan_line(&dry)));
+    out.put("plan", &dry.summary);
+    if plan {
+        return Ok(Ok(()));
+    }
+    // (resume: a push killed mid-upload leaves packs that no index names yet; the marker says so, and the next push
+    //  opens with the pack-header scan (to_indexed_checked), which adopts them instead of uploading them again)
+    let marker = s.c.key_cache().with_extension("pushing");
+    let snap = if marker.exists() {
+        out.say("an earlier push was interrupted: indexing its uploaded packs, then reusing them");
+        // (repair_index writes index entries for packs on R2 that no index names: the adopted blobs must be in a
+        //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
+        let open = s.c.open()?;
+        open.repair_index(&rustic_core::RepairIndexOptions::default(), false).map_err(|e| anyhow!("repair index: {e}"))?;
+        let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
+        backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
+    } else {
+        if let Some(d) = marker.parent() { let _ = std::fs::create_dir_all(d); }
+        let _ = std::fs::write(&marker, b"");
+        backup(s, &dir, hs.as_deref(), false, hash)?
+    };
+    let _ = std::fs::remove_file(&marker);
+    let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
+    let index = repo_index_ids(s)?;
+    let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
+    if !cas_head(&s.op, &new, h.etag.as_deref())? {
+        return Ok(Err(Stale(format!(
+            "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
+    }
+    set_base(s.c, &dir, &id)?;
+    out.say(format!("pushed {}: HEAD {} -> {} (generation {})", dir.display(), hs.as_deref().map(short).unwrap_or("none"), short(&id), new.generation));
+    out.put("head", &new);
+    Ok(Ok(()))
+}
+
+fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
+    let mut h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    if let Some(r) = rev {
+        h.snapshot = resolve_rev(s, r)?; // (an older version; the folder's base becomes that version)
+    }
+    let rel = path.unwrap_or("").trim_matches('/');
+    let target = to.map(Path::to_path_buf).unwrap_or_else(|| {
+        if rel.is_empty() { PathBuf::from(".") } else { PathBuf::from(Path::new(rel).file_name().unwrap()) }
+    });
+    let repo = s.repo()?;
+    let snap = snapshot(repo, &h.snapshot)?;
+    let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
+        .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
+    let mut ls_opts = LsOptions::default();
+    ls_opts.recursive = true;
+    let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
+    if node.is_dir() {
+        std::fs::create_dir_all(&target)?;
+        check_case_collisions(repo, &node, &target)?;
+    }
+    let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
+    let mut ropts = RestoreOptions::default();
+    ropts.delete = delete;
+    let restore_plan = repo.prepare_restore(&ropts, ls.clone(), &dest, plan).map_err(|e| anyhow!("{e}"))?;
+    out.say(format!("plan: {} to restore", human(restore_plan.restore_size)));
+    out.put("restore_bytes", restore_plan.restore_size);
+    if plan {
+        return Ok(());
+    }
+    repo.restore(restore_plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
+    if rel.is_empty() {
+        let done = jiff::Timestamp::now().to_string();
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before: Some(done), client: String::new() })?;
+    }
+    out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
+    out.put("head", &h);
+    Ok(())
+}
+
+/// Whether files were deleted relative to snapshot `base`: its file count exceeds the unmodified + changed in `dry`.
+fn deleted_since(s: &Session, base: &str, dry: &SnapshotFile) -> Result<bool> {
+    let repo = s.repo()?;
+    let snap = snapshot(repo, base)?;
+    let before = snap.summary.as_ref().map(|m| m.total_files_processed).unwrap_or(0);
+    let kept = dry.summary.as_ref().map(|m| m.files_unmodified + m.files_changed).unwrap_or(0);
+    Ok(before > kept)
+}
+
+fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
+    std::fs::create_dir_all(dir)?;
+    let dir = std::fs::canonicalize(dir)?;
+    let h = s.head()?;
+    let Some(head) = h.head.clone() else {
+        out.say("no HEAD yet: pushing");
+        push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+        return Ok(Ok(()));
+    };
+    let base = base_of(s.c, &dir);
+    if base.as_deref() == Some(head.snapshot.as_str()) {
+        let dry = backup(s, &dir, Some(&head.snapshot), true, hash)?;
+        if changes(&dry) == 0 && !deleted_since(s, &head.snapshot, &dry)? {
+            out.say(format!("up to date with HEAD {} (generation {})", short(&head.snapshot), head.generation));
+            return Ok(Ok(()));
+        }
+        push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+        return Ok(Ok(()));
+    }
+    let empty = std::fs::read_dir(&dir)?.next().is_none();
+    let clean = match &base {
+        Some(b) => {
+            let dry = backup(s, &dir, Some(b), true, hash)?;
+            changes(&dry) == 0 && !deleted_since(s, b, &dry)?
+        }
+        None => empty,
+    };
+    if clean {
+        out.say(format!("HEAD moved to {} (generation {}); no local changes: pulling", short(&head.snapshot), head.generation));
+        pull(s, None, Some(&dir), true, plan, None, out)?;
+        return Ok(Ok(()));
+    }
+    // (both changed: merge three-way when no path conflicts, as git's pull would; stop only on real conflicts)
+    out.say(format!("both changed since {}: merging with HEAD {} (generation {})",
+        base.as_deref().map(short).unwrap_or("never synced"), short(&head.snapshot), head.generation));
+    match merge_into_head(s, &dir, plan, hash, true, out)? {
+        Ok(()) => Ok(Ok(())),
+        Err(MergeStop::Conflicts(m)) | Err(MergeStop::Stale(m)) => Ok(Err(Both(m))),
+    }
+}
+
+fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<()> {
+    let h = s.head()?.head.clone();
+    out.say(match &h {
+        Some(h) => format!("volume {:?}  HEAD {} (generation {}, {}, t={})", s.c.name, short(&h.snapshot), h.generation, h.host, h.time),
+        None => format!("volume {:?}  HEAD none", s.c.name),
+    });
+    out.put("head", &h);
+    if let Some(d) = dir {
+        let d = std::fs::canonicalize(d)?;
+        let base = base_of(s.c, &d);
+        let moved = h.as_ref().map(|h| Some(&h.snapshot) != base.as_ref()).unwrap_or(false);
+        out.say(format!("folder {}  base {}{}", d.display(), base.as_deref().map(short).unwrap_or("never synced"),
+            if moved { "  (HEAD has moved)" } else { "" }));
+        if let Some(h) = &h {
+            let dry = backup(s, &d, Some(&h.snapshot), true, hash)?;
+            let del = deleted_since(s, &h.snapshot, &dry)?;
+            out.say(format!("vs HEAD: {}{}", plan_line(&dry), if del { "; some files deleted" } else { "" }));
+            out.put("vs_head", &dry.summary);
+            out.put("deleted", del);
+        }
+        // (which files: the folder against what it last matched (its base), so the list is what a push would send;
+        //  what others changed since is `sb-cloud diff`)
+        if let Some(b) = base.as_deref().or(h.as_ref().map(|h| h.snapshot.as_str())) {
+            let changes = local_changes(s, &d, b)?;
+            let shown = 200;
+            if !changes.is_empty() {
+                out.say(format!("local changes since {} ({}):", short(b), changes.len()));
+            }
+            for (k, p) in changes.iter().take(shown) {
+                out.say(format!("  {k} /{p}"));
+            }
+            if changes.len() > shown {
+                out.say(format!("  ... and {} more (--json lists all)", changes.len() - shown));
+            }
+            out.put("local_changes", changes.iter().map(|(k, p)| serde_json::json!({"kind": k, "path": format!("/{p}")})).collect::<Vec<_>>());
+        }
+        out.put("base", &base);
+    }
+    Ok(())
+}
+
+/// The folder's files against snapshot `snap`, by size and mtime (restic's comparison, without hashing):
+/// `+` new, `M` size or mtime differs, `-` gone.  Directories aren't listed, only files and symlinks.
+fn local_changes(s: &Session, dir: &Path, snap: &str) -> Result<Vec<(char, String)>> {
+    let repo = s.repo()?;
+    let sn = snapshot(repo, snap)?;
+    let node = repo.node_from_snapshot_and_path(&sn, VOL).map_err(|e| anyhow!("{e}"))?;
+    let mut o = LsOptions::default();
+    o.recursive = true;
+    let mut remote: BTreeMap<String, (u64, Option<jiff::Timestamp>)> = BTreeMap::new();
+    for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
+        let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+        if !n.is_dir() {
+            remote.insert(p.to_string_lossy().to_string(), (n.meta.size, n.meta.mtime));
+        }
+    }
+    let mut local: BTreeMap<String, (u64, Option<jiff::Timestamp>)> = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            let md = std::fs::symlink_metadata(e.path())?;
+            if md.is_dir() {
+                stack.push(e.path());
+                continue;
+            }
+            let rel = e.path().strip_prefix(dir).unwrap().to_string_lossy().to_string();
+            let mt = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
+            local.insert(rel, (md.len(), mt));
+        }
+    }
+    let mut out = vec![];
+    for (p, (sz, mt)) in &local {
+        match remote.get(p) {
+            None => out.push(('+', p.clone())),
+            Some((rsz, rmt)) if rsz != sz || rmt != mt => out.push(('M', p.clone())),
+            _ => {}
+        }
+    }
+    for p in remote.keys() {
+        if !local.contains_key(p) {
+            out.push(('-', p.clone()));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(out)
+}
+
+/// A file's history: walking HEAD's parents, the versions where PATH's content (or existence) changed.
+fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
+    let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let repo = s.repo()?;
+    let rel = path.trim_matches('/');
+    let content = |snap: &SnapshotFile| -> Option<(Option<Vec<String>>, u64)> {
+        repo.node_from_snapshot_and_path(snap, &format!("{VOL}/{rel}")).ok().map(|n| {
+            (n.content.as_ref().map(|c| c.iter().map(|i| i.to_hex().to_string()).collect()), n.meta.size)
+        })
+    };
+    let mut cur = snapshot(repo, &h.snapshot)?;
+    let mut rows = vec![];
+    let mut walked = 0;
+    loop {
+        let here = content(&cur);
+        let parent = match cur.parent { Some(p) => Some(snapshot(repo, &p.to_hex().to_string())?), None => None };
+        let before = parent.as_ref().and_then(|p| content(p));
+        if here.as_ref().map(|x| &x.0) != before.as_ref().map(|x| &x.0) || (parent.is_none() && here.is_some()) {
+            let what = match (&before, &here) {
+                (None, Some((_, sz))) => format!("added ({})", human(*sz)),
+                (Some(_), None) => "deleted".to_string(),
+                (Some(_), Some((_, sz))) => format!("changed ({})", human(*sz)),
+                (None, None) => "-".to_string(),
+            };
+            let id = cur.id.to_hex().to_string();
+            out.say(format!("{}  {}  {what}", short(&id), cur.time.strftime("%Y-%m-%d %H:%M:%S")));
+            rows.push(serde_json::json!({"snapshot": id, "time": cur.time.to_string(), "change": what}));
+            if rows.len() >= n { break; }
+        }
+        walked += 1;
+        match parent {
+            Some(p) if walked < 10_000 => cur = p,
+            _ => break,
+        }
+    }
+    if rows.is_empty() { out.say(format!("/{rel}: no versions in HEAD's history")); }
+    out.put("versions", rows);
+    Ok(())
+}
+
+fn log(s: &Session, n: usize, out: &mut Out) -> Result<()> {
+    let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let repo = s.repo()?;
+    let mut cur = Some(h.snapshot.clone());
+    let mut rows = vec![];
+    while let Some(id) = cur.clone() {
+        if rows.len() >= n {
+            break;
+        }
+        let s = snapshot(repo, &id)?;
+        let kind = ["rm", "restore", "keep-both", "merge"].into_iter().find(|t| s.tags.contains(t)).unwrap_or("push");
+        let what = match &s.summary {
+            Some(m) => format!("{} files  +{}", m.total_files_processed, human(m.data_added)),
+            None => "(tree edit: no data read or uploaded)".into(),
+        };
+        out.say(format!("{}  {}  {:<9} {}{}", short(&id), s.time.strftime("%Y-%m-%d %H:%M:%S"), kind, what,
+            if rows.is_empty() { "  [HEAD]" } else { "" }));
+        rows.push(serde_json::json!({"snapshot": id.clone(), "time": s.time.to_string(), "kind": kind,
+            "files": s.summary.as_ref().map(|m| m.total_files_processed), "added": s.summary.as_ref().map(|m| m.data_added)}));
+        cur = s.parent.map(|p| p.to_hex().to_string());
+    }
+    out.put("log", rows);
+    Ok(())
+}
+
+fn ls(s: &Session, path: Option<&str>, recursive: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
+    let mut h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    if let Some(r) = rev { h.snapshot = resolve_rev(s, r)?; }
+    let repo = s.repo()?;
+    let snap = snapshot(repo, &h.snapshot)?;
+    let rel = path.unwrap_or("").trim_matches('/');
+    let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
+        .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
+    let mut o = LsOptions::default();
+    o.recursive = recursive;
+    let mut items = vec![];
+    for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
+        let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+        let name = p.to_string_lossy().to_string();
+        out.say(format!("{}{}", name, if n.is_dir() { "/" } else { "" }));
+        items.push(serde_json::json!({"path": name, "dir": n.is_dir(), "size": n.meta.size}));
+    }
+    out.put("items", items);
+    Ok(())
+}
+
+fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Result<()> {
+    let mut h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    if let Some(r) = rev { h.snapshot = resolve_rev(s, r)?; }
+    let repo = s.repo()?;
+    let snap = snapshot(repo, &h.snapshot)?;
+    let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{}", path.trim_matches('/')))
+        .map_err(|e| anyhow!("no /{path} in HEAD: {e}"))?;
+    let size = node.meta.size as usize;
+    let (lo, hi) = match range {
+        Some(r) => {
+            let (a, b) = r.split_once(':').ok_or_else(|| anyhow!("--range is a:b"))?;
+            let a: usize = if a.is_empty() { 0 } else { a.parse()? };
+            let b: usize = if b.is_empty() { size } else { b.parse::<usize>()?.min(size) };
+            (a.min(b), b)
+        }
+        None => (0, size),
+    };
+    let f = repo.open_file(&node).map_err(|e| anyhow!("{e}"))?;
+    // (only the chunks under [lo, hi) are fetched: a range read, not the whole file)
+    if hi > lo {
+        let bytes = repo.read_file_at(&f, lo, hi - lo).map_err(|e| anyhow!("{e}"))?;
+        std::io::stdout().write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+/// The index files now (one listing, on writes only): everything this commit's snapshot needs is among them.
+fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
+    let ids = s.repo()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+    s.c.save_index_cache(&ids);
+    Ok(ids)
+}
+
+// ---------- step 2: tree edits (no data re-read, every blob reused) ----------
+
+/// A new snapshot of `tree`, child of HEAD (its metadata copied, the summary dropped), committed by CAS.
+fn commit_tree(s: &Session, repo: &Repo, tree: rustic_core::TreeId, tag: &str, out: &mut Out) -> Result<Result<Head, Stale>> {
+    let h = s.head()?;
+    let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let mut snap = snapshot(repo, &head.snapshot)?;
+    snap.tree = tree;
+    snap.parent = Some(head.snapshot.parse().map_err(|e| anyhow!("HEAD's snapshot id: {e:?}"))?);
+    snap.time = jiff::Zoned::now();
+    snap.tags = Default::default(); // (not the parent's own kind tag)
+    snap.tags.add("sbcloud".to_string());
+    snap.tags.add(tag.to_string());
+    snap.summary = None;
+    let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
+    let index = repo_index_ids(s)?;
+    let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index };
+    if !cas_head(&s.op, &new, h.etag.as_deref())? {
+        return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id)))));
+    }
+    out.say(format!("HEAD {} -> {} (generation {})", short(&head.snapshot), short(&id), new.generation));
+    out.put("head", &new);
+    Ok(Ok(new))
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct TrashEntry {
+    path: String,
+    snapshot: String,
+    time: u64,
+    host: String,
+}
+
+fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, name: &str) -> Result<(T, Option<String>)> {
+    rt().block_on(async {
+        match op.stat(name).await {
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok((T::default(), None)),
+            Err(e) => Err(anyhow!("{name}: {e}")),
+            Ok(m) => {
+                let etag = m.etag().map(str::to_string);
+                let r = match &etag { Some(e) => op.read_with(name).if_match(e).await, None => op.read(name).await };
+                let buf = r.map_err(|e| anyhow!("{name}: {e}"))?;
+                Ok((serde_json::from_slice(&buf.to_vec())?, etag))
+            }
+        }
+    })
+}
+
+fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option<&str>) -> Result<bool> {
+    let body = serde_json::to_vec(v)?;
+    rt().block_on(async {
+        let w = op.write_with(name, body);
+        let r = match etag { Some(e) => w.if_match(e).await, None => w.if_not_exists(true).await };
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
+            Err(e) => Err(anyhow!("{name}: {e}")),
+        }
+    })
+}
+
+fn node_size(repo: &Repo, node: &rustic_core::repofile::Node) -> Result<u64> {
+    if !node.is_dir() {
+        return Ok(node.meta.size);
+    }
+    let mut o = LsOptions::default();
+    o.recursive = true;
+    let mut n = 0;
+    for item in repo.ls(node, &o).map_err(|e| anyhow!("{e}"))? {
+        let (_, nd) = item.map_err(|e| anyhow!("{e}"))?;
+        if !nd.is_dir() { n += nd.meta.size; }
+    }
+    Ok(n)
+}
+
+fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    let rel = path.trim_matches('/').to_string();
+    if rel.is_empty() { bail!("rm needs a path below the volume's root"); }
+    let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let repo = s.repo()?;
+    let snap = snapshot(repo, &head.snapshot)?;
+    let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}")).map_err(|_| anyhow!("no /{rel} in HEAD"))?;
+    let size = node_size(repo, &node)?;
+    out.say(format!("plan: move /{rel} ({}) to the Trash", human(size)));
+    out.put("bytes", size);
+    if plan { return Ok(Ok(())); }
+    let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{rel}", &VOL[1..])), node: None };
+    let tree = repo.edit_tree_paths(snap.tree, &[edit]).map_err(|e| anyhow!("{e}"))?;
+    let r = commit_tree(s, repo, tree, "rm", out)?;
+    if r.is_ok() {
+        // (the Trash list: an R2 object moved by CAS, retried a few times; a lost race loses only the list entry)
+        for _ in 0..5 {
+            let (mut trash, etag): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
+            trash.push(TrashEntry { path: rel.clone(), snapshot: head.snapshot.clone(), time: now(), host: host() });
+            if cas_obj(&s.op, "TRASH", &trash, etag.as_deref())? {
+                out.say(format!("in the Trash: /{rel} (sb-cloud restore {rel})"));
+                break;
+            }
+        }
+    }
+    Ok(r.map(|_| ()))
+}
+
+fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    let (mut trash, etag): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
+    let Some(path) = path else {
+        for t in &trash { out.say(format!("/{}  (removed t={} from {} on {})", t.path, t.time, short(&t.snapshot), t.host)); }
+        if trash.is_empty() { out.say("the Trash is empty"); }
+        out.put("trash", &trash);
+        return Ok(Ok(()));
+    };
+    let rel = path.trim_matches('/').to_string();
+    let i = trash.iter().rposition(|t| t.path == rel).ok_or_else(|| anyhow!("/{rel} is not in the Trash"))?;
+    let entry = trash[i].clone();
+    let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let repo = s.repo()?;
+    let hsnap = snapshot(repo, &head.snapshot)?;
+    if repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{rel}")).is_ok() {
+        bail!("/{rel} exists in HEAD; move it aside first");
+    }
+    let from = snapshot(repo, &entry.snapshot)?;
+    let node = repo.node_from_snapshot_and_path(&from, &format!("{VOL}/{rel}")).map_err(|e| anyhow!("{e}"))?;
+    out.say(format!("plan: put /{rel} ({}) back from snapshot {}", human(node_size(repo, &node)?), short(&entry.snapshot)));
+    if plan { return Ok(Ok(())); }
+    let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{rel}", &VOL[1..])), node: Some(node) };
+    let tree = repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"))?;
+    let r = commit_tree(s, repo, tree, "restore", out)?;
+    if r.is_ok() {
+        trash.remove(i);
+        let _ = cas_obj(&s.op, "TRASH", &trash, etag.as_deref())?;
+    }
+    Ok(r.map(|_| ()))
+}
+
+/// push --keep-both: back up the folder with its base as parent (its own snapshot, not committed), merge that with
+/// HEAD three-way against the base, commit the merge, and bring the folder up to the merged tree.
+/// `require_clean` (sync): merge only if no path conflicts (checked by a dry run first); else stop with Both.
+fn keep_both(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    match merge_into_head(s, dir, plan, hash, false, out)? {
+        Ok(()) => Ok(Ok(())),
+        Err(MergeStop::Stale(m)) => Ok(Err(Stale(m))),
+        Err(MergeStop::Conflicts(m)) => Ok(Err(Stale(m))),
+    }
+}
+
+enum MergeStop {
+    Stale(String),
+    Conflicts(String),
+}
+
+fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
+    let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    let head = s.head()?.head.clone();
+    let base = base_of(s.c, &dir);
+    let Some(head) = head else { return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m))); };
+    if base.as_deref() == Some(head.snapshot.as_str()) {
+        // (HEAD hasn't moved: a plain push)
+        return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
+    }
+    let repo = s.repo()?;
+    let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
+    out.say(format!("ours: {}", plan_line(&ours)));
+    if plan {
+        out.say(format!("plan: merge with HEAD {} (generation {}) against base {}", short(&head.snapshot), head.generation,
+            base.as_deref().map(short).unwrap_or("none")));
+        return Ok(Ok(()));
+    }
+    // (our backup's trees aren't in the index this session loaded: open the repository again, once)
+    let fresh = s.c.indexed()?;
+    let repo = &fresh;
+    let base_tree = match &base { Some(b) => Some(snapshot(repo, b)?.tree), None => None };
+    let theirs = snapshot(repo, &head.snapshot)?.tree;
+    let suffix = format!(".conflict-{}-{}", host().split('.').next().unwrap_or("host").chars().take(16).collect::<String>(),
+        jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
+    if require_clean {
+        let (_, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, true).map_err(|e| anyhow!("merge: {e}"))?;
+        let conflicts: Vec<_> = conflicts.into_iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).collect();
+        if !conflicts.is_empty() {
+            let paths: Vec<String> = conflicts.iter().map(|c| match c {
+                rustic_core::MergeConflict::BothChanged { path, .. } => format!("both changed: {}", strip_vol(path)),
+                rustic_core::MergeConflict::DeletedVsChanged { path, .. } => format!("deleted vs changed: {}", strip_vol(path)),
+                _ => format!("{c:?}"),
+            }).collect();
+            out.put("conflicts", &paths);
+            return Ok(Err(MergeStop::Conflicts(format!(
+                "both changed, and the merge has {} conflict(s):\n    {}\n  choose: `sb-cloud push {} --keep-both` (keep both versions of each), \
+                 `sb-cloud pull --to {} --delete` (take HEAD), or `sb-cloud push {} --force` (take yours).",
+                paths.len(), paths.join("\n    "), dir.display(), dir.display(), dir.display()))));
+        }
+    }
+    let (merged, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, false).map_err(|e| anyhow!("merge: {e}"))?;
+    let mut notes = vec![];
+    for c in &conflicts {
+        let line = match c {
+            rustic_core::MergeConflict::BothChanged { path, ours_at } =>
+                format!("both changed {}: theirs kept, yours at {}", strip_vol(path), strip_vol(ours_at)),
+            rustic_core::MergeConflict::DeletedVsChanged { path, kept } =>
+                format!("deleted on one side, changed on the other: {} ({kept} kept)", strip_vol(path)),
+            rustic_core::MergeConflict::Renamed { from, to, by } =>
+                format!("renamed by {by}: {} -> {} (the other side's version followed)", strip_vol(from), strip_vol(to)),
+            _ => format!("{c:?}"),
+        };
+        out.say(format!("  {line}"));
+        notes.push(line);
+    }
+    out.put("conflicts", notes);
+    let new = match commit_tree(s, repo, merged, if require_clean { "merge" } else { "keep-both" }, out)? {
+        Ok(h) => h,
+        Err(Stale(m)) => return Ok(Err(MergeStop::Stale(m))),
+    };
+    // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
+    let mut o2 = Out { json: true, obj: Default::default() };
+    // (the merged trees are new too: one more fresh open to read them)
+    let fresh2 = s.c.indexed()?;
+    pull_snapshot(s, &fresh2, &new.snapshot, &dir, &mut o2)?;
+    let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
+    out.say(format!("merged into HEAD {}; {} now matches it ({} conflict(s))", short(&new.snapshot), dir.display(), n));
+    Ok(Ok(()))
+}
+
+fn strip_vol(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    format!("/{}", s.trim_start_matches(&VOL[1..]).trim_start_matches('/'))
+}
+
+/// Whether `dir`'s filesystem folds case (macOS, Windows): a probe file, then its other-case name.
+fn case_insensitive(dir: &Path) -> bool {
+    if std::env::var_os("SBCLOUD_TEST_CASEFOLD").is_some() {
+        return true; // (tests: no case-folding filesystem on Linux CI)
+    }
+    let a = dir.join(format!(".sbcloud-Case-Probe-{}", std::process::id()));
+    let b = dir.join(format!(".sbcloud-case-probe-{}", std::process::id()));
+    if std::fs::write(&a, b"").is_err() {
+        return false;
+    }
+    let folded = b.exists();
+    let _ = std::fs::remove_file(&a);
+    folded
+}
+
+/// On a case-folding filesystem, paths in the tree that differ only in case would overwrite each other on restore:
+/// refuse, naming them (reflect-sync's lesson: probe the root, never guess).
+fn check_case_collisions(repo: &Repo, node: &rustic_core::repofile::Node, dir: &Path) -> Result<()> {
+    if !case_insensitive(dir) {
+        return Ok(());
+    }
+    let mut o = LsOptions::default();
+    o.recursive = true;
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut clashes = vec![];
+    for item in repo.ls(node, &o).map_err(|e| anyhow!("{e}"))? {
+        let (p, _) = item.map_err(|e| anyhow!("{e}"))?;
+        let p = p.to_string_lossy().to_string();
+        if let Some(prev) = seen.insert(p.to_lowercase(), p.clone()) {
+            clashes.push(format!("{prev} / {p}"));
+        }
+    }
+    if !clashes.is_empty() {
+        bail!("{} folds case, and HEAD has paths that differ only in case (restoring would overwrite one):\n    {}\n  \
+               rename one of each pair from a case-sensitive machine (or pull a single path)", dir.display(), clashes.join("\n    "));
+    }
+    Ok(())
+}
+
+/// Restore snapshot `id` completely into `dir` (deleting what isn't in it) and record it as the folder's base.
+fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) -> Result<()> {
+    let snap = snapshot(repo, id)?;
+    let node = repo.node_from_snapshot_and_path(&snap, VOL).map_err(|e| anyhow!("{e}"))?;
+    let mut ls_opts = LsOptions::default();
+    ls_opts.recursive = true;
+    let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
+    std::fs::create_dir_all(dir)?;
+    check_case_collisions(repo, &node, dir)?;
+    let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
+    let mut ropts = RestoreOptions::default();
+    ropts.delete = true;
+    let plan = repo.prepare_restore(&ropts, ls.clone(), &dest, false).map_err(|e| anyhow!("{e}"))?;
+    repo.restore(plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
+    let done = jiff::Timestamp::now().to_string();
+    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: Some(done), client: String::new() })?;
+    out.put("pulled", id);
+    Ok(())
+}
+
+/// A revision: HEAD, HEAD~N (along parents), base:DIR, or a full/short snapshot id.
+fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
+    let repo = s.repo()?;
+    if let Some(d) = rev.strip_prefix("base:") {
+        let d = std::fs::canonicalize(if d.is_empty() { "." } else { d })?;
+        return base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()));
+    }
+    let (head_part, back) = match rev.split_once('~') {
+        Some((h, n)) => (h, n.parse::<usize>().map_err(|_| anyhow!("bad revision {rev}"))?),
+        None => (rev, 0),
+    };
+    let mut id = if head_part == "HEAD" {
+        s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?.snapshot
+    } else {
+        repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string()
+    };
+    for _ in 0..back {
+        id = snapshot(repo, &id)?.parent.ok_or_else(|| anyhow!("{rev}: history is shorter"))?.to_hex().to_string();
+    }
+    Ok(id)
+}
+
+fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Result<()> {
+    let to = resolve_rev(s, to.unwrap_or("HEAD"))?;
+    let from = match from {
+        Some(f) => resolve_rev(s, f)?,
+        None => resolve_rev(s, "base:.").or_else(|_| resolve_rev(s, "HEAD~1"))?,
+    };
+    let repo = s.repo()?;
+    let (a, b) = (snapshot(repo, &from)?.tree, snapshot(repo, &to)?.tree);
+    let changes = repo.diff_trees(Some(a), b).map_err(|e| anyhow!("{e}"))?;
+    out.say(format!("{} -> {}: {} change(s)", short(&from), short(&to), changes.len()));
+    let mut rows = vec![];
+    for c in changes {
+        let (kind, line) = match &c {
+            rustic_core::TreeChange::Added(p) => ("added", format!("+ {}", strip_vol(p))),
+            rustic_core::TreeChange::Removed(p) => ("removed", format!("- {}", strip_vol(p))),
+            rustic_core::TreeChange::Modified(p) => ("modified", format!("M {}", strip_vol(p))),
+            rustic_core::TreeChange::Renamed { from, to } => ("renamed", format!("R {} -> {}", strip_vol(from), strip_vol(to))),
+            _ => ("other", format!("{c:?}")),
+        };
+        out.say(format!("  {line}"));
+        rows.push(serde_json::json!({"kind": kind, "change": line}));
+    }
+    out.put("from", from);
+    out.put("to", to);
+    out.put("changes", rows);
+    Ok(())
+}
+
+fn bases(s: &Session, out: &mut Out) -> Result<()> {
+    let rows: Vec<serde_json::Value> = rt().block_on(async {
+        let mut rows = vec![];
+        let list = s.op.list("bases/").await.map_err(|e| anyhow!("{e}"))?;
+        for e in list {
+            if !e.path().ends_with(".json") { continue; }
+            if let Ok(b) = s.op.read(e.path()).await {
+                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {
+                    v["client"] = serde_json::Value::String(e.name().trim_end_matches(".json").to_string());
+                    rows.push(v);
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(rows)
+    })?;
+    for r in &rows {
+        out.say(format!("{}  base {}  {}  t={}", &r["client"].as_str().unwrap_or("?")[..8.min(r["client"].as_str().unwrap_or("?").len())],
+            short(r["base"].as_str().unwrap_or("?")), r["host"].as_str().unwrap_or("?"), r["time"]));
+    }
+    out.put("bases", rows);
+    Ok(())
+}
+
+fn main() {
+    trace("start");
+    if let Ok(level) = std::env::var("SBCLOUD_LOG") {
+        // (local debugging only: rustic_core's and opendal's own log lines, with times)
+        let lf = match level.as_str() { "debug" => simplelog::LevelFilter::Debug, "trace" => simplelog::LevelFilter::Trace, _ => simplelog::LevelFilter::Info };
+        let cfg = simplelog::ConfigBuilder::new().set_time_format_rfc3339().set_time_offset_to_local().unwrap_or_else(|b| b).build();
+        let _ = simplelog::TermLogger::init(lf, cfg, simplelog::TerminalMode::Stderr, simplelog::ColorChoice::Never);
+    }
+    let cli = Cli::parse();
+    let mut out = Out { json: cli.json, obj: Default::default() };
+    let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
+    let code = (|| -> Result<i32> {
+        let c = conf()?;
+        let s = Session::new(&c, !matches!(cli.cmd, Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases))?;
+        let c = &s;
+        Ok(match &cli.cmd {
+            Cmd::Init => { init(c, &mut out)?; 0 }
+            Cmd::Push { dir, plan, force, hash, keep_both: true } => match keep_both(c, dir, *plan, *hash, &mut out)? {
+                Ok(()) => 0,
+                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+            },
+            Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, *plan, *force, *hash, &mut out)? {
+                Ok(()) => 0,
+                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+            },
+            Cmd::Pull { path, to, delete, plan, rev } => { pull(c, path.as_deref(), to.as_deref(), *delete, *plan, rev.as_deref(), &mut out)?; 0 }
+            Cmd::Sync { dir, plan, hash } => match sync(c, dir, *plan, *hash, &mut out)? {
+                Ok(()) => 0,
+                Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
+            },
+            Cmd::Status { dir, hash } => { status(c, dir.as_deref(), *hash, &mut out)?; 0 }
+            Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
+            Cmd::Log { path: Some(p), n } => { file_log(c, p, *n, &mut out)?; 0 }
+            Cmd::Ls { path, recursive, rev } => { ls(c, path.as_deref(), *recursive, rev.as_deref(), &mut out)?; 0 }
+            Cmd::Cat { path, range, rev } => { cat(c, path, range.as_deref(), rev.as_deref())?; 0 }
+            Cmd::Rm { path, plan } => match rm(c, path, *plan, &mut out)? {
+                Ok(()) => 0,
+                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+            },
+            Cmd::Bases => { bases(c, &mut out)?; 0 }
+            Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
+            Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
+                Ok(()) => 0,
+                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+            },
+        })
+    })();
+    let code = match code {
+        Ok(c) => c,
+        Err(e) => { eprintln!("sb-cloud: {e:#}"); out.put("error", e.to_string()); 1 }
+    };
+    if !is_cat {
+        out.done();
+    }
+    std::process::exit(code);
+}

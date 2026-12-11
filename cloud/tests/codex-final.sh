@@ -84,9 +84,68 @@ item11() { # Trash failures came after the removal: with the Trash unwritable or
   expect 0 $B restore || return 1; grep -q "/z" out.txt || fail "z is not in the Trash after rm"
 }
 
-for ITEM in ${ITEMS:-1 2 6 7 8 10 11}; do
+item3() { # an edit right after a pull (same size and mtime) was overwritten when HEAD moved: it is kept, or a conflict
+  # (x written two hours ago, so the racy rule doesn't re-read it; the edit comes within milliseconds of the pull
+  #  returning, inside the old 0.5 s trust window: builtins and touch, no interpreter)
+  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  $B pull --to C --delete >out.txt 2>err.txt && touch -r C/x ref && printf 'EDIT\n' > C/x && touch -r ref C/x || { fail "pull or edit failed"; return 1; }
+  echo y > A/y; expect 0 $B push A || return 1
+  $B sync C >sync.out 2>sync.err; local rc=$?
+  [ "$(cat C/x)" = EDIT ] || { tail -3 sync.out sync.err; fail "the local edit was overwritten"; return 1; }
+  [ $rc = 4 ] && return 0                          # (stopped on a reported conflict: fine)
+  [ $rc = 0 ] || { tail -3 sync.out sync.err; fail "sync exited $rc"; return 1; }
+  expect 0 $B cat x || return 1
+  [ "$(cat out.txt)" = EDIT ] || fail "sync succeeded but HEAD lacks the local edit"
+}
+
+item4() { # edits made while a merge restored the folder were erased: they are kept (and synced by the next sync)
+  expect 0 $B pull --to C --delete || return 1
+  echo theirs > A/y; expect 0 $B push A || return 1
+  echo ours > C/w
+  local hook="$PWD/pause"
+  SBCLOUD_TEST_PAUSE_BEFORE_RESTORE="$hook" $B sync C >sync.out 2>sync.err & local pid=$!
+  for _ in $(seq 600); do [ -e "$hook.ready" ] && break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; fail "the merge never reached its restore"; return 1; }
+  echo late > C/w; echo new > C/late-new
+  touch "$hook.go"; wait $pid
+  [ "$(cat C/w)" = late ] || { tail -3 sync.out sync.err; fail "an edit made during the merge's restore was overwritten"; return 1; }
+  [ -e C/late-new ] || { fail "a file added during the merge's restore was deleted"; return 1; }
+  expect 0 $B sync C || return 1
+  expect 0 $B cat w || return 1; [ "$(cat out.txt)" = late ] || { fail "the next sync did not push the late edit"; return 1; }
+  expect 0 $B cat late-new || return 1
+  expect 0 $B cat y || return 1; [ "$(cat out.txt)" = theirs ] || fail "theirs was lost"
+}
+
+item5() { # a deletion after pulling a tree-edit snapshot was missed: it reaches HEAD
+  expect 0 $B rm z || return 1                     # (HEAD is now a tree edit: a snapshot without a backup summary)
+  expect 0 $B pull --to C --delete || return 1
+  rm C/x
+  expect 0 $B sync C --hash || return 1
+  expect 0 $B ls || return 1
+  ! grep -qx "x\|/x\|volume/x" out.txt && ! grep -q "/x$" out.txt || fail "x is still in HEAD after its deletion was synced"
+}
+
+item9() { # a case collision was refused only after HEAD moved: it is refused before
+  expect 0 $B pull --to C --delete || return 1
+  echo upper > A/CASE; expect 0 $B push A || return 1; local g; g=$(gen)
+  echo lower > C/case
+  SBCLOUD_TEST_CASEFOLD=1 expect_fail $B sync C || return 1
+  grep -q "differ only in case" err.txt || { fail "no case-collision refusal"; return 1; }
+  [ "$(gen)" = "$g" ] || fail "HEAD moved before the case collision was refused"
+}
+
+item12() { # a permission-only change in a pulled folder was discarded: it reaches HEAD and the next pull
+  [ "$(uname)" != Linux ] && [ "$(uname)" != Darwin ] && { echo "(12) skipped: no Unix modes"; return 0; }
+  expect 0 $B pull --to C --delete || return 1
+  chmod 755 C/x
+  expect 0 $B sync C --hash || return 1
+  expect 0 $B pull --to F || return 1
+  [ "$(stat -c %a F/x 2>/dev/null || stat -f %Lp F/x)" = 755 ] || fail "the mode change did not reach HEAD"
+}
+
+for ITEM in ${ITEMS:-1 2 3 4 5 6 7 8 9 10 11 12}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 2 6 7 8 10 11})"
+echo "PASS (codex-final, items ${ITEMS:-1 2 3 4 5 6 7 8 9 10 11 12})"

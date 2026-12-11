@@ -50,15 +50,24 @@ pull finished.
 A file is unchanged if its size, mtime, ctime and inode all match its node in HEAD, as restic does. Two refinements:
 
 - **After a pull,** the files the pull wrote have a new ctime and inode. Those are not compared for files whose ctime
-  falls before the pull's end, using the fork's `restored_before`. So a freshly pulled folder shows 0 changed.
+  falls before the pull's end, using the fork's `restored_before`. So a freshly pulled folder shows 0 changed. The
+  pull records its end 50 ms after its last write, and the cutoff is 25 ms before that end, so any change made after
+  the pull returned is compared as usual.
+- **Permissions:** a change of permission bits alone counts as a local change, so `sync` pushes it (or merges it).
 - **Racy files (git's rule):** a file whose recorded mtime is within 2 s of, or after, the start of the scan that
   recorded it might have been written again in the same timestamp tick, with the same size and mtime. Such files are
   always re-read and hashed, and count as changed only if their content differs. This costs almost nothing, because
   only files written just before a push are racy.
 - **`--hash`** re-reads and hashes every file, for when you don't trust the metadata at all.
+- **Pulls verify content:** a file already in the folder is read and compared, never trusted on size and mtime, so a
+  pull never leaves other bytes behind.
+- **Unreadable files stop a push:** a file or folder that can't be read would be missing from the snapshot, and so
+  deleted for everyone; the push (or sync) fails instead, before HEAD moves.
+- **A merge never overwrites what changed during it:** after committing a merge, `sync` and `--keep-both` compare the
+  folder with the backup they merged. If anything changed meanwhile, the folder is left as it is (its base becomes
+  that backup) and the command says to run `sync` again.
 - The plan line and `--json` (`files_rehashed`) say how many files were re-hashed.
 
-Known limit: an edit in the first ~0.5 s after a pull that keeps size and mtime is missed, a window like a racy file's.
 
 ## Speed
 

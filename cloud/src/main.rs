@@ -537,11 +537,13 @@ fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: b
             };
             if let Some(f) = folder_state(s.c, dir) {
                 if f.base == p {
-                    // (the fork trusts size+mtime for files whose ctime is more than 2 s before TIME; our restore's own
-                    //  writes end at the recorded time, so TIME is that plus 2.5 s, waited for if it is still ahead.
-                    //  Cost: an edit in the first 0.5 s after a pull that keeps size and mtime is missed, like a racy file)
+                    // (the fork trusts size+mtime, without ctime and inode, for files whose ctime is more than
+                    //  RESTORED_BEFORE_MARGIN (2 s) before TIME. The pull recorded its end 50 ms after its last write
+                    //  (pull_done); the cutoff is 25 ms before that end, so every file the restore wrote is trusted and
+                    //  any change after the pull returned (a ctime at or after the end, less at most one coarse
+                    //  timer tick) is compared as usual. TIME is in the future until 2 s have passed: waited for)
                     if let Some(t) = f.restored_before.and_then(|t| t.parse::<jiff::Timestamp>().ok()) {
-                        let time = t + jiff::SignedDuration::from_millis(2500);
+                        let time = t - jiff::SignedDuration::from_millis(25) + rustic_core::RESTORED_BEFORE_MARGIN;
                         let now = jiff::Timestamp::now();
                         if time > now {
                             std::thread::sleep(time.duration_since(now).unsigned_abs());
@@ -697,7 +699,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     }
     repo.restore(restore_plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
     if rel.is_empty() {
-        let done = jiff::Timestamp::now().to_string();
+        let done = pull_done().to_string();
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before: Some(done), client: String::new() })?;
     }
     out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
@@ -705,11 +707,36 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     Ok(())
 }
 
+/// The time a pull records as its end, for the next backup's trust in restored files (see `backup_in`): taken a
+/// short pause after the restore's last write, so that every file the restore wrote has a ctime well before it.
+fn pull_done() -> jiff::Timestamp {
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    jiff::Timestamp::now()
+}
+
 /// Whether files were deleted relative to snapshot `base`: its file count exceeds the unmodified + changed in `dry`.
 fn deleted_since(s: &Session, base: &str, dry: &SnapshotFile) -> Result<bool> {
-    let repo = s.repo()?;
+    deleted_since_in(s.repo()?, base, dry)
+}
+
+fn deleted_since_in(repo: &Repo, base: &str, dry: &SnapshotFile) -> Result<bool> {
     let snap = snapshot(repo, base)?;
-    let before = snap.summary.as_ref().map(|m| m.total_files_processed).unwrap_or(0);
+    // (a tree edit's snapshot (rm, restore, a merge) has no backup summary: count its files)
+    let before = match snap.summary.as_ref() {
+        Some(m) => m.total_files_processed,
+        None => {
+            let node = repo.node_from_snapshot_and_path(&snap, VOL).map_err(|e| anyhow!("{e}"))?;
+            let mut o = LsOptions::default();
+            o.recursive = true;
+            let mut n = 0;
+            for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
+                if item.map_err(|e| anyhow!("{e}"))?.1.is_file() {
+                    n += 1;
+                }
+            }
+            n
+        }
+    };
     let kept = dry.summary.as_ref().map(|m| m.files_unmodified + m.files_changed).unwrap_or(0);
     Ok(before > kept)
 }
@@ -726,7 +753,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     let base = base_of(s.c, &dir);
     if base.as_deref() == Some(head.snapshot.as_str()) {
         let dry = backup(s, &dir, Some(&head.snapshot), true, hash)?;
-        if changes(&dry) == 0 && !deleted_since(s, &head.snapshot, &dry)? {
+        if changes(&dry) == 0 && !deleted_since(s, &head.snapshot, &dry)? && !mode_changed(s, &dir, &head.snapshot)? {
             out.say(format!("up to date with HEAD {} (generation {})", short(&head.snapshot), head.generation));
             return Ok(Ok(()));
         }
@@ -737,7 +764,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     let clean = match &base {
         Some(b) => {
             let dry = backup(s, &dir, Some(b), true, hash)?;
-            changes(&dry) == 0 && !deleted_since(s, b, &dry)?
+            changes(&dry) == 0 && !deleted_since(s, b, &dry)? && !mode_changed(s, &dir, b)?
         }
         None => empty,
     };
@@ -794,6 +821,38 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
         out.put("base", &base);
     }
     Ok(())
+}
+
+/// Whether a file or folder in `dir` has other permission bits than in snapshot `snap` (a chmod changes neither size,
+/// content nor mtime, and a pulled folder's files are matched without their ctime: the backup comparison can't see it).
+fn mode_changed(s: &Session, dir: &Path, snap: &str) -> Result<bool> {
+    mode_changed_in(s.repo()?, dir, snap)
+}
+
+#[cfg(unix)]
+fn mode_changed_in(repo: &Repo, dir: &Path, snap: &str) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let sn = snapshot(repo, snap)?;
+    let node = repo.node_from_snapshot_and_path(&sn, VOL).map_err(|e| anyhow!("{e}"))?;
+    let mut o = LsOptions::default();
+    o.recursive = true;
+    for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
+        let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+        let (Some(mode), false) = (n.meta.mode, matches!(n.node_type, rustic_core::repofile::NodeType::Symlink { .. })) else { continue };
+        let Ok(md) = std::fs::symlink_metadata(dir.join(&p)) else { continue }; // (gone: the comparison's business)
+        if md.file_type().is_symlink() {
+            continue;
+        }
+        if md.permissions().mode() & 0o7777 != mode & 0o7777 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+fn mode_changed_in(_repo: &Repo, _dir: &Path, _snap: &str) -> Result<bool> {
+    Ok(false)
 }
 
 /// The folder's files against snapshot `snap`, by size and mtime (restic's comparison, without hashing):
@@ -998,6 +1057,20 @@ struct TrashEntry {
     host: String,
 }
 
+/// Tests only (tests/codex-final.sh): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s) for
+/// `<path>.go`, so a test can act at exactly this point.
+fn test_pause(name: &str) {
+    let Some(p) = std::env::var_os(name) else { return };
+    let p = PathBuf::from(p);
+    let _ = std::fs::write(p.with_extension("ready"), b"");
+    for _ in 0..1200 {
+        if p.with_extension("go").exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Tests only (tests/codex-final.sh): `SBCLOUD_TEST_TRASH=fail` makes every conditional write of the Trash lose,
 /// `=corrupt` makes reading it fail as malformed JSON would.
 fn trash_test(name: &str, what: &str) -> bool {
@@ -1148,7 +1221,6 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
         // (HEAD hasn't moved: a plain push)
         return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
     }
-    let repo = s.repo()?;
     let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {
@@ -1201,21 +1273,39 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
                 format!("renamed by {by}: {} -> {} (the other side's version followed)", strip_vol(from), strip_vol(to)),
             rustic_core::MergeConflict::ModeBothChanged { path } =>
                 format!("both changed the mode of the directory {}: theirs kept", strip_vol(path)),
-            _ => format!("{c:?}"),
         };
         out.say(format!("  {line}"));
         notes.push(line);
     }
     out.put("conflicts", notes);
+    // (the merged trees were just written: a fresh open reads them)
+    let fresh2 = s.c.indexed()?;
+    // (a case-folding folder can't hold paths that differ only in case: refuse before HEAD moves, not after)
+    if case_insensitive(&dir, true) {
+        let mut root = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(""), rustic_core::repofile::NodeType::Dir, Default::default());
+        root.subtree = Some(merged);
+        check_case_collisions(&fresh2, &root, &dir, true)?;
+    }
     let new = match commit_tree(s, repo, merged, if require_clean { "merge" } else { "keep-both" }, out)? {
         Ok(h) => h,
         Err(Stale(m)) => return Ok(Err(MergeStop::Stale(m))),
     };
+    test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
+    // (the folder may have changed since our backup read it: restoring the merge would overwrite or delete those
+    //  changes. Compare it with our backup first (racy files re-read); if anything changed, leave the folder as it
+    //  is, with our backup as its base: the next sync merges the rest from there)
+    let ours_id = ours.id.to_hex().to_string();
+    let check = backup_in(s, &fresh2, &dir, Some(&ours_id), true, false)?;
+    if changes(&check) > 0 || deleted_since_in(&fresh2, &ours_id, &check)? || mode_changed_in(&fresh2, &dir, &ours_id)? {
+        set_base(s.c, &dir, &ours_id)?;
+        return Ok(Err(MergeStop::Stale(format!(
+            "HEAD has the merge ({}, generation {}), but {} changed while it was merged, so nothing in it was overwritten. \
+             Run `sb-cloud sync {}` again to merge the rest.", short(&new.snapshot), new.generation, dir.display(), dir.display()))));
+    }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
     let mut o2 = Out { json: true, obj: Default::default() };
-    // (the merged trees are new too: one more fresh open to read them)
-    let fresh2 = s.c.indexed()?;
-    pull_snapshot(s, &fresh2, &new.snapshot, &dir, &mut o2)?;
+    let fresh3 = s.c.indexed()?;
+    pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2)?;
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
     out.say(format!("merged into HEAD {}; {} now matches it ({} conflict(s))", short(&new.snapshot), dir.display(), n));
     Ok(Ok(()))
@@ -1347,7 +1437,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     ropts.verify_existing = true;
     let plan = repo.prepare_restore(&ropts, ls.clone(), &dest, false).map_err(|e| anyhow!("{e}"))?;
     repo.restore(plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
-    let done = jiff::Timestamp::now().to_string();
+    let done = pull_done().to_string();
     set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: Some(done), client: String::new() })?;
     out.put("pulled", id);
     Ok(())
@@ -1392,7 +1482,6 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
             rustic_core::TreeChange::Removed(p) => ("removed", format!("- {}", strip_vol(p))),
             rustic_core::TreeChange::Modified(p) => ("modified", format!("M {}", strip_vol(p))),
             rustic_core::TreeChange::Renamed { from, to } => ("renamed", format!("R {} -> {}", strip_vol(from), strip_vol(to))),
-            _ => ("other", format!("{c:?}")),
         };
         out.say(format!("  {line}"));
         rows.push(serde_json::json!({"kind": kind, "change": line}));
@@ -1443,7 +1532,7 @@ fn main() {
         let c = &s;
         Ok(match &cli.cmd {
             Cmd::Init => { init(c, &mut out)?; 0 }
-            Cmd::Push { dir, plan, force, hash, keep_both: true } => match keep_both(c, dir, *plan, *hash, &mut out)? {
+            Cmd::Push { dir, plan, force: _, hash, keep_both: true } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },

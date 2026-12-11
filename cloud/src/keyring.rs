@@ -91,6 +91,10 @@ mod tests {
             let kw: [u8; 32] = h(n["kWrap"].as_str().unwrap());
             let w = hex::decode(n["wrapped"].as_str().unwrap()).unwrap();
             let a = hex::decode(n["aad"].as_str().unwrap()).unwrap();
+            if let Some(f) = n.get("kWrapFrom") {
+                let s: [u8; 32] = h(f["epochSecret"].as_str().unwrap());
+                assert_eq!(epoch_wrap_key(&s, f["account"].as_str().unwrap(), f["epoch"].as_u64().unwrap()), kw, "{}", n["note"]);
+            }
             assert_eq!(n["expect"], "fail");
             assert_eq!(unwrap(&kw, &w, &a), None, "{}", n["note"]);
         }

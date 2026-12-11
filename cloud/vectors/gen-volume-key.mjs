@@ -58,11 +58,24 @@ for (const c of cases) {
   const aadFor = (account, volume, keyId, epoch) => hex(concat(utf8(VOLUME_KEY_WRAP), name(account, "a"), name(volume, "v"), name(keyId, "k"), u64(epoch)));
   const w = c.wrapped;
   const flipped = w.slice(0, -2) + ((parseInt(w.slice(-2), 16) ^ 0x01).toString(16).padStart(2, "0"));
+  const S = Uint8Array.from(Buffer.from(c.epochSecret, "hex"));
+  const infoNext = concat(utf8(LABELS.epochWrap), name(c.account, "a"), u64(c.epoch + 1));
+  const kWrapNext = hex(new Uint8Array(hkdfSync("sha256", S, new Uint8Array(0), infoNext, 32)));
+  // (the reference agrees: deriveEpochKeys(S, account, e+1).wrap must not open case 0's wrap under either aad)
+  const refNext = await deriveEpochKeys(S, c.account, c.epoch + 1);
+  for (const a of [c.aad, aadFor(c.account, c.volume, c.keyId, c.epoch + 1)]) {
+    let opened = true;
+    try { await crypto.subtle.decrypt({ name: "AES-GCM", iv: Buffer.from(w.slice(0, 24), "hex"), additionalData: Buffer.from(a, "hex") }, refNext.wrap, Buffer.from(w.slice(24), "hex")); } catch { opened = false; }
+    if (opened) throw new Error("K_wrap[e+1] opened epoch e's wrap");
+  }
   out.negatives = [
     { note: "account changed", kWrap: c.kWrap, wrapped: w, aad: aadFor("acct_other", c.volume, c.keyId, c.epoch), expect: "fail" },
     { note: "volume changed", kWrap: c.kWrap, wrapped: w, aad: aadFor(c.account, "vol_other", c.keyId, c.epoch), expect: "fail" },
     { note: "keyId changed", kWrap: c.kWrap, wrapped: w, aad: aadFor(c.account, c.volume, "k2", c.epoch), expect: "fail" },
     { note: "epoch + 1", kWrap: c.kWrap, wrapped: w, aad: aadFor(c.account, c.volume, c.keyId, c.epoch + 1), expect: "fail" },
+    // (K_wrap[e+1], derived from the same S[e] with epoch e+1 in the HKDF info: pins the info binding, not just the aad)
+    { note: "K_wrap derived for epoch + 1, aad for epoch + 1", kWrapFrom: { epochSecret: c.epochSecret, account: c.account, epoch: c.epoch + 1 }, kWrap: kWrapNext, wrapped: w, aad: aadFor(c.account, c.volume, c.keyId, c.epoch + 1), expect: "fail" },
+    { note: "K_wrap derived for epoch + 1, base aad", kWrapFrom: { epochSecret: c.epochSecret, account: c.account, epoch: c.epoch + 1 }, kWrap: kWrapNext, wrapped: w, aad: c.aad, expect: "fail" },
     { note: "last tag byte flipped", kWrap: c.kWrap, wrapped: flipped, aad: c.aad, expect: "fail" },
     { note: "91-byte wrap (one byte short)", kWrap: c.kWrap, wrapped: w.slice(0, -2), aad: c.aad, expect: "fail" },
   ];

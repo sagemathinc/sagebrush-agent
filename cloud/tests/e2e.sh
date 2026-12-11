@@ -3,12 +3,15 @@
 # Needs SBCLOUD_PASSWORD (any value). Uses a fresh volume name each run (vols/e2e-<time>/).
 set -u
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
-export SBCLOUD_NAME=e2e-$(date +%s) SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
-W=$(mktemp -d); cd "$W"; trap 'rm -rf "$W" ~/.sb-cloud/$SBCLOUD_NAME.json' EXIT
+. "$(dirname "$0")/lib.sh"
+export SBCLOUD_NAME=$(sb_vol e2e) SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
+# (the volume, if this run created it, is destroyed on exit, pass or fail; a failed teardown fails the run;
+#  SBCLOUD_KEEP=1 keeps it)
+W=$(mktemp -d); cd "$W"; trap 'rc=$?; sb_destroy_owned || rc=1; rm -rf "$W" "$(sb_state_file "$SBCLOUD_NAME")"; exit $rc' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { cat out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
 mkdir -p A/sub && echo one > A/a.txt && head -c 3000000 /dev/urandom > A/sub/big.bin
-expect 0 $B init
+sb_init_owned || fail "init"
 expect 0 $B push A --plan
 [ "$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"])')" = None ] || fail "--plan moved HEAD"
 expect 0 $B push A
@@ -30,7 +33,7 @@ expect 0 $B log; [ "$(wc -l < out.txt)" -ge 3 ] || fail "log too short"
 # two racing pushes from one base: exactly one wins, the other exits 3 (CAS)
 echo x > A/r1; cp -r A C; set_base_c() { python3 - "$@" <<'PY'
 import json,os,sys
-p=os.path.expanduser("~/.sb-cloud/%s.json"%os.environ["SBCLOUD_NAME"]); st=json.load(open(p))
+p=os.path.expanduser("~/.sb-cloud/%s/%s.json"%(os.environ["SBCLOUD_BUCKET"],os.environ["SBCLOUD_NAME"])); st=json.load(open(p))
 st[os.path.realpath("C")]=st[os.path.realpath("A")]; json.dump(st,open(p,"w"))
 PY
 }; set_base_c; echo y > C/r2

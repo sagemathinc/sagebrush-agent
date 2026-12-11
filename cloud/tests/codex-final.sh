@@ -9,7 +9,9 @@ set -u
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 export SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
 ROOT=$(mktemp -d); STAMP=$(date +%s)
-trap 'chmod -R u+rwX "$ROOT" 2>/dev/null; rm -rf "$ROOT"; rm -f ~/.sb-cloud/cf-$STAMP-*.json' EXIT
+# (each item's volume is destroyed after the item, and the current one on exit; SBCLOUD_KEEP=1 keeps them)
+. "$(dirname "$0")/lib.sh"   # (sb_vol, sb_init_owned, sb_destroy_owned: only this run's volumes are destroyed)
+trap 'rc=$?; sb_destroy_owned || rc=1; chmod -R u+rwX "$ROOT" 2>/dev/null; rm -rf "$ROOT"; exit $rc' EXIT
 FAILED=""; ITEM=""
 fail() { echo "FAIL ($ITEM): $*"; return 1; }
 expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { tail -3 out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
@@ -17,10 +19,10 @@ expect_fail() { "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -ne 0 ] || { tail -3
 gen() { $B --json status | python3 -c 'import json,sys;h=json.load(sys.stdin)["head"];print(h["generation"] if h else 0)'; }
 # (a fresh volume and work directory; folder A holds x, d/k and z, pushed)
 setup() {
-  export SBCLOUD_NAME=cf-$STAMP-$ITEM
+  export SBCLOUD_NAME=$(sb_vol "cf-$ITEM")
   mkdir -p "$ROOT/$ITEM" && cd "$ROOT/$ITEM" || return 1
   mkdir -p A/d && echo AAAA > A/x && echo keep > A/d/k && echo z > A/z
-  expect 0 $B init && expect 0 $B push A
+  sb_init_owned && expect 0 $B push A
 }
 
 item1() { # pull trusted matching size and mtime: a destination file with other bytes, same size and mtime, is restored
@@ -165,7 +167,7 @@ item1c() { # (1, pinned for a merge's restore) the same, while the folder also h
 
 for ITEM in ${ITEMS:-1 1b 1c 2 3 4 5 6 7 8 9 10 11 12}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
-  cd "$ROOT"
+  cd "$ROOT"; sb_destroy_owned || { echo "FAIL ($ITEM): teardown"; FAILED="$FAILED $ITEM-teardown"; }
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
 echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 2 3 4 5 6 7 8 9 10 11 12})"

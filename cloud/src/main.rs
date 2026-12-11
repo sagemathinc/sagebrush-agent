@@ -1458,7 +1458,7 @@ impl TrustRule {
             return false;
         }
         match ix.get(path) {
-            Ok(Some(r)) if r == index::Rec::of(md) => true,
+            Ok(Some(r)) if r == index::Rec::of(md, node) => true,
             Ok(_) => own(node, md),
             Err(_) => {
                 damaged.set(true);
@@ -1558,7 +1558,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     // (a damaged or missing index is replaced by a new one, filled by this pull)
     let mut ix = match ix.filter(|_| !damaged.get()) {
         Some(ix) => ix,
-        None => index::Index::create(&ipath).map_err(|e| anyhow!("can't create the local index {}: {e}", ipath.display()))?,
+        None => index::Index::create(&ipath).map_err(|e| anyhow!("{e}"))?,
     };
     // (an owner by name can't be compared, and sb cloud never restores owners: files belong to whoever pulls)
     ropts.no_ownership = true;
@@ -1575,16 +1575,16 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
                 // (stat, read back, stat: recorded only if nothing touched it in between and the bytes are the node's)
                 let same = repo.file_matches_node(dest, path, node).unwrap_or(false);
                 let b = std::fs::symlink_metadata(&local).ok();
-                same && b.as_ref().is_some_and(|b| index::Rec::of(b) == index::Rec::of(&a)) && a.is_file()
+                same && b.as_ref().is_some_and(|b| index::Rec::of(b, node) == index::Rec::of(&a, node)) && a.is_file()
             } else {
                 // (trusted, and left untouched: its record stands, or the target's own inode and ctime vouch for it)
-                matches!(ix.get(path), Ok(Some(r)) if r == index::Rec::of(&a)) || own(node, &a)
+                matches!(ix.get(path), Ok(Some(r)) if r == index::Rec::of(&a, node)) || own(node, &a)
             };
             #[cfg(not(unix))]
             let ok = false;
             if ok {
                 #[cfg(unix)]
-                ix.put(path, index::Rec::of(&a))?;
+                ix.put(path, index::Rec::of(&a, node))?;
             } else {
                 ix.remove(path)?;
             }

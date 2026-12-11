@@ -344,6 +344,27 @@ os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))' "$f"; done
   diff -r A C >/dev/null || fail "after a killed pull, the next pull left bytes that differ from HEAD"
 }
 
+itemi6() { # records left ahead of the folder's base (a pull killed after committing them) vouch for no other version
+  echo v1v1 > A/x; touch -d @1000000000 A/x; expect 0 $B push A || return 1
+  local s1; s1=$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo v2v2 > A/x; touch -d @1000000000 A/x; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1   # (C/x is v2, recorded)
+  # (as if that pull had been killed before recording its base: the folder's base goes back to the v1 snapshot)
+  python3 - "$SBCLOUD_NAME" "$(cd C && pwd -P)" "$s1" <<'PY'
+import json,os,sys,glob
+for f in glob.glob(os.path.expanduser("~/.sb-cloud/**/%s.json" % sys.argv[1]), recursive=True):
+    st = json.load(open(f))
+    if sys.argv[2] in st:
+        st[sys.argv[2]]["base"] = sys.argv[3]
+        json.dump(st, open(f, "w"))
+PY
+  # (HEAD goes back to v1's bytes at v2's size and mtime: unchanged since that base, so only the record could vouch)
+  echo v1v1 > A/x; touch -d @1000000000 A/x; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(cat C/x)" = v1v1 ] || fail "a record of another version vouched for the file"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -351,9 +372,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6})"

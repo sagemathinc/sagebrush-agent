@@ -8,7 +8,7 @@ license = "Apache-2.0 OR MIT"
 
 [dependencies]
 # The sagemathinc/rustic_core fork, branch sbcloud: tree edits, three-way merge, tree diff, index by ids, racy parents
-rustic_core = { git = "https://github.com/sagemathinc/rustic_core.git", rev = "cfc10eb2e84de9fcad2e8f632c6e31fbf2df6da5" }
+rustic_core = { git = "https://github.com/sagemathinc/rustic_core.git", rev = "b64f610b931c1bfd2250577046b57667300c6aa8" }
 # (as the backup binary's: OpenDAL with exactly one service, S3, its blocking API, retries; our own HTTP client)
 opendal = { version = "0.59.5", default-features = false, features = ["blocking", "layers-retry", "services-s3"] }
 opendal-http-transport-reqwest = "0.59.5"

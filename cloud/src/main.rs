@@ -541,7 +541,10 @@ fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: b
                     //  RESTORED_BEFORE_MARGIN (2 s) before TIME. The pull recorded its end 50 ms after its last write
                     //  (pull_done); the cutoff is 25 ms before that end, so every file the restore wrote is trusted and
                     //  any change after the pull returned (a ctime at or after the end, less at most one coarse
-                    //  timer tick) is compared as usual. TIME is in the future until 2 s have passed: waited for)
+                    //  timer tick) is compared as usual. TIME is in the future until 2 s have passed: waited for.
+                    //  On a filesystem that stores ctimes in whole seconds (FAT, some network filesystems), a change in
+                    //  the same second as the pull's end can get a ctime before the cutoff and be trusted as restored:
+                    //  there, `--hash` (or a second's wait before editing) is the safe way)
                     if let Some(t) = f.restored_before.and_then(|t| t.parse::<jiff::Timestamp>().ok()) {
                         let time = t - jiff::SignedDuration::from_millis(25) + rustic_core::RESTORED_BEFORE_MARGIN;
                         let now = jiff::Timestamp::now();

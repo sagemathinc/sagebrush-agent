@@ -778,7 +778,14 @@ fn two_way_conflicts(repo: &Repo, ours: rustic_core::TreeId, theirs: rustic_core
         });
     }
     // (folder modes: the leaf diff doesn't compare a non-empty folder's mode)
-    let dir_modes = |tree: rustic_core::TreeId| -> Result<BTreeMap<String, Option<u32>>> {
+    out.extend(folder_mode_differences(repo, ours, theirs)?.into_iter().map(|p| format!("folder mode differs: {}", strip_vol(&p))));
+    Ok(out)
+}
+
+/// The folders both trees have, with different modes. Paths are compared by their exact bytes (two names that
+/// differ only in a non-UTF-8 byte are two folders).
+fn folder_mode_differences(repo: &Repo, ours: rustic_core::TreeId, theirs: rustic_core::TreeId) -> Result<Vec<PathBuf>> {
+    let dir_modes = |tree: rustic_core::TreeId| -> Result<BTreeMap<PathBuf, Option<u32>>> {
         let mut root = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(""), rustic_core::repofile::NodeType::Dir, Default::default());
         root.subtree = Some(tree);
         let mut o = LsOptions::default();
@@ -786,19 +793,14 @@ fn two_way_conflicts(repo: &Repo, ours: rustic_core::TreeId, theirs: rustic_core
         let mut m = BTreeMap::new();
         for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
             let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
-            if n.is_dir() {
-                m.insert(strip_vol(&p), n.meta.mode.map(|m| m & 0o7777));
+            if n.is_dir() && p.components().count() > 1 {
+                m.insert(p, n.meta.mode.map(|m| m & 0o7777));
             }
         }
         Ok(m)
     };
     let (mo, mt) = (dir_modes(ours)?, dir_modes(theirs)?);
-    for (p, a) in &mo {
-        if mt.get(p).is_some_and(|b| b != a) && p != "/" {
-            out.push(format!("folder mode differs: {p}"));
-        }
-    }
-    Ok(out)
+    Ok(mo.into_iter().filter(|(p, a)| mt.get(p).is_some_and(|b| b != a)).map(|(p, _)| p).collect())
 }
 
 /// Whether files were deleted relative to snapshot `base`: its file count exceeds the unmodified + changed in `dry`.
@@ -1311,7 +1313,11 @@ enum MergeStop {
 fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let head = s.head()?.head.clone();
-    let base = live_base(s, &dir, out)?.live().map(str::to_string);
+    let bs = live_base(s, &dir, out)?;
+    // (a base that existed and is gone: the merge is strictly two-way, every difference a conflict. A folder never
+    //  synced has no base either, but takes the union with HEAD where paths don't overlap, as before)
+    let gone = matches!(bs, BaseState::Gone);
+    let base = bs.live().map(str::to_string);
     let Some(head) = head else { return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m))); };
     if base.as_deref() == Some(head.snapshot.as_str()) {
         // (HEAD hasn't moved: a plain push)
@@ -1331,7 +1337,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     let theirs = snapshot(repo, &head.snapshot)?.tree;
     let suffix = format!(".conflict-{}-{}", host().split('.').next().unwrap_or("host").chars().take(16).collect::<String>(),
         jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
-    if require_clean && base_tree.is_none() {
+    if require_clean && gone {
         // (two-way: every difference is a conflict, a one-sided file and a folder mode included)
         let paths = two_way_conflicts(repo, ours.tree, theirs)?;
         if !paths.is_empty() {
@@ -1360,6 +1366,20 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
                 "both changed, and the merge has {} conflict(s):\n    {}\n  choose: `sb-cloud push {} --keep-both` (keep both versions of each), \
                  `sb-cloud pull --to {} --delete` (take HEAD), or `sb-cloud push {} --force` (take yours).",
                 paths.len(), paths.join("\n    "), dir.display(), dir.display(), dir.display()))));
+        }
+    }
+    if gone {
+        // (keep-both keeps both versions of a file, but a folder has one mode: without a base to say which side
+        //  changed it, keep-both can't choose, and must not silently widen or narrow it)
+        let modes = folder_mode_differences(repo, ours.tree, theirs)?;
+        if !modes.is_empty() {
+            let paths: Vec<String> = modes.iter().map(|p| strip_vol(p)).collect();
+            out.put("conflicts", &paths);
+            return Ok(Err(MergeStop::Conflicts(format!(
+                "no base to merge against (two-way), and {} folder(s) have another mode in HEAD: keep-both can't keep two \
+                 modes of one folder:\n    {}\n  choose: `sb-cloud pull --to {} --delete` (take HEAD) or `sb-cloud push {} --force` \
+                 (take yours), or make the modes match and retry.",
+                paths.len(), paths.join("\n    "), dir.display(), dir.display()))));
         }
     }
     let (merged, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, false).map_err(|e| anyhow!("merge: {e}"))?;

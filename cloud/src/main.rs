@@ -1,14 +1,30 @@
-//! sb cloud, step 1 of BUILD-PLAN.md: one restic-format repository (rustic_core, our fork) per volume on R2, and HEAD =
+//! sb cloud: one restic-format repository (rustic_core, our fork) per volume on R2, and HEAD =
 //! {snapshot, generation} as an R2 object updated only by compare-and-swap (conditional PUT).  A push is a backup with
 //! HEAD as its parent, then CAS; a stale base is exit 3.  Local state records which HEAD each folder last matched.
 //!
-//! Environment: SBCLOUD_NAME (volume, default "play"), SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE, SBCLOUD_CREDS (the
-//! R2 key=value file; default the DEV cloud credential), SBCLOUD_BUCKET (default sagebrush-cloud-dev).
+//! Environment: SBCLOUD_NAME (volume, default "play"), SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE, SBCLOUD_CREDS (an
+//! S3 credential file of key=value lines: access_key_id, secret_access_key, s3_endpoint; required), SBCLOUD_BUCKET
+//! (required).
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
+
+mod keyring;
+// (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
+//  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
+#[path = "../../backup/src/config.rs"]
+#[allow(dead_code)]
+mod config;
+#[path = "../../backup/src/error.rs"]
+#[allow(dead_code)]
+mod error;
+#[path = "../../backup/src/redact.rs"]
+#[allow(dead_code)]
+mod redact;
+#[path = "../../backup/src/s3.rs"]
+#[allow(dead_code)]
+mod s3;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
-use rustic_backend::BackendOptions;
 use rustic_core::{
     repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination, LsOptions,
     PathList, Repository, RepositoryOptions, RestoreOptions, SnapshotOptions,
@@ -86,7 +102,7 @@ struct Conf {
 }
 
 fn conf() -> Result<Conf> {
-    let path = std::env::var("SBCLOUD_CREDS").unwrap_or_else(|_| "/run/secrets/cocalc/sagebrush-cloud-dev".into());
+    let path = std::env::var("SBCLOUD_CREDS").map_err(|_| anyhow!("set SBCLOUD_CREDS (an S3 credential file of key=value lines)"))?;
     let mut creds = BTreeMap::new();
     for line in std::fs::read_to_string(&path).with_context(|| format!("can't read the credential file {path}"))?.lines() {
         if let Some((k, v)) = line.split_once(['=', ':']) {
@@ -109,23 +125,14 @@ fn conf() -> Result<Conf> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         bail!("SBCLOUD_NAME must be letters, digits, - or _");
     }
-    Ok(Conf { name, bucket: std::env::var("SBCLOUD_BUCKET").unwrap_or_else(|_| "sagebrush-cloud-dev".into()), creds, password })
+    let bucket = std::env::var("SBCLOUD_BUCKET").map_err(|_| anyhow!("set SBCLOUD_BUCKET"))?;
+    Ok(Conf { name, bucket, creds, password })
 }
 
 impl Conf {
     fn endpoint(&self) -> String {
         let e = &self.creds["s3_endpoint"];
         if e.contains("://") { e.clone() } else { format!("https://{e}") }
-    }
-    fn s3_options(&self, root: &str) -> BTreeMap<String, String> {
-        BTreeMap::from([
-            ("bucket".into(), self.bucket.clone()),
-            ("root".into(), root.into()),
-            ("endpoint".into(), self.endpoint()),
-            ("region".into(), "auto".into()),
-            ("access_key_id".into(), self.creds["access_key_id"].clone()),
-            ("secret_access_key".into(), self.creds["secret_access_key"].clone()),
-        ])
     }
     fn prefix(&self) -> String {
         format!("/vols/{}", self.name)
@@ -207,10 +214,19 @@ impl Conf {
         }
     }
     fn repo(&self) -> Result<Repository<()>> {
-        let mut bo = BackendOptions::default();
-        bo.repository = Some("opendal:s3".into());
-        bo.options = self.s3_options(&format!("{}/repo", self.prefix()));
-        let backends = bo.to_backends().map_err(|e| anyhow!("backend: {e}"))?;
+        let d = config::Destination {
+            endpoint: self.endpoint(),
+            bucket: self.bucket.clone(),
+            prefix: format!("{}/repo", &self.prefix()[1..]),
+            region: "auto".into(),
+            access_key_id: self.creds["access_key_id"].clone(),
+            secret_access_key: self.creds["secret_access_key"].clone(),
+            session_token: None,
+            plain_http: false,
+        };
+        redact::register(&d.secret_access_key);
+        let be = s3::S3Backend::new(&d, s3::UploadPlan::default()).map_err(|e| anyhow!("S3 backend: {e}"))?;
+        let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
         Repository::new(&RepositoryOptions::default(), &backends).map_err(|e| anyhow!("{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
@@ -221,8 +237,13 @@ impl Conf {
             .region("auto")
             .access_key_id(&self.creds["access_key_id"])
             .secret_access_key(&self.creds["secret_access_key"])
-            .disable_config_load();
-        Ok(opendal::Operator::new(b)?)
+            .disable_config_load()
+            .disable_ec2_metadata();
+        // (HTTP through the backup binary's own reqwest client, as its S3 backend does)
+        let client = s3::http_client(false).map_err(|e| anyhow!("HTTP client: {e}"))?;
+        let ctx = opendal::OperationContext::new()
+            .with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client)));
+        Ok(opendal::Operator::new(b)?.with_context(ctx))
     }
     fn creds(&self) -> Credentials {
         Credentials::password(&self.password)
@@ -488,7 +509,7 @@ struct Stale(String);
 struct Both(String);
 
 /// A backup of `dir` (stored at VOL), with `parent` as its parent; dry when `plan`.
-/// Comparison with the parent (BUILD-PLAN finding 2, and git's "racy git" rule):
+/// Comparison with the parent (and git's "racy git" rule):
 /// - size and mtime, plus ctime and inode, as restic does;
 /// - files a pull restored match without their (new) ctime and inode (`restored_before`, recorded at the pull);
 /// - racy files are always read and hashed again: those whose recorded mtime is at or after the parent's own scan
@@ -593,10 +614,11 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
             short(&hh.snapshot), hh.generation, hh.host, dir.display(), base.as_deref().map(short).unwrap_or("nothing"),
             dir.display()))));
     }
-    let dry = backup(s, &dir, hs.as_deref(), true, hash)?;
-    out.say(format!("plan: {}", plan_line(&dry)));
-    out.put("plan", &dry.summary);
+    // (--plan: a dry run only. A real push reads the folder once, not twice: its own summary is the report)
     if plan {
+        let dry = backup(s, &dir, hs.as_deref(), true, hash)?;
+        out.say(format!("plan: {}", plan_line(&dry)));
+        out.put("plan", &dry.summary);
         return Ok(Ok(()));
     }
     // (resume: a push killed mid-upload leaves packs that no index names yet; the marker says so, and the next push
@@ -624,6 +646,8 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
     }
     set_base(s.c, &dir, &id)?;
+    out.say(format!("pushed: {}", plan_line(&snap)));
+    out.put("summary", &snap.summary);
     out.say(format!("pushed {}: HEAD {} -> {} (generation {})", dir.display(), hs.as_deref().map(short).unwrap_or("none"), short(&id), new.generation));
     out.put("head", &new);
     Ok(Ok(()))

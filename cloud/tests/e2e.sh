@@ -2,7 +2,7 @@
 # End-to-end test against DEV R2: two "devices" (folders A and B) on one fresh volume. Exits non-zero on the first failure.
 # Needs SBCLOUD_PASSWORD (any value). Uses a fresh volume name each run (vols/e2e-<time>/).
 set -u
-B=${SB:-$(dirname "$0")/../target/release/sb-cloud}
+B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 export SBCLOUD_NAME=e2e-$(date +%s) SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
 W=$(mktemp -d); cd "$W"; trap 'rm -rf "$W" ~/.sb-cloud/$SBCLOUD_NAME.json' EXIT
 fail() { echo "FAIL: $*"; exit 1; }

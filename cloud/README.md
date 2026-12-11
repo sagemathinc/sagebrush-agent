@@ -1,23 +1,26 @@
-# sb-cloud (step 1 of BUILD-PLAN.md)
+# sb-cloud
 
 A volume is one restic-format repository on R2, written with our rustic_core fork, plus **HEAD**: a small object
 `{snapshot, generation, host, time}` that moves only by compare-and-swap (an R2 conditional PUT). A push is a backup
 with HEAD as its parent, then a swap of HEAD. If anyone pushed first, the push stops with exit 3 and nothing changes.
 Data stays readable by stock restic/rustic with the password: there is no lock-in.
 
-Layout in the bucket (DEV: `sagebrush-cloud-dev`): `vols/<name>/repo/` (the restic repository) and `vols/<name>/HEAD`.
+Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/HEAD`, `vols/<name>/TRASH` and
+`vols/<name>/bases/`.
 
 ## Setup
 
 ```bash
-export SBCLOUD_NAME=yourname SBCLOUD_PASSWORD='pick-one'   # or SBCLOUD_PASSWORD_FILE=...
-B=/scratch/sb-cloud/target/release/sb-cloud                  # the release build (the debug build is ~10x slower)
+export SBCLOUD_CREDS=~/.config/sb-cloud/creds SBCLOUD_BUCKET=your-bucket   # key=value: access_key_id, secret_access_key, s3_endpoint
+export SBCLOUD_NAME=yourname SBCLOUD_PASSWORD='pick-one'                  # or SBCLOUD_PASSWORD_FILE=...
+B=target/release/sb-cloud                                                 # cargo build --release (debug is ~10x slower)
 $B init
 $B push ~/some-folder --plan && $B push ~/some-folder
 ```
 
-The R2 credential comes from `/run/secrets/cocalc/sagebrush-cloud-dev` (or `SBCLOUD_CREDS`). It is read at runtime
-only, never printed, and never put on a command line.
+The S3/R2 credential comes from the file `SBCLOUD_CREDS` names. It is read at runtime only, never printed, and never
+put on a command line. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
+builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries).
 
 ## Commands (all take `--json`)
 
@@ -75,7 +78,7 @@ request). What makes it fast:
 
 ## Tests
 
-`tests/e2e.sh` runs against DEV R2 on a fresh volume, in about 20 s. It covers:
+`tests/e2e.sh` and `tests/faults.sh` run against a real bucket (`SBCLOUD_CREDS`, `SBCLOUD_BUCKET`), each on fresh volumes. It covers:
 - two folders sharing a volume;
 - a stale push (exit 3) and a both-changed sync (exit 4);
 - deletions;
@@ -124,12 +127,12 @@ three-way against the folder's base:
   nonempty, unique content counts; there's no fuzzy matching.
 - a file on one side and a directory on the other at one name is a conflict; `--keep-both` keeps both.
 
-## Not yet (BUILD-PLAN.md)
+## Not yet
 
 - Index ids in HEAD (no listings), and a hashed-file count in `--plan --json`.
 - Keys from the account keyring instead of a password.
 
 ## Build
 
-`cargo build --release`. rustic_core and rustic_backend come by path from `../sb-cloud-src/rustic_core`, branch
-`sbcloud/racy`, which adds `ParentOptions::racy_since` and `ParentResult::Racy` on top of `51115c4`.
+`cargo build --release`. rustic_core comes from sagemathinc/rustic_core, branch `sbcloud` (pinned by rev): racy
+parents, tree edits, the three-way merge with rename following, tree diff, and loading the index from given ids.

@@ -3,26 +3,38 @@ name = "sb-cloud"
 version = "0.0.1"
 edition = "2021"
 publish = false
-description = "sb cloud, step 1 (BUILD-PLAN.md): a restic-format volume on R2 with HEAD by compare-and-swap"
+description = "sb cloud: a folder synced to a restic-format repository on S3/R2, HEAD by compare-and-swap, three-way merge"
+license = "Apache-2.0 OR MIT"
 
 [dependencies]
-# The sagemathinc/rustic_core fork with the sb cloud changes (tree edits, merge3, diff, index ids, racy); pin a rev once pushed
-rustic_core = { git = "https://github.com/sagemathinc/rustic_core.git", branch = "sbcloud" }
-rustic_backend = { git = "https://github.com/sagemathinc/rustic_core.git", branch = "sbcloud", default-features = false, features = ["opendal"] }
-opendal = { version = "0.59.5", default-features = false, features = ["services-s3"] }
-tokio = { version = "1.49.0", default-features = false, features = ["rt-multi-thread"] }
+# The sagemathinc/rustic_core fork, branch sbcloud: tree edits, three-way merge, tree diff, index by ids, racy parents
+rustic_core = { git = "https://github.com/sagemathinc/rustic_core.git", rev = "cfc10eb2e84de9fcad2e8f632c6e31fbf2df6da5" }
+# (as the backup binary's: OpenDAL with exactly one service, S3, its blocking API, retries; our own HTTP client)
+opendal = { version = "0.59.5", default-features = false, features = ["blocking", "layers-retry", "services-s3"] }
+opendal-http-transport-reqwest = "0.59.5"
+reqwest = { version = "0.13.2", default-features = false, features = ["rustls"] }
+bytes = "1.11.1"
+log = "0.4.29"
+tokio = { version = "1.49.0", default-features = false, features = ["rt-multi-thread", "time"] }
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 hostname = "0.4"
+libc = "=0.2.191"
 simplelog = "0.12"
 jiff = "0.2.19"
+# (step 4: the volume-key wrap, byte-compatible with the web client's E2E crypto)
+hkdf = "0.12"
+sha2 = "0.10"
+aes-gcm = "0.10"
+hex = "0.4"
 
 [profile.release]
 opt-level = 2
 
-# Local development before the fork branch is pushed: build against the local clone.
-# [patch."https://github.com/sagemathinc/rustic_core.git"]
-# rustic_core = { path = "../../rustic_core/crates/core" }
-# rustic_backend = { path = "../../rustic_core/crates/backend" }
+
+[features]
+# (the shared S3 backend's test-only hooks; never in a release build)
+test-loopback-http = []
+test-upload-hooks = []

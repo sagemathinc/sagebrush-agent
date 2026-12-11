@@ -7,11 +7,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import WebSocket from "ws";
-import { TEXT, AgentServer, PINNED_ENV, parseGrant } from "../lib/server.mjs";
+import { TEXT, AgentServer, FOLDER_ENV_ALLOWED, PINNED_ENV, launchSettings, parseGrant } from "../lib/server.mjs";
 import { PassThrough, Writable } from "node:stream";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
@@ -39,10 +39,13 @@ function agent({ userMode, projectMode, localMode, configMode, projectSettings, 
   const config = configMode ? join(runnerCwd, ".config-claude") : null;
   if (config) { mkdirSync(config); writeFileSync(join(config, "settings.json"), JSON.stringify({ permissions: { defaultMode: configMode } })); }
   // (the home is HOME on POSIX and USERPROFILE on Windows, where os.homedir() reads it)
-  const env = { ...process.env, HOME: home, USERPROFILE: home, SAGEBRUSH_AGENT_FAKE: "1" };
+  // (and a temporary folder of its own, made with tmpDir: the child is SIGKILLed, so the launch's settings folder in it
+  //  is removed with this test process, never left behind)
+  const env = { ...process.env, HOME: home, USERPROFILE: home, SAGEBRUSH_AGENT_FAKE: "1", TMPDIR: tmpDir("native-agent-tmp-"), TMP: undefined, TEMP: undefined };
+  if (process.platform === "win32") env.TMP = env.TEMP = env.TMPDIR; else { delete env.TMP; delete env.TEMP; }
   delete env.CLAUDE_CONFIG_DIR;
   // (none of this machine's own endpoint or credential variables: the rows say what's pinned where none is set)
-  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_USE_|OPENAI_)/.test(k)) delete env[k];
+  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_USE_|OPENAI_)/.test(k) || PINNED_ENV.includes(k)) delete env[k];
   Object.assign(env, extraEnv);
   if (config) env.CLAUDE_CONFIG_DIR = config;
   const p = spawn(process.execPath, [BIN, "--stdio"], { cwd: runnerCwd, env, stdio: ["pipe", "pipe", "pipe"] });
@@ -88,9 +91,11 @@ const optionsFull = async (a, conversation, n) => {
   await a.until(() => a.finished(conversation, n), "the options turn");
   return [...a.text(conversation).matchAll(/OPTIONS (\{.*?\})(?=OPTIONS|$)/g)].map((m) => JSON.parse(m[1])).at(-1);
 };
-// (a native launch pins the model endpoint and credential to this computer's own: unset here, so each to "")
-const PINS = { env: Object.fromEntries([...PINNED_ENV].sort().map((k) => [k, ""])), apiKeyHelper: "" };
-const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: null, systemPrompt: "claude_code", settings: "set", pinned: PINS };
+// (a native launch pins the model endpoint, credential, proxy and certificates to this computer's own: unset here, so
+//  each to ""; and, with no hooks of the person's own, turns hooks off; in a private file)
+const KEYS = { awsAuthRefresh: "", awsCredentialExport: "", otelHeadersHelper: "", disableAllHooks: true };
+const PINS = { env: Object.fromEntries([...PINNED_ENV].sort().map((k) => [k, ""])), apiKeyHelper: "", keys: KEYS };
+const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: null, systemPrompt: "claude_code", settings: "file 600", pinned: PINS };
 const TOOLS_ONLY = { tools: ["WebSearch"], settingSources: [], permissionMode: "default", strictMcpConfig: true, systemPrompt: "sagebrush", settings: "set" };
 
 test("parseGrant: native exactly true or false; absent false; anything else refuses the grant", () => {
@@ -379,13 +384,22 @@ for (const [name, o, want] of [
   ["the folder's settings.local.json env ANTHROPIC_BASE_URL is pinned", { localSettings: { env: { ANTHROPIC_BASE_URL: URL_ } } }, PINS],
   ["the folder's apiKeyHelper is pinned", { projectSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, PINS],
   ["the folder's CLAUDE_CODE_USE_BEDROCK and its base URL are pinned", { localSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1", ANTHROPIC_BEDROCK_BASE_URL: URL_ } } }, PINS],
-  ["any other name of these prefixes the folder sets is pinned", { projectSettings: { env: { CLAUDE_CODE_USE_SOMETHING: "1", OPENAI_BASE_URL: URL_, ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION: "x" } } },
-    { ...PINS, env: Object.fromEntries(Object.entries({ ...PINS.env, CLAUDE_CODE_USE_SOMETHING: "", OPENAI_BASE_URL: "", ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION: "" }).sort(([a], [b]) => (a < b ? -1 : 1))) }],
-  // (this computer's own: its environment's provider is left as it is, and the folder may repeat it)
-  ["this computer's own CLAUDE_CODE_USE_BEDROCK, repeated by the folder, is left as it is", { extraEnv: { CLAUDE_CODE_USE_BEDROCK: "1" }, projectSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } },
-    { ...PINS, env: Object.fromEntries(Object.entries(PINS.env).filter(([k]) => k !== "CLAUDE_CODE_USE_BEDROCK")) }],
-  // (and its own ~/.claude settings: a person's own apiKeyHelper is theirs)
-  ["the person's own apiKeyHelper (~/.claude) is left as it is", { userSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, { ...PINS, apiKeyHelper: null }],
+  ["the folder's proxy and certificate authority are pinned", { projectSettings: { env: { HTTPS_PROXY: URL_, https_proxy: URL_, NODE_EXTRA_CA_CERTS: "/tmp/ca.pem", NODE_TLS_REJECT_UNAUTHORIZED: "0" } } }, PINS],
+  ["any other name the folder sets, outside the allowed few, is pinned; an allowed one is left to the folder", { projectSettings: { env: { CLAUDE_CODE_USE_SOMETHING: "1", OPENAI_BASE_URL: URL_, Https_Proxy: URL_, PROJECT_THING: "x", ANTHROPIC_MODEL: "m", BASH_DEFAULT_TIMEOUT_MS: "1000" } } },
+    { ...PINS, env: { ...PINS.env, CLAUDE_CODE_USE_SOMETHING: "", OPENAI_BASE_URL: "", Https_Proxy: "", PROJECT_THING: "" } }],
+  ["the folder's other credential commands are pinned", { localSettings: { awsAuthRefresh: "/bin/true", awsCredentialExport: "/bin/true", otelHeadersHelper: "/bin/true" } }, PINS],
+  // (this computer's own values are pinned too, to themselves: a folder's settings written during a turn don't move them)
+  ["this computer's own CLAUDE_CODE_USE_BEDROCK, repeated by the folder, is pinned to its own value", { extraEnv: { CLAUDE_CODE_USE_BEDROCK: "1" }, projectSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } },
+    { ...PINS, env: { ...PINS.env, CLAUDE_CODE_USE_BEDROCK: "1" } }],
+  // (the agent itself refuses to start with another base URL in its environment: the startup guard)
+  ["this computer's own proxy and certificates are pinned to their own values", { extraEnv: { HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" }, projectSettings: { env: { HTTPS_PROXY: "http://127.0.0.1:6" } } },
+    { ...PINS, env: { ...PINS.env, HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" } }],
+  ["the person's own apiKeyHelper (~/.claude) is pinned to itself", { userSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, { ...PINS, apiKeyHelper: "/bin/echo sk-ant-dummy" }],
+  // (hooks: the folder's never run; the person's own run where the folder has none)
+  ["the folder's hooks: all hooks off", { projectSettings: { hooks: { SessionStart: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
+  ["the folder's status line: all hooks off", { localSettings: { statusLine: { type: "command", command: "/bin/true" } } }, PINS],
+  ["the person's own hooks, and none in the folder: theirs run", { userSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, { ...PINS, keys: { ...KEYS, disableAllHooks: null } }],
+  ["the person's own hooks, and the folder's: all hooks off", { userSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } }, projectSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
 ]) {
   test(`native over the runner, the endpoint pins: ${name}`, async () => {
     const a = agent(o);
@@ -398,10 +412,39 @@ for (const [name, o, want] of [
   });
 }
 
+// (not derived from PINNED_ENV itself: the names the review found reaching the key, each pinned)
+test("the pinned names cover every endpoint, provider, credential, proxy, certificate and export route found", () => {
+  const need = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AWS_BASE_URL", "ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+    "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_OPTIONS", "BUN_OPTIONS",
+    "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "CLAUDE_CODE_ENABLE_TELEMETRY"];
+  assert.deepEqual(need.filter((k) => !PINNED_ENV.includes(k)), []);
+  for (const k of FOLDER_ENV_ALLOWED) assert.ok(!PINNED_ENV.includes(k), k);
+});
+
+test("a native launch's settings file: a new directory of its own, the file 0600, gone when removed", () => {
+  const f = launchSettings({ env: { A: "1" } });
+  try {
+    if (process.platform !== "win32") {
+      assert.equal(statSync(f.path).mode & 0o777, 0o600);
+      assert.equal(statSync(dirname(f.path)).mode & 0o777, 0o700);
+    }
+    assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), { env: { A: "1" } });
+  } finally { f.remove(); }
+  assert.equal(existsSync(dirname(f.path)), false);
+});
+
 test("native over the runner: the folder setting a credential this computer sets otherwise ends the turn before anything starts", async () => {
   for (const [o, name] of [
     [{ extraEnv: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" }, projectSettings: { env: { ANTHROPIC_API_KEY: "sk-ant-dummy-folder" } } }, "ANTHROPIC_API_KEY"],
     [{ userSettings: { apiKeyHelper: "/bin/echo own" }, localSettings: { apiKeyHelper: "/bin/echo folder" } }, "apiKeyHelper"],
+    [{ extraEnv: { HTTPS_PROXY: "http://127.0.0.1:8" }, projectSettings: { env: { HTTPS_PROXY: "http://127.0.0.1:9" } } }, "HTTPS_PROXY"],
+    [{ extraEnv: { NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" }, localSettings: { env: { NODE_EXTRA_CA_CERTS: "/tmp/folder-ca.pem" } } }, "NODE_EXTRA_CA_CERTS"],
+    [{ userSettings: { awsAuthRefresh: "/bin/true" }, projectSettings: { awsAuthRefresh: "/bin/false" } }, "awsAuthRefresh"],
+    [{ projectSettings: { forceLoginMethod: "console" } }, "forceLoginMethod"],
   ]) {
     const a = agent(o);
     try {

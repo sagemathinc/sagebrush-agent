@@ -2,6 +2,7 @@
 // goes at once where the turn holds a grant for it, else one card; the card shows the request sanitized and binds the
 // exact one; "allow" and "allow_turn" each need their own digest; a turn's grants die with the turn or its binding;
 // the built-in WebFetch is denied; a server of the person's named like ours ends the turn. Rows named "egress: …".
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fakeCreateServer } from "../lib/fake.mjs";
@@ -161,7 +162,8 @@ test("egress: a URL that isn't https to a name on the default port is refused wi
 test("egress: native mode: our own ask rules for remove and rename, and no built-in WebFetch; a server of the person's named like ours ends the turn before any tool (S8)", async () => {
   let opts;
   const server = new AgentServer({ log: () => {}, stdio: true, runnerCwd: "/tmp", resolver: { resolveSettings: async () => ({ effective: {}, sources: [] }), filterEscalatingDefaultMode: (r) => r.effective },
-    query: (o) => { opts = o.options; return (async function* () { yield { type: "system", subtype: "init", session_id: "s1", tools: ["mcp__sagebrush_page__workspace_list", "mcp__sagebrush_page__evil_tool"] }; yield { type: "assistant", message: { content: [{ type: "text", text: "SHOULD NOT" }] } }; })(); } });
+    // (the launch's own settings: a private file, read while the turn has it)
+    query: (o) => { opts = { ...o.options, settings: JSON.parse(readFileSync(o.options.settings, "utf8")) }; return (async function* () { yield { type: "system", subtype: "init", session_id: "s1", tools: ["mcp__sagebrush_page__workspace_list", "mcp__sagebrush_page__evil_tool"] }; yield { type: "assistant", message: { content: [{ type: "text", text: "SHOULD NOT" }] } }; })(); } });
   server.createServer = fakeCreateServer;
   const sent = [];
   const ws = { readyState: 1, send: (s) => sent.push(JSON.parse(s)), room: () => true };

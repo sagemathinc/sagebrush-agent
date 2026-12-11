@@ -81,10 +81,10 @@ test("nativeMode: the endpoint pins only where the launch loads the folder's set
   const env = { ANTHROPIC_API_KEY: "sk-ant-dummy-own" };
   await assert.rejects(nativeMode("/tmp", resolver, { env }), (e) => e.code === "repo_endpoint" && /ANTHROPIC_API_KEY/.test(e.message));
   assert.deepEqual(await nativeMode("/tmp", resolver, { pin: false, env }), { mode: "default", bypass: false, rules: { allow: [], ask: [], deny: [] } });
-  // (the folder repeating this computer's own value: kept, not pinned; the rest pinned to "")
+  // (the folder repeating this computer's own value: pinned to it; the rest pinned to "")
   const same = { resolveSettings: async () => ({ effective: {}, sources: [{ source: "local", settings: { env: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" } } }] }), filterEscalatingDefaultMode: (r) => r.effective };
   const { pins } = await nativeMode("/tmp", same, { env });
-  assert.equal("ANTHROPIC_API_KEY" in pins.env, false);
+  assert.equal(pins.env.ANTHROPIC_API_KEY, "sk-ant-dummy-own");
   assert.equal(pins.env.ANTHROPIC_BASE_URL, "");
   assert.equal(pins.apiKeyHelper, "");
 });

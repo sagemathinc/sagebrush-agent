@@ -163,9 +163,36 @@ item1c() { # (1, pinned for a merge's restore) the same, while the folder also h
   [ "$(cat C/w)" = mine ] || fail "the merge lost the folder's own change"
 }
 
-for ITEM in ${ITEMS:-1 1b 1c 2 3 4 5 6 7 8 9 10 11 12}; do
+counts() { python3 -c 'import json,sys;f=json.load(open(sys.argv[1])).get("restore_files");print("%(restore)d %(unchanged)d %(verified)d %(modify)d"%f if f else "none")' "$1"; }
+
+item1d() { # (pull cost) a sync that brings one changed file reads no unchanged file: not the 20 MB one beside it
+  head -c 20000000 /dev/urandom > A/big; expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  echo TTTT > A/x; expect 0 $B push A || return 1
+  $B --json sync C > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
+  local c; c=$(counts sync.json); read -r restore unchanged verified modify <<< "$c"
+  [ "$c" != none ] || { fail "sync's pull reported no restore counts"; return 1; }
+  [ "$verified" = 0 ] || { fail "sync's pull read $verified unchanged file(s) (counts: $c)"; return 1; }
+  [ $((restore + modify)) -ge 1 ] || { fail "sync's pull rewrote nothing (counts: $c)"; return 1; }
+  [ "$(cat C/x)" = TTTT ] || fail "x wasn't brought in"
+}
+
+item1e() { # (pull cost) pulling HEAD again into an unchanged 10,000-file folder reads and rewrites nothing
+  python3 -c 'import os
+os.makedirs("A/many",exist_ok=True)
+for i in range(10000): open("A/many/f%05d"%i,"w").write("file %d\n"%i)'
+  expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  $B --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the second pull failed"; return 1; }
+  local c; c=$(counts pull.json); read -r restore unchanged verified modify <<< "$c"
+  [ "$c" != none ] || { fail "the pull reported no restore counts"; return 1; }
+  [ "$verified" = 0 ] && [ "$modify" = 0 ] && [ "$restore" = 0 ] || { fail "an unchanged folder's pull read or wrote files (counts: $c)"; return 1; }
+  [ "$unchanged" -ge 10000 ] || fail "only $unchanged files trusted (counts: $c)"
+}
+
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 2 3 4 5 6 7 8 9 10 11 12})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12})"

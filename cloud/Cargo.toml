@@ -1,0 +1,40 @@
+[package]
+name = "sb-cloud"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "sb cloud: a folder synced to a restic-format repository on S3/R2, HEAD by compare-and-swap, three-way merge"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+# The sagemathinc/rustic_core fork, branch sbcloud: tree edits, three-way merge, tree diff, index by ids, racy parents
+rustic_core = { git = "https://github.com/sagemathinc/rustic_core.git", rev = "72d88925f512e20a39db1b66d18e04eac7c2b696" }
+# (as the backup binary's: OpenDAL with exactly one service, S3, its blocking API, retries; our own HTTP client)
+opendal = { version = "0.59.5", default-features = false, features = ["blocking", "layers-retry", "services-s3"] }
+opendal-http-transport-reqwest = "0.59.5"
+reqwest = { version = "0.13.2", default-features = false, features = ["rustls"] }
+bytes = "1.11.1"
+log = "0.4.29"
+tokio = { version = "1.49.0", default-features = false, features = ["rt-multi-thread", "time"] }
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+hostname = "0.4"
+libc = "=0.2.191"
+simplelog = "0.12"
+jiff = "0.2.19"
+# (step 4: the volume-key wrap, byte-compatible with the web client's E2E crypto)
+hkdf = "0.12"
+sha2 = "0.10"
+aes-gcm = "0.10"
+hex = "0.4"
+
+[profile.release]
+opt-level = 2
+
+
+[features]
+# (the shared S3 backend's test-only hooks; never in a release build)
+test-loopback-http = []
+test-upload-hooks = []

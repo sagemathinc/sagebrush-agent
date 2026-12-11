@@ -1,0 +1,147 @@
+# sb-cloud
+
+A volume is one restic-format repository on R2, written with our rustic_core fork, plus **HEAD**: a small object
+`{snapshot, generation, host, time}` that moves only by compare-and-swap (an R2 conditional PUT). A push is a backup
+with HEAD as its parent, then a swap of HEAD. If anyone pushed first, the push stops with exit 3 and nothing changes.
+Data stays readable by stock restic/rustic with the password: there is no lock-in.
+
+Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/HEAD`, `vols/<name>/TRASH` and
+`vols/<name>/bases/`.
+
+## Setup
+
+```bash
+export SBCLOUD_CREDS=~/.config/sb-cloud/creds SBCLOUD_BUCKET=your-bucket   # key=value: access_key_id, secret_access_key, s3_endpoint
+export SBCLOUD_NAME=yourname SBCLOUD_PASSWORD='pick-one'                  # or SBCLOUD_PASSWORD_FILE=...
+B=target/release/sb-cloud                                                 # cargo build --release (debug is ~10x slower)
+$B init
+$B push ~/some-folder --plan && $B push ~/some-folder
+```
+
+The S3/R2 credential comes from the file `SBCLOUD_CREDS` names. It is read at runtime only, never printed, and never
+put on a command line. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
+builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries).
+
+## Commands (all take `--json`)
+
+| | |
+|---|---|
+| `init` | create the repository (idempotent) |
+| `push DIR [--plan] [--force] [--hash]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it |
+| `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version |
+| `sync DIR [--plan] [--hash]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
+| `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
+| `log [PATH] [-n N]` | HEAD's history along the snapshot parents, each with its kind; with PATH, only the versions where that file changed (a file's history) |
+| `ls [PATH] [-r] [--rev REV]` | list HEAD's tree (or an older version's) |
+| `cat PATH [--range a:b] [--rev REV]` | a file or a byte range; only the chunks under the range are fetched |
+| `rm PATH [--plan]` | a new snapshot without PATH; the Trash (an R2 object moved by CAS) records where it was |
+| `diff [FROM] [TO]` | files changed between two versions (`HEAD`, `HEAD~N`, `base:DIR`, a snapshot id); default `base:.` to `HEAD`, i.e. what the others changed since this folder last synced; renames shown as `R from -> to` |
+| `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
+| `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
+| `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
+
+Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
+
+Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the
+pull finished.
+
+## How changes are detected
+
+A file is unchanged if its size, mtime, ctime and inode all match its node in HEAD, as restic does. Two refinements:
+
+- **After a pull,** the files the pull wrote have a new ctime and inode. Those are not compared for files whose ctime
+  falls before the pull's end, using the fork's `restored_before`. So a freshly pulled folder shows 0 changed. The
+  pull records its end 50 ms after its last write, and the cutoff is 25 ms before that end, so any change made after
+  the pull returned is compared as usual.
+- **Permissions:** a change of permission bits alone counts as a local change, so `sync` pushes it (or merges it).
+- **Racy files (git's rule):** a file whose recorded mtime is within 2 s of, or after, the start of the scan that
+  recorded it might have been written again in the same timestamp tick, with the same size and mtime. Such files are
+  always re-read and hashed, and count as changed only if their content differs. This costs almost nothing, because
+  only files written just before a push are racy.
+- **`--hash`** re-reads and hashes every file, for when you don't trust the metadata at all.
+- **Pulls verify content:** a file already in the folder is read and compared, never trusted on size and mtime, so a
+  pull never leaves other bytes behind.
+- **Unreadable files stop a push:** a file or folder that can't be read would be missing from the snapshot, and so
+  deleted for everyone; the push (or sync) fails instead, before HEAD moves.
+- **A merge never overwrites what changed during it:** after committing a merge, `sync` and `--keep-both` compare the
+  folder with the backup they merged. If anything changed meanwhile, the folder is left as it is (its base becomes
+  that backup) and the command says to run `sync` again.
+- The plan line and `--json` (`files_rehashed`) say how many files were re-hashed.
+
+
+## Speed
+
+A warm command takes about 0.3–0.4 s (`SBCLOUD_TRACE=1` shows the phases; `SBCLOUD_LOG=debug` shows each R2
+request). What makes it fast:
+
+- **One session per command:** the repository is opened once, and HEAD is read at the same time as the repository
+  opens.
+- **A cached master key** (`~/.cache/sb-cloud/<bucket>-<volume>.masterkey`, 0600) skips the key listing, the key file
+  read and scrypt, about 0.5 s. `SBCLOUD_NO_KEY_CACHE=1` turns it off; a stale cache falls back to the password.
+- **Snapshots are read by full id,** not found by listing.
+- **No listings on a warm command:** HEAD carries the ids of the repository's index files at its commit. The
+  repository opens in parallel from the ids last seen here (`<volume>.index.json`), and reopens from HEAD's ids only
+  if HEAD names files it didn't load. A missing file (a prune replaced it) falls back to listing.
+- **What remains:** two requests for the config (stat and read) plus HEAD's stat and conditional GET, on two
+  connections in parallel. That's about 0.3 s from this machine (most of it TLS setup and about 70 ms R2 round trips).
+
+## Tests
+
+`tests/e2e.sh` and `tests/faults.sh` run against a real bucket (`SBCLOUD_CREDS`, `SBCLOUD_BUCKET`), each on fresh volumes. It covers:
+- two folders sharing a volume;
+- a stale push (exit 3) and a both-changed sync (exit 4);
+- deletions;
+- `cat --range`;
+- a CAS race between two pushes, where exactly one wins;
+- racy files.
+
+## Case-folding filesystems
+
+Before a pull restores a directory, it probes whether the target filesystem folds case, as macOS and Windows do. It
+writes a probe file and checks for the same name in the other case. If the filesystem folds case and HEAD holds paths
+that differ only in case (`Case.txt` and `case.txt`), the pull refuses and names each pair, rather than letting one
+overwrite the other. (`SBCLOUD_TEST_CASEFOLD=1` simulates a case-folding filesystem for tests.)
+
+## The base registry (for retention)
+
+A three-way merge needs the folder's base snapshot. Each folder therefore registers its base on every push or pull:
+`vols/<name>/bases/<client>.json` = `{base, host, time}`, where `<client>` is a random id per folder (no local paths).
+`sb-cloud bases` lists the registry. Retention (slice 3) must keep every base registered by a folder seen within its
+window. A folder whose base was dropped anyway falls back to a two-way merge, where every difference is a conflict
+and both versions are kept, so nothing is lost silently.
+
+## Interrupted pushes resume
+
+A push writes a marker (`~/.cache/sb-cloud/<bucket>-<volume>.pushing`) while it uploads. If the push is killed, the
+packs it already uploaded are on R2 but no index names them. The next push sees the marker and runs rustic's
+`repair index`, which writes index entries for those packs. The backup then reuses their blobs instead of uploading
+them again. HEAD never moves until the commit, so readers never see a half-pushed state.
+
+A first version adopted the packs only in memory (`to_indexed_checked`). The snapshot then referenced blobs that no
+saved index named, so `cat` failed. `tests/faults.sh` caught it, and it now checks the resumed content byte for byte.
+
+## Tree edits (step 2)
+
+`rm`, `restore` and `--keep-both` never re-read or re-upload file data. They load only the trees on the changed paths,
+write new tree blobs for those directories, and reuse every existing blob. That's O(depth) for `rm` and `restore`, and
+O(changed directories) for a merge. The fork's `Repository::edit_tree_paths` and `merge3_trees` do this. The merge is
+three-way against the folder's base:
+- a change on one side only wins, deletions included;
+- the same change on both sides is taken once;
+- a directory changed on both sides is merged inside;
+- a file changed differently on both sides keeps both versions;
+- a file deleted on one side and changed on the other keeps the changed version;
+- **exact renames are followed:** a file moved with identical content on one side, while the other side edited it,
+  ends up at the new path with the edit. A rename isn't a conflict, so `sync` merges it cleanly. Only identical,
+  nonempty, unique content counts; there's no fuzzy matching.
+- a file on one side and a directory on the other at one name is a conflict; `--keep-both` keeps both.
+
+## Not yet
+
+- Index ids in HEAD (no listings), and a hashed-file count in `--plan --json`.
+- Keys from the account keyring instead of a password.
+
+## Build
+
+`cargo build --release`. rustic_core comes from sagemathinc/rustic_core, branch `sbcloud` (pinned by rev): racy
+parents, tree edits, the three-way merge with rename following, tree diff, and loading the index from given ids.

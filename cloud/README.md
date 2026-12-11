@@ -42,6 +42,11 @@ builder that never reads the AWS environment or instance metadata, parallel pack
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
+`--restore-memory MB` (any command; default 256) bounds the memory a pull uses to download file contents. Each reader
+holds about 24 MB (8 MB reads), so 256 MB runs 10 at once (1 to 32). The bound doesn't grow with the volume: a 17 GB,
+100k-file first pull peaked at 400 MB, against 2.1 GB before the bound, at the same speed. A larger budget can help on
+a big machine with a fast link.
+
 Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the
 pull finished.
 

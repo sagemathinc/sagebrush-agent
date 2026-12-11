@@ -43,6 +43,10 @@ struct Cli {
     /// Machine-readable output (one JSON object per command)
     #[arg(long, global = true)]
     json: bool,
+    /// Memory for downloading file contents during a pull, in MB (default 256): more reads at once, faster on a big
+    /// machine with a fast link. It bounds the restore whatever the volume's size
+    #[arg(long, global = true, value_name = "MB")]
+    restore_memory: Option<u64>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -703,6 +707,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         out.say("verifying every existing file's content: this folder has no usable recorded base (never synced here, or its base is gone)");
     }
     ropts.verify_existing = !known;
+    restore_limits(&mut ropts);
     let restore_plan = repo.prepare_restore(&ropts, ls.clone(), &dest, plan).map_err(|e| anyhow!("{e}"))?;
     out.put("restore_files", restore_counts(&restore_plan));
     out.say(format!("plan: {} to restore", human(restore_plan.restore_size)));
@@ -1510,6 +1515,28 @@ fn mark_for_restore(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFile,
     }
 }
 
+/// --restore-memory, set once from the command line.
+static RESTORE_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// The default restore memory budget, MB: 10 readers. On a 17 GB, 100k-file first pull it peaked at 400 MB against
+/// 2.1 GB before, at the same speed as 384 MB (within 2%); 128 MB was about 20% slower.
+const DEFAULT_RESTORE_MB: u64 = 256;
+/// Bytes read from a pack per request.
+const RESTORE_READ: u32 = 8 << 20;
+
+/// Bound the restore's memory: each reader holds one read (RESTORE_READ), its HTTP buffer and a decrypted chunk
+/// (up to 8 MiB), about 3 x RESTORE_READ; the budget sets how many readers run at once (1 to 32). Without this, rustic
+/// reads 40 MiB at a time on 20 threads: 2.1 to 2.6 GB at peak on a 17 to 19 GB first pull.
+fn restore_limits(ropts: &mut RestoreOptions) {
+    ropts.reader_threads = Some(restore_readers(RESTORE_MB.get().copied().unwrap_or(DEFAULT_RESTORE_MB)));
+    ropts.read_limit = Some(RESTORE_READ);
+}
+
+/// How many readers a budget of `mb` MB pays for, at about 3 x RESTORE_READ each: 1 to 32.
+fn restore_readers(mb: u64) -> usize {
+    let per = 3 * u64::from(RESTORE_READ);
+    usize::try_from(mb.saturating_mul(1 << 20) / per).unwrap_or(32).clamp(1, 32)
+}
+
 /// The restore's file counts, for --json: `unchanged` were trusted on size and mtime (not read), `verified` were read
 /// and matched, `modify` were (partly) rewritten, `restore` were written new.
 fn restore_counts(plan: &rustic_core::RestorePlan) -> serde_json::Value {
@@ -1530,6 +1557,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
     ropts.verify_existing = !mark_for_restore(s, repo, dir, &snap, false)?;
+    restore_limits(&mut ropts);
     let plan = repo.prepare_restore(&ropts, ls.clone(), &dest, false).map_err(|e| anyhow!("{e}"))?;
     out.put("restore_files", restore_counts(&plan));
     repo.restore(plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
@@ -1620,6 +1648,9 @@ fn main() {
         let _ = simplelog::TermLogger::init(lf, cfg, simplelog::TerminalMode::Stderr, simplelog::ColorChoice::Never);
     }
     let cli = Cli::parse();
+    if let Some(mb) = cli.restore_memory {
+        let _ = RESTORE_MB.set(mb);
+    }
     let mut out = Out { json: cli.json, obj: Default::default() };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
@@ -1684,6 +1715,20 @@ mod path_tests {
         assert!(norm_rel("../x").is_err());
         assert!(norm_rel("a/../b").is_err());
         assert_eq!(norm_rel("a..b/.x").unwrap(), "a..b/.x");
+    }
+
+    #[test]
+    fn a_restore_budget_sets_the_reader_count() {
+        // each reader costs about 3 x 8 MiB = 24 MiB
+        assert_eq!(restore_readers(384), 16);
+        assert_eq!(restore_readers(24), 1);
+        assert_eq!(restore_readers(47), 1);
+        assert_eq!(restore_readers(48), 2);
+        // below one reader's cost, still one reader; above 32 readers' worth, 32
+        assert_eq!(restore_readers(0), 1);
+        assert_eq!(restore_readers(1), 1);
+        assert_eq!(restore_readers(100_000), 32);
+        assert_eq!(restore_readers(u64::MAX), 32);
     }
 
     #[test]

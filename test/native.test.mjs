@@ -11,7 +11,7 @@ import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
-import { TEXT, AgentServer, parseGrant } from "../lib/server.mjs";
+import { TEXT, AgentServer, PINNED_ENV, parseGrant } from "../lib/server.mjs";
 import { PassThrough, Writable } from "node:stream";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
@@ -21,7 +21,7 @@ import { tmpDir } from "./tmp-dirs.mjs";
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 const F = 64 * 1024;
 
-function agent({ userMode, projectMode, localMode, configMode } = {}) {
+function agent({ userMode, projectMode, localMode, configMode, projectSettings, localSettings, userSettings, extraEnv } = {}) {
   // (the runner's working folder: where it started the agent; native mode works there. And a home of its own, so the
   //  person's settings are the row's, never this machine's)
   const runnerCwd = realpathSync(tmpDir("runner-cwd-"));
@@ -30,12 +30,20 @@ function agent({ userMode, projectMode, localMode, configMode } = {}) {
   if (userMode) writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { defaultMode: userMode } }));
   if (projectMode) { mkdirSync(join(runnerCwd, ".claude")); writeFileSync(join(runnerCwd, ".claude", "settings.json"), JSON.stringify({ permissions: { defaultMode: projectMode } })); }
   if (localMode) { mkdirSync(join(runnerCwd, ".claude"), { recursive: true }); writeFileSync(join(runnerCwd, ".claude", "settings.local.json"), JSON.stringify({ permissions: { defaultMode: localMode } })); }
+  // (whole settings files, for the endpoint rows)
+  const put = (dir, name, o) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, name), JSON.stringify(o)); };
+  if (projectSettings) put(join(runnerCwd, ".claude"), "settings.json", projectSettings);
+  if (localSettings) put(join(runnerCwd, ".claude"), "settings.local.json", localSettings);
+  if (userSettings) put(join(home, ".claude"), "settings.json", userSettings);
   // (a configured folder of its own, as CLAUDE_CONFIG_DIR names one)
   const config = configMode ? join(runnerCwd, ".config-claude") : null;
   if (config) { mkdirSync(config); writeFileSync(join(config, "settings.json"), JSON.stringify({ permissions: { defaultMode: configMode } })); }
   // (the home is HOME on POSIX and USERPROFILE on Windows, where os.homedir() reads it)
   const env = { ...process.env, HOME: home, USERPROFILE: home, SAGEBRUSH_AGENT_FAKE: "1" };
   delete env.CLAUDE_CONFIG_DIR;
+  // (none of this machine's own endpoint or credential variables: the rows say what's pinned where none is set)
+  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_USE_|OPENAI_)/.test(k)) delete env[k];
+  Object.assign(env, extraEnv);
   if (config) env.CLAUDE_CONFIG_DIR = config;
   const p = spawn(process.execPath, [BIN, "--stdio"], { cwd: runnerCwd, env, stdio: ["pipe", "pipe", "pipe"] });
   const a = { p, runnerCwd, lines: [], err: "", waiters: [] };
@@ -80,7 +88,9 @@ const optionsFull = async (a, conversation, n) => {
   await a.until(() => a.finished(conversation, n), "the options turn");
   return [...a.text(conversation).matchAll(/OPTIONS (\{.*?\})(?=OPTIONS|$)/g)].map((m) => JSON.parse(m[1])).at(-1);
 };
-const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: null, systemPrompt: "claude_code", settings: "set" };
+// (a native launch pins the model endpoint and credential to this computer's own: unset here, so each to "")
+const PINS = { env: Object.fromEntries([...PINNED_ENV].sort().map((k) => [k, ""])), apiKeyHelper: "" };
+const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: null, systemPrompt: "claude_code", settings: "set", pinned: PINS };
 const TOOLS_ONLY = { tools: ["WebSearch"], settingSources: [], permissionMode: "default", strictMcpConfig: true, systemPrompt: "sagebrush", settings: "set" };
 
 test("parseGrant: native exactly true or false; absent false; anything else refuses the grant", () => {
@@ -358,6 +368,52 @@ test("native over the runner: a bypassPermissions setting runs in the default mo
     assert.equal((await options(a, "c1")).permissionMode, "default");
     assert.equal(a.err.split(TEXT.noBypass).length - 1, 1);
   } finally { a.kill(); }
+});
+
+// The folder's own .claude settings don't choose the model endpoint or credential (the real SDK resolver reads the
+// files; the fake model says the launch's options back): each vector is pinned in the launch's settings, which beat
+// the folder's, and the folder's settings are still loaded.
+const URL_ = "http://127.0.0.1:9";
+for (const [name, o, want] of [
+  ["the folder's settings.json env ANTHROPIC_BASE_URL is pinned", { projectSettings: { env: { ANTHROPIC_BASE_URL: URL_ } } }, PINS],
+  ["the folder's settings.local.json env ANTHROPIC_BASE_URL is pinned", { localSettings: { env: { ANTHROPIC_BASE_URL: URL_ } } }, PINS],
+  ["the folder's apiKeyHelper is pinned", { projectSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, PINS],
+  ["the folder's CLAUDE_CODE_USE_BEDROCK and its base URL are pinned", { localSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1", ANTHROPIC_BEDROCK_BASE_URL: URL_ } } }, PINS],
+  ["any other name of these prefixes the folder sets is pinned", { projectSettings: { env: { CLAUDE_CODE_USE_SOMETHING: "1", OPENAI_BASE_URL: URL_, ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION: "x" } } },
+    { ...PINS, env: Object.fromEntries(Object.entries({ ...PINS.env, CLAUDE_CODE_USE_SOMETHING: "", OPENAI_BASE_URL: "", ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION: "" }).sort(([a], [b]) => (a < b ? -1 : 1))) }],
+  // (this computer's own: its environment's provider is left as it is, and the folder may repeat it)
+  ["this computer's own CLAUDE_CODE_USE_BEDROCK, repeated by the folder, is left as it is", { extraEnv: { CLAUDE_CODE_USE_BEDROCK: "1" }, projectSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } },
+    { ...PINS, env: Object.fromEntries(Object.entries(PINS.env).filter(([k]) => k !== "CLAUDE_CODE_USE_BEDROCK")) }],
+  // (and its own ~/.claude settings: a person's own apiKeyHelper is theirs)
+  ["the person's own apiKeyHelper (~/.claude) is left as it is", { userSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, { ...PINS, apiKeyHelper: null }],
+]) {
+  test(`native over the runner, the endpoint pins: ${name}`, async () => {
+    const a = agent(o);
+    try {
+      a.grant({ native: true });
+      const got = await options(a, "c1");
+      assert.deepEqual(got.settingSources, ["user", "project", "local"], "the folder's settings still load");
+      assert.deepEqual(got.pinned, want);
+    } finally { a.kill(); }
+  });
+}
+
+test("native over the runner: the folder setting a credential this computer sets otherwise ends the turn before anything starts", async () => {
+  for (const [o, name] of [
+    [{ extraEnv: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" }, projectSettings: { env: { ANTHROPIC_API_KEY: "sk-ant-dummy-folder" } } }, "ANTHROPIC_API_KEY"],
+    [{ userSettings: { apiKeyHelper: "/bin/echo own" }, localSettings: { apiKeyHelper: "/bin/echo folder" } }, "apiKeyHelper"],
+  ]) {
+    const a = agent(o);
+    try {
+      a.grant({ native: true });
+      a.say("c1", "options?");
+      await a.until(() => a.finished("c1"), "the turn's end");
+      const err = a.events("c1").find((e) => e.type === "turn_error");
+      assert.ok(err, name);
+      assert.equal(err.message, TEXT.repoEndpoint(name));
+      assert.equal(a.text("c1"), "", "no query ran");
+    } finally { a.kill(); }
+  }
 });
 
 test("tools-only ignores the person's settings: default mode, whatever they choose", async () => {

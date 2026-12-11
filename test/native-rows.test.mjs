@@ -69,10 +69,24 @@ test("native: the system prompt is Claude Code's own, with the Sagebrush part ap
 test("nativeMode: a defaultMode that isn't one of the modes runs as the default", async () => {
   for (const mode of ["weird", "Default", "", 7, null]) {
     const resolver = { resolveSettings: async () => ({ permissions: { defaultMode: mode } }), filterEscalatingDefaultMode: (r) => r };
-    assert.deepEqual(await nativeMode("/tmp", resolver), { mode: "default", bypass: false, rules: { allow: [], ask: [], deny: [] } }, JSON.stringify(mode));
+    assert.deepEqual(await nativeMode("/tmp", resolver, { pin: false }), { mode: "default", bypass: false, rules: { allow: [], ask: [], deny: [] } }, JSON.stringify(mode));
   }
   const plan = { resolveSettings: async () => ({ permissions: { defaultMode: "plan" } }), filterEscalatingDefaultMode: (r) => r };
-  assert.deepEqual(await nativeMode("/tmp", plan), { mode: "plan", bypass: false, rules: { allow: [], ask: [], deny: [] } }, "a mode that is one is kept");
+  assert.deepEqual(await nativeMode("/tmp", plan, { pin: false }), { mode: "plan", bypass: false, rules: { allow: [], ask: [], deny: [] } }, "a mode that is one is kept");
+});
+
+test("nativeMode: the endpoint pins only where the launch loads the folder's settings (SDK mode); CLI mode's closed launch loads none, so a folder's credential setting refuses nothing there", async () => {
+  const sources = [{ source: "user", settings: {} }, { source: "project", settings: { env: { ANTHROPIC_API_KEY: "sk-ant-dummy-folder" } } }];
+  const resolver = { resolveSettings: async () => ({ effective: {}, sources }), filterEscalatingDefaultMode: (r) => r.effective };
+  const env = { ANTHROPIC_API_KEY: "sk-ant-dummy-own" };
+  await assert.rejects(nativeMode("/tmp", resolver, { env }), (e) => e.code === "repo_endpoint" && /ANTHROPIC_API_KEY/.test(e.message));
+  assert.deepEqual(await nativeMode("/tmp", resolver, { pin: false, env }), { mode: "default", bypass: false, rules: { allow: [], ask: [], deny: [] } });
+  // (the folder repeating this computer's own value: kept, not pinned; the rest pinned to "")
+  const same = { resolveSettings: async () => ({ effective: {}, sources: [{ source: "local", settings: { env: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" } } }] }), filterEscalatingDefaultMode: (r) => r.effective };
+  const { pins } = await nativeMode("/tmp", same, { env });
+  assert.equal("ANTHROPIC_API_KEY" in pins.env, false);
+  assert.equal(pins.env.ANTHROPIC_BASE_URL, "");
+  assert.equal(pins.apiKeyHelper, "");
 });
 
 test("native: a card's summary is the notebook's path (NotebookEdit) or the pattern (Grep, Glob)", { timeout: 20000 }, async () => {

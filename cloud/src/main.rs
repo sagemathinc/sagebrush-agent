@@ -1174,8 +1174,16 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
 }
 
 fn strip_vol(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    format!("/{}", s.trim_start_matches(&VOL[1..]).trim_start_matches('/'))
+    // (by components, joined with `/` as the tree stores names: on Windows a joined path holds `\`)
+    let names: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let skip = usize::from(names.first().is_some_and(|n| *n == VOL[1..]));
+    format!("/{}", names[skip..].join("/"))
 }
 
 /// Whether `dir`'s filesystem folds case (macOS, Windows): a probe file, then its other-case name.
@@ -1365,4 +1373,18 @@ fn main() {
         out.done();
     }
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn strip_vol_joins_names_with_slashes() {
+        assert_eq!(strip_vol(Path::new("volume/d/a")), "/d/a");
+        assert_eq!(strip_vol(Path::new("/volume/d/a")), "/d/a");
+        assert_eq!(strip_vol(&Path::new("volume").join("d").join("a")), "/d/a");
+        assert_eq!(strip_vol(Path::new("volumes/x")), "/volumes/x");
+        assert_eq!(strip_vol(Path::new("volume")), "/");
+    }
 }

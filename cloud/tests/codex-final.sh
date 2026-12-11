@@ -14,6 +14,13 @@ FAILED=""; ITEM=""
 fail() { echo "FAIL ($ITEM): $*"; return 1; }
 expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { tail -3 out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
 expect_fail() { "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -ne 0 ] || { tail -3 out.txt err.txt; fail "$* succeeded, wanted a refusal"; }; }
+# (portable: no GNU touch -d or find -printf, so the script also runs on macOS)
+backdate() { python3 -c 'import os,sys,time;t=time.time()-7200;os.utime(sys.argv[1],(t,t))' "$1"; }
+listing() { python3 -c 'import os,sys
+for r,ds,fs in os.walk(sys.argv[1]):
+    for n in sorted(ds+fs):
+        p=os.path.join(r,n); st=os.lstat(p); print(os.path.relpath(p,sys.argv[1]),st.st_size,st.st_mtime_ns)
+st=os.lstat(sys.argv[1]); print(".",st.st_size,st.st_mtime_ns)' "$1" | sort; }
 gen() { $B --json status | python3 -c 'import json,sys;h=json.load(sys.stdin)["head"];print(h["generation"] if h else 0)'; }
 # (a fresh volume and work directory; folder A holds x, d/k and z, pushed)
 setup() {
@@ -57,9 +64,9 @@ item7() { # `pull .` panicked on an internal unwrap: it restores the root, like 
 item8() { # a dry run deleted a pre-existing file named like the case-folding probe: a dry run changes nothing
   mkdir Q && expect 0 $B pull --to Q || return 1
   for f in .sbcloud-Case-Probe-1 .sbcloud-case-probe-1 ".sbcloud-Case-Probe-$$" ".sbcloud-case-probe-$$"; do echo mine > "Q/$f"; done
-  local before after; before=$(cd Q && find . -printf '%p %s %T@\n' | sort)
+  local before after; before=$(listing Q)
   expect 0 $B pull --to Q --plan || return 1
-  after=$(cd Q && find . -printf '%p %s %T@\n' | sort)
+  after=$(listing Q)
   [ "$before" = "$after" ] || { diff <(echo "$before") <(echo "$after"); fail "pull --plan changed the destination"; }
 }
 
@@ -87,7 +94,7 @@ item11() { # Trash failures came after the removal: with the Trash unwritable or
 item3() { # an edit right after a pull (same size and mtime) was overwritten when HEAD moved: it is kept, or a conflict
   # (x written two hours ago, so the racy rule doesn't re-read it; the edit comes within milliseconds of the pull
   #  returning, inside the old 0.5 s trust window: builtins and touch, no interpreter)
-  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  backdate A/x; expect 0 $B push A || return 1
   $B pull --to C --delete >out.txt 2>err.txt && touch -r C/x ref && printf 'EDIT\n' > C/x && touch -r ref C/x || { fail "pull or edit failed"; return 1; }
   echo y > A/y; expect 0 $B push A || return 1
   $B sync C >sync.out 2>sync.err; local rc=$?
@@ -144,7 +151,7 @@ item12() { # a permission-only change in a pulled folder was discarded: it reach
 }
 
 item1b() { # (1, pinned for sync's clean pull) theirs rewrote x to other bytes with the same size and mtime: sync brings them
-  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  backdate A/x; expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
   touch -r A/x ref && printf 'TTTT\n' > A/x && touch -r ref A/x
   expect 0 $B push A || return 1
@@ -153,7 +160,7 @@ item1b() { # (1, pinned for sync's clean pull) theirs rewrote x to other bytes w
 }
 
 item1c() { # (1, pinned for a merge's restore) the same, while the folder also has a change of its own: the merge brings them
-  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  backdate A/x; expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
   touch -r A/x ref && printf 'TTTT\n' > A/x && touch -r ref A/x
   expect 0 $B push A || return 1

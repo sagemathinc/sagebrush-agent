@@ -529,7 +529,8 @@ fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: b
             opts.parent_opts.parents = vec![p.to_string()];
             let psnap = snapshot(repo, p)?;
             opts.parent_opts.racy_since = if hash {
-                Some(jiff::Timestamp::UNIX_EPOCH)
+                // (the earliest time, not the Unix epoch: a file can carry an mtime before 1970)
+                Some(jiff::Timestamp::MIN)
             } else {
                 // (2 s before the scan began: file timestamps come from a coarse kernel clock, up to a tick behind)
                 psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))

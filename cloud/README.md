@@ -60,7 +60,15 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   only files written just before a push are racy.
 - **`--hash`** re-reads and hashes every file, for when you don't trust the metadata at all.
 - **Pulls verify content:** a file already in the folder is read and compared, never trusted on size and mtime, so a
-  pull never leaves other bytes behind.
+  pull never leaves other bytes behind. That reads the whole folder on every pull.
+  - **`--fast-pull` (experimental, off by default)** reads only what may differ, for a whole-folder pull into a
+    folder with a recorded base. Those are the files HEAD changed since the base (a tree diff), and the files whose
+    ctime is not before the pull that recorded the base. Every other file whose size and mtime match is trusted.
+    Nothing on disk is changed to decide.
+  - **Not yet safe** against two local changes. The first is a directory moved into the folder whose files have
+    older ctimes and the same sizes and mtimes. The second is a file edited, with its mtime kept, while the
+    previous pull was finishing. A local index of each file's inode and ctime, recorded as the pull writes it,
+    will close both and make it the default.
 - **Unreadable files stop a push:** a file or folder that can't be read would be missing from the snapshot, and so
   deleted for everyone; the push (or sync) fails instead, before HEAD moves.
 - **A merge never overwrites what changed during it:** after committing a merge, `sync` and `--keep-both` compare the

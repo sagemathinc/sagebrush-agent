@@ -7,8 +7,8 @@ description = "sb cloud: a folder synced to a restic-format repository on S3/R2,
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
-# The sagemathinc/rustic_core fork, branch sbcloud: tree edits, three-way merge, tree diff, index by ids, racy parents
-rustic_core = { git = "https://github.com/sagemathinc/rustic_core.git", rev = "72d88925f512e20a39db1b66d18e04eac7c2b696" }
+# The sagemathinc/rustic_core fork, branch cocalc/restore-trust (on sbcloud): tree edits, three-way merge, tree diff, index by ids, racy parents
+rustic_core = { git = "https://github.com/sagemathinc/rustic_core.git", rev = "c4d719236ab09698f98911912978772a922b1077" }
 # (as the backup binary's: OpenDAL with exactly one service, S3, its blocking API, retries; our own HTTP client)
 opendal = { version = "0.59.5", default-features = false, features = ["blocking", "layers-retry", "services-s3"] }
 opendal-http-transport-reqwest = "0.59.5"

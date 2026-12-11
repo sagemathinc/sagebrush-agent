@@ -169,7 +169,7 @@ item1d() { # (pull cost) a sync that brings one changed file reads no unchanged 
   head -c 20000000 /dev/urandom > A/big; expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
   echo TTTT > A/x; expect 0 $B push A || return 1
-  $B --json sync C > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
+  $B $FAST --json sync C > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
   local c; c=$(counts sync.json); read -r restore unchanged verified modify <<< "$c"
   [ "$c" != none ] || { fail "sync's pull reported no restore counts"; return 1; }
   [ "$verified" = 0 ] || { fail "sync's pull read $verified unchanged file(s) (counts: $c)"; return 1; }
@@ -183,16 +183,120 @@ os.makedirs("A/many",exist_ok=True)
 for i in range(10000): open("A/many/f%05d"%i,"w").write("file %d\n"%i)'
   expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
-  $B --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the second pull failed"; return 1; }
+  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the second pull failed"; return 1; }
   local c; c=$(counts pull.json); read -r restore unchanged verified modify <<< "$c"
   [ "$c" != none ] || { fail "the pull reported no restore counts"; return 1; }
   [ "$verified" = 0 ] && [ "$modify" = 0 ] && [ "$restore" = 0 ] || { fail "an unchanged folder's pull read or wrote files (counts: $c)"; return 1; }
   [ "$unchanged" -ge 10000 ] || fail "only $unchanged files trusted (counts: $c)"
 }
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12}; do
+# ---- #637's Codex round 1: the routine pull's fast path (--fast-pull; off by default until the local index lands)
+FAST=--fast-pull
+mt() { python3 -c 'import os,sys;print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+
+itemc0() { # by default a pull into a synced folder still reads every existing file (as before the fast path)
+  expect 0 $B pull --to C --delete || return 1
+  $B --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the second pull failed"; return 1; }
+  local c; c=$(counts pull.json); read -r restore unchanged verified modify <<< "$c"
+  [ "$unchanged" = 0 ] && [ "$verified" -ge 3 ] || fail "a default pull trusted files without reading them (counts: $c)"
+}
+
+itemc1() { # a pull never touches a file outside the destination (through a directory replaced by a symlink)
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo KEEP > A/d/k; touch -d @1000000000 A/d/k; expect 0 $B push A || return 1
+  mkdir S && echo keep > S/k && touch -d @1000000000 S/k
+  rm -rf C/d && ln -s ../S C/d
+  local before; before=$(mt S/k)
+  $B $FAST pull --to C --delete >out.txt 2>err.txt
+  [ "$(mt S/k)" = "$before" ] || fail "the pull changed the mtime of a file outside the destination"
+}
+
+itemc2() { # an epoch mtime doesn't hide changed bytes
+  touch -d @0 A/x; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo BBBB > A/x; touch -d @0 A/x; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(cat C/x)" = BBBB ] || fail "the pull trusted the old bytes at mtime 0"
+}
+
+itemc3() { # a non-UTF-8 name doesn't hide changed bytes (the name ends in byte 0xff; made in Python, not the shell)
+  nu() { python3 -c 'import os,sys
+p = os.fsencode(sys.argv[1]) + b"/n\xff"
+if sys.argv[2] == "read": sys.stdout.write(open(p).read())
+else:
+    st = os.stat(p) if os.path.exists(p) else None
+    open(p, "w").write(sys.argv[2] + "\n")
+    if st: os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))' "$@"; }
+  nu A AAAA; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(nu C read)" = AAAA ] || { fail "the first pull didn't bring the non-UTF-8 name"; return 1; }
+  nu A BBBB; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(nu C read)" = BBBB ] || fail "the pull trusted the old bytes under a non-UTF-8 name"
+}
+
+itemc4() { # (expected to fail until the local index) a directory swapped in with older ctimes doesn't hide other bytes
+  mkdir Q && echo KEEP > Q/k && touch -r A/d/k Q/k
+  expect 0 $B $FAST pull --to C --delete || return 1
+  rm -rf C/d && mv Q C/d
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(cat C/d/k)" = keep ] || fail "the pull trusted a swapped-in directory's file"
+}
+
+itemc5() { # an mtime-only change in HEAD doesn't hide a local edit
+  expect 0 $B $FAST pull --to C --delete || return 1
+  touch -d @1000000000 A/x; expect 0 $B push A || return 1
+  echo BBBB > C/x; touch -r A/x C/x
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(cat C/x)" = AAAA ] || fail "the pull trusted a local edit at HEAD's new mtime"
+}
+
+itemc6() { # (expected to fail until the local index) an edit during the previous pull survives no later pull
+  expect 0 $B $FAST pull --to C --delete || return 1
+  local m; m=$(mt C/x); echo BBBB > C/x; python3 -c 'import os,sys;os.utime(sys.argv[1],ns=(int(sys.argv[2]),int(sys.argv[2])))' C/x "$m"
+  # (as if the edit came just before that pull returned: its recorded end moves after the edit)
+  python3 - "$SBCLOUD_NAME" "$(cd C && pwd -P)" <<'PY'
+import json,os,sys,glob,datetime
+for f in glob.glob(os.path.expanduser("~/.sb-cloud/**/%s.json" % sys.argv[1]), recursive=True):
+    st = json.load(open(f))
+    if sys.argv[2] in st:
+        st[sys.argv[2]]["restored_before"] = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        json.dump(st, open(f, "w"))
+PY
+  sleep 3
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(cat C/x)" = AAAA ] || fail "the pull trusted an edit made during the previous pull"
+}
+
+itemc7() { # --plan counts what the pull will rewrite
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo BBBB > A/new && touch -r A/x A/new && mv A/new A/x; expect 0 $B push A || return 1
+  $B $FAST --json pull --to C --delete --plan > plan.json 2>plan.err || { tail -3 plan.err; fail "the plan failed"; return 1; }
+  local b; b=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["restore_bytes"])' plan.json)
+  [ "$b" -ge 5 ] || fail "the plan reports $b bytes to restore for a changed 5-byte file"
+}
+
+itemc8() { # adding files doesn't re-read the tree per added file: 64 adds open the tree packs fewer than 32 times
+  command -v strace >/dev/null || { fail "needs strace (Linux) to count tree-pack reads"; return 1; }
+  expect 0 $B $FAST pull --to C --delete || return 1
+  python3 -c 'import os
+for i in range(64): open("A/d/n%02d" % i, "w").write("n%d\n" % i)'
+  expect 0 $B push A || return 1
+  strace -f -e trace=openat -o st.txt $B $FAST pull --to C --delete >out.txt 2>err.txt || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  local n; n=$(grep -c '/data/' st.txt)
+  [ "$n" -lt 32 ] || fail "the pull opened the tree packs $n times for 64 added files"
+}
+
+# (items 4 and 6 need the local index: they're run, and must fail, until it lands; then they move to the list)
+XFAIL=${XFAIL-c4 c6}
+for ITEM in $XFAIL; do
+  if setup && "item$ITEM" >/dev/null; then echo "item $ITEM passes now: move it from XFAIL to the items"; FAILED="$FAILED $ITEM"; else echo "xfail ($ITEM)"; fi
+  cd "$ROOT"
+done
+
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c5 c7 c8}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c5 c7 c8})"

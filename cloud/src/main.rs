@@ -43,6 +43,10 @@ struct Cli {
     /// Machine-readable output (one JSON object per command)
     #[arg(long, global = true)]
     json: bool,
+    /// (Experimental, off by default) A pull into a synced folder trusts files that can't have changed since its
+    /// base, instead of reading every existing file. Not yet safe against every local change (see the README)
+    #[arg(long, global = true)]
+    fast_pull: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -692,18 +696,16 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = delete;
-    // (a file with the same size and mtime can still hold other bytes: the files that may are read, the rest
-    //  trusted (mark_for_restore). A whole-folder pull into a folder with a known base reads only those; any other
-    //  pull reads every existing file)
-    let known = rel.is_empty() && node.is_dir() && match std::fs::canonicalize(&target) {
-        Ok(t) => mark_for_restore(s, repo, &t, &snap, plan)?,
-        Err(_) => false,
+    // (a file with the same size and mtime can still hold other bytes. By default every existing file is read; with
+    //  --fast-pull, a whole-folder pull into a folder with a known base reads only the files that may differ)
+    let rule = match std::fs::canonicalize(&target) {
+        Ok(t) if rel.is_empty() && node.is_dir() => trust_rule(s, repo, &t, &snap)?,
+        _ => None,
     };
-    if !known && std::fs::read_dir(&target).map(|mut d| d.next().is_some()).unwrap_or(false) {
+    if rule.is_none() && FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && std::fs::read_dir(&target).map(|mut d| d.next().is_some()).unwrap_or(false) {
         out.say("verifying every existing file's content: this folder has no usable recorded base (never synced here, or its base is gone)");
     }
-    ropts.verify_existing = !known;
-    let restore_plan = repo.prepare_restore(&ropts, ls.clone(), &dest, plan).map_err(|e| anyhow!("{e}"))?;
+    let restore_plan = prepare_restore(repo, &mut ropts, rule.as_ref(), ls.clone(), &dest, plan)?;
     out.put("restore_files", restore_counts(&restore_plan));
     out.say(format!("plan: {} to restore", human(restore_plan.restore_size)));
     out.put("restore_bytes", restore_plan.restore_size);
@@ -1435,79 +1437,73 @@ fn check_case_collisions(repo: &Repo, node: &rustic_core::repofile::Node, dir: &
     Ok(())
 }
 
-/// Before restoring snapshot `target` into the synced folder `dir`: make the restore read exactly the files that may
-/// differ from `target`, and trust the rest on size and mtime, so that a routine pull costs in proportion to what
-/// changed, not to the folder's size (a hard requirement: 10 TB folders). The restore trusts an existing file whose
-/// size and mtime match the target's, and reads any other to compare it; so the files that match on size and mtime
-/// but may hold other bytes get their mtime moved to the epoch first, which makes the restore read them:
-/// - files HEAD changed since the folder's base (a tree diff: only changed folders are read);
-/// - files the folder may have changed since its base without the change showing in size or mtime: those whose
-///   ctime isn't before the pull that recorded the base, and isn't the base's own (with its inode). One streamed pass
-///   over the base's listing, a stat per file; nothing per file is kept in memory.
-/// Returns false when that can't be known (no usable base, or no ctimes on this platform): the caller then has the
-/// restore read every existing file. `dry` (a plan): only that answer; no file is touched.
-fn mark_for_restore(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFile, dry: bool) -> Result<bool> {
-    #[cfg(not(unix))]
-    {
-        let _ = (s, repo, dir, target, dry);
-        return Ok(false);
-    }
+/// --fast-pull, set once from the command line.
+static FAST_PULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which existing files a pull into the synced folder `dir` may trust without reading, so that a routine pull costs
+/// in proportion to what changed, not to the folder's size (a hard requirement: 10 TB folders). The restore asks
+/// only about files whose size and mtime match the target's; such a file is trusted unless
+/// - HEAD changed it since the folder's base (a tree diff: only changed folders are read; exact path bytes), or
+/// - its ctime shows it may have changed since: not before the cutoff of the pull that recorded the base, and not the
+///   target's own (with its inode).
+///
+/// Nothing on disk is touched to decide.
+struct TrustRule {
+    changed: std::collections::BTreeSet<PathBuf>,
+    cutoff: Option<jiff::Timestamp>,
+}
+
+impl TrustRule {
     #[cfg(unix)]
-    {
+    fn trusts(&self, path: &Path, node: &rustic_core::repofile::Node, md: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
-        let Some(f) = folder_state(s.c, dir) else { return Ok(false) };
-        let Ok(bsnap) = snapshot(repo, &f.base) else { return Ok(false) };
-        if dry {
-            return Ok(true);
+        if self.changed.contains(path) {
+            return false;
         }
-        let cutoff = f.restored_before.and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t - jiff::SignedDuration::from_millis(25));
-        let mtime_of = |md: &std::fs::Metadata| md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
-        let bump = |p: &Path| -> bool {
-            std::fs::File::open(p).and_then(|f| f.set_modified(std::time::SystemTime::UNIX_EPOCH)).is_ok()
-        };
-        // (1) what HEAD changed since the base
-        let mut changed = std::collections::BTreeSet::new();
-        for c in repo.diff_trees(Some(bsnap.tree), target.tree).map_err(|e| anyhow!("{e}"))? {
-            let p = match c {
-                rustic_core::TreeChange::Added(p) | rustic_core::TreeChange::Modified(p) => p,
-                rustic_core::TreeChange::Renamed { to, .. } => to,
-                rustic_core::TreeChange::Removed(_) => continue,
-            };
-            let rel = strip_vol(&p).trim_start_matches('/').to_string();
-            let local = dir.join(&rel);
-            if let (Ok(md), Ok(node)) = (std::fs::symlink_metadata(&local), repo.node_from_snapshot_and_path(target, &format!("{VOL}/{rel}"))) {
-                if md.is_file() && node.is_file() && md.len() == node.meta.size && mtime_of(&md) == node.meta.mtime && !bump(&local) {
-                    return Ok(false);
-                }
-            }
-            changed.insert(rel);
-        }
-        // (2) what the folder may have changed since the base, invisibly to size and mtime
-        let bnode = repo.node_from_snapshot_and_path(&bsnap, VOL).map_err(|e| anyhow!("{e}"))?;
-        let mut o = LsOptions::default();
-        o.recursive = true;
-        for item in repo.ls(&bnode, &o).map_err(|e| anyhow!("{e}"))? {
-            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
-            if !n.is_file() {
-                continue;
-            }
-            let rel = p.to_string_lossy().to_string();
-            if changed.contains(&rel) {
-                continue;
-            }
-            let local = dir.join(&p);
-            let Ok(md) = std::fs::symlink_metadata(&local) else { continue };
-            if !md.is_file() || md.len() != n.meta.size || mtime_of(&md) != n.meta.mtime {
-                continue; // (the restore reads it anyway)
-            }
-            let ctime = jiff::Timestamp::new(md.ctime(), i32::try_from(md.ctime_nsec()).unwrap_or(0)).ok();
-            let trusted = cutoff.zip(ctime).is_some_and(|(c, t)| t < c) || (ctime == n.meta.ctime && md.ino() == n.meta.inode);
-            if !trusted && !bump(&local) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let ctime = jiff::Timestamp::new(md.ctime(), i32::try_from(md.ctime_nsec()).unwrap_or(0)).ok();
+        self.cutoff.zip(ctime).is_some_and(|(c, t)| t < c) || (ctime.is_some() && ctime == node.meta.ctime && md.ino() == node.meta.inode)
     }
+    #[cfg(not(unix))]
+    fn trusts(&self, _: &Path, _: &rustic_core::repofile::Node, _: &std::fs::Metadata) -> bool {
+        false
+    }
+}
+
+/// The trust rule for a whole-folder pull of `target` into `dir`, or None when every existing file must be read: the
+/// fast path is off (the default), the folder has no usable base, or the platform has no ctimes.
+fn trust_rule(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFile) -> Result<Option<TrustRule>> {
+    if !FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) || cfg!(not(unix)) {
+        return Ok(None);
+    }
+    let Some(f) = folder_state(s.c, dir) else { return Ok(None) };
+    let Ok(bsnap) = snapshot(repo, &f.base) else { return Ok(None) };
+    let cutoff = f.restored_before.and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t - jiff::SignedDuration::from_millis(25));
+    // (the diff's paths start with the volume's folder; the restore's are relative to it)
+    let rel = |p: PathBuf| p.strip_prefix(VOL.trim_start_matches('/')).or_else(|_| p.strip_prefix(VOL)).map(Path::to_path_buf).unwrap_or(p);
+    let mut changed = std::collections::BTreeSet::new();
+    for c in repo.diff_trees(Some(bsnap.tree), target.tree).map_err(|e| anyhow!("{e}"))? {
+        match c {
+            rustic_core::TreeChange::Added(p) | rustic_core::TreeChange::Modified(p) => { changed.insert(rel(p)); }
+            rustic_core::TreeChange::Renamed { to, .. } => { changed.insert(rel(to)); }
+            rustic_core::TreeChange::Removed(_) => {}
+        }
+    }
+    Ok(Some(TrustRule { changed, cutoff }))
+}
+
+/// Prepare a restore: with a trust rule, files it trusts aren't read; without one, every existing file is.
+fn prepare_restore(repo: &Repo, ropts: &mut RestoreOptions, rule: Option<&TrustRule>, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>>, dest: &LocalDestination, dry: bool) -> Result<rustic_core::RestorePlan> {
+    match rule {
+        Some(r) => {
+            ropts.verify_existing = false;
+            repo.prepare_restore_trusting(ropts, ls, dest, dry, &mut |p, n, md| r.trusts(p, n, md))
+        }
+        None => {
+            ropts.verify_existing = true;
+            repo.prepare_restore(ropts, ls, dest, dry)
+        }
+    }
+    .map_err(|e| anyhow!("{e}"))
 }
 
 /// The restore's file counts, for --json: `unchanged` were trusted on size and mtime (not read), `verified` were read
@@ -1529,8 +1525,8 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
-    ropts.verify_existing = !mark_for_restore(s, repo, dir, &snap, false)?;
-    let plan = repo.prepare_restore(&ropts, ls.clone(), &dest, false).map_err(|e| anyhow!("{e}"))?;
+    let rule = trust_rule(s, repo, dir, &snap)?;
+    let plan = prepare_restore(repo, &mut ropts, rule.as_ref(), ls.clone(), &dest, false)?;
     out.put("restore_files", restore_counts(&plan));
     repo.restore(plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
     let done = pull_done().to_string();
@@ -1620,6 +1616,7 @@ fn main() {
         let _ = simplelog::TermLogger::init(lf, cfg, simplelog::TerminalMode::Stderr, simplelog::ColorChoice::Never);
     }
     let cli = Cli::parse();
+    FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
     let mut out = Out { json: cli.json, obj: Default::default() };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {

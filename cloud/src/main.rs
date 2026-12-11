@@ -396,9 +396,25 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
 
 // ---------- local state: which HEAD each folder last matched ----------
 
+/// This machine's folder state for the volume: ~/.sb-cloud/<bucket>/<volume>.json, so two buckets with a volume of
+/// the same name never share it (destroying one leaves the other's alone). A state file from before the bucket was
+/// part of the key (~/.sb-cloud/<volume>.json) is copied over on first use; the old file is left in place.
 fn state_path(c: &Conf) -> PathBuf {
+    let p = bucket_state_path(c);
+    let legacy = p.parent().and_then(Path::parent).unwrap_or(Path::new(".")).join(format!("{}.json", c.name));
+    if !p.exists() && legacy.is_file() {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::copy(&legacy, &p);
+    }
+    p
+}
+
+/// The bucket-keyed state file itself, without the migration (`destroy` deletes exactly this one).
+fn bucket_state_path(c: &Conf) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    Path::new(&home).join(".sb-cloud").join(format!("{}.json", c.name))
+    Path::new(&home).join(".sb-cloud").join(&c.bucket).join(format!("{}.json", c.name))
 }
 
 /// Per folder: the HEAD it last matched, and, when it got there by a pull, when that restore returned (the fork's
@@ -602,9 +618,16 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     let repo = s.c.repo()?;
+    // (--json `created`: whether this init made the repository, or found one; tests destroy only what they created)
     match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
-        Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
-        Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
+        Ok(_) => {
+            out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix()));
+            out.put("created", true);
+        }
+        Err(e) if e.to_string().to_lowercase().contains("exist") => {
+            out.say(format!("volume {:?}: repository already there", s.c.name));
+            out.put("created", false);
+        }
         Err(e) => bail!("init: {e}"),
     }
     let h = s.head()?;
@@ -1508,7 +1531,8 @@ fn destroy(s: &Session, name: &str, yes: bool, out: &mut Out) -> Result<()> {
         bail!("destroy deletes volume {name:?} for everyone, every version, and can't be undone: add --yes to do it");
     }
     rt().block_on(async { s.op.delete_with("/").recursive(true).await }).map_err(|e| anyhow!("deleting volume {name:?}: {e}"))?;
-    for f in [state_path(s.c), s.c.key_cache(), s.c.index_cache(), s.c.key_cache().with_extension("pushing")] {
+    // (only this bucket's state and caches: the key and index caches are named by bucket and volume)
+    for f in [bucket_state_path(s.c), s.c.key_cache(), s.c.index_cache(), s.c.key_cache().with_extension("pushing")] {
         let _ = std::fs::remove_file(f);
     }
     out.say(format!("destroyed volume {name:?}"));
@@ -1613,6 +1637,29 @@ mod path_tests {
         assert!(norm_rel("../x").is_err());
         assert!(norm_rel("a/../b").is_err());
         assert_eq!(norm_rel("a..b/.x").unwrap(), "a..b/.x");
+    }
+
+    #[test]
+    fn folder_state_is_keyed_by_bucket_and_volume() {
+        // (HOME is process-wide: this is the only test that changes it, and it puts it back)
+        let home = std::env::temp_dir().join(format!("sbcloud-state-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".sb-cloud")).unwrap();
+        let old = std::env::var_os("HOME");
+        // SAFETY: tests in this crate don't read HOME concurrently with this one.
+        unsafe { std::env::set_var("HOME", &home) };
+        let c = |bucket: &str| Conf { name: "vol".into(), bucket: bucket.into(), creds: BTreeMap::new(), password: String::new() };
+        let (a, b) = (c("bucket-a"), c("bucket-b"));
+        assert_ne!(bucket_state_path(&a), bucket_state_path(&b));
+        assert!(bucket_state_path(&a).ends_with("bucket-a/vol.json"));
+        // (a legacy state file is copied into the bucket-keyed one on first use, and left in place)
+        std::fs::write(home.join(".sb-cloud/vol.json"), b"{}").unwrap();
+        let pa = state_path(&a);
+        assert!(pa.is_file() && home.join(".sb-cloud/vol.json").is_file());
+        // (destroy's path doesn't migrate: bucket-b's file isn't created by asking for it)
+        assert!(!bucket_state_path(&b).exists());
+        match old { Some(h) => unsafe { std::env::set_var("HOME", h) }, None => unsafe { std::env::remove_var("HOME") } }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

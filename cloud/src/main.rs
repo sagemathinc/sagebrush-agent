@@ -557,9 +557,16 @@ fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: b
     let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
         .to_snapshot().map_err(|e| anyhow!("{e}"))?;
     trace(if plan { "backup: dry run" } else { "backup" });
-    let r = repo.backup(&opts, &source, snap).map_err(|e| anyhow!("backup: {e}"));
+    let r = repo.backup(&opts, &source, snap).map_err(|e| anyhow!("backup: {e}"))?;
     trace("backup: done");
-    r
+    // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone:
+    //  refuse, before anything is committed)
+    let errors = r.summary.as_ref().map_or(0, |m| m.error_count);
+    if errors > 0 {
+        bail!("{errors} file(s) or folder(s) in {} could not be read; nothing was committed. Fix their permissions, \
+               or move them out of the folder", dir.display());
+    }
+    Ok(r)
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
@@ -659,10 +666,13 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     if let Some(r) = rev {
         h.snapshot = resolve_rev(s, r)?; // (an older version; the folder's base becomes that version)
     }
-    let rel = path.unwrap_or("").trim_matches('/');
-    let target = to.map(Path::to_path_buf).unwrap_or_else(|| {
-        if rel.is_empty() { PathBuf::from(".") } else { PathBuf::from(Path::new(rel).file_name().unwrap()) }
-    });
+    let rel = norm_rel(path.unwrap_or(""))?;
+    let rel = rel.as_str();
+    let target = match to {
+        Some(t) => t.to_path_buf(),
+        None if rel.is_empty() => PathBuf::from("."),
+        None => PathBuf::from(rel.rsplit('/').next().unwrap_or(rel)),
+    };
     let repo = s.repo()?;
     let snap = snapshot(repo, &h.snapshot)?;
     let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
@@ -672,11 +682,13 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
     if node.is_dir() {
         std::fs::create_dir_all(&target)?;
-        check_case_collisions(repo, &node, &target)?;
+        check_case_collisions(repo, &node, &target, !plan)?;
     }
     let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = delete;
+    // (a file with the same size and mtime can still hold other bytes: read and compare, never trust metadata)
+    ropts.verify_existing = true;
     let restore_plan = repo.prepare_restore(&ropts, ls.clone(), &dest, plan).map_err(|e| anyhow!("{e}"))?;
     out.say(format!("plan: {} to restore", human(restore_plan.restore_size)));
     out.put("restore_bytes", restore_plan.restore_size);
@@ -835,7 +847,8 @@ fn local_changes(s: &Session, dir: &Path, snap: &str) -> Result<Vec<(char, Strin
 fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let repo = s.repo()?;
-    let rel = path.trim_matches('/');
+    let rel = norm_rel(path)?;
+    let rel = rel.as_str();
     let content = |snap: &SnapshotFile| -> Option<(Option<Vec<String>>, u64)> {
         repo.node_from_snapshot_and_path(snap, &format!("{VOL}/{rel}")).ok().map(|n| {
             (n.content.as_ref().map(|c| c.iter().map(|i| i.to_hex().to_string()).collect()), n.meta.size)
@@ -901,7 +914,7 @@ fn ls(s: &Session, path: Option<&str>, recursive: bool, rev: Option<&str>, out: 
     if let Some(r) = rev { h.snapshot = resolve_rev(s, r)?; }
     let repo = s.repo()?;
     let snap = snapshot(repo, &h.snapshot)?;
-    let rel = path.unwrap_or("").trim_matches('/');
+    let rel = norm_rel(path.unwrap_or(""))?;
     let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
         .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
     let mut o = LsOptions::default();
@@ -922,8 +935,10 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
     if let Some(r) = rev { h.snapshot = resolve_rev(s, r)?; }
     let repo = s.repo()?;
     let snap = snapshot(repo, &h.snapshot)?;
-    let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{}", path.trim_matches('/')))
-        .map_err(|e| anyhow!("no /{path} in HEAD: {e}"))?;
+    let rel = norm_rel(path)?;
+    if rel.is_empty() { bail!("cat needs a file path"); }
+    let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}"))
+        .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
     let size = node.meta.size as usize;
     let (lo, hi) = match range {
         Some(r) => {
@@ -983,7 +998,16 @@ struct TrashEntry {
     host: String,
 }
 
+/// Tests only (tests/codex-final.sh): `SBCLOUD_TEST_TRASH=fail` makes every conditional write of the Trash lose,
+/// `=corrupt` makes reading it fail as malformed JSON would.
+fn trash_test(name: &str, what: &str) -> bool {
+    name == "TRASH" && std::env::var("SBCLOUD_TEST_TRASH").is_ok_and(|v| v == what)
+}
+
 fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, name: &str) -> Result<(T, Option<String>)> {
+    if trash_test(name, "corrupt") {
+        bail!("{name}: malformed (SBCLOUD_TEST_TRASH=corrupt)");
+    }
     rt().block_on(async {
         match op.stat(name).await {
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok((T::default(), None)),
@@ -999,6 +1023,9 @@ fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, na
 }
 
 fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option<&str>) -> Result<bool> {
+    if trash_test(name, "fail") {
+        return Ok(false);
+    }
     let body = serde_json::to_vec(v)?;
     rt().block_on(async {
         let w = op.write_with(name, body);
@@ -1026,8 +1053,8 @@ fn node_size(repo: &Repo, node: &rustic_core::repofile::Node) -> Result<u64> {
 }
 
 fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), Stale>> {
-    let rel = path.trim_matches('/').to_string();
-    if rel.is_empty() { bail!("rm needs a path below the volume's root"); }
+    let rel = norm_rel(path)?;
+    if rel.is_empty() { bail!("rm needs a path below the volume's root, not the root itself"); }
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let repo = s.repo()?;
     let snap = snapshot(repo, &head.snapshot)?;
@@ -1038,19 +1065,30 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     if plan { return Ok(Ok(())); }
     let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{rel}", &VOL[1..])), node: None };
     let tree = repo.edit_tree_paths(snap.tree, &[edit]).map_err(|e| anyhow!("{e}"))?;
+    // (the Trash entry first, then HEAD: if the Trash can't be read or written, nothing is removed. If HEAD then
+    //  doesn't move, the entry is taken out again; one left behind is harmless, since restore refuses a path HEAD has)
+    let entry = TrashEntry { path: rel.clone(), snapshot: head.snapshot.clone(), time: now(), host: host() };
+    trash_update(&s.op, |t| t.push(entry.clone()))?;
     let r = commit_tree(s, repo, tree, "rm", out)?;
-    if r.is_ok() {
-        // (the Trash list: an R2 object moved by CAS, retried a few times; a lost race loses only the list entry)
-        for _ in 0..5 {
-            let (mut trash, etag): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
-            trash.push(TrashEntry { path: rel.clone(), snapshot: head.snapshot.clone(), time: now(), host: host() });
-            if cas_obj(&s.op, "TRASH", &trash, etag.as_deref())? {
-                out.say(format!("in the Trash: /{rel} (sb-cloud restore {rel})"));
-                break;
-            }
+    match &r {
+        Ok(_) => out.say(format!("in the Trash: /{rel} (sb-cloud restore {rel})")),
+        Err(_) => {
+            let _ = trash_update(&s.op, |t| t.retain(|e| !(e.path == entry.path && e.snapshot == entry.snapshot && e.time == entry.time)));
         }
     }
     Ok(r.map(|_| ()))
+}
+
+/// Change the Trash list by CAS, retried on lost races; an unreadable list or five lost races is an error.
+fn trash_update(op: &opendal::Operator, f: impl Fn(&mut Vec<TrashEntry>)) -> Result<()> {
+    for _ in 0..5 {
+        let (mut trash, etag): (Vec<TrashEntry>, _) = read_obj(op, "TRASH")?;
+        f(&mut trash);
+        if cas_obj(op, "TRASH", &trash, etag.as_deref())? {
+            return Ok(());
+        }
+    }
+    bail!("the Trash list kept changing under us (5 tries); nothing was removed")
 }
 
 fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result<Result<(), Stale>> {
@@ -1061,8 +1099,9 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
         out.put("trash", &trash);
         return Ok(Ok(()));
     };
-    let rel = path.trim_matches('/').to_string();
-    let i = trash.iter().rposition(|t| t.path == rel).ok_or_else(|| anyhow!("/{rel} is not in the Trash"))?;
+    let rel = norm_rel(path)?;
+    if rel.is_empty() { bail!("restore needs a path below the volume's root"); }
+    let i = trash.iter().rposition(|t| norm_rel(&t.path).is_ok_and(|p| p == rel)).ok_or_else(|| anyhow!("/{rel} is not in the Trash"))?;
     let entry = trash[i].clone();
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let repo = s.repo()?;
@@ -1142,6 +1181,15 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
         }
     }
     let (merged, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, false).map_err(|e| anyhow!("merge: {e}"))?;
+    // (a copy name longer than filesystems allow (255 bytes) couldn't be restored: refuse before HEAD moves)
+    for c in &conflicts {
+        if let rustic_core::MergeConflict::BothChanged { path, ours_at } = c {
+            if ours_at.file_name().is_some_and(|n| n.as_encoded_bytes().len() > 255) {
+                bail!("can't keep both versions of {}: the copy's name would be longer than 255 bytes. Rename the file, \
+                       then retry; nothing was changed", strip_vol(path));
+            }
+        }
+    }
     let mut notes = vec![];
     for c in &conflicts {
         let line = match c {
@@ -1173,6 +1221,21 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     Ok(Ok(()))
 }
 
+/// A path argument inside the volume, as names joined by `/`: empty names and `.` dropped, `..` refused (it could
+/// name the root, or a place outside the volume, in disguise). The root is "": commands that need a path below it
+/// refuse "".
+fn norm_rel(path: &str) -> Result<String> {
+    let mut names = vec![];
+    for n in path.split('/') {
+        match n {
+            "" | "." => {}
+            ".." => bail!("{path}: `..` isn't allowed in a volume path"),
+            n => names.push(n),
+        }
+    }
+    Ok(names.join("/"))
+}
+
 fn strip_vol(p: &Path) -> String {
     // (by components, joined with `/` as the tree stores names: on Windows a joined path holds `\`)
     let names: Vec<String> = p
@@ -1187,24 +1250,68 @@ fn strip_vol(p: &Path) -> String {
 }
 
 /// Whether `dir`'s filesystem folds case (macOS, Windows): a probe file, then its other-case name.
-fn case_insensitive(dir: &Path) -> bool {
-    if std::env::var_os("SBCLOUD_TEST_CASEFOLD").is_some() {
+/// Whether `dir`'s filesystem folds case, without writing when it can tell: a name already there, in the other
+/// case, is the same file (same device and inode) on a folding filesystem. `None` when no name has a letter.
+fn case_folds_readonly(dir: &Path) -> Option<bool> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let other: String = name.chars().map(|c| if c.is_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect();
+        if other == name {
+            continue;
+        }
+        let Ok(m1) = e.path().symlink_metadata() else { continue };
+        return Some(match dir.join(&other).symlink_metadata() {
+            #[cfg(unix)]
+            Ok(m2) => m1.dev() == m2.dev() && m1.ino() == m2.ino(),
+            #[cfg(not(unix))]
+            Ok(_) => { let _ = m1; true }
+            Err(_) => false,
+        });
+    }
+    None
+}
+
+/// Whether `dir`'s filesystem folds case (macOS, Windows). Read-only when a name there tells; otherwise, if
+/// `may_write`, a probe file: a fresh name, neither spelling present, created exclusively and removed, so no existing
+/// file is ever touched. A dry run passes `may_write = false` and changes nothing (not even the folder's mtime).
+fn case_insensitive(dir: &Path, may_write: bool) -> bool {
+    if std::env::var_os("SBCLOUD_TEST_CASEFOLD").is_some_and(|v| !v.is_empty()) {
         return true; // (tests: no case-folding filesystem on Linux CI)
     }
-    let a = dir.join(format!(".sbcloud-Case-Probe-{}", std::process::id()));
-    let b = dir.join(format!(".sbcloud-case-probe-{}", std::process::id()));
-    if std::fs::write(&a, b"").is_err() {
+    if let Some(folds) = case_folds_readonly(dir) {
+        return folds;
+    }
+    if !may_write {
         return false;
     }
-    let folded = b.exists();
-    let _ = std::fs::remove_file(&a);
-    folded
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    for attempt in 0..8 {
+        let tag = format!("{}-{nanos:09}-{attempt}", std::process::id());
+        let a = dir.join(format!(".sbcloud-Case-Probe-{tag}"));
+        let b = dir.join(format!(".sbcloud-case-probe-{tag}"));
+        if a.symlink_metadata().is_ok() || b.symlink_metadata().is_ok() {
+            continue;
+        }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&a) {
+            Ok(f) => {
+                drop(f);
+                let folded = b.symlink_metadata().is_ok();
+                let _ = std::fs::remove_file(&a);
+                return folded;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// On a case-folding filesystem, paths in the tree that differ only in case would overwrite each other on restore:
 /// refuse, naming them (reflect-sync's lesson: probe the root, never guess).
-fn check_case_collisions(repo: &Repo, node: &rustic_core::repofile::Node, dir: &Path) -> Result<()> {
-    if !case_insensitive(dir) {
+fn check_case_collisions(repo: &Repo, node: &rustic_core::repofile::Node, dir: &Path, may_write: bool) -> Result<()> {
+    if !case_insensitive(dir, may_write) {
         return Ok(());
     }
     let mut o = LsOptions::default();
@@ -1233,10 +1340,11 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     ls_opts.recursive = true;
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
     std::fs::create_dir_all(dir)?;
-    check_case_collisions(repo, &node, dir)?;
+    check_case_collisions(repo, &node, dir, true)?;
     let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
+    ropts.verify_existing = true;
     let plan = repo.prepare_restore(&ropts, ls.clone(), &dest, false).map_err(|e| anyhow!("{e}"))?;
     repo.restore(plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
     let done = jiff::Timestamp::now().to_string();
@@ -1378,6 +1486,20 @@ fn main() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn norm_rel_drops_dots_and_refuses_parents() {
+        assert_eq!(norm_rel(".").unwrap(), "");
+        assert_eq!(norm_rel("./").unwrap(), "");
+        assert_eq!(norm_rel("/").unwrap(), "");
+        assert_eq!(norm_rel("").unwrap(), "");
+        assert_eq!(norm_rel("./d//x/").unwrap(), "d/x");
+        assert_eq!(norm_rel("/d/./x").unwrap(), "d/x");
+        assert!(norm_rel("d/..").is_err());
+        assert!(norm_rel("../x").is_err());
+        assert!(norm_rel("a/../b").is_err());
+        assert_eq!(norm_rel("a..b/.x").unwrap(), "a..b/.x");
+    }
 
     #[test]
     fn strip_vol_joins_names_with_slashes() {

@@ -7,11 +7,11 @@
 // argv[2]: an ESM bundle (esbuild --bundle --format=esm --platform=node) of an entry exporting deriveEpochKeys and
 // LABELS (as PR1_LABELS) from e2e/keys.ts and labels.ts; concat (as cat), name, u64, utf8, hex from e2e/bytes.ts;
 // hpke from e2e/hpke.ts; fleetCore from fleet/install.ts; e2e/core/index.mjs as E; keyFromSeed and keyId from
-// fleet/core/ed25519.mjs; b64, idOfBytes, sha256b64 from fleet/core/bytes.mjs; canonText from fleet/core/canonical.mjs.
-import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, hkdfSync, verify } from "node:crypto";
+// fleet/core/ed25519.mjs; seal (as envSeal) from e2e/core/envelope.mjs; b64, idOfBytes, sha256b64 from fleet/core/bytes.mjs; canonText from fleet/core/canonical.mjs.
+import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, verify } from "node:crypto";
 import { pathToFileURL } from "node:url";
 const R = await import(pathToFileURL(process.argv[2]).href);
-const { E, deriveEpochKeys, PR1_LABELS, cat, name, u64, utf8, hex, hpke, fleetCore, keyFromSeed, keyId, b64, idOfBytes, canonText } = R;
+const { E, envSeal, deriveEpochKeys, PR1_LABELS, cat, name, u64, utf8, hex, hpke, fleetCore, keyFromSeed, keyId, b64, idOfBytes, canonText } = R;
 const core = fleetCore();
 
 // (fixed randomness: every byte the reference draws (a keyring's nonce) comes from SHA-256(label || counter), and each
@@ -143,6 +143,34 @@ const kWrap = (n) => new Uint8Array(hkdfSync("sha256", secrets[n], new Uint8Arra
   if (hex(cat(vw.nonce, ci.update(vw.mk), ci.final(), ci.getAuthTag())) !== hex(vWrapped)) throw new Error("oracle: the volume-key wrap");
 }
 
+// (the oracle opens B's wrappers with RFC 9180 base mode from the spec: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
+// AES-256-GCM; info = "sagebrush.e2e.wrap.v1\n" + canon(body without enc and ct), aad = "sagebrush.e2e.wrap.v1")
+const hmac = (k, d) => createHmac("sha256", k).update(d).digest();
+const expand = (prk, info, L) => { let t = Buffer.alloc(0), o = Buffer.alloc(0); for (let i = 1; o.length < L; i++) { t = hmac(prk, Buffer.concat([t, info, Buffer.of(i)])); o = Buffer.concat([o, t]); } return o.subarray(0, L); };
+const KEM_ID = Buffer.from("KEM\x00\x20", "latin1"), HPKE_ID = Buffer.from("HPKE\x00\x20\x00\x01\x00\x02", "latin1"), V1 = Buffer.from("HPKE-v1");
+const lx = (sid, salt, label, ikm) => hmac(salt, Buffer.concat([V1, sid, Buffer.from(label), ikm]));
+const le_ = (sid, prk, label, info, L) => expand(prk, Buffer.concat([Buffer.of(L >> 8, L & 255), V1, sid, Buffer.from(label), info]), L);
+function hpkeOpenOracle(skSeed, pkR, encap, info, aad, ct) {
+  const dh = diffieHellman({ privateKey: createPrivateKey({ key: Buffer.concat([X_PKCS8, skSeed]), format: "der", type: "pkcs8" }), publicKey: createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b656e032100", "hex"), encap]), format: "der", type: "spki" }) });
+  const ss = le_(KEM_ID, lx(KEM_ID, Buffer.alloc(0), "eae_prk", dh), "shared_secret", Buffer.concat([encap, pkR]), 32);
+  const ksc = Buffer.concat([Buffer.of(0), lx(HPKE_ID, Buffer.alloc(0), "psk_id_hash", Buffer.alloc(0)), lx(HPKE_ID, Buffer.alloc(0), "info_hash", info)]);
+  const secret = lx(HPKE_ID, ss, "secret", Buffer.alloc(0));
+  const d = createDecipheriv("aes-256-gcm", le_(HPKE_ID, secret, "key", ksc, 32), le_(HPKE_ID, secret, "base_nonce", ksc, 12));
+  d.setAAD(aad); d.setAuthTag(ct.subarray(ct.length - 16));
+  return Buffer.concat([d.update(ct.subarray(0, ct.length - 16)), d.final()]);
+}
+const oracleWrappers = (ws) => {
+  for (const w of ws) {
+    const env = JSON.parse(w.text);
+    if (sortedJson(env) !== w.text) throw new Error("oracle: a wrapper isn't sorted-key compact JSON");
+    const signed = Buffer.from(`sagebrush.e2e.wrap.v1\n${sortedJson(env.signer)}\n${sortedJson(env.body)}`);
+    if (!edVerify(unB64(keyOf.get(env.signer.id)), signed, unB64(env.sig))) throw new Error("oracle: a wrapper's signature");
+    const { enc: e_, ct: c_, ...rest } = env.body;
+    const S = hpkeOpenOracle(Bd.kemSeed, Bd.kem.publicRaw, unB64(e_), Buffer.from(`sagebrush.e2e.wrap.v1\n${sortedJson(rest)}`), Buffer.from("sagebrush.e2e.wrap.v1"), unB64(c_));
+    if (hex(S) !== hex(secrets[w.epoch])) throw new Error("oracle: a wrapper's secret");
+  }
+};
+
 // ---- negatives: each a chain (a prefix of the good one, then changed or extra entries) that replay must refuse
 const good = entries.map((e) => text(e.bytes));
 const at = (k) => entries[k].state;
@@ -201,6 +229,60 @@ ringNeg[0].start = { epoch: 3, expect: final.epochs[2].keyring.hash };
 ringNeg[1].row = { epoch: 2, prev: at(1).head };
 ringNeg[2].commit = { epoch: 1, commit: final.epochs[0].commit };
 
+// ---- wrappers (wrapEpoch / openWrapper): how a headless device gets S[e], from its OWN wrapper. Each HPKE seal's
+// ephemeral key is DeriveKeyPair of fixed bytes, and each wrapper id comes from the fixed DRBG.
+let wrapN = 0;
+const sealHpke = { ...hpke, seal: async (pk, info, aad, pt) => core.hpkeSeal(pk, info, aad, pt, await core.deriveKeyPair(seed(`wrap ephemeral ${wrapN++}`))) };
+const W = async (k, sender, recipientDev, n) => text(await E.wrapEpoch({ hpke: sealHpke, state: at(k), ctx, sender, recipient: { kind: "device", id: recipientDev.id }, n, S: secrets[n] }));
+const wrappers = [
+  { note: "B's wrapper for epoch 0, from A with B's add (seq 1)", recipient: "B", sender: "A", epoch: 0, chainSeq: 1, text: await W(1, A, Bd, 0) },
+  { note: "B's wrapper for epoch 1, from A with the epoch entry (seq 2)", recipient: "B", sender: "A", epoch: 1, chainSeq: 2, text: await W(2, A, Bd, 1) },
+  { note: "B's wrapper for epoch 3, from D (the recovering device) with the recover entry (seq 5)", recipient: "B", sender: "D", epoch: 3, chainSeq: 5, text: await W(5, D, Bd, 3) },
+];
+const seenNone = async () => false;
+const meB = { kind: "device", id: Bd.id, recipient: Bd.kem };
+for (const w of wrappers) {
+  const r = await E.openWrapper({ hpke, state: final, ctx, bytes: utf8(w.text), me: meB, seen: seenNone });
+  if (r.n !== w.epoch || hex(r.S) !== hex(secrets[w.epoch])) throw new Error("a wrapper didn't open to its secret");
+  w.id = r.id;
+}
+// (negatives: each opened by B, against the chain replayed through `stateSeq`; each must refuse with `expect`)
+const wrapNeg = [];
+async function wrapRefuse(note, t, stateSeq, expect) {
+  let code = null;
+  try { await E.openWrapper({ hpke, state: at(stateSeq), ctx, bytes: utf8(t), me: meB, seen: seenNone }); } catch (e) { code = e.code; }
+  if (code !== expect) throw new Error(`wrapper negative "${note}": got ${code}, want ${expect}`);
+  wrapNeg.push({ note, stateSeq, expect, text: t });
+}
+const cWrap = await W(3, Bd, C, 1);
+await wrapRefuse("C's wrapper (epoch 1, from B at seq 3), opened by B while C is current", cWrap, 3, "bad_form");
+await wrapRefuse("C's wrapper, opened by B at the head (C removed)", cWrap, 5, "device_unknown");
+// (a hand-made wrapper, signed by its sender, with any body fields changed: what wrapEpoch itself refuses to make)
+async function handWrap(k, sender, n, S, change = {}) {
+  const st = at(k);
+  const body = { aud: ctx.aud, account, generation: st.generation, id: idOfBytes(seed(`hand wrapper ${wrapN}`).subarray(0, 16)), purpose: "epoch", epoch: n,
+    chain_seq: st.seq, sender: { id: sender.id, key: sender.sign.key }, recipient: { kind: "device", id: Bd.id, kem: kid("x25519", Bd.kem.publicRaw) }, ...change };
+  const sealed = await sealHpke.seal(Bd.kem.publicRaw, E.contextOf(body), utf8("sagebrush.e2e.wrap.v1"), S);
+  return { body, sealed, sign: (b) => envSeal("sb.e2e-wrap.v1", { kind: "device", id: sender.id, alg: "ed25519", key: sender.sign.key }, b, sender.sign) };
+}
+{
+  const h = await handWrap(2, A, 0, secrets[0]);
+  await wrapRefuse("a wrapper naming epoch 0 at seq 2 (where epoch 1 is current), signed by A", text(await h.sign({ ...h.body, enc: b64(h.sealed.enc), ct: b64(h.sealed.ct) })), 5, "bad_epoch");
+}
+{
+  const h = await handWrap(2, A, 1, secrets[0]);
+  await wrapRefuse("a wrapper for epoch 1 holding S[0] (another epoch's secret), signed by A", text(await h.sign({ ...h.body, enc: b64(h.sealed.enc), ct: b64(h.sealed.ct) })), 5, "bad_wrapper");
+}
+{
+  const env = JSON.parse(wrappers[1].text);
+  const ct = unB64(env.body.ct); ct[0] ^= 1;
+  env.body.ct = b64(ct);
+  await wrapRefuse("B's epoch-1 wrapper, first ct byte flipped (the signature no longer holds)", sortedJson(env), 5, "bad_signature");
+  await wrapRefuse("B's epoch-1 wrapper, first ct byte flipped and re-signed by A (HPKE doesn't open)", text(await envSeal("sb.e2e-wrap.v1", env.signer, env.body, A.sign)), 5, "bad_wrapper");
+}
+
+oracleWrappers(wrappers);
+
 // ---- the file
 const devOut = (d) => ({ label: d.label, id: d.id, name: d.rec.name, kind: d.rec.kind, signSeed: hex(d.signSeed), kemSeed: hex(d.kemSeed), sign: d.rec.sign, kem: d.rec.kem, signKey: d.signer.key, kemKey: kid("x25519", d.kem.publicRaw) });
 const summary = (s) => ({
@@ -209,7 +291,7 @@ const summary = (s) => ({
 });
 const out = {
   version: 1,
-  description: "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key-wrap.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse.",
+  description: "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key-wrap.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse. wrappers: B's own sb.e2e-wrap.v1 envelopes; openWrapper with B's kem key against the whole chain must give S[epoch] (HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info = 'sagebrush.e2e.wrap.v1\\n' canon(body without enc, ct); aad = 'sagebrush.e2e.wrap.v1'). wrapperNegatives: opened by B against the chain through stateSeq; each must refuse with expect.",
   aud: AUD, account,
   devices: [A, Bd, C, D].map(devOut),
   recovery: rk.map((k, i) => ({ seed: hex(recSeeds[i]), note: "a site recovery seed; the keys are its e2e-recovery-sign and e2e-recovery-kem purposes (recovery.mjs)", sign: b64(k.sign.raw), kem: b64(k.kem.publicRaw), signKey: k.sign.key, kemKey: kid("x25519", k.kem.publicRaw) })),
@@ -220,5 +302,7 @@ const out = {
   volumeKeyWrap: { account, volume: vw.volume, keyId: vw.keyId, epoch: vw.epoch, kWrap: hex(kWrap(3)), mk: hex(vw.mk), nonce: hex(vw.nonce), aad: hex(vAad), wrapped: hex(vWrapped) },
   negatives,
   keyringNegatives: ringNeg,
+  wrappers,
+  wrapperNegatives: wrapNeg,
 };
 console.log(JSON.stringify(out, null, 2));

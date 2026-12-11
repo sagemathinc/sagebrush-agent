@@ -30,4 +30,5 @@ crypto while being generated. `cargo test` checks the parts this crate implement
 - `chain-replay.json` (`gen-chain.mjs`): a six-entry key chain (genesis, add of a CLI device, epoch, add, remove
   with a new epoch, recover), all from fixed seeds. Each entry has its exact bytes and the state replay must reach.
   The file also has each epoch's secret, commitment, keyring and K_wrap, a volume-key wrap under the last epoch, 15
-  chains replay must refuse, and 3 keyring walks that must fail. Its output is identical on every run.
+  chains replay must refuse, and 3 keyring walks that must fail. It also has the CLI device's own epoch-secret wrappers
+  (epochs 0, 1 and 3) and 6 wrappers it must refuse. Its output is identical on every run.

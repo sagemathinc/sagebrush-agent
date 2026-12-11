@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key-wrap.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse.",
+  "description": "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key-wrap.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse. wrappers: B's own sb.e2e-wrap.v1 envelopes; openWrapper with B's kem key against the whole chain must give S[epoch] (HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info = 'sagebrush.e2e.wrap.v1\\n' canon(body without enc, ct); aad = 'sagebrush.e2e.wrap.v1'). wrapperNegatives: opened by B against the chain through stateSeq; each must refuse with expect.",
   "aud": "https://dev.sagebrush.space",
   "account": "lfwf2owrnworletd6okvdi7awi",
   "devices": [
@@ -514,6 +514,73 @@
         "epoch": 1,
         "commit": "q3-F5xxIQBqnNz-iKfrf9hXsDoFiwi3Dl0NzLCMeUxQ"
       }
+    }
+  ],
+  "wrappers": [
+    {
+      "note": "B's wrapper for epoch 0, from A with B's add (seq 1)",
+      "recipient": "B",
+      "sender": "A",
+      "epoch": 0,
+      "chainSeq": 1,
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":1,\"ct\":\"ghUoslm8mhlGbNy9XVIabDertsr7qAWuQrMMKiNyUDOP7HQ3cGMWspjD4-lmSxvj\",\"enc\":\"8s2VMnrejMN_gb2MwlD0awN0kst95pUmHesMuXShXwU\",\"epoch\":0,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"gy5742nepmzyu2sybdljjahsq4\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"vIR7Ypx15hd2Vpn09hMxBSLFErdYmi_sQClDu23jM9Tlc_aepEVi0cHP0cC5fKA8Mr5ZYVMBNeqP1ySt_8BbBg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}",
+      "id": "gy5742nepmzyu2sybdljjahsq4"
+    },
+    {
+      "note": "B's wrapper for epoch 1, from A with the epoch entry (seq 2)",
+      "recipient": "B",
+      "sender": "A",
+      "epoch": 1,
+      "chainSeq": 2,
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"h5-33QKsi_z5lac3MQKrroz1FTLBUQctgw7gFXr1x978LZ8fT_ndvPA-sQ2LDj99\",\"enc\":\"4LLRYvfVh3NpVPI0Qmx1HYxf5eAQgGBQTiJ9otyWyDk\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"lad6walubthjlu3ib4kozpmuue\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"YoZ3I_oJvntO_I4r_iBZ_sOLWgKSAppqii5sLckOyY761DNvcaN26gD2aF-paWC1rsQ8wCXjrKAgMevkQ5QzAw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}",
+      "id": "lad6walubthjlu3ib4kozpmuue"
+    },
+    {
+      "note": "B's wrapper for epoch 3, from D (the recovering device) with the recover entry (seq 5)",
+      "recipient": "B",
+      "sender": "D",
+      "epoch": 3,
+      "chainSeq": 5,
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":5,\"ct\":\"H0eL-cXCQJrEs2wh4eQf7R5deNVY1uoWh1_0Qusi35BXjckgYVl98nRFQa7e9SKX\",\"enc\":\"gPV6fRjUNn0UGFAXj0Zsow4yo-pWD6iZ18MLwZp5eRI\",\"epoch\":3,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"46wfdfwrftnnprs7qr2zg4ucqm\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"2tn3qo6xq6himy6iirezefphlu\",\"key\":\"xI1alkN6eoaQWdcol_6BTg\"}},\"sig\":\"ZLIT8eqZ2ll_ulNqtMoSJZLqklOunHzK9EflRsmCppwojR3SLHI8kaxDoRdPVOkZVCawt5415E0VvBbzZiLcCw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"2tn3qo6xq6himy6iirezefphlu\",\"key\":\"xI1alkN6eoaQWdcol_6BTg\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}",
+      "id": "46wfdfwrftnnprs7qr2zg4ucqm"
+    }
+  ],
+  "wrapperNegatives": [
+    {
+      "note": "C's wrapper (epoch 1, from B at seq 3), opened by B while C is current",
+      "stateSeq": 3,
+      "expect": "bad_form",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":3,\"ct\":\"JCxdqqnBmmArP6bgJS4f7PTAUISzordb2s7q30vX3jJVT-vhe3KOk12nd33ySuxM\",\"enc\":\"2FrUfIxYerGZLwysOASSnjsY9iVfvHwEs9fO3BeqziI\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"uhwypey7vnjpjs56mqsbkwlvrm\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"r4jpsuodnz5lk4shqs5efe4hxq\",\"kem\":\"caKQV8778dQigZl_wZ8nnw\",\"kind\":\"device\"},\"sender\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"key\":\"scNot6AqIB6a711IzTTGUw\"}},\"sig\":\"hsYN0ROVzrExow-_fbTrVVx8U6itPmwMKNnkvdq7mAMicrqjvOWhMwre5Fnbgr6bTw7FlWfZwWu6MVLOBAfoCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"key\":\"scNot6AqIB6a711IzTTGUw\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "C's wrapper, opened by B at the head (C removed)",
+      "stateSeq": 5,
+      "expect": "device_unknown",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":3,\"ct\":\"JCxdqqnBmmArP6bgJS4f7PTAUISzordb2s7q30vX3jJVT-vhe3KOk12nd33ySuxM\",\"enc\":\"2FrUfIxYerGZLwysOASSnjsY9iVfvHwEs9fO3BeqziI\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"uhwypey7vnjpjs56mqsbkwlvrm\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"r4jpsuodnz5lk4shqs5efe4hxq\",\"kem\":\"caKQV8778dQigZl_wZ8nnw\",\"kind\":\"device\"},\"sender\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"key\":\"scNot6AqIB6a711IzTTGUw\"}},\"sig\":\"hsYN0ROVzrExow-_fbTrVVx8U6itPmwMKNnkvdq7mAMicrqjvOWhMwre5Fnbgr6bTw7FlWfZwWu6MVLOBAfoCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"key\":\"scNot6AqIB6a711IzTTGUw\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper naming epoch 0 at seq 2 (where epoch 1 is current), signed by A",
+      "stateSeq": 5,
+      "expect": "bad_epoch",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"4Zdn-Aaxtpi50DwKmH42_ObqupqYYmpSmbI9YW9WJAYhdrNTULTTrAxBAL4KmbXW\",\"enc\":\"IpJhF8zSrr0NCTEm4asiLd-lLNG79gAHtSU95c5GKwI\",\"epoch\":0,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"6dtny6pv2he5vgs3rzpri2rclq\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"z_OCN10k_JL_0aydLyirdMbEGIDCIz80PRwuKncgOmotCdwJlkDqrUXYBtKhHcDyo8voHV7XyT0sgZFhq9SYAw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper for epoch 1 holding S[0] (another epoch's secret), signed by A",
+      "stateSeq": 5,
+      "expect": "bad_wrapper",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"-XzoM3GN8DygAI6S8nEYTL8pcardhUHA-MsGy2bj4iDEbbWDY2jnYdAulSwsXiwl\",\"enc\":\"N0Mk_o6Jf3pAHPCNPnAjxjt6Oi4Pac3bCG0m8vcvnwI\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"xhqgskpkiw2y5wj6hmekrpelbu\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"DJAutTaXpdmZ2pk8mc76Qdn6zMYH7gn3iaQrXD7YC9RLpbBnbjZFF_hHV_GIQcTNRmVpCvw08D92LvcLJ2q_Dw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "B's epoch-1 wrapper, first ct byte flipped (the signature no longer holds)",
+      "stateSeq": 5,
+      "expect": "bad_signature",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"hp-33QKsi_z5lac3MQKrroz1FTLBUQctgw7gFXr1x978LZ8fT_ndvPA-sQ2LDj99\",\"enc\":\"4LLRYvfVh3NpVPI0Qmx1HYxf5eAQgGBQTiJ9otyWyDk\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"lad6walubthjlu3ib4kozpmuue\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"YoZ3I_oJvntO_I4r_iBZ_sOLWgKSAppqii5sLckOyY761DNvcaN26gD2aF-paWC1rsQ8wCXjrKAgMevkQ5QzAw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "B's epoch-1 wrapper, first ct byte flipped and re-signed by A (HPKE doesn't open)",
+      "stateSeq": 5,
+      "expect": "bad_wrapper",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"hp-33QKsi_z5lac3MQKrroz1FTLBUQctgw7gFXr1x978LZ8fT_ndvPA-sQ2LDj99\",\"enc\":\"4LLRYvfVh3NpVPI0Qmx1HYxf5eAQgGBQTiJ9otyWyDk\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"lad6walubthjlu3ib4kozpmuue\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"9r5md6JW2_zvAWjxv2jSQEd-QqoJ_S649vlvCFc145GoU9e7Uu5FP1lQCQgvuduMGwF_RJVKyl7dLwUxtZWFDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
     }
   ]
 }

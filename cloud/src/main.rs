@@ -1012,11 +1012,18 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
         None => (0, size),
     };
     let f = repo.open_file(&node).map_err(|e| anyhow!("{e}"))?;
-    // (only the chunks under [lo, hi) are fetched: a range read, not the whole file)
-    if hi > lo {
-        let bytes = repo.read_file_at(&f, lo, hi - lo).map_err(|e| anyhow!("{e}"))?;
-        std::io::stdout().write_all(&bytes)?;
+    // (only the chunks under [lo, hi) are fetched: a range read, not the whole file; and in pieces of 8 MiB, so memory
+    //  stays bounded whatever the size: a 50 GB file streams)
+    const PIECE: usize = 8 << 20;
+    let mut stdout = std::io::stdout().lock();
+    let mut at = lo;
+    while at < hi {
+        let n = PIECE.min(hi - at);
+        let bytes = repo.read_file_at(&f, at, n).map_err(|e| anyhow!("{e}"))?;
+        stdout.write_all(&bytes)?;
+        at += n;
     }
+    stdout.flush()?;
     Ok(())
 }
 

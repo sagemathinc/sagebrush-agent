@@ -2,7 +2,8 @@
 // goes at once where the turn holds a grant for it, else one card; the card shows the request sanitized and binds the
 // exact one; "allow" and "allow_turn" each need their own digest; a turn's grants die with the turn or its binding;
 // the built-in WebFetch is denied; a server of the person's named like ours ends the turn. Rows named "egress: …".
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fakeCreateServer } from "../lib/fake.mjs";
@@ -177,6 +178,32 @@ test("egress: native mode: our own ask rules for remove and rename, and no built
   assert.ok(!JSON.stringify(events).includes("SHOULD NOT"), "nothing after the init ran");
   server.close();
 });
+
+// (the native launch's own settings: a private file, there while the turn runs and gone when it ends, however it ends)
+for (const [name, body] of [
+  ["a turn that completes", async function* () { yield { type: "system", subtype: "init", session_id: "s1", tools: [] }; yield { type: "result", subtype: "success", is_error: false, result: "ok", usage: { input_tokens: 1, output_tokens: 1 }, session_id: "s1" }; }],
+  ["a turn whose query throws", async function* () { yield { type: "system", subtype: "init", session_id: "s1", tools: [] }; throw new Error("the SDK failed"); }],
+]) {
+  test(`native launch settings file: 0600 in a 0700 folder while ${name} runs, removed when it ends`, async () => {
+    let path = null, during = null;
+    const server = new AgentServer({ log: () => {}, stdio: true, runnerCwd: "/tmp", resolver: { resolveSettings: async () => ({ effective: {}, sources: [] }), filterEscalatingDefaultMode: (r) => r.effective },
+      query: (o) => {
+        path = o.options.settings;
+        during = { file: existsSync(path) && statSync(path).mode & 0o777, dir: statSync(dirname(path)).mode & 0o777, pinned: JSON.parse(readFileSync(path, "utf8")).env?.ANTHROPIC_BASE_URL };
+        return body();
+      } });
+    server.createServer = fakeCreateServer;
+    const ws = { readyState: 1, send: () => {}, room: () => true };
+    server.sock = ws;
+    server.binding = { ws, grant: { ...G1, native: true }, gen: 1, features: [] };
+    await server.runTurn("c1", server.conversation("c1"), { id: "u1", text: "hi", scope: null }, server.binding);
+    assert.equal(typeof path, "string");
+    if (process.platform !== "win32") assert.deepEqual(during, { file: 0o600, dir: 0o700, pinned: "" });
+    assert.equal(existsSync(path), false, "the file is gone");
+    assert.equal(existsSync(dirname(path)), false, "and its folder");
+    server.close();
+  });
+}
 
 test("egress: a page that stops offering egress.turn after the card was shown can't answer allow_turn", async () => {
   const s = setup();

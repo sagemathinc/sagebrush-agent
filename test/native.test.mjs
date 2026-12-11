@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync, statSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import WebSocket from "ws";
@@ -41,7 +41,8 @@ function agent({ userMode, projectMode, localMode, configMode, projectSettings, 
   // (the home is HOME on POSIX and USERPROFILE on Windows, where os.homedir() reads it)
   // (and a temporary folder of its own, made with tmpDir: the child is SIGKILLed, so the launch's settings folder in it
   //  is removed with this test process, never left behind)
-  const env = { ...process.env, HOME: home, USERPROFILE: home, SAGEBRUSH_AGENT_FAKE: "1", TMPDIR: tmpDir("native-agent-tmp-"), TMP: undefined, TEMP: undefined };
+  const tmp = tmpDir("native-agent-tmp-");
+  const env = { ...process.env, HOME: home, USERPROFILE: home, SAGEBRUSH_AGENT_FAKE: "1", TMPDIR: tmp, TMP: undefined, TEMP: undefined };
   if (process.platform === "win32") env.TMP = env.TEMP = env.TMPDIR; else { delete env.TMP; delete env.TEMP; }
   delete env.CLAUDE_CONFIG_DIR;
   // (none of this machine's own endpoint or credential variables: the rows say what's pinned where none is set)
@@ -49,7 +50,7 @@ function agent({ userMode, projectMode, localMode, configMode, projectSettings, 
   Object.assign(env, extraEnv);
   if (config) env.CLAUDE_CONFIG_DIR = config;
   const p = spawn(process.execPath, [BIN, "--stdio"], { cwd: runnerCwd, env, stdio: ["pipe", "pipe", "pipe"] });
-  const a = { p, runnerCwd, lines: [], err: "", waiters: [] };
+  const a = { p, runnerCwd, tmp, lines: [], err: "", waiters: [] };
   a.exited = new Promise((r) => p.on("exit", (code) => r(code)));
   let buf = "";
   p.stdout.on("data", (d) => {
@@ -73,7 +74,9 @@ function agent({ userMode, projectMode, localMode, configMode, projectSettings, 
   a.mode = () => a.lines.filter((m) => m.method === "agent.mode").map((m) => m.params.native);
   // (the folder goes once the child has exited: Windows won't remove the folder a live process is in; retried, since
   //  Windows can still hold it for a moment after the exit)
-  a.kill = () => { try { p.kill("SIGKILL"); } catch {} const rm = () => rmSync(runnerCwd, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); if (p.exitCode !== null || p.signalCode !== null) rm(); else p.once("exit", rm); };
+  // (SIGTERM first, as the runner stops it, so the agent's own exit removes a launch's settings folder; SIGKILL if it's
+  //  still there a second later)
+  a.kill = () => { try { if (p.exitCode === null && p.signalCode === null) { p.kill("SIGTERM"); setTimeout(() => { try { if (p.exitCode === null && p.signalCode === null) p.kill("SIGKILL"); } catch {} }, 1000).unref(); } } catch {} const rm = () => rmSync(runnerCwd, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); if (p.exitCode !== null || p.signalCode !== null) rm(); else p.once("exit", rm); };
   a.send({ relay: { start: { frame: F, protocol: 1, epoch: 0 } } });
   return a;
 }
@@ -411,6 +414,48 @@ for (const [name, o, want] of [
     } finally { a.kill(); }
   });
 }
+
+// (a condition on the file system, not on the agent's output: polled)
+const poll = async (pred, what, ms = 10000) => {
+  const t0 = Date.now();
+  while (!pred()) {
+    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+// (the launch's settings file while a reply runs, and after the reply ends or the agent is stopped mid-reply (SIGTERM,
+//  as the runner stops it); its path as the fake model says it)
+const launchPath = async (a) => {
+  a.grant({ native: true });
+  a.say("c1", "launch?");
+  await a.until(() => /LAUNCH (".*?"|null)\n/.test(a.text("c1")) && a.events("c1").some((e) => e.type === "attention"), "the launch's path and the card");
+  return JSON.parse(/LAUNCH (".*?"|null)\n/.exec(a.text("c1"))[1]);
+};
+test("native: the launch's settings file is there while a reply runs, and gone once the agent stops mid-reply", async () => {
+  const a = agent();
+  try {
+    const path = await launchPath(a);
+    assert.equal(typeof path, "string");
+    assert.equal(existsSync(path), true);
+    if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
+    a.p.kill("SIGTERM");
+    await a.exited;
+    assert.equal(existsSync(dirname(path)), false);
+  } finally { a.kill(); }
+});
+
+test("native: the launch's settings file is gone when the reply ends", async () => {
+  const a = agent();
+  try {
+    const path = await launchPath(a);
+    assert.equal(existsSync(path), true);
+    // (the person's Stop ends the reply; the agent stays up)
+    a.send({ relay: { stop: true } });
+    await a.until(() => a.finished("c1"), "the reply's end");
+    await poll(() => !existsSync(dirname(path)), "the folder removed");
+    assert.equal(a.p.exitCode, null, "the agent is still up");
+  } finally { a.kill(); }
+});
 
 // (not derived from PINNED_ENV itself: the names the review found reaching the key, each pinned)
 test("the pinned names cover every endpoint, provider, credential, proxy, certificate and export route found", () => {

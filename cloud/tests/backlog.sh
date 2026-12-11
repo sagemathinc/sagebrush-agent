@@ -33,9 +33,31 @@ item_renames() { # divergent renames merged silently: x renamed to x1 on one sid
   expect 0 $B cat x2 || return 1; [ "$(cat out.txt)" = AAAA ] || fail "keep-both lost x2"
 }
 
-for ITEM in ${ITEMS:-renames}; do
+item_emptydirs() { # empty-directory changes were ignored: an added empty folder reaches HEAD, survives a pull, and a removed one leaves
+  mkdir A/e
+  expect 0 $B sync A --hash || return 1
+  expect 0 $B ls || return 1; grep -qx "e/\|/e/\|volume/e/" out.txt || grep -q "e/$" out.txt || { cat out.txt; fail "the empty folder didn't reach HEAD"; return 1; }
+  # (an empty folder made while HEAD moved survives the sync, and reaches HEAD)
+  expect 0 $B pull --to C --delete || return 1
+  echo theirs > A/t; expect 0 $B push A || return 1
+  mkdir C/f
+  expect 0 $B sync C || return 1
+  [ -d C/f ] || { fail "sync deleted the folder's new empty folder"; return 1; }
+  expect 0 $B ls || return 1; grep -q "f/$" out.txt || { cat out.txt; fail "the new empty folder didn't reach HEAD"; return 1; }
+  # (a removed empty folder leaves HEAD)
+  expect 0 $B sync A || return 1
+  rmdir A/e
+  expect 0 $B sync A || return 1
+  expect 0 $B ls || return 1; ! grep -q "^e/$\|/e/$" out.txt || { fail "the removed empty folder is still in HEAD"; return 1; }
+  # (folders are counted right against a tree edit's snapshot too: a pulled, untouched folder is up to date)
+  expect 0 $B rm z || return 1
+  expect 0 $B pull --to D --delete || return 1
+  expect 0 $B sync D || return 1; grep -q "up to date" out.txt || { tail -3 out.txt; fail "an untouched folder pulled from a tree edit isn't up to date"; }
+}
+
+for ITEM in ${ITEMS:-renames emptydirs}; do
   if setup && "item_$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (backlog, items ${ITEMS:-renames})"
+echo "PASS (backlog, items ${ITEMS:-renames emptydirs})"

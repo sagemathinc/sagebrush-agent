@@ -588,8 +588,9 @@ fn plan_line(s: &SnapshotFile) -> String {
     }
 }
 
+/// What a push of this (dry) backup would add or change: files, and new folders (an empty one has no file to count).
 fn changes(s: &SnapshotFile) -> u64 {
-    s.summary.as_ref().map(|m| m.files_new + m.files_changed).unwrap_or(1)
+    s.summary.as_ref().map(|m| m.files_new + m.files_changed + m.dirs_new).unwrap_or(1)
 }
 
 // ---------- commands ----------
@@ -721,24 +722,29 @@ fn deleted_since(s: &Session, base: &str, dry: &SnapshotFile) -> Result<bool> {
 
 fn deleted_since_in(repo: &Repo, base: &str, dry: &SnapshotFile) -> Result<bool> {
     let snap = snapshot(repo, base)?;
-    // (a tree edit's snapshot (rm, restore, a merge) has no backup summary: count its files)
-    let before = match snap.summary.as_ref() {
-        Some(m) => m.total_files_processed,
+    // (files and folders: a removed empty folder has no file to miss. A tree edit's snapshot (rm, restore, a merge)
+    //  has no backup summary: count its tree. A backup also counts the folders above the volume's contents, `/` and
+    //  the volume root: 2 more than its tree has)
+    let (files_before, dirs_before) = match snap.summary.as_ref() {
+        Some(m) => (m.total_files_processed, m.total_dirs_processed),
         None => {
             let node = repo.node_from_snapshot_and_path(&snap, VOL).map_err(|e| anyhow!("{e}"))?;
             let mut o = LsOptions::default();
             o.recursive = true;
-            let mut n = 0;
+            let (mut files, mut dirs) = (0, 2);
             for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-                if item.map_err(|e| anyhow!("{e}"))?.1.is_file() {
-                    n += 1;
+                let n = item.map_err(|e| anyhow!("{e}"))?.1;
+                if n.is_file() {
+                    files += 1;
+                } else if n.is_dir() {
+                    dirs += 1;
                 }
             }
-            n
+            (files, dirs)
         }
     };
-    let kept = dry.summary.as_ref().map(|m| m.files_unmodified + m.files_changed).unwrap_or(0);
-    Ok(before > kept)
+    let (files_kept, dirs_kept) = dry.summary.as_ref().map_or((0, 0), |m| (m.files_unmodified + m.files_changed, m.dirs_unmodified + m.dirs_changed));
+    Ok(files_before > files_kept || dirs_before > dirs_kept)
 }
 
 fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {

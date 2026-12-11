@@ -104,4 +104,30 @@ mod tests {
         }
         assert!(name(&"a".repeat(256)).is_some() && name(&"a".repeat(257)).is_none());
     }
+
+    // (chain-replay.json: the parts this crate implements so far, K_wrap per epoch and the volume-key wrap under the
+    // chain's last epoch; the replay itself is checked here once its Rust port lands)
+    #[test]
+    fn chain_vectors_epoch_keys() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../vectors/chain-replay.json")).unwrap();
+        assert_eq!(v["version"], 1);
+        let account = v["account"].as_str().unwrap();
+        let mut keys = Vec::new();
+        for e in v["epochs"].as_array().unwrap() {
+            let kw = epoch_wrap_key(&h(e["secret"].as_str().unwrap()), account, e["n"].as_u64().unwrap());
+            assert_eq!(hex::encode(kw), e["kWrap"].as_str().unwrap());
+            keys.push(kw);
+        }
+        let w = &v["volumeKeyWrap"];
+        let s = |k: &str| w[k].as_str().unwrap();
+        let epoch = w["epoch"].as_u64().unwrap();
+        let a = aad(s("account"), s("volume"), s("keyId"), epoch).unwrap();
+        assert_eq!(hex::encode(&a), s("aad"));
+        let kw = keys[epoch as usize];
+        let wrapped = hex::decode(s("wrapped")).unwrap();
+        assert_eq!(unwrap(&kw, &wrapped, &a).map(hex::encode).as_deref(), Some(s("mk")));
+        for (n, k) in keys.iter().enumerate() {
+            if n != epoch as usize { assert_eq!(unwrap(k, &wrapped, &a), None, "epoch {n}'s key"); }
+        }
+    }
 }

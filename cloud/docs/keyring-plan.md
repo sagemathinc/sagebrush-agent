@@ -20,3 +20,14 @@
   15/60 min). After a removal, the remaining devices PUT rewraps under the new epoch.
 - **Split:** the server routes and storage are a separate PR in the web app; this repository gets the CLI side.
   SEC + Codex review both.
+
+## Test vectors (`vectors/`)
+
+Both files are generated from the web client's own code with fixed inputs, and independently checked with Node's
+crypto while being generated. `cargo test` checks the parts this crate implements.
+
+- `volume-key-wrap.json` (`gen-volume-key.mjs`): K_wrap, the AAD, the wrap, failure cases, and name limits.
+- `chain-replay.json` (`gen-chain.mjs`): a six-entry key chain (genesis, add of a CLI device, epoch, add, remove
+  with a new epoch, recover), all from fixed seeds. Each entry has its exact bytes and the state replay must reach.
+  The file also has each epoch's secret, commitment, keyring and K_wrap, a volume-key wrap under the last epoch, 15
+  chains replay must refuse, and 3 keyring walks that must fail. Its output is identical on every run.

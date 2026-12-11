@@ -1243,6 +1243,8 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
                 rustic_core::MergeConflict::BothChanged { path, .. } => format!("both changed: {}", strip_vol(path)),
                 rustic_core::MergeConflict::DeletedVsChanged { path, .. } => format!("deleted vs changed: {}", strip_vol(path)),
                 rustic_core::MergeConflict::ModeBothChanged { path } => format!("both changed the mode of the directory {}", strip_vol(path)),
+                rustic_core::MergeConflict::RenamedBothWays { from, ours_to, theirs_to } =>
+                    format!("renamed two ways: {} (yours: {}, theirs: {})", strip_vol(from), strip_vol(ours_to), strip_vol(theirs_to)),
                 _ => format!("{c:?}"),
             }).collect();
             out.put("conflicts", &paths);
@@ -1273,6 +1275,8 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
                 format!("renamed by {by}: {} -> {} (the other side's version followed)", strip_vol(from), strip_vol(to)),
             rustic_core::MergeConflict::ModeBothChanged { path } =>
                 format!("both changed the mode of the directory {}: theirs kept", strip_vol(path)),
+            rustic_core::MergeConflict::RenamedBothWays { from, ours_to, theirs_to } =>
+                format!("renamed two ways: {}: both kept, yours at {}, theirs at {}", strip_vol(from), strip_vol(ours_to), strip_vol(theirs_to)),
         };
         out.say(format!("  {line}"));
         notes.push(line);

@@ -167,7 +167,7 @@ counts() { python3 -c 'import json,sys;f=json.load(open(sys.argv[1])).get("resto
 
 item1d() { # (pull cost) a sync that brings one changed file reads no unchanged file: not the 20 MB one beside it
   head -c 20000000 /dev/urandom > A/big; expect 0 $B push A || return 1
-  expect 0 $B pull --to C --delete || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
   echo TTTT > A/x; expect 0 $B push A || return 1
   $B $FAST --json sync C > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
   local c; c=$(counts sync.json); read -r restore unchanged verified modify <<< "$c"
@@ -182,7 +182,7 @@ item1e() { # (pull cost) pulling HEAD again into an unchanged 10,000-file folder
 os.makedirs("A/many",exist_ok=True)
 for i in range(10000): open("A/many/f%05d"%i,"w").write("file %d\n"%i)'
   expect 0 $B push A || return 1
-  expect 0 $B pull --to C --delete || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
   $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the second pull failed"; return 1; }
   local c; c=$(counts pull.json); read -r restore unchanged verified modify <<< "$c"
   [ "$c" != none ] || { fail "the pull reported no restore counts"; return 1; }
@@ -190,7 +190,7 @@ for i in range(10000): open("A/many/f%05d"%i,"w").write("file %d\n"%i)'
   [ "$unchanged" -ge 10000 ] || fail "only $unchanged files trusted (counts: $c)"
 }
 
-# ---- #637's Codex round 1: the routine pull's fast path (--fast-pull; off by default until the local index lands)
+# ---- #637's Codex round 1: the routine pull's fast path (--fast-pull: off by default, see the README)
 FAST=--fast-pull
 mt() { python3 -c 'import os,sys;print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
 
@@ -235,7 +235,7 @@ else:
   [ "$(nu C read)" = BBBB ] || fail "the pull trusted the old bytes under a non-UTF-8 name"
 }
 
-itemc4() { # (expected to fail until the local index) a directory swapped in with older ctimes doesn't hide other bytes
+itemc4() { # a directory swapped in with older ctimes doesn't hide other bytes
   mkdir Q && echo KEEP > Q/k && touch -r A/d/k Q/k
   expect 0 $B $FAST pull --to C --delete || return 1
   rm -rf C/d && mv Q C/d
@@ -251,7 +251,7 @@ itemc5() { # an mtime-only change in HEAD doesn't hide a local edit
   [ "$(cat C/x)" = AAAA ] || fail "the pull trusted a local edit at HEAD's new mtime"
 }
 
-itemc6() { # (expected to fail until the local index) an edit during the previous pull survives no later pull
+itemc6() { # an edit during the previous pull survives no later pull
   expect 0 $B $FAST pull --to C --delete || return 1
   local m; m=$(mt C/x); echo BBBB > C/x; python3 -c 'import os,sys;os.utime(sys.argv[1],ns=(int(sys.argv[2]),int(sys.argv[2])))' C/x "$m"
   # (as if the edit came just before that pull returned: its recorded end moves after the edit)
@@ -287,16 +287,73 @@ for i in range(64): open("A/d/n%02d" % i, "w").write("n%d\n" % i)'
   [ "$n" -lt 32 ] || fail "the pull opened the tree packs $n times for 64 added files"
 }
 
-# (items 4 and 6 need the local index: they're run, and must fail, until it lands; then they move to the list)
-XFAIL=${XFAIL-c4 c6}
+# ---- the local index (--fast-pull): safe to lose or damage, and never vouching for a file it didn't prove
+ixfile() { ls ~/.sb-cloud/index/"$SBCLOUD_NAME"-*.db 2>/dev/null | head -1; }
+# (a fast pull with --json: prints its counts; pull.json keeps the rest, verify_all included)
+fastpull() { $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull failed"; return 1; }
+  counts pull.json; }
+# (the index is lost or damaged in the way given, then: the pull reads every file, says why, and the next one is fast)
+recovers() {
+  expect 0 $B $FAST pull --to C --delete || return 1
+  local f; f=$(ixfile); [ -n "$f" ] || { fail "a fast pull left no index"; return 1; }
+  "$@" "$f"
+  local c; c=$(fastpull) || return 1; read -r restore unchanged verified modify <<< "$c"
+  [ "$unchanged" = 0 ] && [ "$verified" -ge 3 ] || { fail "a pull trusted files with a lost or damaged index (counts: $c)"; return 1; }
+  python3 -c 'import json,sys;sys.exit(0 if "index" in json.load(open(sys.argv[1])).get("verify_all","") else 1)' pull.json || { fail "the pull didn't say the index was unusable"; return 1; }
+  diff -r A C >/dev/null || { fail "the folder differs from HEAD"; return 1; }
+  c=$(fastpull) || return 1; read -r restore unchanged verified modify <<< "$c"
+  [ "$verified" = 0 ] && [ "$unchanged" -ge 3 ] || fail "the pull after a rebuild still read files (counts: $c)"
+}
+itemi1() { # a deleted index
+  recovers rm -f
+}
+itemi2() { # an index overwritten with random bytes
+  corrupt() { head -c 65536 /dev/urandom > "$1"; rm -f "$1-wal" "$1-shm"; }
+  recovers corrupt
+}
+itemi3() { # a truncated index (with enough records that the cut is inside the table)
+  python3 -c 'import os
+for i in range(3000): open("A/r%04d" % i, "w").write("r%d\n" % i)'
+  expect 0 $B push A || return 1
+  truncate_half() { rm -f "$1-wal" "$1-shm"; python3 -c 'import os,sys;os.truncate(sys.argv[1], os.path.getsize(sys.argv[1])//2)' "$1"; }
+  recovers truncate_half
+}
+itemi4() { # a no-op fast pull leaves trusted files untouched: their ctime doesn't move
+  expect 0 $B $FAST pull --to C --delete || return 1
+  local before; before=$(python3 -c 'import os,sys;print(os.stat(sys.argv[1]).st_ctime_ns)' C/x)
+  sleep 1
+  local c; c=$(fastpull) || return 1
+  [ "$(python3 -c 'import os,sys;print(os.stat(sys.argv[1]).st_ctime_ns)' C/x)" = "$before" ] || fail "a no-op pull changed a trusted file's ctime (counts: $c)"
+}
+itemi5() { # a pull killed mid-restore: the next pull brings every byte, and vouches only for what it proved
+  python3 -c 'import os
+os.makedirs("A/big", exist_ok=True)
+for i in range(60): open("A/big/f%02d" % i, "wb").write(os.urandom(2 << 20))'
+  expect 0 $B push A || return 1
+  $B $FAST pull --to C --delete >/dev/null 2>&1 & local pid=$!
+  # (killed once the restore has started writing: some files exist, not all)
+  local n=0; for _ in $(seq 600); do n=$(ls C/big 2>/dev/null | wc -l); [ "$n" -ge 1 ] && break; sleep 0.05; done
+  kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null
+  [ "$n" -ge 1 ] || { fail "the pull wrote nothing before it was killed (too fast to test)"; return 1; }
+  # (some files are written but not proved; damage them, keeping size and mtime: a record must not vouch for them)
+  for f in C/big/f0*; do [ -f "$f" ] && python3 -c 'import os,sys
+p=sys.argv[1]; st=os.stat(p)
+with open(p,"r+b") as h: h.write(b"\0"*16)
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))' "$f"; done
+  expect 0 $B $FAST pull --to C --delete || return 1
+  diff -r A C >/dev/null || fail "after a killed pull, the next pull left bytes that differ from HEAD"
+}
+
+# (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
+XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
   if setup && "item$ITEM" >/dev/null; then echo "item $ITEM passes now: move it from XFAIL to the items"; FAILED="$FAILED $ITEM"; else echo "xfail ($ITEM)"; fi
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c5 c7 c8}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c5 c7 c8})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5})"

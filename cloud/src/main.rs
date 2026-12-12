@@ -797,6 +797,18 @@ fn restored_by_index(_: &Session, _: &Path) -> Option<rustic_core::RestoredFn> {
     None
 }
 
+/// Whether folder `dir` has any local-index state (the database or its WAL files, readable or not): a folder a
+/// fast pull has written, whose saved `restored_before` (from a CLI before #786) must not be trusted (#804).
+fn has_fast_pull_state(s: &Session, dir: &Path) -> bool {
+    let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
+    let db = index::path_for(&state_dir, &s.c.name, dir);
+    ["", "-wal", "-shm"].iter().any(|ext| {
+        let mut p = db.clone().into_os_string();
+        p.push(ext);
+        std::fs::symlink_metadata(PathBuf::from(p)).is_ok()
+    })
+}
+
 fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
     let mut opts = BackupOptions::default();
     opts.as_path = Some(PathBuf::from(VOL));
@@ -819,7 +831,7 @@ fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir:
                 psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))
             };
             if let Some(f) = folder_state(s.c, dir) {
-                if f.base == p && restored.is_none() {
+                if f.base == p && restored.is_none() && !has_fast_pull_state(s, dir) {
                     // (no local index: the folder-wide stamp of a pull without --fast-pull, issue #783.
                     //  The fork trusts size+mtime, without ctime and inode, for files whose ctime is more than
                     //  RESTORED_BEFORE_MARGIN (2 s) before TIME. The pull recorded its end 50 ms after its last write

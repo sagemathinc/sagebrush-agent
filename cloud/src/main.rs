@@ -1993,21 +1993,35 @@ fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
         return;
     }
     let f = dir.join(target);
-    // (SBCLOUD_TEST_HOOK_MTIME=<seconds>: change only the file's mtime, to that, instead)
-    if let Some(secs) = std::env::var("SBCLOUD_TEST_HOOK_MTIME").ok().and_then(|v| v.parse::<u64>().ok()) {
+    // (SBCLOUD_TEST_HOOK_DELAY_MS=<ms>: the change lands that long after this point, from another thread, while the
+    //  pull goes on: a change made during the proof's wait)
+    let delay = std::env::var("SBCLOUD_TEST_HOOK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
+    let act = move || {
+        // (SBCLOUD_TEST_HOOK_MTIME=<seconds>: change only the file's mtime, to that, instead)
+        if let Some(secs) = std::env::var("SBCLOUD_TEST_HOOK_MTIME").ok().and_then(|v| v.parse::<u64>().ok()) {
+            if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
+                let _ = h.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+            }
+            return;
+        }
+        let Ok(md) = std::fs::metadata(&f) else { return };
+        let n = usize::try_from(md.len().min(4)).unwrap_or(0);
         if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
-            let _ = h.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+            use std::os::unix::fs::FileExt;
+            let _ = h.write_at(&b"XXXX"[..n], 0);
+            if let Ok(t) = md.modified() {
+                let _ = h.set_modified(t);
+            }
         }
-        return;
-    }
-    let Ok(md) = std::fs::metadata(&f) else { return };
-    let n = usize::try_from(md.len().min(4)).unwrap_or(0);
-    if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
-        use std::os::unix::fs::FileExt;
-        let _ = h.write_at(&b"XXXX"[..n], 0);
-        if let Ok(t) = md.modified() {
-            let _ = h.set_modified(t);
+    };
+    match delay {
+        Some(ms) => {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                act();
+            });
         }
+        None => act(),
     }
 }
 #[cfg(not(feature = "test-index-hooks"))]
@@ -2065,6 +2079,9 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     }
     let damaged = std::cell::Cell::new(false);
     ropts.verify_existing = false;
+    // (before any verifying read: a file the planner reads and finds equal is recorded without being read again only
+    //  if its ctime and mtime are both older than this by the racy window (see prove_pending))
+    let t0 = index::now_ns();
     let plan = match (&rule, &ix) {
         (Some(r), Some(ix)) => repo.prepare_restore_trusting(ropts, ls.clone(), dest, dry, &mut |p, n, md| r.trusts(ix, &damaged, p, n, md)),
         _ => repo.prepare_restore_trusting(ropts, ls.clone(), dest, dry, &mut |_, _, _| false),
@@ -2101,16 +2118,21 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     let own_before = racy_before(target);
     ix.clear_pending()?;
     let mut failed: Option<anyhow::Error> = None;
-    let mut on_file = |path: &Path, node: &rustic_core::repofile::Node, read: bool| {
+    let mut on_file = |path: &Path, node: &rustic_core::repofile::Node, touch: rustic_core::FileTouch| {
         if failed.is_some() {
             return;
         }
         let local = dir.join(path);
         let res = (|| -> Result<()> {
-            if read {
-                // (proved after the restore, once its writes are older than the racy window: see prove_pending)
+            if touch != rustic_core::FileTouch::Untouched {
+                // (proved after the restore, once its writes are older than the racy window: see prove_pending. A file
+                //  only read and found equal carries t0, so it can be recorded without a second read)
                 ix.remove(path)?;
-                ix.add_pending(path, &serde_json::to_vec(node)?)?;
+                let pending = match touch {
+                    rustic_core::FileTouch::Verified => verified_pending(t0, node)?,
+                    _ => serde_json::to_vec(node)?,
+                };
+                ix.add_pending(path, &pending)?;
                 return Ok(());
             }
             let stamp = index::now_ns();
@@ -2181,9 +2203,29 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
 /// stat'ed (the record's stamp taken just before), read back, and stat'ed again, and recorded only if the bytes are
 /// the node's and the two stats agree. A change after the stamp shows in ctime (a later tick than the recorded one).
 /// One read-back per file the pull wrote (O(changes)), and at most one wait of the racy window per pull.
+/// A pending row for a file the restore only read and found equal: `V`, then `t0` (8 bytes), then the node's JSON.
+fn verified_pending(t0: i64, node: &rustic_core::repofile::Node) -> Result<Vec<u8>> {
+    let mut v = vec![b'V'];
+    v.extend_from_slice(&t0.to_le_bytes());
+    v.extend(serde_json::to_vec(node)?);
+    Ok(v)
+}
+
+/// A pending row's node, and for a verified file its t0 (see `verified_pending`); a plain row is the node's JSON.
+fn parse_pending(b: &[u8]) -> Result<(Option<i64>, rustic_core::repofile::Node)> {
+    match b {
+        [b'V', rest @ ..] if rest.len() >= 8 => {
+            let t0 = i64::from_le_bytes(rest[..8].try_into()?);
+            Ok((Some(t0), serde_json::from_slice(&rest[8..])?))
+        }
+        _ => Ok((None, serde_json::from_slice(b)?)),
+    }
+}
+
 fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut index::Index) -> Result<()> {
     let mut after = Vec::new();
     let mut waited = false;
+    let (mut kept, mut reread) = (0_u64, 0_u64);
     loop {
         let chunk = ix.pending_after(&after, 1000)?;
         let Some(last) = chunk.last() else { break };
@@ -2198,9 +2240,21 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
             let path = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(key));
             #[cfg(not(unix))]
             let path = PathBuf::from(String::from_utf8_lossy(&key).to_string());
-            let node: rustic_core::repofile::Node = serde_json::from_slice(&node)?;
+            let (verified_at, node) = parse_pending(&node)?;
             let local = dir.join(&path);
             test_hook("before-stat", dir, Some(&path));
+            // (a file the restore only read and found equal: its verifying read came after t0, so if its ctime and mtime
+            //  are both older than t0 by the racy window, nothing changed it since, and that read proves it: recorded
+            //  with t0 as its proof time, without being read again (#824). Otherwise it is read back below)
+            if let Some(t0) = verified_at {
+                let rec = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).map(|a| index::Rec::of(&a, &node));
+                if let Some(rec) = rec.filter(|r| r.size == node.meta.size && r.ctime_ns < t0 - index::RACY_NS && r.mtime_ns < t0 - index::RACY_NS) {
+                    ix.put(&path, index::Rec { recorded_ns: t0, ..rec })?;
+                    kept += 1;
+                    continue;
+                }
+            }
+            reread += 1;
             let stamp = index::now_ns();
             let proved = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).and_then(|a| {
                 let same = repo.file_matches_node(dest, &path, &node).unwrap_or(false);
@@ -2216,6 +2270,7 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
     }
     ix.clear_pending()?;
     ix.commit()?;
+    trace(&format!("proof: {kept} recorded from the verifying read, {reread} read back"));
     Ok(())
 }
 

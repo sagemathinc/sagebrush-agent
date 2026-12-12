@@ -797,6 +797,32 @@ PY
   drop_index || return 1
   edit_kept
 }
+itemv1() { # (#824) a plain pull of an unchanged folder records the files it verified from that read: nothing read back
+  touch -d "2 hours ago" A/x A/z A/d/k && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  SBCLOUD_TRACE=1 $B pull --to C --delete >out.txt 2>trace.txt || { tail -n 3 trace.txt; fail "the second plain pull failed"; return 1; }
+  grep -q "proof: 3 recorded from the verifying read, 0 read back" trace.txt \
+    || { grep "proof:" trace.txt; fail "an unchanged folder's plain pull read its files back"; return 1; }
+  expect 0 $B status C || return 1; grep -q " 0 changed" out.txt || fail "after it, status sees changes"
+}
+# (C is a plain pull of A, with x old; HEAD then gains w, and a plain pull of it, during which the hook edits x (a file
+#  that pull only verifies), keeping size and mtime: the edit must reach the next sync)
+verified_edit() {
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  echo w > A/w && expect 0 $B push A || return 1
+  env "$@" $SBH pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  sleep 1
+  edit_kept
+}
+itemv2() { # (#824, a) a verified file edited right after its verifying read, before the proof's wait: kept
+  needhooks || return 1
+  verified_edit SBCLOUD_TEST_HOOK=after-trust:x
+}
+itemv3() { # (#824, b) a verified file edited during the proof's wait (50 ms in): kept
+  needhooks || return 1
+  verified_edit SBCLOUD_TEST_HOOK=before-wait:x SBCLOUD_TEST_HOOK_DELAY_MS=50
+}
 itemp4() { # (#823) under the usual login umask 0002, a fresh state directory is made private (0700), so a plain pull keeps
   # its local index and the plain sync after it pushes nothing; its own HOME, since the harness refuses a shared one
   ( export HOME="$PWD/home" SBCLOUD_NAME="$SBCLOUD_NAME-h"; mkdir -p "$HOME"; umask 0002
@@ -941,9 +967,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

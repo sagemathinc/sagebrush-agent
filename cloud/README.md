@@ -49,10 +49,12 @@ pull finished.
 
 A file is unchanged if its size, mtime, ctime and inode all match its node in HEAD, as restic does. Two refinements:
 
-- **After a pull,** the files the pull wrote have a new ctime and inode. Those are not compared for files whose ctime
-  falls before the pull's end, using the fork's `restored_before`. So a freshly pulled folder shows 0 changed. The
-  pull records its end 50 ms after its last write, and the cutoff is 25 ms before that end, so any change made after
-  the pull returned is compared as usual.
+- **After a pull,** the files the pull wrote have a new ctime and inode. On unix every pull records, per file, what
+  it proved in the folder's local index (below): after a 2.1 s wait, each written file is checked again (stat, read
+  back, stat), and a file the pull only verified is recorded from that verifying read if its ctime and mtime are
+  older than the read (#824). The next sync trusts a file only by its own record, never by a folder-wide time, so a
+  freshly pulled folder shows 0 changed and any change made during or after the pull is compared as usual. (On other
+  systems, which have no local index, the pull's end time still stands in; see `--fast-pull` below.)
 - **Permissions:** a change of permission bits alone counts as a local change, so `sync` pushes it (or merges it).
 - **Racy files (git's rule):** a file whose recorded mtime is within 2 s of, or after, the start of the scan that
   recorded it might have been written again in the same timestamp tick, with the same size and mtime. Such files are

@@ -696,7 +696,7 @@ itemi18() { # (#780) files a fast pull wrote are trusted per file by their recor
 gen_n() { local j g; j=$($B --json status 2>/dev/null) || { fail "status failed"; return 1; }
   g=$(printf '%s' "$j" | python3 -c 'import json,sys
 g=json.load(sys.stdin)["head"]["generation"]
-assert isinstance(g, int) and not isinstance(g, bool)
+if not isinstance(g, int) or isinstance(g, bool): sys.exit(1)
 print(g)' 2>/dev/null) || { fail "status gave no JSON number for the generation"; return 1; }; echo "$g"; }
 itemi20() { # (#805) an in-place edit after the pull's proof (same inode, size and mtime; only ctime moves): the record no
   # longer vouches, so a plain sync with HEAD advanced (a disjoint change: it merges) keeps the edit and pushes it
@@ -711,10 +711,11 @@ itemi20() { # (#805) an in-place edit after the pull's proof (same inode, size a
   expect 0 $B cat x || return 1
   [ "$(cat out.txt)" = XXXX ] || fail "HEAD lacks the edit (HEAD has $(cat out.txt))"
 }
-itemi21() { # (#818) a plain pull's folder-wide stamp is still used: right after it, status sees every file unmodified
+itemi21() { # (#818) a plain pull's files are trusted by their own index records (#823: no folder-wide stamp on unix):
+  # right after it, status sees every file unmodified
   expect 0 $B pull --to P --delete || return 1
   expect 0 $B status P || return 1
-  grep -q "0 new, 0 changed, 3 unmodified" out.txt || { tail -n 3 out.txt; fail "a plain pull's files weren't trusted by its stamp"; }
+  grep -q "0 new, 0 changed, 3 unmodified" out.txt || { tail -n 3 out.txt; fail "a plain pull's files weren't trusted by their records"; }
 }
 itemi15x() { # (#786 HOLD) i15, then the local index is deleted: no folder-wide stamp may stand in for it
   needhooks || return 1

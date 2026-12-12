@@ -192,7 +192,9 @@ impl Conf {
     /// missing file (a prune replaced it) falls back to listing.
     fn open_level(&self, level: Level, ids: Option<&[String]>) -> Result<AnyRepo> {
         if level == Level::Full {
-            return Ok(AnyRepo::Full(self.indexed_from(ids)?));
+            let r = self.indexed_from(ids)?;
+            trace("repo: index loaded at Full");
+            return Ok(AnyRepo::Full(r));
         }
         if let Some(ids) = ids.filter(|i| !i.is_empty()) {
             let r = match level {

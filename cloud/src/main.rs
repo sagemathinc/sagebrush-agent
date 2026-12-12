@@ -794,6 +794,11 @@ fn restored_by_index(s: &Session, dir: &Path) -> Option<rustic_core::RestoredFn>
     Some(std::sync::Arc::new(move |path: &Path, local: &rustic_core::repofile::Node, parent: &rustic_core::repofile::Node| {
         // (the backup names a file by its directory, as stored (under VOL), and the node by its name; the index
         //  keys files by their path relative to the folder)
+        // (a symlink's target is compared as part of its node type, with its size and mtime, whatever this answers:
+        //  only its new inode and ctime are left out, which carry nothing a pull could have changed)
+        if local.is_symlink() {
+            return true;
+        }
         let Ok(rel_dir) = path.strip_prefix(VOL) else { return false };
         let rel = rel_dir.join(local.name());
         let Ok(ix) = ix.lock() else { return false };
@@ -2101,7 +2106,12 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
                 #[cfg(unix)]
                 Some(true) => ix.put(path, index::Rec { recorded_ns: stamp, ..index::Rec::of(&a, node) })?,
                 Some(_) => {}
-                None => ix.remove(path)?,
+                None => {
+                    // (not read, and nothing vouches for it, as for an empty file the planner accepts unread: proved
+                    //  like a file the restore read, so it is recorded only if its bytes are the node's)
+                    ix.remove(path)?;
+                    ix.add_pending(path, &serde_json::to_vec(node)?)?;
+                }
             }
             Ok(())
         })();
@@ -2110,19 +2120,34 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         }
     };
     repo.restore_recording(plan, ropts, ls, dest, &mut on_file).map_err(|e| anyhow!("restore: {e}"))?;
-    if let Some(e) = failed {
-        bail!("the local index couldn't be updated ({e}); delete {} and pull again", ipath.display());
-    }
-    if let Some((_, gone)) = &base {
-        for p in gone {
-            ix.remove(p)?;
+    // (the restore is done; recording what it proved can still fail on a damaged index: then the index is dropped and
+    //  the pull completes, and the next backup, with nothing to vouch, reads every file)
+    let recorded = match failed {
+        Some(e) => Err(e),
+        None => (|| -> Result<()> {
+            if let Some((_, gone)) = &base {
+                for p in gone {
+                    ix.remove(p)?;
+                }
+            }
+            ix.commit()?;
+            test_hook("after-commit", dir, None);
+            prove_pending(repo, dir, dest, &mut ix)
+        })(),
+    };
+    if let Err(e) = recorded {
+        drop(ix);
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = ipath.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(PathBuf::from(p));
         }
+        let why = format!("the local index couldn't be updated ({e}): it was removed, and the next sync reads every file");
+        out.say(&why);
+        out.put("index_dropped", &why);
     }
-    ix.commit()?;
-    test_hook("after-commit", dir, None);
-    prove_pending(repo, dir, dest, &mut ix)?;
-    // (no folder-wide stamp: a fast-pulled folder's files are trusted only per file, by the records just proved
-    //  (#780); without a readable index the next backup reads them all)
+    // (no folder-wide stamp: a pulled folder's files are trusted only per file, by the records just proved (#780,
+    //  #783); without a readable index the next backup reads them all)
     Ok((r.0, r.1, None))
 }
 

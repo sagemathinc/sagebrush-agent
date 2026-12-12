@@ -758,7 +758,9 @@ itemi22() { # (#783) an edit during a PLAIN pull, keeping size and mtime (its fo
   # stand in for proof, so the next sync with HEAD advanced reads x and keeps the edit
   touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
-  local m; m=$(mt C/x); printf 'XXXX\n' > C/x; python3 -c 'import os,sys;os.utime(sys.argv[1],ns=(int(sys.argv[2]),int(sys.argv[2])))' C/x "$m"
+  local m; m=$(mt C/x) && [ -n "$m" ] || { fail "couldn't read x's mtime"; return 1; }
+  printf 'XXXX\n' > C/x; python3 -c 'import os,sys;os.utime(sys.argv[1],ns=(int(sys.argv[2]),int(sys.argv[2])))' C/x "$m" \
+    && [ "$(mt C/x)" = "$m" ] && [ "$(stat -c %s C/x)" = 5 ] || { fail "the edit didn't keep x's size and mtime"; return 1; }
   # (the stamp a plain pull of this CLI's state format saves, after this edit: as if the edit came during the pull)
   python3 - "$SBCLOUD_NAME" "$(cd C && pwd -P)" <<'PY' || { fail "couldn't write the old stamp"; return 1; }
 import json,os,sys,glob,datetime
@@ -772,6 +774,57 @@ sys.exit(0 if n else 1)
 PY
   sleep 3
   edit_kept
+}
+itemi22b() { # (#863) as i22, with the local index removed before the sync: on unix no stamp is trusted even then, so
+  # the edit is read and kept
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  local m; m=$(mt C/x) && [ -n "$m" ] || { fail "couldn't read x's mtime"; return 1; }
+  printf 'XXXX\n' > C/x; python3 -c 'import os,sys;os.utime(sys.argv[1],ns=(int(sys.argv[2]),int(sys.argv[2])))' C/x "$m" \
+    && [ "$(mt C/x)" = "$m" ] && [ "$(stat -c %s C/x)" = 5 ] || { fail "the edit didn't keep x's size and mtime"; return 1; }
+  # (the stamp a plain pull of this CLI's state format saves, after this edit: as if the edit came during the pull)
+  python3 - "$SBCLOUD_NAME" "$(cd C && pwd -P)" <<'PY' || { fail "couldn't write the old stamp"; return 1; }
+import json,os,sys,glob,datetime
+n = 0
+for f in glob.glob(os.path.expanduser("~/.sb-cloud/**/%s.json" % sys.argv[1]), recursive=True):
+    st = json.load(open(f))
+    if sys.argv[2] in st:
+        st[sys.argv[2]]["restored_before"] = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        json.dump(st, open(f, "w")); n += 1
+sys.exit(0 if n else 1)
+PY
+  sleep 3
+  drop_index || return 1
+  edit_kept
+}
+itemp1() { # (#823) a damaged local index: a plain pull completes (the index is dropped), and the plain sync after it
+  # neither loses nor invents changes
+  manyfiles; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  damage interior || { fail "couldn't damage the index"; return 1; }
+  echo r2999-new > A/r2999 && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || { tail -n 3 err.txt; fail "a plain pull into a folder with a damaged index failed"; return 1; }
+  [ "$(cat C/r2999)" = r2999-new ] || { fail "the plain pull didn't bring the change"; return 1; }
+  expect 0 $B sync C || return 1
+  expect 0 $B cat r2999 || return 1; [ "$(cat out.txt)" = r2999-new ] || fail "HEAD lost the change"
+}
+itemp2() { # (#823) a pulled symlink, untouched: a plain pull then a plain sync pushes nothing
+  ln -s x A/l && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  local g g2; g=$(gen_n) || return 1
+  expect 0 $B sync C || return 1
+  g2=$(gen_n) || return 1
+  [ "$g2" = "$g" ] || { $B status C | tail -n 2; fail "a plain sync after a plain pull pushed an untouched symlink (generation $g -> $g2)"; }
+}
+itemp3() { # (#823) an equal empty file already in the folder before its first plain pull: the plain sync after it pushes
+  # nothing (the file is proved and recorded, not dropped)
+  : > A/e && expect 0 $B push A || return 1
+  mkdir -p C && : > C/e
+  expect 0 $B pull --to C --delete || return 1
+  local g g2; g=$(gen_n) || return 1
+  expect 0 $B sync C || return 1
+  g2=$(gen_n) || return 1
+  [ "$g2" = "$g" ] || { $B status C | tail -n 2; fail "a plain sync after a plain pull pushed a pre-existing equal empty file (generation $g -> $g2)"; }
 }
 itemi19b() { # (#804) as i19, but the whole local index removed (the .db, -wal and -shm all gone): the old stamp
   # must not stand in, so an edit keeping size and mtime is read and kept
@@ -871,9 +924,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

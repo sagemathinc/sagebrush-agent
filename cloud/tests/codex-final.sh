@@ -797,6 +797,23 @@ PY
   drop_index || return 1
   edit_kept
 }
+itemp4() { # (#823) under the usual login umask 0002, a fresh state directory is made private (0700), so a plain pull keeps
+  # its local index and the plain sync after it pushes nothing; its own HOME, since the harness refuses a shared one
+  ( export HOME="$PWD/home" SBCLOUD_NAME="$SBCLOUD_NAME-h"; mkdir -p "$HOME"; umask 0002
+    expect 0 $B init && expect 0 $B push A || exit 1
+    [ "$(stat -c %a "$HOME/.sb-cloud")" = 700 ] || { fail "the state directory was made $(stat -c %a "$HOME/.sb-cloud"), not 700"; exit 1; }
+    # (and one an older CLI left open to the group is made private again before the pull opens its index)
+    chmod 775 "$HOME/.sb-cloud" || exit 1
+    expect 0 $B pull --to C --delete || exit 1
+    [ "$(stat -c %a "$HOME/.sb-cloud")" = 700 ] || { fail "an existing 775 state directory wasn't made private"; exit 1; }
+    expect 0 $B status C || exit 1
+    grep -q " 0 changed" out.txt || { tail -n 3 out.txt; fail "after a plain pull under umask 0002, status sees changes"; exit 1; }
+    g=$(gen_n) || exit 1
+    expect 0 $B sync C || exit 1
+    g2=$(gen_n) || exit 1
+    [ "$g2" = "$g" ] || { fail "a plain sync after a plain pull under umask 0002 pushed (generation $g -> $g2)"; exit 1; }
+  )
+}
 itemp1() { # (#823) a damaged local index: a plain pull completes (the index is dropped), and the plain sync after it
   # neither loses nor invents changes
   manyfiles; expect 0 $B push A || return 1
@@ -924,9 +941,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

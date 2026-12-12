@@ -171,7 +171,7 @@ impl Conf {
         if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() {
             let p = self.key_cache();
             if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
+                let _ = private_dir(d);
                 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
                 let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
                 let tmp = p.with_extension("tmp");
@@ -236,7 +236,7 @@ impl Conf {
     fn save_index_cache(&self, ids: &[String]) {
         let p = self.index_cache();
         if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+            let _ = private_dir(d);
         }
         let tmp = p.with_extension("tmp");
         if std::fs::write(&tmp, serde_json::to_vec(ids).unwrap_or_default()).is_ok() {
@@ -519,6 +519,28 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
 
 // ---------- local state: which HEAD each folder last matched ----------
 
+/// Create directory `d` and any missing parents for this user alone (0700 on unix, whatever the umask): the state
+/// directory holds the local index, which is refused when others can write to it (#823). An existing `d` that group
+/// or others can write to is made 0700 (chmod succeeds only for its owner; one owned by someone else stays as it is,
+/// and the index still refuses it).
+fn private_dir(d: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(d)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = std::fs::symlink_metadata(d) {
+            if md.is_dir() && md.permissions().mode() & 0o022 != 0 {
+                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn state_path(c: &Conf) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     Path::new(&home).join(".sb-cloud").join(format!("{}.json", c.name))
@@ -587,7 +609,7 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
     }
     st.insert(key, f);
     let p = state_path(c);
-    std::fs::create_dir_all(p.parent().unwrap())?;
+    private_dir(p.parent().unwrap())?;
     let tmp = p.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&st)?)?;
     std::fs::rename(tmp, p)?;
@@ -962,7 +984,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {
-        if let Some(d) = marker.parent() { let _ = std::fs::create_dir_all(d); }
+        if let Some(d) = marker.parent() { let _ = private_dir(d); }
         let _ = std::fs::write(&marker, b"");
         backup(s, &dir, hs.as_deref(), false, hash)?
     };
@@ -2021,6 +2043,9 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         return Ok((r.0, r.1, None));
     };
     let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
+    // (the state directory private before the index in it is opened: one an older CLI left open to the group would make
+    //  the index refuse it, and every pull read everything and every sync push again)
+    let _ = private_dir(&state_dir);
     let ipath = index::path_for(&state_dir, &s.c.name, dir);
     let has_files = std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false);
     let (ix, why) = match index::Index::open(&ipath) {

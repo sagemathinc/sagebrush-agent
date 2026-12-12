@@ -406,6 +406,151 @@ for d in range(50):
   [ $((all - one)) -le 30 ] && [ $((allj - one)) -le 30 ] || fail "ls -r grew with the listing: $one MB for one folder, $all MB (and $allj MB with --json) for 50,000 paths"
 }
 
+# ---- the no-op sync shortcut: a stat walk proves "unchanged" or the backup runs, and a change is never missed
+proven() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("proven_unchanged"))' "$1"; }
+# (sync C with --json into sync.json; prints proven_unchanged)
+syncj() { $B $FAST --json sync C > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }; proven sync.json; }
+headcat() { $B cat "$1" 2>/dev/null; }
+itemn1() { # a folder a fast pull recorded, untouched: proven unchanged, no backup
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(syncj)" = True ] || fail "an untouched pulled folder wasn't proven unchanged"
+}
+itemn2() { # a same-size, same-mtime edit: not proven, and the sync pushes the new bytes
+  expect 0 $B $FAST pull --to C --delete || return 1
+  python3 -c 'import os,sys
+p=sys.argv[1]; st=os.stat(p); open(p,"w").write("BBBB\n"); os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))' C/x
+  [ "$(syncj)" = False ] || { fail "a same-size, same-mtime edit was proven unchanged"; return 1; }
+  [ "$(headcat x)" = BBBB ] || fail "the edit wasn't pushed (HEAD has $(headcat x))"
+}
+itemn3() { # a new file in an otherwise unchanged directory: not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo new > C/d/n
+  [ "$(syncj)" = False ] || { fail "a new file was proven unchanged"; return 1; }
+  [ "$(headcat d/n)" = new ] || fail "the new file wasn't pushed"
+}
+itemn4() { # a deleted file: not proven, and the deletion is pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  rm C/z
+  [ "$(syncj)" = False ] || { fail "a deletion was proven unchanged"; return 1; }
+  $B ls | grep -qx z && fail "the deletion wasn't pushed"; return 0
+}
+itemn5() { # a permission change alone: not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  chmod 755 C/x
+  [ "$(syncj)" = False ] || { fail "a mode change was proven unchanged"; return 1; }
+  rm -rf D && expect 0 $B pull --to D || return 1
+  [ -x D/x ] || fail "the mode change wasn't pushed"
+}
+itemn6() { # the folder that pushed, untouched: proven unchanged by its own inodes and ctimes
+  # (its files must be older than the push's start by the racy window, or the own rule rightly refuses them)
+  sleep 3; echo w > A/w; sleep 3; expect 0 $B push A || return 1
+  $B $FAST --json sync A > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
+  [ "$(proven sync.json)" = True ] || fail "the pushing folder wasn't proven unchanged"
+}
+itemn7() { # a symlink retargeted: not proven, and pushed
+  ln -s x A/l && expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  rm C/l && ln -s z C/l
+  [ "$(syncj)" = False ] || { fail "a retargeted symlink was proven unchanged"; return 1; }
+  rm -rf D && expect 0 $B pull --to D || return 1
+  [ "$(readlink D/l)" = z ] || fail "the new target wasn't pushed"
+}
+
+itemn8() { # a rename inside one directory (the entry count unchanged, same size and mtime): not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  mv C/d/k C/d/k2
+  [ "$(syncj)" = False ] || { fail "a rename was proven unchanged"; return 1; }
+  [ "$(headcat d/k2)" = keep ] && ! $B ls d | grep -qx k || fail "the rename wasn't pushed"
+}
+itemn9() { # a file replaced by cp -p (other bytes, same size and mtime, a new inode): not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo BBBB > ../n9-other && touch -r C/x ../n9-other && cp -p ../n9-other C/x.tmp && mv C/x.tmp C/x
+  [ "$(syncj)" = False ] || { fail "a file replaced by cp -p was proven unchanged"; return 1; }
+  [ "$(headcat x)" = BBBB ] || fail "the replacement wasn't pushed (HEAD has $(headcat x))"
+}
+
+itemn6b() { # the folder that pushed, right after the push: its files are within the racy window, not proven
+  echo w > A/w; expect 0 $B push A || return 1
+  $B $FAST --json sync A > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
+  [ "$(proven sync.json)" = False ] || fail "files changed within 2 s of the push's start were proven unchanged"
+}
+# (A gains a symlink l to x, pushed; C is a fast pull of it, proven unchanged while untouched)
+linked() { ln -s x A/l && expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(syncj)" = True ] || { fail "an untouched pulled folder with a symlink wasn't proven unchanged"; return 1; }; }
+itemn20() { # the shortcut is off by default: a sync without --fast-pull runs the backup, even on an untouched folder
+  expect 0 $B $FAST pull --to C --delete || return 1
+  $B --json sync C > sync.json 2>sync.err || { tail -n 3 sync.err; fail "sync failed"; return 1; }
+  [ "$(proven sync.json)" != True ] || { fail "a sync without --fast-pull used the no-op shortcut"; return 1; }
+  [ "$(syncj)" = True ] || fail "with --fast-pull, the untouched folder wasn't proven unchanged"
+}
+itemn17() { # a symlink retargeted from x to x/ (equal as paths, different bytes): not proven, and pushed
+  linked || return 1
+  rm C/l && ln -s x/ C/l
+  [ "$(syncj)" = False ] || { fail "a symlink retargeted to x/ was proven unchanged"; return 1; }
+  rm -rf D && expect 0 $B pull --to D || return 1
+  [ "$(readlink D/l)" = x/ ] || fail "the new target wasn't pushed (HEAD has $(readlink D/l))"
+}
+itemn18() { # only a symlink's own mtime changed: not proven, and pushed
+  linked || return 1
+  local g; g=$(gen0); touch -h -d @1000000000 C/l
+  [ "$(syncj)" = False ] || { fail "a symlink's mtime change was proven unchanged"; return 1; }
+  [ "$(gen0)" != "$g" ] || fail "the symlink's mtime change wasn't pushed"
+}
+itemn19() { # a record made after an mtime-only change (during the pull's proof) doesn't hide it: not proven, pushed
+  needhooks || return 1
+  touch -d @1500000000 A/x && expect 0 $B push A || return 1
+  SBCLOUD_TEST_HOOK=before-wait:x SBCLOUD_TEST_HOOK_MTIME=1000000000 $SBH $FAST pull --to C --delete >out.txt 2>err.txt \
+    || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  [ "$(stat -c %Y C/x)" = 1000000000 ] || { fail "the hook didn't change x's mtime ($(stat -c %Y C/x))"; return 1; }
+  [ "$(syncj)" = False ] || { fail "an mtime-only change recorded during the proof was proven unchanged"; return 1; }
+  rm -rf D && expect 0 $B pull --to D || return 1
+  [ "$(stat -c %Y D/x)" = 1000000000 ] || fail "the mtime change wasn't pushed (HEAD has $(stat -c %Y D/x))"
+}
+gen0() { $B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["generation"])'; }
+itemn10() { # two files swapped within one directory: not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  mv C/x C/t && mv C/z C/x && mv C/t C/z
+  [ "$(syncj)" = False ] || { fail "a swap was proven unchanged"; return 1; }
+  [ "$(headcat x)" = z ] && [ "$(headcat z)" = AAAA ] || fail "the swap wasn't pushed"
+}
+itemn11() { # one file added and another removed in one directory (the count unchanged): not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  rm C/z && echo q > C/q
+  [ "$(syncj)" = False ] || { fail "an add and a remove were proven unchanged"; return 1; }
+  [ "$(headcat q)" = q ] && ! $B ls | grep -qx z || fail "the add and remove weren't pushed"
+}
+itemn12() { # a new empty directory: not proven (whether sync then pushes it alone is the backup's clean check)
+  expect 0 $B $FAST pull --to C --delete || return 1
+  mkdir C/d/e
+  [ "$(syncj)" = False ] || fail "a new empty directory was proven unchanged"
+}
+itemn13() { # a directory's mode changed: not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  chmod 700 C/d
+  [ "$(syncj)" = False ] || { fail "a directory mode change was proven unchanged"; return 1; }
+  rm -rf D && expect 0 $B pull --to D || return 1
+  [ "$(stat -c %a D/d)" = 700 ] || fail "the directory mode wasn't pushed ($(stat -c %a D/d))"
+}
+itemn14() { # a truncated index: nothing proven by it, so the backup runs (and finds nothing to push)
+  expect 0 $B $FAST pull --to C --delete || return 1
+  local f g; f=$(ixfile); rm -f "$f-wal" "$f-shm"; python3 -c 'import os,sys;os.truncate(sys.argv[1], os.path.getsize(sys.argv[1])//2)' "$f"
+  g=$(gen0)
+  [ "$(syncj)" = False ] || { fail "a folder was proven unchanged by a truncated index"; return 1; }
+  [ "$(gen0)" = "$g" ] || fail "an unchanged folder was pushed"
+}
+itemn15() { # a file replaced by a directory: not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  rm C/z && mkdir C/z && echo in > C/z/in
+  [ "$(syncj)" = False ] || { fail "a file replaced by a directory was proven unchanged"; return 1; }
+  [ "$(headcat z/in)" = in ] || fail "the directory wasn't pushed"
+}
+itemn16() { # a fifo in place of a file: not proven (an unknown kind of entry)
+  expect 0 $B $FAST pull --to C --delete || return 1
+  rm C/z && mkfifo C/z
+  [ "$(syncj)" = False ] || fail "a fifo was proven unchanged"
+}
+
 # ---- the index's safety guards, each pinned by a row that fails when its guard is removed
 # (the hook rows need SBH: this binary built with --features test-index-hooks; they fail without it)
 SBH=${SBH:-}
@@ -564,9 +709,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 d1 lv1 rs1 m1 o1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 d1 lv1 rs1 m1 o1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20})"

@@ -69,6 +69,9 @@ jobs:
           unzip -q -j "$RUNNER_TEMP/bun.zip" bun-linux-x64/bun -d "$RUNNER_TEMP/bun"
           test "$("$RUNNER_TEMP/bun/bun" --version)" = 1.4.5
           echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
+      # (sb msg's Worker tests, test/msg-worker.test.mjs, need its Miniflare: pinned in msg/worker's own lockfile, no scripts)
+      - if: matrix.os == 'ubuntu-latest'
+        run: npm ci --ignore-scripts --prefix msg/worker
       # (and no test leaves its temporary directories behind: scripts/tmp-guard.mjs)
       - run: node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs"
         env:

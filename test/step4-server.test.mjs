@@ -190,7 +190,7 @@ for (const [name, body] of [
       query: (o) => {
         path = o.options.settings;
         const mcp = o.options.extraArgs?.["mcp-config"];
-        during = { file: existsSync(path) && statSync(path).mode & 0o777, dir: statSync(dirname(path)).mode & 0o777, mcp: dirname(mcp) === dirname(path) && statSync(mcp).mode & 0o777, strict: o.options.strictMcpConfig, hooksOff: JSON.parse(readFileSync(path, "utf8")).disableAllHooks };
+        during = { file: existsSync(path) && statSync(path).mode & 0o777, dir: statSync(dirname(path)).mode & 0o777, mcp: dirname(mcp) === dirname(path) && statSync(mcp).mode & 0o777, strict: o.options.strictMcpConfig, hooksOff: JSON.parse(readFileSync(path, "utf8")).disableAllHooks, deny: JSON.parse(readFileSync(path, "utf8")).permissions?.deny?.includes("Write(//tmp/.claude/settings.local.json)") };
         return body();
       } });
     server.createServer = fakeCreateServer;
@@ -199,7 +199,7 @@ for (const [name, body] of [
     server.binding = { ws, grant: { ...G1, native: true }, gen: 1, features: [] };
     await server.runTurn("c1", server.conversation("c1"), { id: "u1", text: "hi", scope: null }, server.binding);
     assert.equal(typeof path, "string");
-    if (process.platform !== "win32") assert.deepEqual(during, { file: 0o600, dir: 0o700, mcp: 0o600, strict: true, hooksOff: true });
+    if (process.platform !== "win32") assert.deepEqual(during, { file: 0o600, dir: 0o700, mcp: 0o600, strict: true, hooksOff: true, deny: true });
     assert.equal(existsSync(path), false, "the file is gone");
     assert.equal(existsSync(dirname(path)), false, "and its folder");
     server.close();

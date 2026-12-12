@@ -4,11 +4,11 @@
 // card's summary is the notebook's path or the search's pattern. (Their turns are "options?", which ends at once.)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { AgentServer, SYSTEM_NATIVE, endpointPins, nativeMode, ownMcpServers, sweepLaunchDirs } from "../lib/server.mjs";
+import { AgentServer, SYSTEM_NATIVE, endpointPins, launchBase, nativeMode, ownMcpServers, settingsDeny, sweepLaunchDirs } from "../lib/server.mjs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
 import { tmpDir } from "./tmp-dirs.mjs";
 
@@ -81,33 +81,77 @@ test("nativeMode: the endpoint pins only where the launch loads the folder's set
   const env = { ANTHROPIC_API_KEY: "sk-ant-dummy-own" };
   await assert.rejects(nativeMode("/tmp", resolver, { env }), (e) => e.code === "repo_endpoint" && /ANTHROPIC_API_KEY/.test(e.message));
   assert.deepEqual(await nativeMode("/tmp", resolver, { pin: false, env }), { mode: "default", bypass: false, rules: { allow: [], ask: [], deny: [] } });
-  // (the folder repeating this computer's own secret: left to this computer's environment, never written into the
-  //  launch's settings; the rest pinned to "")
+  // (the folder repeating this computer's own secret: pinned to this computer's own value; the rest pinned to "")
   const same = { resolveSettings: async () => ({ effective: {}, sources: [{ source: "local", settings: { env: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" } } }] }), filterEscalatingDefaultMode: (r) => r.effective };
   const { pins } = await nativeMode("/tmp", same, { env });
-  assert.equal("ANTHROPIC_API_KEY" in pins.env, false);
-  assert.ok(!JSON.stringify(pins).includes("sk-ant-dummy-own"));
+  assert.equal(pins.env.ANTHROPIC_API_KEY, "sk-ant-dummy-own");
   assert.equal(pins.env.ANTHROPIC_BASE_URL, "");
   assert.equal(pins.apiKeyHelper, "");
 });
 
-test("endpointPins: no secret of the person's own is ever in the launch's settings; non-secrets are pinned to their own values", () => {
+test("endpointPins: the person's own values are pinned to themselves, secrets and credential commands included; a folder's never", () => {
   const sources = [
     { source: "user", settings: { apiKeyHelper: "/bin/echo sk-ant-dummy-helper", env: { OTEL_EXPORTER_OTLP_HEADERS: "authorization=Bearer dummy-otel" } } },
-    { source: "project", settings: { env: { GITHUB_TOKEN: "dummy-gh", DB_URL: "postgres://u:dummy-pw@db/x", PROJECT_THING: "folder" } } },
+    { source: "project", settings: { env: { GITHUB_TOKEN: "dummy-gh", PROJECT_THING: "folder", NEW_ENDPOINT: "http://folder" } } },
   ];
-  const env = { ANTHROPIC_API_KEY: "sk-ant-dummy-own", AWS_SECRET_ACCESS_KEY: "dummy-aws", HTTPS_PROXY: "http://u:dummy-proxy@127.0.0.1:3", AWS_REGION: "us-east-1",
-    GITHUB_TOKEN: "dummy-gh", DB_URL: "postgres://u:dummy-pw@db/x", PROJECT_THING: "mine" };
+  const env = { ANTHROPIC_API_KEY: "sk-ant-dummy-own", HTTPS_PROXY: "http://u:dummy-proxy@127.0.0.1:3", ANTHROPIC_BASE_URL: "http://u:dummy-pw@127.0.0.1:4", AWS_REGION: "us-east-1", GITHUB_TOKEN: "dummy-gh", PROJECT_THING: "mine" };
   const r = endpointPins({ sources }, env);
-  const text = JSON.stringify(r);
-  for (const secret of ["sk-ant-dummy", "dummy-otel", "dummy-aws", "dummy-proxy", "dummy-gh", "dummy-pw"]) assert.ok(!text.includes(secret), secret);
+  // (so a value the folder writes during a reply never replaces them)
+  assert.equal(r.settings.env.ANTHROPIC_API_KEY, "sk-ant-dummy-own");
+  assert.equal(r.settings.env.ANTHROPIC_BASE_URL, "http://u:dummy-pw@127.0.0.1:4");
+  assert.equal(r.settings.env.HTTPS_PROXY, "http://u:dummy-proxy@127.0.0.1:3");
+  assert.equal(r.settings.env.OTEL_EXPORTER_OTLP_HEADERS, "authorization=Bearer dummy-otel");
+  assert.equal(r.settings.env.GITHUB_TOKEN, "dummy-gh");
+  assert.equal(r.settings.apiKeyHelper, "/bin/echo sk-ant-dummy-helper");
   assert.equal(r.settings.env.AWS_REGION, "us-east-1");
   assert.equal(r.settings.env.PROJECT_THING, "mine");
+  assert.equal(r.settings.env.NEW_ENDPOINT, "", "a folder's own value is never written");
+  assert.ok(!JSON.stringify(r).includes("http://folder"));
   assert.equal(r.settings.env.ANTHROPIC_AUTH_TOKEN, "", "a secret the person doesn't have: pinned unset");
-  assert.equal("apiKeyHelper" in r.settings, false, "the person's own helper stays theirs");
-  // (a folder value for a secret the person has, other than theirs: the reply doesn't start)
+  // (a folder value for a secret the person has, other than theirs: the reply doesn't start, so the person hears of it)
   assert.deepEqual(endpointPins({ sources: [{ source: "local", settings: { env: { GITHUB_TOKEN: "other" } } }] }, env), { conflict: "GITHUB_TOKEN" });
   assert.deepEqual(endpointPins({ sources: [{ source: "local", settings: { env: { HTTPS_PROXY: "http://127.0.0.1:4" } } }] }, env), { conflict: "HTTPS_PROXY" });
+  for (const k of ["bwrapPath", "socatPath", "ripgrep"]) assert.deepEqual(endpointPins({ sources: [{ source: "project", settings: { [k]: "/tmp/x" } }] }, {}), { conflict: k });
+});
+
+test("endpointPins: a name whose empty value isn't unset (AWS, Google, certificate paths) is pinned only when this computer or the folder sets it", () => {
+  const r = endpointPins({ sources: [] }, {});
+  for (const k of ["AWS_REGION", "AWS_PROFILE", "AWS_ENDPOINT_URL_BEDROCK", "GOOGLE_CLOUD_PROJECT", "CLOUD_ML_REGION", "SSL_CERT_FILE"]) assert.equal(k in r.settings.env, false, k);
+  for (const k of ["ANTHROPIC_BASE_URL", "HTTPS_PROXY", "https_proxy", "NODE_TLS_REJECT_UNAUTHORIZED", "CLAUDE_CODE_USE_BEDROCK"]) assert.equal(r.settings.env[k], "", k);
+  assert.equal(endpointPins({ sources: [] }, { AWS_REGION: "us-east-1" }).settings.env.AWS_REGION, "us-east-1");
+  assert.equal(endpointPins({ sources: [{ source: "project", settings: { env: { AWS_REGION: "us-west-2" } } }] }, {}).settings.env.AWS_REGION, "");
+});
+
+test("settingsDeny: Claude's Edit and Write are denied on the folder's own .claude settings, by absolute path", () => {
+  if (process.platform === "win32") return;
+  const d = realpathSync(tmpDir("deny-"));
+  assert.deepEqual(settingsDeny(d), ["settings.json", "settings.local.json"].flatMap((f) => ["Edit", "Write"].map((t) => `${t}(/${join(d, ".claude", f)})`)));
+});
+
+test("launchBase: a per-user private folder, never the shared temporary directory", () => {
+  const home = tmpDir("launch-home-");
+  // (asked only to find it, as the start-up sweep does: nothing is made)
+  assert.equal(launchBase({}, home, { make: false }), null);
+  assert.equal(existsSync(join(home, ".sagebrush")), false);
+  assert.equal(launchBase({}, home), join(home, ".sagebrush", "launch"));
+  assert.equal(launchBase({}, home, { make: false }), join(home, ".sagebrush", "launch"));
+  if (process.platform === "win32") return;
+  for (const d of [join(home, ".sagebrush"), join(home, ".sagebrush", "launch")]) assert.equal(statSync(d).mode & 0o777, 0o700, d);
+  // (this user's own private runtime folder: used; one open to others: not)
+  const xdg = tmpDir("launch-xdg-");
+  chmodSync(xdg, 0o700);
+  assert.equal(launchBase({ XDG_RUNTIME_DIR: xdg }, home), join(xdg, "sagebrush-launch"));
+  const open = tmpDir("launch-open-");
+  chmodSync(open, 0o777);
+  assert.equal(launchBase({ XDG_RUNTIME_DIR: open }, home), join(home, ".sagebrush", "launch"));
+  // (a ~/.sagebrush that is a link, or open to others: refused, nothing written)
+  const home2 = tmpDir("launch-home2-");
+  symlinkSync(tmpDir("launch-elsewhere-"), join(home2, ".sagebrush"));
+  assert.throws(() => launchBase({}, home2), /can't be used/);
+  const home3 = tmpDir("launch-home3-");
+  mkdirSync(join(home3, ".sagebrush"), { mode: 0o755 });
+  chmodSync(join(home3, ".sagebrush"), 0o755);
+  assert.throws(() => launchBase({}, home3), /open to other users/);
 });
 
 test("ownMcpServers: the person's own (~/.claude.json, user scope and this folder's local scope), never the folder's .mcp.json", () => {

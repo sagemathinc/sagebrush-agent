@@ -11,7 +11,7 @@ import { mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, realpathSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import WebSocket from "ws";
-import { TEXT, AgentServer, FOLDER_ENV_ALLOWED, PINNED_ENV, launchSettings, parseGrant } from "../lib/server.mjs";
+import { TEXT, AgentServer, FOLDER_ENV_ALLOWED, PINNED_ENV, launchSettings, parseGrant, pinnedWhenSet } from "../lib/server.mjs";
 import { PassThrough, Writable } from "node:stream";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
@@ -43,6 +43,8 @@ function agent({ userMode, projectMode, localMode, configMode, projectSettings, 
   //  is removed with this test process, never left behind)
   const tmp = tmpDir("native-agent-tmp-");
   const env = { ...process.env, HOME: home, USERPROFILE: home, SAGEBRUSH_AGENT_FAKE: "1", TMPDIR: tmp, TMP: undefined, TEMP: undefined };
+  // (the launch's settings folder in the row's own home, ~/.sagebrush/launch: not this machine's runtime folder)
+  delete env.XDG_RUNTIME_DIR;
   if (process.platform === "win32") env.TMP = env.TEMP = env.TMPDIR; else { delete env.TMP; delete env.TEMP; }
   delete env.CLAUDE_CONFIG_DIR;
   // (none of this machine's own endpoint or credential variables: the rows say what's pinned where none is set)
@@ -97,8 +99,9 @@ const optionsFull = async (a, conversation, n) => {
 // (a native launch pins the model endpoint, credential, proxy and certificates to this computer's own: unset here, so
 //  each to ""; and, with no hooks of the person's own, turns hooks off; in a private file)
 const KEYS = { awsAuthRefresh: "", awsCredentialExport: "", gcpAuthRefresh: "", otelHeadersHelper: "", proxyAuthHelper: "", disableAllHooks: true };
-const PINS = { env: Object.fromEntries([...PINNED_ENV].sort().map((k) => [k, ""])), apiKeyHelper: "", keys: KEYS };
-const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: true, systemPrompt: "claude_code", settings: "file 600", pinned: PINS };
+//  (names whose "" isn't unset for the person's own commands are pinned only when set: pinnedWhenSet)
+const PINS = { env: Object.fromEntries([...PINNED_ENV].filter((k) => !pinnedWhenSet(k)).sort().map((k) => [k, ""])), apiKeyHelper: "", keys: KEYS };
+const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: true, systemPrompt: "claude_code", settings: process.platform === "win32" ? "file 666" : "file 600", pinned: PINS };
 const TOOLS_ONLY = { tools: ["WebSearch"], settingSources: [], permissionMode: "default", strictMcpConfig: true, systemPrompt: "sagebrush", settings: "set" };
 
 test("parseGrant: native exactly true or false; absent false; anything else refuses the grant", () => {
@@ -394,8 +397,11 @@ for (const [name, o, want] of [
     { ...PINS, env: { ...PINS.env, CLAUDE_CODE_USE_BEDROCK: "1" } }],
   // (the agent itself refuses to start with another base URL in its environment: the startup guard)
   ["this computer's own proxy and certificates are pinned to their own values", { extraEnv: { HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" }, projectSettings: { env: { HTTPS_PROXY: "http://127.0.0.1:6" } } },
-    { ...PINS, env: { ...PINS.env, HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" } }],
-  ["the person's own apiKeyHelper (~/.claude) is left as it is (a command can carry a key)", { userSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, { ...PINS, apiKeyHelper: null }],
+    // (on Windows the environment's names are case-insensitive: the lower-case proxy name reads the same own value)
+    { ...PINS, env: { ...PINS.env, HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem", ...(process.platform === "win32" ? { https_proxy: "http://127.0.0.1:6" } : {}) } }],
+  ["the person's own apiKeyHelper (~/.claude) is pinned to itself (said only as a command)", { userSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, { ...PINS, apiKeyHelper: "(command)" }],
+  // (the person's own key: pinned to itself, and never said in the chat, even by the fake model)
+  ["the person's own API key is pinned to itself, and said only as a secret", { extraEnv: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" } }, { ...PINS, env: { ...PINS.env, ANTHROPIC_API_KEY: "(secret)" } }],
   // (hooks: the folder's never run; the person's own run where the folder has none)
   ["the folder's hooks: all hooks off", { projectSettings: { hooks: { SessionStart: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
   // (hooks are off on every SDK launch: one the folder writes during a reply would otherwise run where the person's run)
@@ -436,9 +442,12 @@ test("native: the launch's settings file is there while a reply runs, and gone o
     assert.equal(typeof path, "string");
     assert.equal(existsSync(path), true);
     if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
+    // (in the person's own private folder, never the shared temporary directory)
+    assert.equal(dirname(dirname(path)), join(a.runnerCwd, ".home", ".sagebrush", "launch"));
     a.p.kill("SIGTERM");
     await a.exited;
-    assert.equal(existsSync(dirname(path)), false);
+    // (Windows has no SIGTERM handler to run: the process ends at once, and the next start's sweep removes the folder)
+    if (process.platform !== "win32") assert.equal(existsSync(dirname(path)), false);
   } finally { a.kill(); }
 });
 

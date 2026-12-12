@@ -72,7 +72,8 @@ const VECTORS = [
 // (this process's descendants: the SDK's CLI processes and whatever they started, by pgrep -P, Linux and macOS)
 function descendants(pid = process.pid) {
   let kids = [];
-  try { kids = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).split("\n").filter(Boolean).map(Number); } catch {}
+  // (pgrep exits 1 when nothing matches; any other failure, pgrep missing included, throws: never read as "no children", #809)
+  try { kids = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).split("\n").filter(Boolean).map(Number); } catch (e) { if (e?.status !== 1) throw e; }
   return kids.flatMap((k) => [k, ...descendants(k)]);
 }
 // (wait until the CLIs a run started have exited: one still exiting writes into the shared HOME, CLAUDE_CONFIG_DIR and
@@ -105,8 +106,7 @@ async function control(vector, live) {
 //  the others' children here, or killing them, would cut another run short)
 const pending = [];
 async function settle() {
-  await childrenGone();
-  for (const cleanup of pending.splice(0)) cleanup();
+  try { await childrenGone(); } finally { for (const cleanup of pending.splice(0)) cleanup(); }
 }
 
 // (the agent as the runner runs it in SDK mode: its server, the SDK's query behind the same guard (here with a longer
@@ -158,10 +158,11 @@ async function natives(vectors) {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
     l.close();
-    await childrenGone();
-    // (each run's folder too, only now: its CLI's cwd was in it)
-    for (const { f } of runs) f.cleanup();
-    rmSync(shared, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    // (each run's folder too, only after: its CLI's cwd was in it; removed even when the wait itself fails)
+    try { await childrenGone(); } finally {
+      for (const { f } of runs) f.cleanup();
+      rmSync(shared, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    }
   }
 }
 

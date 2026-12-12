@@ -353,6 +353,21 @@ test("CLI: create, invite, join, send (0, 75, 1), inbox, ack, the read-only coun
     lateSrv.closeAllConnections?.();
     assert.equal(r.code, 1, r.err);
     assert.ok(Date.now() - t0 < 8000, `watch --timeout 1 took ${Date.now() - t0} ms`);
+    // (a refusal whose body is still arriving when --timeout ends the watch: watch exits 1, no crash, Codex #827 r4)
+    for (const status of [503, 403]) {
+      const slowErr = http.createServer();
+      slowErr.on("upgrade", (req, sock) => {
+        sock.on("error", () => {});
+        setTimeout(() => { try { sock.write(`HTTP/1.1 ${status} X\r\ncontent-type: application/json\r\ncontent-length: 40\r\n\r\n{"error":`); } catch {} }, 900);
+        setTimeout(() => { try { sock.write('"unavailable","message":"x"}   '); sock.end(); } catch {} }, 1100);
+      });
+      await new Promise((res) => slowErr.listen(0, "127.0.0.1", res));
+      r = await cli({ SB_MSG_HOME: join(dir, "b"), SB_MSG_URL: `http://127.0.0.1:${slowErr.address().port}` }, ["watch", "--timeout", "1"]);
+      slowErr.close();
+      slowErr.closeAllConnections?.();
+      assert.ok(r.code === 1 || r.code === 2, `slow ${status}: exit ${r.code}`);
+      assert.ok(!/Error: aborted|ECONNRESET|at .*\(/.test(r.err), `slow ${status}: no crash or stack: ${r.err}`);
+    }
     // (a backlog over 1 MB, read through a pipe: the whole JSON arrives, TESTS #827)
     const boss = loadAgent({ SB_MSG_HOME: join(dir, "a") }, net);
     const big = "x".repeat(30000);

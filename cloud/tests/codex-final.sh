@@ -814,7 +814,10 @@ verified_edit() {
   touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
   echo w > A/w && expect 0 $B push A || return 1
-  env "$@" $SBH pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  env "$@" SBCLOUD_TRACE=1 $SBH pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  # (x changed after its verifying read: it is read back with w, which the pull wrote, never recorded from that read,
+  #  even where a later check would refuse the record anyway)
+  grep -q "proof: .*, 2 read back" err.txt || { grep -E "proof:|^plan" err.txt; fail "x, changed after its verifying read, was recorded from it"; return 1; }
   sleep 1
   edit_kept
 }
@@ -841,11 +844,12 @@ ctime_bumped_reread() {
   env "$@" SBCLOUD_TEST_HOOK_MTIME=$m SBCLOUD_TRACE=1 $SBH pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
   grep -q "proof: .* 1 read back" err.txt || { grep "proof:" err.txt; fail "x, changed within the racy window of t0, was recorded from its verifying read"; return 1; }
 }
-itemv5() { # (#871 HOLD) the racy bound, on the filesystem's clock: x's ctime moved just before the clock is read (so
-  # less than 2 s before t0), with this machine's clock 10 s ahead: read back (a 0 or 1 s bound, or t0 from this
-  # machine's clock, would record it from the read)
+itemv5() { # (#871 HOLD) the racy bound, on the filesystem's clock: x's ctime moved 1.5 s before the clock is read (so
+  # inside the 2 s window), with this machine's clock 10 s ahead: read back (a 0 or 1 s bound, or t0 from this
+  # machine's clock, would record it from the read. The hold matters: changed in the same timestamp tick as the
+  # probe, x's ctime would equal t0, and even a 0 s bound would refuse it)
   needhooks || return 1
-  ctime_bumped_reread SBCLOUD_TEST_HOOK=before-probe:x SBCLOUD_TEST_CLOCK_OFFSET_MS=10000
+  ctime_bumped_reread SBCLOUD_TEST_HOOK=before-probe:x SBCLOUD_TEST_HOOK_SLEEP_MS=1500 SBCLOUD_TEST_CLOCK_OFFSET_MS=10000
 }
 itemv6() { # (#871 HOLD) t0 is read before the verifying reads: x's ctime moved as the planner reaches it, then the
   # planner holds 2.5 s before reading it: read back (a t0 taken after the reads would be more than 2 s past it)

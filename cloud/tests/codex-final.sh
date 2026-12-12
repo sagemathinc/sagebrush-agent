@@ -666,8 +666,12 @@ itemi16() { # (#780, 2) a repeated, unchanged fast pull: an edit to a file it di
 edit_kept() {
   [ "$(cat C/x)" = XXXX ] || { fail "the hook didn't edit x ($(cat C/x))"; return 1; }
   echo y > A/y && expect 0 $B push A || return 1
-  $B $FAST sync C >sync.out 2>sync.err; local rc=$?
+  # (PLAIN_SYNC=1: a plain sync, and the disjoint change must merge: no conflict accepted)
+  if [ -n "${PLAIN_SYNC:-}" ]; then $B sync C >sync.out 2>sync.err; else $B $FAST sync C >sync.out 2>sync.err; fi; local rc=$?
   [ "$(cat C/x)" = XXXX ] || { tail -n 3 sync.out sync.err; fail "the edit was overwritten"; return 1; }
+  if [ $rc = 4 ] && [ -n "${PLAIN_SYNC:-}" ]; then
+    tail -n 3 sync.out sync.err; fail "a disjoint change made the sync stop on a conflict"; return 1
+  fi
   if [ $rc = 4 ]; then  # (stopped on a conflict: it must be reported, not just an exit code)
     grep -q "the merge has [1-9][0-9]* conflict" sync.out sync.err || { tail -n 3 sync.out sync.err; fail "sync exited 4 without its conflict report"; return 1; }
     return 0
@@ -824,7 +828,7 @@ verified_edit() {
   #  even where a later check would refuse the record anyway)
   grep -q "proof: .*, 2 read back" err.txt || { grep -E "proof:|^plan" err.txt; fail "x, changed after its verifying read, was recorded from it"; return 1; }
   sleep 1
-  edit_kept
+  PLAIN_SYNC=1 edit_kept
 }
 itemv2() { # (#824, a) a verified file edited right after its verifying read, before the proof's wait: kept
   needhooks || return 1

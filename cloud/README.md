@@ -66,9 +66,10 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   backup as before (`proven_unchanged` in `--json` says which ran). On 100k files at load 58: 2.5 s instead of
   18 s.
 - **Pulls verify content:** a file already in the folder is read and compared, never trusted on size and mtime, so a
-  pull never leaves other bytes behind. That reads the whole folder on every pull.
-  - **`--fast-pull` (experimental, off by default: not yet safe against some local edits made during or right after a
-    pull, #780)** reads only what may differ, for a whole-folder pull.
+  pull never leaves other bytes behind. That reads the whole folder on every pull. Every whole-folder pull (on unix)
+  also records what it proved in the folder's local index (below), and the next sync trusts a file only by its own
+  record, never by a folder-wide time (#783).
+  - **`--fast-pull` (experimental, off by default)** reads only what may differ, for a whole-folder pull.
     The pull keeps a **local index** for the folder: a SQLite file under `~/.sb-cloud/index/`, keyed by path. It
     records each file's inode, ctime, size and mtime at the moment the pull proved the file equal to HEAD's
     version. A later pull trusts a file without reading it only if:

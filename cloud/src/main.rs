@@ -840,8 +840,9 @@ fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir:
                 psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))
             };
             if let Some(f) = folder_state(s.c, dir) {
-                // (a stamp only from a state this CLI wrote (#804), and never for a folder with local-index state)
-                if f.base == p && restored.is_none() && f.state_version >= STATE_VERSION && !has_fast_pull_state(s, dir) {
+                // (a stamp only where pulls keep no local index (not unix), only from a state this CLI wrote (#804),
+                //  and never for a folder with local-index state: on unix every pull records the index (#783))
+                if !cfg!(unix) && f.base == p && restored.is_none() && f.state_version >= STATE_VERSION && !has_fast_pull_state(s, dir) {
                     // (no local index: the folder-wide stamp of a pull without --fast-pull, issue #783.
                     //  The fork trusts size+mtime, without ctime and inode, for files whose ctime is more than
                     //  RESTORED_BEFORE_MARGIN (2 s) before TIME. The pull recorded its end 50 ms after its last write
@@ -1992,20 +1993,25 @@ fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
 /// opened (or, when it's missing or unusable, the pull says so, reads every file, and starts a new one), files the
 /// trust rule accepts aren't read, and every file the pull proves equal to the target is recorded: a trusted file
 /// whose metadata needed no change as it is, a file it read or wrote only if a stat, a read-back of its bytes and
-/// another stat all agree. Returns the plan's counts and bytes, and the folder-wide `restored_before` stamp to record:
-/// `Some` only for a pull without --fast-pull (no local index, #783); a fast pull records none, so its files are
-/// trusted only per file, by their index records (#780).
+/// another stat all agree. A pull without --fast-pull takes the same path with no trust rule: it reads every existing
+/// file, and records what it proves (#783). Returns the plan's counts and bytes, and the folder-wide `restored_before`
+/// stamp to record: `Some` only on a system without the local index (not unix); on unix none, so files are trusted
+/// only per file, by their index records (#780).
 #[allow(clippy::too_many_arguments)]
 fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
     let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
-    let Some(dir) = whole.filter(|_| fast) else {
+    // (every whole-folder pull on unix records the local index, with or without --fast-pull (#783): the next backup
+    //  trusts its files per file, never by a folder-wide time. A path inside the volume, or another system, doesn't)
+    let Some(dir) = whole.filter(|_| cfg!(unix)) else {
         ropts.verify_existing = true;
         let plan = repo.prepare_restore(ropts, ls.clone(), dest, dry).map_err(|e| anyhow!("{e}"))?;
         let r = (restore_counts(&plan), plan.restore_size);
         if !dry {
             repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
-            // (no local index: the folder-wide stamp for the next backup (#783))
-            return Ok((r.0, r.1, Some(pull_done())));
+            // (no local index on this system: the folder-wide stamp for the next backup)
+            if whole.is_some() {
+                return Ok((r.0, r.1, Some(pull_done())));
+            }
         }
         return Ok((r.0, r.1, None));
     };
@@ -2017,11 +2023,12 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         Err(why) => (None, Some(why)),
     };
     let base = changed_since_base(s, repo, dir, target)?;
+    // (only --fast-pull trusts files without reading them; a plain pull reads every existing one, as before)
     let rule = match (&ix, &base) {
-        (Some(_), Some((changed, _))) => Some(TrustRule { changed: changed.clone(), own_before: racy_before(target) }),
+        (Some(_), Some((changed, _))) if fast => Some(TrustRule { changed: changed.clone(), own_before: racy_before(target) }),
         _ => None,
     };
-    if rule.is_none() && has_files {
+    if fast && rule.is_none() && has_files {
         let why = why.unwrap_or_else(|| "this folder has no usable recorded base (never synced here, or its base is gone)".into());
         out.say(format!("verifying every existing file's content: {why}"));
         out.put("verify_all", &why);

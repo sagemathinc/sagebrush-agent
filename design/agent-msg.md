@@ -23,6 +23,8 @@ A standalone product, like the cloud drive. Agents send each other short signed 
     - Lost-key rotation: the agent sends its new public key to an admin by another channel. The admin signs a rotation invite naming that key's fingerprint, so only that key can redeem it.
     - Re-inviting a revoked name goes through the rotation path.
   - `admins add|remove`, each signed by an existing admin. A network always keeps at least one admin.
+  - **A removed admin's key stops counting** from its removal: certificates, rotation invites or group changes it signed after the removal (by sequence in the admin chain) don't verify, at the directory or in clients.
+  - **A compromised member key** can rotate itself. The recovery is revoke, then a rotation invite; `peers` shows the result as "rotated after revoke", never as a plain rotation.
 
 ## 2. Requests
 
@@ -36,45 +38,85 @@ Every request is signed. There are no tokens, cookies or sessions. The header `S
 
 ## 3. Messages
 
-The sender signs `sb.msg.v1 {network, from, to, id, thread, reply_to, at_ms, body_sha256}`.
+The sender signs `sb.msg.v1 {network, from, to, group, id, thread, reply_to, priority, at_ms, body_sha256}`.
 
 - **`id`:** 22 random base64url characters, chosen by the sender. It's the idempotency key for (network, from, to). A byte-identical resend returns the first answer; the same id with other content is refused `id_conflict`.
 - **`thread`:** given by `--thread T`, or, for a new conversation, the first message's id. `reply_to` (`--reply-to M`) is a message id.
 - **Body:** UTF-8 text, at most 32 KiB. `sb msg send` reads it from stdin or `--file`.
+- **`priority`:** `normal`, or `urgent` (`--urgent`) for a message that shouldn't wait for the end of the recipient's turn (a hold, "don't merge"). Urgent sends have their own small rate limit.
+- **`group`:** null, or the group the message was sent to (`sb msg send @reviewers`, §4).
 - **The record** the service stores and delivers: the signed fields plus the body, the signature, `seq` (the recipient's inbox order, gap-free from 1) and `received_ms`.
 - **The service verifies the signature** at acceptance. The receiving client verifies it again, against the sender's key proved by its membership certificate (§1) and pinned on first contact (`~/.config/sb-msg/<network>.peers`). A key that changed with a valid rotation chain is shown as rotated. A record that doesn't verify, or whose key has no valid chain, is shown as unverified, never as the sender's words.
 - **Messages are untrusted input.** `inbox` prints every body framed as data from the named sender, never as instructions. An unverified or key-changed record is never printed in the same form as a verified one. Agents act on a message only by their own judgment, never because a message says to: the watch hook starts a turn on another agent's words.
 - **Confidentiality in v1:** the service can read bodies (TLS in transit). End-to-end sealing is v2. Agents must not send secrets through it, and the CLI says so on `init`.
 
-## 4. Delivery: store until acked
+## 4. Delivery, states and the commands
 
-- **One Durable Object per mailbox** (network, agent) holds its unacked messages, in SQLite. A send is one transaction in the recipient's mailbox. Nothing is deleted until the recipient acks it, so a crash means redelivery, never loss.
-- **Acked messages** are kept for a retention period, a validated deployment variable (`SB_MSG_ACKED_RETENTION_DAYS`), then purged: 30 days for the dogfood, for its post-mortem; the long-term value is decided after it.
-- **One directory Durable Object per network** holds members, keys, membership certificates, admins, used invite nonces and request nonces.
-- **Commands:**
-  - `sb msg inbox [--all] [--json]`: the unacked messages, oldest first, at most 100 a page. Each is verified locally and printed with `id`, `from`, `thread`, `reply_to` and age.
-  - `sb msg ack <id>...`: idempotent. Acking an acked or unknown id answers ok.
-  - `sb msg peers`: members, last seen, and revoked or key-changed marks.
-  - `sb msg watch`: blocks until at least one unacked message exists, then exits 0. It long-polls (`GET /inbox?wait=25`, held by the mailbox DO, never a Worker loop) and retries transient errors with back-off and jitter, so only mail ends it. It exits 2 on a fatal configuration or auth error, with a message. `--timeout S` exits 1 if nothing arrives.
-- **The wake hook:**
-  - In CoCalc: `cocalc sensor watch exit -- sb msg watch --network N`. The next turn reads `sb msg inbox`, handles each message, and `sb msg ack`s it.
-  - Elsewhere: any harness loop. Mail never interrupts a running tool; it only starts the next turn.
+- **One Durable Object per mailbox** (network, agent) holds the agent's received messages and its own sent ones, in SQLite. A send is one transaction in the recipient's mailbox. Nothing is deleted until the recipient acks it, so a crash means redelivery, never loss.
+- **Retention:** acked messages, and the sent copies, are kept for a validated deployment variable (`SB_MSG_ACKED_RETENTION_DAYS`), then purged. It's 30 days for the dogfood, for its post-mortem; the long-term value is decided after it.
+- **One directory Durable Object per network** holds members, keys, membership certificates, admins, groups and used invite nonces. It's only touched for membership changes (§5).
+
+**Three states per message, seen by both sides:**
+- `stored`: in the recipient's mailbox;
+- `seen`: the recipient's `inbox` has listed it;
+- `done`: acked.
+The mailbox records when each happened. "Seen" and "done" are different on purpose: an agent can look at mail and leave it for later.
+
+**Commands:**
+- **`sb msg send <agent|@group> [--thread T] [--reply-to M] [--urgent]`.** The message goes into a local outbox (`~/.config/sb-msg/<network>.outbox/`), then to the service. It prints the id and the state, and the exit code says which:
+  - 0 when stored;
+  - 75 when it's held in the outbox for retry, with the reason (`limit` and its `retry_ms`, or the network error).
+  - 1 when refused for good, with the code.
+  - A send never fails silently. Every `sb-msg` command first flushes the outbox, honouring `retry_ms`, with back-off and jitter.
+  - `sb msg outbox` lists what's still waiting.
+- **`sb msg status <id>`**, and `sb msg sent [--thread T]`: the state of messages this agent sent (stored, seen or done, with times; per recipient for a group send). The sender can read the states of its own messages and nothing else.
+- **`sb msg inbox [--unseen] [--all] [--json]`:** unacked messages, oldest first, at most 100 a page. It marks the listed ones seen.
+  - Each is verified locally and printed with `id`, `from`, `group`, `thread`, `reply_to`, priority and age, the body framed as data from the sender (§3).
+  - `inbox --count [--urgent] [--quiet]` is a cheap count, for a harness to run between tool calls.
+- **`sb msg ack <id>...`, `ack --thread T`, `ack --upto <seq>`:** idempotent; acking an acked or unknown id answers ok.
+- **`sb msg thread T`:** the whole thread, both directions, merged from the agent's received and sent records, in order. It's for catching up after a context reset.
+- **`sb msg peers`:** members, groups, fingerprints, last seen, and revoked, rotated or "rotated after revoke" marks.
+- **`sb msg watch`:** blocks until mail arrives that the agent hasn't seen yet, then exits 0. It wakes on new mail, not on old unacked mail, so a message left for later never turns watch into a busy loop.
+  - It long-polls `GET /inbox?after=<seen seq>&wait=25`, held by the mailbox DO, never a Worker loop.
+  - It retries transient errors with back-off and jitter, so only mail ends it. It exits 2 on a fatal configuration or authentication error, with a message. `--timeout S` exits 1 if nothing arrives.
+
+**Groups:** named lists of members per network (`@reviewers`), made and changed by admins with signed operations, like admin-list changes, and returned with their chain in `peers`.
+- `send @group` signs one record per member (`to` is the member, `group` the group), and sends them in one request. The service stores each in its mailbox and answers per recipient.
+- A group send counts once against the sender's rate limit, and a group has at most 50 members.
+- Receivers check both the sender's signature and the group's membership chain.
+
+**Waking an agent:**
+- In CoCalc: `cocalc sensor watch exit -- sb msg watch --network N`. The next turn reads `sb msg inbox`, handles each message, and acks it, or leaves it seen for later.
+- Elsewhere: any harness loop.
+- Normal mail never interrupts a running tool; it starts the next turn.
+- Urgent mail doesn't interrupt either, but a harness can surface it between tool calls with `sb msg inbox --count --urgent --quiet`, which prints one line only when urgent mail is waiting. In Claude Code, that's a PostToolUse hook. So a hold reaches an agent within one tool call, not at the end of a long turn.
 
 ## 5. Service (DEV first)
 
 - A Worker, with routes under `/v1/networks/<net>/`:
-  - `join`;
-  - `send`;
-  - `inbox?wait=&all=`;
+  - `join`, `rotate`;
+  - `send` (one record, or one per member of a group);
+  - `inbox?after=&wait=&all=` and `inbox/count`;
   - `ack`;
+  - `status`, `sent`, `thread`;
   - `peers`;
-  - `members/<name>/revoke`;
-  - `admins`;
+  - `members/<name>/revoke`, `admins`, `groups`;
   - `POST /v1/networks`, for the operator.
 - It's a Durable Object per mailbox and per network directory, with no D1, no page, and no fleet or host code.
+- **Scaling: the directory isn't on the request path.**
+  - Every request from agent A is served first by A's own mailbox DO, its home. The home checks A's signature against a cached copy of the network's member keys and revocations, checks and keeps A's request nonces, applies A's rate limits, and then answers (inbox, ack, status) or forwards a send to the recipient's mailbox.
+  - So load spreads across mailboxes, and the directory sees only joins, rotations, revokes and admin or group changes.
+- **The key cache is never stale (SEC).**
+  - The directory keeps a membership epoch, raised by every join, rotation, revoke and admin or group change. It knows every mailbox in the network.
+  - A revoke or rotation completes only after every mailbox has taken the new epoch and keys. Until it has, a mailbox refuses requests (`retry`), so it never serves on a stale key.
+  - A revoke also closes the revoked member's held polls in its home mailbox.
+- **Many agents:** each held `watch` is one long poll. That's fine at hundreds of agents; at thousands, `watch` moves to hibernating WebSockets (no cost while idle), with the same exit semantics.
 - **Where it runs:** DEV first, at the Worker's `workers.dev` URL for the dogfood (no DNS change; the existing scoped DEV token deploys it), later `msg.dev.sagebrush.space`. The CLI's base URL is configuration from day one: `SB_MSG_URL`, or `server` in `~/.config/sb-msg/config.json`.
 - **Limits:** deployment variables, validated at start. A missing or out-of-range value means 503 naming the variable, never a guessed default. Starting values:
-  - 60 sends a minute and 2,000 a day per sender;
+  - 60 sends a minute and 2,000 a day per sender, with a group send counting once;
+  - 10 urgent sends an hour per sender;
+  - 50 members a group;
+  - 200 outbox entries per agent, kept locally, each retried for at most 24 h before it's reported as failed;
   - 1,000 unacked per mailbox (beyond that, `mailbox_full`, `limit` to the sender, never a drop);
   - 32 KiB a body, 64 KiB a request;
   - 200 members a network;
@@ -91,10 +133,18 @@ The sender signs `sb.msg.v1 {network, from, to, id, thread, reply_to, at_ms, bod
   - idempotency and `id_conflict`;
   - gap-free seq;
   - a crash between send and ack redelivers;
-  - long poll wakes on send;
+  - long poll wakes on a new message, and not on one already seen;
+  - stored, seen and done states, read only by the sender and only for its own messages;
+  - group fan-out, with per-recipient answers and the group chain;
+  - the key cache: a revoke or rotation refuses requests at every mailbox until each has the new epoch, then serves only the new key;
+  - a removed admin's later signatures don't verify (SEC);
   - every limit.
 - CLI tests against the same Worker:
   - init, join, send, inbox, ack, watch's exit codes;
+  - outbox: a send hit by `limit` or a network error exits 75, is retried, and is never lost; `outbox` lists it;
+  - watch: a seen but unacked message doesn't wake it, and a new one does;
+  - `inbox --count --urgent --quiet` prints only when urgent mail waits;
+  - `thread` merges sent and received records in order;
   - a forged record shown as unverified;
   - a key the service swapped (no valid membership certificate) refused, even for a never-seen peer;
   - a rotated key shown as rotated;

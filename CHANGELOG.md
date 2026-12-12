@@ -1,5 +1,19 @@
 # sagebrush-agent changes
 
+## 0.8.19
+
+**A security fix: a folder's own Claude Code settings can no longer send your key elsewhere, or run commands with it.**
+
+In 0.8.18 and earlier, with "shell and files on this computer" on (the default on a person's own computer) and Claude running through the Agent SDK (an API key or a cloud provider; in 0.8.16 and earlier, a Claude subscription too), the launch folder's `.claude/settings.json`, `.claude/settings.local.json` and `.mcp.json` could choose where the key and the conversation were sent and run commands with the key in their environment, without a card. Fixed in 0.8.19.
+
+What changed, in that mode:
+- **Where Claude connects, and with what:** the folder's settings can't set the model endpoint, the provider, the key, a proxy, the trusted certificates or where telemetry goes. Those come only from this computer's own environment and `~/.claude` settings, and stay that way for the whole reply. Of the folder's `env` entries, only a few harmless ones (the model, timeouts, output limits, telemetry off) take effect.
+- **Commands:** a folder setting that runs a command or chooses a program (`apiKeyHelper`, `awsAuthRefresh`, `gcpAuthRefresh`, `statusLine` and the like) stops the reply and says which one, unless it's the same as your own.
+- **Hooks:** no Claude Code hooks run in this mode, your own included; if you have some, the agent's log says so once.
+- **MCP servers:** only your own (from Claude Code's `~/.claude.json`) start; a server in the folder's `.mcp.json` doesn't.
+- **During a reply:** Claude's file tools can't edit the folder's `.claude` settings files (not yet on Windows, where the other protections still apply).
+- These settings for a reply are kept in a private file in your own home folder (or your private runtime folder), removed when the reply ends; one left behind by an agent that was killed is removed by a later start of the agent, once it is a minute old.
+
 ## 0.8.18
 
 **Claude can see images, and what's missing is said before anything starts.**

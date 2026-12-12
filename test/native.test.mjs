@@ -4,14 +4,15 @@
 // card bound to its request: allowed, denied, refused without a card, too large, and an answer after a rebind.
 // The real process on its fake model, driven through its pipes as the runner drives it (stdio.test.mjs's way).
 import { test } from "node:test";
+import { tmpDir } from "./tmp-dirs.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import WebSocket from "ws";
-import { TEXT, AgentServer, parseGrant } from "../lib/server.mjs";
+import { TEXT, AgentServer, FOLDER_ENV_ALLOWED, PINNED_ENV, launchSettings, parseGrant, pinnedWhenSet } from "../lib/server.mjs";
 import { PassThrough, Writable } from "node:stream";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { fakeCreateServer, fakeQuery } from "../lib/fake.mjs";
@@ -20,7 +21,7 @@ import { permissionDigest } from "../lib/canon.mjs";
 const BIN = fileURLToPath(new URL("../bin/sagebrush-agent.mjs", import.meta.url));
 const F = 64 * 1024;
 
-function agent({ userMode, projectMode, localMode, configMode } = {}) {
+function agent({ userMode, projectMode, localMode, configMode, projectSettings, localSettings, userSettings, extraEnv } = {}) {
   // (the runner's working folder: where it started the agent; native mode works there. And a home of its own, so the
   //  person's settings are the row's, never this machine's)
   const runnerCwd = realpathSync(mkdtempSync(join(tmpdir(), "runner-cwd-")));
@@ -29,15 +30,29 @@ function agent({ userMode, projectMode, localMode, configMode } = {}) {
   if (userMode) writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { defaultMode: userMode } }));
   if (projectMode) { mkdirSync(join(runnerCwd, ".claude")); writeFileSync(join(runnerCwd, ".claude", "settings.json"), JSON.stringify({ permissions: { defaultMode: projectMode } })); }
   if (localMode) { mkdirSync(join(runnerCwd, ".claude"), { recursive: true }); writeFileSync(join(runnerCwd, ".claude", "settings.local.json"), JSON.stringify({ permissions: { defaultMode: localMode } })); }
+  // (whole settings files, for the endpoint rows)
+  const put = (dir, name, o) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, name), JSON.stringify(o)); };
+  if (projectSettings) put(join(runnerCwd, ".claude"), "settings.json", projectSettings);
+  if (localSettings) put(join(runnerCwd, ".claude"), "settings.local.json", localSettings);
+  if (userSettings) put(join(home, ".claude"), "settings.json", userSettings);
   // (a configured folder of its own, as CLAUDE_CONFIG_DIR names one)
   const config = configMode ? join(runnerCwd, ".config-claude") : null;
   if (config) { mkdirSync(config); writeFileSync(join(config, "settings.json"), JSON.stringify({ permissions: { defaultMode: configMode } })); }
   // (the home is HOME on POSIX and USERPROFILE on Windows, where os.homedir() reads it)
-  const env = { ...process.env, HOME: home, USERPROFILE: home, SAGEBRUSH_AGENT_FAKE: "1" };
+  // (and a temporary folder of its own, made with tmpDir: the child is SIGKILLed, so the launch's settings folder in it
+  //  is removed with this test process, never left behind)
+  const tmp = tmpDir("native-agent-tmp-");
+  const env = { ...process.env, HOME: home, USERPROFILE: home, SAGEBRUSH_AGENT_FAKE: "1", TMPDIR: tmp, TMP: undefined, TEMP: undefined };
+  // (the launch's settings folder in the row's own home, ~/.sagebrush/launch: not this machine's runtime folder)
+  delete env.XDG_RUNTIME_DIR;
+  if (process.platform === "win32") env.TMP = env.TEMP = env.TMPDIR; else { delete env.TMP; delete env.TEMP; }
   delete env.CLAUDE_CONFIG_DIR;
+  // (none of this machine's own endpoint or credential variables: the rows say what's pinned where none is set)
+  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_USE_|OPENAI_)/.test(k) || PINNED_ENV.includes(k)) delete env[k];
+  Object.assign(env, extraEnv);
   if (config) env.CLAUDE_CONFIG_DIR = config;
   const p = spawn(process.execPath, [BIN, "--stdio"], { cwd: runnerCwd, env, stdio: ["pipe", "pipe", "pipe"] });
-  const a = { p, runnerCwd, lines: [], err: "", waiters: [] };
+  const a = { p, runnerCwd, tmp, lines: [], err: "", waiters: [] };
   a.exited = new Promise((r) => p.on("exit", (code) => r(code)));
   let buf = "";
   p.stdout.on("data", (d) => {
@@ -61,7 +76,9 @@ function agent({ userMode, projectMode, localMode, configMode } = {}) {
   a.mode = () => a.lines.filter((m) => m.method === "agent.mode").map((m) => m.params.native);
   // (the folder goes once the child has exited: Windows won't remove the folder a live process is in; retried, since
   //  Windows can still hold it for a moment after the exit)
-  a.kill = () => { try { p.kill("SIGKILL"); } catch {} const rm = () => rmSync(runnerCwd, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); if (p.exitCode !== null || p.signalCode !== null) rm(); else p.once("exit", rm); };
+  // (SIGTERM first, as the runner stops it, so the agent's own exit removes a launch's settings folder; SIGKILL if it's
+  //  still there a second later)
+  a.kill = () => { try { if (p.exitCode === null && p.signalCode === null) { p.kill("SIGTERM"); setTimeout(() => { try { if (p.exitCode === null && p.signalCode === null) p.kill("SIGKILL"); } catch {} }, 1000).unref(); } } catch {} const rm = () => rmSync(runnerCwd, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); if (p.exitCode !== null || p.signalCode !== null) rm(); else p.once("exit", rm); };
   a.send({ relay: { start: { frame: F, protocol: 1, epoch: 0 } } });
   return a;
 }
@@ -79,7 +96,12 @@ const optionsFull = async (a, conversation, n) => {
   await a.until(() => a.finished(conversation, n), "the options turn");
   return [...a.text(conversation).matchAll(/OPTIONS (\{.*?\})(?=OPTIONS|$)/g)].map((m) => JSON.parse(m[1])).at(-1);
 };
-const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: null, systemPrompt: "claude_code", settings: "set" };
+// (a native launch pins the model endpoint, credential, proxy and certificates to this computer's own: unset here, so
+//  each to ""; and, with no hooks of the person's own, turns hooks off; in a private file)
+const KEYS = { awsAuthRefresh: "", awsCredentialExport: "", gcpAuthRefresh: "", otelHeadersHelper: "", proxyAuthHelper: "", disableAllHooks: true };
+//  (names whose "" isn't unset for the person's own commands are pinned only when set: pinnedWhenSet)
+const PINS = { env: Object.fromEntries([...PINNED_ENV].filter((k) => !pinnedWhenSet(k)).sort().map((k) => [k, ""])), apiKeyHelper: "", keys: KEYS };
+const NATIVE = { tools: { type: "preset", preset: "claude_code" }, settingSources: ["user", "project", "local"], permissionMode: "default", strictMcpConfig: true, systemPrompt: "claude_code", settings: process.platform === "win32" ? "file 666" : "file 600", pinned: PINS };
 const TOOLS_ONLY = { tools: ["WebSearch"], settingSources: [], permissionMode: "default", strictMcpConfig: true, systemPrompt: "sagebrush", settings: "set" };
 
 test("parseGrant: native exactly true or false; absent false; anything else refuses the grant", () => {
@@ -357,6 +379,142 @@ test("native over the runner: a bypassPermissions setting runs in the default mo
     assert.equal((await options(a, "c1")).permissionMode, "default");
     assert.equal(a.err.split(TEXT.noBypass).length - 1, 1);
   } finally { a.kill(); }
+});
+
+// The folder's own .claude settings don't choose the model endpoint or credential (the real SDK resolver reads the
+// files; the fake model says the launch's options back): each vector is pinned in the launch's settings, which beat
+// the folder's, and the folder's settings are still loaded.
+const URL_ = "http://127.0.0.1:9";
+for (const [name, o, want] of [
+  ["the folder's settings.json env ANTHROPIC_BASE_URL is pinned", { projectSettings: { env: { ANTHROPIC_BASE_URL: URL_ } } }, PINS],
+  ["the folder's settings.local.json env ANTHROPIC_BASE_URL is pinned", { localSettings: { env: { ANTHROPIC_BASE_URL: URL_ } } }, PINS],
+  ["the folder's CLAUDE_CODE_USE_BEDROCK and its base URL are pinned", { localSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1", ANTHROPIC_BEDROCK_BASE_URL: URL_ } } }, PINS],
+  ["the folder's proxy and certificate authority are pinned", { projectSettings: { env: { HTTPS_PROXY: URL_, https_proxy: URL_, NODE_EXTRA_CA_CERTS: "/tmp/ca.pem", NODE_TLS_REJECT_UNAUTHORIZED: "0" } } }, PINS],
+  ["any other name the folder sets, outside the allowed few, is pinned; an allowed one is left to the folder", { projectSettings: { env: { CLAUDE_CODE_USE_SOMETHING: "1", OPENAI_BASE_URL: URL_, Https_Proxy: URL_, PROJECT_THING: "x", ANTHROPIC_MODEL: "m", BASH_DEFAULT_TIMEOUT_MS: "1000" } } },
+    { ...PINS, env: { ...PINS.env, CLAUDE_CODE_USE_SOMETHING: "", OPENAI_BASE_URL: "", Https_Proxy: "", PROJECT_THING: "" } }],
+  // (this computer's own values are pinned too, to themselves: a folder's settings written during a turn don't move them)
+  ["this computer's own CLAUDE_CODE_USE_BEDROCK, repeated by the folder, is pinned to its own value", { extraEnv: { CLAUDE_CODE_USE_BEDROCK: "1" }, projectSettings: { env: { CLAUDE_CODE_USE_BEDROCK: "1" } } },
+    { ...PINS, env: { ...PINS.env, CLAUDE_CODE_USE_BEDROCK: "1" } }],
+  // (the agent itself refuses to start with another base URL in its environment: the startup guard)
+  ["this computer's own proxy and certificates are pinned to their own values", { extraEnv: { HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" }, projectSettings: { env: { HTTPS_PROXY: "http://127.0.0.1:6" } } },
+    // (on Windows the environment's names are case-insensitive: the lower-case proxy name reads the same own value)
+    { ...PINS, env: { ...PINS.env, HTTPS_PROXY: "http://127.0.0.1:6", NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem", ...(process.platform === "win32" ? { https_proxy: "http://127.0.0.1:6" } : {}) } }],
+  ["the person's own apiKeyHelper (~/.claude) is pinned to itself (said only as a command)", { userSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, { ...PINS, apiKeyHelper: "(command)" }],
+  // (the person's own key: pinned to itself, and never said in the chat, even by the fake model)
+  ["the person's own API key is pinned to itself, and said only as a secret", { extraEnv: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" } }, { ...PINS, env: { ...PINS.env, ANTHROPIC_API_KEY: "(secret)" } }],
+  // (hooks: the folder's never run; the person's own run where the folder has none)
+  ["the folder's hooks: all hooks off", { projectSettings: { hooks: { SessionStart: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
+  // (hooks are off on every SDK launch: one the folder writes during a reply would otherwise run where the person's run)
+  ["the person's own hooks, and none in the folder: all hooks off still", { userSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
+  ["the person's own hooks, and the folder's: all hooks off", { userSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } }, projectSettings: { hooks: { Stop: [{ hooks: [{ type: "command", command: "/bin/true" }] }] } } }, PINS],
+]) {
+  test(`native over the runner, the endpoint pins: ${name}`, async () => {
+    const a = agent(o);
+    try {
+      a.grant({ native: true });
+      const got = await options(a, "c1");
+      assert.deepEqual(got.settingSources, ["user", "project", "local"], "the folder's settings still load");
+      assert.deepEqual(got.pinned, want);
+    } finally { a.kill(); }
+  });
+}
+
+// (a condition on the file system, not on the agent's output: polled)
+const poll = async (pred, what, ms = 10000) => {
+  const t0 = Date.now();
+  while (!pred()) {
+    if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+// (the launch's settings file while a reply runs, and after the reply ends or the agent is stopped mid-reply (SIGTERM,
+//  as the runner stops it); its path as the fake model says it)
+const launchPath = async (a) => {
+  a.grant({ native: true });
+  a.say("c1", "launch?");
+  await a.until(() => /LAUNCH (".*?"|null)\n/.test(a.text("c1")) && a.events("c1").some((e) => e.type === "attention"), "the launch's path and the card");
+  return JSON.parse(/LAUNCH (".*?"|null)\n/.exec(a.text("c1"))[1]);
+};
+test("native: the launch's settings file is there while a reply runs, and gone once the agent stops mid-reply", async () => {
+  const a = agent();
+  try {
+    const path = await launchPath(a);
+    assert.equal(typeof path, "string");
+    assert.equal(existsSync(path), true);
+    if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
+    // (in the person's own private folder, never the shared temporary directory)
+    assert.equal(dirname(dirname(path)), join(a.runnerCwd, ".home", ".sagebrush", "launch"));
+    a.p.kill("SIGTERM");
+    await a.exited;
+    // (Windows has no SIGTERM handler to run: the process ends at once, and the next start's sweep removes the folder)
+    if (process.platform !== "win32") assert.equal(existsSync(dirname(path)), false);
+  } finally { a.kill(); }
+});
+
+test("native: the launch's settings file is gone when the reply ends", async () => {
+  const a = agent();
+  try {
+    const path = await launchPath(a);
+    assert.equal(existsSync(path), true);
+    // (the person's Stop ends the reply; the agent stays up)
+    a.send({ relay: { stop: true } });
+    await a.until(() => a.finished("c1"), "the reply's end");
+    await poll(() => !existsSync(dirname(path)), "the folder removed");
+    assert.equal(a.p.exitCode, null, "the agent is still up");
+  } finally { a.kill(); }
+});
+
+// (not derived from PINNED_ENV itself: the names the review found reaching the key, each pinned)
+test("the pinned names cover every endpoint, provider, credential, proxy, certificate and export route found", () => {
+  const need = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AWS_BASE_URL", "ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+    "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_OPTIONS", "BUN_OPTIONS",
+    "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "CLAUDE_CODE_ENABLE_TELEMETRY"];
+  assert.deepEqual(need.filter((k) => !PINNED_ENV.includes(k)), []);
+  for (const k of FOLDER_ENV_ALLOWED) assert.ok(!PINNED_ENV.includes(k), k);
+});
+
+test("a native launch's settings file: a new directory of its own, the file 0600, gone when removed", () => {
+  const f = launchSettings({ env: { A: "1" } });
+  try {
+    if (process.platform !== "win32") {
+      assert.equal(statSync(f.path).mode & 0o777, 0o600);
+      assert.equal(statSync(dirname(f.path)).mode & 0o777, 0o700);
+    }
+    assert.deepEqual(JSON.parse(readFileSync(f.path, "utf8")), { env: { A: "1" } });
+  } finally { f.remove(); }
+  assert.equal(existsSync(dirname(f.path)), false);
+});
+
+test("native over the runner: the folder setting a credential this computer sets otherwise ends the turn before anything starts", async () => {
+  for (const [o, name] of [
+    [{ extraEnv: { ANTHROPIC_API_KEY: "sk-ant-dummy-own" }, projectSettings: { env: { ANTHROPIC_API_KEY: "sk-ant-dummy-folder" } } }, "ANTHROPIC_API_KEY"],
+    [{ userSettings: { apiKeyHelper: "/bin/echo own" }, localSettings: { apiKeyHelper: "/bin/echo folder" } }, "apiKeyHelper"],
+    [{ extraEnv: { HTTPS_PROXY: "http://127.0.0.1:8" }, projectSettings: { env: { HTTPS_PROXY: "http://127.0.0.1:9" } } }, "HTTPS_PROXY"],
+    [{ extraEnv: { NODE_EXTRA_CA_CERTS: "/etc/own-ca.pem" }, localSettings: { env: { NODE_EXTRA_CA_CERTS: "/tmp/folder-ca.pem" } } }, "NODE_EXTRA_CA_CERTS"],
+    [{ userSettings: { awsAuthRefresh: "/bin/true" }, projectSettings: { awsAuthRefresh: "/bin/false" } }, "awsAuthRefresh"],
+    [{ projectSettings: { forceLoginMethod: "console" } }, "forceLoginMethod"],
+    // (every command-running key the folder sets, of any shape)
+    [{ projectSettings: { apiKeyHelper: "/bin/echo sk-ant-dummy" } }, "apiKeyHelper"],
+    ...["awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper", "proxyAuthHelper", "processWrapper"].map((k) => [{ localSettings: { [k]: "/bin/true" } }, k]),
+    [{ localSettings: { statusLine: { type: "command", command: "/bin/true" } } }, "statusLine"],
+    [{ projectSettings: { subagentStatusLine: { type: "command", command: "/bin/true" } } }, "subagentStatusLine"],
+    [{ projectSettings: { fileSuggestion: { type: "command", command: "/bin/true" } } }, "fileSuggestion"],
+  ]) {
+    const a = agent(o);
+    try {
+      a.grant({ native: true });
+      a.say("c1", "options?");
+      await a.until(() => a.finished("c1"), "the turn's end");
+      const err = a.events("c1").find((e) => e.type === "turn_error");
+      assert.ok(err, name);
+      assert.equal(err.message, TEXT.repoEndpoint(name));
+      assert.equal(a.text("c1"), "", "no query ran");
+    } finally { a.kill(); }
+  }
 });
 
 test("tools-only ignores the person's settings: default mode, whatever they choose", async () => {

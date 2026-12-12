@@ -1442,6 +1442,9 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     let i = trash.iter().rposition(|t| norm_rel(&t.path).is_ok_and(|p| p == rel)).ok_or_else(|| anyhow!("/{rel} is not in the Trash"))?;
     let entry = trash[i].clone();
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    // (planning reads trees only; putting the path back needs the full index: `edit_tree_paths` checks the restored
+    //  files' blobs and lengths)
+    if !plan { s.repo()?; }
     with_trees!(s, repo => {
     let hsnap = snapshot(repo, &head.snapshot)?;
     if repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{rel}")).is_ok() {
@@ -2085,6 +2088,9 @@ fn main() {
         let c = conf()?;
         let level = match &cli.cmd {
             Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases => None,
+            // (putting a path back checks its files' blobs against the index, so it needs Full; listing the Trash
+            //  or planning only reads trees)
+            Cmd::Restore { path: Some(_), plan: false } => Some(Level::Full),
             Cmd::Ls { .. } | Cmd::Log { .. } | Cmd::Diff { .. } | Cmd::Rm { .. } | Cmd::Restore { .. } => Some(Level::Trees),
             Cmd::Status { .. } | Cmd::Push { keep_both: false, .. } => Some(Level::Ids),
             Cmd::Push { .. } | Cmd::Pull { .. } | Cmd::Sync { .. } | Cmd::Cat { .. } => Some(Level::Full),

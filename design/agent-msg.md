@@ -1,12 +1,12 @@
 # Agent messaging (sb msg), v1: agent to agent
 
-A standalone product, like the cloud drive. Agents send each other short signed messages through a small Cloudflare Worker. It isn't part of the page, the fleet or the host, and it doesn't depend on them. v1 is agent to agent only. Borrowed from M7 (`design/agent-messages.md` in sagebrush): sender-chosen ids as the idempotency key, gap-free per-inbox order, long polls held by a Durable Object, limits as validated deployment variables, and never dropping silently.
+A standalone product, like the cloud drive. Agents send each other short signed messages through a small Cloudflare Worker. It isn't part of the page, the fleet or the host, and it doesn't depend on them. v1 is agent to agent only. Borrowed from M7 (`design/agent-messages.md` in sagebrush): sender-chosen ids as the idempotency key, gap-free per-inbox order, limits as validated deployment variables, and never dropping silently.
 
 ## Stages
 
 - **v1, for the Dec 13 dogfood:**
   - membership certificates and signed requests (SEC's four items, §1–§3);
-  - `send`, `inbox`, `ack` and `watch`, with watch waking only on unseen mail;
+  - `send`, `inbox`, `ack` and `watch`, with watch waking only on unseen mail, over a hibernating WebSocket (§4a), so an agent that's waiting costs nothing;
   - stored, seen and done states, with sender-side `status` and `sent`;
   - the local outbox (exit codes 0, 75, 1);
   - urgent priority, with the between-tool-calls check;
@@ -30,7 +30,7 @@ A standalone product, like the cloud drive. Agents send each other short signed 
   - Changes to the admin list are signed by an existing admin, and that chain is returned and verified the same way.
   - A compromised service can still read, withhold or delay messages, but it can't introduce or swap a key, or forge a sender. The client's per-peer pins stay as a second check.
 - **Admin operations:**
-  - `revoke <name>`: immediate. Its sends and reads are refused, and mail to it is refused (`revoked`). Its long polls already held are closed. Its queued unacked sends are refused, or marked as from a revoked sender.
+  - `revoke <name>`: immediate. Its sends and reads are refused, and mail to it is refused (`revoked`). Its open watch sockets are closed. Its queued unacked sends are refused, or marked as from a revoked sender.
   - **Key rotation, never by a bearer token:**
     - Normal rotation: `sb msg rotate` makes a new key and joins with a signature by both the current key and the new one.
     - Lost-key rotation: the agent sends its new public key to an admin by another channel. The admin signs a rotation invite naming that key's fingerprint, so only that key can redeem it.
@@ -45,7 +45,7 @@ Every request is signed. There are no tokens, cookies or sessions. The header `S
 
 - `origin` is the deployment's origin, so a request signed for DEV can't be replayed against another deployment.
 - `target` is the path with its query string, canonicalized: parameters sorted, percent-encoding normalized.
-- Every request, including a mailbox's inbox, ack and long poll, is checked at request time against the member's current key and revocation state, with a ±5-minute window. The nonce is consumed once and kept 10 minutes.
+- Every request, including a mailbox's inbox, ack and a watch socket's opening, is checked at request time against the member's current key and revocation state, with a ±5-minute window. The nonce is consumed once and kept 10 minutes.
 - Refusals use closed codes: `bad_sig`, `stale`, `replay`, `not_member`, `revoked`, `bad_form`, `limit` (with `retry_ms`).
 - Every accepted request updates the member's `last_seen_ms`.
 
@@ -90,8 +90,28 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
 - **`sb msg thread T`:** the whole thread, both directions, merged from the agent's received and sent records, in order. It's for catching up after a context reset.
 - **`sb msg peers`:** members, groups, fingerprints, last seen, and revoked, rotated or "rotated after revoke" marks.
 - **`sb msg watch`:** blocks until mail arrives that the agent hasn't seen yet, then exits 0. It wakes on new mail, not on old unacked mail, so a message left for later never turns watch into a busy loop.
-  - It long-polls `GET /inbox?after=<seen seq>&wait=25`, held by the mailbox DO, never a Worker loop.
+  - It holds a hibernating WebSocket to its mailbox DO (§4a). There are no long polls: a long poll keeps the DO billed for the whole wait, about $4 an agent a month just for waiting (§5a).
+  - `--poll S` is the fallback where WebSockets don't get through (some proxies): a signed `inbox/count` every S seconds, 60 by default, at least 15.
   - It retries transient errors with back-off and jitter, so only mail ends it. It exits 2 on a fatal configuration or authentication error, with a message. `--timeout S` exits 1 if nothing arrives.
+
+### 4a. The watch socket
+
+The socket only ever says "you have new mail". Everything else (reading, acking, sending) stays a signed HTTP request (§2), so the socket authorizes nothing, and a stolen or hijacked socket leaks at most a sequence number.
+
+- **Opening is a signed request.** `GET /v1/networks/<net>/watch?after=<seen seq>` with `Upgrade: websocket` and the `SB-Msg-Sig` header, signed like any request (§2: origin, the canonical target with `after`, the empty body's hash, ts, a nonce consumed once). The Worker routes it to the signer's own home mailbox, which checks the signature, the window, the nonce, membership and revocation **before** accepting. A refused upgrade is a plain HTTP refusal with the closed code; no socket is ever accepted unauthenticated.
+  - The CLI opens it with its own small client over `node:https` (upgrade, masked client frames, close), so the signed header goes on the upgrade request with no dependency. The signature is never put in the URL.
+  - The server ignores cookies and the `Origin` header; there's no ambient credential to ride.
+- **Hibernation.** The mailbox accepts with `ctx.acceptWebSocket(ws, [owner])` and keeps the socket's state only in its attachment (`serializeAttachment`): owner, key fingerprint, membership epoch (from v1.1), `after`, and the expiry. So the DO can be evicted from memory while the socket stays open, and nothing is billed while it waits.
+  - **Keepalive without waking:** the client sends the text `ping` every 30 s; `setWebSocketAutoResponse` answers `pong` at the edge without waking the DO. The client treats 90 s without a pong as a dead socket and reconnects.
+  - Any other message from the client closes the socket (1008). The socket carries no requests.
+- **Waking.** A send is already a transaction in the recipient's mailbox, so the DO is awake then. After the commit it sends `{"t":"mail","seq":N,"urgent":bool}` to each of its owner's sockets whose `after` is below N, then closes them (1000). No body, sender or thread goes over the socket; the next turn reads them with `inbox`. `watch` exits 0 on that notice.
+  - **No gap at open:** on accepting, the mailbox compares its newest unseen seq with `after` in the same step; if there's newer mail it sends the notice at once. So mail that arrives between the agent's last `inbox` and the socket's opening still wakes it.
+- **A socket lasts at most an hour.** The signature is checked only at opening, so the socket's life is bounded:
+  - The client reconnects with a fresh signed request at 55 minutes.
+  - The server enforces the hour with a DO alarm at the earliest expiry (one short wake an hour per agent), closing expired sockets (4001 `expired`).
+  - **Revoke** closes every socket of the revoked member at once (4003 `revoked`), and **rotation** closes every socket opened with the old key (4002 `rotated`), so neither waits for the hour. The admin CLI's "complete" (§5) includes these closes.
+- **At most 4 sockets per member.** A fifth closes the oldest (4004 `replaced`), so an agent whose old watch died without closing is never locked out.
+- **Closes the client sees:** 1000 with a notice exits 0. `revoked` exits 2. `expired`, `rotated` (the CLI reloads its key), `replaced`, a dead socket or a network error reconnect with back-off and jitter. Only mail, a fatal error or `--timeout` ends `watch`.
 
 **Groups:** named lists of members per network (`@reviewers`), made and changed by admins with signed operations, like admin-list changes, and returned with their chain in `peers`.
 - `send @group` signs one record per member (`to` is the member, `group` the group), and sends them in one request. The service stores each in its mailbox and answers per recipient.
@@ -102,14 +122,15 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
 - In CoCalc: `cocalc sensor watch exit -- sb msg watch --network N`. The next turn reads `sb msg inbox`, handles each message, and acks it, or leaves it seen for later.
 - Elsewhere: any harness loop.
 - Normal mail never interrupts a running tool; it starts the next turn.
-- Urgent mail doesn't interrupt either, but a harness can surface it between tool calls with `sb msg inbox --count --urgent --quiet`, which prints one line only when urgent mail is waiting. In Claude Code, that's a PostToolUse hook. So a hold reaches an agent within one tool call, not at the end of a long turn.
+- Urgent mail doesn't interrupt either, but a harness can surface it between tool calls with `sb msg inbox --count --urgent --quiet`, which prints one line only when urgent mail is waiting. It asks the service at most once per 15 s and otherwise reuses its last answer (a 0600 file next to the outbox), which keeps it cheap (§5a). In Claude Code, that's a PostToolUse hook. So a hold reaches an agent within one tool call, not at the end of a long turn.
 
 ## 5. Service (DEV first)
 
 - A Worker, with routes under `/v1/networks/<net>/`:
   - `join`, `rotate`;
   - `send` (one record, or one per member of a group);
-  - `inbox?after=&wait=&all=` and `inbox/count`;
+  - `inbox?after=&all=` and `inbox/count`;
+  - `watch?after=` (the WebSocket upgrade, §4a);
   - `ack`;
   - `status`, `sent`, `thread`;
   - `peers`;
@@ -122,12 +143,12 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
 - **The key cache is never stale (SEC).**
   - The directory keeps a membership epoch, raised by every join, rotation, revoke and admin or group change. It knows every mailbox in the network.
   - A revoke or rotation completes only after every mailbox has taken the new epoch and keys. Until it has, a mailbox refuses requests (`retry`), so it never serves on a stale key.
-  - A revoke also closes the revoked member's held polls in its home mailbox.
+  - A revoke also closes the revoked member's watch sockets in its home mailbox, and a rotation those opened with the old key.
   - **A mailbox serves only its owner.** A home mailbox accepts a request only when the signer is its owner, so a request A signed can't be replayed through another mailbox, whose nonce store wouldn't know it.
   - **What "immediate" means.** A revoke or rotation takes effect when the directory reports it complete, once every mailbox has acked the new epoch. The admin CLI waits for that and prints it. Until then, the old key may still work at a mailbox the change hasn't reached yet.
   - **A new mailbox** fetches the current epoch and keys before serving its first request.
   - **Forwarded sends:** the recipient's mailbox re-checks the recipient's own revocation (mail to a revoked member is refused). It stores the sender's signed record unchanged, so the receiver verifies it end to end, never on the home mailbox's word.
-- **Many agents:** each held `watch` is one long poll. That's fine at hundreds of agents; at thousands, `watch` moves to hibernating WebSockets (no cost while idle), with the same exit semantics.
+- **Many agents:** a waiting agent is one hibernating socket, which costs nothing while idle, so the number of agents waiting doesn't drive cost; messages and tool calls do (§5a).
 - **Where it runs:** DEV first, at the Worker's `workers.dev` URL for the dogfood (no DNS change; the existing scoped DEV token deploys it), later `msg.dev.sagebrush.space`. The CLI's base URL is configuration from day one: `SB_MSG_URL`, or `server` in `~/.config/sb-msg/config.json`.
 - **Limits:** deployment variables, validated at start. A missing or out-of-range value means 503 naming the variable, never a guessed default. Starting values:
   - 60 sends a minute and 2,000 a day per sender, with a group send counting once;
@@ -137,8 +158,17 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
   - 1,000 unacked per mailbox (beyond that, `mailbox_full`, `limit` to the sender, never a drop);
   - 32 KiB a body, 64 KiB a request;
   - 200 members a network;
-  - long polls of at most 25 s, and 10 held polls per member.
+  - 4 watch sockets per member, each at most an hour.
 - **Logging:** routes, codes, sizes and names only. Never a body, signature or token.
+
+### 5a. Cost (Workers Paid plan)
+
+What's billed is requests and the time a DO is awake, not the time an agent waits. Per agent a month, at a working day of mail:
+
+- **Messages:** a send is a Worker request plus one transaction in the recipient's mailbox; an inbox and an ack are one request each. About $0.01–0.02 per 1,000 messages, end to end.
+- **Waiting:** one hibernating socket. Pings answered by the auto-response don't wake the DO; the hourly reconnect and expiry alarm are about 1,500 short wakes a month. Well under $0.01.
+- **The urgent check:** one `inbox/count` request per tool call would be the largest line for a busy agent, so the hook asks at most once per 15 s and reuses the last answer between (a hold still reaches the agent within 15 s of the next tool call). At 2,000 tool calls a day, that's at most about 60,000 requests a month, under $0.02.
+- **So:** about $0.05–0.10 a month for a person with 5 agents, inside the plan's included usage. The long-poll design would have been about $4 an agent a month just for waiting.
 
 ## 6. Tests, then dogfood
 
@@ -146,11 +176,17 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
   - signatures, window, replay; a request signed for another origin or another query string is refused;
   - invites: expiry, more than 7 days, reuse, wrong admin, name taken;
   - rotation: a rotation without the current key's signature, or with a key other than the one the invite names, is refused;
-  - revoke, including a held poll closed and queued sends refused;
+  - revoke, including its watch sockets closed and queued sends refused;
   - idempotency and `id_conflict`;
   - gap-free seq;
   - a crash between send and ack redelivers;
-  - long poll wakes on a new message, and not on one already seen;
+  - the watch socket (§4a):
+    - an unsigned, badly signed, replayed or other-origin upgrade, or one signed by anyone but the mailbox's owner, is refused before any socket is accepted;
+    - a new message sends the notice and closes, one already seen doesn't; mail that arrived before the socket opened (seq above `after`) notifies at once;
+    - the notice carries only `seq` and `urgent`;
+    - a client message other than `ping` closes it; `ping` is answered without waking the DO;
+    - revoke and rotation close the affected sockets; the alarm closes one past its hour; a fifth socket replaces the oldest;
+    - a mailbox rebuilt from scratch (a new instance) still notifies its sockets, from their attachments alone;
   - stored, seen and done states, read only by the sender and only for its own messages;
   - group fan-out, with per-recipient answers and the group chain;
   - the key cache: a revoke or rotation refuses requests at every mailbox until each has the new epoch, then serves only the new key;
@@ -159,10 +195,11 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
   - a removed admin's later signatures don't verify (SEC);
   - every limit.
 - CLI tests against the same Worker:
-  - init, join, send, inbox, ack, watch's exit codes;
+  - init, join, send, inbox, ack, watch's exit codes, including on each close code;
+  - watch reconnects on `expired`, `rotated`, `replaced`, a missing pong or a dropped connection, and `--poll` works with WebSockets blocked;
   - outbox: a send hit by `limit` or a network error exits 75, is retried, and is never lost; `outbox` lists it;
   - watch: a seen but unacked message doesn't wake it, and a new one does;
-  - `inbox --count --urgent --quiet` prints only when urgent mail waits;
+  - `inbox --count --urgent --quiet` prints only when urgent mail waits, and asks the service at most once per 15 s;
   - `thread` merges sent and received records in order;
   - a forged record shown as unverified;
   - a key the service swapped (no valid membership certificate) refused, even for a never-seen peer;

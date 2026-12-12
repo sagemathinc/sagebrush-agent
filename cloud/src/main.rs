@@ -1158,10 +1158,10 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
                     return Ok(false);
                 }
                 let rec = index::Rec::of(&md, &n);
-                let by_record = ix.as_ref().is_some_and(|ix| matches!(ix.get(&p), Ok(Some(r)) if r.vouches(&rec)));
-                let by_own = own(&n, &md, own_before) && md.len() == n.meta.size
+                let record = ix.as_ref().and_then(|ix| ix.get(&p).ok().flatten());
+                let own_ids = own_ids(&n, &md) && md.len() == n.meta.size
                     && md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
-                if !by_record && !by_own {
+                if !file_unchanged(record.as_ref(), &rec, own_ids, own_before) {
                     return Ok(false);
                 }
             }
@@ -1174,6 +1174,13 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
         }
     }
     Ok(open.into_iter().all(|(_, local, seen)| local == seen))
+}
+
+/// The no-op shortcut's decision for one file whose current stat is `now`: its index record vouches for it (the
+/// same stat and content, older than the record's proof by the racy window), or `own_ids` (its inode and ctime are
+/// the base node's, with the same size and mtime) with both times before the base backup's racy bound.
+fn file_unchanged(record: Option<&index::Rec>, now: &index::Rec, own_ids: bool, own_before: Option<i64>) -> bool {
+    record.is_some_and(|r| r.vouches(now)) || (own_ids && before_racy(now.ctime_ns, now.mtime_ns, own_before))
 }
 
 #[cfg(not(unix))]
@@ -1832,6 +1839,18 @@ fn own(_: &rustic_core::repofile::Node, _: &std::fs::Metadata, _: Option<i64>) -
     false
 }
 
+/// Whether a file's inode and ctime are the ones `node` recorded (the own rule without its racy bound).
+#[cfg(unix)]
+fn own_ids(node: &rustic_core::repofile::Node, md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let ctime = jiff::Timestamp::new(md.ctime(), i32::try_from(md.ctime_nsec()).unwrap_or(0)).ok();
+    ctime.is_some() && ctime == node.meta.ctime && md.ino() == node.meta.inode
+}
+#[cfg(not(unix))]
+fn own_ids(_: &rustic_core::repofile::Node, _: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// The own rule's bound for nodes of snapshot `snap`: its backup's start, less the racy window; None for a snapshot
 /// without a backup summary.
 fn racy_before(snap: &SnapshotFile) -> Option<i64> {
@@ -2243,6 +2262,29 @@ mod path_tests {
         assert!(!before_racy(b + 5, b + 5, Some(b)));
         // (no bound: a snapshot without a backup summary never vouches by its nodes' own inodes and ctimes)
         assert!(!before_racy(0, 0, None));
+    }
+
+    #[test]
+    fn the_shortcut_never_proves_a_file_changed_in_the_same_tick_as_its_proof() {
+        // (a coarse-ctime filesystem: a same-size rewrite in the same tick keeps ctime and mtime, so the stat is
+        //  identical; only the racy window tells it apart)
+        let t = 100 * index::RACY_NS;
+        let stat = |c: i64, m: i64| index::Rec { ino: 9, ctime_ns: c, size: 4, mtime_ns: m, content: [3; 32], recorded_ns: 0 };
+        let rec = |s: index::Rec| index::Rec { recorded_ns: t, ..s };
+        // by record: old enough
+        let old = stat(t - 3 * index::RACY_NS, t - 4 * index::RACY_NS);
+        assert!(file_unchanged(Some(&rec(old)), &old, false, None));
+        // by record: the same tick as the proof (within the window): not proven, though the stat is identical
+        let same_tick = stat(t - index::RACY_NS / 4, t - index::RACY_NS / 4);
+        assert!(!file_unchanged(Some(&rec(same_tick)), &same_tick, false, None));
+        // by own ids: old enough before the base backup, yes; in its racy window, no; no backup summary, never
+        let bound = Some(t - index::RACY_NS);
+        assert!(file_unchanged(None, &old, true, bound));
+        let late = stat(t - index::RACY_NS / 2, t - 5 * index::RACY_NS);
+        assert!(!file_unchanged(None, &late, true, bound));
+        assert!(!file_unchanged(None, &old, true, None));
+        // neither: no record, not its own
+        assert!(!file_unchanged(None, &old, false, bound));
     }
 
     #[test]

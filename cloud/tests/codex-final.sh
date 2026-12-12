@@ -663,7 +663,7 @@ edit_kept() {
   $B $FAST sync C >sync.out 2>sync.err; local rc=$?
   [ "$(cat C/x)" = XXXX ] || { tail -n 3 sync.out sync.err; fail "the edit was overwritten"; return 1; }
   if [ $rc = 4 ]; then  # (stopped on a conflict: it must be reported, not just an exit code)
-    grep -qi "both changed\|conflict" sync.out sync.err || { tail -n 3 sync.out sync.err; fail "sync exited 4 without reporting a conflict"; return 1; }
+    grep -q "the merge has [1-9][0-9]* conflict" sync.out sync.err || { tail -n 3 sync.out sync.err; fail "sync exited 4 without its conflict report"; return 1; }
     return 0
   fi
   [ $rc = 0 ] || { tail -n 3 sync.out sync.err; fail "sync exited $rc"; return 1; }
@@ -690,13 +690,17 @@ itemi18() { # (#780) files a fast pull wrote are trusted per file by their recor
 gen_n() { local g; g=$($B --json status 2>/dev/null | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["generation"])' 2>/dev/null)
   case "$g" in ''|*[!0-9]*) fail "status gave no numeric generation ('$g')"; return 1;; esac; echo "$g"; }
 itemi20() { # (#805) an in-place edit after the pull's proof (same inode, size and mtime; only ctime moves): the record no
-  # longer vouches, so a plain sync with HEAD advanced keeps and pushes it
+  # longer vouches, so a plain sync with HEAD advanced (a disjoint change: it merges) keeps the edit and pushes it
   touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
   local ino; ino=$(python3 -c 'import os;print(os.stat("C/x").st_ino)')
   python3 -c 'import os;st=os.stat("C/x");f=open("C/x","r+b");f.write(b"XXXX");f.close();os.utime("C/x",ns=(st.st_atime_ns,st.st_mtime_ns))' || { fail "the in-place edit failed"; return 1; }
   [ "$(python3 -c 'import os;print(os.stat("C/x").st_ino)')" = "$ino" ] || { fail "the edit changed the inode"; return 1; }
-  edit_kept
+  echo y > A/y && expect 0 $B push A || return 1
+  expect 0 $B sync C || return 1
+  [ "$(cat C/x)" = XXXX ] || { fail "the edit was overwritten"; return 1; }
+  expect 0 $B cat x || return 1
+  [ "$(cat out.txt)" = XXXX ] || fail "HEAD lacks the edit (HEAD has $(cat out.txt))"
 }
 itemi21() { # (#818) a plain pull's folder-wide stamp is still used: right after it, status sees every file unmodified
   expect 0 $B pull --to P --delete || return 1

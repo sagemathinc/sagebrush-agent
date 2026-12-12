@@ -613,6 +613,9 @@ fn short(id: &str) -> &str {
 struct Out {
     json: bool,
     obj: serde_json::Map<String, serde_json::Value>,
+    /// With --json: the object was opened by `stream` (its first key written out already), so `done` only adds the
+    /// other keys and closes it.
+    opened: bool,
 }
 
 impl Out {
@@ -624,10 +627,137 @@ impl Out {
     fn put(&mut self, k: &str, v: impl Serialize) {
         self.obj.insert(k.into(), serde_json::to_value(v).unwrap());
     }
-    fn done(self) {
+    /// Write a list of any length without holding it: each item as it comes, `line` for the plain output and
+    /// `json` as the array `key` for --json (the object's first key; the rest follow in `done`). Nothing per item
+    /// is kept (the 10 TB requirement: `ls -r` of 10 million paths). If the items fail partway, the output is closed
+    /// and marked incomplete (the JSON array closed and `"incomplete": true`; a last plain line saying so) and the
+    /// error returned, so the command exits non-zero with its JSON still one valid object.
+    fn stream<I>(&mut self, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
+        let stdout = std::io::stdout();
+        let mut w = std::io::BufWriter::new(stdout.lock());
+        self.stream_to(&mut w, key, items, line, json)
+    }
+    fn stream_to<I>(&mut self, w: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
+        let mut n = 0u64;
         if self.json {
-            println!("{}", serde_json::Value::Object(self.obj));
+            write!(w, "{{{}:[", serde_json::Value::String(key.into()))?;
+            self.opened = true;
         }
+        let mut failed = None;
+        for item in items {
+            let item = match item {
+                Ok(i) => i,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if self.json {
+                if n > 0 {
+                    w.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *w, &json(&item))?;
+            } else {
+                writeln!(w, "{}", line(&item))?;
+            }
+            n += 1;
+        }
+        if self.json {
+            w.write_all(b"]")?;
+        }
+        if let Some(e) = &failed {
+            if self.json {
+                self.put("incomplete", true);
+            } else {
+                writeln!(w, "(incomplete: the listing failed after {n} entries: {e})")?;
+            }
+        }
+        w.flush()?;
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(n),
+        }
+    }
+    /// Write the rest of the output and flush it; a failure here (a full disk, a closed pipe) is the caller's error.
+    fn done(self) -> std::io::Result<()> {
+        let stdout = std::io::stdout();
+        let mut w = stdout.lock();
+        self.done_to(&mut w)?;
+        w.flush()
+    }
+    fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        if self.json {
+            if self.opened {
+                let mut rest = String::new();
+                for (k, v) in &self.obj {
+                    rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
+                }
+                writeln!(w, "{rest}}}")?;
+            } else {
+                writeln!(w, "{}", serde_json::Value::Object(self.obj))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod out_tests {
+    use super::*;
+
+    fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {
+        (0..5u32).map(move |i| match fail_after {
+            Some(k) if i as usize >= k => Err(anyhow!("tree pack unreadable")),
+            _ => Ok(i),
+        })
+    }
+
+    /// (as main does: the error goes into the JSON object, then done)
+    fn run(json: bool, fail_after: Option<usize>) -> (String, bool) {
+        let mut out = Out { json, obj: Default::default(), opened: false };
+        let mut w = Vec::new();
+        let r = out.stream_to(&mut w, "items", items(fail_after), |i| format!("f{i}"), |i| serde_json::json!({"path": format!("f{i}")}));
+        let failed = r.is_err();
+        if let Err(e) = r {
+            out.put("error", e.to_string());
+        }
+        out.done_to(&mut w).unwrap();
+        (String::from_utf8(w).unwrap(), failed)
+    }
+
+    #[test]
+    fn a_listing_that_fails_partway_is_still_one_json_object_marked_incomplete() {
+        let (s, failed) = run(true, Some(2));
+        assert!(failed);
+        let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        assert_eq!(v["incomplete"], true);
+        assert!(v["error"].as_str().unwrap().contains("unreadable"));
+        // (failing before the first item too)
+        let (s, _) = run(true, Some(0));
+        let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+        assert_eq!(v["items"].as_array().unwrap().len(), 0);
+        assert_eq!(v["incomplete"], true);
+    }
+
+    #[test]
+    fn a_plain_listing_that_fails_partway_says_so_on_its_last_line() {
+        let (s, failed) = run(false, Some(3));
+        assert!(failed);
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(&lines[..3], ["f0", "f1", "f2"]);
+        assert!(lines[3].starts_with("(incomplete: the listing failed after 3 entries"), "{s}");
+    }
+
+    #[test]
+    fn a_complete_listing_is_unchanged() {
+        let (s, failed) = run(true, None);
+        assert!(!failed);
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 5);
+        assert!(v.get("incomplete").is_none());
+        let (s, _) = run(false, None);
+        assert_eq!(s, "f0\nf1\nf2\nf3\nf4\n");
     }
 }
 
@@ -1114,14 +1244,13 @@ fn ls(s: &Session, path: Option<&str>, recursive: bool, rev: Option<&str>, out: 
         .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
     let mut o = LsOptions::default();
     o.recursive = recursive;
-    let mut items = vec![];
-    for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-        let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
-        let name = p.to_string_lossy().to_string();
-        out.say(format!("{}{}", name, if n.is_dir() { "/" } else { "" }));
-        items.push(serde_json::json!({"path": name, "dir": n.is_dir(), "size": n.meta.size}));
-    }
-    out.put("items", items);
+    let items = repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))?.map(|i| i.map_err(|e| anyhow!("{e}")));
+    out.stream(
+        "items",
+        items,
+        |(p, n)| format!("{}{}", p.to_string_lossy(), if n.is_dir() { "/" } else { "" }),
+        |(p, n)| serde_json::json!({"path": p.to_string_lossy(), "dir": n.is_dir(), "size": n.meta.size}),
+    )?;
     Ok(())
     })
 }
@@ -1445,7 +1574,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
              Run `sb-cloud sync {}` again to merge the rest.", short(&new.snapshot), new.generation, dir.display(), dir.display()))));
     }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
-    let mut o2 = Out { json: true, obj: Default::default() };
+    let mut o2 = Out { json: true, obj: Default::default(), opened: false };
     let fresh3 = s.c.indexed()?;
     pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2)?;
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
@@ -1955,7 +2084,7 @@ fn main() {
     }
     let cli = Cli::parse();
     FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
-    let mut out = Out { json: cli.json, obj: Default::default() };
+    let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
         let c = conf()?;
@@ -2006,8 +2135,12 @@ fn main() {
         Ok(c) => c,
         Err(e) => { eprintln!("sb-cloud: {e:#}"); out.put("error", e.to_string()); 1 }
     };
+    let mut code = code;
     if !is_cat {
-        out.done();
+        if let Err(e) = out.done() {
+            eprintln!("sb-cloud: writing the output failed: {e}");
+            if code == 0 { code = 1; }
+        }
     }
     std::process::exit(code);
 }

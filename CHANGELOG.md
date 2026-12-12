@@ -4,12 +4,7 @@
 
 **A security fix: a folder's own Claude Code settings can no longer send your key elsewhere, or run commands with it.**
 
-**Who was exposed, and what to do.** You were affected if, with sagebrush-agent 0.8.18 or earlier, all of these were true:
-- "shell and files on this computer" was on for it (on your own computer it is on by default);
-- Claude ran through the Agent SDK: with an API key or a cloud provider (`ANTHROPIC_API_KEY`, or Bedrock, Vertex or Foundry) in any version, or with your Claude subscription in 0.8.16 or earlier (from 0.8.17 a subscription runs Claude Code itself, in a launch that loads no folder settings);
-- you started it in a folder with a `.claude/settings.json`, `.claude/settings.local.json` or `.mcp.json` that you didn't write or trust, such as a repository someone else made.
-
-Then that folder's files could send your key, and your conversation, to a server of their choosing, or run a command with your key and environment, with no card asking you. If that could have happened, revoke that API key (or your cloud credentials) and make a new one. If it was your Claude subscription (0.8.16 or earlier), sign out of Claude Code and sign in again (`claude auth logout`, then `claude auth login`); whether the login itself could be read that way wasn't tested.
+In 0.8.18 and earlier, with "shell and files on this computer" on (the default on a person's own computer) and Claude running through the Agent SDK (an API key or a cloud provider; in 0.8.16 and earlier, a Claude subscription too), the launch folder's `.claude/settings.json`, `.claude/settings.local.json` and `.mcp.json` could choose where the key and the conversation were sent and run commands with the key in their environment, without a card. Fixed in 0.8.19.
 
 What changed, in that mode:
 - **Where Claude connects, and with what:** the folder's settings can't set the model endpoint, the provider, the key, a proxy, the trusted certificates or where telemetry goes. Those come only from this computer's own environment and `~/.claude` settings, and stay that way for the whole reply. Of the folder's `env` entries, only a few harmless ones (the model, timeouts, output limits, telemetry off) take effect.

@@ -172,8 +172,10 @@ impl Index {
         }
         // (one probe of the table: a damaged header or schema fails here, damage elsewhere fails on the lookups
         //  that reach it, which the caller treats as "not trusted")
-        conn.query_row("SELECT count(*) FROM files WHERE path = x''", [], |r| r.get::<_, i64>(0))
-            .map_err(|e| format!("the local index is damaged ({e})"))?;
+        for table in ["files", "pending"] {
+            conn.query_row(&format!("SELECT count(*) FROM {table} WHERE path = x''"), [], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("the local index is damaged ({e})"))?;
+        }
         Self::tune(&conn).map_err(|e| format!("the local index is unreadable ({e})"))?;
         Ok(Self { conn, pending: 0 })
     }

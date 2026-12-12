@@ -1502,6 +1502,32 @@ fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFil
     Ok(Some((changed, gone)))
 }
 
+/// Test-only fault hooks for the local index's live tests (feature `test-index-hooks`, never in a release build):
+/// `SBCLOUD_TEST_HOOK=<point>:<path>` scribbles over the start of file `<path>` (relative to the folder), keeping
+/// its size and mtime, when the pull reaches `<point>`: `after-trust` (the trust decisions are made, nothing is
+/// recorded yet), `before-stat` (the restore wrote the file; its record is next), `between-stats` (its bytes were
+/// read back; the second stat is next).
+#[cfg(feature = "test-index-hooks")]
+fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
+    let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
+    let Some((p, target)) = spec.split_once(':') else { return };
+    if p != point || path.is_some_and(|x| x != Path::new(target)) {
+        return;
+    }
+    let f = dir.join(target);
+    let Ok(md) = std::fs::metadata(&f) else { return };
+    let n = usize::try_from(md.len().min(4)).unwrap_or(0);
+    if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
+        use std::os::unix::fs::FileExt;
+        let _ = h.write_at(&b"XXXX"[..n], 0);
+        if let Ok(t) = md.modified() {
+            let _ = h.set_modified(t);
+        }
+    }
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
+
 /// Restore `target` (its listing `ls`) into `dest`, and with `dry`, only plan it. `whole`: the folder's canonical
 /// path when this restores the whole volume into a folder (the only case the fast path applies to).
 ///
@@ -1572,6 +1598,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     };
     // (an owner by name can't be compared, and sb cloud never restores owners: files belong to whoever pulls)
     ropts.no_ownership = true;
+    test_hook("after-trust", dir, None);
     let mut failed: Option<anyhow::Error> = None;
     let mut on_file = |path: &Path, node: &rustic_core::repofile::Node, read: bool| {
         if failed.is_some() {
@@ -1579,11 +1606,15 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         }
         let local = dir.join(path);
         let res = (|| -> Result<()> {
+            if read {
+                test_hook("before-stat", dir, Some(path));
+            }
             let Ok(a) = std::fs::symlink_metadata(&local) else { return Ok(ix.remove(path)?) };
             #[cfg(unix)]
             let ok = if read {
                 // (stat, read back, stat: recorded only if nothing touched it in between and the bytes are the node's)
                 let same = repo.file_matches_node(dest, path, node).unwrap_or(false);
+                test_hook("between-stats", dir, Some(path));
                 let b = std::fs::symlink_metadata(&local).ok();
                 same && b.as_ref().is_some_and(|b| index::Rec::of(b, node) == index::Rec::of(&a, node)) && a.is_file()
             } else {

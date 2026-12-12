@@ -475,11 +475,15 @@ c = sqlite3.connect(path); root = c.execute("select rootpage from sqlite_master 
 data = bytearray(open(path, "rb").read()); size = struct.unpack(">H", data[16:18])[0] or 65536
 pages = len(data) // size
 def page(n): return data[(n - 1) * size: n * size]
-keep = {1, root}
-rp = page(root); off = 100 if root == 1 else 0
-if rp[off] == 0x02:  # an interior index page: the first cell's left child is the leftmost subtree
-    cell = struct.unpack(">H", rp[off + 12: off + 14])[0]
-    keep.add(struct.unpack(">I", rp[cell: cell + 4])[0])
+keep = {1}
+n = root
+while True:  # (the leftmost path from the root down to a leaf: interior index pages are type 2)
+    keep.add(n)
+    pg = page(n); off = 100 if n == 1 else 0
+    if pg[off] != 0x02:
+        break
+    cell = struct.unpack(">H", pg[off + 12: off + 14])[0]
+    n = struct.unpack(">I", pg[cell: cell + 4])[0]
 targets = [root] if mode == "root" else [n for n in range(1, pages + 1) if n not in keep]
 assert targets and pages > 3, (pages, keep)
 for n in targets: data[(n - 1) * size: n * size] = bytes(size)
@@ -493,7 +497,7 @@ for i in range(3000): open("A/r%04d" % i, "w").write("r%d\n" % i)'; }
 itemi8() { # a lookup that fails (damaged interior pages, valid header) vouches for nothing: the file is read
   manyfiles; expect 0 $B push A || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
-  samestat C/r2999 "XXXXX"
+  samestat C/r2999 $'XXXXX\n'; [ "$(stat -c %s C/r2999)" = 6 ] || { fail "the edit changed the size"; return 1; }
   damage interior || { fail "couldn't damage the index"; return 1; }
   $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull failed"; return 1; }
   [ "$(cat C/r2999)" = r2999 ] || { fail "a file whose lookup failed was trusted"; return 1; }

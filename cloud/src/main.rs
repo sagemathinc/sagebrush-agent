@@ -524,11 +524,38 @@ fn backup(s: &Session, dir: &Path, parent: Option<&str>, plan: bool, hash: bool)
     backup_in(s, s.repo()?, dir, parent, plan, hash)
 }
 
+/// The per-file answer for a backup of folder `dir` (see `backup_in`): `None` without a usable local index (no
+/// fast pull recorded here, or it can't be opened), and then nothing is trusted this way.
+#[cfg(unix)]
+fn restored_by_index(s: &Session, dir: &Path) -> Option<rustic_core::RestoredFn> {
+    let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
+    let ix = index::Index::open(&index::path_for(&state_dir, &s.c.name, dir)).ok()?;
+    let ix = std::sync::Mutex::new(ix);
+    Some(std::sync::Arc::new(move |path: &Path, local: &rustic_core::repofile::Node, parent: &rustic_core::repofile::Node| {
+        // (the backup names a file by its directory, as stored (under VOL), and the node by its name; the index
+        //  keys files by their path relative to the folder)
+        let Ok(rel_dir) = path.strip_prefix(VOL) else { return false };
+        let rel = rel_dir.join(local.name());
+        let Ok(ix) = ix.lock() else { return false };
+        // (a failed lookup, like a missing record, vouches for nothing: the file is read)
+        ix.get(&rel).ok().flatten().is_some_and(|r| r.vouches(&index::Rec::of_nodes(local, parent)))
+    }))
+}
+#[cfg(not(unix))]
+fn restored_by_index(_: &Session, _: &Path) -> Option<rustic_core::RestoredFn> {
+    None
+}
+
 fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
     let mut opts = BackupOptions::default();
     opts.as_path = Some(PathBuf::from(VOL));
     opts.dry_run = plan;
     // (the parent comparison without ctime and inode: a folder restored from HEAD is unchanged (prototype finding 4))
+    // (files a fast pull proved are trusted per file, by their local index records (#780): a file whose record
+    //  vouches for it as the backup reads it (same inode, ctime, size and mtime, the parent node's content, and both
+    //  times older than the record's proof by the racy window) still holds what the pull wrote, so its new ctime and
+    //  inode aren't compared with the parent's. Any other file is compared in full. No folder-wide time is used then)
+    let restored = parent.filter(|p| folder_state(s.c, dir).is_some_and(|f| f.base == *p)).and_then(|_| restored_by_index(s, dir));
     match parent {
         Some(p) => {
             opts.parent_opts.parents = vec![p.to_string()];
@@ -541,8 +568,9 @@ fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: b
                 psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))
             };
             if let Some(f) = folder_state(s.c, dir) {
-                if f.base == p {
-                    // (the fork trusts size+mtime, without ctime and inode, for files whose ctime is more than
+                if f.base == p && restored.is_none() {
+                    // (no local index: the folder-wide stamp of a pull without --fast-pull, issue #783.
+                    //  The fork trusts size+mtime, without ctime and inode, for files whose ctime is more than
                     //  RESTORED_BEFORE_MARGIN (2 s) before TIME. The pull recorded its end 50 ms after its last write
                     //  (pull_done); the cutoff is 25 ms before that end, so every file the restore wrote is trusted and
                     //  any change after the pull returned (a ctime at or after the end, less at most one coarse
@@ -567,7 +595,11 @@ fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: b
     let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
         .to_snapshot().map_err(|e| anyhow!("{e}"))?;
     trace(if plan { "backup: dry run" } else { "backup" });
-    let r = repo.backup(&opts, &source, snap).map_err(|e| anyhow!("backup: {e}"))?;
+    let r = match restored {
+        Some(f) => repo.backup_with_restored(&opts, &source, snap, f),
+        None => repo.backup(&opts, &source, snap),
+    }
+    .map_err(|e| anyhow!("backup: {e}"))?;
     trace("backup: done");
     // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone:
     //  refuse, before anything is committed)
@@ -1524,7 +1556,8 @@ fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFil
 /// `SBCLOUD_TEST_HOOK=<point>:<path>` scribbles over the start of file `<path>` (relative to the folder), keeping
 /// its size and mtime, when the pull reaches `<point>`: `after-trust` (the trust decisions are made, nothing is
 /// recorded yet), `before-stat` (the restore wrote the file; its record is next), `between-stats` (its bytes were
-/// read back; the second stat is next), `before-wait` (the proof's racy wait starts).
+/// read back; the second stat is next), `before-wait` (the proof's racy wait starts), `after-commit` (the restore's pending
+/// rows are committed; the proof is next).
 #[cfg(feature = "test-index-hooks")]
 fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
     let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
@@ -1668,6 +1701,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         }
     }
     ix.commit()?;
+    test_hook("after-commit", dir, None);
     // (the pull's end for the next backup's restored rule (`restored_before`) is the restore's last write, taken
     //  now, before the proof's wait: a change made during the wait must not count as the restore's)
     let done = pull_done();

@@ -313,6 +313,13 @@ impl Index {
         Ok(())
     }
 
+    /// Forget one pending path (it was proved without waiting).
+    pub fn remove_pending(&mut self, path: &[u8]) -> rusqlite::Result<()> {
+        self.begin_if_needed()?;
+        self.conn.prepare_cached("DELETE FROM pending WHERE path = ?1")?.execute(params![path])?;
+        Ok(())
+    }
+
     /// Up to `n` pending paths after `after` (path order), with their nodes: read in chunks, so nothing per file is
     /// held for the whole folder.
     pub fn pending_after(&self, after: &[u8], n: usize) -> rusqlite::Result<Vec<(Vec<u8>, Vec<u8>)>> {

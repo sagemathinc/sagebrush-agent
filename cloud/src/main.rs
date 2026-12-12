@@ -1983,7 +1983,8 @@ fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFil
 /// `SBCLOUD_TEST_HOOK=<point>:<path>` scribbles over the start of file `<path>` (relative to the folder), keeping
 /// its size and mtime, when the pull reaches `<point>`: `after-trust` (the trust decisions are made, nothing is
 /// recorded yet), `before-stat` (the restore wrote the file; its record is next), `between-stats` (its bytes were
-/// read back; the second stat is next), `before-wait` (the proof's racy wait starts), `after-commit` (the restore's pending
+/// read back; the second stat is next), `before-verified-stat` (a file the restore only verified is
+/// stat'ed, to be recorded from that read without waiting), `before-wait` (the proof's racy wait starts), `after-commit` (the restore's pending
 /// rows are committed; the proof is next).
 #[cfg(feature = "test-index-hooks")]
 fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
@@ -2223,9 +2224,50 @@ fn parse_pending(b: &[u8]) -> Result<(Option<i64>, rustic_core::repofile::Node)>
 }
 
 fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut index::Index) -> Result<()> {
+    let path_of = |key: Vec<u8>| -> PathBuf {
+        #[cfg(unix)]
+        return PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(key));
+        #[cfg(not(unix))]
+        return PathBuf::from(String::from_utf8_lossy(&key).to_string());
+    };
+    // (a file the restore only read and found equal: its verifying read came after t0, so if its ctime and mtime are
+    //  both older than t0 by the racy window, nothing changed it since, and that read proves it: recorded with t0 as
+    //  its proof time, without being read again (#824). The wait below doesn't make this check any stronger (an edit
+    //  after the read moves ctime past t0 - RACY whenever it comes), so these are done first, without waiting, and
+    //  an unchanged pull doesn't wait at all)
+    let kept_now = |ix: &mut index::Index, path: &Path, verified_at: Option<i64>, node: &rustic_core::repofile::Node| -> Result<bool> {
+        let Some(t0) = verified_at else { return Ok(false) };
+        let rec = std::fs::symlink_metadata(dir.join(path)).ok().filter(std::fs::Metadata::is_file).map(|a| index::Rec::of(&a, node));
+        match rec.filter(|r| r.size == node.meta.size && r.ctime_ns < t0 - index::RACY_NS && r.mtime_ns < t0 - index::RACY_NS) {
+            Some(rec) => {
+                ix.put(path, index::Rec { recorded_ns: t0, ..rec })?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    };
+    let (mut kept, mut reread) = (0_u64, 0_u64);
+    let mut after = Vec::new();
+    loop {
+        let chunk = ix.pending_after(&after, 1000)?;
+        let Some(last) = chunk.last() else { break };
+        after = last.0.clone();
+        for (key, node) in chunk {
+            let (verified_at, node) = parse_pending(&node)?;
+            let path = path_of(key.clone());
+            if verified_at.is_some() {
+                test_hook("before-verified-stat", dir, Some(&path));
+            }
+            if kept_now(ix, &path, verified_at, &node)? {
+                ix.remove_pending(&key)?;
+                kept += 1;
+            }
+        }
+    }
+    // (the rest, written by the pull or changed since its read: read back after the wait, so a record made now has a
+    //  proof time past their new ctimes by the racy window)
     let mut after = Vec::new();
     let mut waited = false;
-    let (mut kept, mut reread) = (0_u64, 0_u64);
     loop {
         let chunk = ix.pending_after(&after, 1000)?;
         let Some(last) = chunk.last() else { break };
@@ -2236,24 +2278,10 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
             waited = true;
         }
         for (key, node) in chunk {
-            #[cfg(unix)]
-            let path = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(key));
-            #[cfg(not(unix))]
-            let path = PathBuf::from(String::from_utf8_lossy(&key).to_string());
-            let (verified_at, node) = parse_pending(&node)?;
+            let (_, node) = parse_pending(&node)?;
+            let path = path_of(key);
             let local = dir.join(&path);
             test_hook("before-stat", dir, Some(&path));
-            // (a file the restore only read and found equal: its verifying read came after t0, so if its ctime and mtime
-            //  are both older than t0 by the racy window, nothing changed it since, and that read proves it: recorded
-            //  with t0 as its proof time, without being read again (#824). Otherwise it is read back below)
-            if let Some(t0) = verified_at {
-                let rec = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).map(|a| index::Rec::of(&a, &node));
-                if let Some(rec) = rec.filter(|r| r.size == node.meta.size && r.ctime_ns < t0 - index::RACY_NS && r.mtime_ns < t0 - index::RACY_NS) {
-                    ix.put(&path, index::Rec { recorded_ns: t0, ..rec })?;
-                    kept += 1;
-                    continue;
-                }
-            }
             reread += 1;
             let stamp = index::now_ns();
             let proved = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).and_then(|a| {
@@ -2270,7 +2298,7 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
     }
     ix.clear_pending()?;
     ix.commit()?;
-    trace(&format!("proof: {kept} recorded from the verifying read, {reread} read back"));
+    trace(&format!("proof: {kept} recorded from the verifying read, {reread} read back{}", if waited { "" } else { ", no wait" }));
     Ok(())
 }
 

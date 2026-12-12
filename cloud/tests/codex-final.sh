@@ -393,7 +393,8 @@ import os, sqlite3, struct, sys
 path, mode = sys.argv[1], sys.argv[2]
 for ext in ("-wal", "-shm"):
     if os.path.exists(path + ext): os.remove(path + ext)
-c = sqlite3.connect(path); root = c.execute("select rootpage from sqlite_master where name='files'").fetchone()[0]; c.close()
+table = "pending" if mode == "pending" else "files"
+c = sqlite3.connect(path); root = c.execute("select rootpage from sqlite_master where name=?", (table,)).fetchone()[0]; c.close()
 data = bytearray(open(path, "rb").read()); size = struct.unpack(">H", data[16:18])[0] or 65536
 pages = len(data) // size
 def page(n): return data[(n - 1) * size: n * size]
@@ -406,7 +407,7 @@ while True:  # (the leftmost path from the root down to a leaf: interior index p
         break
     cell = struct.unpack(">H", pg[off + 12: off + 14])[0]
     n = struct.unpack(">I", pg[cell: cell + 4])[0]
-targets = [root] if mode == "root" else [n for n in range(1, pages + 1) if n not in keep]
+targets = [root] if mode in ("root", "pending") else [n for n in range(1, pages + 1) if n not in keep]
 assert targets and pages > 3, (pages, keep)
 for n in targets: data[(n - 1) * size: n * size] = bytes(size)
 open(path, "wb").write(data)
@@ -431,6 +432,14 @@ itemi9() { # open() refuses an index whose table root is damaged, before any loo
   damage root || { fail "couldn't damage the index"; return 1; }
   $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull failed"; return 1; }
   verify_all pull.json | grep -q "^the local index is damaged (" || fail "open() didn't refuse the index ($(verify_all pull.json))"
+}
+itemi13() { # a damaged pending table: open() refuses the index (a full read, then a rebuild), the pull doesn't abort
+  manyfiles; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  damage pending || { fail "couldn't damage the index"; return 1; }
+  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull aborted on a damaged pending table"; return 1; }
+  verify_all pull.json | grep -q "^the local index is damaged (" || { fail "open() didn't refuse the index ($(verify_all pull.json))"; return 1; }
+  expect 0 $B $FAST pull --to C --delete || fail "the pull after the rebuild failed"
 }
 itemi10() { # a file whose bytes don't match after the restore wrote it (changed before its record) gets no row
   needhooks || return 1
@@ -465,9 +474,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13})"

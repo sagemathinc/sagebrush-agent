@@ -1573,6 +1573,8 @@ static FAST_PULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Nothing on disk is touched to decide.
 struct TrustRule {
     changed: std::collections::BTreeSet<PathBuf>,
+    /// The own rule's racy bound: see `own`.
+    own_before: Option<i64>,
 }
 
 impl TrustRule {
@@ -1583,8 +1585,8 @@ impl TrustRule {
             return false;
         }
         match ix.get(path) {
-            Ok(Some(r)) if r == index::Rec::of(md, node) => true,
-            Ok(_) => own(node, md),
+            Ok(Some(r)) if r.vouches(&index::Rec::of(md, node)) => true,
+            Ok(_) => own(node, md, self.own_before),
             Err(_) => {
                 damaged.set(true);
                 false
@@ -1597,16 +1599,32 @@ impl TrustRule {
     }
 }
 
-/// Whether a file's inode and ctime are the ones `node` recorded: the folder pushed this file, unchanged since.
+/// Whether a file's inode and ctime are the ones `node` recorded (the folder pushed this file, unchanged since), with
+/// its ctime and mtime both before `before`: the backup that recorded the node started more than
+/// `index::RACY_NS` later, so a same-tick rewrite after it read the file would show (see `racy_before`). Without a
+/// bound (a snapshot without a backup summary, such as a tree edit), never.
 #[cfg(unix)]
-fn own(node: &rustic_core::repofile::Node, md: &std::fs::Metadata) -> bool {
+fn own(node: &rustic_core::repofile::Node, md: &std::fs::Metadata, before: Option<i64>) -> bool {
     use std::os::unix::fs::MetadataExt;
     let ctime = jiff::Timestamp::new(md.ctime(), i32::try_from(md.ctime_nsec()).unwrap_or(0)).ok();
-    ctime.is_some() && ctime == node.meta.ctime && md.ino() == node.meta.inode
+    let r = index::Rec::of(md, node);
+    ctime.is_some() && ctime == node.meta.ctime && md.ino() == node.meta.inode && before_racy(r.ctime_ns, r.mtime_ns, before)
+}
+
+/// Whether a file's ctime and mtime are both before the racy bound `before` (none: never).
+fn before_racy(ctime_ns: i64, mtime_ns: i64, before: Option<i64>) -> bool {
+    before.is_some_and(|b| ctime_ns < b && mtime_ns < b)
 }
 #[cfg(not(unix))]
-fn own(_: &rustic_core::repofile::Node, _: &std::fs::Metadata) -> bool {
+fn own(_: &rustic_core::repofile::Node, _: &std::fs::Metadata, _: Option<i64>) -> bool {
     false
+}
+
+/// The own rule's bound for nodes of snapshot `snap`: its backup's start, less the racy window; None for a snapshot
+/// without a backup summary.
+fn racy_before(snap: &SnapshotFile) -> Option<i64> {
+    let start = snap.summary.as_ref()?.backup_start.timestamp().as_nanosecond();
+    i64::try_from(start).ok().map(|t| t - index::RACY_NS)
 }
 
 /// The paths HEAD changed between the folder's base and `target`, relative to the volume's folder: None without a
@@ -1682,7 +1700,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     };
     let base = changed_since_base(s, repo, dir, target)?;
     let rule = match (&ix, &base) {
-        (Some(_), Some((changed, _))) => Some(TrustRule { changed: changed.clone() }),
+        (Some(_), Some((changed, _))) => Some(TrustRule { changed: changed.clone(), own_before: racy_before(target) }),
         _ => None,
     };
     if rule.is_none() && has_files {
@@ -1724,6 +1742,8 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     // (an owner by name can't be compared, and sb cloud never restores owners: files belong to whoever pulls)
     ropts.no_ownership = true;
     test_hook("after-trust", dir, None);
+    let own_before = racy_before(target);
+    ix.clear_pending()?;
     let mut failed: Option<anyhow::Error> = None;
     let mut on_file = |path: &Path, node: &rustic_core::repofile::Node, read: bool| {
         if failed.is_some() {
@@ -1732,27 +1752,30 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         let local = dir.join(path);
         let res = (|| -> Result<()> {
             if read {
-                test_hook("before-stat", dir, Some(path));
+                // (proved after the restore, once its writes are older than the racy window: see prove_pending)
+                ix.remove(path)?;
+                ix.add_pending(path, &serde_json::to_vec(node)?)?;
+                return Ok(());
             }
+            let stamp = index::now_ns();
             let Ok(a) = std::fs::symlink_metadata(&local) else { return Ok(ix.remove(path)?) };
+            // (Some(true): record its stat now; Some(false): its record stands as it is; None: no record)
             #[cfg(unix)]
-            let ok = if read {
-                // (stat, read back, stat: recorded only if nothing touched it in between and the bytes are the node's)
-                let same = repo.file_matches_node(dest, path, node).unwrap_or(false);
-                test_hook("between-stats", dir, Some(path));
-                let b = std::fs::symlink_metadata(&local).ok();
-                same && b.as_ref().is_some_and(|b| index::Rec::of(b, node) == index::Rec::of(&a, node)) && a.is_file()
+            let act = if matches!(ix.get(path), Ok(Some(r)) if r.vouches(&index::Rec::of(&a, node))) {
+                // (trusted, and left untouched, by a record that still vouches: written again, it would only cost a
+                //  row write per file on every pull)
+                Some(false)
             } else {
-                // (trusted, and left untouched: its record stands, or the target's own inode and ctime vouch for it)
-                matches!(ix.get(path), Ok(Some(r)) if r == index::Rec::of(&a, node)) || own(node, &a)
+                // (trusted by the target's own inode and ctime, so recorded now; else unproved: no record)
+                own(node, &a, own_before).then_some(true)
             };
             #[cfg(not(unix))]
-            let ok = false;
-            if ok {
+            let act: Option<bool> = None;
+            match act {
                 #[cfg(unix)]
-                ix.put(path, index::Rec::of(&a, node))?;
-            } else {
-                ix.remove(path)?;
+                Some(true) => ix.put(path, index::Rec { recorded_ns: stamp, ..index::Rec::of(&a, node) })?,
+                Some(_) => {}
+                None => ix.remove(path)?,
             }
             Ok(())
         })();
@@ -1770,7 +1793,50 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         }
     }
     ix.commit()?;
+    prove_pending(repo, dir, dest, &mut ix)?;
     Ok(r)
+}
+
+/// Prove the files the restore read or wrote, and record those whose bytes are their node's. Their last change (the
+/// restore's metadata pass) is recent, so the proof waits until it is older than the racy window: then each file is
+/// stat'ed (the record's stamp taken just before), read back, and stat'ed again, and recorded only if the bytes are
+/// the node's and the two stats agree. A change after the stamp shows in ctime (a later tick than the recorded one).
+/// One read-back per file the pull wrote (O(changes)), and at most one wait of the racy window per pull.
+fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut index::Index) -> Result<()> {
+    let mut after = Vec::new();
+    let mut waited = false;
+    loop {
+        let chunk = ix.pending_after(&after, 1000)?;
+        let Some(last) = chunk.last() else { break };
+        after = last.0.clone();
+        if !waited {
+            std::thread::sleep(std::time::Duration::from_nanos(u64::try_from(index::RACY_NS).unwrap_or(0) + 100_000_000));
+            waited = true;
+        }
+        for (key, node) in chunk {
+            #[cfg(unix)]
+            let path = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(key));
+            #[cfg(not(unix))]
+            let path = PathBuf::from(String::from_utf8_lossy(&key).to_string());
+            let node: rustic_core::repofile::Node = serde_json::from_slice(&node)?;
+            let local = dir.join(&path);
+            test_hook("before-stat", dir, Some(&path));
+            let stamp = index::now_ns();
+            let proved = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).and_then(|a| {
+                let same = repo.file_matches_node(dest, &path, &node).unwrap_or(false);
+                test_hook("between-stats", dir, Some(&path));
+                let b = std::fs::symlink_metadata(&local).ok()?;
+                (same && index::Rec::of(&b, &node) == index::Rec::of(&a, &node)).then(|| index::Rec { recorded_ns: stamp, ..index::Rec::of(&a, &node) })
+            });
+            match proved {
+                Some(rec) => ix.put(&path, rec)?,
+                None => ix.remove(&path)?,
+            }
+        }
+    }
+    ix.clear_pending()?;
+    ix.commit()?;
+    Ok(())
 }
 
 /// The restore's file counts, for --json: `unchanged` were trusted on size and mtime (not read), `verified` were read
@@ -1954,6 +2020,17 @@ mod path_tests {
         assert!(norm_rel("../x").is_err());
         assert!(norm_rel("a/../b").is_err());
         assert_eq!(norm_rel("a..b/.x").unwrap(), "a..b/.x");
+    }
+
+    #[test]
+    fn the_own_rule_needs_both_times_before_the_racy_bound() {
+        let b = 10 * index::RACY_NS;
+        assert!(before_racy(b - 1, b - 1, Some(b)));
+        assert!(!before_racy(b, b - 1, Some(b)));
+        assert!(!before_racy(b - 1, b, Some(b)));
+        assert!(!before_racy(b + 5, b + 5, Some(b)));
+        // (no bound: a snapshot without a backup summary never vouches by its nodes' own inodes and ctimes)
+        assert!(!before_racy(0, 0, None));
     }
 
     #[test]

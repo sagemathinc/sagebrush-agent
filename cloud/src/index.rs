@@ -13,7 +13,11 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Bumped whenever the table's meaning changes: an index of another version is discarded.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
+/// A record vouches only for a file whose ctime and mtime are this much older than the record's proof: on a
+/// filesystem with coarse timestamps (1 s, or ext4 before Linux 6.13), a same-size rewrite in the same tick as the
+/// file's last change keeps them (git's racy-index rule).
+pub const RACY_NS: i64 = 2_000_000_000;
 /// Records written per transaction.
 const BATCH: usize = 10_000;
 
@@ -28,6 +32,9 @@ pub struct Rec {
     /// that content, so records left ahead of the folder's base (a pull killed between committing them and recording
     /// its base) can't vouch for another version.
     pub content: [u8; 32],
+    /// When the proof behind the record began (ns since the epoch, taken just before the stat it records; 0 for a
+    /// stat not yet recorded). Not compared by [`Rec::vouches`]; it gates it.
+    pub recorded_ns: i64,
 }
 
 /// The key of a node's content: SHA-256 over its blob ids, in order.
@@ -53,8 +60,28 @@ impl Rec {
             size: md.len(),
             mtime_ns: md.mtime().saturating_mul(1_000_000_000).saturating_add(md.mtime_nsec()),
             content: content_key(node),
+            recorded_ns: 0,
         }
     }
+
+    /// Whether this record vouches for a file whose current stat is `now` (holding the same node): the same inode,
+    /// ctime, size, mtime and content, and both times older than the record's proof by more than [`RACY_NS`] (so a
+    /// change after the proof can't have kept them).
+    pub fn vouches(&self, now: &Rec) -> bool {
+        self.ino == now.ino
+            && self.ctime_ns == now.ctime_ns
+            && self.size == now.size
+            && self.mtime_ns == now.mtime_ns
+            && self.content == now.content
+            && self.recorded_ns > 0
+            && now.ctime_ns < self.recorded_ns - RACY_NS
+            && now.mtime_ns < self.recorded_ns - RACY_NS
+    }
+}
+
+/// The time now, in ns since the epoch.
+pub fn now_ns() -> i64 {
+    jiff::Timestamp::now().as_nanosecond().try_into().unwrap_or(i64::MAX)
 }
 
 /// Whether `p` (a directory, or the index file) is safe to trust: not a symlink, owned by this user, and not
@@ -191,7 +218,8 @@ impl Index {
         let conn = Connection::open_with_flags(path, flags).map_err(e)?;
         conn.execute_batch(
             "CREATE TABLE files (path BLOB PRIMARY KEY, ino INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, \
-             size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, content BLOB NOT NULL) WITHOUT ROWID;",
+             size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, content BLOB NOT NULL, recorded_ns INTEGER NOT NULL) WITHOUT ROWID; \
+             CREATE TABLE pending (path BLOB PRIMARY KEY, node BLOB NOT NULL) WITHOUT ROWID;",
         )
         .map_err(e)?;
         conn.pragma_update(None, "user_version", VERSION).map_err(e)?;
@@ -207,7 +235,7 @@ impl Index {
 
     /// The record of `path`, if any. An error (a damaged page) is an error: the caller doesn't trust the file.
     pub fn get(&self, path: &Path) -> rusqlite::Result<Option<Rec>> {
-        let mut st = self.conn.prepare_cached("SELECT ino, ctime_ns, size, mtime_ns, content FROM files WHERE path = ?1")?;
+        let mut st = self.conn.prepare_cached("SELECT ino, ctime_ns, size, mtime_ns, content, recorded_ns FROM files WHERE path = ?1")?;
         st.query_row(params![path_bytes(path)], |r| {
             let c: Vec<u8> = r.get(4)?;
             Ok(Rec {
@@ -217,6 +245,7 @@ impl Index {
                 mtime_ns: r.get(3)?,
                 // (a malformed content field matches nothing)
                 content: c.try_into().unwrap_or([0xff; 32]),
+                recorded_ns: r.get(5)?,
             })
         })
         .optional()
@@ -233,11 +262,11 @@ impl Index {
         Ok(())
     }
 
-    /// Record `path` as `rec` (in a batch; [`Index::commit`] makes it durable).
+    /// Record `path` as `rec`, `rec.recorded_ns` included (in a batch; [`Index::commit`] makes it durable).
     pub fn put(&mut self, path: &Path, rec: Rec) -> rusqlite::Result<()> {
         self.begin_if_needed()?;
         let mut st = self.conn.prepare_cached(
-            "INSERT OR REPLACE INTO files (path, ino, ctime_ns, size, mtime_ns, content) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO files (path, ino, ctime_ns, size, mtime_ns, content, recorded_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         st.execute(params![
             path_bytes(path),
@@ -245,7 +274,8 @@ impl Index {
             rec.ctime_ns,
             i64::try_from(rec.size).unwrap_or(-1),
             rec.mtime_ns,
-            rec.content.to_vec()
+            rec.content.to_vec(),
+            rec.recorded_ns
         ])?;
         Ok(())
     }
@@ -254,6 +284,31 @@ impl Index {
     pub fn remove(&mut self, path: &Path) -> rusqlite::Result<()> {
         self.begin_if_needed()?;
         self.conn.prepare_cached("DELETE FROM files WHERE path = ?1")?.execute(params![path_bytes(path)])?;
+        Ok(())
+    }
+
+    /// Mark `path` to be proved after the restore (its record is made then, if its bytes are `node`'s): `node`,
+    /// serialized.
+    pub fn add_pending(&mut self, path: &Path, node: &[u8]) -> rusqlite::Result<()> {
+        self.begin_if_needed()?;
+        self.conn
+            .prepare_cached("INSERT OR REPLACE INTO pending (path, node) VALUES (?1, ?2)")?
+            .execute(params![path_bytes(path), node])?;
+        Ok(())
+    }
+
+    /// Up to `n` pending paths after `after` (path order), with their nodes: read in chunks, so nothing per file is
+    /// held for the whole folder.
+    pub fn pending_after(&self, after: &[u8], n: usize) -> rusqlite::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut st = self.conn.prepare_cached("SELECT path, node FROM pending WHERE path > ?1 ORDER BY path LIMIT ?2")?;
+        let rows = st.query_map(params![after, i64::try_from(n).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Forget every pending path (a new pull starts; one that was killed left some).
+    pub fn clear_pending(&mut self) -> rusqlite::Result<()> {
+        self.begin_if_needed()?;
+        self.conn.execute_batch("DELETE FROM pending")?;
         Ok(())
     }
 
@@ -284,8 +339,65 @@ mod tests {
         d.join("index")
     }
 
+    /// (a record without its commit stamp, to compare with `rec`)
+    fn unstamped(r: Rec) -> Rec {
+        Rec { recorded_ns: 0, ..r }
+    }
+
+    #[test]
+    fn pending_paths_are_read_back_in_chunks_and_cleared() {
+        let d = tmp("pending");
+        let mut ix = Index::create(&d.join("i.db")).unwrap();
+        for i in 0..25 {
+            ix.add_pending(&PathBuf::from(format!("p{i:02}")), format!("node{i}").as_bytes()).unwrap();
+        }
+        ix.commit().unwrap();
+        let (mut after, mut seen) = (Vec::new(), Vec::new());
+        loop {
+            let chunk = ix.pending_after(&after, 10).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            after = chunk.last().unwrap().0.clone();
+            seen.extend(chunk);
+        }
+        assert_eq!(seen.len(), 25);
+        assert_eq!(seen[7], (b"p07".to_vec(), b"node7".to_vec()));
+        ix.clear_pending().unwrap();
+        ix.commit().unwrap();
+        assert!(ix.pending_after(&[], 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    #[test]
+    fn a_record_vouches_only_for_the_same_stat_older_than_its_commit_by_the_racy_window() {
+        let t = 100 * RACY_NS;
+        let stat = Rec { ino: 7, ctime_ns: t - 3 * RACY_NS, size: 5, mtime_ns: t - 4 * RACY_NS, content: [1; 32], recorded_ns: 0 };
+        let record = Rec { recorded_ns: t, ..stat };
+        assert!(record.vouches(&stat));
+        // (a ctime or an mtime within the racy window of the commit: a same-tick rewrite can keep them)
+        let late_c = Rec { ctime_ns: t - RACY_NS + 1, ..stat };
+        assert!(!Rec { recorded_ns: t, ..late_c }.vouches(&late_c));
+        let late_m = Rec { mtime_ns: t - RACY_NS, ..stat };
+        assert!(!Rec { recorded_ns: t, ..late_m }.vouches(&late_m));
+        let after = Rec { ctime_ns: t + 1, ..stat };
+        assert!(!Rec { recorded_ns: t, ..after }.vouches(&after));
+        // (an uncommitted record vouches for nothing)
+        assert!(!stat.vouches(&stat));
+        // (any field differing)
+        for other in [
+            Rec { ino: 8, ..stat },
+            Rec { ctime_ns: stat.ctime_ns + 1, ..stat },
+            Rec { size: 6, ..stat },
+            Rec { mtime_ns: stat.mtime_ns + 1, ..stat },
+            Rec { content: [2; 32], ..stat },
+        ] {
+            assert!(!record.vouches(&other));
+        }
+    }
+
     fn rec(n: u64) -> Rec {
-        Rec { ino: n, ctime_ns: 10 + n as i64, size: 100 + n, mtime_ns: 1000 + n as i64, content: [n as u8; 32] }
+        Rec { ino: n, ctime_ns: 10 + n as i64, size: 100 + n, mtime_ns: 1000 + n as i64, content: [n as u8; 32], recorded_ns: 0 }
     }
 
     #[test]
@@ -308,13 +420,13 @@ mod tests {
         ix.commit().unwrap();
         drop(ix);
         let mut ix = Index::open(&p).unwrap();
-        assert_eq!(ix.get(&a).unwrap(), Some(rec(1)));
-        assert_eq!(ix.get(&odd).unwrap(), Some(rec(2)));
+        assert_eq!(ix.get(&a).unwrap().map(unstamped), Some(rec(1)));
+        assert_eq!(ix.get(&odd).unwrap().map(unstamped), Some(rec(2)));
         assert_eq!(ix.get(Path::new("d/n")).unwrap(), None);
         ix.put(&a, rec(3)).unwrap();
         ix.remove(&odd).unwrap();
         ix.commit().unwrap();
-        assert_eq!(ix.get(&a).unwrap(), Some(rec(3)));
+        assert_eq!(ix.get(&a).unwrap().map(unstamped), Some(rec(3)));
         assert_eq!(ix.get(&odd).unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -329,7 +441,7 @@ mod tests {
         ix.put(Path::new("lost"), rec(2)).unwrap();
         drop(ix); // (a killed pull: the open transaction rolls back)
         let ix = Index::open(&p).unwrap();
-        assert_eq!(ix.get(Path::new("kept")).unwrap(), Some(rec(1)));
+        assert_eq!(ix.get(Path::new("kept")).unwrap().map(unstamped), Some(rec(1)));
         assert_eq!(ix.get(Path::new("lost")).unwrap(), None);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -378,7 +490,7 @@ mod tests {
         let mut ix = Index::create(&p).unwrap();
         ix.put(Path::new("x"), rec(1)).unwrap();
         ix.commit().unwrap();
-        assert_eq!(Index::open(&p).unwrap().get(Path::new("x")).unwrap(), Some(rec(1)));
+        assert_eq!(Index::open(&p).unwrap().get(Path::new("x")).unwrap().map(unstamped), Some(rec(1)));
         let _ = std::fs::remove_dir_all(&d);
     }
 

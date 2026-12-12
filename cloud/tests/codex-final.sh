@@ -905,19 +905,37 @@ itemv7() { # (#883) a verified file on another device than the clock probe (a mo
   SBCLOUD_TEST_PROBE_OTHER_DEV=1 SBCLOUD_TRACE=1 $SBH pull --to C --delete >out.txt 2>trace.txt || { tail -n 3 trace.txt; fail "the pull failed"; return 1; }
   grep -q "proof: 0 recorded from the verifying read, 3 read back" trace.txt \
     || { grep "proof:" trace.txt; fail "files on another device than the probe were recorded from their read"; return 1; }
+  expect 0 $B status C || return 1; grep -q " 0 changed" out.txt || fail "after it, status sees changes"
 }
-itemp5() { # (#884) a clock probe a crash left in the folder (empty, its name) is removed by the next sync or pull, and never
-  # pushed; a non-empty file of that kind of name is the person's and stays
+itemp5() { # (#884, #877 HOLD) a clock probe this CLI recorded and a crash left behind is removed by its recorded name
+  # on the next backup (also a dry one, so it isn't counted as a change) or pull, and never pushed; a person's own
+  # files of probe-like names, empty or not, are never touched
+  needhooks || return 1
   expect 0 $B pull --to C --delete || return 1
-  : > C/.sb-cloud-clock-424242; echo mine > C/.sb-cloud-clock-7
-  expect 0 $B sync C || return 1
-  [ ! -e C/.sb-cloud-clock-424242 ] || { fail "a stale clock probe survived a sync"; return 1; }
-  : > C/.sb-cloud-clock-424243
-  expect 0 $B pull --to C --delete || return 1
-  [ ! -e C/.sb-cloud-clock-424243 ] || { fail "a stale clock probe survived a pull"; return 1; }
+  : > C/.sb-cloud-clock-0007; : > C/.sb-cloud-clock-424242; echo mine > C/.sb-cloud-clock-7
+  python3 -c 'import os,sys; os.setxattr(sys.argv[1], "user.xdg.tags", b"final")' C/.sb-cloud-clock-0007 2>/dev/null || true
+  # (a pull that leaves its probe behind, as a crash would: the state directory is on another device here, or not;
+  #  either way the leftover is recorded)
+  SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  local left; left=$(ls -A C ~/.sb-cloud 2>/dev/null | grep -E '^\.sb-cloud-clock-[0-9]+-[0-9a-f]{16}$' | wc -l)
+  [ "$left" -ge 1 ] || { fail "the hook left no probe behind"; return 1; }
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  [ "$(ls -A C ~/.sb-cloud 2>/dev/null | grep -cE '^\.sb-cloud-clock-[0-9]+-[0-9a-f]{16}$')" = 0 ] || { fail "a recorded probe survived a sync"; return 1; }
+  for f in .sb-cloud-clock-0007 .sb-cloud-clock-424242 .sb-cloud-clock-7; do
+    [ -e "C/$f" ] || { fail "the person's file $f was deleted"; return 1; }
+  done
   rm -rf D && expect 0 $B pull --to D || return 1
-  [ ! -e D/.sb-cloud-clock-424242 ] || { fail "a stale clock probe was pushed"; return 1; }
-  [ "$(cat D/.sb-cloud-clock-7 2>/dev/null)" = mine ] || fail "a person's non-empty file of a probe-like name was lost"
+  for f in .sb-cloud-clock-0007 .sb-cloud-clock-424242; do [ -e "D/$f" ] || { fail "the person's file $f wasn't pushed"; return 1; }; done
+  [ "$(cat D/.sb-cloud-clock-7)" = mine ] || { fail "the person's file .sb-cloud-clock-7 lost its bytes"; return 1; }
+  [ -z "$(ls -A D | grep -E '^\.sb-cloud-clock-[0-9]+-[0-9a-f]{16}$')" ] || fail "a probe was pushed"
+}
+itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
+  # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
+  # unchanged (a record stamped on this machine's clock would be 10 s too early to vouch for anything)
+  needhooks || return 1
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  SBCLOUD_TEST_CLOCK_OFFSET_MS=-10000 $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  [ "$(syncj)" = True ] || fail "a pull's records, stamped with a clock 10 s behind the filesystem's, didn't vouch"
 }
 itemx1f() { # as x1, with the second pull a fast pull
   X1_PULL=$FAST itemx1
@@ -1090,9 +1108,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 p5 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 p5 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

@@ -14,6 +14,20 @@ FAILED=""; ITEM=""
 fail() { echo "FAIL ($ITEM): $*"; return 1; }
 expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { tail -3 out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
 expect_fail() { "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -ne 0 ] || { tail -3 out.txt err.txt; fail "$* succeeded, wanted a refusal"; }; }
+# (portable: no GNU touch -d or find -printf, so the script also runs on macOS)
+# (both fail closed: a python3 failure, or an mtime that didn't take, is an error the caller turns into a FAIL)
+backdate() { python3 -c 'import os,sys,time
+p=sys.argv[1]; t=time.time()-7200; os.utime(p,(t,t))
+sys.exit(0 if os.stat(p).st_mtime < time.time()-3600 else 1)' "$1"; }
+listing() { python3 -c 'import hashlib,os,sys
+rows=[]
+for r,ds,fs in os.walk(sys.argv[1]):
+    for n in ds+fs:
+        p=os.path.join(r,n); st=os.lstat(p)
+        h=hashlib.sha256(open(p,"rb").read()).hexdigest() if os.path.isfile(p) and not os.path.islink(p) else "-"
+        rows.append("%s %d %d %s"%(os.path.relpath(p,sys.argv[1]),st.st_size,st.st_mtime_ns,h))
+st=os.lstat(sys.argv[1]); rows.append(". %d %d -"%(st.st_size,st.st_mtime_ns))
+print("\n".join(sorted(rows)))' "$1"; }
 gen() { $B --json status | python3 -c 'import json,sys;h=json.load(sys.stdin)["head"];print(h["generation"] if h else 0)'; }
 # (a fresh volume and work directory; folder A holds x, d/k and z, pushed)
 setup() {
@@ -57,9 +71,9 @@ item7() { # `pull .` panicked on an internal unwrap: it restores the root, like 
 item8() { # a dry run deleted a pre-existing file named like the case-folding probe: a dry run changes nothing
   mkdir Q && expect 0 $B pull --to Q || return 1
   for f in .sbcloud-Case-Probe-1 .sbcloud-case-probe-1 ".sbcloud-Case-Probe-$$" ".sbcloud-case-probe-$$"; do echo mine > "Q/$f"; done
-  local before after; before=$(cd Q && find . -printf '%p %s %T@\n' | sort)
+  local before after; before=$(listing Q) || { fail "listing Q failed"; return 1; }
   expect 0 $B pull --to Q --plan || return 1
-  after=$(cd Q && find . -printf '%p %s %T@\n' | sort)
+  after=$(listing Q) || { fail "listing Q failed"; return 1; }
   [ "$before" = "$after" ] || { diff <(echo "$before") <(echo "$after"); fail "pull --plan changed the destination"; }
 }
 
@@ -87,7 +101,7 @@ item11() { # Trash failures came after the removal: with the Trash unwritable or
 item3() { # an edit right after a pull (same size and mtime) was overwritten when HEAD moved: it is kept, or a conflict
   # (x written two hours ago, so the racy rule doesn't re-read it; the edit comes within milliseconds of the pull
   #  returning, inside the old 0.5 s trust window: builtins and touch, no interpreter)
-  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  backdate A/x || { fail "backdate A/x failed"; return 1; }; expect 0 $B push A || return 1
   $B pull --to C --delete >out.txt 2>err.txt && touch -r C/x ref && printf 'EDIT\n' > C/x && touch -r ref C/x || { fail "pull or edit failed"; return 1; }
   echo y > A/y; expect 0 $B push A || return 1
   $B sync C >sync.out 2>sync.err; local rc=$?
@@ -144,7 +158,7 @@ item12() { # a permission-only change in a pulled folder was discarded: it reach
 }
 
 item1b() { # (1, pinned for sync's clean pull) theirs rewrote x to other bytes with the same size and mtime: sync brings them
-  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  backdate A/x || { fail "backdate A/x failed"; return 1; }; expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
   touch -r A/x ref && printf 'TTTT\n' > A/x && touch -r ref A/x
   expect 0 $B push A || return 1
@@ -153,7 +167,7 @@ item1b() { # (1, pinned for sync's clean pull) theirs rewrote x to other bytes w
 }
 
 item1c() { # (1, pinned for a merge's restore) the same, while the folder also has a change of its own: the merge brings them
-  touch -d "2 hours ago" A/x; expect 0 $B push A || return 1
+  backdate A/x || { fail "backdate A/x failed"; return 1; }; expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
   touch -r A/x ref && printf 'TTTT\n' > A/x && touch -r ref A/x
   expect 0 $B push A || return 1
@@ -375,6 +389,23 @@ itemi7() { # a state directory that can't hold an index (here a symlinked ~/.sb-
   done
 }
 
+itemm1() { # ls -r of 50,000 paths holds none of them: its peak memory is within 30 MB of a one-folder ls, --json too
+  python3 -c 'import os
+for d in range(50):
+    os.makedirs("A/m%02d" % d, exist_ok=True)
+    for i in range(1000): open("A/m%02d/f%04d" % (d, i), "w").write("")'
+  expect 0 $B push A || return 1
+  peak() { /usr/bin/time -f %M -o rss.txt "$@" > ls.out 2>ls.err || { tail -3 ls.err; return 1; }; echo $(( $(tail -1 rss.txt) / 1024 )); }
+  local one all allj n
+  one=$(peak $B ls) || { fail "ls failed"; return 1; }
+  all=$(peak $B ls -r) || { fail "ls -r failed"; return 1; }
+  [ "$(wc -l < ls.out)" -ge 50050 ] || { fail "ls -r listed $(wc -l < ls.out) paths"; return 1; }
+  allj=$(peak $B --json ls -r) || { fail "ls -r --json failed"; return 1; }
+  n=$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["items"]))' ls.out) || { fail "ls -r --json isn't valid JSON"; return 1; }
+  [ "$n" -ge 50050 ] || { fail "ls -r --json listed $n paths"; return 1; }
+  [ $((all - one)) -le 30 ] && [ $((allj - one)) -le 30 ] || fail "ls -r grew with the listing: $one MB for one folder, $all MB (and $allj MB with --json) for 50,000 paths"
+}
+
 # ---- the index's safety guards, each pinned by a row that fails when its guard is removed
 # (the hook rows need SBH: this binary built with --features test-index-hooks; they fail without it)
 SBH=${SBH:-}
@@ -483,6 +514,49 @@ itemi12() { # a trusted file changed before its record is written (trusted, but 
   [ "$(cat C/d/k)" = keep ] || fail "the next pull trusted the changed file"
 }
 
+# ---- index levels (#683): each command opens the level it needs, and the ids level still deduplicates
+itemd1() { # a second push of the same bytes (mtimes moved) adds no data: the ids level knows the stored blobs
+  touch -d @1500000000 A/x A/d/k A/z
+  $B --json push A > push.json 2>push.err || { tail -3 push.err; fail "the push failed"; return 1; }
+  local c; c=$(python3 -c 'import json,sys;m=json.load(open(sys.argv[1]))["summary"];print(m["data_blobs"], m["data_added_files"], m["files_changed"])' push.json)
+  read -r blobs bytes changed <<< "$c"
+  [ "$changed" -ge 3 ] || { fail "the push didn't see the files as changed ($c)"; return 1; }
+  [ "$blobs" = 0 ] && [ "$bytes" = 0 ] || fail "a push of known bytes added data: $blobs blobs, $bytes bytes"
+}
+itemrs1() { # restore of a regular file failed ("isn't a usable node"): restore brings back its exact bytes
+  printf 'abc' > A/r && printf '\000\001two\n' > A/d/b && expect 0 $B push A || return 1
+  expect 0 $B rm r || return 1; expect 0 $B rm d || return 1
+  expect 0 $B restore r || return 1
+  expect 0 $B cat r || return 1; cmp -s out.txt A/r || { fail "restore r: cat gives other bytes"; return 1; }
+  expect 0 $B restore d || return 1
+  expect 0 $B cat d/b || return 1; cmp -s out.txt A/d/b || { fail "restore d: cat d/b gives other bytes"; return 1; }
+  expect 0 $B pull --to P || return 1; cmp -s P/r A/r && cmp -s P/d/b A/d/b && cmp -s P/d/k A/d/k || fail "a pull after the restores differs"
+}
+
+itemo1() { # a failed final write (file size limit, SIGXFSZ ignored) exited 0 with truncated JSON: now non-zero
+  local f rc
+  for f in "--json ls" "--json ls -r" "--json status"; do
+    ( trap '' XFSZ; ulimit -f 0; exec $B $f > o1.json 2> o1.err ); rc=$?
+    [ $rc != 0 ] || { fail "$f into a full file exited 0 (wrote $(wc -c < o1.json) bytes)"; return 1; }
+  done
+  ( trap '' XFSZ; ulimit -f 0; exec $B ls -r > o1.txt 2> o1.err ); rc=$?
+  [ $rc != 0 ] || fail "ls -r into a full file exited 0"
+}
+
+itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
+  expect 0 $B pull --to P || return 1
+  level() { SBCLOUD_TRACE=1 "$@" >/dev/null 2>trace.txt || true; grep -o "index loaded at [A-Za-z]*" trace.txt | sed 's/index loaded at //' | tr '\n' ' ' | sed 's/ $//'; }
+  local bad=""
+  # (restore with no path only lists the Trash: no index at all)
+  for spec in "Trees:ls" "Trees:ls -r" "Trees:log" "Trees:diff HEAD HEAD" ":restore" "Trees:rm x --plan" \
+              "Ids:status A" "Ids:push A" "Full:cat x" "Full:pull --to P" "Full:sync P"; do
+    local want=${spec%%:*} cmd=${spec#*:} got
+    got=$(level $B $cmd)
+    [ "$got" = "$want" ] || bad="$bad [$cmd: $got, wanted $want]"
+  done
+  [ -z "$bad" ] || fail "levels:$bad"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -490,9 +564,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 d1 lv1 rs1 m1 o1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 d1 lv1 rs1 m1 o1})"

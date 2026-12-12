@@ -62,11 +62,33 @@ pub fn shard_name(mac: &dyn Fn(&[u8]) -> [u8; 32], blob_id_hex: &str, p: usize) 
     Ok(hex::encode(mac(&id))[..p].to_string())
 }
 
-/// The shards of index file `obj`, given its blobs as (blob id, pack id, offset, length, ulen, tree).
+/// Index files a HEAD may name beyond its set's coverage before a compaction merges them into a new set.
+pub const COMPACT_AT: usize = 16;
+/// A compaction that has run longer than this (half the retention grace period for unreferenced locator objects)
+/// gives up without moving HEAD: retention might have collected the set it wrote.
+pub const MAX_COMPACT_SECS: u64 = 12 * 3600;
+
+/// A set's shard-name length for `n` blobs: about 256 entries per shard (2, 3 or 4 hex digits).
+pub fn set_p(n: usize) -> usize {
+    if n <= 256 * 256 {
+        2
+    } else if n <= 256 * 4096 {
+        3
+    } else {
+        4
+    }
+}
+
+/// The delta shards of index file `obj`, given its blobs as (blob id, pack id, offset, length, ulen, tree).
 pub fn build(mac: &dyn Fn(&[u8]) -> [u8; 32], obj: &str, blobs: impl IntoIterator<Item = (String, String, u32, u32, u32, bool)>) -> Result<Vec<Shard>> {
+    build_p(mac, obj, DELTA_P, blobs)
+}
+
+/// The shards of object `obj` with `p`-digit names.
+pub fn build_p(mac: &dyn Fn(&[u8]) -> [u8; 32], obj: &str, p: usize, blobs: impl IntoIterator<Item = (String, String, u32, u32, u32, bool)>) -> Result<Vec<Shard>> {
     let mut by: BTreeMap<String, (Vec<String>, Vec<(String, u32, u32, u32, u32, u8)>)> = BTreeMap::new();
     for (id, pack, offset, length, ulen, tree) in blobs {
-        let name = shard_name(mac, &id, DELTA_P)?;
+        let name = shard_name(mac, &id, p)?;
         let (packs, rows) = by.entry(name).or_default();
         let pi = match packs.iter().position(|p| *p == pack) {
             Some(i) => i,
@@ -155,6 +177,19 @@ mod tests {
             assert_eq!((l.pack, l.offset, l.length, l.ulen, l.tree), (pack(i % 3), u32::from(i) * 100, 50, 40, i % 5 == 0));
         }
         assert_ne!(shard_name(&mac, &id(7), 2).unwrap(), id(7)[..2].to_string());
+    }
+
+    #[test]
+    fn a_set_uses_the_prefix_its_size_calls_for() {
+        assert_eq!(set_p(300), 2);
+        assert_eq!(set_p(65_536), 2);
+        assert_eq!(set_p(65_537), 3);
+        assert_eq!(set_p(2_000_000), 4);
+        let all = build_p(&mac, "set-x", 3, (0..50u8).map(|i| (id(i), pack(0), 0, 50, 40, false))).unwrap();
+        assert!(all.iter().all(|s| s.shard.len() == 3 && s.obj == "set-x"));
+        for s in &all {
+            assert!(parse(&mac, "set-x", &s.shard, &serde_json::to_vec(s).unwrap()).is_ok());
+        }
     }
 
     #[test]

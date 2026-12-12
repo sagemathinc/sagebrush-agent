@@ -79,9 +79,45 @@ itemlx6() { # shard names are keyed: no name is a blob id's own prefix pattern a
   [ "$names" -ge 100 ] || fail "only $names distinct shard names for 300+ blobs"
 }
 
-for ITEM in ${ITEMS:-lx1 lx2 lx3 lx4 lx5 lx6}; do
+# ---- step 2: sets (compaction) and HEAD's locator field
+SBH=${SBH:-}
+headf() { $B --json status > st.json 2>/dev/null; field st.json "head.$1"; }
+allfound() { check || return 1; [ "$(field check.json locator.mismatched)" = 0 ] && [ "$(field check.json locator.found)" = "$(field check.json locator.blobs)" ] || { fail "$1: $(field check.json locator)"; return 1; }; }
+
+itemlx7() { # a compaction covers every index file in one set; every blob is found through it
+  expect 0 $B compact || return 1
+  [ "$(headf locator.covers | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))')" = "$(headf index | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))')" ] || { fail "the set doesn't cover HEAD's index files"; return 1; }
+  allfound "after a compaction" || return 1
+  [ "$(field check.json locator.covered)" -ge 1 ] || fail "nothing covered"
+}
+
+itemlx8() { # a push after a compaction keeps the set (still covering its index files) and adds a delta for its own
+  expect 0 $B compact || return 1
+  local covers; covers=$(headf locator.covers)
+  head -c 5000 /dev/urandom > A/d/later; expect 0 $B push A || return 1
+  [ "$(headf locator.covers)" = "$covers" ] || { fail "the push dropped the set's coverage"; return 1; }
+  allfound "a push after a compaction"
+}
+
+itemlx9() { # a push racing a compaction loses no lookup: the compaction's CAS fails, it starts over and covers the push
+  [ -n "$SBH" ] || { fail "needs SBH, a binary built with --features test-locator-hooks"; return 1; }
+  SBCLOUD_TEST_HOOK=before-locator-cas:8 $SBH --json compact > compact.json 2>compact.err & local pid=$!
+  sleep 3
+  head -c 5000 /dev/urandom > A/d/racer; expect 0 $B push A || { kill $pid; return 1; }
+  wait $pid || { tail -3 compact.err; fail "the compaction failed"; return 1; }
+  [ "$(headf locator.covers | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))')" = "$(headf index | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))')" ] || { fail "the compaction's set doesn't cover the racing push's index file"; return 1; }
+  allfound "after a push raced a compaction"
+}
+
+itemlx10() { # pushes compact on their own once more than COMPACT_AT (16) index files are uncovered
+  local i; for i in $(seq 1 18); do echo "$i" > A/d/p$i; expect 0 $B push A || return 1; done
+  [ -n "$(headf locator.set)" ] && [ "$(headf locator.set)" != None ] || { fail "no set after 18 pushes"; return 1; }
+  allfound "after automatic compaction"
+}
+
+for ITEM in ${ITEMS:-lx1 lx2 lx3 lx4 lx5 lx6 lx7 lx8 lx9 lx10}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (locator, items ${ITEMS:-lx1 lx2 lx3 lx4 lx5 lx6})"
+echo "PASS (locator, items ${ITEMS:-lx1 lx2 lx3 lx4 lx5 lx6 lx7 lx8 lx9 lx10})"

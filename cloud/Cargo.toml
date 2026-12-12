@@ -38,3 +38,5 @@ opt-level = 2
 # (the shared S3 backend's test-only hooks; never in a release build)
 test-loopback-http = []
 test-upload-hooks = []
+# (the chunk locator's compaction hook for its race row; never in a release build)
+test-locator-hooks = []

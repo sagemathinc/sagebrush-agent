@@ -649,7 +649,9 @@ test("a steer held while turn/start awaits its answer: after Stop it is never se
     interrupt(a, "c1");
     await a.until(() => started(a).includes("held then stopped"), "the steer's own turn");
     assert.equal(a.calls("turn/steer").length, 0);
-    assert.ok(receiptsOf(a, "s1").includes("queued:ended"));
+    // (the receipt comes on the agent's stdout and the turn/start through the fake Codex: two pipes, so the receipt
+    //  may be read just after the turn it announced; wait for it rather than read it once)
+    await a.until(() => receiptsOf(a, "s1").includes("queued:ended"), "the steer queued (ended)");
   } finally { a.kill(); }
 });
 

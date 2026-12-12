@@ -1015,8 +1015,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     };
     let base = base_of(s.c, &dir);
     if base.as_deref() == Some(head.snapshot.as_str()) {
-        let dry = backup(s, &dir, Some(&head.snapshot), true, hash)?;
-        if changes(&dry) == 0 && !deleted_since(s, &head.snapshot, &dry)? && !mode_changed(s, &dir, &head.snapshot)? {
+        if unchanged_since(s, &dir, &head.snapshot, hash, out)? {
             out.say(format!("up to date with HEAD {} (generation {})", short(&head.snapshot), head.generation));
             return Ok(Ok(()));
         }
@@ -1025,10 +1024,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     }
     let empty = std::fs::read_dir(&dir)?.next().is_none();
     let clean = match &base {
-        Some(b) => {
-            let dry = backup(s, &dir, Some(b), true, hash)?;
-            changes(&dry) == 0 && !deleted_since(s, b, &dry)? && !mode_changed(s, &dir, b)?
-        }
+        Some(b) => unchanged_since(s, &dir, b, hash, out)?,
         None => empty,
     };
     if clean {
@@ -1111,6 +1107,116 @@ fn mode_changed_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
         }
     }
     Ok(false)
+}
+
+/// Whether folder `dir` is proven unchanged since snapshot `base` without a backup: one single-threaded walk
+/// beside a stream of the base's listing (git status's way; a dry-run backup of 100k files spends seconds handing
+/// files between threads). Proven only when
+/// - every base entry exists locally under its exact name (one of its directory's entries, not merely a name that
+///   resolves) with the same type and mode; a file or symlink with the same mtime, a file the same size, and a
+///   symlink the same target bytes;
+/// - every file is vouched for: its record in the folder's local index vouches for its stat and the base node's
+///   content (`Rec::vouches`, racy window included), or the base node's own inode and ctime (the folder pushed it)
+///   equal its stat, with the same size and mtime, both before the base backup's start less the racy window;
+/// - every local directory has exactly as many entries as the base's (nothing added).
+///
+/// Anything else (no index, an unknown kind of file, a read error) answers false, and the caller runs the backup.
+#[cfg(unix)]
+fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, dir: &Path, base: &str) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    use rustic_core::repofile::NodeType;
+    let Ok(sn) = snapshot(repo, base) else { return Ok(false) };
+    let Ok(root) = repo.node_from_snapshot_and_path(&sn, VOL) else { return Ok(false) };
+    // (the racy rule, as for pulls: a record vouches only for times older than its proof by the racy window, and the
+    //  base's own nodes only for times before its backup started, less the window; never without a backup summary)
+    let own_before = racy_before(&sn);
+    let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
+    let ix = index::Index::open(&index::path_for(&state_dir, &s.c.name, dir)).ok();
+    // (a directory's entries by their exact names: a base name must be one of them, not merely resolve, which on a
+    //  case-folding filesystem it does after a case-only rename; any error reading the directory proves nothing)
+    let names = |p: &Path| -> Option<std::collections::HashSet<std::ffi::OsString>> {
+        std::fs::read_dir(p).ok()?.map(|e| e.ok().map(|e| e.file_name())).collect()
+    };
+    // (directories open on the walk: path, its local entries, entries seen in the base)
+    let Some(n0) = names(dir) else { return Ok(false) };
+    let mut open: Vec<(PathBuf, std::collections::HashSet<std::ffi::OsString>, usize)> = vec![(PathBuf::new(), n0, 0)];
+    let mut o = LsOptions::default();
+    o.recursive = true;
+    for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
+        let Ok((p, n)) = item else { return Ok(false) };
+        let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        while open.last().is_some_and(|(d, _, _)| *d != parent) {
+            let (_, local, seen) = open.pop().unwrap_or_default();
+            if local.len() != seen {
+                return Ok(false);
+            }
+        }
+        let Some(top) = open.last_mut() else { return Ok(false) };
+        if !p.file_name().is_some_and(|f| top.1.contains(f)) {
+            return Ok(false);
+        }
+        top.2 += 1;
+        let local = dir.join(&p);
+        let Ok(md) = std::fs::symlink_metadata(&local) else { return Ok(false) };
+        let mode_ok = n.meta.mode.is_none_or(|m| md.permissions().mode() & 0o7777 == m & 0o7777);
+        // (a file's or symlink's own mtime is part of what a push records: a change to it alone is a change)
+        let mtime_ok = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
+        match &n.node_type {
+            NodeType::Dir => {
+                let Some(k) = names(&local).filter(|_| md.is_dir() && mode_ok) else { return Ok(false) };
+                open.push((p, k, 0));
+            }
+            NodeType::File => {
+                if !md.is_file() || !mode_ok || !mtime_ok || md.len() != n.meta.size {
+                    return Ok(false);
+                }
+                let rec = index::Rec::of(&md, &n);
+                let record = ix.as_ref().and_then(|ix| ix.get(&p).ok().flatten());
+                let own_ids = own_ids(&n, &md) && md.len() == n.meta.size
+                    && md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
+                if !file_unchanged(record.as_ref(), &rec, own_ids, own_before) {
+                    return Ok(false);
+                }
+            }
+            NodeType::Symlink { .. } => {
+                // (the target's exact bytes: as paths, `x` and `x/` compare equal)
+                let same = std::fs::read_link(&local).ok().is_some_and(|t| t.as_os_str() == n.node_type.to_link().as_os_str());
+                if !md.file_type().is_symlink() || !same || !mtime_ok {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(open.into_iter().all(|(_, local, seen)| local.len() == seen))
+}
+
+/// The no-op shortcut's decision for one file whose current stat is `now`: its index record vouches for it (the
+/// same stat and content, older than the record's proof by the racy window), or `own_ids` (its inode and ctime are
+/// the base node's, with the same size and mtime) with both times before the base backup's racy bound.
+fn file_unchanged(record: Option<&index::Rec>, now: &index::Rec, own_ids: bool, own_before: Option<i64>) -> bool {
+    record.is_some_and(|r| r.vouches(now)) || (own_ids && before_racy(now.ctime_ns, now.mtime_ns, own_before))
+}
+
+#[cfg(not(unix))]
+fn proven_unchanged<S: rustic_core::IndexedTree>(_s: &Session, _repo: &Repository<S>, _dir: &Path, _base: &str) -> Result<bool> {
+    Ok(false)
+}
+
+/// Whether folder `dir` has no local changes since `base`: proven by the stat walk when it can be, else by a
+/// dry-run backup (new or changed files), the deletion check and the permission check.
+fn unchanged_since(s: &Session, dir: &Path, base: &str, hash: bool, out: &mut Out) -> Result<bool> {
+    // (the shortcut is opt-in with --fast-pull, like the fast pull itself, until it checks devices and the index's
+    //  blobs (#736); by default every sync runs the backup)
+    let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed);
+    if fast && !hash && with_trees!(s, r => proven_unchanged(s, r, dir, base))? {
+        trace("sync: proven unchanged by the stat walk (no backup)");
+        out.put("proven_unchanged", true);
+        return Ok(true);
+    }
+    out.put("proven_unchanged", false);
+    let dry = backup(s, dir, Some(base), true, hash)?;
+    Ok(changes(&dry) == 0 && !deleted_since(s, base, &dry)? && !mode_changed(s, dir, base)?)
 }
 
 #[cfg(not(unix))]
@@ -1754,6 +1860,18 @@ fn own(_: &rustic_core::repofile::Node, _: &std::fs::Metadata, _: Option<i64>) -
     false
 }
 
+/// Whether a file's inode and ctime are the ones `node` recorded (the own rule without its racy bound).
+#[cfg(unix)]
+fn own_ids(node: &rustic_core::repofile::Node, md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let ctime = jiff::Timestamp::new(md.ctime(), i32::try_from(md.ctime_nsec()).unwrap_or(0)).ok();
+    ctime.is_some() && ctime == node.meta.ctime && md.ino() == node.meta.inode
+}
+#[cfg(not(unix))]
+fn own_ids(_: &rustic_core::repofile::Node, _: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// The own rule's bound for nodes of snapshot `snap`: its backup's start, less the racy window; None for a snapshot
 /// without a backup summary.
 fn racy_before(snap: &SnapshotFile) -> Option<i64> {
@@ -1783,7 +1901,7 @@ fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFil
 /// `SBCLOUD_TEST_HOOK=<point>:<path>` scribbles over the start of file `<path>` (relative to the folder), keeping
 /// its size and mtime, when the pull reaches `<point>`: `after-trust` (the trust decisions are made, nothing is
 /// recorded yet), `before-stat` (the restore wrote the file; its record is next), `between-stats` (its bytes were
-/// read back; the second stat is next).
+/// read back; the second stat is next), `before-wait` (the proof's racy wait starts).
 #[cfg(feature = "test-index-hooks")]
 fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
     let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
@@ -1792,6 +1910,13 @@ fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
         return;
     }
     let f = dir.join(target);
+    // (SBCLOUD_TEST_HOOK_MTIME=<seconds>: change only the file's mtime, to that, instead)
+    if let Some(secs) = std::env::var("SBCLOUD_TEST_HOOK_MTIME").ok().and_then(|v| v.parse::<u64>().ok()) {
+        if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
+            let _ = h.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        }
+        return;
+    }
     let Ok(md) = std::fs::metadata(&f) else { return };
     let n = usize::try_from(md.len().min(4)).unwrap_or(0);
     if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
@@ -1944,6 +2069,7 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
         let Some(last) = chunk.last() else { break };
         after = last.0.clone();
         if !waited {
+            test_hook("before-wait", dir, None);
             std::thread::sleep(std::time::Duration::from_nanos(u64::try_from(index::RACY_NS).unwrap_or(0) + 100_000_000));
             waited = true;
         }
@@ -2172,6 +2298,29 @@ mod path_tests {
         assert!(!before_racy(b + 5, b + 5, Some(b)));
         // (no bound: a snapshot without a backup summary never vouches by its nodes' own inodes and ctimes)
         assert!(!before_racy(0, 0, None));
+    }
+
+    #[test]
+    fn the_shortcut_never_proves_a_file_changed_in_the_same_tick_as_its_proof() {
+        // (a coarse-ctime filesystem: a same-size rewrite in the same tick keeps ctime and mtime, so the stat is
+        //  identical; only the racy window tells it apart)
+        let t = 100 * index::RACY_NS;
+        let stat = |c: i64, m: i64| index::Rec { ino: 9, ctime_ns: c, size: 4, mtime_ns: m, content: [3; 32], recorded_ns: 0 };
+        let rec = |s: index::Rec| index::Rec { recorded_ns: t, ..s };
+        // by record: old enough
+        let old = stat(t - 3 * index::RACY_NS, t - 4 * index::RACY_NS);
+        assert!(file_unchanged(Some(&rec(old)), &old, false, None));
+        // by record: the same tick as the proof (within the window): not proven, though the stat is identical
+        let same_tick = stat(t - index::RACY_NS / 4, t - index::RACY_NS / 4);
+        assert!(!file_unchanged(Some(&rec(same_tick)), &same_tick, false, None));
+        // by own ids: old enough before the base backup, yes; in its racy window, no; no backup summary, never
+        let bound = Some(t - index::RACY_NS);
+        assert!(file_unchanged(None, &old, true, bound));
+        let late = stat(t - index::RACY_NS / 2, t - 5 * index::RACY_NS);
+        assert!(!file_unchanged(None, &late, true, bound));
+        assert!(!file_unchanged(None, &old, true, None));
+        // neither: no record, not its own
+        assert!(!file_unchanged(None, &old, false, bound));
     }
 
     #[test]

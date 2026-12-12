@@ -608,6 +608,26 @@ itemd1() { # a second push of the same bytes (mtimes moved) adds no data: the id
   [ "$changed" -ge 3 ] || { fail "the push didn't see the files as changed ($c)"; return 1; }
   [ "$blobs" = 0 ] && [ "$bytes" = 0 ] || fail "a push of known bytes added data: $blobs blobs, $bytes bytes"
 }
+itemrs1() { # restore of a regular file failed ("isn't a usable node"): restore brings back its exact bytes
+  printf 'abc' > A/r && printf '\000\001two\n' > A/d/b && expect 0 $B push A || return 1
+  expect 0 $B rm r || return 1; expect 0 $B rm d || return 1
+  expect 0 $B restore r || return 1
+  expect 0 $B cat r || return 1; cmp -s out.txt A/r || { fail "restore r: cat gives other bytes"; return 1; }
+  expect 0 $B restore d || return 1
+  expect 0 $B cat d/b || return 1; cmp -s out.txt A/d/b || { fail "restore d: cat d/b gives other bytes"; return 1; }
+  expect 0 $B pull --to P || return 1; cmp -s P/r A/r && cmp -s P/d/b A/d/b && cmp -s P/d/k A/d/k || fail "a pull after the restores differs"
+}
+
+itemo1() { # a failed final write (file size limit, SIGXFSZ ignored) exited 0 with truncated JSON: now non-zero
+  local f rc
+  for f in "--json ls" "--json ls -r" "--json status"; do
+    ( trap '' XFSZ; ulimit -f 0; exec $B $f > o1.json 2> o1.err ); rc=$?
+    [ $rc != 0 ] || { fail "$f into a full file exited 0 (wrote $(wc -c < o1.json) bytes)"; return 1; }
+  done
+  ( trap '' XFSZ; ulimit -f 0; exec $B ls -r > o1.txt 2> o1.err ); rc=$?
+  [ $rc != 0 ] || fail "ls -r into a full file exited 0"
+}
+
 itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
   expect 0 $B pull --to P || return 1
   level() { SBCLOUD_TRACE=1 "$@" >/dev/null 2>trace.txt || true; grep -o "index loaded at [A-Za-z]*" trace.txt | sed 's/index loaded at //' | tr '\n' ' ' | sed 's/ $//'; }
@@ -629,9 +649,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 m1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 m1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16})"

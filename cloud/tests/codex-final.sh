@@ -453,6 +453,85 @@ itemn9() { # a file replaced by cp -p (other bytes, same size and mtime, a new i
   [ "$(headcat x)" = BBBB ] || fail "the replacement wasn't pushed (HEAD has $(headcat x))"
 }
 
+# ---- the index's safety guards, each pinned by a row that fails when its guard is removed
+# (the hook rows need SBH: this binary built with --features test-index-hooks; they fail without it)
+SBH=${SBH:-}
+needhooks() { [ -n "$SBH" ] && [ -x "$SBH" ] || { fail "needs SBH, a binary built with --features test-index-hooks"; return 1; }; }
+# (whether the index has a row for path $1: yes/no)
+hasrow() { python3 -c 'import sqlite3,sys
+c=sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+print("yes" if c.execute("select count(*) from files where path=?", (sys.argv[2].encode(),)).fetchone()[0] else "no")' "$(ixfile)" "$1"; }
+# (rewrite file $1 with $2, keeping its size and mtime)
+samestat() { python3 -c 'import os,sys
+p=sys.argv[1]; st=os.stat(p); open(p,"w").write(sys.argv[2]); os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))' "$1" "$2"; }
+# (damage the index's pages: mode "interior" zeroes every page but the header page, the table's root and its
+#  leftmost leaf, so it opens but lookups fail; mode "root" zeroes the table's root page, so it can't be opened)
+damage() { python3 - "$(ixfile)" "$1" <<'PY'
+import os, sqlite3, struct, sys
+path, mode = sys.argv[1], sys.argv[2]
+for ext in ("-wal", "-shm"):
+    if os.path.exists(path + ext): os.remove(path + ext)
+c = sqlite3.connect(path); root = c.execute("select rootpage from sqlite_master where name='files'").fetchone()[0]; c.close()
+data = bytearray(open(path, "rb").read()); size = struct.unpack(">H", data[16:18])[0] or 65536
+pages = len(data) // size
+def page(n): return data[(n - 1) * size: n * size]
+keep = {1, root}
+rp = page(root); off = 100 if root == 1 else 0
+if rp[off] == 0x02:  # an interior index page: the first cell's left child is the leftmost subtree
+    cell = struct.unpack(">H", rp[off + 12: off + 14])[0]
+    keep.add(struct.unpack(">I", rp[cell: cell + 4])[0])
+targets = [root] if mode == "root" else [n for n in range(1, pages + 1) if n not in keep]
+assert targets and pages > 3, (pages, keep)
+for n in targets: data[(n - 1) * size: n * size] = bytes(size)
+open(path, "wb").write(data)
+PY
+}
+verify_all() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("verify_all",""))' "$1"; }
+manyfiles() { python3 -c 'import os
+for i in range(3000): open("A/r%04d" % i, "w").write("r%d\n" % i)'; }
+
+itemi8() { # a lookup that fails (damaged interior pages, valid header) vouches for nothing: the file is read
+  manyfiles; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  samestat C/r2999 "XXXXX"
+  damage interior || { fail "couldn't damage the index"; return 1; }
+  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull failed"; return 1; }
+  [ "$(cat C/r2999)" = r2999 ] || { fail "a file whose lookup failed was trusted"; return 1; }
+  verify_all pull.json | grep -q damaged || fail "the pull didn't say the index is damaged ($(verify_all pull.json))"
+}
+itemi9() { # open() refuses an index whose table root is damaged, before any lookup, saying so
+  manyfiles; expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  damage root || { fail "couldn't damage the index"; return 1; }
+  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull failed"; return 1; }
+  verify_all pull.json | grep -q "^the local index is damaged (" || fail "open() didn't refuse the index ($(verify_all pull.json))"
+}
+itemi10() { # a file whose bytes don't match after the restore wrote it (changed before its record) gets no row
+  needhooks || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo TTTT > A/x; expect 0 $B push A || return 1
+  SBCLOUD_TEST_HOOK=before-stat:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  [ "$(hasrow x)" = no ] || { fail "a file that didn't match its node was recorded"; return 1; }
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(cat C/x)" = TTTT ] || fail "the next pull trusted the unmatched file"
+}
+itemi11() { # a file changed between the two stats gets no row
+  needhooks || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo TTTT > A/x; expect 0 $B push A || return 1
+  SBCLOUD_TEST_HOOK=between-stats:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  [ "$(hasrow x)" = no ] || fail "a file changed between its two stats was recorded"
+}
+itemi12() { # a trusted file changed before its record is written (trusted, but no longer proved) gets no row
+  needhooks || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(hasrow d/k)" = yes ] || { fail "the first pull didn't record d/k"; return 1; }
+  SBCLOUD_TEST_HOOK=after-trust:d/k $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  [ "$(hasrow d/k)" = no ] || { fail "a trusted file changed before its record was recorded"; return 1; }
+  expect 0 $B $FAST pull --to C --delete || return 1
+  [ "$(cat C/d/k)" = keep ] || fail "the next pull trusted the changed file"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -460,9 +539,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 m1 n1 n2 n3 n4 n5 n6 n7 n8 n9}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 m1 n1 n2 n3 n4 n5 n6 n7 n8 n9}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 m1 n1 n2 n3 n4 n5 n6 n7 n8 n9})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 m1 n1 n2 n3 n4 n5 n6 n7 n8 n9})"

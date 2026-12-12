@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
 import { PassThrough, Writable } from "node:stream";
@@ -68,6 +69,22 @@ const VECTORS = [
   ["settings.local.json CLAUDE_CODE_USE_BEDROCK with its base URL", (url) => ["settings.local.json", { env: { CLAUDE_CODE_USE_BEDROCK: "1", CLAUDE_CODE_SKIP_BEDROCK_AUTH: "1", AWS_REGION: "us-east-1", ANTHROPIC_BEDROCK_BASE_URL: url } }], "hits"],
 ];
 
+// (this process's descendants: the SDK's CLI processes and whatever they started, by pgrep -P, Linux and macOS)
+function descendants(pid = process.pid) {
+  let kids = [];
+  try { kids = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).split("\n").filter(Boolean).map(Number); } catch {}
+  return kids.flatMap((k) => [k, ...descendants(k)]);
+}
+// (wait until the CLIs a run started have exited: one still exiting writes into the shared HOME, CLAUDE_CONFIG_DIR and
+//  TMPDIR after server.close(), which brought the directory back after its removal (#807). At most `ms`; then any
+//  still alive are killed, so none outlives the test)
+async function childrenGone(ms = 20_000) {
+  const t0 = Date.now();
+  while (descendants().length && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
+  for (const pid of descendants()) try { process.kill(pid, "SIGKILL"); } catch {}
+  while (descendants().length && Date.now() - t0 < ms + 5_000) await new Promise((r) => setTimeout(r, 100));
+}
+
 // (the SDK itself, the folder's settings loaded and nothing pinned: whether the vector took effect)
 async function control(vector, live) {
   const l = await listeners();
@@ -82,7 +99,14 @@ async function control(vector, live) {
     } catch {}
     clearTimeout(t);
     return live === "hits" ? l.hits.length > 0 : f.helperRan();
-  } finally { l.close(); f.cleanup(); }
+  } finally { l.close(); pending.push(f.cleanup); }
+}
+// (the control runs' folders, removed once every run's CLI has exited: the runs go side by side, so one run waiting on
+//  the others' children here, or killing them, would cut another run short)
+const pending = [];
+async function settle() {
+  await childrenGone();
+  for (const cleanup of pending.splice(0)) cleanup();
 }
 
 // (the agent as the runner runs it in SDK mode: its server, the SDK's query behind the same guard (here with a longer
@@ -128,13 +152,15 @@ async function natives(vectors) {
         input.end();
         await server.close();
         vl.close();
-        f.cleanup();
       }
     })).then((r) => r.map((x) => ({ ...x, connects: [...l.connects] })));
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
     l.close();
+    await childrenGone();
+    // (each run's folder too, only now: its CLI's cwd was in it)
+    for (const { f } of runs) f.cleanup();
     rmSync(shared, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   }
 }
@@ -142,7 +168,8 @@ async function natives(vectors) {
 // (each row's runs side by side: the pinned CLI's start waits on its own requests to the default endpoint, which the
 //  recorder refuses, for about 20 seconds)
 test("control: with the folder's settings loaded and nothing pinned, each vector takes effect (the fixtures are live)", { skip, timeout: 180_000 }, async () => {
-  const got = await Promise.all(VECTORS.map(([, vector, live]) => control(vector, live)));
+  let got;
+  try { got = await Promise.all(VECTORS.map(([, vector, live]) => control(vector, live))); } finally { await settle(); }
   assert.deepEqual(Object.fromEntries(VECTORS.map(([name], i) => [name, got[i]])), Object.fromEntries(VECTORS.map(([name]) => [name, true])));
 });
 

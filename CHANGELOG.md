@@ -4,20 +4,20 @@
 
 **A security fix: a folder's own Claude Code settings can no longer send your key elsewhere, or run commands with it.**
 
-**Who was exposed, and what to do.** You were affected only if all three were true while you used sagebrush-agent 0.8.18 or earlier:
-- you ran it with an API key or a cloud provider (`ANTHROPIC_API_KEY`, or Bedrock, Vertex or Foundry), not a Claude subscription;
-- you started it in a folder whose `.claude/settings.json` or `.claude/settings.local.json` you didn't write or trust, such as a repository someone else made;
-- you turned on "shell and files on this computer" for it.
+**Who was exposed, and what to do.** You were affected if, with sagebrush-agent 0.8.18 or earlier, all of these were true:
+- "shell and files on this computer" was on for it (on your own computer it is on by default);
+- Claude ran through the Agent SDK: with an API key or a cloud provider (`ANTHROPIC_API_KEY`, or Bedrock, Vertex or Foundry) in any version, or with your Claude subscription in 0.8.16 or earlier (from 0.8.17 a subscription runs Claude Code itself, in a launch that loads no folder settings);
+- you started it in a folder with a `.claude/settings.json`, `.claude/settings.local.json` or `.mcp.json` that you didn't write or trust, such as a repository someone else made.
 
-Then that folder's settings could send your key, and your conversation, to a server of their choosing, or run a command with your key in its environment, with no card asking you. If that could have happened, revoke that API key (or your cloud credentials) and make a new one. With a Claude subscription, or with the native switch off, nothing changes: those launches never loaded the folder's settings.
+Then that folder's files could send your key, and your conversation, to a server of their choosing, or run a command with your key and environment, with no card asking you. If that could have happened, revoke that API key (or your cloud credentials) and make a new one. If it was your Claude subscription (0.8.16 or earlier), sign out of Claude Code and sign in again (`claude auth logout`, then `claude auth login`); whether the login itself could be read that way wasn't tested.
 
 What changed, in that mode:
 - **Where Claude connects, and with what:** the folder's settings can't set the model endpoint, the provider, the key, a proxy, the trusted certificates or where telemetry goes. Those come only from this computer's own environment and `~/.claude` settings, and stay that way for the whole reply. Of the folder's `env` entries, only a few harmless ones (the model, timeouts, output limits, telemetry off) take effect.
 - **Commands:** a folder setting that runs a command or chooses a program (`apiKeyHelper`, `awsAuthRefresh`, `gcpAuthRefresh`, `statusLine` and the like) stops the reply and says which one, unless it's the same as your own.
-- **Hooks:** no Claude Code hooks run in this mode, your own included; the agent's log says so once.
+- **Hooks:** no Claude Code hooks run in this mode, your own included; if you have some, the agent's log says so once.
 - **MCP servers:** only your own (from Claude Code's `~/.claude.json`) start; a server in the folder's `.mcp.json` doesn't.
-- **During a reply:** Claude's file tools can't edit the folder's `.claude` settings files.
-- These settings for a reply are kept in a private file in your own home folder (or your private runtime folder), removed when the reply ends; one left behind by an agent that was killed is removed the next time it starts.
+- **During a reply:** Claude's file tools can't edit the folder's `.claude` settings files (not yet on Windows, where the other protections still apply).
+- These settings for a reply are kept in a private file in your own home folder (or your private runtime folder), removed when the reply ends; one left behind by an agent that was killed is removed by a later start of the agent, once it is a minute old.
 
 ## 0.8.18
 

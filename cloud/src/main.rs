@@ -1206,7 +1206,10 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(_s: &Session, _repo: &Repositor
 /// Whether folder `dir` has no local changes since `base`: proven by the stat walk when it can be, else by a
 /// dry-run backup (new or changed files), the deletion check and the permission check.
 fn unchanged_since(s: &Session, dir: &Path, base: &str, hash: bool, out: &mut Out) -> Result<bool> {
-    if !hash && with_trees!(s, r => proven_unchanged(s, r, dir, base))? {
+    // (the shortcut is opt-in with --fast-pull, like the fast pull itself, until it checks devices and the index's
+    //  blobs (#736); by default every sync runs the backup)
+    let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed);
+    if fast && !hash && with_trees!(s, r => proven_unchanged(s, r, dir, base))? {
         trace("sync: proven unchanged by the stat walk (no backup)");
         out.put("proven_unchanged", true);
         return Ok(true);

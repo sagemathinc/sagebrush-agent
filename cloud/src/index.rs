@@ -93,9 +93,29 @@ impl Rec {
     }
 }
 
-/// The time now, in ns since the epoch.
+/// Whether a file the restore only verified is proved by that read, so it can be recorded without a second read: its
+/// stat now (`now`) is the one it had just before the read began (`pre`), so nothing changed it since (a write moves
+/// ctime, whatever the clocks say), and both its times are older than `t0` (the filesystem's own clock, read before
+/// any verifying read) by the racy window, so a rewrite in the same timestamp tick, on a filesystem with coarse
+/// timestamps, would show too (#871 HOLD: a client-side `t0` and no stat comparison lost an edit under clock skew).
+pub fn proven_by_read(pre: &rustic_core::FileStat, now: &Rec, t0: i64) -> bool {
+    pre.ino == now.ino
+        && pre.ctime_ns == now.ctime_ns
+        && pre.mtime_ns == now.mtime_ns
+        && pre.size == now.size
+        && pre.ctime_ns < t0 - RACY_NS
+        && pre.mtime_ns < t0 - RACY_NS
+}
+
+/// The time now, in ns since the epoch. (With the test hooks built in, `SBCLOUD_TEST_CLOCK_OFFSET_MS` moves this
+/// machine's clock against the filesystem's, as on NFS or SMB with a skewed server.)
 pub fn now_ns() -> i64 {
-    jiff::Timestamp::now().as_nanosecond().try_into().unwrap_or(i64::MAX)
+    let now: i64 = jiff::Timestamp::now().as_nanosecond().try_into().unwrap_or(i64::MAX);
+    #[cfg(feature = "test-index-hooks")]
+    if let Some(ms) = std::env::var("SBCLOUD_TEST_CLOCK_OFFSET_MS").ok().and_then(|v| v.parse::<i64>().ok()) {
+        return now.saturating_add(ms.saturating_mul(1_000_000));
+    }
+    now
 }
 
 /// Whether `p` (a directory, or the index file) is safe to trust: not a symlink, owned by this user, and not
@@ -421,6 +441,31 @@ mod tests {
 
     fn rec(n: u64) -> Rec {
         Rec { ino: n, ctime_ns: 10 + n as i64, size: 100 + n, mtime_ns: 1000 + n as i64, content: [n as u8; 32], recorded_ns: 0 }
+    }
+
+    #[test]
+    fn a_verified_file_is_proved_by_its_read_only_with_its_pre_read_stat_and_older_than_t0_by_the_racy_window() {
+        let t0 = 100 * RACY_NS;
+        let pre = rustic_core::FileStat { ino: 7, ctime_ns: t0 - 3 * RACY_NS, mtime_ns: t0 - 4 * RACY_NS, size: 5 };
+        let now = Rec { ino: 7, ctime_ns: pre.ctime_ns, size: 5, mtime_ns: pre.mtime_ns, content: [1; 32], recorded_ns: 0 };
+        assert!(proven_by_read(&pre, &now, t0));
+        // (any change of the stat since the read began: not proved)
+        assert!(!proven_by_read(&pre, &Rec { ino: 8, ..now }, t0));
+        assert!(!proven_by_read(&pre, &Rec { ctime_ns: now.ctime_ns + 1, ..now }, t0));
+        assert!(!proven_by_read(&pre, &Rec { mtime_ns: now.mtime_ns + 1, ..now }, t0));
+        assert!(!proven_by_read(&pre, &Rec { size: 6, ..now }, t0));
+        // (times within the racy window of t0, even unchanged: not proved; just outside it: proved)
+        let at = |c: i64, m: i64| {
+            let pre = rustic_core::FileStat { ctime_ns: c, mtime_ns: m, ..pre };
+            proven_by_read(&pre, &Rec { ctime_ns: c, mtime_ns: m, ..now }, t0)
+        };
+        assert!(!at(t0 - RACY_NS, pre.mtime_ns));
+        assert!(!at(t0 - RACY_NS + 1, pre.mtime_ns));
+        assert!(at(t0 - RACY_NS - 1, pre.mtime_ns));
+        assert!(!at(pre.ctime_ns, t0 - RACY_NS));
+        assert!(at(pre.ctime_ns, t0 - RACY_NS - 1));
+        assert!(!at(t0 - RACY_NS * 3 / 4, pre.mtime_ns));
+        assert!(!at(pre.ctime_ns, t0 - RACY_NS * 3 / 4));
     }
 
     #[test]

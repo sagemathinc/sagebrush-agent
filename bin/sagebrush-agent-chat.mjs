@@ -26,7 +26,7 @@
 // code over stdin, and the agent prints only {"v":1,"listening":<port>} on stdout. The end of stdin stops it.
 
 import { fileURLToPath } from "node:url";
-import { AgentServer, DEFAULT_ORIGINS, TEXT } from "../lib/server.mjs";
+import { AgentServer, DEFAULT_ORIGINS, TEXT, sweepLaunchDirs } from "../lib/server.mjs";
 import { stdinChunks } from "../lib/stdio.mjs";
 import { pairOrigin, readPairLine } from "../lib/pair-stdin.mjs";
 import { stdioOutput } from "../lib/stdout-thread.mjs";
@@ -175,6 +175,7 @@ if (process.env.SAGEBRUSH_AGENT_FAKE === "1") {
 }
 
 if (stdio) {
+  sweepLaunchDirs(); // (launch settings a killed agent left behind)
   const server = new AgentServer({ query, deleteSession, stdio: true, resolver, ...(codex ? { name: "Codex", client: "codex-app-server" } : { client }) });
   server.createServer = createServer;
   server.mcpSource = mcpSource;
@@ -250,6 +251,7 @@ if (!appCode && claude?.mode === "cli") {
     process.exit(3);
   }
 }
+sweepLaunchDirs(); // (launch settings a killed agent left behind)
 const server = new AgentServer({ port, origins, query, deleteSession, client });
 server.createServer = createServer;
 server.mcpSource = mcpSource;

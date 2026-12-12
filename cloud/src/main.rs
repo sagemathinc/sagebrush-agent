@@ -1112,7 +1112,9 @@ fn mode_changed_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
 /// Whether folder `dir` is proven unchanged since snapshot `base` without a backup: one single-threaded walk
 /// beside a stream of the base's listing (git status's way; a dry-run backup of 100k files spends seconds handing
 /// files between threads). Proven only when
-/// - every base entry exists locally with the same type and mode (and a symlink, the same target);
+/// - every base entry exists locally under its exact name (one of its directory's entries, not merely a name that
+///   resolves) with the same type and mode; a file or symlink with the same mtime, a file the same size, and a
+///   symlink the same target bytes;
 /// - every file is vouched for: its record in the folder's local index vouches for its stat and the base node's
 ///   content (`Rec::vouches`, racy window included), or the base node's own inode and ctime (the folder pushed it)
 ///   equal its stat, with the same size and mtime, both before the base backup's start less the racy window;
@@ -1130,10 +1132,14 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
     let own_before = racy_before(&sn);
     let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
     let ix = index::Index::open(&index::path_for(&state_dir, &s.c.name, dir)).ok();
-    let count = |p: &Path| std::fs::read_dir(p).map(|d| d.count()).ok();
-    // (directories open on the walk: path, entries found locally, entries seen in the base)
-    let Some(n0) = count(dir) else { return Ok(false) };
-    let mut open: Vec<(PathBuf, usize, usize)> = vec![(PathBuf::new(), n0, 0)];
+    // (a directory's entries by their exact names: a base name must be one of them, not merely resolve, which on a
+    //  case-folding filesystem it does after a case-only rename; any error reading the directory proves nothing)
+    let names = |p: &Path| -> Option<std::collections::HashSet<std::ffi::OsString>> {
+        std::fs::read_dir(p).ok()?.map(|e| e.ok().map(|e| e.file_name())).collect()
+    };
+    // (directories open on the walk: path, its local entries, entries seen in the base)
+    let Some(n0) = names(dir) else { return Ok(false) };
+    let mut open: Vec<(PathBuf, std::collections::HashSet<std::ffi::OsString>, usize)> = vec![(PathBuf::new(), n0, 0)];
     let mut o = LsOptions::default();
     o.recursive = true;
     for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
@@ -1141,22 +1147,27 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
         let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
         while open.last().is_some_and(|(d, _, _)| *d != parent) {
             let (_, local, seen) = open.pop().unwrap_or_default();
-            if local != seen {
+            if local.len() != seen {
                 return Ok(false);
             }
         }
         let Some(top) = open.last_mut() else { return Ok(false) };
+        if !p.file_name().is_some_and(|f| top.1.contains(f)) {
+            return Ok(false);
+        }
         top.2 += 1;
         let local = dir.join(&p);
         let Ok(md) = std::fs::symlink_metadata(&local) else { return Ok(false) };
         let mode_ok = n.meta.mode.is_none_or(|m| md.permissions().mode() & 0o7777 == m & 0o7777);
+        // (a file's or symlink's own mtime is part of what a push records: a change to it alone is a change)
+        let mtime_ok = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
         match &n.node_type {
             NodeType::Dir => {
-                let Some(k) = count(&local).filter(|_| md.is_dir() && mode_ok) else { return Ok(false) };
+                let Some(k) = names(&local).filter(|_| md.is_dir() && mode_ok) else { return Ok(false) };
                 open.push((p, k, 0));
             }
             NodeType::File => {
-                if !md.is_file() || !mode_ok {
+                if !md.is_file() || !mode_ok || !mtime_ok || md.len() != n.meta.size {
                     return Ok(false);
                 }
                 let rec = index::Rec::of(&md, &n);
@@ -1168,14 +1179,16 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
                 }
             }
             NodeType::Symlink { .. } => {
-                if !md.file_type().is_symlink() || std::fs::read_link(&local).ok().as_deref() != Some(n.node_type.to_link()) {
+                // (the target's exact bytes: as paths, `x` and `x/` compare equal)
+                let same = std::fs::read_link(&local).ok().is_some_and(|t| t.as_os_str() == n.node_type.to_link().as_os_str());
+                if !md.file_type().is_symlink() || !same || !mtime_ok {
                     return Ok(false);
                 }
             }
             _ => return Ok(false),
         }
     }
-    Ok(open.into_iter().all(|(_, local, seen)| local == seen))
+    Ok(open.into_iter().all(|(_, local, seen)| local.len() == seen))
 }
 
 /// The no-op shortcut's decision for one file whose current stat is `now`: its index record vouches for it (the
@@ -1885,7 +1898,7 @@ fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFil
 /// `SBCLOUD_TEST_HOOK=<point>:<path>` scribbles over the start of file `<path>` (relative to the folder), keeping
 /// its size and mtime, when the pull reaches `<point>`: `after-trust` (the trust decisions are made, nothing is
 /// recorded yet), `before-stat` (the restore wrote the file; its record is next), `between-stats` (its bytes were
-/// read back; the second stat is next).
+/// read back; the second stat is next), `before-wait` (the proof's racy wait starts).
 #[cfg(feature = "test-index-hooks")]
 fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
     let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
@@ -1894,6 +1907,13 @@ fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
         return;
     }
     let f = dir.join(target);
+    // (SBCLOUD_TEST_HOOK_MTIME=<seconds>: change only the file's mtime, to that, instead)
+    if let Some(secs) = std::env::var("SBCLOUD_TEST_HOOK_MTIME").ok().and_then(|v| v.parse::<u64>().ok()) {
+        if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
+            let _ = h.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        }
+        return;
+    }
     let Ok(md) = std::fs::metadata(&f) else { return };
     let n = usize::try_from(md.len().min(4)).unwrap_or(0);
     if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
@@ -2046,6 +2066,7 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
         let Some(last) = chunk.last() else { break };
         after = last.0.clone();
         if !waited {
+            test_hook("before-wait", dir, None);
             std::thread::sleep(std::time::Duration::from_nanos(u64::try_from(index::RACY_NS).unwrap_or(0) + 100_000_000));
             waited = true;
         }

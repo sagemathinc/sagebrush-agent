@@ -493,7 +493,8 @@ itemn21() { # a new file at the folder's root (the last directory the walk close
 itemn17() { # a symlink retargeted from x to x/ (equal as paths, different bytes): not proven, and pushed
   linked || return 1
   # (the link's own mtime kept, as rsync -a and cp -a do: only the target's bytes differ)
-  python3 -c 'import os;st=os.lstat("C/l");os.unlink("C/l");os.symlink("x/","C/l");os.utime("C/l",ns=(st.st_atime_ns,st.st_mtime_ns),follow_symlinks=False)'
+  python3 -c 'import os;st=os.lstat("C/l");os.unlink("C/l");os.symlink("x/","C/l");os.utime("C/l",ns=(st.st_atime_ns,st.st_mtime_ns),follow_symlinks=False)' \
+    || { fail "retargeting the link with its mtime kept failed"; return 1; }
   [ "$(syncj)" = False ] || { fail "a symlink retargeted to x/ was proven unchanged"; return 1; }
   rm -rf D && expect 0 $B pull --to D || return 1
   [ "$(readlink D/l)" = x/ ] || fail "the new target wasn't pushed (HEAD has $(readlink D/l))"

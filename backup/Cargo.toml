@@ -45,3 +45,15 @@ test-upload-hooks = []
 lto = true
 codegen-units = 1
 strip = true
+
+# The tests' repositories use the real scrypt key derivation, which unoptimized takes seconds per key; with it at
+# opt-level 0 the S3 integration tests ran about 21 minutes in CI, most of the PR wall time. Only the key-derivation
+# crates are optimized, in test and dev builds; the release profile above is unchanged.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3

@@ -2278,6 +2278,13 @@ fn main() {
         let _ = simplelog::TermLogger::init(lf, cfg, simplelog::TerminalMode::Stderr, simplelog::ColorChoice::Never);
     }
     let cli = Cli::parse();
+    // (sb cloud ships for unix only: the local index that per-file trust needs is unix-only. Elsewhere every pull reads
+    //  every file, and an edit made during a pull that keeps size and mtime can still be taken for the pull's write)
+    if cli.fast_pull && !cfg!(unix) {
+        eprintln!("sb-cloud: --fast-pull needs unix (its local index); this build isn't supported here: every pull reads every \
+                   file, and an edit made during a pull that keeps size and mtime can be taken for the pull's write (#783)");
+        std::process::exit(2);
+    }
     FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
     let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });

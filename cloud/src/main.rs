@@ -8,6 +8,7 @@
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
 mod keyring;
+mod locator;
 // (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
 //  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
 #[path = "../../backup/src/config.rs"]
@@ -87,6 +88,9 @@ enum Cmd {
     Restore { path: Option<String>, #[arg(long)] plan: bool },
     /// The base registry: each synced folder's base snapshot (what retention must keep)
     Bases,
+    /// (tests) Look every blob of HEAD's index files up through the chunk locator, and compare with the index
+    #[command(hide = true)]
+    LocatorCheck,
     /// Files changed between two versions: REV is HEAD, HEAD~N, a snapshot id, or base:DIR (what DIR last matched).
     /// Default: base:. (or HEAD~1) to HEAD — "what did the others change since I last synced"
     Diff { from: Option<String>, to: Option<String> },
@@ -652,7 +656,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     };
     let _ = std::fs::remove_file(&marker);
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
-    let index = repo_index_ids(s)?;
+    let index = head_index(s, h.head.as_ref().map(|h| h.index.as_slice()).unwrap_or(&[]), out)?;
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
     if !cas_head(&s.op, &new, h.etag.as_deref())? {
         return Ok(Err(Stale(format!(
@@ -1021,6 +1025,94 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
 }
 
 /// The index files now (one listing, on writes only): everything this commit's snapshot needs is among them.
+/// The index files the next HEAD names, with the chunk locator's deltas written first for those the previous HEAD
+/// (`prev`) didn't name (locator.rs): a reader of the new HEAD then finds their blobs without loading them. The locator
+/// is a cache: if writing it fails, the commit goes ahead (readers use the index file) and `--json` says so.
+fn head_index(s: &Session, prev: &[String], out: &mut Out) -> Result<Vec<String>> {
+    let ids = repo_index_ids(s)?;
+    let new: Vec<&String> = ids.iter().filter(|i| !prev.contains(i)).collect();
+    match write_deltas(s, &new) {
+        Ok((objects, shards, blobs)) => out.put("locator_written", serde_json::json!({"objects": objects, "shards": shards, "blobs": blobs})),
+        Err(e) => {
+            trace(&format!("locator: deltas not written ({e})"));
+            out.put("locator_error", e.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+/// Write the deltas of index files `ids`: (objects, shards, blobs) written.
+fn write_deltas(s: &Session, ids: &[&String]) -> Result<(usize, usize, usize)> {
+    let (mut shards_n, mut blobs_n) = (0, 0);
+    let repo = s.repo()?;
+    let mac = |d: &[u8]| repo.extension_mac(locator::CONTEXT, d);
+    for id in ids {
+        let ix: rustic_core::repofile::IndexFile = repo
+            .get_file(&rustic_core::repofile::IndexId::from(id.parse::<rustic_core::Id>().map_err(|e| anyhow!("index id {id}: {e:?}"))?))
+            .map_err(|e| anyhow!("index file {id}: {e}"))?;
+        // (BlobType isn't exported: its serialized name, as index files store it)
+        let blobs = ix.packs.iter().flat_map(|p| {
+            let pack = p.id.to_hex().to_string();
+            p.blobs.iter().map(move |b| {
+                let ulen = b.location.uncompressed_length.map_or(0, std::num::NonZeroU32::get);
+                (b.id.to_hex().to_string(), pack.clone(), b.location.offset, b.location.length, ulen, serde_json::to_value(b.tpe).ok() == Some(serde_json::json!("tree")))
+            })
+        });
+        for shard in locator::build(&mac, id, blobs)? {
+            shards_n += 1;
+            blobs_n += shard.blobs.len();
+            let sealed = repo.seal_extension(locator::CONTEXT, &serde_json::to_vec(&shard)?).map_err(|e| anyhow!("{e}"))?;
+            let name = format!("sbx/loc/{id}/{}", shard.shard);
+            rt().block_on(s.op.write(&name, sealed)).map_err(|e| anyhow!("{name}: {e}"))?;
+        }
+    }
+    Ok((ids.len(), shards_n, blobs_n))
+}
+
+/// (tests) Every blob of HEAD's index files looked up through the locator's deltas and compared with the index:
+/// found (the same location), refused (a shard that didn't open or parse: the reader would use the index file),
+/// missing (no shard: likewise), and mismatched (a different location: must never happen).
+fn locator_check(s: &Session, out: &mut Out) -> Result<()> {
+    let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let repo = s.repo()?;
+    let mac = |d: &[u8]| repo.extension_mac(locator::CONTEXT, d);
+    let (mut blobs, mut found, mut refused, mut missing, mut mismatched) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for id in &head.index {
+        let ix: rustic_core::repofile::IndexFile = repo
+            .get_file(&rustic_core::repofile::IndexId::from(id.parse::<rustic_core::Id>().map_err(|e| anyhow!("{e:?}"))?))
+            .map_err(|e| anyhow!("index file {id}: {e}"))?;
+        let mut shards: BTreeMap<String, Option<locator::Shard>> = BTreeMap::new();
+        for p in &ix.packs {
+            for b in &p.blobs {
+                blobs += 1;
+                let bid = b.id.to_hex().to_string();
+                let name = locator::shard_name(&mac, &bid, locator::DELTA_P)?;
+                let shard = shards.entry(name.clone()).or_insert_with(|| {
+                    let raw = rt().block_on(s.op.read(&format!("sbx/loc/{id}/{name}"))).ok()?.to_vec();
+                    let plain = repo.open_extension(locator::CONTEXT, &raw, locator::MAX_SHARD_BYTES).ok()?;
+                    locator::parse(&mac, id, &name, &plain).ok()
+                });
+                let exists = || rt().block_on(s.op.stat(&format!("sbx/loc/{id}/{name}"))).is_ok();
+                match shard.as_ref().and_then(|sh| locator::find(sh, &bid)) {
+                    Some(l) => {
+                        let ulen = b.location.uncompressed_length.map_or(0, std::num::NonZeroU32::get);
+                        if l.pack == p.id.to_hex().to_string() && l.offset == b.location.offset && l.length == b.location.length && l.ulen == ulen {
+                            found += 1;
+                        } else {
+                            mismatched += 1;
+                        }
+                    }
+                    None if shard.is_none() && exists() => refused += 1,
+                    None => missing += 1,
+                }
+            }
+        }
+    }
+    out.say(format!("locator: {blobs} blobs, {found} found, {refused} refused (index used), {missing} missing (index used), {mismatched} mismatched"));
+    out.put("locator", serde_json::json!({"index_files": head.index.len(), "blobs": blobs, "found": found, "refused": refused, "missing": missing, "mismatched": mismatched}));
+    Ok(())
+}
+
 fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
     let ids = s.repo()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
     s.c.save_index_cache(&ids);
@@ -1042,7 +1134,7 @@ fn commit_tree(s: &Session, repo: &Repo, tree: rustic_core::TreeId, tag: &str, o
     snap.tags.add(tag.to_string());
     snap.summary = None;
     let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
-    let index = repo_index_ids(s)?;
+    let index = head_index(s, &head.index, out)?;
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index };
     if !cas_head(&s.op, &new, h.etag.as_deref())? {
         return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id)))));
@@ -1558,6 +1650,7 @@ fn main() {
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Bases => { bases(c, &mut out)?; 0 }
+            Cmd::LocatorCheck => { locator_check(c, &mut out)?; 0 }
             Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
             Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
                 Ok(()) => 0,

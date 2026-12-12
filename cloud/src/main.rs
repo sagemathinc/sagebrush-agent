@@ -188,6 +188,31 @@ impl Conf {
     fn indexed(&self) -> Result<Repository<rustic_core::IndexedFullStatus>> {
         self.indexed_from(None)
     }
+    /// The repository opened at `level`, from exactly `ids` when given (no listing), else by listing index/; a
+    /// missing file (a prune replaced it) falls back to listing.
+    fn open_level(&self, level: Level, ids: Option<&[String]>) -> Result<AnyRepo> {
+        if level == Level::Full {
+            let r = self.indexed_from(ids)?;
+            trace("repo: index loaded at Full");
+            return Ok(AnyRepo::Full(r));
+        }
+        if let Some(ids) = ids.filter(|i| !i.is_empty()) {
+            let r = match level {
+                Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees),
+                _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids),
+            };
+            if let Ok(r) = r {
+                trace(&format!("repo: index loaded at {level:?} (from HEAD's ids, no listing)"));
+                return Ok(r);
+            }
+        }
+        let r = match level {
+            Level::Trees => AnyRepo::Trees(self.open()?.to_indexed_trees().map_err(|e| anyhow!("{e}"))?),
+            _ => AnyRepo::Ids(self.open()?.to_indexed_ids().map_err(|e| anyhow!("{e}"))?),
+        };
+        trace(&format!("repo: index loaded at {level:?} (listed)"));
+        Ok(r)
+    }
     /// The index from exactly `ids` when given (no listing), else by listing index/.  A missing file (a prune
     /// replaced it) falls back to listing.
     fn indexed_from(&self, ids: Option<&[String]>) -> Result<Repository<rustic_core::IndexedFullStatus>> {
@@ -290,32 +315,143 @@ fn rt() -> &'static tokio::runtime::Runtime {
 }
 
 type Repo = Repository<rustic_core::IndexedFullStatus>;
+type IdsRepo = Repository<rustic_core::IndexedIdsStatus>;
+type TreesRepo = Repository<rustic_core::IndexedTreesStatus>;
+
+/// How much of the blob index a command loads (the 10 TB requirement: about 1 GB in full at 10 million blobs).
+/// Trees: tree blobs only, for commands that read and edit trees (ls, log, diff, rm, restore); Ids: also the ids of
+/// data blobs, for backups (push, status); Full: everything, for reading file contents (pull, sync, cat, merges).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    Trees,
+    Ids,
+    Full,
+}
+
+enum AnyRepo {
+    Trees(TreesRepo),
+    Ids(IdsRepo),
+    Full(Repo),
+}
+
+impl AnyRepo {
+    fn level(&self) -> Level {
+        match self {
+            AnyRepo::Trees(_) => Level::Trees,
+            AnyRepo::Ids(_) => Level::Ids,
+            AnyRepo::Full(_) => Level::Full,
+        }
+    }
+}
+
+/// A repository the session opened at some level, by reference.
+enum AnyRef<'r> {
+    Trees(&'r TreesRepo),
+    Ids(&'r IdsRepo),
+    Full(&'r Repo),
+}
+
+/// Run `$body` with `$r` bound to the session's repository at the tree level or above (code generic over
+/// `S: IndexedTree`), opening it if needed.
+macro_rules! with_trees {
+    ($s:expr, $r:ident => $body:expr) => {
+        match $s.at_least(Level::Trees)? {
+            AnyRef::Trees($r) => $body,
+            AnyRef::Ids($r) => $body,
+            AnyRef::Full($r) => $body,
+        }
+    };
+}
+
+/// Run `$body` with `$r` bound to the session's repository at the ids level or above (code generic over
+/// `S: IndexedIds`, such as a backup), opening it if needed.
+macro_rules! with_ids {
+    ($s:expr, $r:ident => $body:expr) => {
+        match $s.at_least(Level::Ids)? {
+            AnyRef::Trees(_) => unreachable!("at_least(Ids) returns Ids or Full"),
+            AnyRef::Ids($r) => $body,
+            AnyRef::Full($r) => $body,
+        }
+    };
+}
 
 /// One command's view of the volume: HEAD, read on its own thread from the start (it is independent of the
-/// repository), and the repository, opened at most once per command.
+/// repository), and the repository, opened at most once per level per command.
 struct Session<'a> {
     c: &'a Conf,
     op: opendal::Operator,
     head_job: std::sync::Mutex<Option<std::thread::JoinHandle<Result<HeadRef>>>>,
-    repo_job: std::sync::Mutex<Option<std::thread::JoinHandle<Result<Repo>>>>,
+    repo_job: std::sync::Mutex<Option<std::thread::JoinHandle<Result<AnyRepo>>>>,
     head: std::sync::OnceLock<HeadRef>,
     repo: std::sync::OnceLock<Repo>,
+    ids: std::sync::OnceLock<IdsRepo>,
+    trees: std::sync::OnceLock<TreesRepo>,
 }
 
 impl<'a> Session<'a> {
-    /// `with_repo`: start opening the repository now too, in parallel with HEAD (both are needed by most commands).
-    fn new(c: &'a Conf, with_repo: bool) -> Result<Self> {
+    /// `level`: start opening the repository at that level now too, in parallel with HEAD (both are needed by most
+    /// commands).
+    fn new(c: &'a Conf, level: Option<Level>) -> Result<Self> {
         let op = c.op()?;
         let op2 = op.clone();
         let job = std::thread::spawn(move || read_head(&op2));
-        let repo_job = if with_repo {
+        let repo_job = level.map(|level| {
             let c2 = Conf { name: c.name.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
-            Some(std::thread::spawn(move || { let ids = c2.cached_index(); c2.indexed_from(ids.as_deref()) }))
-        } else {
-            None
-        };
+            std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
+        });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
-                     head: Default::default(), repo: Default::default() })
+                     head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default() })
+    }
+    /// The repository at `want` or above: one already open (the highest), else the one opening in parallel if it is
+    /// high enough, else opened now at `want`. Each is checked against HEAD's index ids (see `current`).
+    fn at_least(&self, want: Level) -> Result<AnyRef<'_>> {
+        if let Some(r) = self.repo.get() {
+            return Ok(AnyRef::Full(r));
+        }
+        if want <= Level::Ids {
+            if let Some(r) = self.ids.get() {
+                return Ok(AnyRef::Ids(r));
+            }
+        }
+        if want == Level::Trees {
+            if let Some(r) = self.trees.get() {
+                return Ok(AnyRef::Trees(r));
+            }
+        }
+        let job = self.repo_job.lock().unwrap().take();
+        if let Some(j) = job {
+            let r = j.join().map_err(|_| anyhow!("repository opener panicked"))??;
+            let got = r.level();
+            self.keep(self.current(r)?);
+            if got >= want {
+                return self.at_least(want);
+            }
+        }
+        let r = self.c.open_level(want, self.c.cached_index().as_deref())?;
+        self.keep(self.current(r)?);
+        self.at_least(want)
+    }
+    fn keep(&self, r: AnyRepo) {
+        match r {
+            AnyRepo::Trees(r) => { let _ = self.trees.set(r); }
+            AnyRepo::Ids(r) => { let _ = self.ids.set(r); }
+            AnyRepo::Full(r) => { let _ = self.repo.set(r); }
+        }
+    }
+    /// `r`, opened from the cached index ids; if HEAD names index files it didn't load, opened again from HEAD's.
+    fn current(&self, r: AnyRepo) -> Result<AnyRepo> {
+        if let Ok(HeadRef { head: Some(h), .. }) = self.head() {
+            if !h.index.is_empty() {
+                let cached = self.c.cached_index().unwrap_or_default();
+                let stale = !h.index.iter().all(|i| cached.contains(i));
+                self.c.save_index_cache(&h.index);
+                if stale {
+                    trace("repo: HEAD has index files the cache didn't: reopening");
+                    return self.c.open_level(r.level(), Some(&h.index));
+                }
+            }
+        }
+        Ok(r)
     }
     fn head(&self) -> Result<&HeadRef> {
         if let Some(h) = self.head.get() {
@@ -325,27 +461,12 @@ impl<'a> Session<'a> {
         let h = job.join().map_err(|_| anyhow!("HEAD reader panicked"))??;
         Ok(self.head.get_or_init(|| h))
     }
+    /// The repository with the full index (file contents can be read).
     fn repo(&self) -> Result<&Repo> {
-        if let Some(r) = self.repo.get() {
-            return Ok(r);
+        match self.at_least(Level::Full)? {
+            AnyRef::Full(r) => Ok(r),
+            _ => unreachable!("at_least(Full) returns Full"),
         }
-        let job = self.repo_job.lock().unwrap().take();
-        let mut r = match job {
-            Some(j) => j.join().map_err(|_| anyhow!("repository opener panicked"))??,
-            None => self.c.indexed_from(self.c.cached_index().as_deref())?,
-        };
-        // (opened from the cached ids in parallel; if HEAD names index files we didn't load, open again from HEAD's)
-        if let Ok(HeadRef { head: Some(h), .. }) = self.head() {
-            if !h.index.is_empty() {
-                let cached = self.c.cached_index().unwrap_or_default();
-                if !h.index.iter().all(|i| cached.contains(i)) {
-                    trace("repo: HEAD has index files the cache didn't: reopening");
-                    r = self.c.indexed_from(Some(&h.index))?;
-                }
-                self.c.save_index_cache(&h.index);
-            }
-        }
-        Ok(self.repo.get_or_init(|| r))
     }
 }
 
@@ -492,6 +613,9 @@ fn short(id: &str) -> &str {
 struct Out {
     json: bool,
     obj: serde_json::Map<String, serde_json::Value>,
+    /// With --json: the object was opened by `stream` (its first key written out already), so `done` only adds the
+    /// other keys and closes it.
+    opened: bool,
 }
 
 impl Out {
@@ -503,10 +627,137 @@ impl Out {
     fn put(&mut self, k: &str, v: impl Serialize) {
         self.obj.insert(k.into(), serde_json::to_value(v).unwrap());
     }
-    fn done(self) {
+    /// Write a list of any length without holding it: each item as it comes, `line` for the plain output and
+    /// `json` as the array `key` for --json (the object's first key; the rest follow in `done`). Nothing per item
+    /// is kept (the 10 TB requirement: `ls -r` of 10 million paths). If the items fail partway, the output is closed
+    /// and marked incomplete (the JSON array closed and `"incomplete": true`; a last plain line saying so) and the
+    /// error returned, so the command exits non-zero with its JSON still one valid object.
+    fn stream<I>(&mut self, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
+        let stdout = std::io::stdout();
+        let mut w = std::io::BufWriter::new(stdout.lock());
+        self.stream_to(&mut w, key, items, line, json)
+    }
+    fn stream_to<I>(&mut self, w: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
+        let mut n = 0u64;
         if self.json {
-            println!("{}", serde_json::Value::Object(self.obj));
+            write!(w, "{{{}:[", serde_json::Value::String(key.into()))?;
+            self.opened = true;
         }
+        let mut failed = None;
+        for item in items {
+            let item = match item {
+                Ok(i) => i,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if self.json {
+                if n > 0 {
+                    w.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *w, &json(&item))?;
+            } else {
+                writeln!(w, "{}", line(&item))?;
+            }
+            n += 1;
+        }
+        if self.json {
+            w.write_all(b"]")?;
+        }
+        if let Some(e) = &failed {
+            if self.json {
+                self.put("incomplete", true);
+            } else {
+                writeln!(w, "(incomplete: the listing failed after {n} entries: {e})")?;
+            }
+        }
+        w.flush()?;
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(n),
+        }
+    }
+    /// Write the rest of the output and flush it; a failure here (a full disk, a closed pipe) is the caller's error.
+    fn done(self) -> std::io::Result<()> {
+        let stdout = std::io::stdout();
+        let mut w = stdout.lock();
+        self.done_to(&mut w)?;
+        w.flush()
+    }
+    fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        if self.json {
+            if self.opened {
+                let mut rest = String::new();
+                for (k, v) in &self.obj {
+                    rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
+                }
+                writeln!(w, "{rest}}}")?;
+            } else {
+                writeln!(w, "{}", serde_json::Value::Object(self.obj))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod out_tests {
+    use super::*;
+
+    fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {
+        (0..5u32).map(move |i| match fail_after {
+            Some(k) if i as usize >= k => Err(anyhow!("tree pack unreadable")),
+            _ => Ok(i),
+        })
+    }
+
+    /// (as main does: the error goes into the JSON object, then done)
+    fn run(json: bool, fail_after: Option<usize>) -> (String, bool) {
+        let mut out = Out { json, obj: Default::default(), opened: false };
+        let mut w = Vec::new();
+        let r = out.stream_to(&mut w, "items", items(fail_after), |i| format!("f{i}"), |i| serde_json::json!({"path": format!("f{i}")}));
+        let failed = r.is_err();
+        if let Err(e) = r {
+            out.put("error", e.to_string());
+        }
+        out.done_to(&mut w).unwrap();
+        (String::from_utf8(w).unwrap(), failed)
+    }
+
+    #[test]
+    fn a_listing_that_fails_partway_is_still_one_json_object_marked_incomplete() {
+        let (s, failed) = run(true, Some(2));
+        assert!(failed);
+        let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        assert_eq!(v["incomplete"], true);
+        assert!(v["error"].as_str().unwrap().contains("unreadable"));
+        // (failing before the first item too)
+        let (s, _) = run(true, Some(0));
+        let v: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+        assert_eq!(v["items"].as_array().unwrap().len(), 0);
+        assert_eq!(v["incomplete"], true);
+    }
+
+    #[test]
+    fn a_plain_listing_that_fails_partway_says_so_on_its_last_line() {
+        let (s, failed) = run(false, Some(3));
+        assert!(failed);
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(&lines[..3], ["f0", "f1", "f2"]);
+        assert!(lines[3].starts_with("(incomplete: the listing failed after 3 entries"), "{s}");
+    }
+
+    #[test]
+    fn a_complete_listing_is_unchanged() {
+        let (s, failed) = run(true, None);
+        assert!(!failed);
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["items"].as_array().unwrap().len(), 5);
+        assert!(v.get("incomplete").is_none());
+        let (s, _) = run(false, None);
+        assert_eq!(s, "f0\nf1\nf2\nf3\nf4\n");
     }
 }
 
@@ -521,7 +772,7 @@ struct Both(String);
 ///   start, since a write in the same timestamp tick as that scan can keep the size and mtime;
 /// - `hash`: every file is read and hashed again (the parent is still recorded).
 fn backup(s: &Session, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
-    backup_in(s, s.repo()?, dir, parent, plan, hash)
+    with_ids!(s, r => backup_in(s, r, dir, parent, plan, hash))
 }
 
 /// The per-file answer for a backup of folder `dir` (see `backup_in`): `None` without a usable local index (no
@@ -546,7 +797,7 @@ fn restored_by_index(_: &Session, _: &Path) -> Option<rustic_core::RestoredFn> {
     None
 }
 
-fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
     let mut opts = BackupOptions::default();
     opts.as_path = Some(PathBuf::from(VOL));
     opts.dry_run = plan;
@@ -612,7 +863,7 @@ fn backup_in(s: &Session, repo: &Repo, dir: &Path, parent: Option<&str>, plan: b
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
-fn snapshot(repo: &Repo, id: &str) -> Result<SnapshotFile> {
+fn snapshot<S: rustic_core::Open>(repo: &Repository<S>, id: &str) -> Result<SnapshotFile> {
     repo.get_snapshots(&[id]).map_err(|e| anyhow!("{e}"))?.pop().ok_or_else(|| anyhow!("snapshot {id} not found"))
 }
 
@@ -760,10 +1011,10 @@ fn pull_done() -> jiff::Timestamp {
 
 /// Whether files were deleted relative to snapshot `base`: its file count exceeds the unmodified + changed in `dry`.
 fn deleted_since(s: &Session, base: &str, dry: &SnapshotFile) -> Result<bool> {
-    deleted_since_in(s.repo()?, base, dry)
+    with_trees!(s, r => deleted_since_in(r, base, dry))
 }
 
-fn deleted_since_in(repo: &Repo, base: &str, dry: &SnapshotFile) -> Result<bool> {
+fn deleted_since_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &str, dry: &SnapshotFile) -> Result<bool> {
     let snap = snapshot(repo, base)?;
     // (a tree edit's snapshot (rm, restore, a merge) has no backup summary: count its files)
     let before = match snap.summary.as_ref() {
@@ -796,8 +1047,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     };
     let base = base_of(s.c, &dir);
     if base.as_deref() == Some(head.snapshot.as_str()) {
-        let dry = backup(s, &dir, Some(&head.snapshot), true, hash)?;
-        if changes(&dry) == 0 && !deleted_since(s, &head.snapshot, &dry)? && !mode_changed(s, &dir, &head.snapshot)? {
+        if unchanged_since(s, &dir, &head.snapshot, hash, out)? {
             out.say(format!("up to date with HEAD {} (generation {})", short(&head.snapshot), head.generation));
             return Ok(Ok(()));
         }
@@ -806,10 +1056,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     }
     let empty = std::fs::read_dir(&dir)?.next().is_none();
     let clean = match &base {
-        Some(b) => {
-            let dry = backup(s, &dir, Some(b), true, hash)?;
-            changes(&dry) == 0 && !deleted_since(s, b, &dry)? && !mode_changed(s, &dir, b)?
-        }
+        Some(b) => unchanged_since(s, &dir, b, hash, out)?,
         None => empty,
     };
     if clean {
@@ -870,11 +1117,11 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
 /// Whether a file or folder in `dir` has other permission bits than in snapshot `snap` (a chmod changes neither size,
 /// content nor mtime, and a pulled folder's files are matched without their ctime: the backup comparison can't see it).
 fn mode_changed(s: &Session, dir: &Path, snap: &str) -> Result<bool> {
-    mode_changed_in(s.repo()?, dir, snap)
+    with_trees!(s, r => mode_changed_in(r, dir, snap))
 }
 
 #[cfg(unix)]
-fn mode_changed_in(repo: &Repo, dir: &Path, snap: &str) -> Result<bool> {
+fn mode_changed_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, snap: &str) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let sn = snapshot(repo, snap)?;
     let node = repo.node_from_snapshot_and_path(&sn, VOL).map_err(|e| anyhow!("{e}"))?;
@@ -894,15 +1141,125 @@ fn mode_changed_in(repo: &Repo, dir: &Path, snap: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether folder `dir` is proven unchanged since snapshot `base` without a backup: one single-threaded walk
+/// beside a stream of the base's listing (git status's way; a dry-run backup of 100k files spends seconds handing
+/// files between threads). Proven only when
+/// - every base entry exists locally under its exact name (one of its directory's entries, not merely a name that
+///   resolves) with the same type and mode; a file or symlink with the same mtime, a file the same size, and a
+///   symlink the same target bytes;
+/// - every file is vouched for: its record in the folder's local index vouches for its stat and the base node's
+///   content (`Rec::vouches`, racy window included), or the base node's own inode and ctime (the folder pushed it)
+///   equal its stat, with the same size and mtime, both before the base backup's start less the racy window;
+/// - every local directory has exactly as many entries as the base's (nothing added).
+///
+/// Anything else (no index, an unknown kind of file, a read error) answers false, and the caller runs the backup.
+#[cfg(unix)]
+fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, dir: &Path, base: &str) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    use rustic_core::repofile::NodeType;
+    let Ok(sn) = snapshot(repo, base) else { return Ok(false) };
+    let Ok(root) = repo.node_from_snapshot_and_path(&sn, VOL) else { return Ok(false) };
+    // (the racy rule, as for pulls: a record vouches only for times older than its proof by the racy window, and the
+    //  base's own nodes only for times before its backup started, less the window; never without a backup summary)
+    let own_before = racy_before(&sn);
+    let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
+    let ix = index::Index::open(&index::path_for(&state_dir, &s.c.name, dir)).ok();
+    // (a directory's entries by their exact names: a base name must be one of them, not merely resolve, which on a
+    //  case-folding filesystem it does after a case-only rename; any error reading the directory proves nothing)
+    let names = |p: &Path| -> Option<std::collections::HashSet<std::ffi::OsString>> {
+        std::fs::read_dir(p).ok()?.map(|e| e.ok().map(|e| e.file_name())).collect()
+    };
+    // (directories open on the walk: path, its local entries, entries seen in the base)
+    let Some(n0) = names(dir) else { return Ok(false) };
+    let mut open: Vec<(PathBuf, std::collections::HashSet<std::ffi::OsString>, usize)> = vec![(PathBuf::new(), n0, 0)];
+    let mut o = LsOptions::default();
+    o.recursive = true;
+    for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
+        let Ok((p, n)) = item else { return Ok(false) };
+        let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        while open.last().is_some_and(|(d, _, _)| *d != parent) {
+            let (_, local, seen) = open.pop().unwrap_or_default();
+            if local.len() != seen {
+                return Ok(false);
+            }
+        }
+        let Some(top) = open.last_mut() else { return Ok(false) };
+        if !p.file_name().is_some_and(|f| top.1.contains(f)) {
+            return Ok(false);
+        }
+        top.2 += 1;
+        let local = dir.join(&p);
+        let Ok(md) = std::fs::symlink_metadata(&local) else { return Ok(false) };
+        let mode_ok = n.meta.mode.is_none_or(|m| md.permissions().mode() & 0o7777 == m & 0o7777);
+        // (a file's or symlink's own mtime is part of what a push records: a change to it alone is a change)
+        let mtime_ok = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
+        match &n.node_type {
+            NodeType::Dir => {
+                let Some(k) = names(&local).filter(|_| md.is_dir() && mode_ok) else { return Ok(false) };
+                open.push((p, k, 0));
+            }
+            NodeType::File => {
+                if !md.is_file() || !mode_ok || !mtime_ok || md.len() != n.meta.size {
+                    return Ok(false);
+                }
+                let rec = index::Rec::of(&md, &n);
+                let record = ix.as_ref().and_then(|ix| ix.get(&p).ok().flatten());
+                let own_ids = own_ids(&n, &md) && md.len() == n.meta.size
+                    && md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
+                if !file_unchanged(record.as_ref(), &rec, own_ids, own_before) {
+                    return Ok(false);
+                }
+            }
+            NodeType::Symlink { .. } => {
+                // (the target's exact bytes: as paths, `x` and `x/` compare equal)
+                let same = std::fs::read_link(&local).ok().is_some_and(|t| t.as_os_str() == n.node_type.to_link().as_os_str());
+                if !md.file_type().is_symlink() || !same || !mtime_ok {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(open.into_iter().all(|(_, local, seen)| local.len() == seen))
+}
+
+/// The no-op shortcut's decision for one file whose current stat is `now`: its index record vouches for it (the
+/// same stat and content, older than the record's proof by the racy window), or `own_ids` (its inode and ctime are
+/// the base node's, with the same size and mtime) with both times before the base backup's racy bound.
+fn file_unchanged(record: Option<&index::Rec>, now: &index::Rec, own_ids: bool, own_before: Option<i64>) -> bool {
+    record.is_some_and(|r| r.vouches(now)) || (own_ids && before_racy(now.ctime_ns, now.mtime_ns, own_before))
+}
+
 #[cfg(not(unix))]
-fn mode_changed_in(_repo: &Repo, _dir: &Path, _snap: &str) -> Result<bool> {
+fn proven_unchanged<S: rustic_core::IndexedTree>(_s: &Session, _repo: &Repository<S>, _dir: &Path, _base: &str) -> Result<bool> {
+    Ok(false)
+}
+
+/// Whether folder `dir` has no local changes since `base`: proven by the stat walk when it can be, else by a
+/// dry-run backup (new or changed files), the deletion check and the permission check.
+fn unchanged_since(s: &Session, dir: &Path, base: &str, hash: bool, out: &mut Out) -> Result<bool> {
+    // (the shortcut is opt-in with --fast-pull, like the fast pull itself, until it checks devices and the index's
+    //  blobs (#736); by default every sync runs the backup)
+    let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed);
+    if fast && !hash && with_trees!(s, r => proven_unchanged(s, r, dir, base))? {
+        trace("sync: proven unchanged by the stat walk (no backup)");
+        out.put("proven_unchanged", true);
+        return Ok(true);
+    }
+    out.put("proven_unchanged", false);
+    let dry = backup(s, dir, Some(base), true, hash)?;
+    Ok(changes(&dry) == 0 && !deleted_since(s, base, &dry)? && !mode_changed(s, dir, base)?)
+}
+
+#[cfg(not(unix))]
+fn mode_changed_in<S: rustic_core::IndexedTree>(_repo: &Repository<S>, _dir: &Path, _snap: &str) -> Result<bool> {
     Ok(false)
 }
 
 /// The folder's files against snapshot `snap`, by size and mtime (restic's comparison, without hashing):
 /// `+` new, `M` size or mtime differs, `-` gone.  Directories aren't listed, only files and symlinks.
 fn local_changes(s: &Session, dir: &Path, snap: &str) -> Result<Vec<(char, String)>> {
-    let repo = s.repo()?;
+    with_trees!(s, repo => {
     let sn = snapshot(repo, snap)?;
     let node = repo.node_from_snapshot_and_path(&sn, VOL).map_err(|e| anyhow!("{e}"))?;
     let mut o = LsOptions::default();
@@ -944,12 +1301,13 @@ fn local_changes(s: &Session, dir: &Path, snap: &str) -> Result<Vec<(char, Strin
     }
     out.sort_by(|a, b| a.1.cmp(&b.1));
     Ok(out)
+    })
 }
 
 /// A file's history: walking HEAD's parents, the versions where PATH's content (or existence) changed.
 fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
-    let repo = s.repo()?;
+    with_trees!(s, repo => {
     let rel = norm_rel(path)?;
     let rel = rel.as_str();
     let content = |snap: &SnapshotFile| -> Option<(Option<Vec<String>>, u64)> {
@@ -985,11 +1343,12 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     if rows.is_empty() { out.say(format!("/{rel}: no versions in HEAD's history")); }
     out.put("versions", rows);
     Ok(())
+    })
 }
 
 fn log(s: &Session, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
-    let repo = s.repo()?;
+    with_trees!(s, repo => {
     let mut cur = Some(h.snapshot.clone());
     let mut rows = vec![];
     while let Some(id) = cur.clone() {
@@ -1010,27 +1369,28 @@ fn log(s: &Session, n: usize, out: &mut Out) -> Result<()> {
     }
     out.put("log", rows);
     Ok(())
+    })
 }
 
 fn ls(s: &Session, path: Option<&str>, recursive: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
     let mut h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     if let Some(r) = rev { h.snapshot = resolve_rev(s, r)?; }
-    let repo = s.repo()?;
+    with_trees!(s, repo => {
     let snap = snapshot(repo, &h.snapshot)?;
     let rel = norm_rel(path.unwrap_or(""))?;
     let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
         .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
     let mut o = LsOptions::default();
     o.recursive = recursive;
-    let mut items = vec![];
-    for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-        let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
-        let name = p.to_string_lossy().to_string();
-        out.say(format!("{}{}", name, if n.is_dir() { "/" } else { "" }));
-        items.push(serde_json::json!({"path": name, "dir": n.is_dir(), "size": n.meta.size}));
-    }
-    out.put("items", items);
+    let items = repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))?.map(|i| i.map_err(|e| anyhow!("{e}")));
+    out.stream(
+        "items",
+        items,
+        |(p, n)| format!("{}{}", p.to_string_lossy(), if n.is_dir() { "/" } else { "" }),
+        |(p, n)| serde_json::json!({"path": p.to_string_lossy(), "dir": n.is_dir(), "size": n.meta.size}),
+    )?;
     Ok(())
+    })
 }
 
 fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Result<()> {
@@ -1063,7 +1423,7 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
 
 /// The index files now (one listing, on writes only): everything this commit's snapshot needs is among them.
 fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
-    let ids = s.repo()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+    let ids = with_trees!(s, r => r.list_index_ids()).map_err(|e| anyhow!("list index: {e}"))?;
     s.c.save_index_cache(&ids);
     Ok(ids)
 }
@@ -1071,7 +1431,7 @@ fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
 // ---------- step 2: tree edits (no data re-read, every blob reused) ----------
 
 /// A new snapshot of `tree`, child of HEAD (its metadata copied, the summary dropped), committed by CAS.
-fn commit_tree(s: &Session, repo: &Repo, tree: rustic_core::TreeId, tag: &str, out: &mut Out) -> Result<Result<Head, Stale>> {
+fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, tree: rustic_core::TreeId, tag: &str, out: &mut Out) -> Result<Result<Head, Stale>> {
     let h = s.head()?;
     let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let mut snap = snapshot(repo, &head.snapshot)?;
@@ -1155,7 +1515,7 @@ fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option
     })
 }
 
-fn node_size(repo: &Repo, node: &rustic_core::repofile::Node) -> Result<u64> {
+fn node_size<S: rustic_core::IndexedTree>(repo: &Repository<S>, node: &rustic_core::repofile::Node) -> Result<u64> {
     if !node.is_dir() {
         return Ok(node.meta.size);
     }
@@ -1173,7 +1533,7 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     let rel = norm_rel(path)?;
     if rel.is_empty() { bail!("rm needs a path below the volume's root, not the root itself"); }
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
-    let repo = s.repo()?;
+    with_trees!(s, repo => {
     let snap = snapshot(repo, &head.snapshot)?;
     let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}")).map_err(|_| anyhow!("no /{rel} in HEAD"))?;
     let size = node_size(repo, &node)?;
@@ -1194,6 +1554,7 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
         }
     }
     Ok(r.map(|_| ()))
+    })
 }
 
 /// Change the Trash list by CAS, retried on lost races; an unreadable list or five lost races is an error.
@@ -1221,7 +1582,10 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     let i = trash.iter().rposition(|t| norm_rel(&t.path).is_ok_and(|p| p == rel)).ok_or_else(|| anyhow!("/{rel} is not in the Trash"))?;
     let entry = trash[i].clone();
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
-    let repo = s.repo()?;
+    // (planning reads trees only; putting the path back needs the full index: `edit_tree_paths` checks the restored
+    //  files' blobs and lengths)
+    if !plan { s.repo()?; }
+    with_trees!(s, repo => {
     let hsnap = snapshot(repo, &head.snapshot)?;
     if repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{rel}")).is_ok() {
         bail!("/{rel} exists in HEAD; move it aside first");
@@ -1238,6 +1602,7 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
         let _ = cas_obj(&s.op, "TRASH", &trash, etag.as_deref())?;
     }
     Ok(r.map(|_| ()))
+    })
 }
 
 /// push --keep-both: back up the folder with its base as parent (its own snapshot, not committed), merge that with
@@ -1347,7 +1712,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
              Run `sb-cloud sync {}` again to merge the rest.", short(&new.snapshot), new.generation, dir.display(), dir.display()))));
     }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
-    let mut o2 = Out { json: true, obj: Default::default() };
+    let mut o2 = Out { json: true, obj: Default::default(), opened: false };
     let fresh3 = s.c.indexed()?;
     pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2)?;
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
@@ -1527,6 +1892,18 @@ fn own(_: &rustic_core::repofile::Node, _: &std::fs::Metadata, _: Option<i64>) -
     false
 }
 
+/// Whether a file's inode and ctime are the ones `node` recorded (the own rule without its racy bound).
+#[cfg(unix)]
+fn own_ids(node: &rustic_core::repofile::Node, md: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let ctime = jiff::Timestamp::new(md.ctime(), i32::try_from(md.ctime_nsec()).unwrap_or(0)).ok();
+    ctime.is_some() && ctime == node.meta.ctime && md.ino() == node.meta.inode
+}
+#[cfg(not(unix))]
+fn own_ids(_: &rustic_core::repofile::Node, _: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// The own rule's bound for nodes of snapshot `snap`: its backup's start, less the racy window; None for a snapshot
 /// without a backup summary.
 fn racy_before(snap: &SnapshotFile) -> Option<i64> {
@@ -1566,6 +1943,13 @@ fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
         return;
     }
     let f = dir.join(target);
+    // (SBCLOUD_TEST_HOOK_MTIME=<seconds>: change only the file's mtime, to that, instead)
+    if let Some(secs) = std::env::var("SBCLOUD_TEST_HOOK_MTIME").ok().and_then(|v| v.parse::<u64>().ok()) {
+        if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
+            let _ = h.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        }
+        return;
+    }
     let Ok(md) = std::fs::metadata(&f) else { return };
     let n = usize::try_from(md.len().min(4)).unwrap_or(0);
     if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
@@ -1781,7 +2165,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
 
 /// A revision: HEAD, HEAD~N (along parents), base:DIR, or a full/short snapshot id.
 fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
-    let repo = s.repo()?;
+    with_trees!(s, repo => {
     if let Some(d) = rev.strip_prefix("base:") {
         let d = std::fs::canonicalize(if d.is_empty() { "." } else { d })?;
         return base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()));
@@ -1799,6 +2183,7 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
         id = snapshot(repo, &id)?.parent.ok_or_else(|| anyhow!("{rev}: history is shorter"))?.to_hex().to_string();
     }
     Ok(id)
+    })
 }
 
 fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Result<()> {
@@ -1807,7 +2192,7 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
         Some(f) => resolve_rev(s, f)?,
         None => resolve_rev(s, "base:.").or_else(|_| resolve_rev(s, "HEAD~1"))?,
     };
-    let repo = s.repo()?;
+    with_trees!(s, repo => {
     let (a, b) = (snapshot(repo, &from)?.tree, snapshot(repo, &to)?.tree);
     let changes = repo.diff_trees(Some(a), b).map_err(|e| anyhow!("{e}"))?;
     out.say(format!("{} -> {}: {} change(s)", short(&from), short(&to), changes.len()));
@@ -1826,6 +2211,7 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
     out.put("to", to);
     out.put("changes", rows);
     Ok(())
+    })
 }
 
 fn bases(s: &Session, out: &mut Out) -> Result<()> {
@@ -1861,11 +2247,20 @@ fn main() {
     }
     let cli = Cli::parse();
     FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
-    let mut out = Out { json: cli.json, obj: Default::default() };
+    let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
         let c = conf()?;
-        let s = Session::new(&c, !matches!(cli.cmd, Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases))?;
+        let level = match &cli.cmd {
+            Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases => None,
+            // (putting a path back checks its files' blobs against the index, so it needs Full; listing the Trash
+            //  or planning only reads trees)
+            Cmd::Restore { path: Some(_), plan: false } => Some(Level::Full),
+            Cmd::Ls { .. } | Cmd::Log { .. } | Cmd::Diff { .. } | Cmd::Rm { .. } | Cmd::Restore { .. } => Some(Level::Trees),
+            Cmd::Status { .. } | Cmd::Push { keep_both: false, .. } => Some(Level::Ids),
+            Cmd::Push { .. } | Cmd::Pull { .. } | Cmd::Sync { .. } | Cmd::Cat { .. } => Some(Level::Full),
+        };
+        let s = Session::new(&c, level)?;
         let c = &s;
         Ok(match &cli.cmd {
             Cmd::Init => { init(c, &mut out)?; 0 }
@@ -1903,8 +2298,12 @@ fn main() {
         Ok(c) => c,
         Err(e) => { eprintln!("sb-cloud: {e:#}"); out.put("error", e.to_string()); 1 }
     };
+    let mut code = code;
     if !is_cat {
-        out.done();
+        if let Err(e) = out.done() {
+            eprintln!("sb-cloud: writing the output failed: {e}");
+            if code == 0 { code = 1; }
+        }
     }
     std::process::exit(code);
 }
@@ -1936,6 +2335,29 @@ mod path_tests {
         assert!(!before_racy(b + 5, b + 5, Some(b)));
         // (no bound: a snapshot without a backup summary never vouches by its nodes' own inodes and ctimes)
         assert!(!before_racy(0, 0, None));
+    }
+
+    #[test]
+    fn the_shortcut_never_proves_a_file_changed_in_the_same_tick_as_its_proof() {
+        // (a coarse-ctime filesystem: a same-size rewrite in the same tick keeps ctime and mtime, so the stat is
+        //  identical; only the racy window tells it apart)
+        let t = 100 * index::RACY_NS;
+        let stat = |c: i64, m: i64| index::Rec { ino: 9, ctime_ns: c, size: 4, mtime_ns: m, content: [3; 32], recorded_ns: 0 };
+        let rec = |s: index::Rec| index::Rec { recorded_ns: t, ..s };
+        // by record: old enough
+        let old = stat(t - 3 * index::RACY_NS, t - 4 * index::RACY_NS);
+        assert!(file_unchanged(Some(&rec(old)), &old, false, None));
+        // by record: the same tick as the proof (within the window): not proven, though the stat is identical
+        let same_tick = stat(t - index::RACY_NS / 4, t - index::RACY_NS / 4);
+        assert!(!file_unchanged(Some(&rec(same_tick)), &same_tick, false, None));
+        // by own ids: old enough before the base backup, yes; in its racy window, no; no backup summary, never
+        let bound = Some(t - index::RACY_NS);
+        assert!(file_unchanged(None, &old, true, bound));
+        let late = stat(t - index::RACY_NS / 2, t - 5 * index::RACY_NS);
+        assert!(!file_unchanged(None, &late, true, bound));
+        assert!(!file_unchanged(None, &old, true, None));
+        // neither: no record, not its own
+        assert!(!file_unchanged(None, &old, false, bound));
     }
 
     #[test]

@@ -506,6 +506,16 @@ itemrs1() { # restore of a regular file failed ("isn't a usable node"): restore 
   expect 0 $B pull --to P || return 1; cmp -s P/r A/r && cmp -s P/d/b A/d/b && cmp -s P/d/k A/d/k || fail "a pull after the restores differs"
 }
 
+itemo1() { # a failed final write (file size limit, SIGXFSZ ignored) exited 0 with truncated JSON: now non-zero
+  local f rc
+  for f in "--json ls" "--json ls -r" "--json status"; do
+    ( trap '' XFSZ; ulimit -f 0; exec $B $f > o1.json 2> o1.err ); rc=$?
+    [ $rc != 0 ] || { fail "$f into a full file exited 0 (wrote $(wc -c < o1.json) bytes)"; return 1; }
+  done
+  ( trap '' XFSZ; ulimit -f 0; exec $B ls -r > o1.txt 2> o1.err ); rc=$?
+  [ $rc != 0 ] || fail "ls -r into a full file exited 0"
+}
+
 itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
   expect 0 $B pull --to P || return 1
   level() { SBCLOUD_TRACE=1 "$@" >/dev/null 2>trace.txt || true; grep -o "index loaded at [A-Za-z]*" trace.txt | sed 's/index loaded at //' | tr '\n' ' ' | sed 's/ $//'; }
@@ -527,9 +537,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 rs1 m1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 rs1 m1 o1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 rs1 m1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 rs1 m1 o1})"

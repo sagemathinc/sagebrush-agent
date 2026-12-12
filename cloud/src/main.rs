@@ -678,10 +678,12 @@ impl Out {
             None => Ok(n),
         }
     }
-    fn done(self) {
+    /// Write the rest of the output and flush it; a failure here (a full disk, a closed pipe) is the caller's error.
+    fn done(self) -> std::io::Result<()> {
         let stdout = std::io::stdout();
         let mut w = stdout.lock();
-        let _ = self.done_to(&mut w);
+        self.done_to(&mut w)?;
+        w.flush()
     }
     fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         if self.json {
@@ -2133,8 +2135,12 @@ fn main() {
         Ok(c) => c,
         Err(e) => { eprintln!("sb-cloud: {e:#}"); out.put("error", e.to_string()); 1 }
     };
+    let mut code = code;
     if !is_cat {
-        out.done();
+        if let Err(e) = out.done() {
+            eprintln!("sb-cloud: writing the output failed: {e}");
+            if code == 0 { code = 1; }
+        }
     }
     std::process::exit(code);
 }

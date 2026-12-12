@@ -67,7 +67,8 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   18 s.
 - **Pulls verify content:** a file already in the folder is read and compared, never trusted on size and mtime, so a
   pull never leaves other bytes behind. That reads the whole folder on every pull.
-  - **`--fast-pull` (off by default, pending a trial)** reads only what may differ, for a whole-folder pull.
+  - **`--fast-pull` (experimental, off by default: not yet safe against some local edits made during or right after a
+    pull, #780)** reads only what may differ, for a whole-folder pull.
     The pull keeps a **local index** for the folder: a SQLite file under `~/.sb-cloud/index/`, keyed by path. It
     records each file's inode, ctime, size and mtime at the moment the pull proved the file equal to HEAD's
     version. A later pull trusts a file without reading it only if:

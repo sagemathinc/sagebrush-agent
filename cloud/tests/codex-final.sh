@@ -540,12 +540,13 @@ itemn13() { # a directory's mode changed: not proven, and pushed
   rm -rf D && expect 0 $B pull --to D || return 1
   [ "$(stat -c %a D/d)" = 700 ] || fail "the directory mode wasn't pushed ($(stat -c %a D/d))"
 }
-itemn14() { # a truncated index: nothing proven by it, so the backup runs (and finds nothing to push)
+itemn14() { # a truncated index: nothing proven by it, so the backup runs and reads every file (#786: no folder-wide
+  # stamp stands in; their new inodes and ctimes may make it push the same bytes again), and HEAD holds C's bytes
   expect 0 $B $FAST pull --to C --delete || return 1
-  local f g; f=$(ixfile); rm -f "$f-wal" "$f-shm"; python3 -c 'import os,sys;os.truncate(sys.argv[1], os.path.getsize(sys.argv[1])//2)' "$f"
-  g=$(gen0)
+  local f; f=$(ixfile); rm -f "$f-wal" "$f-shm"; python3 -c 'import os,sys;os.truncate(sys.argv[1], os.path.getsize(sys.argv[1])//2)' "$f"
   [ "$(syncj)" = False ] || { fail "a folder was proven unchanged by a truncated index"; return 1; }
-  [ "$(gen0)" = "$g" ] || fail "an unchanged folder was pushed"
+  rm -rf D && expect 0 $B pull --to D || return 1
+  diff -r --no-dereference C D >/dev/null || fail "after the sync, HEAD differs from the folder"
 }
 itemn15() { # a file replaced by a directory: not proven, and pushed
   expect 0 $B $FAST pull --to C --delete || return 1
@@ -628,6 +629,75 @@ itemi13() { # a damaged pending table: open() refuses the index (a full read, th
   verify_all pull.json | grep -q "^the local index is damaged (" || { fail "open() didn't refuse the index ($(verify_all pull.json))"; return 1; }
   expect 0 $B $FAST pull --to C --delete || fail "the pull after the rebuild failed"
 }
+itemi14() { # an edit during the fast pull's proof wait (same size and mtime) was trusted as restored and overwritten
+  needhooks || return 1
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  SBCLOUD_TEST_HOOK=before-wait:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  [ "$(cat C/x)" = XXXX ] || { fail "the hook didn't edit x ($(cat C/x))"; return 1; }
+  echo y > A/y && expect 0 $B push A || return 1
+  $B $FAST sync C >sync.out 2>sync.err; local rc=$?
+  [ "$(cat C/x)" = XXXX ] || { tail -n 3 sync.out sync.err; fail "the edit made during the proof wait was overwritten"; return 1; }
+  [ $rc = 4 ] && return 0                          # (stopped on a reported conflict: fine)
+  [ $rc = 0 ] || { tail -n 3 sync.out sync.err; fail "sync exited $rc"; return 1; }
+  expect 0 $B cat x || return 1
+  [ "$(cat out.txt)" = XXXX ] || fail "sync succeeded but HEAD lacks the edit (HEAD has $(cat out.txt))"
+}
+itemi15() { # (#780, 1) an edit right after the pull's pending rows commit (same size and mtime) was trusted and overwritten
+  needhooks || return 1
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  SBCLOUD_TEST_HOOK=after-commit:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  edit_kept
+}
+itemi16() { # (#780, 2) a repeated, unchanged fast pull: an edit to a file it didn't write was trusted by the folder's stamp
+  needhooks || return 1
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  SBCLOUD_TEST_HOOK=after-trust:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  edit_kept
+}
+# (C/x was edited to XXXX during the pull: HEAD then advances elsewhere, and C's sync must keep the edit: pushed,
+#  or stopped on a reported conflict)
+edit_kept() {
+  [ "$(cat C/x)" = XXXX ] || { fail "the hook didn't edit x ($(cat C/x))"; return 1; }
+  echo y > A/y && expect 0 $B push A || return 1
+  $B $FAST sync C >sync.out 2>sync.err; local rc=$?
+  [ "$(cat C/x)" = XXXX ] || { tail -n 3 sync.out sync.err; fail "the edit was overwritten"; return 1; }
+  [ $rc = 4 ] && return 0
+  [ $rc = 0 ] || { tail -n 3 sync.out sync.err; fail "sync exited $rc"; return 1; }
+  expect 0 $B cat x || return 1
+  [ "$(cat out.txt)" = XXXX ] || fail "sync succeeded but HEAD lacks the edit (HEAD has $(cat out.txt))"
+}
+itemi17() { # (#780) a file deleted and recreated after the pull (other bytes, same size and mtime, its inode possibly reused):
+  # its record no longer vouches (a new ctime), so the sync reads it and keeps the edit
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  touch -r C/x ref && rm C/x && printf 'XXXX\n' > C/x && touch -r ref C/x || { fail "recreating x failed"; return 1; }
+  edit_kept
+}
+itemi18() { # (#780) files a fast pull wrote are trusted per file by their records: an untouched folder's sync pushes nothing
+  touch -d "2 hours ago" A/x A/z A/d/k && expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  local g; g=$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["generation"])')
+  expect 0 $B $FAST sync C || return 1
+  local g2; g2=$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["generation"])')
+  [ "$g2" = "$g" ] || fail "an untouched fast-pulled folder's sync pushed (generation $g -> $g2): its files weren't trusted"
+}
+itemi15x() { # (#786 HOLD) i15, then the local index is deleted: no folder-wide stamp may stand in for it
+  needhooks || return 1
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  SBCLOUD_TEST_HOOK=after-commit:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  drop_index || return 1
+  edit_kept
+}
+itemi16x() { # (#786 HOLD) i16, then the local index is deleted
+  needhooks || return 1
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  SBCLOUD_TEST_HOOK=after-trust:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  drop_index || return 1
+  edit_kept
+}
+drop_index() { local f; f=$(ixfile); [ -n "$f" ] || { fail "no local index to delete"; return 1; }; rm -f "$f" "$f-wal" "$f-shm"; }
 itemi10() { # a file whose bytes don't match after the restore wrote it (changed before its record) gets no row
   needhooks || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
@@ -704,9 +774,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

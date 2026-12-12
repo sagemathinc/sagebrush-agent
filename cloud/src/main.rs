@@ -954,7 +954,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         Ok(t) if rel.is_empty() && node.is_dir() => Some(t),
         _ => None,
     };
-    let (counts, bytes) = restore_folder(s, repo, whole.as_deref(), &snap, ls, &dest, &mut ropts, plan, out)?;
+    let (counts, bytes, restored) = restore_folder(s, repo, whole.as_deref(), &snap, ls, &dest, &mut ropts, plan, out)?;
     out.put("restore_files", counts);
     out.say(format!("plan: {} to restore", human(bytes)));
     out.put("restore_bytes", bytes);
@@ -962,7 +962,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         return Ok(());
     }
     if rel.is_empty() {
-        let done = pull_done().to_string();
+        let done = restored.unwrap_or_else(pull_done).to_string();
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before: Some(done), client: String::new() })?;
     }
     out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
@@ -1939,7 +1939,7 @@ fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
 /// whose metadata needed no change as it is, a file it read or wrote only if a stat, a read-back of its bytes and
 /// another stat all agree. Returns the plan's counts and bytes.
 #[allow(clippy::too_many_arguments)]
-fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64)> {
+fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
     let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
     let Some(dir) = whole.filter(|_| fast) else {
         ropts.verify_existing = true;
@@ -1948,7 +1948,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         if !dry {
             repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
         }
-        return Ok(r);
+        return Ok((r.0, r.1, None));
     };
     let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
     let ipath = index::path_for(&state_dir, &s.c.name, dir);
@@ -1981,7 +1981,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     }
     let r = (restore_counts(&plan), plan.restore_size);
     if dry {
-        return Ok(r);
+        return Ok((r.0, r.1, None));
     }
     // (a damaged or missing index is replaced by a new one, filled by this pull)
     let mut ix = match ix.filter(|_| !damaged.get()) {
@@ -1994,7 +1994,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
                 out.say(format!("not keeping a local index: {why}; every pull into this folder reads every file"));
                 out.put("index_unusable", &why);
                 repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
-                return Ok(r);
+                return Ok((r.0, r.1, None));
             }
         },
     };
@@ -2052,8 +2052,11 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         }
     }
     ix.commit()?;
+    // (the pull's end for the next backup's restored rule (`restored_before`) is the restore's last write, taken
+    //  now, before the proof's wait: a change made during the wait must not count as the restore's)
+    let done = pull_done();
     prove_pending(repo, dir, dest, &mut ix)?;
-    Ok(r)
+    Ok((r.0, r.1, Some(done)))
 }
 
 /// Prove the files the restore read or wrote, and record those whose bytes are their node's. Their last change (the
@@ -2118,9 +2121,9 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
-    let (counts, _) = restore_folder(s, repo, Some(dir), &snap, ls, &dest, &mut ropts, false, out)?;
+    let (counts, _, restored) = restore_folder(s, repo, Some(dir), &snap, ls, &dest, &mut ropts, false, out)?;
     out.put("restore_files", counts);
-    let done = pull_done().to_string();
+    let done = restored.unwrap_or_else(pull_done).to_string();
     set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: Some(done), client: String::new() })?;
     out.put("pulled", id);
     Ok(())

@@ -484,9 +484,17 @@ itemn20() { # the shortcut is off by default: a sync without --fast-pull runs th
   [ "$(proven sync.json)" != True ] || { fail "a sync without --fast-pull used the no-op shortcut"; return 1; }
   [ "$(syncj)" = True ] || fail "with --fast-pull, the untouched folder wasn't proven unchanged"
 }
+itemn21() { # a new file at the folder's root (the last directory the walk closes): not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  : > C/n
+  [ "$(syncj)" = False ] || { fail "a new file at the root was proven unchanged"; return 1; }
+  expect 0 $B cat n || fail "the new root file wasn't pushed"
+}
 itemn17() { # a symlink retargeted from x to x/ (equal as paths, different bytes): not proven, and pushed
   linked || return 1
-  rm C/l && ln -s x/ C/l
+  # (the link's own mtime kept, as rsync -a and cp -a do: only the target's bytes differ)
+  python3 -c 'import os;st=os.lstat("C/l");os.unlink("C/l");os.symlink("x/","C/l");os.utime("C/l",ns=(st.st_atime_ns,st.st_mtime_ns),follow_symlinks=False);assert os.lstat("C/l").st_mtime_ns==st.st_mtime_ns' \
+    || { fail "retargeting the link with its mtime kept failed"; return 1; }
   [ "$(syncj)" = False ] || { fail "a symlink retargeted to x/ was proven unchanged"; return 1; }
   rm -rf D && expect 0 $B pull --to D || return 1
   [ "$(readlink D/l)" = x/ ] || fail "the new target wasn't pushed (HEAD has $(readlink D/l))"
@@ -810,9 +818,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

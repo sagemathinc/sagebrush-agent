@@ -293,7 +293,9 @@ const cli = (env, args, input) => new Promise((resolve) => {
   const p = spawn(process.execPath, [join(root, "bin/sb-msg.mjs"), ...args], { env: { PATH: process.env.PATH, ...env } });
   let so = "", se = "";
   p.stdout.on("data", (d) => (so += d)); p.stderr.on("data", (d) => (se += d));
-  p.on("close", (code) => resolve({ code, out: so, err: se }));
+  // (a CLI that doesn't end within 20 s is killed and fails its test: none may hang)
+  const kill = setTimeout(() => p.kill("SIGKILL"), 20000);
+  p.on("close", (code) => { clearTimeout(kill); resolve({ code, out: so, err: se }); });
   p.stdin.end(input ?? "");
 });
 test("CLI: create, invite, join, send (0, 75, 1), inbox, ack, the read-only count, and the key file's mode", { skip }, async () => {
@@ -337,6 +339,20 @@ test("CLI: create, invite, join, send (0, 75, 1), inbox, ack, the read-only coun
     r = await cli(L, ["inbox", "--count", "--urgent", "--quiet"]);
     assert.equal(seen.sends, before, "the read-only check sends nothing, even with a retry due");
     srv.close();
+    // (watch --timeout ends on time even when the upgrade answer comes after it: nothing left keeps the process alive,
+    //  Codex #827 r3)
+    const lateSrv = http.createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end('{"count":0}'); });
+    lateSrv.on("upgrade", (req, sock) => {
+      sock.on("error", () => {});
+      setTimeout(() => { try { sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"); } catch {} }, 1200);
+    });
+    await new Promise((res) => lateSrv.listen(0, "127.0.0.1", res));
+    const t0 = Date.now();
+    r = await cli({ SB_MSG_HOME: join(dir, "b"), SB_MSG_URL: `http://127.0.0.1:${lateSrv.address().port}` }, ["watch", "--timeout", "1"]);
+    lateSrv.close();
+    lateSrv.closeAllConnections?.();
+    assert.equal(r.code, 1, r.err);
+    assert.ok(Date.now() - t0 < 8000, `watch --timeout 1 took ${Date.now() - t0} ms`);
     // (a backlog over 1 MB, read through a pipe: the whole JSON arrives, TESTS #827)
     const boss = loadAgent({ SB_MSG_HOME: join(dir, "a") }, net);
     const big = "x".repeat(30000);

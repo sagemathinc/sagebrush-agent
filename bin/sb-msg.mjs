@@ -224,12 +224,13 @@ async function watch(opt, agent) {
     await flush(agent);
     // (after: the highest seq this agent has been notified of; unseen mail above it, or arriving, wakes it)
     const res = await new Promise((resolve) => {
-      let w = null;
-      const t = setTimeout(() => { w?.close(); resolve({ timeout: true }); }, Math.min(55 * 60000, deadline - Date.now()));
+      let w = null, over = false;
+      // (a timeout before openWatch has handed back its handle closes it as soon as it does)
+      const t = setTimeout(() => { over = true; resolve({ timeout: true }); w?.close(); }, Math.min(55 * 60000, deadline - Date.now()));
       openWatch(agent, st.notified ?? 0, {
         onNotice: (n) => { clearTimeout(t); resolve({ notice: n }); },
         onClose: (code, reason) => { clearTimeout(t); resolve({ code, reason }); },
-      }).then((x) => { w = x; });
+      }).then((x) => { w = x; if (over) x.close(); });
     });
     if (res.notice) { out(`mail: seq ${res.notice.seq}${res.notice.urgent ? " (URGENT)" : ""}`); return 0; }
     if (res.code === 4003 || res.code === 4403) { err(`watch: ${res.reason || "revoked or refused"}`); return 2; }

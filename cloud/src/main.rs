@@ -924,8 +924,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     };
     let base = base_of(s.c, &dir);
     if base.as_deref() == Some(head.snapshot.as_str()) {
-        let dry = backup(s, &dir, Some(&head.snapshot), true, hash)?;
-        if changes(&dry) == 0 && !deleted_since(s, &head.snapshot, &dry)? && !mode_changed(s, &dir, &head.snapshot)? {
+        if unchanged_since(s, &dir, &head.snapshot, hash, out)? {
             out.say(format!("up to date with HEAD {} (generation {})", short(&head.snapshot), head.generation));
             return Ok(Ok(()));
         }
@@ -934,10 +933,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     }
     let empty = std::fs::read_dir(&dir)?.next().is_none();
     let clean = match &base {
-        Some(b) => {
-            let dry = backup(s, &dir, Some(b), true, hash)?;
-            changes(&dry) == 0 && !deleted_since(s, b, &dry)? && !mode_changed(s, &dir, b)?
-        }
+        Some(b) => unchanged_since(s, &dir, b, hash, out)?,
         None => empty,
     };
     if clean {
@@ -1020,6 +1016,90 @@ fn mode_changed_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
         }
     }
     Ok(false)
+}
+
+/// Whether folder `dir` is proven unchanged since snapshot `base` without a backup: one single-threaded walk
+/// beside a stream of the base's listing (git status's way; a dry-run backup of 100k files spends seconds handing
+/// files between threads). Proven only when
+/// - every base entry exists locally with the same type and mode (and a symlink, the same target);
+/// - every file is vouched for: its record in the folder's local index equals its stat and holds the base node's
+///   content, or the base node's own inode and ctime (the folder pushed it) equal its stat, with the same size and
+///   mtime;
+/// - every local directory has exactly as many entries as the base's (nothing added).
+///
+/// Anything else (no index, an unknown kind of file, a read error) answers false, and the caller runs the backup.
+#[cfg(unix)]
+fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, dir: &Path, base: &str) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    use rustic_core::repofile::NodeType;
+    let Ok(sn) = snapshot(repo, base) else { return Ok(false) };
+    let Ok(root) = repo.node_from_snapshot_and_path(&sn, VOL) else { return Ok(false) };
+    let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
+    let ix = index::Index::open(&index::path_for(&state_dir, &s.c.name, dir)).ok();
+    let count = |p: &Path| std::fs::read_dir(p).map(|d| d.count()).ok();
+    // (directories open on the walk: path, entries found locally, entries seen in the base)
+    let Some(n0) = count(dir) else { return Ok(false) };
+    let mut open: Vec<(PathBuf, usize, usize)> = vec![(PathBuf::new(), n0, 0)];
+    let mut o = LsOptions::default();
+    o.recursive = true;
+    for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
+        let Ok((p, n)) = item else { return Ok(false) };
+        let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        while open.last().is_some_and(|(d, _, _)| *d != parent) {
+            let (_, local, seen) = open.pop().unwrap_or_default();
+            if local != seen {
+                return Ok(false);
+            }
+        }
+        let Some(top) = open.last_mut() else { return Ok(false) };
+        top.2 += 1;
+        let local = dir.join(&p);
+        let Ok(md) = std::fs::symlink_metadata(&local) else { return Ok(false) };
+        let mode_ok = n.meta.mode.is_none_or(|m| md.permissions().mode() & 0o7777 == m & 0o7777);
+        match &n.node_type {
+            NodeType::Dir => {
+                let Some(k) = count(&local).filter(|_| md.is_dir() && mode_ok) else { return Ok(false) };
+                open.push((p, k, 0));
+            }
+            NodeType::File => {
+                if !md.is_file() || !mode_ok {
+                    return Ok(false);
+                }
+                let rec = index::Rec::of(&md, &n);
+                let by_record = ix.as_ref().is_some_and(|ix| matches!(ix.get(&p), Ok(Some(r)) if r == rec));
+                let by_own = own(&n, &md) && md.len() == n.meta.size
+                    && md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
+                if !by_record && !by_own {
+                    return Ok(false);
+                }
+            }
+            NodeType::Symlink { .. } => {
+                if !md.file_type().is_symlink() || std::fs::read_link(&local).ok().as_deref() != Some(n.node_type.to_link()) {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(open.into_iter().all(|(_, local, seen)| local == seen))
+}
+
+#[cfg(not(unix))]
+fn proven_unchanged<S: rustic_core::IndexedTree>(_s: &Session, _repo: &Repository<S>, _dir: &Path, _base: &str) -> Result<bool> {
+    Ok(false)
+}
+
+/// Whether folder `dir` has no local changes since `base`: proven by the stat walk when it can be, else by a
+/// dry-run backup (new or changed files), the deletion check and the permission check.
+fn unchanged_since(s: &Session, dir: &Path, base: &str, hash: bool, out: &mut Out) -> Result<bool> {
+    if !hash && with_trees!(s, r => proven_unchanged(s, r, dir, base))? {
+        trace("sync: proven unchanged by the stat walk (no backup)");
+        out.put("proven_unchanged", true);
+        return Ok(true);
+    }
+    out.put("proven_unchanged", false);
+    let dry = backup(s, dir, Some(base), true, hash)?;
+    Ok(changes(&dry) == 0 && !deleted_since(s, base, &dry)? && !mode_changed(s, dir, base)?)
 }
 
 #[cfg(not(unix))]

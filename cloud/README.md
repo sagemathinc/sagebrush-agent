@@ -59,6 +59,12 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   always re-read and hashed, and count as changed only if their content differs. This costs almost nothing, because
   only files written just before a push are racy.
 - **`--hash`** re-reads and hashes every file, for when you don't trust the metadata at all.
+- **A no-op `sync` skips the backup when it can prove nothing changed.** One single-threaded walk beside the
+  base snapshot's listing checks that every entry exists with the same type, mode and symlink target. Every file
+  must be vouched for by its local-index record (its stat, plus the base node's content) or by the base node's own
+  inode and ctime. Every directory must have exactly the base's entries. Anything uncertain runs the dry-run
+  backup as before (`proven_unchanged` in `--json` says which ran). On 100k files at load 58: 2.5 s instead of
+  18 s.
 - **Pulls verify content:** a file already in the folder is read and compared, never trusted on size and mtime, so a
   pull never leaves other bytes behind. That reads the whole folder on every pull.
   - **`--fast-pull` (off by default, pending a trial)** reads only what may differ, for a whole-folder pull.

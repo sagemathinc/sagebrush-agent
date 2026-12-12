@@ -171,7 +171,7 @@ impl Conf {
         if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() {
             let p = self.key_cache();
             if let Some(d) = p.parent() {
-                let _ = std::fs::create_dir_all(d);
+                let _ = private_dir(d);
                 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
                 let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
                 let tmp = p.with_extension("tmp");
@@ -236,7 +236,7 @@ impl Conf {
     fn save_index_cache(&self, ids: &[String]) {
         let p = self.index_cache();
         if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+            let _ = private_dir(d);
         }
         let tmp = p.with_extension("tmp");
         if std::fs::write(&tmp, serde_json::to_vec(ids).unwrap_or_default()).is_ok() {
@@ -519,6 +519,28 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
 
 // ---------- local state: which HEAD each folder last matched ----------
 
+/// Create directory `d` and any missing parents for this user alone (0700 on unix, whatever the umask): the state
+/// directory holds the local index, which is refused when others can write to it (#823). An existing `d` that group
+/// or others can write to is made 0700 (chmod succeeds only for its owner; one owned by someone else stays as it is,
+/// and the index still refuses it).
+fn private_dir(d: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(d)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = std::fs::symlink_metadata(d) {
+            if md.is_dir() && md.permissions().mode() & 0o022 != 0 {
+                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn state_path(c: &Conf) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     Path::new(&home).join(".sb-cloud").join(format!("{}.json", c.name))
@@ -587,7 +609,7 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
     }
     st.insert(key, f);
     let p = state_path(c);
-    std::fs::create_dir_all(p.parent().unwrap())?;
+    private_dir(p.parent().unwrap())?;
     let tmp = p.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&st)?)?;
     std::fs::rename(tmp, p)?;
@@ -794,6 +816,11 @@ fn restored_by_index(s: &Session, dir: &Path) -> Option<rustic_core::RestoredFn>
     Some(std::sync::Arc::new(move |path: &Path, local: &rustic_core::repofile::Node, parent: &rustic_core::repofile::Node| {
         // (the backup names a file by its directory, as stored (under VOL), and the node by its name; the index
         //  keys files by their path relative to the folder)
+        // (a symlink's target is compared as part of its node type, with its size and mtime, whatever this answers:
+        //  only its new inode and ctime are left out, which carry nothing a pull could have changed)
+        if local.is_symlink() {
+            return true;
+        }
         let Ok(rel_dir) = path.strip_prefix(VOL) else { return false };
         let rel = rel_dir.join(local.name());
         let Ok(ix) = ix.lock() else { return false };
@@ -840,8 +867,9 @@ fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir:
                 psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))
             };
             if let Some(f) = folder_state(s.c, dir) {
-                // (a stamp only from a state this CLI wrote (#804), and never for a folder with local-index state)
-                if f.base == p && restored.is_none() && f.state_version >= STATE_VERSION && !has_fast_pull_state(s, dir) {
+                // (a stamp only where pulls keep no local index (not unix), only from a state this CLI wrote (#804),
+                //  and never for a folder with local-index state: on unix every pull records the index (#783))
+                if !cfg!(unix) && f.base == p && restored.is_none() && f.state_version >= STATE_VERSION && !has_fast_pull_state(s, dir) {
                     // (no local index: the folder-wide stamp of a pull without --fast-pull, issue #783.
                     //  The fork trusts size+mtime, without ctime and inode, for files whose ctime is more than
                     //  RESTORED_BEFORE_MARGIN (2 s) before TIME. The pull recorded its end 50 ms after its last write
@@ -956,7 +984,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {
-        if let Some(d) = marker.parent() { let _ = std::fs::create_dir_all(d); }
+        if let Some(d) = marker.parent() { let _ = private_dir(d); }
         let _ = std::fs::write(&marker, b"");
         backup(s, &dir, hs.as_deref(), false, hash)?
     };
@@ -1992,24 +2020,32 @@ fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
 /// opened (or, when it's missing or unusable, the pull says so, reads every file, and starts a new one), files the
 /// trust rule accepts aren't read, and every file the pull proves equal to the target is recorded: a trusted file
 /// whose metadata needed no change as it is, a file it read or wrote only if a stat, a read-back of its bytes and
-/// another stat all agree. Returns the plan's counts and bytes, and the folder-wide `restored_before` stamp to record:
-/// `Some` only for a pull without --fast-pull (no local index, #783); a fast pull records none, so its files are
-/// trusted only per file, by their index records (#780).
+/// another stat all agree. A pull without --fast-pull takes the same path with no trust rule: it reads every existing
+/// file, and records what it proves (#783). Returns the plan's counts and bytes, and the folder-wide `restored_before`
+/// stamp to record: `Some` only on a system without the local index (not unix); on unix none, so files are trusted
+/// only per file, by their index records (#780).
 #[allow(clippy::too_many_arguments)]
 fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
     let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
-    let Some(dir) = whole.filter(|_| fast) else {
+    // (every whole-folder pull on unix records the local index, with or without --fast-pull (#783): the next backup
+    //  trusts its files per file, never by a folder-wide time. A path inside the volume, or another system, doesn't)
+    let Some(dir) = whole.filter(|_| cfg!(unix)) else {
         ropts.verify_existing = true;
         let plan = repo.prepare_restore(ropts, ls.clone(), dest, dry).map_err(|e| anyhow!("{e}"))?;
         let r = (restore_counts(&plan), plan.restore_size);
         if !dry {
             repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
-            // (no local index: the folder-wide stamp for the next backup (#783))
-            return Ok((r.0, r.1, Some(pull_done())));
+            // (no local index on this system: the folder-wide stamp for the next backup)
+            if whole.is_some() {
+                return Ok((r.0, r.1, Some(pull_done())));
+            }
         }
         return Ok((r.0, r.1, None));
     };
     let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
+    // (the state directory private before the index in it is opened: one an older CLI left open to the group would make
+    //  the index refuse it, and every pull read everything and every sync push again)
+    let _ = private_dir(&state_dir);
     let ipath = index::path_for(&state_dir, &s.c.name, dir);
     let has_files = std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false);
     let (ix, why) = match index::Index::open(&ipath) {
@@ -2017,11 +2053,12 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         Err(why) => (None, Some(why)),
     };
     let base = changed_since_base(s, repo, dir, target)?;
+    // (only --fast-pull trusts files without reading them; a plain pull reads every existing one, as before)
     let rule = match (&ix, &base) {
-        (Some(_), Some((changed, _))) => Some(TrustRule { changed: changed.clone(), own_before: racy_before(target) }),
+        (Some(_), Some((changed, _))) if fast => Some(TrustRule { changed: changed.clone(), own_before: racy_before(target) }),
         _ => None,
     };
-    if rule.is_none() && has_files {
+    if fast && rule.is_none() && has_files {
         let why = why.unwrap_or_else(|| "this folder has no usable recorded base (never synced here, or its base is gone)".into());
         out.say(format!("verifying every existing file's content: {why}"));
         out.put("verify_all", &why);
@@ -2094,7 +2131,12 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
                 #[cfg(unix)]
                 Some(true) => ix.put(path, index::Rec { recorded_ns: stamp, ..index::Rec::of(&a, node) })?,
                 Some(_) => {}
-                None => ix.remove(path)?,
+                None => {
+                    // (not read, and nothing vouches for it, as for an empty file the planner accepts unread: proved
+                    //  like a file the restore read, so it is recorded only if its bytes are the node's)
+                    ix.remove(path)?;
+                    ix.add_pending(path, &serde_json::to_vec(node)?)?;
+                }
             }
             Ok(())
         })();
@@ -2103,19 +2145,34 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         }
     };
     repo.restore_recording(plan, ropts, ls, dest, &mut on_file).map_err(|e| anyhow!("restore: {e}"))?;
-    if let Some(e) = failed {
-        bail!("the local index couldn't be updated ({e}); delete {} and pull again", ipath.display());
-    }
-    if let Some((_, gone)) = &base {
-        for p in gone {
-            ix.remove(p)?;
+    // (the restore is done; recording what it proved can still fail on a damaged index: then the index is dropped and
+    //  the pull completes, and the next backup, with nothing to vouch, reads every file)
+    let recorded = match failed {
+        Some(e) => Err(e),
+        None => (|| -> Result<()> {
+            if let Some((_, gone)) = &base {
+                for p in gone {
+                    ix.remove(p)?;
+                }
+            }
+            ix.commit()?;
+            test_hook("after-commit", dir, None);
+            prove_pending(repo, dir, dest, &mut ix)
+        })(),
+    };
+    if let Err(e) = recorded {
+        drop(ix);
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = ipath.clone().into_os_string();
+            p.push(ext);
+            let _ = std::fs::remove_file(PathBuf::from(p));
         }
+        let why = format!("the local index couldn't be updated ({e}): it was removed, and the next sync reads every file");
+        out.say(&why);
+        out.put("index_dropped", &why);
     }
-    ix.commit()?;
-    test_hook("after-commit", dir, None);
-    prove_pending(repo, dir, dest, &mut ix)?;
-    // (no folder-wide stamp: a fast-pulled folder's files are trusted only per file, by the records just proved
-    //  (#780); without a readable index the next backup reads them all)
+    // (no folder-wide stamp: a pulled folder's files are trusted only per file, by the records just proved (#780,
+    //  #783); without a readable index the next backup reads them all)
     Ok((r.0, r.1, None))
 }
 
@@ -2271,6 +2328,13 @@ fn main() {
         let _ = simplelog::TermLogger::init(lf, cfg, simplelog::TerminalMode::Stderr, simplelog::ColorChoice::Never);
     }
     let cli = Cli::parse();
+    // (sb cloud ships for unix only: the local index that per-file trust needs is unix-only. Elsewhere every pull reads
+    //  every file, and an edit made during a pull that keeps size and mtime can still be taken for the pull's write)
+    if cli.fast_pull && !cfg!(unix) {
+        eprintln!("sb-cloud: --fast-pull needs unix (its local index); this build isn't supported here: every pull reads every \
+                   file, and an edit made during a pull that keeps size and mtime can be taken for the pull's write (#783)");
+        std::process::exit(2);
+    }
     FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
     let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });

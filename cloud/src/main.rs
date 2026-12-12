@@ -611,6 +611,9 @@ fn short(id: &str) -> &str {
 struct Out {
     json: bool,
     obj: serde_json::Map<String, serde_json::Value>,
+    /// With --json: the object was opened by `stream` (its first key written out already), so `done` only adds the
+    /// other keys and closes it.
+    opened: bool,
 }
 
 impl Out {
@@ -622,9 +625,47 @@ impl Out {
     fn put(&mut self, k: &str, v: impl Serialize) {
         self.obj.insert(k.into(), serde_json::to_value(v).unwrap());
     }
+    /// Write a list of any length without holding it: each item as it comes, `line` for the plain output and
+    /// `json` as the array `key` for --json (the object's first key; the rest follow in `done`). Nothing per item
+    /// is kept (the 10 TB requirement: `ls -r` of 10 million paths).
+    fn stream<I>(&mut self, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut w = std::io::BufWriter::new(stdout.lock());
+        let mut n = 0u64;
+        if self.json {
+            write!(w, "{{{}:[", serde_json::Value::String(key.into()))?;
+            self.opened = true;
+        }
+        for item in items {
+            let item = item?;
+            if self.json {
+                if n > 0 {
+                    w.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut w, &json(&item))?;
+            } else {
+                writeln!(w, "{}", line(&item))?;
+            }
+            n += 1;
+        }
+        if self.json {
+            w.write_all(b"]")?;
+        }
+        w.flush()?;
+        Ok(n)
+    }
     fn done(self) {
         if self.json {
-            println!("{}", serde_json::Value::Object(self.obj));
+            if self.opened {
+                let mut rest = String::new();
+                for (k, v) in &self.obj {
+                    rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
+                }
+                println!("{rest}}}");
+            } else {
+                println!("{}", serde_json::Value::Object(self.obj));
+            }
         }
     }
 }
@@ -1112,14 +1153,13 @@ fn ls(s: &Session, path: Option<&str>, recursive: bool, rev: Option<&str>, out: 
         .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
     let mut o = LsOptions::default();
     o.recursive = recursive;
-    let mut items = vec![];
-    for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-        let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
-        let name = p.to_string_lossy().to_string();
-        out.say(format!("{}{}", name, if n.is_dir() { "/" } else { "" }));
-        items.push(serde_json::json!({"path": name, "dir": n.is_dir(), "size": n.meta.size}));
-    }
-    out.put("items", items);
+    let items = repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))?.map(|i| i.map_err(|e| anyhow!("{e}")));
+    out.stream(
+        "items",
+        items,
+        |(p, n)| format!("{}{}", p.to_string_lossy(), if n.is_dir() { "/" } else { "" }),
+        |(p, n)| serde_json::json!({"path": p.to_string_lossy(), "dir": n.is_dir(), "size": n.meta.size}),
+    )?;
     Ok(())
     })
 }
@@ -1440,7 +1480,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
              Run `sb-cloud sync {}` again to merge the rest.", short(&new.snapshot), new.generation, dir.display(), dir.display()))));
     }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
-    let mut o2 = Out { json: true, obj: Default::default() };
+    let mut o2 = Out { json: true, obj: Default::default(), opened: false };
     let fresh3 = s.c.indexed()?;
     pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2)?;
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
@@ -1853,7 +1893,7 @@ fn main() {
     }
     let cli = Cli::parse();
     FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
-    let mut out = Out { json: cli.json, obj: Default::default() };
+    let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
         let c = conf()?;

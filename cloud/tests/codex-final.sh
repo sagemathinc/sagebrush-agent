@@ -375,6 +375,23 @@ itemi7() { # a state directory that can't hold an index (here a symlinked ~/.sb-
   done
 }
 
+itemm1() { # ls -r of 50,000 paths holds none of them: its peak memory is within 30 MB of a one-folder ls, --json too
+  python3 -c 'import os
+for d in range(50):
+    os.makedirs("A/m%02d" % d, exist_ok=True)
+    for i in range(1000): open("A/m%02d/f%04d" % (d, i), "w").write("")'
+  expect 0 $B push A || return 1
+  peak() { /usr/bin/time -f %M -o rss.txt "$@" > ls.out 2>ls.err || { tail -3 ls.err; return 1; }; echo $(( $(tail -1 rss.txt) / 1024 )); }
+  local one all allj n
+  one=$(peak $B ls) || { fail "ls failed"; return 1; }
+  all=$(peak $B ls -r) || { fail "ls -r failed"; return 1; }
+  [ "$(wc -l < ls.out)" -ge 50050 ] || { fail "ls -r listed $(wc -l < ls.out) paths"; return 1; }
+  allj=$(peak $B --json ls -r) || { fail "ls -r --json failed"; return 1; }
+  n=$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["items"]))' ls.out) || { fail "ls -r --json isn't valid JSON"; return 1; }
+  [ "$n" -ge 50050 ] || { fail "ls -r --json listed $n paths"; return 1; }
+  [ $((all - one)) -le 30 ] && [ $((allj - one)) -le 30 ] || fail "ls -r grew with the listing: $one MB for one folder, $all MB (and $allj MB with --json) for 50,000 paths"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -382,9 +399,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 m1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 m1})"

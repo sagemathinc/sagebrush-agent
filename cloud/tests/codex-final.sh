@@ -804,7 +804,9 @@ itemv1() { # (#824) a plain pull of an unchanged folder records the files it ver
   SBCLOUD_TRACE=1 $B pull --to C --delete >out.txt 2>trace.txt || { tail -n 3 trace.txt; fail "the second plain pull failed"; return 1; }
   grep -q "proof: 3 recorded from the verifying read, 0 read back" trace.txt \
     || { grep "proof:" trace.txt; fail "an unchanged folder's plain pull read its files back"; return 1; }
-  expect 0 $B status C || return 1; grep -q " 0 changed" out.txt || fail "after it, status sees changes"
+  expect 0 $B status C || return 1; grep -q " 0 changed" out.txt || { fail "after it, status sees changes"; return 1; }
+  # (the probe that reads the filesystem's clock leaves nothing behind)
+  [ -z "$(ls -A C | grep '^\.sb-cloud-clock')" ] || fail "the clock probe was left in the folder"
 }
 # (C is a plain pull of A, with x old; HEAD then gains w, and a plain pull of it, during which the hook edits x (a file
 #  that pull only verifies), keeping size and mtime: the edit must reach the next sync)
@@ -819,6 +821,36 @@ verified_edit() {
 itemv2() { # (#824, a) a verified file edited right after its verifying read, before the proof's wait: kept
   needhooks || return 1
   verified_edit SBCLOUD_TEST_HOOK=after-trust:x
+}
+itemv2s() { # (#871 HOLD) v2 with this machine's clock 10 s ahead of the filesystem's (an NFS or SMB server behind):
+  # the edit after the verifying read still looks old by this clock, but it changed the file's stat: kept
+  needhooks || return 1
+  verified_edit SBCLOUD_TEST_HOOK=after-trust:x SBCLOUD_TEST_CLOCK_OFFSET_MS=10000
+}
+itemv3s() { # (#871 HOLD) v3 with this machine's clock 10 s ahead of the filesystem's: kept
+  needhooks || return 1
+  verified_edit SBCLOUD_TEST_HOOK=before-wait:x SBCLOUD_TEST_HOOK_DELAY_MS=50 SBCLOUD_TEST_CLOCK_OFFSET_MS=10000
+}
+# (x old, at a whole second M, plain-pulled into C; then a plain pull of the same HEAD with SBCLOUD_TRACE and the given
+#  hook settings, which change only x's ctime (its mtime set to M again): x must be read back, not recorded from its
+#  verifying read)
+ctime_bumped_reread() {
+  local m=$(( $(date +%s) - 7200 ))
+  touch -d @$m A/x && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  env "$@" SBCLOUD_TEST_HOOK_MTIME=$m SBCLOUD_TRACE=1 $SBH pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  grep -q "proof: .* 1 read back" err.txt || { grep "proof:" err.txt; fail "x, changed within the racy window of t0, was recorded from its verifying read"; return 1; }
+}
+itemv5() { # (#871 HOLD) the racy bound, on the filesystem's clock: x's ctime moved just before the clock is read (so
+  # less than 2 s before t0), with this machine's clock 10 s ahead: read back (a 0 or 1 s bound, or t0 from this
+  # machine's clock, would record it from the read)
+  needhooks || return 1
+  ctime_bumped_reread SBCLOUD_TEST_HOOK=before-probe:x SBCLOUD_TEST_CLOCK_OFFSET_MS=10000
+}
+itemv6() { # (#871 HOLD) t0 is read before the verifying reads: x's ctime moved as the planner reaches it, then the
+  # planner holds 2.5 s before reading it: read back (a t0 taken after the reads would be more than 2 s past it)
+  needhooks || return 1
+  ctime_bumped_reread SBCLOUD_TEST_HOOK=in-trust:x SBCLOUD_TEST_HOOK_SLEEP_MS=2500
 }
 itemv3() { # (#824, b) a verified file edited during the proof's wait (50 ms in): kept
   needhooks || return 1
@@ -968,9 +1000,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

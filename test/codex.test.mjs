@@ -7,9 +7,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync, rmSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { permissionDigest } from "../lib/canon.mjs";
 import { CODEX_TEXT, CODEX_VERSION, codexVersion, steerRefusal } from "../lib/codex.mjs";
 import { PIN } from "../lib/codex-fetch.mjs";
@@ -638,8 +638,20 @@ const rejectedOf = (a, id) => a.lines.filter((m) => m.method === "chat.rejected"
 const started = (a) => a.calls("turn/start").map((m) => m.params.input[0].text);
 const interrupt = (a, conversation) => a.send({ jsonrpc: "2.0", method: "chat.interrupt", params: { conversation } });
 
+// (turn/start held until the test releases it, FAKE_CODEX_TURN_HOLD: the Stop or the grant change is seen by the agent
+//  first, by an event, never by racing a timer, #847)
+const holdFile = () => join(tmpDir("sb-hold-"), "release");
+const release = (f) => writeFileSync(f, "");
+// (a barrier on the agent's stdin: lines are handled in order, and a malformed chat.message is refused at once, so its
+//  refusal means every line sent before it (a Stop, a grant) has been handled)
+async function barrier(a, id) {
+  a.send({ jsonrpc: "2.0", method: "chat.message", params: { conversation: "c-barrier", id } });
+  await a.until(() => rejectedOf(a, id).includes("malformed"), `barrier ${id}`);
+}
+
 test("a steer held while turn/start awaits its answer: after Stop it is never sent, and runs next", async () => {
-  const a = agent({ FAKE_CODEX_TURN_DELAY_MS: "400" });
+  const hold = holdFile();
+  const a = agent({ FAKE_CODEX_TURN_HOLD: hold });
   try {
     a.grant({ native: true });
     a.say("c1", "wait");
@@ -647,16 +659,17 @@ test("a steer held while turn/start awaits its answer: after Stop it is never se
     steer(a, "c1", "s1", "held then stopped");
     await a.until(() => receiptsOf(a, "s1").includes("steering"), "held");
     interrupt(a, "c1");
+    await barrier(a, "b1");
+    release(hold);
     await a.until(() => started(a).includes("held then stopped"), "the steer's own turn");
     assert.equal(a.calls("turn/steer").length, 0);
-    // (the receipt comes on the agent's stdout and the turn/start through the fake Codex: two pipes, so the receipt
-    //  may be read just after the turn it announced; wait for it rather than read it once)
     await a.until(() => receiptsOf(a, "s1").includes("queued:ended"), "the steer queued (ended)");
-  } finally { a.kill(); }
+  } finally { a.kill(); rmSync(dirname(hold), { recursive: true, force: true }); }
 });
 
 test("a steer held while turn/start awaits its answer: after the grant is revoked or changed it is never sent, and is rejected", async () => {
-  const a = agent({ FAKE_CODEX_TURN_DELAY_MS: "400" });
+  const hold = holdFile();
+  const a = agent({ FAKE_CODEX_TURN_HOLD: hold });
   try {
     a.grant({ native: true });
     a.say("c1", "wait");
@@ -664,11 +677,14 @@ test("a steer held while turn/start awaits its answer: after the grant is revoke
     steer(a, "c1", "s1", "held then revoked");
     await a.until(() => receiptsOf(a, "s1").includes("steering"), "held");
     a.grant({ native: true, folders: ["/other"] });
+    await barrier(a, "b1");
+    release(hold);
     await a.until(() => rejectedOf(a, "s1").length, "the steer rejected");
+    await a.until(() => a.lines.some((m) => m.method === "turn.event" && m.params?.event?.type === "turn_finished"), "the held turn runs and ends");
     assert.deepEqual(rejectedOf(a, "s1"), ["cancelled"]);
     assert.equal(a.calls("turn/steer").length, 0);
     assert.ok(!started(a).includes("held then revoked"));
-  } finally { a.kill(); }
+  } finally { a.kill(); rmSync(dirname(hold), { recursive: true, force: true }); }
 });
 
 for (const order of [["stop", "grant"], ["grant", "stop"]]) {

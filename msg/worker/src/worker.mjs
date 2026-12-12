@@ -208,12 +208,22 @@ async function send(env, cfg, net, me, json) {
 }
 
 // ---- the directory: one per network
+// (one request at a time in each object: a Durable Object's input gate holds only across storage calls, and every
+//  read-modify-write here spans a signature check or a digest, so two requests could interleave between the read and
+//  the write: a rotation undoing a revoke, two joins on one invite, two deliveries taking one seq, SEC #827. A test
+//  hook, SB_MSG_TEST_DELAY_MS, widens that window inside each mutation so the tests can show it stays closed.)
+function serial(obj) {
+  let chain = Promise.resolve();
+  return (fn) => { const run = chain.then(fn, fn); chain = run.catch(() => {}); return run; };
+}
+const testDelay = (env) => { const ms = Number(env?.SB_MSG_TEST_DELAY_MS ?? 0); return ms > 0 ? new Promise((r) => setTimeout(r, ms)) : null; };
+
 export class Directory {
-  constructor(ctx) { this.ctx = ctx; this.s = ctx.storage; }
+  constructor(ctx, env) { this.ctx = ctx; this.s = ctx.storage; this.env = env; this.one = serial(this); }
   async fetch(req) {
     const url = new URL(req.url);
     const body = req.method === "POST" ? await req.json() : null;
-    const r = await this.route(url.pathname, url.searchParams, body);
+    const r = await this.one(() => this.route(url.pathname, url.searchParams, body));
     return Response.json(r);
   }
   async route(path, q, b) {
@@ -269,6 +279,7 @@ export class Directory {
     if (!/^[A-Za-z0-9_-]{43}$/.test(b.pubkey ?? "")) return { error: "bad_form", message: "pubkey" };
     const jf = { network: net.network, name: f.name, pubkey: b.pubkey, invite_nonce: f.nonce };
     if (!(await verify(b.pubkey, b.sig, TAGS.join, jf))) return { error: "bad_sig", message: "the join isn't signed by the new key" };
+    await testDelay(this.env);
     const count = (await this.s.list({ prefix: "m:" })).size;
     if (count >= b.members_max) return { error: "limit", message: "the network is full" };
     await this.s.put(`inv:${f.nonce}`, f.expires_ms);
@@ -314,6 +325,7 @@ export class Directory {
     if (name === net.admin) return { error: "bad_form", message: "the admin can't revoke itself" };
     const f = record?.fields ?? {};
     if (f.network !== net.network || f.name !== name || !Number.isSafeInteger(f.at_ms) || !(await verify(net.admin_pubkey, record.sig, TAGS.revoke, f))) return { error: "bad_sig", message: "a revoke is signed by the admin over sb.msg.revoke.v1" };
+    await testDelay(this.env);
     m.revoked = true;
     m.chain.push({ kind: "revoke", fields: f, sig: record.sig });
     await this.s.put(`m:${name}`, m);
@@ -325,6 +337,8 @@ export class Directory {
     if (f.network !== net.network || f.name !== name || f.old_pubkey !== m.pubkey || !/^[A-Za-z0-9_-]{43}$/.test(f.new_pubkey ?? "") || f.new_pubkey === m.pubkey) return { error: "bad_form", message: "rotation fields" };
     // (both keys sign: the current one, so a bearer of nothing can't rotate; the new one, so it's held)
     if (!(await verify(m.pubkey, record.sig_old, TAGS.rotate, f)) || !(await verify(f.new_pubkey, record.sig_new, TAGS.rotate, f))) return { error: "bad_sig", message: "a rotation is signed by the current key and the new key" };
+    await testDelay(this.env);
+    if (m.revoked) return { error: "revoked", message: "revoked" };
     const old_fp = await fingerprint(m.pubkey);
     m.chain.push({ kind: "rotate", fields: f, sig_old: record.sig_old, sig_new: record.sig_new });
     m.pubkey = f.new_pubkey;
@@ -338,17 +352,17 @@ export class Directory {
 const pad = (n) => String(n).padStart(12, "0");
 const HOUR = 3600 * 1000;
 export class Mailbox {
-  constructor(ctx) {
-    this.ctx = ctx; this.s = ctx.storage;
+  constructor(ctx, env) {
+    this.ctx = ctx; this.s = ctx.storage; this.env = env; this.one = serial(this);
     // (the keepalive is answered at the edge: a ping never wakes this object)
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
   async meta() { return (await this.s.get("meta")) ?? { next_seq: 1, unacked: 0 }; }
   async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname === "/watch") return this.watch(req, url);
+    if (url.pathname === "/watch") return this.one(() => this.watch(req, url));
     const body = req.method === "POST" ? await req.json() : null;
-    return Response.json(await this.route(url.pathname, url.searchParams, body));
+    return Response.json(await this.one(() => this.route(url.pathname, url.searchParams, body)));
   }
   async route(path, q, b) {
     if (b?.owner) await this.s.put("owner", { owner: b.owner, net: b.net, retention_days: b.retention_days });
@@ -368,6 +382,7 @@ export class Mailbox {
     const rid = `rid:${f.from}:${f.id}`;
     const prev = await this.s.get(rid);
     const hash = await sha256hex(canon(record));
+    await testDelay(this.env);
     if (prev) {
       // (the idempotency key's answer outlives the message: a resend after the purge still answers, Codex #825)
       if (prev.hash !== hash) return { error: "id_conflict", message: "this id was used for other content" };
@@ -481,10 +496,15 @@ export class Mailbox {
     // (at most `max` sockets per member: a new one replaces the oldest, so a dead watch never locks one out)
     const mine = this.ctx.getWebSockets(owner).map((ws) => ({ ws, a: ws.deserializeAttachment() })).sort((x, y) => x.a.opened - y.a.opened);
     for (const { ws } of mine.slice(0, Math.max(0, mine.length - max))) try { ws.close(4004, "replaced"); } catch {}
-    // (no gap at open: unseen mail above `after` already waiting wakes it at once)
-    const waiting = [...(await this.s.list({ prefix: "r:", start: `r:${pad(after + 1)}` })).values()].find((r) => !r.seen_ms && !r.done_ms);
-    if (waiting) this.notice(server, waiting.seq, waiting.fields.priority === "urgent");
-    await this.ensureAlarm();
+    try {
+      // (no gap at open: unseen mail above `after` already waiting wakes it at once)
+      const waiting = [...(await this.s.list({ prefix: "r:", start: `r:${pad(after + 1)}` })).values()].find((r) => !r.seen_ms && !r.done_ms);
+      if (waiting) this.notice(server, waiting.seq, waiting.fields.priority === "urgent");
+      await this.ensureAlarm();
+    } catch {
+      // (anything failing after the accept closes the socket at once, never leaving one open until the alarm, SEC #827)
+      try { server.close(1011, "internal error"); } catch {}
+    }
     return new Response(null, { status: 101, webSocket: client });
   }
   // (the socket carries no requests: anything but the auto-answered "ping" closes it)

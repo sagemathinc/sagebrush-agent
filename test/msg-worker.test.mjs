@@ -344,3 +344,47 @@ test("CLI: create, invite, join, send (0, 75, 1), inbox, ack, the read-only coun
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 void canon;
+
+// ---- races (SEC #827): with each mutation's window widened by SB_MSG_TEST_DELAY_MS, concurrent requests still serialize
+test("races: rotate against revoke keeps the revoke; one invite joins once; concurrent sends take distinct gap-free seqs", { skip }, async () => {
+  const slow = await worker({ SB_MSG_ORIGIN: ORIGIN, SB_MSG_OPERATOR_KEYS: op.pub, ...LIMITS, SB_MSG_TEST_DELAY_MS: "300" });
+  const saved = server;
+  server = slow.url;
+  try {
+    const { admin, member } = await network();
+    const a = await member("ann"), b = await member("bob");
+    // (a rotation and a revoke of bob, started together)
+    const next = await generateKeys();
+    const rf = { network: b.network, name: "bob", old_pubkey: b.keys.pub, new_pubkey: next.pub, at_ms: Date.now() };
+    const vf = { network: b.network, name: "bob", at_ms: Date.now() };
+    await Promise.all([
+      call(b, "POST", "rotate", { fields: rf, sig_old: await sign(b.keys, TAGS.rotate, rf), sig_new: await sign(next, TAGS.rotate, rf) }),
+      call(admin, "POST", "members/bob/revoke", { fields: vf, sig: await sign(admin.keys, TAGS.revoke, vf) }),
+    ]);
+    const peers = (await call(a, "GET", "peers")).json.members;
+    assert.equal(peers.find((m) => m.name === "bob").revoked, true, "the revoke holds");
+    assert.equal((await call(b, "GET", "peers")).json.error === undefined, false, "the old key is refused");
+    assert.equal((await call({ ...b, keys: next }, "GET", "peers")).json.error === undefined, false, "the new key is refused");
+    // (two joins with one invite, started together: exactly one gets in)
+    const token = await makeInvite(admin, "cat", 3600000);
+    const inv = JSON.parse(Buffer.from(token, "base64url").toString());
+    const tryJoin = async () => {
+      const k = await generateKeys();
+      const jf = { network: admin.network, name: "cat", pubkey: k.pub, invite_nonce: inv.fields.nonce };
+      const r = await fetch(new URL(`/v1/networks/${admin.network}/join`, server), { method: "POST", body: JSON.stringify({ invite: { fields: inv.fields, sig: inv.sig }, pubkey: k.pub, sig: await sign(k, TAGS.join, jf) }) });
+      return r.status;
+    };
+    const joins = await Promise.all([tryJoin(), tryJoin()]);
+    assert.deepEqual(joins.sort(), [200, 409]);
+    // (five different messages and one message twice, all at once: seqs 1..6, the repeat answered with its first seq)
+    const recs = await Promise.all([1, 2, 3, 4, 5].map((i) => buildRecord(a, "boss", `m${i}`)));
+    const dup = await buildRecord(a, "boss", "dup");
+    const answers = await Promise.all([...recs, dup, dup].map((rec) => call(a, "POST", "send", { record: rec })));
+    const seqs = answers.map((x) => x.json.seq);
+    assert.deepEqual([...new Set(seqs)].sort((x, y) => x - y), [1, 2, 3, 4, 5, 6], JSON.stringify(seqs));
+    assert.equal(seqs[5], seqs[6]);
+  } finally {
+    server = saved;
+    await slow.mf.dispose();
+  }
+});

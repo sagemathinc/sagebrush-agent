@@ -1558,7 +1558,17 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     // (a damaged or missing index is replaced by a new one, filled by this pull)
     let mut ix = match ix.filter(|_| !damaged.get()) {
         Some(ix) => ix,
-        None => index::Index::create(&ipath).map_err(|e| anyhow!("{e}"))?,
+        None => match index::Index::create(&ipath) {
+            Ok(ix) => ix,
+            Err(why) => {
+                // (no index can be kept here, for example an unsafe or symlinked state directory: this pull has
+                //  read every file already, and restores without recording; the next one reads every file again)
+                out.say(format!("not keeping a local index: {why}; every pull into this folder reads every file"));
+                out.put("index_unusable", &why);
+                repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
+                return Ok(r);
+            }
+        },
     };
     // (an owner by name can't be compared, and sb cloud never restores owners: files belong to whoever pulls)
     ropts.no_ownership = true;

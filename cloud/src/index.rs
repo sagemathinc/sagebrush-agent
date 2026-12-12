@@ -161,6 +161,18 @@ impl Index {
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
             b.create(d).map_err(|e| format!("can't create {} ({e})", d.display()))?;
+            // (an existing directory of ours that is open to others is made private)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                // SAFETY: geteuid has no preconditions and can't fail.
+                let me = unsafe { libc::geteuid() };
+                if let Ok(md) = std::fs::symlink_metadata(d) {
+                    if md.is_dir() && md.uid() == me && md.mode() & 0o777 != 0o700 {
+                        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
         }
         safe_dirs(path)?;
         for ext in ["", "-journal", "-wal", "-shm"] {
@@ -385,11 +397,18 @@ mod tests {
         // readable or writable by others: refused (a full read, then create() replaces it)
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Index::open(&p).err().unwrap().contains("others"));
-        // a directory others can write to: refused, for open and create alike
+        // an index directory others can write to: open() refuses it; create() (ours) makes it private, then a new index
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(Index::open(&p).is_err());
+        let _ = Index::create(&p).unwrap();
+        assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o777, 0o700);
+        // a state directory others can write to (above the index directory): refused by both
+        let state = d.parent().unwrap();
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Index::open(&p).is_err());
         assert!(Index::create(&p).is_err());
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
         // a symlink in the index's place: refused, and create() replaces the link itself, not its target
         let target = d.join("elsewhere.db");
         std::fs::write(&target, b"not touched").unwrap();
@@ -399,6 +418,10 @@ mod tests {
         let _ = Index::create(&p).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"not touched");
         assert!(!std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+        // an existing index directory of ours, open to others, is made 0700 by create()
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = Index::create(&p).unwrap();
+        assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o777, 0o700);
         // a directory create() makes is 0700
         let fresh = d.parent().unwrap().join("index2");
         let _ = Index::create(&fresh.join("i.db")).unwrap();

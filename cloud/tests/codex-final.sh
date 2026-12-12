@@ -365,6 +365,16 @@ PY
   [ "$(cat C/x)" = v1v1 ] || fail "a record of another version vouched for the file"
 }
 
+itemi7() { # a state directory that can't hold an index (here a symlinked ~/.sb-cloud): the pull falls back, aloud
+  mkdir -p H/real && mkdir H/home && ln -s ../real H/home/.sb-cloud
+  local i
+  for i in 1 2; do
+    HOME=$PWD/H/home $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "pull $i failed instead of falling back"; return 1; }
+    python3 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("index_unusable") else 1)' pull.json || { fail "pull $i didn't say it keeps no index"; return 1; }
+    diff -r A C >/dev/null || { fail "pull $i left the folder unlike HEAD"; return 1; }
+  done
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -372,9 +382,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7})"

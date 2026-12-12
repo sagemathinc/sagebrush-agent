@@ -81,9 +81,14 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
     - HEAD didn't change it since the folder's base (a tree diff);
     - its inode, ctime, size and mtime all equal the record, or its inode and ctime are the ones the folder pushed.
 
-    The kernel sets ctime on every change, so an equal record means the same bytes. A file the pull wrote or read
-    is recorded only if a stat, a read-back of its bytes and a second stat all agree. A trusted file whose metadata
-    already matches is left untouched, so its ctime stays valid. Owners are never restored.
+    The kernel sets ctime on every change, so an equal record means the same bytes. A file the pull wrote is
+    recorded only if a stat, a read-back of its bytes and a second stat all agree. A file the pull only read and
+    found equal is recorded from that read when its stat is unchanged since just before the read and its times are
+    older than the filesystem's clock at the start of the pull by 2 s (the clock is read from a probe file's
+    ctime, so a skewed NFS or SMB server's clock is the one compared); otherwise it is read back like a written
+    file. A server clock stepped backwards by more than 2 s during a pull is outside this guarantee (#884).
+    A trusted or verified file whose metadata (permissions, mtime, extended attributes) already matches is left
+    untouched, so its ctime stays valid. Owners are never restored.
   - **The index is a cache: deleting it is always safe.** A missing, damaged or other-version index makes the pull
     read every file, say why (`verify_all` in `--json`), and rebuild the index.
 - **Unreadable files stop a push:** a file or folder that can't be read would be missing from the snapshot, and so

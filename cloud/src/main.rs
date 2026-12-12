@@ -2331,9 +2331,9 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
             let path = path_of(key);
             let local = dir.join(&path);
             test_hook("before-stat", dir, Some(&path));
-            reread += 1;
             let stamp = index::now_ns();
             let proved = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).and_then(|a| {
+                reread += 1;
                 let same = repo.file_matches_node(dest, &path, &node).unwrap_or(false);
                 test_hook("between-stats", dir, Some(&path));
                 let b = std::fs::symlink_metadata(&local).ok()?;

@@ -411,11 +411,14 @@ path, mode = sys.argv[1], sys.argv[2]
 for ext in ("-wal", "-shm"):
     if os.path.exists(path + ext): os.remove(path + ext)
 table = "pending" if mode == "pending" else "files"
-c = sqlite3.connect(path); root = c.execute("select rootpage from sqlite_master where name=?", (table,)).fetchone()[0]; c.close()
+c = sqlite3.connect(path)
+root = c.execute("select rootpage from sqlite_master where name=?", (table,)).fetchone()[0]
+proot = c.execute("select rootpage from sqlite_master where name='pending'").fetchone()[0]
+c.close()
 data = bytearray(open(path, "rb").read()); size = struct.unpack(">H", data[16:18])[0] or 65536
 pages = len(data) // size
 def page(n): return data[(n - 1) * size: n * size]
-keep = {1}
+keep = {1, proot}  # (the pending table is kept: open() probes it, and interior damage must pass open's probes)
 n = root
 while True:  # (the leftmost path from the root down to a leaf: interior index pages are type 2)
     keep.add(n)

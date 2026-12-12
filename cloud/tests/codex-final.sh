@@ -444,6 +444,19 @@ itemi13() { # a damaged pending table: open() refuses the index (a full read, th
   verify_all pull.json | grep -q "^the local index is damaged (" || { fail "open() didn't refuse the index ($(verify_all pull.json))"; return 1; }
   expect 0 $B $FAST pull --to C --delete || fail "the pull after the rebuild failed"
 }
+itemi14() { # an edit during the fast pull's proof wait (same size and mtime) was trusted as restored and overwritten
+  needhooks || return 1
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  SBCLOUD_TEST_HOOK=before-wait:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  [ "$(cat C/x)" = XXXX ] || { fail "the hook didn't edit x ($(cat C/x))"; return 1; }
+  echo y > A/y && expect 0 $B push A || return 1
+  $B $FAST sync C >sync.out 2>sync.err; local rc=$?
+  [ "$(cat C/x)" = XXXX ] || { tail -n 3 sync.out sync.err; fail "the edit made during the proof wait was overwritten"; return 1; }
+  [ $rc = 4 ] && return 0                          # (stopped on a reported conflict: fine)
+  [ $rc = 0 ] || { tail -n 3 sync.out sync.err; fail "sync exited $rc"; return 1; }
+  expect 0 $B cat x || return 1
+  [ "$(cat out.txt)" = XXXX ] || fail "sync succeeded but HEAD lacks the edit (HEAD has $(cat out.txt))"
+}
 itemi10() { # a file whose bytes don't match after the restore wrote it (changed before its record) gets no row
   needhooks || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
@@ -477,9 +490,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14})"

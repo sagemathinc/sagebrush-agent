@@ -440,6 +440,19 @@ itemn7() { # a symlink retargeted: not proven, and pushed
   [ "$(readlink D/l)" = z ] || fail "the new target wasn't pushed"
 }
 
+itemn8() { # a rename inside one directory (the entry count unchanged, same size and mtime): not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  mv C/d/k C/d/k2
+  [ "$(syncj)" = False ] || { fail "a rename was proven unchanged"; return 1; }
+  [ "$(headcat d/k2)" = keep ] && ! $B ls d | grep -qx k || fail "the rename wasn't pushed"
+}
+itemn9() { # a file replaced by cp -p (other bytes, same size and mtime, a new inode): not proven, and pushed
+  expect 0 $B $FAST pull --to C --delete || return 1
+  echo BBBB > ../n9-other && touch -r C/x ../n9-other && cp -p ../n9-other C/x.tmp && mv C/x.tmp C/x
+  [ "$(syncj)" = False ] || { fail "a file replaced by cp -p was proven unchanged"; return 1; }
+  [ "$(headcat x)" = BBBB ] || fail "the replacement wasn't pushed (HEAD has $(headcat x))"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -447,9 +460,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 m1 n1 n2 n3 n4 n5 n6 n7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 m1 n1 n2 n3 n4 n5 n6 n7 n8 n9}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 m1 n1 n2 n3 n4 n5 n6 n7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 m1 n1 n2 n3 n4 n5 n6 n7 n8 n9})"

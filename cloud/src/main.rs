@@ -2290,9 +2290,13 @@ fn probe_clock(dir: &Path, state_dir: &Path) -> Option<(i64, u64)> {
     let list = state_dir.join("probes");
     std::fs::create_dir_all(&list).ok()?;
     let entry = list.join(p.file_name()?);
-    std::fs::write(&entry, p.as_os_str().as_encoded_bytes()).ok()?;
+    std::fs::write(&entry, probe_record(&p, None)).ok()?;
     let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&p);
     let md = made.and_then(|f| f.metadata());
+    // (the record now names this exact file: its device and inode, so cleanup can tell it from anything put there since)
+    if let Ok(m) = &md {
+        let _ = std::fs::write(&entry, probe_record(&p, Some((m.dev(), m.ino()))));
+    }
     let _ = std::fs::remove_file(&p);
     let _ = std::fs::remove_file(&entry);
     let md = md.ok()?;
@@ -2300,8 +2304,9 @@ fn probe_clock(dir: &Path, state_dir: &Path) -> Option<(i64, u64)> {
     //  the probe isn't on; SBCLOUD_TEST_PROBE_KEEP=1 leaves the probe and its record behind, as a crash would)
     #[cfg(feature = "test-index-hooks")]
     if std::env::var_os("SBCLOUD_TEST_PROBE_KEEP").is_some() {
-        let _ = std::fs::write(&p, b"");
-        let _ = std::fs::write(&entry, p.as_os_str().as_encoded_bytes());
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).and_then(|f| f.metadata()) {
+            let _ = std::fs::write(&entry, probe_record(&p, Some((f.dev(), f.ino()))));
+        }
     }
     #[cfg(feature = "test-index-hooks")]
     let dev = if std::env::var_os("SBCLOUD_TEST_PROBE_OTHER_DEV").is_some() { dev ^ 1 } else { dev };
@@ -2316,11 +2321,25 @@ fn probe_clock(_: &Path, _: &Path) -> Option<(i64, u64)> {
     None
 }
 
-/// Remove the clock probes this CLI recorded under `state_dir`'s probes/ and a crash left behind: each recorded path
-/// is removed only if it is still an empty regular file, and its record goes either way. Nothing is ever removed by
-/// a name pattern. Records younger than a minute are left alone: they may be another process's probe in flight.
+/// A probe's record: its absolute path, then (once the probe exists) its device and inode, NUL-separated.
+#[cfg(unix)]
+fn probe_record(p: &Path, id: Option<(u64, u64)>) -> Vec<u8> {
+    let mut v = p.as_os_str().as_encoded_bytes().to_vec();
+    if let Some((dev, ino)) = id {
+        v.extend_from_slice(format!("\0{dev}\0{ino}").as_bytes());
+    }
+    v
+}
+
+/// Remove the clock probes this CLI recorded under `state_dir`'s probes/ and a crash left behind. A recorded file is
+/// removed only if the record is complete (an absolute path whose file name is the record's own name, a device and
+/// an inode) and the file is still that very file: an empty regular file on that device with that inode (#877
+/// TESTS HOLD: a file put in a probe's place, or a record naming another path, is never touched). The record goes
+/// either way. Nothing is ever removed by a name pattern. Records younger than a minute are left alone: they may be
+/// another process's probe in flight.
 #[cfg(unix)]
 fn clean_probes(state_dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
     let Ok(rd) = std::fs::read_dir(state_dir.join("probes")) else { return };
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
     for e in rd.flatten() {
@@ -2330,9 +2349,17 @@ fn clean_probes(state_dir: &Path) {
             continue;
         }
         if let Ok(bytes) = std::fs::read(e.path()) {
-            let path = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes));
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) {
-                let _ = std::fs::remove_file(&path);
+            let mut parts = bytes.split(|&b| b == 0);
+            let path = parts.next().map(|p| PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(p.to_vec())));
+            let num = |x: Option<&[u8]>| x.and_then(|x| std::str::from_utf8(x).ok()).and_then(|x| x.parse::<u64>().ok());
+            let (dev, ino) = (num(parts.next()), num(parts.next()));
+            if let (Some(path), Some(dev), Some(ino)) = (path, dev, ino) {
+                let ours = path.is_absolute()
+                    && path.file_name() == Some(e.file_name().as_os_str())
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0 && m.dev() == dev && m.ino() == ino);
+                if ours {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
         let _ = std::fs::remove_file(e.path());

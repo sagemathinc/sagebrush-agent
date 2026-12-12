@@ -929,6 +929,40 @@ itemp5() { # (#884, #877 HOLD) a clock probe this CLI recorded and a crash left 
   [ "$(cat D/.sb-cloud-clock-7)" = mine ] || { fail "the person's file .sb-cloud-clock-7 lost its bytes"; return 1; }
   [ -z "$(ls -A D | grep -E '^\.sb-cloud-clock-[0-9]+-[0-9a-f]{16}$')" ] || fail "a probe was pushed"
 }
+# (the path of the probe a SBCLOUD_TEST_PROBE_KEEP pull left behind, in the folder or the state directory)
+leftover_probe() { ls -d C/.sb-cloud-clock-*-* ~/.sb-cloud/.sb-cloud-clock-*-* 2>/dev/null | grep -E '/\.sb-cloud-clock-[0-9]+-[0-9a-f]{16}$' | head -n 1; }
+itemp6() { # (#877 TESTS HOLD) cleanup removes only the very file it recorded: a recorded probe replaced by the person's
+  # own empty file (another inode), a probe that became non-empty, and a record naming another path all leave the
+  # file in place
+  needhooks || return 1
+  expect 0 $B pull --to C --delete || return 1
+  local p
+  # (a) replaced: same name, another inode
+  SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  p=$(leftover_probe); [ -n "$p" ] || { fail "no leftover probe (a)"; return 1; }
+  rm -f "$p" && : > "$p"
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  [ -e "$p" ] || { fail "a probe replaced by the person's own empty file was deleted"; return 1; }
+  rm -f "$p"
+  # (b) became non-empty
+  SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  p=$(leftover_probe); [ -n "$p" ] || { fail "no leftover probe (b)"; return 1; }
+  echo mine > "$p"
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  [ "$(cat "$p" 2>/dev/null)" = mine ] || { fail "a probe that became non-empty was deleted"; return 1; }
+  rm -f "$p"
+  # (c) a record naming another path (the person's empty C/keep, with its real device and inode)
+  : > C/keep
+  python3 - "$(cd C && pwd -P)/keep" <<'PY2' || { fail "couldn't write the forged record"; return 1; }
+import os, sys
+p = sys.argv[1]; st = os.stat(p)
+d = os.path.expanduser("~/.sb-cloud/probes"); os.makedirs(d, exist_ok=True)
+open(os.path.join(d, ".sb-cloud-clock-1-00000000deadbeef"), "wb").write(p.encode() + b"\0%d\0%d" % (st.st_dev, st.st_ino))
+PY2
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  [ -e C/keep ] || { fail "a record naming another path deleted the person's file"; return 1; }
+  [ ! -e ~/.sb-cloud/probes/.sb-cloud-clock-1-00000000deadbeef ] || fail "the forged record wasn't cleared"
+}
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
   # unchanged (a record stamped on this machine's clock would be 10 s too early to vouch for anything)
@@ -1108,9 +1142,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

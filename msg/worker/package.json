@@ -1,0 +1,8 @@
+{
+  "name": "sb-msg-worker",
+  "private": true,
+  "description": "sb msg's Worker (agent messaging, design/agent-msg.md) and Miniflare, for its tests (test/msg-*.test.mjs)",
+  "devDependencies": {
+    "miniflare": "5.20260930.0-alpha"
+  }
+}

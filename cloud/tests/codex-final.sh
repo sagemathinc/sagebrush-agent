@@ -929,8 +929,12 @@ itemp5() { # (#884, #877 HOLD) a clock probe this CLI recorded and a crash left 
   [ "$(cat D/.sb-cloud-clock-7)" = mine ] || { fail "the person's file .sb-cloud-clock-7 lost its bytes"; return 1; }
   [ -z "$(ls -A D | grep -E '^\.sb-cloud-clock-[0-9]+-[0-9a-f]{16}$')" ] || fail "a probe was pushed"
 }
-# (the path of the probe a SBCLOUD_TEST_PROBE_KEEP pull left behind, in the folder or the state directory)
-leftover_probe() { ls -d C/.sb-cloud-clock-*-* ~/.sb-cloud/.sb-cloud-clock-*-* 2>/dev/null | grep -E '/\.sb-cloud-clock-[0-9]+-[0-9a-f]{16}$' | head -n 1; }
+# (the path of the probe a SBCLOUD_TEST_PROBE_KEEP pull left behind, from its record, the newest under the state
+#  directory's probes/: never by name, since an earlier case's file of a probe-like name may be back from HEAD)
+leftover_probe() { python3 -c 'import os
+d = os.path.expanduser("~/.sb-cloud/probes")
+rs = sorted((os.path.join(d, n) for n in os.listdir(d)), key=os.path.getmtime) if os.path.isdir(d) else []
+print(open(rs[-1], "rb").read().split(b"\0")[0].decode() if rs else "")'; }
 itemp6() { # (#877 TESTS HOLD) cleanup removes only the very file it recorded: a recorded probe replaced by the person's
   # own empty file (another inode), a probe that became non-empty, and a record naming another path all leave the
   # file in place

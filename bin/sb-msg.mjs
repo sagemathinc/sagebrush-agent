@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { TAGS, b64u, fingerprint, generateKeys, sign, verify } from "../lib/msg/proto.mjs";
 import {
-  attempt, buildRecord, call, flush, joinWith, loadAgent, loadPins, makeInvite, openWatch, outboxList, outboxPut, parsePrivate, readPrivate, savePins, saveMembership, unsigned, verifyChain, verifyRecord,
+  attempt, buildRecord, call, flush, joinWith, loadAgent, loadPins, makeInvite, openWatch, outboxList, outboxPut, parsePrivate, readPrivate, register, savePins, saveMembership, unsigned, verifyChain, verifyRecord,
 } from "../lib/msg/client.mjs";
 
 const NOT_SECRET = "sb-msg isn't for secrets: the service can read message bodies (end-to-end sealing is v2).";
@@ -60,12 +60,15 @@ const commands = {
     for (const k of ["network", "name", "server", "operator-key"]) if (!opt[k]) throw new Error(`create needs --${k}`);
     const op = parsePrivate(opt["operator-key"]);
     if (!op?.pub || !op?.priv) throw new Error("--operator-key is a 0600 file holding the operator's {pub, priv}");
-    const keys = await generateKeys();
-    const fields = { network: opt.network, admin: opt.name, admin_pubkey: keys.pub, created_ms: Date.now() };
-    const r = await unsigned(opt.server, "/v1/networks", { fields, sig: await sign(op, TAGS.network, fields), operator: op.pub });
-    if (r.status !== 200) throw new Error(`create refused: ${refusal(r)}`);
-    saveMembership(process.env, { network: opt.network, name: opt.name, admin: opt.name, admin_pubkey: keys.pub, server: opt.server, origin: opt.origin }, keys);
-    out(`created ${opt.network}; ${opt.name} is its admin, key fingerprint ${await fingerprint(keys.pub)}`);
+    // (the admin key is written first, as a pending registration: a lost answer is retried with the same key)
+    let adminPub = null;
+    const { keys, answer } = await register(process.env, { network: opt.network, name: opt.name, admin: opt.name, admin_pubkey: null, server: opt.server, ...(opt.origin ? { origin: opt.origin } : {}) }, async (keys) => {
+      adminPub = keys.pub;
+      const fields = { network: opt.network, admin: opt.name, admin_pubkey: keys.pub, created_ms: Date.now() };
+      return unsigned(process.env.SB_MSG_URL || opt.server, "/v1/networks", { fields, sig: await sign(op, TAGS.network, fields), operator: op.pub });
+    }, { fixAdmin: true });
+    out(`created ${opt.network}${answer.recovered ? " (an earlier attempt had gone through)" : ""}; ${opt.name} is its admin, key fingerprint ${await fingerprint(keys.pub)}`);
+    void adminPub;
     err(NOT_SECRET);
   },
   async "operator-key"({ opt }) {
@@ -84,7 +87,7 @@ const commands = {
   async join({ args }) {
     if (!args[0]) throw new Error("join <token>");
     const j = await joinWith(process.env, args[0]);
-    out(`joined ${j.network} as ${j.name}; your key's fingerprint is ${j.fingerprint} (the admin, ${j.admin}, can compare it); admin key ${j.admin_fingerprint} pinned`);
+    out(`joined ${j.network} as ${j.name}${j.recovered ? " (an earlier attempt had gone through)" : ""}; your key's fingerprint is ${j.fingerprint} (the admin, ${j.admin}, can compare it); admin key ${j.admin_fingerprint} pinned`);
     err(NOT_SECRET);
   },
   async whoami({ agent }) { out(`${agent.name} in ${agent.network} at ${agent.server}, key ${await fingerprint(agent.keys.pub)}`); },
@@ -169,12 +172,17 @@ const commands = {
   },
   async rotate({ agent }) {
     const { writePrivate } = await import("../lib/msg/client.mjs");
-    const next = await generateKeys();
-    const fields = { network: agent.network, name: agent.name, old_pubkey: agent.keys.pub, new_pubkey: next.pub, at_ms: Date.now() };
-    // (the new key is kept beside the old until the service answers, so a lost answer loses no key)
-    writePrivate(agent.paths.key + ".next", JSON.stringify(next));
-    const r = await call(agent, "POST", "rotate", { fields, sig_old: await sign(agent.keys, TAGS.rotate, fields), sig_new: await sign(next, TAGS.rotate, fields) });
-    if (r.status !== 200) throw new Error(`rotate refused: ${refusal(r)} (the new key is in ${agent.paths.key}.next)`);
+    // (the new key is kept beside the old until the service answers; a retry reuses it, and first asks whether the
+    //  earlier attempt went through, by signing as the new key: a lost answer never loses the key, Codex #827 final)
+    let next = parsePrivate(agent.paths.key + ".next");
+    let r;
+    if (next && (await call({ ...agent, keys: next }, "GET", "peers")).status === 200) r = { status: 200, json: { fingerprint: await fingerprint(next.pub), old_fp: await fingerprint(agent.keys.pub), recovered: true } };
+    else {
+      if (!next) { next = await generateKeys(); writePrivate(agent.paths.key + ".next", JSON.stringify(next)); }
+      const fields = { network: agent.network, name: agent.name, old_pubkey: agent.keys.pub, new_pubkey: next.pub, at_ms: Date.now() };
+      r = await call(agent, "POST", "rotate", { fields, sig_old: await sign(agent.keys, TAGS.rotate, fields), sig_new: await sign(next, TAGS.rotate, fields) });
+      if (r.status !== 200) throw new Error(`rotate refused: ${refusal(r)} (the new key stays in ${agent.paths.key}.next for the retry)`);
+    }
     writePrivate(agent.paths.key + ".old", JSON.stringify(agent.keys));
     writePrivate(agent.paths.key, JSON.stringify(next));
     const { rmSync } = await import("node:fs");
@@ -210,7 +218,7 @@ async function watch(opt, agent) {
   if (opt.poll) {
     const every = Math.max(15, Number(opt.poll)) * 1000;
     for (;;) {
-      await flush(agent);
+      for (const f of await flush(agent)) if (f.code === 1) err(`outbox: ${f.id} refused: ${f.answer.error}: ${f.answer.message ?? ""}`);
       const r = await call(agent, "GET", "inbox/count");
       if (r.status === 401 || r.status === 403) { err(`watch: ${refusal(r)}`); return 2; }
       if (r.status === 200 && r.json.count > 0) { out(`${r.json.count} unseen`); return 0; }
@@ -221,7 +229,7 @@ async function watch(opt, agent) {
   let backoff = 1000;
   for (;;) {
     if (Date.now() > deadline) return 1;
-    await flush(agent);
+    for (const f of await flush(agent)) if (f.code === 1) err(`outbox: ${f.id} refused: ${f.answer.error}: ${f.answer.message ?? ""}`);
     // (after: the highest seq this agent has been notified of; unseen mail above it, or arriving, wakes it)
     const res = await new Promise((resolve) => {
       let w = null, over = false;

@@ -445,3 +445,82 @@ test("races: rotate against revoke keeps the revoke; one invite joins once; conc
     await slow.mf.dispose();
   }
 });
+
+// ---- the CLI's data-loss cases (Codex #827 final): nothing confirmed that wasn't, nothing stranded by a lost answer
+// (a proxy before the Worker that forwards each request and, for the paths `drop` names, lets the Worker commit and
+//  then drops the answer, as a broken connection would)
+async function proxy(drop) {
+  const srv = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks);
+    const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !["host", "connection", "content-length"].includes(k)));
+    const r = await fetch(new URL(req.url, server), { method: req.method, headers, body: req.method === "GET" ? undefined : body });
+    const text = Buffer.from(await r.arrayBuffer());
+    if (drop(req)) { req.socket.destroy(); return; }
+    res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json" });
+    res.end(text);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  return { url: `http://127.0.0.1:${srv.address().port}`, close: () => { srv.close(); srv.closeAllConnections?.(); } };
+}
+test("CLI data loss: a 200 that doesn't confirm, a second join, a rotate before a retry, lost create/join/rotate answers", { skip }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sb-msg-loss-"));
+  try {
+    const opFile = join(dir, "op.key");
+    writeFileSync(opFile, JSON.stringify(op), { mode: 0o600 });
+    const A = { SB_MSG_HOME: join(dir, "a") }, B = { SB_MSG_HOME: join(dir, "b") }, C = { SB_MSG_HOME: join(dir, "c") };
+    const net = `loss${Date.now().toString(36)}`;
+    // (5a) create whose answer is lost: the retry recovers the same admin key
+    let p = await proxy((req) => req.method === "POST" && req.url === "/v1/networks");
+    let r = await cli({ ...A, SB_MSG_URL: p.url }, ["create", "--network", net, "--name", "boss", "--server", server, "--operator-key", opFile, "--origin", ORIGIN]);
+    p.close();
+    assert.notEqual(r.code, 0, "the lost answer isn't a success");
+    r = await cli(A, ["create", "--network", net, "--name", "boss", "--server", server, "--operator-key", opFile, "--origin", ORIGIN]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /an earlier attempt had gone through/);
+    assert.equal((await cli(A, ["peers"])).code, 0);
+    // (5b) join whose answer is lost: the retry recovers it
+    const token = (await cli(A, ["invite", "bob"])).out.trim();
+    p = await proxy((req) => req.url.endsWith("/join"));
+    r = await cli({ ...B, SB_MSG_URL: p.url }, ["join", token]);
+    p.close();
+    assert.notEqual(r.code, 0);
+    r = await cli(B, ["join", token]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /an earlier attempt had gone through/);
+    // (2) a second name in a network this home is already in: refused here, before the invite is used
+    const token2 = (await cli(A, ["invite", "bob2"])).out.trim();
+    r = await cli(B, ["join", token2]);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /already a member of .* as bob/);
+    assert.equal((await cli(C, ["join", token2])).code, 0, "the invite is still unused");
+    // (1) a 200 that isn't the confirmation (a maintenance page, a cut-off body): held, never 'stored'
+    for (const answer of ["maintenance", '{"id":"x","sta']) {
+      const fake = http.createServer((req, res) => { res.writeHead(200, { "content-type": "text/plain" }); res.end(answer); });
+      await new Promise((res) => fake.listen(0, "127.0.0.1", res));
+      r = await cli({ ...A, SB_MSG_URL: `http://127.0.0.1:${fake.address().port}` }, ["send", "bob"], "must not be lost");
+      fake.close(); fake.closeAllConnections?.();
+      assert.equal(r.code, 75, `${answer}: ${r.out}${r.err}`);
+      assert.doesNotMatch(r.out, /stored/);
+    }
+    assert.equal((await cli(A, ["outbox"])).out.split("\n").filter((l) => l.includes("to bob")).length, 2);
+    // (3) a rotation while those wait: the queued sends are signed again by the new key and delivered, not dropped
+    r = await cli(A, ["rotate"]);
+    assert.equal(r.code, 0, r.err);
+    await new Promise((res) => setTimeout(res, 4000));
+    r = await cli(A, ["watch", "--poll", "15", "--timeout", "3"]);
+    assert.doesNotMatch(r.err, /refused/);
+    const inbox = JSON.parse((await cli(B, ["inbox", "--json"])).out);
+    assert.equal(inbox.messages.filter((m) => m.body === "must not be lost").length, 2, "both queued messages arrived");
+    assert.ok(inbox.messages.every((m) => m.verification.status !== "unverified"));
+    // (4) a rotation whose answer is lost: the retry finds it went through and keeps the matching key
+    p = await proxy((req) => req.url.endsWith("/rotate"));
+    r = await cli({ ...A, SB_MSG_URL: p.url }, ["rotate"]);
+    p.close();
+    assert.notEqual(r.code, 0);
+    r = await cli(A, ["rotate"]);
+    assert.equal(r.code, 0, r.err);
+    assert.equal((await cli(A, ["peers"])).code, 0, "the key on disk is the member's key");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -7,6 +7,15 @@
 //! (required).
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
+/// `eprintln!` that ignores a failed write: std's panics (exit 101) when stderr is closed or full, and an error
+/// report that can't be written mustn't change the exit code it reports. (Shadows std's in this crate.)
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod index;
 mod keyring;
 // (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
@@ -616,12 +625,18 @@ struct Out {
     /// With --json: the object was opened by `stream` (its first key written out already), so `done` only adds the
     /// other keys and closes it.
     opened: bool,
+    /// The first failed plain-output write (a full disk, a closed pipe): later lines are dropped, and `done` returns
+    /// it, so the command exits 1 rather than panicking as `println!` does.
+    failed: Option<std::io::Error>,
 }
 
 impl Out {
     fn say(&mut self, line: impl AsRef<str>) {
-        if !self.json {
-            println!("{}", line.as_ref());
+        if !self.json && self.failed.is_none() {
+            use std::io::Write as _;
+            if let Err(e) = writeln!(std::io::stdout(), "{}", line.as_ref()) {
+                self.failed = Some(e);
+            }
         }
     }
     fn put(&mut self, k: &str, v: impl Serialize) {
@@ -679,7 +694,10 @@ impl Out {
         }
     }
     /// Write the rest of the output and flush it; a failure here (a full disk, a closed pipe) is the caller's error.
-    fn done(self) -> std::io::Result<()> {
+    fn done(mut self) -> std::io::Result<()> {
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
         let stdout = std::io::stdout();
         let mut w = stdout.lock();
         self.done_to(&mut w)?;
@@ -714,7 +732,7 @@ mod out_tests {
 
     /// (as main does: the error goes into the JSON object, then done)
     fn run(json: bool, fail_after: Option<usize>) -> (String, bool) {
-        let mut out = Out { json, obj: Default::default(), opened: false };
+        let mut out = Out { json, obj: Default::default(), opened: false, failed: None };
         let mut w = Vec::new();
         let r = out.stream_to(&mut w, "items", items(fail_after), |i| format!("f{i}"), |i| serde_json::json!({"path": format!("f{i}")}));
         let failed = r.is_err();
@@ -1574,7 +1592,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
              Run `sb-cloud sync {}` again to merge the rest.", short(&new.snapshot), new.generation, dir.display(), dir.display()))));
     }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
-    let mut o2 = Out { json: true, obj: Default::default(), opened: false };
+    let mut o2 = Out { json: true, obj: Default::default(), opened: false, failed: None };
     let fresh3 = s.c.indexed()?;
     pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2)?;
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
@@ -2084,7 +2102,7 @@ fn main() {
     }
     let cli = Cli::parse();
     FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
-    let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
+    let mut out = Out { json: cli.json, obj: Default::default(), opened: false, failed: None };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
         let c = conf()?;

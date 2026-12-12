@@ -506,14 +506,18 @@ itemrs1() { # restore of a regular file failed ("isn't a usable node"): restore 
   expect 0 $B pull --to P || return 1; cmp -s P/r A/r && cmp -s P/d/b A/d/b && cmp -s P/d/k A/d/k || fail "a pull after the restores differs"
 }
 
-itemo1() { # a failed final write (file size limit, SIGXFSZ ignored) exited 0 with truncated JSON: now non-zero
+itemo1() { # a failed final write (file size limit, SIGXFSZ ignored) exited 0 with truncated JSON: now exit 1, no panic
   local f rc
-  for f in "--json ls" "--json ls -r" "--json status"; do
-    ( trap '' XFSZ; ulimit -f 0; exec $B $f > o1.json 2> o1.err ); rc=$?
-    [ $rc != 0 ] || { fail "$f into a full file exited 0 (wrote $(wc -c < o1.json) bytes)"; return 1; }
+  for f in "--json ls" "--json ls -r" "--json status" "ls -r" "status"; do
+    # (stderr to /dev/null, which the file size limit doesn't stop: only stdout fails)
+    ( trap '' XFSZ; ulimit -f 0; exec $B $f > o1.out 2> /dev/null ); rc=$?
+    [ $rc = 1 ] || { fail "$f into a full file exited $rc, wanted 1 (wrote $(wc -c < o1.out) bytes)"; return 1; }
+    # (stderr failing as well: the error report can't be written, and that is no panic either; Linux's /dev/full)
+    if [ -w /dev/full ]; then
+      ( trap '' XFSZ; ulimit -f 0; exec $B $f > o1.out 2> /dev/full ); rc=$?
+      [ $rc = 1 ] || { fail "$f with stdout and stderr both failing exited $rc, wanted 1"; return 1; }
+    fi
   done
-  ( trap '' XFSZ; ulimit -f 0; exec $B ls -r > o1.txt 2> o1.err ); rc=$?
-  [ $rc != 0 ] || fail "ls -r into a full file exited 0"
 }
 
 itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)

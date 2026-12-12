@@ -64,6 +64,20 @@ impl Rec {
         }
     }
 
+    /// The record of a file as a backup read it (`local`: its node, with inode, ctime, size and mtime) holding
+    /// `parent`'s content: what [`Rec::vouches`] compares when a backup asks whether a pull wrote this file.
+    pub fn of_nodes(local: &rustic_core::repofile::Node, parent: &rustic_core::repofile::Node) -> Self {
+        let ns = |t: Option<jiff::Timestamp>| t.and_then(|t| i64::try_from(t.as_nanosecond()).ok()).unwrap_or(i64::MAX);
+        Self {
+            ino: local.meta.inode,
+            ctime_ns: ns(local.meta.ctime),
+            size: local.meta.size,
+            mtime_ns: ns(local.meta.mtime),
+            content: content_key(parent),
+            recorded_ns: 0,
+        }
+    }
+
     /// Whether this record vouches for a file whose current stat is `now` (holding the same node): the same inode,
     /// ctime, size, mtime and content, and both times older than the record's proof by more than [`RACY_NS`] (so a
     /// change after the proof can't have kept them).

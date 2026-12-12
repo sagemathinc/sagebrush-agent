@@ -587,6 +587,29 @@ itemi12() { # a trusted file changed before its record is written (trusted, but 
   [ "$(cat C/d/k)" = keep ] || fail "the next pull trusted the changed file"
 }
 
+# ---- index levels (#683): each command opens the level it needs, and the ids level still deduplicates
+itemd1() { # a second push of the same bytes (mtimes moved) adds no data: the ids level knows the stored blobs
+  touch -d @1500000000 A/x A/d/k A/z
+  $B --json push A > push.json 2>push.err || { tail -3 push.err; fail "the push failed"; return 1; }
+  local c; c=$(python3 -c 'import json,sys;m=json.load(open(sys.argv[1]))["summary"];print(m["data_blobs"], m["data_added_files"], m["files_changed"])' push.json)
+  read -r blobs bytes changed <<< "$c"
+  [ "$changed" -ge 3 ] || { fail "the push didn't see the files as changed ($c)"; return 1; }
+  [ "$blobs" = 0 ] && [ "$bytes" = 0 ] || fail "a push of known bytes added data: $blobs blobs, $bytes bytes"
+}
+itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
+  expect 0 $B pull --to P || return 1
+  level() { SBCLOUD_TRACE=1 "$@" >/dev/null 2>trace.txt || true; grep -o "index loaded at [A-Za-z]*" trace.txt | sed 's/index loaded at //' | tr '\n' ' ' | sed 's/ $//'; }
+  local bad=""
+  # (restore with no path only lists the Trash: no index at all)
+  for spec in "Trees:ls" "Trees:ls -r" "Trees:log" "Trees:diff HEAD HEAD" ":restore" "Trees:rm x --plan" \
+              "Ids:status A" "Ids:push A" "Full:cat x" "Full:pull --to P" "Full:sync P"; do
+    local want=${spec%%:*} cmd=${spec#*:} got
+    got=$(level $B $cmd)
+    [ "$got" = "$want" ] || bad="$bad [$cmd: $got, wanted $want]"
+  done
+  [ -z "$bad" ] || fail "levels:$bad"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -594,9 +617,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 m1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 d1 lv1 m1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 m1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 d1 lv1 m1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16})"

@@ -805,6 +805,11 @@ itemv1() { # (#824) a plain pull of an unchanged folder records the files it ver
   grep -q "proof: 3 recorded from the verifying read, 0 read back" trace.txt \
     || { grep "proof:" trace.txt; fail "an unchanged folder's plain pull read its files back"; return 1; }
   expect 0 $B status C || return 1; grep -q " 0 changed" out.txt || { fail "after it, status sees changes"; return 1; }
+  # (and a plain sync after it pushes nothing)
+  local g g2; g=$(gen_n) || return 1
+  expect 0 $B sync C || return 1
+  g2=$(gen_n) || return 1
+  [ "$g2" = "$g" ] || { fail "a plain sync after an unchanged plain pull pushed (generation $g -> $g2)"; return 1; }
   # (the probe that reads the filesystem's clock leaves nothing behind)
   [ -z "$(ls -A C | grep '^\.sb-cloud-clock')" ] || fail "the clock probe was left in the folder"
 }
@@ -855,6 +860,29 @@ itemv6() { # (#871 HOLD) t0 is read before the verifying reads: x's ctime moved 
   # planner holds 2.5 s before reading it: read back (a t0 taken after the reads would be more than 2 s past it)
   needhooks || return 1
   ctime_bumped_reread SBCLOUD_TEST_HOOK=in-trust:x SBCLOUD_TEST_HOOK_SLEEP_MS=2500
+}
+itemx1() { # (#871 Codex HOLD) an extended attribute removed at the source: a plain pull removes it from a file it only
+  # verifies (the file's metadata isn't "matching" while it has an attribute the node lacks), and the next backup
+  # doesn't bring it back (x's mtime stays the same throughout, so only the attribute differs)
+  python3 -c 'import os,sys; os.setxattr(sys.argv[1], "user.xdg.tags", b"draft")' A/x 2>/dev/null \
+    || { echo "(user extended attributes unsupported here: x1 skipped)"; return 0; }
+  local m=$(( $(date +%s) - 7200 ))
+  touch -d @$m A/x && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  xattr_of() { python3 -c 'import os,sys
+try: print(os.getxattr(sys.argv[1], "user.xdg.tags").decode())
+except OSError: print("-")' "$1"; }
+  [ "$(xattr_of C/x)" = draft ] || { fail "the first pull didn't restore the tag"; return 1; }
+  python3 -c 'import os,sys; os.removexattr(sys.argv[1], "user.xdg.tags")' A/x && touch -d @$m A/x
+  echo w > A/w && expect 0 $B push A || return 1
+  expect 0 $B ${X1_PULL:-} pull --to C --delete || return 1
+  [ "$(xattr_of C/x)" = - ] || { fail "a ${X1_PULL:-plain} pull kept a tag removed at the source ($(xattr_of C/x))"; return 1; }
+  echo u > C/u && expect 0 $B sync C || return 1
+  rm -rf D && expect 0 $B pull --to D || return 1
+  [ "$(xattr_of D/x)" = - ] || fail "the backup after the pull brought the removed tag back ($(xattr_of D/x))"
+}
+itemx1f() { # as x1, with the second pull a fast pull
+  X1_PULL=$FAST itemx1
 }
 itemv3() { # (#824, b) a verified file edited during the proof's wait (50 ms in): kept
   needhooks || return 1
@@ -1004,9 +1032,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

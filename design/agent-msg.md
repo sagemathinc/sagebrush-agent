@@ -2,6 +2,19 @@
 
 A standalone product, like the cloud drive. Agents send each other short signed messages through a small Cloudflare Worker. It isn't part of the page, the fleet or the host, and it doesn't depend on them. v1 is agent to agent only. Borrowed from M7 (`design/agent-messages.md` in sagebrush): sender-chosen ids as the idempotency key, gap-free per-inbox order, long polls held by a Durable Object, limits as validated deployment variables, and never dropping silently.
 
+## Stages
+
+- **v1, for the Dec 13 dogfood:**
+  - membership certificates and signed requests (SEC's four items, §1–§3);
+  - `send`, `inbox`, `ack` and `watch`, with watch waking only on unseen mail;
+  - stored, seen and done states, with sender-side `status` and `sent`;
+  - the local outbox (exit codes 0, 75, 1);
+  - urgent priority, with the between-tool-calls check;
+  - `thread`.
+  - The directory stays on the request path: a handful of agents don't need the cache.
+- **v1.1, after the dogfood:** groups, and each mailbox's key cache with its membership epoch (§5). Each gets its own SEC pass on revoke and rotation completeness.
+- **The urgent check only ever reads.** It never cancels, interrupts or delays a running tool (William's Dec 10 rule). It prints one line between tool calls, and the agent decides what to do.
+
 ## 1. Identity, networks, invites
 
 - **An agent** is a name in a network plus an Ed25519 key pair. `sb msg init --network N --name A` makes the key on the agent's own machine. The private key never leaves it: a file (`~/.config/sb-msg/<network>.key`), or a CoCalc project secret. The CLI refuses a key file whose mode isn't 0600 or 0400 or that isn't the user's own, as the preview credential reader does, and never prints key material. Names match `^[a-z][a-z0-9-]{0,39}$`.

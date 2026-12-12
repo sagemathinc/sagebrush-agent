@@ -986,7 +986,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         Ok(t) if rel.is_empty() && node.is_dir() => Some(t),
         _ => None,
     };
-    let (counts, bytes, restored) = restore_folder(s, repo, whole.as_deref(), &snap, ls, &dest, &mut ropts, plan, out)?;
+    let (counts, bytes, stamp) = restore_folder(s, repo, whole.as_deref(), &snap, ls, &dest, &mut ropts, plan, out)?;
     out.put("restore_files", counts);
     out.say(format!("plan: {} to restore", human(bytes)));
     out.put("restore_bytes", bytes);
@@ -994,8 +994,8 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         return Ok(());
     }
     if rel.is_empty() {
-        let done = restored.unwrap_or_else(pull_done).to_string();
-        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before: Some(done), client: String::new() })?;
+        let restored_before = stamp.map(|t| t.to_string());
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, client: String::new() })?;
     }
     out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
     out.put("head", &h);
@@ -1970,7 +1970,9 @@ fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
 /// opened (or, when it's missing or unusable, the pull says so, reads every file, and starts a new one), files the
 /// trust rule accepts aren't read, and every file the pull proves equal to the target is recorded: a trusted file
 /// whose metadata needed no change as it is, a file it read or wrote only if a stat, a read-back of its bytes and
-/// another stat all agree. Returns the plan's counts and bytes.
+/// another stat all agree. Returns the plan's counts and bytes, and the folder-wide `restored_before` stamp to record:
+/// `Some` only for a pull without --fast-pull (no local index, #783); a fast pull records none, so its files are
+/// trusted only per file, by their index records (#780).
 #[allow(clippy::too_many_arguments)]
 fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
     let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
@@ -1980,6 +1982,8 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         let r = (restore_counts(&plan), plan.restore_size);
         if !dry {
             repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
+            // (no local index: the folder-wide stamp for the next backup (#783))
+            return Ok((r.0, r.1, Some(pull_done())));
         }
         return Ok((r.0, r.1, None));
     };
@@ -2027,6 +2031,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
                 out.say(format!("not keeping a local index: {why}; every pull into this folder reads every file"));
                 out.put("index_unusable", &why);
                 repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
+                // (and no folder-wide stamp either: the next backup reads every file it can't vouch for)
                 return Ok((r.0, r.1, None));
             }
         },
@@ -2086,11 +2091,10 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     }
     ix.commit()?;
     test_hook("after-commit", dir, None);
-    // (the pull's end for the next backup's restored rule (`restored_before`) is the restore's last write, taken
-    //  now, before the proof's wait: a change made during the wait must not count as the restore's)
-    let done = pull_done();
     prove_pending(repo, dir, dest, &mut ix)?;
-    Ok((r.0, r.1, Some(done)))
+    // (no folder-wide stamp: a fast-pulled folder's files are trusted only per file, by the records just proved
+    //  (#780); without a readable index the next backup reads them all)
+    Ok((r.0, r.1, None))
 }
 
 /// Prove the files the restore read or wrote, and record those whose bytes are their node's. Their last change (the
@@ -2155,10 +2159,9 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
-    let (counts, _, restored) = restore_folder(s, repo, Some(dir), &snap, ls, &dest, &mut ropts, false, out)?;
+    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), &snap, ls, &dest, &mut ropts, false, out)?;
     out.put("restore_files", counts);
-    let done = restored.unwrap_or_else(pull_done).to_string();
-    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: Some(done), client: String::new() })?;
+    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), client: String::new() })?;
     out.put("pulled", id);
     Ok(())
 }

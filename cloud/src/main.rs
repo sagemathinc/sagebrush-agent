@@ -1109,9 +1109,9 @@ fn mode_changed_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
 /// beside a stream of the base's listing (git status's way; a dry-run backup of 100k files spends seconds handing
 /// files between threads). Proven only when
 /// - every base entry exists locally with the same type and mode (and a symlink, the same target);
-/// - every file is vouched for: its record in the folder's local index equals its stat and holds the base node's
-///   content, or the base node's own inode and ctime (the folder pushed it) equal its stat, with the same size and
-///   mtime;
+/// - every file is vouched for: its record in the folder's local index vouches for its stat and the base node's
+///   content (`Rec::vouches`, racy window included), or the base node's own inode and ctime (the folder pushed it)
+///   equal its stat, with the same size and mtime, both before the base backup's start less the racy window;
 /// - every local directory has exactly as many entries as the base's (nothing added).
 ///
 /// Anything else (no index, an unknown kind of file, a read error) answers false, and the caller runs the backup.
@@ -1121,6 +1121,9 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
     use rustic_core::repofile::NodeType;
     let Ok(sn) = snapshot(repo, base) else { return Ok(false) };
     let Ok(root) = repo.node_from_snapshot_and_path(&sn, VOL) else { return Ok(false) };
+    // (the racy rule, as for pulls: a record vouches only for times older than its proof by the racy window, and the
+    //  base's own nodes only for times before its backup started, less the window; never without a backup summary)
+    let own_before = racy_before(&sn);
     let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
     let ix = index::Index::open(&index::path_for(&state_dir, &s.c.name, dir)).ok();
     let count = |p: &Path| std::fs::read_dir(p).map(|d| d.count()).ok();
@@ -1153,8 +1156,8 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
                     return Ok(false);
                 }
                 let rec = index::Rec::of(&md, &n);
-                let by_record = ix.as_ref().is_some_and(|ix| matches!(ix.get(&p), Ok(Some(r)) if r == rec));
-                let by_own = own(&n, &md) && md.len() == n.meta.size
+                let by_record = ix.as_ref().is_some_and(|ix| matches!(ix.get(&p), Ok(Some(r)) if r.vouches(&rec)));
+                let by_own = own(&n, &md, own_before) && md.len() == n.meta.size
                     && md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
                 if !by_record && !by_own {
                     return Ok(false);

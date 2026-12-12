@@ -7,6 +7,7 @@
 //! (required).
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
+mod index;
 mod keyring;
 // (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
 //  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
@@ -43,6 +44,10 @@ struct Cli {
     /// Machine-readable output (one JSON object per command)
     #[arg(long, global = true)]
     json: bool,
+    /// (Experimental, off by default) A pull into a synced folder trusts files that can't have changed since its
+    /// base, instead of reading every existing file. Not yet safe against every local change (see the README)
+    #[arg(long, global = true)]
+    fast_pull: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -692,15 +697,19 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = delete;
-    // (a file with the same size and mtime can still hold other bytes: read and compare, never trust metadata)
-    ropts.verify_existing = true;
-    let restore_plan = repo.prepare_restore(&ropts, ls.clone(), &dest, plan).map_err(|e| anyhow!("{e}"))?;
-    out.say(format!("plan: {} to restore", human(restore_plan.restore_size)));
-    out.put("restore_bytes", restore_plan.restore_size);
+    // (a file with the same size and mtime can still hold other bytes. By default every existing file is read; with
+    //  --fast-pull, a whole-folder pull reads only the files that may differ: see restore_folder)
+    let whole = match std::fs::canonicalize(&target) {
+        Ok(t) if rel.is_empty() && node.is_dir() => Some(t),
+        _ => None,
+    };
+    let (counts, bytes) = restore_folder(s, repo, whole.as_deref(), &snap, ls, &dest, &mut ropts, plan, out)?;
+    out.put("restore_files", counts);
+    out.say(format!("plan: {} to restore", human(bytes)));
+    out.put("restore_bytes", bytes);
     if plan {
         return Ok(());
     }
-    repo.restore(restore_plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
     if rel.is_empty() {
         let done = pull_done().to_string();
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before: Some(done), client: String::new() })?;
@@ -1425,6 +1434,293 @@ fn check_case_collisions(repo: &Repo, node: &rustic_core::repofile::Node, dir: &
     Ok(())
 }
 
+/// --fast-pull, set once from the command line.
+static FAST_PULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which existing files a pull into the synced folder `dir` may trust without reading, so that a routine pull costs
+/// in proportion to what changed, not to the folder's size (a hard requirement: 10 TB folders). The restore asks
+/// only about files whose size and mtime match the target's; such a file is trusted only if
+/// - HEAD didn't change it since the folder's base (a tree diff: only changed folders are read; exact path bytes),
+///   and
+/// - its inode, ctime, size and mtime equal its record in the folder's local index (written when a pull last proved
+///   its bytes; see `index.rs`), or its inode and ctime are the target's own (the folder pushed it, unchanged since).
+///
+/// Nothing on disk is touched to decide.
+struct TrustRule {
+    changed: std::collections::BTreeSet<PathBuf>,
+    /// The own rule's racy bound: see `own`.
+    own_before: Option<i64>,
+}
+
+impl TrustRule {
+    /// (`damaged`: set when a lookup fails, so the pull can say the index is damaged; that file isn't trusted)
+    #[cfg(unix)]
+    fn trusts(&self, ix: &index::Index, damaged: &std::cell::Cell<bool>, path: &Path, node: &rustic_core::repofile::Node, md: &std::fs::Metadata) -> bool {
+        if self.changed.contains(path) {
+            return false;
+        }
+        match ix.get(path) {
+            Ok(Some(r)) if r.vouches(&index::Rec::of(md, node)) => true,
+            Ok(_) => own(node, md, self.own_before),
+            Err(_) => {
+                damaged.set(true);
+                false
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    fn trusts(&self, _: &index::Index, _: &std::cell::Cell<bool>, _: &Path, _: &rustic_core::repofile::Node, _: &std::fs::Metadata) -> bool {
+        false
+    }
+}
+
+/// Whether a file's inode and ctime are the ones `node` recorded (the folder pushed this file, unchanged since), with
+/// its ctime and mtime both before `before`: the backup that recorded the node started more than
+/// `index::RACY_NS` later, so a same-tick rewrite after it read the file would show (see `racy_before`). Without a
+/// bound (a snapshot without a backup summary, such as a tree edit), never.
+#[cfg(unix)]
+fn own(node: &rustic_core::repofile::Node, md: &std::fs::Metadata, before: Option<i64>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let ctime = jiff::Timestamp::new(md.ctime(), i32::try_from(md.ctime_nsec()).unwrap_or(0)).ok();
+    let r = index::Rec::of(md, node);
+    ctime.is_some() && ctime == node.meta.ctime && md.ino() == node.meta.inode && before_racy(r.ctime_ns, r.mtime_ns, before)
+}
+
+/// Whether a file's ctime and mtime are both before the racy bound `before` (none: never).
+fn before_racy(ctime_ns: i64, mtime_ns: i64, before: Option<i64>) -> bool {
+    before.is_some_and(|b| ctime_ns < b && mtime_ns < b)
+}
+#[cfg(not(unix))]
+fn own(_: &rustic_core::repofile::Node, _: &std::fs::Metadata, _: Option<i64>) -> bool {
+    false
+}
+
+/// The own rule's bound for nodes of snapshot `snap`: its backup's start, less the racy window; None for a snapshot
+/// without a backup summary.
+fn racy_before(snap: &SnapshotFile) -> Option<i64> {
+    let start = snap.summary.as_ref()?.backup_start.timestamp().as_nanosecond();
+    i64::try_from(start).ok().map(|t| t - index::RACY_NS)
+}
+
+/// The paths HEAD changed between the folder's base and `target`, relative to the volume's folder: None without a
+/// usable base.
+fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFile) -> Result<Option<(std::collections::BTreeSet<PathBuf>, Vec<PathBuf>)>> {
+    let Some(f) = folder_state(s.c, dir) else { return Ok(None) };
+    let Ok(bsnap) = snapshot(repo, &f.base) else { return Ok(None) };
+    // (the diff's paths start with the volume's folder; the restore's are relative to it)
+    let rel = |p: PathBuf| p.strip_prefix(VOL.trim_start_matches('/')).or_else(|_| p.strip_prefix(VOL)).map(Path::to_path_buf).unwrap_or(p);
+    let (mut changed, mut gone) = (std::collections::BTreeSet::new(), vec![]);
+    for c in repo.diff_trees(Some(bsnap.tree), target.tree).map_err(|e| anyhow!("{e}"))? {
+        match c {
+            rustic_core::TreeChange::Added(p) | rustic_core::TreeChange::Modified(p) => { changed.insert(rel(p)); }
+            rustic_core::TreeChange::Renamed { from, to } => { changed.insert(rel(to)); gone.push(rel(from)); }
+            rustic_core::TreeChange::Removed(p) => gone.push(rel(p)),
+        }
+    }
+    Ok(Some((changed, gone)))
+}
+
+/// Test-only fault hooks for the local index's live tests (feature `test-index-hooks`, never in a release build):
+/// `SBCLOUD_TEST_HOOK=<point>:<path>` scribbles over the start of file `<path>` (relative to the folder), keeping
+/// its size and mtime, when the pull reaches `<point>`: `after-trust` (the trust decisions are made, nothing is
+/// recorded yet), `before-stat` (the restore wrote the file; its record is next), `between-stats` (its bytes were
+/// read back; the second stat is next).
+#[cfg(feature = "test-index-hooks")]
+fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
+    let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
+    let Some((p, target)) = spec.split_once(':') else { return };
+    if p != point || path.is_some_and(|x| x != Path::new(target)) {
+        return;
+    }
+    let f = dir.join(target);
+    let Ok(md) = std::fs::metadata(&f) else { return };
+    let n = usize::try_from(md.len().min(4)).unwrap_or(0);
+    if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
+        use std::os::unix::fs::FileExt;
+        let _ = h.write_at(&b"XXXX"[..n], 0);
+        if let Ok(t) = md.modified() {
+            let _ = h.set_modified(t);
+        }
+    }
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
+
+/// Restore `target` (its listing `ls`) into `dest`, and with `dry`, only plan it. `whole`: the folder's canonical
+/// path when this restores the whole volume into a folder (the only case the fast path applies to).
+///
+/// By default every existing file is read and compared. With --fast-pull on unix, the folder's local index is
+/// opened (or, when it's missing or unusable, the pull says so, reads every file, and starts a new one), files the
+/// trust rule accepts aren't read, and every file the pull proves equal to the target is recorded: a trusted file
+/// whose metadata needed no change as it is, a file it read or wrote only if a stat, a read-back of its bytes and
+/// another stat all agree. Returns the plan's counts and bytes.
+#[allow(clippy::too_many_arguments)]
+fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64)> {
+    let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
+    let Some(dir) = whole.filter(|_| fast) else {
+        ropts.verify_existing = true;
+        let plan = repo.prepare_restore(ropts, ls.clone(), dest, dry).map_err(|e| anyhow!("{e}"))?;
+        let r = (restore_counts(&plan), plan.restore_size);
+        if !dry {
+            repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
+        }
+        return Ok(r);
+    };
+    let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
+    let ipath = index::path_for(&state_dir, &s.c.name, dir);
+    let has_files = std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false);
+    let (ix, why) = match index::Index::open(&ipath) {
+        Ok(ix) => (Some(ix), None),
+        Err(why) => (None, Some(why)),
+    };
+    let base = changed_since_base(s, repo, dir, target)?;
+    let rule = match (&ix, &base) {
+        (Some(_), Some((changed, _))) => Some(TrustRule { changed: changed.clone(), own_before: racy_before(target) }),
+        _ => None,
+    };
+    if rule.is_none() && has_files {
+        let why = why.unwrap_or_else(|| "this folder has no usable recorded base (never synced here, or its base is gone)".into());
+        out.say(format!("verifying every existing file's content: {why}"));
+        out.put("verify_all", &why);
+    }
+    let damaged = std::cell::Cell::new(false);
+    ropts.verify_existing = false;
+    let plan = match (&rule, &ix) {
+        (Some(r), Some(ix)) => repo.prepare_restore_trusting(ropts, ls.clone(), dest, dry, &mut |p, n, md| r.trusts(ix, &damaged, p, n, md)),
+        _ => repo.prepare_restore_trusting(ropts, ls.clone(), dest, dry, &mut |_, _, _| false),
+    }
+    .map_err(|e| anyhow!("{e}"))?;
+    if damaged.get() {
+        let why = "the local index is damaged: the files it couldn't vouch for are read, and it is rebuilt";
+        out.say(why);
+        out.put("verify_all", why);
+    }
+    let r = (restore_counts(&plan), plan.restore_size);
+    if dry {
+        return Ok(r);
+    }
+    // (a damaged or missing index is replaced by a new one, filled by this pull)
+    let mut ix = match ix.filter(|_| !damaged.get()) {
+        Some(ix) => ix,
+        None => match index::Index::create(&ipath) {
+            Ok(ix) => ix,
+            Err(why) => {
+                // (no index can be kept here, for example an unsafe or symlinked state directory: this pull has
+                //  read every file already, and restores without recording; the next one reads every file again)
+                out.say(format!("not keeping a local index: {why}; every pull into this folder reads every file"));
+                out.put("index_unusable", &why);
+                repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
+                return Ok(r);
+            }
+        },
+    };
+    // (an owner by name can't be compared, and sb cloud never restores owners: files belong to whoever pulls)
+    ropts.no_ownership = true;
+    test_hook("after-trust", dir, None);
+    let own_before = racy_before(target);
+    ix.clear_pending()?;
+    let mut failed: Option<anyhow::Error> = None;
+    let mut on_file = |path: &Path, node: &rustic_core::repofile::Node, read: bool| {
+        if failed.is_some() {
+            return;
+        }
+        let local = dir.join(path);
+        let res = (|| -> Result<()> {
+            if read {
+                // (proved after the restore, once its writes are older than the racy window: see prove_pending)
+                ix.remove(path)?;
+                ix.add_pending(path, &serde_json::to_vec(node)?)?;
+                return Ok(());
+            }
+            let stamp = index::now_ns();
+            let Ok(a) = std::fs::symlink_metadata(&local) else { return Ok(ix.remove(path)?) };
+            // (Some(true): record its stat now; Some(false): its record stands as it is; None: no record)
+            #[cfg(unix)]
+            let act = if matches!(ix.get(path), Ok(Some(r)) if r.vouches(&index::Rec::of(&a, node))) {
+                // (trusted, and left untouched, by a record that still vouches: written again, it would only cost a
+                //  row write per file on every pull)
+                Some(false)
+            } else {
+                // (trusted by the target's own inode and ctime, so recorded now; else unproved: no record)
+                own(node, &a, own_before).then_some(true)
+            };
+            #[cfg(not(unix))]
+            let act: Option<bool> = None;
+            match act {
+                #[cfg(unix)]
+                Some(true) => ix.put(path, index::Rec { recorded_ns: stamp, ..index::Rec::of(&a, node) })?,
+                Some(_) => {}
+                None => ix.remove(path)?,
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            failed = Some(e);
+        }
+    };
+    repo.restore_recording(plan, ropts, ls, dest, &mut on_file).map_err(|e| anyhow!("restore: {e}"))?;
+    if let Some(e) = failed {
+        bail!("the local index couldn't be updated ({e}); delete {} and pull again", ipath.display());
+    }
+    if let Some((_, gone)) = &base {
+        for p in gone {
+            ix.remove(p)?;
+        }
+    }
+    ix.commit()?;
+    prove_pending(repo, dir, dest, &mut ix)?;
+    Ok(r)
+}
+
+/// Prove the files the restore read or wrote, and record those whose bytes are their node's. Their last change (the
+/// restore's metadata pass) is recent, so the proof waits until it is older than the racy window: then each file is
+/// stat'ed (the record's stamp taken just before), read back, and stat'ed again, and recorded only if the bytes are
+/// the node's and the two stats agree. A change after the stamp shows in ctime (a later tick than the recorded one).
+/// One read-back per file the pull wrote (O(changes)), and at most one wait of the racy window per pull.
+fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut index::Index) -> Result<()> {
+    let mut after = Vec::new();
+    let mut waited = false;
+    loop {
+        let chunk = ix.pending_after(&after, 1000)?;
+        let Some(last) = chunk.last() else { break };
+        after = last.0.clone();
+        if !waited {
+            std::thread::sleep(std::time::Duration::from_nanos(u64::try_from(index::RACY_NS).unwrap_or(0) + 100_000_000));
+            waited = true;
+        }
+        for (key, node) in chunk {
+            #[cfg(unix)]
+            let path = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(key));
+            #[cfg(not(unix))]
+            let path = PathBuf::from(String::from_utf8_lossy(&key).to_string());
+            let node: rustic_core::repofile::Node = serde_json::from_slice(&node)?;
+            let local = dir.join(&path);
+            test_hook("before-stat", dir, Some(&path));
+            let stamp = index::now_ns();
+            let proved = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).and_then(|a| {
+                let same = repo.file_matches_node(dest, &path, &node).unwrap_or(false);
+                test_hook("between-stats", dir, Some(&path));
+                let b = std::fs::symlink_metadata(&local).ok()?;
+                (same && index::Rec::of(&b, &node) == index::Rec::of(&a, &node)).then(|| index::Rec { recorded_ns: stamp, ..index::Rec::of(&a, &node) })
+            });
+            match proved {
+                Some(rec) => ix.put(&path, rec)?,
+                None => ix.remove(&path)?,
+            }
+        }
+    }
+    ix.clear_pending()?;
+    ix.commit()?;
+    Ok(())
+}
+
+/// The restore's file counts, for --json: `unchanged` were trusted on size and mtime (not read), `verified` were read
+/// and matched, `modify` were (partly) rewritten, `restore` were written new.
+fn restore_counts(plan: &rustic_core::RestorePlan) -> serde_json::Value {
+    let f = &plan.stats.files;
+    serde_json::json!({"restore": f.restore, "unchanged": f.unchanged, "verified": f.verified, "modify": f.modify})
+}
+
 /// Restore snapshot `id` completely into `dir` (deleting what isn't in it) and record it as the folder's base.
 fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) -> Result<()> {
     let snap = snapshot(repo, id)?;
@@ -1437,9 +1733,8 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
-    ropts.verify_existing = true;
-    let plan = repo.prepare_restore(&ropts, ls.clone(), &dest, false).map_err(|e| anyhow!("{e}"))?;
-    repo.restore(plan, &ropts, ls, &dest).map_err(|e| anyhow!("restore: {e}"))?;
+    let (counts, _) = restore_folder(s, repo, Some(dir), &snap, ls, &dest, &mut ropts, false, out)?;
+    out.put("restore_files", counts);
     let done = pull_done().to_string();
     set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: Some(done), client: String::new() })?;
     out.put("pulled", id);
@@ -1527,6 +1822,7 @@ fn main() {
         let _ = simplelog::TermLogger::init(lf, cfg, simplelog::TerminalMode::Stderr, simplelog::ColorChoice::Never);
     }
     let cli = Cli::parse();
+    FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
     let mut out = Out { json: cli.json, obj: Default::default() };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
@@ -1591,6 +1887,17 @@ mod path_tests {
         assert!(norm_rel("../x").is_err());
         assert!(norm_rel("a/../b").is_err());
         assert_eq!(norm_rel("a..b/.x").unwrap(), "a..b/.x");
+    }
+
+    #[test]
+    fn the_own_rule_needs_both_times_before_the_racy_bound() {
+        let b = 10 * index::RACY_NS;
+        assert!(before_racy(b - 1, b - 1, Some(b)));
+        assert!(!before_racy(b, b - 1, Some(b)));
+        assert!(!before_racy(b - 1, b, Some(b)));
+        assert!(!before_racy(b + 5, b + 5, Some(b)));
+        // (no bound: a snapshot without a backup summary never vouches by its nodes' own inodes and ctimes)
+        assert!(!before_racy(0, 0, None));
     }
 
     #[test]

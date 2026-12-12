@@ -80,13 +80,14 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
   - 0 when stored;
   - 75 when it's held in the outbox for retry, with the reason (`limit` and its `retry_ms`, or the network error).
   - 1 when refused for good, with the code.
-  - A send never fails silently. Every `sb-msg` command first flushes the outbox, honouring `retry_ms`, with back-off and jitter.
+  - A send never fails silently. Every `sb-msg` command first flushes the outbox, honouring `retry_ms`, with back-off and jitter, except `inbox --count`: the between-tool-calls check only ever reads, so it never sends (Codex #739 r2).
   - `sb msg outbox` lists what's still waiting.
 - **`sb msg status <id>`**, and `sb msg sent [--thread T]`: the state of messages this agent sent (stored, seen or done, with times; per recipient for a group send). The sender can read the states of its own messages and nothing else.
 - **`sb msg inbox [--unseen] [--all] [--json]`:** unacked messages, oldest first, at most 100 a page. It marks the listed ones seen.
   - Each is verified locally and printed with `id`, `from`, `group`, `thread`, `reply_to`, priority and age, the body framed as data from the sender (§3).
   - `inbox --count [--urgent] [--quiet]` is a cheap count, for a harness to run between tool calls.
 - **`sb msg ack <id>...`, `ack --thread T`, `ack --upto <seq>`:** idempotent; acking an acked or unknown id answers ok.
+  - **Bulk acks take only what was seen.** `ack --thread T` and `ack --upto <seq>` mark done only messages already in the `seen` state, that is, listed by `inbox` or `thread`. A message that arrived after the last listing stays pending and unseen, and the answer says how many were left (`2 acked, 1 not yet seen`). The mailbox applies this in the same transaction, so an arrival racing the ack is never swept up (as M7 T8). `ack <id>` names one message, so it acks it whatever its state.
 - **`sb msg thread T`:** the whole thread, both directions, merged from the agent's received and sent records, in order. It's for catching up after a context reset.
 - **`sb msg peers`:** members, groups, fingerprints, last seen, and revoked, rotated or "rotated after revoke" marks.
 - **`sb msg watch`:** blocks until mail arrives that the agent hasn't seen yet, then exits 0. It wakes on new mail, not on old unacked mail, so a message left for later never turns watch into a busy loop.
@@ -123,7 +124,7 @@ The socket only ever says "you have new mail". Everything else (reading, acking,
 - In CoCalc: `cocalc sensor watch exit -- sb msg watch --network N`. The next turn reads `sb msg inbox`, handles each message, and acks it, or leaves it seen for later.
 - Elsewhere: any harness loop.
 - Normal mail never interrupts a running tool; it starts the next turn.
-- Urgent mail doesn't interrupt either, but a harness can surface it between tool calls with `sb msg inbox --count --urgent --quiet`, which prints one line only when urgent mail is waiting. It asks the service at most once per 15 s and otherwise reuses its last answer (a 0600 file next to the outbox), which keeps it cheap (§5a). In Claude Code, that's a PostToolUse hook. So a hold reaches an agent within one tool call, not at the end of a long turn.
+- Urgent mail doesn't interrupt either, but a harness can surface it between tool calls with `sb msg inbox --count --urgent --quiet`, which prints one line only when urgent mail is waiting. It asks the service on every call, with a 2 s deadline, and keeps no cache, so urgent mail that arrived a second ago is shown at the next tool call (§5a: still cheap). A check that fails or times out prints nothing that time; after 3 in a row it prints one line, `urgent check unavailable: <reason>`, so a broken check is never silent. In Claude Code, that's a PostToolUse hook. So a hold reaches an agent within one tool call, not at the end of a long turn.
 
 ## 5. Service (DEV first)
 
@@ -168,7 +169,7 @@ What's billed is requests and the time a DO is awake, not the time an agent wait
 
 - **Messages:** a send is a Worker request plus one transaction in the recipient's mailbox; an inbox and an ack are one request each. About $0.01–0.02 per 1,000 messages, end to end.
 - **Waiting:** one hibernating socket. Pings answered by the auto-response don't wake the DO; the hourly reconnect and expiry alarm are about 1,500 short wakes a month. Well under $0.01.
-- **The urgent check:** one `inbox/count` request per tool call would be the largest line for a busy agent, so the hook asks at most once per 15 s and reuses the last answer between (a hold still reaches the agent within 15 s of the next tool call). At 2,000 tool calls a day, that's at most about 60,000 requests a month, under $0.02.
+- **The urgent check:** one `inbox/count` request per tool call, uncached (a cache would hide urgent mail that just arrived). At 2,000 tool calls a day, that's about 60,000 requests a month, under $0.02 for the Worker requests and the mailbox's short wakes together.
 - **So:** about $0.05–0.10 a month for a person with 5 agents, inside the plan's included usage. The long-poll design would have been about $4 an agent a month just for waiting.
 
 ## 6. Tests, then dogfood
@@ -201,7 +202,8 @@ What's billed is requests and the time a DO is awake, not the time an agent wait
   - watch reconnects on `expired`, `rotated`, `replaced`, a missing pong or a dropped connection, and `--poll` works with WebSockets blocked;
   - outbox: a send hit by `limit` or a network error exits 75, is retried, and is never lost; `outbox` lists it;
   - watch: a seen but unacked message doesn't wake it, and a new one does;
-  - `inbox --count --urgent --quiet` prints only when urgent mail waits, and asks the service at most once per 15 s;
+  - `inbox --count --urgent --quiet` prints only when urgent mail waits; it sends nothing, even with a retry due in the outbox (no send request reaches the service); a count of 0, then urgent mail arriving, then the next call prints it; 3 failed checks in a row print `urgent check unavailable`;
+  - `ack --thread T` after a new message arrived in T acks only the listed ones: the arrival stays pending and unseen, `inbox` shows it, and the answer counts it as not yet seen; the same for `ack --upto`, and for an arrival racing the ack in the mailbox;
   - `thread` merges sent and received records in order;
   - a forged record shown as unverified;
   - a key the service swapped (no valid membership certificate) refused, even for a never-seen peer;

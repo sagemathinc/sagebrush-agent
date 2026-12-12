@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { TAGS, b64u, fingerprint, generateKeys, sign, verify } from "../lib/msg/proto.mjs";
 import {
-  attempt, buildRecord, call, flush, joinWith, loadAgent, loadPins, makeInvite, openWatch, outboxList, outboxPut, readPrivate, savePins, saveMembership, unsigned, verifyChain, verifyRecord,
+  attempt, buildRecord, call, flush, joinWith, loadAgent, loadPins, makeInvite, openWatch, outboxList, outboxPut, parsePrivate, readPrivate, savePins, saveMembership, unsigned, verifyChain, verifyRecord,
 } from "../lib/msg/client.mjs";
 
 const NOT_SECRET = "sb-msg isn't for secrets: the service can read message bodies (end-to-end sealing is v2).";
@@ -58,7 +58,7 @@ function show(rec, v) {
 const commands = {
   async create({ opt }) {
     for (const k of ["network", "name", "server", "operator-key"]) if (!opt[k]) throw new Error(`create needs --${k}`);
-    const op = JSON.parse(readPrivate(opt["operator-key"]) ?? "null");
+    const op = parsePrivate(opt["operator-key"]);
     if (!op?.pub || !op?.priv) throw new Error("--operator-key is a 0600 file holding the operator's {pub, priv}");
     const keys = await generateKeys();
     const fields = { network: opt.network, admin: opt.name, admin_pubkey: keys.pub, created_ms: Date.now() };
@@ -94,7 +94,7 @@ const commands = {
     if (!body.length) throw new Error("an empty message");
     const rec = await buildRecord(agent, args[0], body, { thread: opt.thread, replyTo: opt["reply-to"], urgent: opt.urgent });
     const file = outboxPut(agent, rec);
-    const entry = JSON.parse(readPrivate(file));
+    const entry = parsePrivate(file);
     const r = await attempt(agent, file, entry);
     if (r.code === 0) out(`${rec.fields.id} stored (to ${args[0]}, thread ${rec.fields.thread}${r.answer.repeat ? ", a repeat" : ""})`);
     else if (r.code === 75) out(`${rec.fields.id} held in the outbox for retry: ${r.answer.error}: ${r.answer.message ?? ""}${r.answer.retry_ms !== undefined ? ` (retry in ${Math.ceil(r.answer.retry_ms / 1000)} s)` : ""}`);
@@ -189,7 +189,7 @@ async function count(opt, agent) {
   const { writePrivate } = await import("../lib/msg/client.mjs");
   agent.timeoutMs = 2000;
   const r = await call(agent, "GET", `inbox/count${opt.urgent ? "?urgent=1" : ""}`);
-  const st = JSON.parse(readPrivate(agent.paths.state) ?? "{}");
+  const st = parsePrivate(agent.paths.state) ?? {};
   if (r.status !== 200) {
     st.count_failures = (st.count_failures ?? 0) + 1;
     writePrivate(agent.paths.state, JSON.stringify(st));
@@ -206,7 +206,7 @@ async function count(opt, agent) {
 // --poll S uses the signed count instead, where WebSockets don't get through.
 async function watch(opt, agent) {
   const deadline = opt.timeout ? Date.now() + Number(opt.timeout) * 1000 : Infinity;
-  const st = JSON.parse(readPrivate(agent.paths.state) ?? "{}");
+  const st = parsePrivate(agent.paths.state) ?? {};
   if (opt.poll) {
     const every = Math.max(15, Number(opt.poll)) * 1000;
     for (;;) {
@@ -255,4 +255,6 @@ async function main() {
   }
   return (await commands[cmd]({ args, opt, agent })) ?? 0;
 }
-main().then((code) => process.exit(code), (e) => { err(`sb-msg: ${e.message}`); process.exit(e.code === "revoked" ? 2 : 1); });
+// (exitCode, never process.exit: a large stdout write to a pipe is finished before the process ends, so `inbox --json`
+//  is never cut short after the service marked those messages seen, TESTS #827)
+main().then((code) => { process.exitCode = code; }, (e) => { err(`sb-msg: ${e.message}`); process.exitCode = e.code === "revoked" ? 2 : 1; });

@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { TAGS, canon, canonicalTarget, generateKeys, randomId, sha256hex, sign, signRequest } from "../lib/msg/proto.mjs";
-import { buildRecord, call, makeInvite, openWatch, verifyChain, verifyRecord } from "../lib/msg/client.mjs";
+import { buildRecord, call, loadAgent, makeInvite, openWatch, verifyChain, verifyRecord } from "../lib/msg/client.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const mfPath = join(root, "msg/worker/node_modules/miniflare/dist/src/index.js");
@@ -337,6 +337,22 @@ test("CLI: create, invite, join, send (0, 75, 1), inbox, ack, the read-only coun
     r = await cli(L, ["inbox", "--count", "--urgent", "--quiet"]);
     assert.equal(seen.sends, before, "the read-only check sends nothing, even with a retry due");
     srv.close();
+    // (a backlog over 1 MB, read through a pipe: the whole JSON arrives, TESTS #827)
+    const boss = loadAgent({ SB_MSG_HOME: join(dir, "a") }, net);
+    const big = "x".repeat(30000);
+    for (let i = 0; i < 40; i++) assert.equal((await send(boss, "bob", `${i}:${big}`)).status, 200);
+    r = await cli(B, ["inbox", "--json"]);
+    assert.equal(r.code, 0, r.err);
+    const parsed = JSON.parse(r.out);
+    assert.ok(r.out.length > 1_000_000 && parsed.messages.length === 40, `${r.out.length} bytes, ${parsed.messages?.length} messages`);
+    // (a corrupted key file: the error names the file and never quotes it, #850)
+    const keyPath = join(dir, "b", `${net}.key`);
+    const realKey = readFileSync(keyPath, "utf8");
+    writeFileSync(keyPath, 'SECRETSECRETSECRET{"pub":', { mode: 0o600 });
+    r = await cli(B, ["peers"]);
+    assert.equal(r.code, 1);
+    assert.ok(!/SECRET/.test(r.err + r.out) && /isn't valid JSON/.test(r.err), r.err);
+    writeFileSync(keyPath, realKey, { mode: 0o600 });
     chmodSync(join(dir, "b", `${net}.key`), 0o644);
     r = await cli(B, ["inbox"]);
     assert.equal(r.code, 1);

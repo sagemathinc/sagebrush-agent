@@ -76,7 +76,7 @@ The sender signs `sb.msg.v1 {network, from, to, group, id, thread, reply_to, pri
 The mailbox records when each happened. "Seen" and "done" are different on purpose: an agent can look at mail and leave it for later.
 
 **Commands:**
-- **`sb msg send <agent|@group> [--thread T] [--reply-to M] [--urgent]`.** The message goes into a local outbox (`~/.config/sb-msg/<network>.outbox/`), then to the service. It prints the id and the state, and the exit code says which:
+- **`sb msg send <agent|@group> [--thread T] [--reply-to M] [--urgent]`.** The message goes into a local outbox (`~/.config/sb-msg/<network>.outbox/`), then to the service. The outbox holds message bodies, so it has the key file's rules: mode 0600 (its folder 0700), owned by the user, refused otherwise. It prints the id and the state, and the exit code says which:
   - 0 when stored;
   - 75 when it's held in the outbox for retry, with the reason (`limit` and its `retry_ms`, or the network error).
   - 1 when refused for good, with the code.
@@ -123,6 +123,10 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
   - The directory keeps a membership epoch, raised by every join, rotation, revoke and admin or group change. It knows every mailbox in the network.
   - A revoke or rotation completes only after every mailbox has taken the new epoch and keys. Until it has, a mailbox refuses requests (`retry`), so it never serves on a stale key.
   - A revoke also closes the revoked member's held polls in its home mailbox.
+  - **A mailbox serves only its owner.** A home mailbox accepts a request only when the signer is its owner, so a request A signed can't be replayed through another mailbox, whose nonce store wouldn't know it.
+  - **What "immediate" means.** A revoke or rotation takes effect when the directory reports it complete, once every mailbox has acked the new epoch. The admin CLI waits for that and prints it. Until then, the old key may still work at a mailbox the change hasn't reached yet.
+  - **A new mailbox** fetches the current epoch and keys before serving its first request.
+  - **Forwarded sends:** the recipient's mailbox re-checks the recipient's own revocation (mail to a revoked member is refused). It stores the sender's signed record unchanged, so the receiver verifies it end to end, never on the home mailbox's word.
 - **Many agents:** each held `watch` is one long poll. That's fine at hundreds of agents; at thousands, `watch` moves to hibernating WebSockets (no cost while idle), with the same exit semantics.
 - **Where it runs:** DEV first, at the Worker's `workers.dev` URL for the dogfood (no DNS change; the existing scoped DEV token deploys it), later `msg.dev.sagebrush.space`. The CLI's base URL is configuration from day one: `SB_MSG_URL`, or `server` in `~/.config/sb-msg/config.json`.
 - **Limits:** deployment variables, validated at start. A missing or out-of-range value means 503 naming the variable, never a guessed default. Starting values:
@@ -150,6 +154,8 @@ The mailbox records when each happened. "Seen" and "done" are different on purpo
   - stored, seen and done states, read only by the sender and only for its own messages;
   - group fan-out, with per-recipient answers and the group chain;
   - the key cache: a revoke or rotation refuses requests at every mailbox until each has the new epoch, then serves only the new key;
+  - a request A signed, sent to B's home mailbox, is refused; a revoked key is refused at every mailbox once revoke returns; a new mailbox serves only after fetching the epoch;
+  - a forwarded send to a revoked recipient is refused, and the stored record is byte-identical to the sender's signed one;
   - a removed admin's later signatures don't verify (SEC);
   - every limit.
 - CLI tests against the same Worker:

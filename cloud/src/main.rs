@@ -534,14 +534,22 @@ struct FolderState {
     /// This folder's random id in the volume's base registry (bases/<id>.json on R2).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     client: String,
+    /// The state format: [`STATE_VERSION`] for a state this CLI wrote, 0 (absent) for an older one. A
+    /// `restored_before` in an older state may come from a fast pull of a CLI before #786, so it is never trusted
+    /// (#804): the next backup reads every file once.
+    #[serde(default)]
+    state_version: u32,
 }
+
+/// The folder state format written by this CLI (see [`FolderState::state_version`]).
+const STATE_VERSION: u32 = 2;
 
 fn load_state(c: &Conf) -> BTreeMap<String, FolderState> {
     let v: BTreeMap<String, serde_json::Value> =
         std::fs::read(state_path(c)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     v.into_iter()
         .filter_map(|(k, v)| match v {
-            serde_json::Value::String(base) => Some((k, FolderState { base, restored_before: None, client: String::new() })),
+            serde_json::Value::String(base) => Some((k, FolderState { base, restored_before: None, client: String::new(), state_version: 0 })),
             other => serde_json::from_value(other).ok().map(|f| (k, f)),
         })
         .collect()
@@ -556,7 +564,7 @@ fn base_of(c: &Conf, dir: &Path) -> Option<String> {
 }
 
 fn set_base(c: &Conf, dir: &Path, snap: &str) -> Result<()> {
-    set_state(c, dir, FolderState { base: snap.to_string(), restored_before: None, client: String::new() })
+    set_state(c, dir, FolderState { base: snap.to_string(), restored_before: None, client: String::new(), state_version: STATE_VERSION })
 }
 
 /// Records the folder's new base locally, and in the volume's base registry: `bases/<client>.json` = {base, host,
@@ -564,6 +572,7 @@ fn set_base(c: &Conf, dir: &Path, snap: &str) -> Result<()> {
 /// needs it; a folder whose base is gone falls back to a two-way merge, where every difference is a conflict.  The
 /// registry holds no local paths.
 fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
+    f.state_version = STATE_VERSION;
     let mut st = load_state(c);
     let key = dir.to_string_lossy().to_string();
     f.client = st.get(&key).map(|o| o.client.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| {
@@ -831,7 +840,8 @@ fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir:
                 psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))
             };
             if let Some(f) = folder_state(s.c, dir) {
-                if f.base == p && restored.is_none() && !has_fast_pull_state(s, dir) {
+                // (a stamp only from a state this CLI wrote (#804), and never for a folder with local-index state)
+                if f.base == p && restored.is_none() && f.state_version >= STATE_VERSION && !has_fast_pull_state(s, dir) {
                     // (no local index: the folder-wide stamp of a pull without --fast-pull, issue #783.
                     //  The fork trusts size+mtime, without ctime and inode, for files whose ctime is more than
                     //  RESTORED_BEFORE_MARGIN (2 s) before TIME. The pull recorded its end 50 ms after its last write
@@ -1007,7 +1017,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     }
     if rel.is_empty() {
         let restored_before = stamp.map(|t| t.to_string());
-        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, client: String::new() })?;
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, client: String::new(), state_version: STATE_VERSION })?;
     }
     out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
     out.put("head", &h);
@@ -2173,7 +2183,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     ropts.delete = true;
     let (counts, _, stamp) = restore_folder(s, repo, Some(dir), &snap, ls, &dest, &mut ropts, false, out)?;
     out.put("restore_files", counts);
-    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), client: String::new() })?;
+    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), client: String::new(), state_version: STATE_VERSION })?;
     out.put("pulled", id);
     Ok(())
 }

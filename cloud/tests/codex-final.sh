@@ -703,12 +703,35 @@ for f in glob.glob(os.path.expanduser("~/.sb-cloud/**/%s.json" % sys.argv[1]), r
     st = json.load(open(f))
     if sys.argv[2] in st:
         st[sys.argv[2]]["restored_before"] = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        st[sys.argv[2]].pop("state_version", None)  # (an older CLI wrote no version)
         json.dump(st, open(f, "w")); n += 1
 sys.exit(0 if n else 1)
 PY
   sleep 3
   local f; f=$(ixfile); [ -n "$f" ] || { fail "no local index"; return 1; }
   rm -f "$f-wal" "$f-shm"; python3 -c 'import os,sys;os.truncate(sys.argv[1], os.path.getsize(sys.argv[1])//2)' "$f"
+  edit_kept
+}
+itemi19b() { # (#804) as i19, but the whole local index removed (the .db, -wal and -shm all gone): the old stamp
+  # must not stand in, so an edit keeping size and mtime is read and kept
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  expect 0 $B $FAST pull --to C --delete || return 1
+  local m; m=$(mt C/x); printf 'XXXX\n' > C/x; python3 -c 'import os,sys;os.utime(sys.argv[1],ns=(int(sys.argv[2]),int(sys.argv[2])))' C/x "$m"
+  # (the stamp an older CLI's fast pull saved, after this edit)
+  python3 - "$SBCLOUD_NAME" "$(cd C && pwd -P)" <<'PY' || { fail "couldn't write the old stamp"; return 1; }
+import json,os,sys,glob,datetime
+n = 0
+for f in glob.glob(os.path.expanduser("~/.sb-cloud/**/%s.json" % sys.argv[1]), recursive=True):
+    st = json.load(open(f))
+    if sys.argv[2] in st:
+        st[sys.argv[2]]["restored_before"] = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        st[sys.argv[2]].pop("state_version", None)  # (an older CLI wrote no version)
+        json.dump(st, open(f, "w")); n += 1
+sys.exit(0 if n else 1)
+PY
+  sleep 3
+  local f; f=$(ixfile); [ -n "$f" ] || { fail "no local index"; return 1; }
+  rm -f "$f" "$f-wal" "$f-shm"
   edit_kept
 }
 itemi10() { # a file whose bytes don't match after the restore wrote it (changed before its record) gets no row
@@ -787,9 +810,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20})"

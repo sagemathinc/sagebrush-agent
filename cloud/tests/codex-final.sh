@@ -532,12 +532,13 @@ itemn13() { # a directory's mode changed: not proven, and pushed
   rm -rf D && expect 0 $B pull --to D || return 1
   [ "$(stat -c %a D/d)" = 700 ] || fail "the directory mode wasn't pushed ($(stat -c %a D/d))"
 }
-itemn14() { # a truncated index: nothing proven by it, so the backup runs (and finds nothing to push)
+itemn14() { # a truncated index: nothing proven by it, so the backup runs and reads every file (#786: no folder-wide
+  # stamp stands in; their new inodes and ctimes may make it push the same bytes again), and HEAD holds C's bytes
   expect 0 $B $FAST pull --to C --delete || return 1
-  local f g; f=$(ixfile); rm -f "$f-wal" "$f-shm"; python3 -c 'import os,sys;os.truncate(sys.argv[1], os.path.getsize(sys.argv[1])//2)' "$f"
-  g=$(gen0)
+  local f; f=$(ixfile); rm -f "$f-wal" "$f-shm"; python3 -c 'import os,sys;os.truncate(sys.argv[1], os.path.getsize(sys.argv[1])//2)' "$f"
   [ "$(syncj)" = False ] || { fail "a folder was proven unchanged by a truncated index"; return 1; }
-  [ "$(gen0)" = "$g" ] || fail "an unchanged folder was pushed"
+  rm -rf D && expect 0 $B pull --to D || return 1
+  diff -r --no-dereference C D >/dev/null || fail "after the sync, HEAD differs from the folder"
 }
 itemn15() { # a file replaced by a directory: not proven, and pushed
   expect 0 $B $FAST pull --to C --delete || return 1

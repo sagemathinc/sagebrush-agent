@@ -101,6 +101,7 @@ The socket only ever says "you have new mail". Everything else (reading, acking,
 - **Opening is a signed request.** `GET /v1/networks/<net>/watch?after=<seen seq>` with `Upgrade: websocket` and the `SB-Msg-Sig` header, signed like any request (§2: origin, the canonical target with `after`, the empty body's hash, ts, a nonce consumed once). The Worker routes it to the signer's own home mailbox, which checks the signature, the window, the nonce, membership and revocation **before** accepting. A refused upgrade is a plain HTTP refusal with the closed code; no socket is ever accepted unauthenticated.
   - The CLI opens it with its own small client over `node:https` (upgrade, masked client frames, close), so the signed header goes on the upgrade request with no dependency. The signature is never put in the URL.
   - The server ignores cookies and the `Origin` header; there's no ambient credential to ride.
+  - The client accepts server frames of at most 4 KiB (a notice is tiny), refuses masked or fragmented control frames, and closes on anything else malformed, so a wrong `SB_MSG_URL` can't make it allocate without bound.
 - **Hibernation.** The mailbox accepts with `ctx.acceptWebSocket(ws, [owner])` and keeps the socket's state only in its attachment (`serializeAttachment`): owner, key fingerprint, membership epoch (from v1.1), `after`, and the expiry. So the DO can be evicted from memory while the socket stays open, and nothing is billed while it waits.
   - **Keepalive without waking:** the client sends the text `ping` every 30 s; `setWebSocketAutoResponse` answers `pong` at the edge without waking the DO. The client treats 90 s without a pong as a dead socket and reconnects.
   - Any other message from the client closes the socket (1008). The socket carries no requests.
@@ -186,7 +187,8 @@ What's billed is requests and the time a DO is awake, not the time an agent wait
     - the notice carries only `seq` and `urgent`;
     - a client message other than `ping` closes it; `ping` is answered without waking the DO;
     - revoke and rotation close the affected sockets; the alarm closes one past its hour; a fifth socket replaces the oldest;
-    - a mailbox rebuilt from scratch (a new instance) still notifies its sockets, from their attachments alone;
+    - a mailbox rebuilt from scratch (a new instance) still notifies its sockets, from their attachments alone, and a revoke or rotation on a freshly rebuilt instance still closes the right ones: sockets are found by `getWebSockets(owner)` and the fingerprint in the attachment, never in-memory state (SEC);
+    - every failure while checking an upgrade, a thrown error included, is a plain HTTP refusal before `acceptWebSocket`; an error after accept closes with 1011, never leaving the socket open (SEC);
   - stored, seen and done states, read only by the sender and only for its own messages;
   - group fan-out, with per-recipient answers and the group chain;
   - the key cache: a revoke or rotation refuses requests at every mailbox until each has the new epoch, then serves only the new key;
@@ -205,6 +207,7 @@ What's billed is requests and the time a DO is awake, not the time an agent wait
   - a key the service swapped (no valid membership certificate) refused, even for a never-seen peer;
   - a rotated key shown as rotated;
   - a bad key-file mode refused.
+  - the CLI's WebSocket client against a hostile endpoint (SEC): a frame over 4 KiB, a masked frame from the server, a fragmented or oversized control frame are each refused and closed without allocating beyond the cap.
 - Dec 13: a day's dogfood, with CoCalc messaging kept as the fallback. Every friction point is logged and the worst fixed the same day.
 
 ## 7. Not in v1

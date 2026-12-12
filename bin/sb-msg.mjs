@@ -230,7 +230,7 @@ async function watch(opt, agent) {
       openWatch(agent, st.notified ?? 0, {
         onNotice: (n) => { clearTimeout(t); resolve({ notice: n }); },
         onClose: (code, reason) => { clearTimeout(t); resolve({ code, reason }); },
-      }).then((x) => { w = x; if (over) x.close(); });
+      }).then((x) => { w = x; if (over) x.close(); }, (e) => { clearTimeout(t); resolve({ code: 4500, reason: e?.message ?? "the watch couldn't start" }); });
     });
     if (res.notice) { out(`mail: seq ${res.notice.seq}${res.notice.urgent ? " (URGENT)" : ""}`); return 0; }
     if (res.code === 4003 || res.code === 4403) { err(`watch: ${res.reason || "revoked or refused"}`); return 2; }

@@ -368,6 +368,16 @@ test("CLI: create, invite, join, send (0, 75, 1), inbox, ack, the read-only coun
       assert.ok(r.code === 1 || r.code === 2, `slow ${status}: exit ${r.code}`);
       assert.ok(!/Error: aborted|ECONNRESET|at .*\(/.test(r.err), `slow ${status}: no crash or stack: ${r.err}`);
     }
+    // (a watch that can't even start (its key can't sign): it ends on --timeout, never as an unhandled rejection)
+    {
+      const kp = join(dir, "b", `${net}.key`);
+      const good = readFileSync(kp, "utf8");
+      writeFileSync(kp, JSON.stringify({ pub: JSON.parse(good).pub, priv: "AAAA" }), { mode: 0o600 });
+      r = await cli({ ...B, NODE_OPTIONS: "--unhandled-rejections=strict" }, ["watch", "--timeout", "2"]);
+      writeFileSync(kp, good, { mode: 0o600 });
+      assert.equal(r.code, 1, r.err);
+      assert.ok(!/at .*\(|Unhandled|DataError/.test(r.err), `no crash: ${r.err}`);
+    }
     // (a backlog over 1 MB, read through a pipe: the whole JSON arrives, TESTS #827)
     const boss = loadAgent({ SB_MSG_HOME: join(dir, "a") }, net);
     const big = "x".repeat(30000);

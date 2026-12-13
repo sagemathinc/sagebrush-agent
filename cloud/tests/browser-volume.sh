@@ -3,12 +3,15 @@
 # v/<vid>/ prefix (config, keys/, data/, index/, snapshots/, HEAD) written through the browser path; it is uploaded
 # under a fresh volume id, read, and removed at the end. Needs SBCLOUD_CREDS and SBCLOUD_BUCKET (DEV) like e2e.sh.
 #   FIXTURE=<dir holding v/<vid>/> PASSFILE=<its passphrase file> MANIFEST=<sha256sum lines of HEAD's files> \
-#     SB=<binary> tests/browser-volume.sh
+#     [PARENT_MANIFEST=<the same for HEAD~1>] SB=<binary> tests/browser-volume.sh
+# (PARENT_MANIFEST defaults to MANIFEST.parent.sha256 beside the fixture when it is there; with it, the HEAD~1 pull and
+#  the diff from HEAD~1 to HEAD are checked exactly)
 # Checks: pull restores every file of HEAD byte for byte (and only those); ls, cat, log and diff read it; init,
 # push (plain, --force, --keep-both), sync, rm and restore each refuse, and nothing under v/<vid>/ changes.
 set -u
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 : "${FIXTURE:?set FIXTURE}" "${PASSFILE:?set PASSFILE}" "${MANIFEST:?set MANIFEST}"
+PARENT_MANIFEST=${PARENT_MANIFEST:-$( [ -f "$FIXTURE/MANIFEST.parent.sha256" ] && echo "$FIXTURE/MANIFEST.parent.sha256")}
 SRC=$(ls -d "$FIXTURE"/v/*/ | head -1); [ -d "$SRC" ] || { echo "FIXTURE has no v/<vid>/"; exit 2; }
 W=$(mktemp -d); PY=$(mktemp -d)
 VID=$(python3 -c 'import secrets; print("".join(secrets.choice("abcdefghijklmnopqrstuvwxyz234567") for _ in range(26)))')
@@ -86,7 +89,7 @@ got = {}
 for r, _, fs in os.walk(sys.argv[1]):
     for f in fs:
         p = os.path.join(r, f); got[os.path.relpath(p, sys.argv[1])] = hashlib.sha256(open(p, "rb").read()).hexdigest()
-sys.exit(0 if got == want else "got %s, wanted %s" % (sorted(got), sorted(want)))' "$1" "$MANIFEST"; }
+sys.exit(0 if got == want else "got %s, wanted %s" % (sorted(got), sorted(want)))' "$1" "${2:-$MANIFEST}"; }
 
 # configuration: an empty or malformed SBCLOUD_VID, or both variables set, is refused before anything is opened
 for v in "" "BAD" "abcdefghijklmnopqrstuvwxy1"; do
@@ -110,6 +113,21 @@ f=$(paths | head -1)
 $B cat "$f" > cat.out 2>err.txt || fail "cat $f failed"; cmp -s cat.out "P/$f" || fail "cat $f differs from the pull"
 expect 0 $B log; [ "$(grep -c . out.txt)" -ge 2 ] || fail "log shows fewer than 2 versions"
 expect 0 $B diff HEAD~1 HEAD
+if [ -n "$PARENT_MANIFEST" ]; then
+  # (the diff names exactly what the two manifests differ in: - gone, + new, M changed)
+  expect 0 $B --json diff HEAD~1 HEAD
+  python3 -I -c 'import json, sys
+def m(f):
+    out = {}
+    for l in open(f, encoding="utf-8"):
+        l = l.rstrip("\n")
+        if l: out[l[66:]] = l[:64]
+    return out
+a, b = m(sys.argv[1]), m(sys.argv[2])
+want = {"- " + p for p in a if p not in b} | {"+ " + p for p in b if p not in a} | {"M " + p for p in a if p in b and a[p] != b[p]}
+got = {c["change"].replace(" /", " ", 1) for c in json.load(open("out.txt"))["changes"]}
+sys.exit(0 if got == want else "diff gave %s, wanted %s" % (sorted(got), sorted(want)))' "$PARENT_MANIFEST" "$MANIFEST" || fail "diff HEAD~1 HEAD isn't the manifests' difference"
+fi
 expect 0 $B --json status
 python3 -I -c 'import json,sys; h=json.load(open("out.txt"))["head"]; sys.exit(0 if h["generation"] == int(sys.argv[1]) else "status read generation %s" % h["generation"])' "$GEN" \
   || fail "status didn't read HEAD's generation ($GEN)"
@@ -119,6 +137,7 @@ expect 0 $B restore   # (listing the Trash reads only)
 # (P matches HEAD, edited; R matches the version before it, so a keep-both there is a real three-way merge; Q never
 #  synced; E empty and never synced; C clean at HEAD)
 expect 0 $B pull --rev HEAD~1 --to R
+[ -z "$PARENT_MANIFEST" ] || matches R "$PARENT_MANIFEST" || fail "pull --rev HEAD~1 didn't restore exactly that version's files"
 expect 0 $B pull --to C
 mkdir -p Q E && echo mine > Q/new && echo more >> "P/$f" && echo mine > R/new
 for c in "init" "push Q" "push P --force" "push P --keep-both" "push R --keep-both" "sync P" "sync Q" "sync R" "sync E" "sync C" "rm $f" "restore $f"; do

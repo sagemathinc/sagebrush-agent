@@ -935,16 +935,17 @@ leftover_probe() { python3 -c 'import os
 d = os.path.expanduser("~/.sb-cloud/probes")
 rs = sorted((os.path.join(d, n) for n in os.listdir(d)), key=os.path.getmtime) if os.path.isdir(d) else []
 print(open(rs[-1], "rb").read().split(b"\0")[0].decode() if rs else "")'; }
-itemp6() { # (#877 TESTS HOLD) cleanup removes only the very file it recorded: a recorded probe replaced by the person's
-  # own empty file (another inode), a probe that became non-empty, and a record naming another path all leave the
-  # file in place
+itemp6() { # (#877 TESTS HOLD, #896) cleanup removes only the very file it recorded: a recorded probe replaced by the
+  # person's own empty file (another inode), a probe that became non-empty, a record naming another path, a file made
+  # under the probe's name that got its inode back, a copy of the probe in its place, the very file holding anything
+  # but exactly its record's well-formed secret, and a record naming another device all leave the file in place
   needhooks || return 1
   expect 0 $B pull --to C --delete || return 1
   local p
-  # (a) replaced: same name, another inode
+  # (a) replaced: same name, another inode (made before the probe is gone, so it can't get the probe's inode back)
   SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
   p=$(leftover_probe); [ -n "$p" ] || { fail "no leftover probe (a)"; return 1; }
-  rm -f "$p" && : > "$p"
+  : > "$p.new" && mv -f "$p.new" "$p"
   SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
   [ -e "$p" ] || { fail "a probe replaced by the person's own empty file was deleted"; return 1; }
   rm -f "$p"
@@ -955,17 +956,88 @@ itemp6() { # (#877 TESTS HOLD) cleanup removes only the very file it recorded: a
   SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
   [ "$(cat "$p" 2>/dev/null)" = mine ] || { fail "a probe that became non-empty was deleted"; return 1; }
   rm -f "$p"
-  # (c) a record naming another path (the person's empty C/keep, with its real device and inode)
-  : > C/keep
+  # (c) a record naming another path (the person's C/keep, with its real device and inode, holding the record's secret)
+  printf %s 0123456789abcdef0123456789abcdef > C/keep
   python3 - "$(cd C && pwd -P)/keep" <<'PY2' || { fail "couldn't write the forged record"; return 1; }
 import os, sys
 p = sys.argv[1]; st = os.stat(p)
 d = os.path.expanduser("~/.sb-cloud/probes"); os.makedirs(d, exist_ok=True)
-open(os.path.join(d, ".sb-cloud-clock-1-00000000deadbeef"), "wb").write(p.encode() + b"\0%d\0%d" % (st.st_dev, st.st_ino))
+open(os.path.join(d, ".sb-cloud-clock-1-00000000deadbeef"), "wb").write(p.encode() + b"\0%d\0%d\0%s" % (st.st_dev, st.st_ino, open(p, "rb").read()))
 PY2
   SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
   [ -e C/keep ] || { fail "a record naming another path deleted the person's file"; return 1; }
-  [ ! -e ~/.sb-cloud/probes/.sb-cloud-clock-1-00000000deadbeef ] || fail "the forged record wasn't cleared"
+  [ ! -e ~/.sb-cloud/probes/.sb-cloud-clock-1-00000000deadbeef ] || { fail "the forged record wasn't cleared"; return 1; }
+  rm -f C/keep
+  # (d) #896: the probe is gone and the person makes an empty, tagged file under its name, which gets the probe's inode
+  #  back (ext4 often reuses a freed inode at once; the record is set to the new file's device and inode, so the row
+  #  is the reuse case whatever the filesystem does)
+  SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  p=$(leftover_probe); [ -n "$p" ] || { fail "no leftover probe (d)"; return 1; }
+  rm -f "$p" && : > "$p"
+  python3 -c 'import os,sys; os.setxattr(sys.argv[1], "user.xdg.tags", b"final")' "$p" 2>/dev/null || true
+  python3 - "$p" <<'PY3' || { fail "couldn't point the record at the new file (d)"; return 1; }
+import os, sys
+p = sys.argv[1]; st = os.stat(p)
+e = os.path.join(os.path.expanduser("~/.sb-cloud/probes"), os.path.basename(p))
+f = open(e, "rb").read().split(b"\0")
+assert len(f) >= 3, "the record is incomplete"
+open(e, "wb").write(b"\0".join([f[0], b"%d" % st.st_dev, b"%d" % st.st_ino] + f[3:]))
+PY3
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  [ -e "$p" ] || { fail "a file made under a gone probe's name, with its inode back, was deleted"; return 1; }
+  rm -f "$p"
+  # (e) a copy of the probe (the same secret) put in its place: another inode, so not the very file
+  SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  p=$(leftover_probe); [ -n "$p" ] || { fail "no leftover probe (e)"; return 1; }
+  cp "$p" "$p.new" && mv -f "$p.new" "$p"
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  [ -e "$p" ] || { fail "a copy of the probe in its place (another inode) was deleted"; return 1; }
+  rm -f "$p"
+  # (f)-(j) the very file (same device and inode) or its record changed so that it no longer holds the record's secret
+  #  exactly, or the record is an older CLI's or malformed: each file is kept and its record cleared (#901 Codex, #912)
+  local c
+  for c in f g h i j; do
+    SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+    p=$(leftover_probe); [ -n "$p" ] || { fail "no leftover probe ($c)"; return 1; }
+    case $c in
+      f) printf %s ffffffffffffffffffffffffffffffff > "$p";;   # another 32-hex value, written in place
+      g) printf x >> "$p";;                                   # the secret with a byte appended
+      h) : > "$p";;                                           # empty, under an older CLI's record (no secret)
+      i) printf %s 0123456789abcdef0123456789abcdeg > "$p";;   # a malformed secret, held by both file and record
+      j) ;;                                                   # untouched, its record naming another device
+    esac
+    python3 - "$p" $c <<'PY6' || { fail "couldn't edit the record ($c)"; return 1; }
+import os, sys
+p, c = sys.argv[1], sys.argv[2]
+e = os.path.join(os.path.expanduser("~/.sb-cloud/probes"), os.path.basename(p))
+f = open(e, "rb").read().split(b"\0")
+assert len(f) == 4, "the record has no secret"
+if c == "h": f = f[:3]
+if c == "i": f[3] = open(p, "rb").read()
+if c == "j": f[1] = b"%d" % (int(f[1]) + 1)
+open(e, "wb").write(b"\0".join(f))
+PY6
+    SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+    [ -e "$p" ] || { fail "case ($c): a file not holding exactly a well-formed recorded secret, on the recorded device, was deleted"; return 1; }
+    [ ! -e ~/.sb-cloud/probes/"$(basename "$p")" ] || { fail "case ($c): the record wasn't cleared"; return 1; }
+    rm -f "$p"
+  done
+  # (k) two probes get two secrets, each held by its own probe, and both are cleaned up
+  SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt && SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt \
+    || { tail -n 3 err.txt; fail "the pulls failed"; return 1; }
+  python3 - <<'PY7' >probes.txt || { fail "two probes don't each hold their own, distinct secret"; return 1; }
+import os, sys
+d = os.path.expanduser("~/.sb-cloud/probes")
+recs = [open(os.path.join(d, n), "rb").read().split(b"\0") for n in os.listdir(d)]
+recs = [r for r in recs if len(r) == 4]
+assert len(recs) >= 2, recs
+assert len({r[3] for r in recs}) == len(recs), "secrets repeat"
+for r in recs:
+    assert open(r[0], "rb").read() == r[3], "a probe doesn't hold its record's secret"
+    print(r[0].decode())
+PY7
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  while read -r p; do [ ! -e "$p" ] || { fail "a recorded probe (k) survived the sync"; return 1; }; done <probes.txt
 }
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven

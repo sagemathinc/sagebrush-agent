@@ -655,6 +655,64 @@ fn state_lock(_: &Path) -> Result<()> {
     Ok(())
 }
 
+/// One command's exclusive hold on a folder (pull, push, sync, merge), for as long as it works on it: a second
+/// command on the same folder refuses at once instead of racing the first. A whole pull and a sub-path pull into one
+/// folder at once let the one that finished last save its state over the other's, so a sub-path folder could come
+/// out recorded as whole (#913 Codex round 2). The lock is `~/.sb-cloud/locks/<hash of the folder's path>.lock`
+/// (flock, released when the process ends, even killed). Re-entrant within the process (sync pulls and pushes).
+struct FolderLock {
+    #[allow(dead_code)]
+    file: Option<std::fs::File>,
+    dir: PathBuf,
+}
+
+static HELD_FOLDERS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            if let Ok(mut h) = HELD_FOLDERS.lock() {
+                h.remove(&self.dir);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
+    use sha2::Digest;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut held = HELD_FOLDERS.lock().map_err(|_| anyhow!("folder lock table poisoned"))?;
+    if held.contains(dir) {
+        return Ok(FolderLock { file: None, dir: dir.to_path_buf() });
+    }
+    let d = state_path(c).parent().map(|p| p.join("locks")).unwrap_or_else(|| PathBuf::from("locks"));
+    private_dir(&d)?;
+    let h = sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes());
+    let l = d.join(format!("{}.lock", h.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()));
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+        .open(&l).with_context(|| format!("can't open the folder lock {}", l.display()))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            let who = std::fs::read_to_string(&l).ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+            bail!("another sb-cloud command{} is working on {}; wait for it to finish, then run this again",
+                who.map(|p| format!(" (process {p})")).unwrap_or_default(), dir.display());
+        }
+        bail!("can't lock {}: {e}", l.display());
+    }
+    let _ = f.set_len(0);
+    let _ = write!(f, "{}", std::process::id());
+    held.insert(dir.to_path_buf());
+    Ok(FolderLock { file: Some(f), dir: dir.to_path_buf() })
+}
+#[cfg(not(unix))]
+fn lock_folder(_: &Conf, dir: &Path) -> Result<FolderLock> {
+    Ok(FolderLock { file: None, dir: dir.to_path_buf() })
+}
+
 /// Records the folder's new base locally, and in the volume's base registry: `bases/<client>.json` = {base, host,
 /// time}.  Retention (slice 3) must keep every registered base (of folders seen recently), since a three-way merge
 /// needs it; a folder whose base is gone falls back to a two-way merge, where every difference is a conflict.  The
@@ -1029,6 +1087,7 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
 
 fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     whole_folder(s.c, &dir)?;
     let h = s.head()?;
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
@@ -1108,6 +1167,11 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
     //  It records no base, so push, sync and status refuse it instead of taking it for the whole volume. A single file
     //  or symlink pulled alone marks nothing: its target isn't a folder (#913 Codex item 4))
+    // (the folder is this command's until it returns: see FolderLock)
+    let _held = match (plan, node.is_dir()) {
+        (false, true) => Some(lock_folder(s.c, &std::fs::canonicalize(&target)?)?),
+        _ => None,
+    };
     if !plan && !rel.is_empty() && node.is_dir() {
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
     }
@@ -1173,6 +1237,7 @@ fn deleted_since_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &st
 fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
+    let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     whole_folder(s.c, &dir)?;
     let h = s.head()?;
     let Some(head) = h.head.clone() else {
@@ -1759,6 +1824,7 @@ enum MergeStop {
 
 fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     whole_folder(s.c, &dir)?;
     let head = s.head()?.head.clone();
     let base = base_of(s.c, &dir);

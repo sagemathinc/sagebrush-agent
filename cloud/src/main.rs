@@ -563,7 +563,7 @@ struct FolderState {
     state_version: u32,
     /// The volume path this folder was pulled from, when it was a sub-path (`pull foo/blah --to X`): X holds only that
     /// subtree, so a push, sync or status treating X as the whole volume would drop everything outside it from HEAD
-    /// (#899). Such a folder is refused by those commands (`whole_folder`) and records no base.
+    /// (#899). Such a folder is refused by those commands (`whole_folder`) and records no base ([`NO_BASE`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix: Option<String>,
 }
@@ -600,8 +600,12 @@ fn whole_folder(c: &Conf, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The base a folder pulled from a sub-path records (#899): not an id, nor a prefix of one (never hex), since a
+/// snapshot id is matched by prefix and an empty one would match a volume's only snapshot.
+const NO_BASE: &str = "none: pulled from a sub-path";
+
 fn base_of(c: &Conf, dir: &Path) -> Option<String> {
-    folder_state(c, dir).map(|f| f.base)
+    folder_state(c, dir).filter(|f| f.prefix.is_none()).map(|f| f.base)
 }
 
 fn set_base(c: &Conf, dir: &Path, snap: &str) -> Result<()> {
@@ -1073,8 +1077,9 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, client: String::new(), state_version: STATE_VERSION, prefix: None })?;
     } else {
         // (#899: the target now holds a subtree. It is marked as one, with no base, so push, sync and status refuse it
-        //  instead of taking it for the whole volume; an older CLI, finding no base, refuses a push as stale)
-        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { prefix: Some(rel.to_string()), ..Default::default() })?;
+        //  instead of taking it for the whole volume; an older CLI, finding a base other than HEAD, refuses a plain
+        //  push as stale, and fails to find a snapshot for it anywhere else)
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
     }
     out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
     out.put("head", &h);

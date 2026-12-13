@@ -470,7 +470,7 @@ impl<'a> Session<'a> {
         let op2 = op.clone();
         let job = std::thread::spawn(move || read_head(&op2));
         let repo_job = level.map(|level| {
-            let c2 = Conf { name: c.name.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
+            let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
             std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),

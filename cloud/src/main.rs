@@ -572,12 +572,26 @@ struct FolderState {
 const STATE_VERSION: u32 = 2;
 
 fn load_state(c: &Conf) -> BTreeMap<String, FolderState> {
+    load_state_checked(c).unwrap_or_default()
+}
+
+/// The volume's folder states. A missing file is no state; a file that can't be read or parsed, or holds an entry
+/// that doesn't parse, is an error: a reader that took it for empty would miss a sub-path folder's mark (#913 Codex
+/// item 5), and a writer would drop every other folder's state.
+fn load_state_checked(c: &Conf) -> Result<BTreeMap<String, FolderState>> {
+    let p = state_path(c);
+    let b = match std::fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => bail!("can't read the folder state {}: {e}", p.display()),
+    };
     let v: BTreeMap<String, serde_json::Value> =
-        std::fs::read(state_path(c)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        serde_json::from_slice(&b).with_context(|| format!("the folder state {} is damaged; fix or remove it", p.display()))?;
     v.into_iter()
-        .filter_map(|(k, v)| match v {
-            serde_json::Value::String(base) => Some((k, FolderState { base, restored_before: None, client: String::new(), state_version: 0, prefix: None })),
-            other => serde_json::from_value(other).ok().map(|f| (k, f)),
+        .map(|(k, v)| match v {
+            serde_json::Value::String(base) => Ok((k, FolderState { base, restored_before: None, client: String::new(), state_version: 0, prefix: None })),
+            other => serde_json::from_value(other).map(|f| (k.clone(), f))
+                .with_context(|| format!("the folder state {} has a damaged entry for {k}; fix or remove it", p.display())),
         })
         .collect()
 }
@@ -586,14 +600,22 @@ fn folder_state(c: &Conf, dir: &Path) -> Option<FolderState> {
     load_state(c).get(&dir.to_string_lossy().to_string()).cloned()
 }
 
+/// Whether a folder state is a sub-path folder's: its prefix, or its sentinel base alone, as an older CLI leaves it
+/// when it rewrites the state without the field it doesn't know (#913 Codex item 2).
+fn is_partial(f: &FolderState) -> bool {
+    f.prefix.is_some() || f.base == NO_BASE
+}
+
 /// Refuse a folder pulled from a sub-path (#899): push, sync and status take a folder for the whole volume, so a push
-/// of one (even `--force` or `--keep-both`) would make HEAD just that subtree, at the root.
+/// of one (even `--force` or `--keep-both`) would make HEAD just that subtree, at the root. A state that can't be
+/// read refuses too: it can't show the folder isn't one.
 fn whole_folder(c: &Conf, dir: &Path) -> Result<()> {
-    if let Some(p) = folder_state(c, dir).and_then(|f| f.prefix) {
+    if let Some(f) = load_state_checked(c)?.get(&dir.to_string_lossy().to_string()).filter(|f| is_partial(f)) {
+        let p = f.prefix.as_deref().map(|p| format!("/{p}")).unwrap_or_else(|| "a sub-path".into());
         bail!(
-            "{} holds only /{p} of the volume (it was pulled from that sub-path), so it can't be pushed, synced or \
-             compared as the whole volume: that would drop everything outside /{p} from HEAD. Pull the whole volume \
-             into a folder (`sb-cloud pull --to DIR`) and work in DIR/{p} instead.",
+            "{} holds only {p} of the volume (it was pulled from that sub-path), so it can't be pushed, synced or \
+             compared as the whole volume: that would drop everything outside {p} from HEAD. Pull the whole volume \
+             into a folder (`sb-cloud pull --to DIR`) and work in that part of DIR instead.",
             dir.display()
         );
     }
@@ -605,11 +627,32 @@ fn whole_folder(c: &Conf, dir: &Path) -> Result<()> {
 const NO_BASE: &str = "none: pulled from a sub-path";
 
 fn base_of(c: &Conf, dir: &Path) -> Option<String> {
-    folder_state(c, dir).filter(|f| f.prefix.is_none()).map(|f| f.base)
+    folder_state(c, dir).filter(|f| !is_partial(f)).map(|f| f.base)
 }
 
 fn set_base(c: &Conf, dir: &Path, snap: &str) -> Result<()> {
     set_state(c, dir, FolderState { base: snap.to_string(), restored_before: None, client: String::new(), state_version: STATE_VERSION, prefix: None })
+}
+
+/// An exclusive lock on the volume's folder state (`<volume>.lock` beside it), held while it is read, changed and
+/// written back, so two commands updating different folders at once can't drop each other's change (#913 Codex
+/// item 1: a whole pull elsewhere erased a sub-path folder's new mark). Released when the file is dropped.
+#[cfg(unix)]
+fn state_lock(p: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let l = p.with_extension("lock");
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+        .open(&l).with_context(|| format!("can't open the folder state lock {}", l.display()))?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        bail!("can't lock the folder state {}: {}", l.display(), std::io::Error::last_os_error());
+    }
+    Ok(f)
+}
+#[cfg(not(unix))]
+fn state_lock(_: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Records the folder's new base locally, and in the volume's base registry: `bases/<client>.json` = {base, host,
@@ -618,22 +661,27 @@ fn set_base(c: &Conf, dir: &Path, snap: &str) -> Result<()> {
 /// registry holds no local paths.
 fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
     f.state_version = STATE_VERSION;
-    let mut st = load_state(c);
     let key = dir.to_string_lossy().to_string();
-    f.client = st.get(&key).map(|o| o.client.clone()).filter(|x| !x.is_empty()).unwrap_or_else(|| {
+    let p = state_path(c);
+    private_dir(p.parent().unwrap())?;
+    let client = load_state_checked(c)?.get(&key).map(|o| o.client.clone()).filter(|x| !x.is_empty());
+    f.client = client.unwrap_or_else(|| {
         let mut b = [0u8; 16];
         let _ = std::fs::File::open("/dev/urandom").and_then(|mut r| { use std::io::Read; r.read_exact(&mut b) });
         b.iter().map(|x| format!("{x:02x}")).collect()
     });
-    // (a sub-path folder has no base to keep: nothing is registered for it)
-    if let (Ok(op), None) = (c.op(), &f.prefix) {
+    // (a sub-path folder has no base to keep: nothing is registered for it; the registry is written before the lock is
+    //  taken, so no network call holds it)
+    if let (Ok(op), false) = (c.op(), is_partial(&f)) {
         let rec = serde_json::json!({"base": f.base, "host": host(), "time": now()});
         let name = format!("bases/{}.json", f.client);
         let _ = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await });
     }
+    // (read, change and write back under the lock: the state as it is now, not as it was before the registry write)
+    let _lock = state_lock(&p)?;
+    let mut st = load_state_checked(c)?;
+    test_hook("state-loaded", dir, None);
     st.insert(key, f);
-    let p = state_path(c);
-    private_dir(p.parent().unwrap())?;
     let tmp = p.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&st)?)?;
     std::fs::rename(tmp, p)?;
@@ -1056,6 +1104,13 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         std::fs::create_dir_all(&target)?;
         check_case_collisions(repo, &node, &target, !plan)?;
     }
+    // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
+    //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
+    //  It records no base, so push, sync and status refuse it instead of taking it for the whole volume. A single file
+    //  or symlink pulled alone marks nothing: its target isn't a folder (#913 Codex item 4))
+    if !plan && !rel.is_empty() && node.is_dir() {
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
+    }
     let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = delete;
@@ -1075,11 +1130,6 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     if rel.is_empty() {
         let restored_before = stamp.map(|t| t.to_string());
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, client: String::new(), state_version: STATE_VERSION, prefix: None })?;
-    } else {
-        // (#899: the target now holds a subtree. It is marked as one, with no base, so push, sync and status refuse it
-        //  instead of taking it for the whole volume; an older CLI, finding a base other than HEAD, refuses a plain
-        //  push as stale, and fails to find a snapshot for it anywhere else)
-        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
     }
     out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
     out.put("head", &h);
@@ -2001,7 +2051,7 @@ fn racy_before(snap: &SnapshotFile) -> Option<i64> {
 /// The paths HEAD changed between the folder's base and `target`, relative to the volume's folder: None without a
 /// usable base.
 fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFile) -> Result<Option<(std::collections::BTreeSet<PathBuf>, Vec<PathBuf>)>> {
-    let Some(f) = folder_state(s.c, dir) else { return Ok(None) };
+    let Some(f) = folder_state(s.c, dir).filter(|f| !is_partial(f)) else { return Ok(None) };
     let Ok(bsnap) = snapshot(repo, &f.base) else { return Ok(None) };
     // (the diff's paths start with the volume's folder; the restore's are relative to it)
     let rel = |p: PathBuf| p.strip_prefix(VOL.trim_start_matches('/')).or_else(|_| p.strip_prefix(VOL)).map(Path::to_path_buf).unwrap_or(p);

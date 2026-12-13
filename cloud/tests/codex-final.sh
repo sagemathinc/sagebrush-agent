@@ -9,7 +9,7 @@ set -u
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 export SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
 ROOT=$(mktemp -d); STAMP=$(date +%s)
-trap 'chmod -R u+rwX "$ROOT" 2>/dev/null; rm -rf "$ROOT"; rm -f ~/.sb-cloud/cf-$STAMP-*.json' EXIT
+trap 'chmod -R u+rwX "$ROOT" 2>/dev/null; rm -rf "$ROOT"; rm -f ~/.sb-cloud/cf-$STAMP-*.json ~/.sb-cloud/cf-$STAMP-*.lock' EXIT
 # (the state directory must be private: with group or other write access, the local index is refused and rows about
 #  trust prove nothing (#821))
 mkdir -p ~/.sb-cloud
@@ -978,6 +978,9 @@ itemsp1() { # (#899) a folder pulled from a sub-path holds only that subtree: pu
     $B $cmd >out.txt 2>err.txt && { fail "$cmd on a sub-path folder succeeded"; return 1; }
     grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "$cmd didn't say S holds only /d"; return 1; }
   done
+  # (emptied, it is still a sub-path folder: a sync refuses it rather than filling it with the whole volume)
+  find S -mindepth 1 -delete && $B sync S >out.txt 2>err.txt && { fail "sync of an emptied sub-path folder succeeded"; return 1; }
+  grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "sync of the emptied S didn't say S holds only /d"; return 1; }
   [ "$(gen)" = "$g" ] || { fail "a refused command moved HEAD"; return 1; }
   rm -rf V && expect 0 $B pull --to V || return 1
   [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] && [ "$(cat V/d/k)" = keep ] || { fail "HEAD lost files outside /d"; return 1; }
@@ -986,6 +989,68 @@ itemsp1() { # (#899) a folder pulled from a sub-path holds only that subtree: pu
   echo more > S/new && expect 0 $B push S || return 1
   rm -rf V && expect 0 $B pull --to V || return 1
   [ "$(cat V/x)" = AAAA ] && [ "$(cat V/new)" = more ] || fail "the push after a whole pull lost files"
+}
+itemsp2() { # (#913 Codex 2) an older CLI rewrites the folder state without the prefix it doesn't know: the sentinel base
+  # alone still marks S, and push --force refuses it
+  local g; g=$(gen)
+  expect 0 $B pull d --to S || return 1
+  python3 - "$(cd S && pwd -P)" "$SBCLOUD_NAME" <<'PY8' || { fail "couldn't drop the prefix"; return 1; }
+import json, os, sys
+p = os.path.expanduser("~/.sb-cloud/%s.json" % sys.argv[2]); st = json.load(open(p))
+assert "prefix" in st[sys.argv[1]]; del st[sys.argv[1]]["prefix"]; json.dump(st, open(p, "w"))
+PY8
+  $B push S --force >out.txt 2>err.txt && { fail "push --force of a sub-path folder whose prefix an older CLI dropped succeeded"; return 1; }
+  grep -q "holds only a sub-path of the volume" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  [ "$(gen)" = "$g" ] || fail "HEAD moved"
+}
+itemsp3() { # (#913 Codex 3) the mark is saved before the subtree is written: when it can't be saved, the sub-path pull
+  # fails and leaves a whole folder as it was, and a push of that folder afterwards keeps everything in HEAD
+  expect 0 $B pull --to S || return 1
+  mkdir ~/.sb-cloud/$SBCLOUD_NAME.tmp || { fail "couldn't block the state's temporary file"; return 1; }
+  $B pull d --to S --delete >out.txt 2>err.txt; local rc=$?
+  rmdir ~/.sb-cloud/$SBCLOUD_NAME.tmp
+  [ $rc != 0 ] || { fail "a sub-path pull whose mark couldn't be saved succeeded"; return 1; }
+  $B push S >out.txt 2>err.txt   # (whatever it does, HEAD must keep everything)
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] && [ "$(cat V/d/k)" = keep ] || fail "HEAD lost files outside /d"
+}
+itemsp4() { # (#913 Codex 4) a file or symlink pulled alone marks no folder: a file pulled into a whole folder, a dangling
+  # symlink, and a symlink resolving to a whole folder each pull fine and leave that folder pushable
+  ln -s nowhere A/dang && ln -s "$(pwd -P)/W" A/lnkW && expect 0 $B push A || return 1
+  expect 0 $B pull --to W || return 1
+  expect 0 $B pull x --to W || return 1
+  expect 0 $B pull dang --to L1 || return 1
+  expect 0 $B pull lnkW --to L2 || return 1
+  echo more > W/new && expect 0 $B push W || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/new)" = more ] && [ "$(cat V/x)" = AAAA ] && [ "$(cat V/d/k)" = keep ] || fail "the push of W lost files"
+}
+itemsp5() { # (#913 Codex 5) a folder state that can't be read refuses push and sync: it can't show the folder isn't a
+  # sub-path one
+  [ "$(id -u)" != 0 ] || { echo "(sp5) skipped as root"; return 0; }
+  local g; g=$(gen); local st=~/.sb-cloud/$SBCLOUD_NAME.json c ok=0
+  expect 0 $B pull d --to S || return 1
+  chmod 000 "$st" || { fail "couldn't make the state unreadable"; return 1; }
+  for c in "push S --force" "push S" "sync S"; do
+    $B $c >out.txt 2>err.txt && { fail "$c succeeded with an unreadable folder state"; ok=1; break; }
+  done
+  chmod 600 "$st"
+  [ $ok = 0 ] || return 1
+  [ "$(gen)" = "$g" ] || fail "HEAD moved"
+}
+itemsp6() { # (#913 Codex 1) two commands update the folder state at once: a whole pull into W holds after reading the
+  # state, and a sub-path pull into S runs meanwhile. S's mark survives W's write, and push --force of S refuses
+  needhooks || return 1
+  local g; g=$(gen)
+  mkdir -p W && echo ready > W/sig
+  SBCLOUD_TEST_HOOK=state-loaded:sig SBCLOUD_TEST_HOOK_SLEEP_MS=4000 $SBH pull --to W >w.out 2>w.err & local wp=$!
+  local i; for i in $(seq 1 600); do [ "$(head -c 4 W/sig)" = XXXX ] && break; sleep 0.1; done
+  [ "$(head -c 4 W/sig)" = XXXX ] || { wait $wp; tail -n 3 w.err; fail "the whole pull never reached its state write"; return 1; }
+  $B pull d --to S >out.txt 2>err.txt || { wait $wp; tail -n 3 err.txt; fail "the sub-path pull failed"; return 1; }
+  wait $wp || { tail -n 3 w.err; fail "the whole pull failed"; return 1; }
+  $B push S --force >out.txt 2>err.txt && { fail "push --force of S succeeded: W's state write dropped S's mark"; return 1; }
+  grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  [ "$(gen)" = "$g" ] || fail "HEAD moved"
 }
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
@@ -1166,9 +1231,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 sp1 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 sp1 sp2 sp3 sp4 sp5 sp6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 sp1 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 sp1 sp2 sp3 sp4 sp5 sp6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

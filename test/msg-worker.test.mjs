@@ -524,3 +524,66 @@ test("CLI data loss: a 200 that doesn't confirm, a second join, a rotate before 
     assert.equal((await cli(A, ["peers"])).code, 0, "the key on disk is the member's key");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ---- #879 (the simulation's findings): refusals say what they cover and what to do; a skewed clock keeps the message
+test("CLI refusals in plain words; a skewed clock keeps the message queued and delivers once fixed; ids starting with '-'; replies stay in their thread", { skip }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sb-msg-879-"));
+  try {
+    const opFile = join(dir, "op.key");
+    writeFileSync(opFile, JSON.stringify(op), { mode: 0o600 });
+    const skewHook = join(dir, "skew.cjs");
+    writeFileSync(skewHook, "const s = Number(process.env.SKEW_S || 0) * 1000; const n = Date.now; Date.now = () => n() + s;\n");
+    const A = { SB_MSG_HOME: join(dir, "a") }, B = { SB_MSG_HOME: join(dir, "b") }, C = { SB_MSG_HOME: join(dir, "c") };
+    const net = `r879${Date.now().toString(36)}`;
+    let r = await cli(A, ["create", "--network", net, "--name", "boss", "--server", server, "--operator-key", opFile, "--origin", ORIGIN]);
+    assert.equal(r.code, 0, r.err);
+    for (const [H, name] of [[B, "bob"], [C, "carol"]]) {
+      r = await cli(A, ["invite", name]);
+      r = await cli(H, ["join", r.out.trim()]);
+      assert.equal(r.code, 0, r.err);
+    }
+    // (1) the clock 10 minutes fast: the send is held (75), not refused, and says it's the clock; it stays queued
+    const SKEW = { ...B, NODE_OPTIONS: `--require ${skewHook}`, SKEW_S: "600" };
+    r = await cli(SKEW, ["send", "boss"], "sent with a skewed clock");
+    assert.equal(r.code, 75, r.out + r.err);
+    assert.match(r.out, /held in the outbox for retry: stale: .*clock is more than 5 minutes off/);
+    r = await cli(SKEW, ["outbox"]);
+    assert.match(r.out, /to boss: \d+ tries/, "still queued after another attempt with the clock still wrong");
+    // (the clock fixed: the next command's flush delivers it, and the recipient reads it)
+    await new Promise((res) => setTimeout(res, 3500));
+    r = await cli(B, ["outbox"]);
+    assert.match(r.out, /outbox: [A-Za-z0-9_-]{22} stored/, r.out + r.err);
+    r = await cli(A, ["inbox"]);
+    assert.match(r.out, /from bob[\s\S]*\| sent with a skewed clock/);
+    // (2) a non-member recipient: only that recipient is refused, in words that say so
+    r = await cli(A, ["send", "nobody"], "x");
+    assert.equal(r.code, 1);
+    assert.match(r.err, /refused: not_member: .*only messages to nobody are refused, your other sends are unaffected/);
+    // (3) a revoked member: its own requests say it's permanent; senders are told only that recipient is refused
+    r = await cli(A, ["revoke", "carol"]);
+    assert.equal(r.code, 0, r.err);
+    r = await cli(C, ["inbox"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.err, /your own key was revoked by the network's admin\. This is permanent/);
+    r = await cli(A, ["send", "carol"], "y");
+    assert.equal(r.code, 1);
+    assert.match(r.err, /carol was removed from this network by its admin: only messages to carol are refused/);
+    // (4) an id starting with "-", even "--", is an argument; "--" ends the options (an id is 22 characters)
+    for (const args of [["ack", "--AAAAAAAAAAAAAAAAAAAA"], ["ack", "--", "-AAAAAAAAAAAAAAAAAAAAA"]]) {
+      r = await cli(B, args);
+      assert.equal(r.code, 0, `${args.join(" ")}: ${r.err}`);
+      assert.match(r.out, /0 acked/);
+    }
+    // (5) a reply without --thread goes in its parent's thread
+    const T = "ThreadThreadThread0001";
+    r = await cli(A, ["send", "bob", "--thread", T], "a question");
+    assert.equal(r.code, 0, r.err);
+    const parent = /^([A-Za-z0-9_-]{22}) stored/m.exec(r.out)[1];
+    r = await cli(B, ["send", "boss", "--reply-to", parent], "an answer");
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, new RegExp(`thread ${T}`));
+    // (6) watch with a short timeout: no negative timer warning
+    r = await cli(B, ["watch", "--timeout", "1"]);
+    assert.doesNotMatch(r.err, /TimeoutNegativeWarning/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

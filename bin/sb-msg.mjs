@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { ID_RE, TAGS, b64u, fingerprint, generateKeys, sign, verify } from "../lib/msg/proto.mjs";
 import {
-  attempt, buildRecord, call, explain, flush, joinWith, loadAgent, loadPins, makeInvite, openWatch, outboxList, outboxPut, parsePrivate, readPrivate, refusalText, register, savePins, saveMembership, unsigned, verifyChain, verifyRecord,
+  attempt, buildRecord, call, explain, flush, joinWith, loadAgent, loadPins, makeInvite, openWatch, outboxList, outboxPut, parsePrivate, readPrivate, refusalText, register, rememberThreads, threadOf, savePins, saveMembership, unsigned, verifyChain, verifyRecord,
 } from "../lib/msg/client.mjs";
 
 const NOT_SECRET = "sb-msg isn't for secrets: the service can read message bodies (end-to-end sealing is v2).";
@@ -100,13 +100,15 @@ const commands = {
     const body = await readBody(opt);
     if (!body.length) throw new Error("an empty message");
     // (a reply goes in its parent's thread unless --thread says otherwise, #879 run 2: it used to start a new one)
+    // (a reply goes in its parent's thread, from the threads this agent has seen or sent: nothing is asked of the
+    //  service, so no unread mail is marked seen; a parent not known here is an error, never a silent guess, Codex #933)
     let thread = opt.thread;
     if (!thread && opt["reply-to"]) {
-      const r = await call(agent, "GET", "inbox?all=1");
-      const t = r.status === 200 ? r.json?.records?.find((x) => x.fields?.id === opt["reply-to"])?.fields?.thread : null;
-      thread = typeof t === "string" && ID_RE.test(t) ? t : opt["reply-to"]; // (a malformed thread in a peer's record: the parent's id instead, SEC #933)
+      thread = threadOf(agent, opt["reply-to"]);
+      if (!thread) throw new Error(`the thread of ${opt["reply-to"]} isn't known here (it hasn't been shown by sb-msg inbox or sent from this home): pass --thread T as well`);
     }
     const rec = await buildRecord(agent, args[0], body, { thread, replyTo: opt["reply-to"], urgent: opt.urgent });
+    rememberThreads(agent, [[rec.fields.id, rec.fields.thread]]);
     const file = outboxPut(agent, rec);
     const entry = parsePrivate(file);
     const r = await attempt(agent, file, entry);
@@ -132,6 +134,7 @@ const commands = {
       else show(rec, v);
     }
     savePins(agent, pins);
+    rememberThreads(agent, r.json.records.map((rec) => [rec.fields?.id, rec.fields?.thread]));
     if (opt.json) out(JSON.stringify({ messages: shown, more: r.json.more }));
     else if (!r.json.records.length) out("no unacked messages");
     else if (r.json.more) out("(100 shown: ack some, or sb-msg inbox --json for the rest's seq)");

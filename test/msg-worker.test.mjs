@@ -579,11 +579,57 @@ test("CLI refusals in plain words; a skewed clock keeps the message queued and d
     r = await cli(A, ["send", "bob", "--thread", T], "a question");
     assert.equal(r.code, 0, r.err);
     const parent = /^([A-Za-z0-9_-]{22}) stored/m.exec(r.out)[1];
+    // (a parent this home hasn't shown yet: an error naming --thread, never a guessed thread, Codex #933 r1 #4)
+    r = await cli(B, ["send", "boss", "--reply-to", parent], "an answer");
+    assert.equal(r.code, 1);
+    assert.match(r.err, /isn't known here.*--thread/);
+    r = await cli(B, ["inbox"]);
+    assert.match(r.out, /a question/);
+    // (an urgent message in T arriving after the parent was read stays unread: the reply asks the service nothing,
+    //  Codex #933 r1 #1)
+    r = await cli(A, ["send", "bob", "--thread", T, "--urgent"], "urgent follow-up");
+    assert.equal(r.code, 0, r.err);
     r = await cli(B, ["send", "boss", "--reply-to", parent], "an answer");
     assert.equal(r.code, 0, r.err);
     assert.match(r.out, new RegExp(`thread ${T}`));
+    r = await cli(B, ["inbox", "--count", "--urgent"]);
+    assert.match(r.out, /1 URGENT unseen message waiting/);
     // (6) watch with a short timeout: no negative timer warning
     r = await cli(B, ["watch", "--timeout", "1"]);
     assert.doesNotMatch(r.err, /TimeoutNegativeWarning/);
+    // (7) a non-admin's revoke: refused, and not described as a membership problem (Codex #933 r1 #5)
+    r = await cli(B, ["revoke", "boss"]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.err, /only the network's admin can do this; you are still a member/);
+    assert.doesNotMatch(r.err, /isn't a member/);
+    // (8) a request larger than the network allows: refused for good with words that say so, never queued as a rate
+    //  limit (Codex #933 r1 #6)
+    r = await cli(A, ["send", "bob"], "\n".repeat(32768));
+    assert.equal(r.code, 1, r.out + r.err);
+    assert.match(r.err, /larger than the network allows/);
+    r = await cli(A, ["outbox"]);
+    assert.match(r.out, /the outbox is empty/);
+    // (9) the clock 25 hours slow, then only 10 minutes slow: still stale, still queued (the lifetime doesn't run on a
+    //  wrong clock); then right: delivered (Codex #933 r1 #2)
+    const SLOW = (s) => ({ ...B, NODE_OPTIONS: `--require ${skewHook}`, SKEW_S: String(s) });
+    r = await cli(SLOW(-90000), ["send", "boss"], "sent a day slow");
+    assert.equal(r.code, 75, r.out + r.err);
+    r = await cli(SLOW(-600), ["outbox"]);
+    assert.match(r.out, /to boss: \d+ tries/);
+    r = await cli(B, ["outbox"]);
+    assert.match(r.out, /outbox: [A-Za-z0-9_-]{22} stored/, r.out + r.err);
+    // (10) a service's retry_ms is honoured: no attempt before it, however many commands run (#934, Codex #933 r1 #3);
+    //  but a clock moved back to before the schedule makes it due at once
+    const seen = { sends: 0 };
+    const srv = http.createServer((req, res) => { if (req.url.includes("/send")) seen.sends++; res.writeHead(req.url.includes("/send") ? 429 : 200, { "content-type": "application/json" }); res.end(req.url.includes("/send") ? '{"error":"limit","message":"send rate limit","retry_ms":3600000}' : '{"count":0}'); });
+    await new Promise((res) => srv.listen(0, "127.0.0.1", res));
+    const L = { ...A, SB_MSG_URL: `http://127.0.0.1:${srv.address().port}` };
+    r = await cli(L, ["send", "bob"], "held for an hour");
+    assert.equal(r.code, 75, r.out + r.err);
+    for (let i = 0; i < 2; i++) await cli(L, ["outbox"]);
+    assert.equal(seen.sends, 1, "no retry before the service's retry_ms");
+    await cli({ ...L, NODE_OPTIONS: `--require ${skewHook}`, SKEW_S: "-7200" }, ["outbox"]);
+    assert.equal(seen.sends, 2, "the clock moved back before the schedule: due at once");
+    srv.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

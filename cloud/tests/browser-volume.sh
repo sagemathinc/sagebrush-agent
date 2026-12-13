@@ -1,0 +1,98 @@
+#!/bin/bash
+# A volume the browser wrote (#900), read by the CLI with SBCLOUD_VID, against DEV R2. The fixture is a copy of one
+# v/<vid>/ prefix (config, keys/, data/, index/, snapshots/, HEAD) written through the browser path; it is uploaded
+# under a fresh volume id, read, and removed at the end. Needs SBCLOUD_CREDS and SBCLOUD_BUCKET (DEV) like e2e.sh.
+#   FIXTURE=<dir holding v/<vid>/> PASSFILE=<its passphrase file> MANIFEST=<sha256sum lines of HEAD's files> \
+#     SB=<binary> tests/browser-volume.sh
+# Checks: pull restores every file of HEAD byte for byte (and only those); ls, cat, log and diff read it; init,
+# push (plain, --force, --keep-both), sync, rm and restore each refuse, and nothing under v/<vid>/ changes.
+set -u
+B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
+: "${FIXTURE:?set FIXTURE}" "${PASSFILE:?set PASSFILE}" "${MANIFEST:?set MANIFEST}"
+SRC=$(ls -d "$FIXTURE"/v/*/ | head -1); [ -d "$SRC" ] || { echo "FIXTURE has no v/<vid>/"; exit 2; }
+W=$(mktemp -d); PY=$(mktemp -d)
+VID=$(python3 -c 'import secrets; print("".join(secrets.choice("abcdefghijklmnopqrstuvwxyz234567") for _ in range(26)))')
+# (a HOME of its own: folder state, key caches and clock probes stay apart from other runs)
+export HOME=$W/home SBCLOUD_VID=$VID SBCLOUD_PASSWORD_FILE=$PASSFILE; unset SBCLOUD_NAME SBCLOUD_PASSWORD
+mkdir -p -m 700 "$HOME"
+# (a minimal S3 client: PUT, DELETE and LIST of the volume's objects, credentials read from the file, never printed)
+cat > "$PY/s3.py" <<'PY'
+import datetime, hashlib, hmac, http.client, os, re, sys, urllib.parse
+creds = {}
+for line in open(os.environ["SBCLOUD_CREDS"]):
+    m = re.match(r"\s*([A-Za-z0-9_]+)\s*[:=]\s*(.*?)\s*$", line)
+    if m: creds[m.group(1)] = m.group(2).strip("\"'")
+ep = creds["s3_endpoint"]; ep = ep if "://" in ep else "https://" + ep
+host, bucket = urllib.parse.urlparse(ep).netloc, os.environ["SBCLOUD_BUCKET"]
+def q(s): return urllib.parse.quote(s, safe="-_.~")
+def req(method, key, query=None, body=b""):
+    path = "/%s/%s" % (bucket, urllib.parse.quote(key, safe="/-_.~")) if key else "/%s" % bucket
+    cq = "&".join("%s=%s" % (q(k), q(v)) for k, v in sorted((query or {}).items()))
+    now = datetime.datetime.now(datetime.timezone.utc); amz, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    ph = hashlib.sha256(body).hexdigest()
+    h = {"host": host, "x-amz-date": amz, "x-amz-content-sha256": ph}
+    names = sorted(h)
+    canon = "\n".join([method, path, cq, "".join("%s:%s\n" % (n, h[n]) for n in names), ";".join(names), ph])
+    scope = "%s/auto/s3/aws4_request" % day
+    sts = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    k = ("AWS4" + creds["secret_access_key"]).encode()
+    for part in (day, "auto", "s3", "aws4_request"): k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    h["Authorization"] = "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (creds["access_key_id"], scope, ";".join(names), sig)
+    c = http.client.HTTPSConnection(host, timeout=60)
+    c.request(method, path + ("?" + cq if cq else ""), body=body, headers=h)
+    r = c.getresponse(); data = r.read()
+    if r.status >= 300: sys.exit("%s %s: HTTP %d" % (method, key, r.status))
+    return data
+def listing(prefix):
+    out, tok = [], None
+    while True:
+        qs = {"list-type": "2", "prefix": prefix}
+        if tok: qs["continuation-token"] = tok
+        x = req("GET", "", qs).decode()
+        out += re.findall(r"<Key>(.*?)</Key>.*?<ETag>(.*?)</ETag>", x, re.S)
+        m = re.search(r"<NextContinuationToken>(.*?)</NextContinuationToken>", x)
+        if not m: return sorted(out)
+        tok = m.group(1)
+cmd, prefix = sys.argv[1], sys.argv[2]
+if cmd == "put":
+    src = sys.argv[3]
+    for r, _, fs in os.walk(src):
+        for f in fs:
+            p = os.path.join(r, f); req("PUT", prefix + os.path.relpath(p, src), body=open(p, "rb").read())
+elif cmd == "list":
+    for k, e in listing(prefix): print(k, e)
+elif cmd == "delete":
+    for k, _ in listing(prefix): req("DELETE", k)
+PY
+s3() { python3 -I "$PY/s3.py" "$@"; }
+trap 's3 delete "v/$VID/" 2>/dev/null; rm -rf "$W" "$PY"' EXIT
+cd "$W" || exit 1
+fail() { echo "FAIL: $*"; exit 1; }
+expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { tail -3 out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
+
+s3 put "v/$VID/" "$SRC" || fail "uploading the fixture failed"
+s3 list "v/$VID/" > before.txt || fail "listing the volume failed"
+[ "$(wc -l < before.txt)" -ge 5 ] || fail "the upload left $(wc -l < before.txt) objects"
+
+# reads
+expect 0 $B pull --to P
+( cd P && sha256sum -c --quiet "$MANIFEST" ) || fail "pull didn't restore HEAD's files byte for byte"
+[ "$(cd P && find . -type f | sed 's|^\./||' | sort)" = "$(awk '{print $2}' "$MANIFEST" | sed 's|^\*||' | sort)" ] \
+  || fail "pull restored other files than HEAD's: $(cd P && find . -type f | tr '\n' ' ')"
+expect 0 $B ls -r; for f in $(awk '{print $2}' "$MANIFEST"); do grep -q "$f" out.txt || fail "ls -r lacks $f"; done
+f=$(awk '{print $2; exit}' "$MANIFEST")
+$B cat "$f" > cat.out 2>err.txt || fail "cat $f failed"; cmp -s cat.out "P/$f" || fail "cat $f differs from the pull"
+expect 0 $B log; [ "$(grep -c . out.txt)" -ge 2 ] || fail "log shows fewer than 2 versions"
+expect 0 $B diff HEAD~1 HEAD
+expect 0 $B --json status; python3 -c 'import json,sys; h=json.load(open("out.txt"))["head"]; assert h["generation"] >= 1, h' || fail "status didn't read HEAD's generation"
+
+# writes refuse, saying why, and leave the volume as it was
+mkdir -p Q && echo mine > Q/new && echo more >> P/"$f"
+for c in "init" "push Q" "push P --force" "push P --keep-both" "sync P" "sync Q" "rm $f" "restore $f"; do
+  $B $c >out.txt 2>err.txt && fail "$c on a browser volume succeeded"
+  grep -q "browser volume (SBCLOUD_VID), read-only" err.txt || { tail -3 err.txt; fail "$c didn't say the volume is read-only"; }
+done
+s3 list "v/$VID/" > after.txt || fail "listing the volume failed"
+diff before.txt after.txt >/dev/null || fail "a refused command wrote to the volume: $(diff before.txt after.txt | head -5)"
+echo "PASS (browser-volume)"

@@ -103,7 +103,8 @@ const commands = {
     let thread = opt.thread;
     if (!thread && opt["reply-to"]) {
       const r = await call(agent, "GET", "inbox?all=1");
-      thread = (r.status === 200 && r.json?.records?.find((x) => x.fields?.id === opt["reply-to"])?.fields?.thread) || opt["reply-to"];
+      const t = r.status === 200 ? r.json?.records?.find((x) => x.fields?.id === opt["reply-to"])?.fields?.thread : null;
+      thread = typeof t === "string" && ID_RE.test(t) ? t : opt["reply-to"]; // (a malformed thread in a peer's record: the parent's id instead, SEC #933)
     }
     const rec = await buildRecord(agent, args[0], body, { thread, replyTo: opt["reply-to"], urgent: opt.urgent });
     const file = outboxPut(agent, rec);

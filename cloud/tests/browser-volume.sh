@@ -88,8 +88,10 @@ expect 0 $B diff HEAD~1 HEAD
 expect 0 $B --json status; python3 -c 'import json,sys; h=json.load(open("out.txt"))["head"]; assert h["generation"] >= 1, h' || fail "status didn't read HEAD's generation"
 
 # writes refuse, saying why, and leave the volume as it was
-mkdir -p Q && echo mine > Q/new && echo more >> P/"$f"
-for c in "init" "push Q" "push P --force" "push P --keep-both" "sync P" "sync Q" "rm $f" "restore $f"; do
+# (P matches HEAD; R matches the version before it, so a keep-both there is a real three-way merge; Q never synced)
+expect 0 $B pull --rev HEAD~1 --to R
+mkdir -p Q && echo mine > Q/new && echo more >> P/"$f" && echo mine > R/new
+for c in "init" "push Q" "push P --force" "push P --keep-both" "push R --keep-both" "sync P" "sync Q" "sync R" "rm $f" "restore $f"; do
   $B $c >out.txt 2>err.txt && fail "$c on a browser volume succeeded"
   grep -q "browser volume (SBCLOUD_VID), read-only" err.txt || { tail -3 err.txt; fail "$c didn't say the volume is read-only"; }
 done

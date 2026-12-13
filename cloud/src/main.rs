@@ -129,25 +129,32 @@ fn conf() -> Result<Conf> {
             Err(_) => bail!("set SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE"),
         },
     };
-    let vid = std::env::var("SBCLOUD_VID").ok().filter(|v| !v.is_empty());
-    if let Some(v) = &vid {
-        // (26 lowercase base32 characters, as the cloud drive makes them)
-        if v.len() != 26 || !v.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)) {
-            bail!("SBCLOUD_VID must be a volume id: 26 characters, a-z and 2-7");
+    // (any SBCLOUD_VID that is set must be a volume id: an empty or malformed one never falls back to a named,
+    //  writable volume (#921 Codex item 1))
+    let vid = match std::env::var_os("SBCLOUD_VID") {
+        None => None,
+        Some(v) => {
+            let v = v.into_string().ok().filter(|v| v.len() == 26 && v.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)))
+                .ok_or_else(|| anyhow!("SBCLOUD_VID must be a volume id: 26 characters, a-z and 2-7"))?;
+            if std::env::var_os("SBCLOUD_NAME").is_some() {
+                bail!("set SBCLOUD_NAME or SBCLOUD_VID, not both");
+            }
+            BROWSER_LAYOUT.store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(v)
         }
-        if std::env::var_os("SBCLOUD_NAME").is_some_and(|n| !n.is_empty()) {
-            bail!("set SBCLOUD_NAME or SBCLOUD_VID, not both");
-        }
-        BROWSER_LAYOUT.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // (a browser volume's local names (folder state, caches) are `v-<vid>`, apart from any named volume's)
-    let name = match &vid {
-        Some(v) => format!("v-{v}"),
-        None => std::env::var("SBCLOUD_NAME").unwrap_or_else(|_| "play".into()),
     };
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        bail!("SBCLOUD_NAME must be letters, digits, - or _");
-    }
+    // (a browser volume's local names (folder state, caches, the local index) are `v.<vid>`: a named volume's name
+    //  never holds a dot, so the two never share local files (#921 Codex item 2))
+    let name = match &vid {
+        Some(v) => format!("v.{v}"),
+        None => {
+            let name = std::env::var("SBCLOUD_NAME").unwrap_or_else(|_| "play".into());
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                bail!("SBCLOUD_NAME must be letters, digits, - or _");
+            }
+            name
+        }
+    };
     let bucket = std::env::var("SBCLOUD_BUCKET").map_err(|_| anyhow!("set SBCLOUD_BUCKET"))?;
     Ok(Conf { name, vid, bucket, creds, password })
 }

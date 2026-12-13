@@ -66,35 +66,77 @@ elif cmd == "delete":
     for k, _ in listing(prefix): req("DELETE", k)
 PY
 s3() { python3 -I "$PY/s3.py" "$@"; }
-trap 's3 delete "v/$VID/" 2>/dev/null; rm -rf "$W" "$PY"' EXIT
+NAMED=v-$VID   # (a named volume whose name looks like the browser volume's: they must share nothing locally)
+trap 's3 delete "v/$VID/" 2>/dev/null; s3 delete "vols/$NAMED/" 2>/dev/null; rm -rf "$W" "$PY"' EXIT
 cd "$W" || exit 1
 fail() { echo "FAIL: $*"; exit 1; }
 expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { tail -3 out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
+# (the manifest's paths, whole: sha256sum lines are "<hash>  <path>" or "<hash> *<path>")
+paths() { python3 -I -c 'import sys
+for l in open(sys.argv[1], encoding="utf-8"):
+    l = l.rstrip("\n")
+    if l: print(l[66:] if l[64:66] in ("  ", " *") else sys.exit("bad manifest line: " + l))' "$MANIFEST"; }
+# (DIR holds exactly the manifest's files, each with its hash)
+matches() { python3 -I -c 'import hashlib, os, sys
+want = {}
+for l in open(sys.argv[2], encoding="utf-8"):
+    l = l.rstrip("\n")
+    if l: want[l[66:]] = l[:64]
+got = {}
+for r, _, fs in os.walk(sys.argv[1]):
+    for f in fs:
+        p = os.path.join(r, f); got[os.path.relpath(p, sys.argv[1])] = hashlib.sha256(open(p, "rb").read()).hexdigest()
+sys.exit(0 if got == want else "got %s, wanted %s" % (sorted(got), sorted(want)))' "$1" "$MANIFEST"; }
+
+# configuration: an empty or malformed SBCLOUD_VID, or both variables set, is refused before anything is opened
+for v in "" "BAD" "abcdefghijklmnopqrstuvwxy1"; do
+  SBCLOUD_VID="$v" $B ls >out.txt 2>err.txt && fail "SBCLOUD_VID='$v' was accepted"
+  grep -q "SBCLOUD_VID must be a volume id" err.txt || { tail -3 err.txt; fail "SBCLOUD_VID='$v' wasn't refused as a bad id"; }
+done
+SBCLOUD_NAME=play $B ls >out.txt 2>err.txt && fail "SBCLOUD_NAME with SBCLOUD_VID was accepted"
+grep -q "not both" err.txt || { tail -3 err.txt; fail "SBCLOUD_NAME with SBCLOUD_VID wasn't refused"; }
 
 s3 put "v/$VID/" "$SRC" || fail "uploading the fixture failed"
 s3 list "v/$VID/" > before.txt || fail "listing the volume failed"
 [ "$(wc -l < before.txt)" -ge 5 ] || fail "the upload left $(wc -l < before.txt) objects"
+GEN=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["generation"])' "$SRC/HEAD") || fail "the fixture's HEAD has no generation"
 
 # reads
 expect 0 $B pull --to P
-( cd P && sha256sum -c --quiet "$MANIFEST" ) || fail "pull didn't restore HEAD's files byte for byte"
-[ "$(cd P && find . -type f | sed 's|^\./||' | sort)" = "$(awk '{print $2}' "$MANIFEST" | sed 's|^\*||' | sort)" ] \
-  || fail "pull restored other files than HEAD's: $(cd P && find . -type f | tr '\n' ' ')"
-expect 0 $B ls -r; for f in $(awk '{print $2}' "$MANIFEST"); do grep -q "$f" out.txt || fail "ls -r lacks $f"; done
-f=$(awk '{print $2; exit}' "$MANIFEST")
+matches P || fail "pull didn't restore exactly HEAD's files, byte for byte"
+expect 0 $B ls -r
+while IFS= read -r f; do grep -qxF -- "$f" out.txt || fail "ls -r lacks $f"; done < <(paths)
+f=$(paths | head -1)
 $B cat "$f" > cat.out 2>err.txt || fail "cat $f failed"; cmp -s cat.out "P/$f" || fail "cat $f differs from the pull"
 expect 0 $B log; [ "$(grep -c . out.txt)" -ge 2 ] || fail "log shows fewer than 2 versions"
 expect 0 $B diff HEAD~1 HEAD
-expect 0 $B --json status; python3 -c 'import json,sys; h=json.load(open("out.txt"))["head"]; assert h["generation"] >= 1, h' || fail "status didn't read HEAD's generation"
+expect 0 $B --json status
+python3 -I -c 'import json,sys; h=json.load(open("out.txt"))["head"]; sys.exit(0 if h["generation"] == int(sys.argv[1]) else "status read generation %s" % h["generation"])' "$GEN" \
+  || fail "status didn't read HEAD's generation ($GEN)"
+expect 0 $B restore   # (listing the Trash reads only)
 
 # writes refuse, saying why, and leave the volume as it was
-# (P matches HEAD; R matches the version before it, so a keep-both there is a real three-way merge; Q never synced)
+# (P matches HEAD, edited; R matches the version before it, so a keep-both there is a real three-way merge; Q never
+#  synced; E empty and never synced; C clean at HEAD)
 expect 0 $B pull --rev HEAD~1 --to R
-mkdir -p Q && echo mine > Q/new && echo more >> P/"$f" && echo mine > R/new
-for c in "init" "push Q" "push P --force" "push P --keep-both" "push R --keep-both" "sync P" "sync Q" "sync R" "rm $f" "restore $f"; do
+expect 0 $B pull --to C
+mkdir -p Q E && echo mine > Q/new && echo more >> "P/$f" && echo mine > R/new
+for c in "init" "push Q" "push P --force" "push P --keep-both" "push R --keep-both" "sync P" "sync Q" "sync R" "sync E" "sync C" "rm $f" "restore $f"; do
   $B $c >out.txt 2>err.txt && fail "$c on a browser volume succeeded"
   grep -q "browser volume (SBCLOUD_VID), read-only" err.txt || { tail -3 err.txt; fail "$c didn't say the volume is read-only"; }
 done
 s3 list "v/$VID/" > after.txt || fail "listing the volume failed"
 diff before.txt after.txt >/dev/null || fail "a refused command wrote to the volume: $(diff before.txt after.txt | head -5)"
+
+# a named volume named like the browser volume (v-<vid>) shares no local state with it: a folder synced with the named
+# volume, then pulled from the browser volume, still pushes to the named volume (#921 Codex item 2)
+( unset SBCLOUD_VID; export SBCLOUD_NAME=$NAMED SBCLOUD_PASSWORD=named-pass; unset SBCLOUD_PASSWORD_FILE
+  mkdir -p N && echo n > N/n && expect 0 $B init && expect 0 $B push N && expect 0 $B pull --to F ) || exit 1
+expect 0 $B pull --to F
+( unset SBCLOUD_VID; export SBCLOUD_NAME=$NAMED SBCLOUD_PASSWORD=named-pass; unset SBCLOUD_PASSWORD_FILE
+  echo more > F/more && expect 0 $B push F ) || fail "the named volume's folder lost its base to the browser volume's pull"
+
+# clean up, and check that it took
+s3 delete "v/$VID/" && s3 delete "vols/$NAMED/" || fail "removing the uploaded volume failed"
+[ -z "$(s3 list "v/$VID/")" ] && [ -z "$(s3 list "vols/$NAMED/")" ] || fail "objects were left behind"
 echo "PASS (browser-volume)"

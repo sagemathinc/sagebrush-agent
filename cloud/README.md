@@ -22,6 +22,13 @@ The S3/R2 credential comes from the file `SBCLOUD_CREDS` names. It is read at ru
 put on a command line. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
 builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries).
 
+**A volume the browser wrote** (`v/<vid>/` in the bucket) is opened with `SBCLOUD_VID=<vid>` instead of
+`SBCLOUD_NAME`, read-only: `pull`, `ls`, `cat`, `log`, `diff` and `status` work; `init`, `push`, `sync`, `rm` and
+`restore <path>` refuse, since its commits go through the volume's server. Its password is the passphrase the page
+stored the volume's key file with. Like any volume's, its master key is then cached on this machine
+(`~/.cache/sb-cloud/<bucket>-v.<vid>.masterkey`, 0600; see below): anyone who can read that file can read the volume
+without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_CACHE=1`, or delete the file after use.
+
 ## Commands (all take `--json`)
 
 | | |

@@ -967,6 +967,26 @@ PY2
   [ -e C/keep ] || { fail "a record naming another path deleted the person's file"; return 1; }
   [ ! -e ~/.sb-cloud/probes/.sb-cloud-clock-1-00000000deadbeef ] || fail "the forged record wasn't cleared"
 }
+itemsp1() { # (#899) a folder pulled from a sub-path holds only that subtree: push (plain, --force, --keep-both), sync and
+  # status refuse it, saying so, and HEAD keeps everything outside the sub-path; a whole pull into it lifts the refusal
+  local g; g=$(gen)
+  expect 0 $B pull d --to S || return 1
+  [ "$(cat S/k)" = keep ] || { fail "the sub-path pull didn't restore d/k"; return 1; }
+  echo more > S/new
+  local cmd
+  for cmd in "push S --force" "push S --keep-both" "push S" "sync S" "status S"; do
+    $B $cmd >out.txt 2>err.txt && { fail "$cmd on a sub-path folder succeeded"; return 1; }
+    grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "$cmd didn't say S holds only /d"; return 1; }
+  done
+  [ "$(gen)" = "$g" ] || { fail "a refused command moved HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] && [ "$(cat V/d/k)" = keep ] || { fail "HEAD lost files outside /d"; return 1; }
+  # (a whole pull into the same folder makes it a whole folder again)
+  expect 0 $B pull --to S --delete || return 1
+  echo more > S/new && expect 0 $B push S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/x)" = AAAA ] && [ "$(cat V/new)" = more ] || fail "the push after a whole pull lost files"
+}
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
   # unchanged (a record stamped on this machine's clock would be 10 s too early to vouch for anything)
@@ -1146,9 +1166,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 sp1 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 sp1 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

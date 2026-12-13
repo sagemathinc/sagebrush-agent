@@ -561,6 +561,11 @@ struct FolderState {
     /// (#804): the next backup reads every file once.
     #[serde(default)]
     state_version: u32,
+    /// The volume path this folder was pulled from, when it was a sub-path (`pull foo/blah --to X`): X holds only that
+    /// subtree, so a push, sync or status treating X as the whole volume would drop everything outside it from HEAD
+    /// (#899). Such a folder is refused by those commands (`whole_folder`) and records no base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
 }
 
 /// The folder state format written by this CLI (see [`FolderState::state_version`]).
@@ -571,7 +576,7 @@ fn load_state(c: &Conf) -> BTreeMap<String, FolderState> {
         std::fs::read(state_path(c)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     v.into_iter()
         .filter_map(|(k, v)| match v {
-            serde_json::Value::String(base) => Some((k, FolderState { base, restored_before: None, client: String::new(), state_version: 0 })),
+            serde_json::Value::String(base) => Some((k, FolderState { base, restored_before: None, client: String::new(), state_version: 0, prefix: None })),
             other => serde_json::from_value(other).ok().map(|f| (k, f)),
         })
         .collect()
@@ -581,12 +586,26 @@ fn folder_state(c: &Conf, dir: &Path) -> Option<FolderState> {
     load_state(c).get(&dir.to_string_lossy().to_string()).cloned()
 }
 
+/// Refuse a folder pulled from a sub-path (#899): push, sync and status take a folder for the whole volume, so a push
+/// of one (even `--force` or `--keep-both`) would make HEAD just that subtree, at the root.
+fn whole_folder(c: &Conf, dir: &Path) -> Result<()> {
+    if let Some(p) = folder_state(c, dir).and_then(|f| f.prefix) {
+        bail!(
+            "{} holds only /{p} of the volume (it was pulled from that sub-path), so it can't be pushed, synced or \
+             compared as the whole volume: that would drop everything outside /{p} from HEAD. Pull the whole volume \
+             into a folder (`sb-cloud pull --to DIR`) and work in DIR/{p} instead.",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn base_of(c: &Conf, dir: &Path) -> Option<String> {
     folder_state(c, dir).map(|f| f.base)
 }
 
 fn set_base(c: &Conf, dir: &Path, snap: &str) -> Result<()> {
-    set_state(c, dir, FolderState { base: snap.to_string(), restored_before: None, client: String::new(), state_version: STATE_VERSION })
+    set_state(c, dir, FolderState { base: snap.to_string(), restored_before: None, client: String::new(), state_version: STATE_VERSION, prefix: None })
 }
 
 /// Records the folder's new base locally, and in the volume's base registry: `bases/<client>.json` = {base, host,
@@ -602,7 +621,8 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
         let _ = std::fs::File::open("/dev/urandom").and_then(|mut r| { use std::io::Read; r.read_exact(&mut b) });
         b.iter().map(|x| format!("{x:02x}")).collect()
     });
-    if let Ok(op) = c.op() {
+    // (a sub-path folder has no base to keep: nothing is registered for it)
+    if let (Ok(op), None) = (c.op(), &f.prefix) {
         let rec = serde_json::json!({"base": f.base, "host": host(), "time": now()});
         let name = format!("bases/{}.json", f.client);
         let _ = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await });
@@ -957,6 +977,7 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
 
 fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    whole_folder(s.c, &dir)?;
     let h = s.head()?;
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
     let base = base_of(s.c, &dir);
@@ -1049,7 +1070,11 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     }
     if rel.is_empty() {
         let restored_before = stamp.map(|t| t.to_string());
-        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, client: String::new(), state_version: STATE_VERSION })?;
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, client: String::new(), state_version: STATE_VERSION, prefix: None })?;
+    } else {
+        // (#899: the target now holds a subtree. It is marked as one, with no base, so push, sync and status refuse it
+        //  instead of taking it for the whole volume; an older CLI, finding no base, refuses a push as stale)
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { prefix: Some(rel.to_string()), ..Default::default() })?;
     }
     out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
     out.put("head", &h);
@@ -1093,6 +1118,7 @@ fn deleted_since_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &st
 fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
+    whole_folder(s.c, &dir)?;
     let h = s.head()?;
     let Some(head) = h.head.clone() else {
         out.say("no HEAD yet: pushing");
@@ -1136,6 +1162,7 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
     out.put("head", &h);
     if let Some(d) = dir {
         let d = std::fs::canonicalize(d)?;
+        whole_folder(s.c, &d)?;
         let base = base_of(s.c, &d);
         let moved = h.as_ref().map(|h| Some(&h.snapshot) != base.as_ref()).unwrap_or(false);
         out.say(format!("folder {}  base {}{}", d.display(), base.as_deref().map(short).unwrap_or("never synced"),
@@ -1677,6 +1704,7 @@ enum MergeStop {
 
 fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    whole_folder(s.c, &dir)?;
     let head = s.head()?.head.clone();
     let base = base_of(s.c, &dir);
     let Some(head) = head else { return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m))); };
@@ -2493,7 +2521,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     ropts.delete = true;
     let (counts, _, stamp) = restore_folder(s, repo, Some(dir), &snap, ls, &dest, &mut ropts, false, out)?;
     out.put("restore_files", counts);
-    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), client: String::new(), state_version: STATE_VERSION })?;
+    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), client: String::new(), state_version: STATE_VERSION, prefix: None })?;
     out.put("pulled", id);
     Ok(())
 }

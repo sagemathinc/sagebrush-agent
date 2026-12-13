@@ -4,7 +4,7 @@
 //!
 //! Environment: SBCLOUD_NAME (volume, default "play"), SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE, SBCLOUD_CREDS (an
 //! S3 credential file of key=value lines: access_key_id, secret_access_key, s3_endpoint; required), SBCLOUD_BUCKET
-//! (required).
+//! (required). SBCLOUD_VID (instead of SBCLOUD_NAME): a volume the browser wrote, at v/<vid>/, read-only (#900).
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
 mod index;
@@ -101,6 +101,9 @@ enum Cmd {
 
 struct Conf {
     name: String,
+    /// A browser-written volume (SBCLOUD_VID): the repository directly under `v/<vid>/`, HEAD in the cloud drive's
+    /// shape, read-only until the CLI commits through the volume's server object (D1).
+    vid: Option<String>,
     bucket: String,
     creds: BTreeMap<String, String>,
     password: String,
@@ -126,12 +129,34 @@ fn conf() -> Result<Conf> {
             Err(_) => bail!("set SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE"),
         },
     };
-    let name = std::env::var("SBCLOUD_NAME").unwrap_or_else(|_| "play".into());
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        bail!("SBCLOUD_NAME must be letters, digits, - or _");
-    }
+    // (any SBCLOUD_VID that is set must be a volume id: an empty or malformed one never falls back to a named,
+    //  writable volume (#921 Codex item 1))
+    let vid = match std::env::var_os("SBCLOUD_VID") {
+        None => None,
+        Some(v) => {
+            let v = v.into_string().ok().filter(|v| v.len() == 26 && v.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)))
+                .ok_or_else(|| anyhow!("SBCLOUD_VID must be a volume id: 26 characters, a-z and 2-7"))?;
+            if std::env::var_os("SBCLOUD_NAME").is_some() {
+                bail!("set SBCLOUD_NAME or SBCLOUD_VID, not both");
+            }
+            BROWSER_LAYOUT.store(true, std::sync::atomic::Ordering::Relaxed);
+            Some(v)
+        }
+    };
+    // (a browser volume's local names (folder state, caches, the local index) are `v.<vid>`: a named volume's name
+    //  never holds a dot, so the two never share local files (#921 Codex item 2))
+    let name = match &vid {
+        Some(v) => format!("v.{v}"),
+        None => {
+            let name = std::env::var("SBCLOUD_NAME").unwrap_or_else(|_| "play".into());
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                bail!("SBCLOUD_NAME must be letters, digits, - or _");
+            }
+            name
+        }
+    };
     let bucket = std::env::var("SBCLOUD_BUCKET").map_err(|_| anyhow!("set SBCLOUD_BUCKET"))?;
-    Ok(Conf { name, bucket, creds, password })
+    Ok(Conf { name, vid, bucket, creds, password })
 }
 
 impl Conf {
@@ -140,7 +165,18 @@ impl Conf {
         if e.contains("://") { e.clone() } else { format!("https://{e}") }
     }
     fn prefix(&self) -> String {
-        format!("/vols/{}", self.name)
+        match &self.vid {
+            Some(v) => format!("/v/{v}"),
+            None => format!("/vols/{}", self.name),
+        }
+    }
+    /// The repository's prefix in the bucket: `repo/` under a named volume; a browser volume's repository is the
+    /// volume's prefix itself.
+    fn repo_prefix(&self) -> String {
+        match &self.vid {
+            Some(_) => self.prefix()[1..].to_string(),
+            None => format!("{}/repo", &self.prefix()[1..]),
+        }
     }
     /// The derived master key, cached (0600) after the first open with the password, so later opens skip the key
     /// listing, the key file read and scrypt (about 0.5 s).  A stale cache (another password) falls back to the password.
@@ -247,7 +283,7 @@ impl Conf {
         let d = config::Destination {
             endpoint: self.endpoint(),
             bucket: self.bucket.clone(),
-            prefix: format!("{}/repo", &self.prefix()[1..]),
+            prefix: self.repo_prefix(),
             region: "auto".into(),
             access_key_id: self.creds["access_key_id"].clone(),
             secret_access_key: self.creds["secret_access_key"].clone(),
@@ -291,6 +327,51 @@ struct Head {
     /// The repository's index files at this commit: a reader loads exactly these, without listing index/.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     index: Vec<String>,
+}
+
+/// A browser volume's HEAD (cloud-drive-interfaces.md section 3): `{v: 1, snapshot, generation, device, time_ms,
+/// declared_bytes, index, locator, sealed_meta}`. A read needs the snapshot, the generation and the index list.
+#[derive(Deserialize)]
+struct BrowserHead {
+    v: u64,
+    snapshot: String,
+    generation: u64,
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    time_ms: u64,
+    #[serde(default)]
+    index: Vec<String>,
+}
+
+/// Set once from SBCLOUD_VID: HEAD is read in the browser's shape, and nothing on R2 is ever written (#900).
+static BROWSER_LAYOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn browser_layout() -> bool {
+    BROWSER_LAYOUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Refuse a write to R2 on a browser volume: commits to `v/` go only through the volume's server object (D1).
+fn writable() -> Result<()> {
+    if browser_layout() {
+        bail!("this is a browser volume (SBCLOUD_VID), read-only here: pull, ls, cat, log and diff work; push, sync, rm \
+               and restore don't yet, since its commits go through the volume's server (D1)");
+    }
+    Ok(())
+}
+
+fn parse_head(b: &[u8]) -> Result<Head> {
+    if !browser_layout() {
+        return serde_json::from_slice(b).context("HEAD is not valid JSON");
+    }
+    let h: BrowserHead = serde_json::from_slice(b).context("HEAD is not a browser volume's HEAD")?;
+    if h.v != 1 {
+        bail!("HEAD has format version {}; this CLI reads version 1", h.v);
+    }
+    if h.snapshot.len() != 64 || !h.snapshot.bytes().all(|c| c.is_ascii_hexdigit()) {
+        bail!("HEAD's snapshot isn't a snapshot id");
+    }
+    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index })
 }
 
 struct HeadRef {
@@ -396,7 +477,7 @@ impl<'a> Session<'a> {
         let op2 = op.clone();
         let job = std::thread::spawn(move || read_head(&op2));
         let repo_job = level.map(|level| {
-            let c2 = Conf { name: c.name.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
+            let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
             std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
@@ -489,7 +570,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
             let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("HEAD has no etag"))?;
             match op.read_with("HEAD").if_match(&etag).await {
                 Ok(buf) => {
-                    let head: Head = serde_json::from_slice(&buf.to_vec()).context("HEAD is not valid JSON")?;
+                    let head = parse_head(&buf.to_vec())?;
                     return Ok(HeadRef { head: Some(head), etag: Some(etag) });
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
@@ -502,6 +583,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
 
 /// Ok(false): someone moved HEAD first (412).
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
+    writable()?;
     let body = serde_json::to_vec(new)?;
     rt().block_on(async {
         let w = op.write_with("HEAD", body);
@@ -602,7 +684,8 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
         let _ = std::fs::File::open("/dev/urandom").and_then(|mut r| { use std::io::Read; r.read_exact(&mut b) });
         b.iter().map(|x| format!("{x:02x}")).collect()
     });
-    if let Ok(op) = c.op() {
+    // (a browser volume has no base registry here: nothing is written to it)
+    if let (Ok(op), false) = (c.op(), browser_layout()) {
         let rec = serde_json::json!({"base": f.base, "host": host(), "time": now()});
         let name = format!("bases/{}.json", f.client);
         let _ = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await });
@@ -940,6 +1023,7 @@ fn changes(s: &SnapshotFile) -> u64 {
 // ---------- commands ----------
 
 fn init(s: &Session, out: &mut Out) -> Result<()> {
+    writable()?;
     let repo = s.c.repo()?;
     match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
         Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
@@ -956,6 +1040,7 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
 }
 
 fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let h = s.head()?;
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
@@ -1091,6 +1176,7 @@ fn deleted_since_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &st
 }
 
 fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
+    writable()?;
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
     let h = s.head()?;
@@ -1554,6 +1640,7 @@ fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, na
 }
 
 fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option<&str>) -> Result<bool> {
+    writable()?;
     if trash_test(name, "fail") {
         return Ok(false);
     }
@@ -1584,6 +1671,7 @@ fn node_size<S: rustic_core::IndexedTree>(repo: &Repository<S>, node: &rustic_co
 }
 
 fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    writable()?;
     let rel = norm_rel(path)?;
     if rel.is_empty() { bail!("rm needs a path below the volume's root, not the root itself"); }
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
@@ -1624,6 +1712,9 @@ fn trash_update(op: &opendal::Operator, f: impl Fn(&mut Vec<TrashEntry>)) -> Res
 }
 
 fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    if path.is_some() {
+        writable()?;
+    }
     let (mut trash, etag): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
     let Some(path) = path else {
         for t in &trash { out.say(format!("/{}  (removed t={} from {} on {})", t.path, t.time, short(&t.snapshot), t.host)); }
@@ -1676,6 +1767,7 @@ enum MergeStop {
 }
 
 fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
+    writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let head = s.head()?.head.clone();
     let base = base_of(s.c, &dir);

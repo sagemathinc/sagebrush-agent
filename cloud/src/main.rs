@@ -846,6 +846,10 @@ fn has_fast_pull_state(s: &Session, dir: &Path) -> bool {
 }
 
 fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+    // (a clock probe this CLI made and a crash left behind is never backed up as one of the person's files, nor counted
+    //  as a change (#884): removed first, by its recorded name only, on every backup path, dry or resumed)
+    #[cfg(unix)]
+    clean_probes(&state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default());
     let mut opts = BackupOptions::default();
     opts.as_path = Some(PathBuf::from(VOL));
     opts.dry_run = plan;
@@ -1983,9 +1987,10 @@ fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFil
 /// `SBCLOUD_TEST_HOOK=<point>:<path>` scribbles over the start of file `<path>` (relative to the folder), keeping
 /// its size and mtime, when the pull reaches `<point>`: `after-trust` (the trust decisions are made, nothing is
 /// recorded yet), `before-stat` (the restore wrote the file; its record is next), `between-stats` (its bytes were
-/// read back; the second stat is next), `before-probe` (the filesystem's clock is about to be read, before the verifying
-/// reads), `in-trust` (the planner asks whether an existing file is trusted; unless it is, it is stat'ed and read
-/// next), `before-wait` (the proof's racy wait starts), `after-commit` (the restore's pending
+/// read back; the second stat is next), `before-verified-stat` (a file the restore only verified is stat'ed, to be
+/// recorded from that read without waiting), `before-probe` (the filesystem's clock is about to be read, before the
+/// verifying reads), `in-trust` (the planner asks whether an existing file is trusted; unless it is, it is stat'ed and
+/// read next), `before-wait` (the proof's racy wait starts), `after-commit` (the restore's pending
 /// rows are committed; the proof is next).
 #[cfg(feature = "test-index-hooks")]
 fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
@@ -2089,7 +2094,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     // (before any verifying read, on the filesystem's clock: a file the planner reads and finds equal is recorded
     //  without being read again only if its stat is still the one from just before that read, and its ctime and mtime
     //  are both older than this by the racy window (see index::proven_by_read). None: every such file is read back)
-    let t0 = if dry { None } else { fs_now(dir) };
+    let t0 = if dry { None } else { fs_now(dir, &state_dir) };
     let plan = match (&rule, &ix) {
         (Some(r), Some(ix)) => repo.prepare_restore_trusting(ropts, ls.clone(), dest, dry, &mut |p, n, md| {
             test_hook("in-trust", dir, Some(p));
@@ -2144,7 +2149,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
                 //  without a second read)
                 ix.remove(path)?;
                 let pending = match (touch, t0) {
-                    (rustic_core::FileTouch::Verified(pre), Some(t0)) => verified_pending(t0, &pre, node)?,
+                    (rustic_core::FileTouch::Verified(pre), Some((t0, dev))) => verified_pending(t0, dev, &pre, node)?,
                     _ => serde_json::to_vec(node)?,
                 };
                 ix.add_pending(path, &pending)?;
@@ -2194,7 +2199,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
             }
             ix.commit()?;
             test_hook("after-commit", dir, None);
-            prove_pending(repo, dir, dest, &mut ix)
+            prove_pending(repo, dir, &state_dir, dest, &mut ix)
         })(),
     };
     if let Err(e) = recorded {
@@ -2218,11 +2223,13 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
 /// stat'ed (the record's stamp taken just before), read back, and stat'ed again, and recorded only if the bytes are
 /// the node's and the two stats agree. A change after the stamp shows in ctime (a later tick than the recorded one).
 /// One read-back per file the pull wrote (O(changes)), and at most one wait of the racy window per pull.
-/// A pending row for a file the restore only read and found equal: `W`, then `t0`, the file's inode, ctime, mtime and
-/// size from just before that read (8 bytes each, little-endian), then the node's JSON.
-fn verified_pending(t0: i64, pre: &rustic_core::FileStat, node: &rustic_core::repofile::Node) -> Result<Vec<u8>> {
+/// A pending row for a file the restore only read and found equal: `W`, then `t0`, the device the clock probe was on,
+/// the file's inode, ctime, mtime and size from just before that read (8 bytes each, little-endian), then the node's
+/// JSON.
+fn verified_pending(t0: i64, dev: u64, pre: &rustic_core::FileStat, node: &rustic_core::repofile::Node) -> Result<Vec<u8>> {
     let mut v = vec![b'W'];
     v.extend_from_slice(&t0.to_le_bytes());
+    v.extend_from_slice(&dev.to_le_bytes());
     v.extend_from_slice(&pre.ino.to_le_bytes());
     v.extend_from_slice(&pre.ctime_ns.to_le_bytes());
     v.extend_from_slice(&pre.mtime_ns.to_le_bytes());
@@ -2233,48 +2240,193 @@ fn verified_pending(t0: i64, pre: &rustic_core::FileStat, node: &rustic_core::re
 
 /// A pending row's node, and for a verified file its t0 and pre-read stat (see `verified_pending`); a plain row is the
 /// node's JSON.
-fn parse_pending(b: &[u8]) -> Result<(Option<(i64, rustic_core::FileStat)>, rustic_core::repofile::Node)> {
+fn parse_pending(b: &[u8]) -> Result<(Option<(i64, u64, rustic_core::FileStat)>, rustic_core::repofile::Node)> {
     match b {
-        [b'W', rest @ ..] if rest.len() >= 40 => {
+        [b'W', rest @ ..] if rest.len() >= 48 => {
             let n = |i: usize| -> Result<[u8; 8]> { Ok(rest[i * 8..i * 8 + 8].try_into()?) };
             let t0 = i64::from_le_bytes(n(0)?);
+            let dev = u64::from_le_bytes(n(1)?);
             let pre = rustic_core::FileStat {
-                ino: u64::from_le_bytes(n(1)?),
-                ctime_ns: i64::from_le_bytes(n(2)?),
-                mtime_ns: i64::from_le_bytes(n(3)?),
-                size: u64::from_le_bytes(n(4)?),
+                ino: u64::from_le_bytes(n(2)?),
+                ctime_ns: i64::from_le_bytes(n(3)?),
+                mtime_ns: i64::from_le_bytes(n(4)?),
+                size: u64::from_le_bytes(n(5)?),
             };
-            Ok((Some((t0, pre)), serde_json::from_slice(&rest[40..])?))
+            Ok((Some((t0, dev, pre)), serde_json::from_slice(&rest[48..])?))
         }
         _ => Ok((None, serde_json::from_slice(b)?)),
     }
 }
 
-/// The filesystem's clock for `dir`: the ctime of a probe file created there (and removed at once). The timestamps a
-/// filesystem sets are on its own clock, which on NFS or SMB is the server's, not this machine's (#871 HOLD: with
-/// the server's clock behind, an edit after a verifying read looked older than a `t0` from this machine). None if no
-/// probe can be made (a read-only folder, say): then every verified file is read back.
+/// The filesystem's clock for `dir`, and the device it was read on: the ctime of a probe file created and removed at
+/// once. The timestamps a filesystem sets are on its own clock, which on NFS or SMB is the server's, not this
+/// machine's (#871 HOLD: with the server's clock behind, an edit after a verifying read looked older than a `t0` from
+/// this machine). The probe is made in the state directory when that is on the folder's own device, so nothing
+/// appears in the folder; otherwise in the folder itself. Either way its name is random, and it is recorded in the
+/// state directory before it is created, so a probe a crash leaves behind is removed later by that exact name, and
+/// nothing else ever is (#877 HOLD: a name pattern deleted a person's own file). None if no probe can be made (a
+/// read-only folder, say): then every verified file is read back.
 #[cfg(unix)]
-fn fs_now(dir: &Path) -> Option<i64> {
-    use std::os::unix::fs::MetadataExt;
+fn fs_now(dir: &Path, state_dir: &Path) -> Option<(i64, u64)> {
     test_hook("before-probe", dir, None);
-    let p = dir.join(format!(".sb-cloud-clock-{}", std::process::id()));
-    let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).ok()?;
-    let md = f.metadata();
-    drop(f);
-    let _ = std::fs::remove_file(&p);
-    let md = md.ok()?;
-    Some(md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec()))
+    probe_clock(dir, state_dir)
 }
 #[cfg(not(unix))]
-fn fs_now(_: &Path) -> Option<i64> {
+fn fs_now(_: &Path, _: &Path) -> Option<(i64, u64)> {
     None
 }
 
-fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut index::Index) -> Result<()> {
+/// `fs_now` without its test hook (the proof's second reading).
+#[cfg(unix)]
+fn probe_clock(dir: &Path, state_dir: &Path) -> Option<(i64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    clean_probes(state_dir);
+    let dev = std::fs::metadata(dir).ok()?.dev();
+    let at = if std::fs::metadata(state_dir).is_ok_and(|m| m.dev() == dev) { state_dir } else { dir };
+    let mut nonce = [0_u8; 8];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").ok()?, &mut nonce).ok()?;
+    let p = at.join(format!(".sb-cloud-clock-{}-{:016x}", std::process::id(), u64::from_le_bytes(nonce)));
+    // (recorded first: one small file per probe under the state directory's probes/, holding the probe's path)
+    let list = state_dir.join("probes");
+    std::fs::create_dir_all(&list).ok()?;
+    let entry = list.join(p.file_name()?);
+    std::fs::write(&entry, probe_record(&p, None)).ok()?;
+    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&p);
+    let md = made.and_then(|f| f.metadata());
+    // (the record now names this exact file: its device and inode, so cleanup can tell it from anything put there since)
+    if let Ok(m) = &md {
+        let _ = std::fs::write(&entry, probe_record(&p, Some((m.dev(), m.ino()))));
+    }
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(&entry);
+    let md = md.ok()?;
+    // (test hooks: SBCLOUD_TEST_PROBE_OTHER_DEV=1 records another device for the probe, as for a folder on a mount
+    //  the probe isn't on; SBCLOUD_TEST_PROBE_KEEP=1 leaves the probe and its record behind, as a crash would)
+    #[cfg(feature = "test-index-hooks")]
+    if std::env::var_os("SBCLOUD_TEST_PROBE_KEEP").is_some() {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).and_then(|f| f.metadata()) {
+            let _ = std::fs::write(&entry, probe_record(&p, Some((f.dev(), f.ino()))));
+        }
+    }
+    #[cfg(feature = "test-index-hooks")]
+    let dev = if std::env::var_os("SBCLOUD_TEST_PROBE_OTHER_DEV").is_some() { dev ^ 1 } else { dev };
+    #[cfg(feature = "test-index-hooks")]
+    let md_dev = if std::env::var_os("SBCLOUD_TEST_PROBE_OTHER_DEV").is_some() { md.dev() ^ 1 } else { md.dev() };
+    #[cfg(not(feature = "test-index-hooks"))]
+    let md_dev = md.dev();
+    (md_dev == dev).then(|| (md.ctime().saturating_mul(1_000_000_000).saturating_add(md.ctime_nsec()), dev))
+}
+#[cfg(not(unix))]
+fn probe_clock(_: &Path, _: &Path) -> Option<(i64, u64)> {
+    None
+}
+
+/// A probe's record: its absolute path, then (once the probe exists) its device and inode, NUL-separated.
+#[cfg(unix)]
+fn probe_record(p: &Path, id: Option<(u64, u64)>) -> Vec<u8> {
+    let mut v = p.as_os_str().as_encoded_bytes().to_vec();
+    if let Some((dev, ino)) = id {
+        v.extend_from_slice(format!("\0{dev}\0{ino}").as_bytes());
+    }
+    v
+}
+
+/// Remove the clock probes this CLI recorded under `state_dir`'s probes/ and a crash left behind. A recorded file is
+/// removed only if the record is complete (an absolute path whose file name is the record's own name, a device and
+/// an inode) and the file is still that very file: an empty regular file on that device with that inode (#877
+/// TESTS HOLD: a file put in a probe's place, or a record naming another path, is never touched). The record goes
+/// either way. Nothing is ever removed by a name pattern. Records younger than a minute are left alone: they may be
+/// another process's probe in flight.
+#[cfg(unix)]
+fn clean_probes(state_dir: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(rd) = std::fs::read_dir(state_dir.join("probes")) else { return };
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    for e in rd.flatten() {
+        #[cfg(feature = "test-index-hooks")]
+        let old = if std::env::var_os("SBCLOUD_TEST_PROBE_AGE_0").is_some() { std::time::SystemTime::now() } else { old };
+        if e.metadata().and_then(|m| m.modified()).map_or(true, |t| t > old) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(e.path()) {
+            let mut parts = bytes.split(|&b| b == 0);
+            let path = parts.next().map(|p| PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(p.to_vec())));
+            let num = |x: Option<&[u8]>| x.and_then(|x| std::str::from_utf8(x).ok()).and_then(|x| x.parse::<u64>().ok());
+            let (dev, ino) = (num(parts.next()), num(parts.next()));
+            if let (Some(path), Some(dev), Some(ino)) = (path, dev, ino) {
+                let ours = path.is_absolute()
+                    && path.file_name() == Some(e.file_name().as_os_str())
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0 && m.dev() == dev && m.ino() == ino);
+                if ours {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(e.path());
+    }
+}
+
+/// Whether `md` is on device `dev`.
+fn same_device(md: &std::fs::Metadata, dev: u64) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::dev(md) == dev
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (md, dev);
+        false
+    }
+}
+
+fn prove_pending(repo: &Repo, dir: &Path, state_dir: &Path, dest: &LocalDestination, ix: &mut index::Index) -> Result<()> {
+    let path_of = |key: Vec<u8>| -> PathBuf {
+        #[cfg(unix)]
+        return PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(key));
+        #[cfg(not(unix))]
+        return PathBuf::from(String::from_utf8_lossy(&key).to_string());
+    };
+    // (a file the restore only read and found equal: if its stat is still the one from just before that read, and its
+    //  ctime and mtime are older than t0 (the filesystem's clock, taken before the read) by the racy window, nothing
+    //  changed it since, and that read proves it: recorded with t0 as its proof time, without being read again (#824;
+    //  index::proven_by_read). The wait below doesn't make this check any stronger (an edit after the read changes the
+    //  stat whenever it comes), so these are done first, without waiting, and an unchanged pull doesn't wait at all)
+    // (only a file on the clock probe's device: another filesystem, a mount inside the folder, may run on another
+    //  server's clock (#883))
+    let kept_now = |ix: &mut index::Index, path: &Path, verified_at: Option<(i64, u64, rustic_core::FileStat)>, node: &rustic_core::repofile::Node| -> Result<bool> {
+        let Some((t0, dev, pre)) = verified_at else { return Ok(false) };
+        let rec = std::fs::symlink_metadata(dir.join(path)).ok().filter(|a| a.is_file() && same_device(a, dev)).map(|a| index::Rec::of(&a, node));
+        match rec.filter(|r| r.size == node.meta.size && index::proven_by_read(&pre, r, t0)) {
+            Some(rec) => {
+                ix.put(path, index::Rec { recorded_ns: t0, ..rec })?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    };
+    let (mut kept, mut reread) = (0_u64, 0_u64);
+    let mut after = Vec::new();
+    loop {
+        let chunk = ix.pending_after(&after, 1000)?;
+        let Some(last) = chunk.last() else { break };
+        after = last.0.clone();
+        for (key, node) in chunk {
+            let (verified_at, node) = parse_pending(&node)?;
+            let path = path_of(key.clone());
+            if verified_at.is_some() {
+                test_hook("before-verified-stat", dir, Some(&path));
+            }
+            if kept_now(ix, &path, verified_at, &node)? {
+                ix.remove_pending(&key)?;
+                kept += 1;
+            }
+        }
+    }
+    // (the rest, written by the pull or changed since its read: read back after the wait, so a record made now has a
+    //  proof time past their new ctimes by the racy window)
     let mut after = Vec::new();
     let mut waited = false;
-    let (mut kept, mut reread) = (0_u64, 0_u64);
+    let mut stamp_at: Option<Option<(i64, u64)>> = None;
     loop {
         let chunk = ix.pending_after(&after, 1000)?;
         let Some(last) = chunk.last() else { break };
@@ -2284,28 +2436,24 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
             std::thread::sleep(std::time::Duration::from_nanos(u64::try_from(index::RACY_NS).unwrap_or(0) + 100_000_000));
             waited = true;
         }
+        // (the record's proof time is the filesystem's clock, read once after the wait and before any of these stats, so
+        //  a rewrite between the two stats in the same timestamp tick, on a filesystem whose clock lags this machine's,
+        //  can't pass the racy rule later (#877 Codex item 3, #828). A file on another device than the probe (a mount
+        //  inside the folder), or a folder where no probe can be made, gets this machine's clock, as before)
+        if stamp_at.is_none() {
+            stamp_at = Some(probe_clock(dir, state_dir));
+        }
         for (key, node) in chunk {
-            #[cfg(unix)]
-            let path = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(key));
-            #[cfg(not(unix))]
-            let path = PathBuf::from(String::from_utf8_lossy(&key).to_string());
-            let (verified_at, node) = parse_pending(&node)?;
+            let (_, node) = parse_pending(&node)?;
+            let path = path_of(key);
             let local = dir.join(&path);
             test_hook("before-stat", dir, Some(&path));
-            // (a file the restore only read and found equal: if its stat is still the one from just before that read,
-            //  and its ctime and mtime are older than t0 (the filesystem's clock, taken before the read) by the racy
-            //  window, nothing changed it since, and that read proves it: recorded with t0 as its proof time, without
-            //  being read again (#824; index::proven_by_read). Otherwise it is read back below)
-            if let Some((t0, pre)) = verified_at {
-                let rec = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).map(|a| index::Rec::of(&a, &node));
-                if let Some(rec) = rec.filter(|r| r.size == node.meta.size && index::proven_by_read(&pre, r, t0)) {
-                    ix.put(&path, index::Rec { recorded_ns: t0, ..rec })?;
-                    kept += 1;
-                    continue;
-                }
-            }
-            let stamp = index::now_ns();
+            let fs_stamp = stamp_at.flatten();
             let proved = std::fs::symlink_metadata(&local).ok().filter(std::fs::Metadata::is_file).and_then(|a| {
+                let stamp = match fs_stamp {
+                    Some((t, dev)) if same_device(&a, dev) => t,
+                    _ => index::now_ns(),
+                };
                 reread += 1;
                 let same = repo.file_matches_node(dest, &path, &node).unwrap_or(false);
                 test_hook("between-stats", dir, Some(&path));
@@ -2320,7 +2468,7 @@ fn prove_pending(repo: &Repo, dir: &Path, dest: &LocalDestination, ix: &mut inde
     }
     ix.clear_pending()?;
     ix.commit()?;
-    trace(&format!("proof: {kept} recorded from the verifying read, {reread} read back"));
+    trace(&format!("proof: {kept} recorded from the verifying read, {reread} read back{}", if waited { "" } else { ", no wait" }));
     Ok(())
 }
 

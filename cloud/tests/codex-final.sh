@@ -935,11 +935,15 @@ leftover_probe() { python3 -c 'import os
 d = os.path.expanduser("~/.sb-cloud/probes")
 rs = sorted((os.path.join(d, n) for n in os.listdir(d)), key=os.path.getmtime) if os.path.isdir(d) else []
 print(open(rs[-1], "rb").read().split(b"\0")[0].decode() if rs else "")'; }
+# (a state directory of the row's own, so rows that find a leftover probe through the newest record under probes/
+#  never see another run's (#897); call it after `local HOME`, and the caller's HOME comes back when the row returns)
+ownhome() { export HOME="$PWD/home"; mkdir -p "$HOME" && chmod 700 "$HOME"; }
 itemp6() { # (#877 TESTS HOLD, #896) cleanup removes only the very file it recorded: a recorded probe replaced by the
   # person's own empty file (another inode), a probe that became non-empty, a record naming another path, a file made
   # under the probe's name that got its inode back, a copy of the probe in its place, the very file holding anything
   # but exactly its record's well-formed secret, and a record naming another device all leave the file in place
   needhooks || return 1
+  local HOME; ownhome || { fail "couldn't make the row's HOME"; return 1; }
   expect 0 $B pull --to C --delete || return 1
   local p
   # (a) replaced: same name, another inode (made before the probe is gone, so it can't get the probe's inode back)
@@ -1038,6 +1042,41 @@ for r in recs:
 PY7
   SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
   while read -r p; do [ ! -e "$p" ] || { fail "a recorded probe (k) survived the sync"; return 1; }; done <probes.txt
+}
+itemp7() { # (#897) cleanup never resolves a recorded path: a complete record holding a relative path, and a leftover
+  # probe replaced by a symlink to the person's file (the record holding the target's device and inode, the target
+  # holding the secret), leave the person's files in place
+  needhooks || return 1
+  local HOME; ownhome || { fail "couldn't make the row's HOME"; return 1; }
+  expect 0 $B pull --to C --delete || return 1
+  local n=.sb-cloud-clock-9-00000000feedface s=0123456789abcdef0123456789abcdef p
+  # (a) a relative path, C/<name>, which the CLI would resolve against its working directory (here, the one holding C)
+  printf %s $s > "C/$n"
+  python3 - "C/$n" $s <<'PY4' || { fail "couldn't write the relative record"; return 1; }
+import os, sys
+p, s = sys.argv[1], sys.argv[2]; st = os.stat(p)
+d = os.path.expanduser("~/.sb-cloud/probes"); os.makedirs(d, exist_ok=True)
+open(os.path.join(d, os.path.basename(p)), "wb").write(p.encode() + b"\0%d\0%d\0%s" % (st.st_dev, st.st_ino, s.encode()))
+PY4
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  [ "$(cat "C/$n" 2>/dev/null)" = $s ] || { fail "a record holding a relative path deleted the person's file"; return 1; }
+  [ ! -e ~/.sb-cloud/probes/$n ] || { fail "the relative record wasn't cleared"; return 1; }
+  # (b) a leftover probe replaced by a symlink to the person's C/target, which holds the probe's secret; the record is
+  #  set to the target's device and inode
+  SBCLOUD_TEST_PROBE_KEEP=1 $SBH pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  p=$(leftover_probe); [ -n "$p" ] || { fail "no leftover probe (b)"; return 1; }
+  cp "$p" C/target && ln -s "$(cd C && pwd -P)/target" "$p.new" && mv -f "$p.new" "$p" || { fail "couldn't put the symlink in place"; return 1; }
+  python3 - "$p" <<'PY5' || { fail "couldn't point the record at the target"; return 1; }
+import os, sys
+p = sys.argv[1]; st = os.stat(p)
+e = os.path.join(os.path.expanduser("~/.sb-cloud/probes"), os.path.basename(p))
+f = open(e, "rb").read().split(b"\0")
+assert len(f) >= 3, "the record is incomplete"
+open(e, "wb").write(b"\0".join([f[0], b"%d" % st.st_dev, b"%d" % st.st_ino] + f[3:]))
+PY5
+  SBCLOUD_TEST_PROBE_AGE_0=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
+  [ -e C/target ] || { fail "a symlink in a probe's place led cleanup to delete its target"; return 1; }
+  [ -L "$p" ] || fail "the symlink in the probe's place was deleted"
 }
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
@@ -1218,9 +1257,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

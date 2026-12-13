@@ -552,7 +552,7 @@ test("CLI refusals in plain words; a skewed clock keeps the message queued and d
     // (the clock fixed: the next command's flush delivers it, and the recipient reads it)
     await new Promise((res) => setTimeout(res, 3500));
     r = await cli(B, ["outbox"]);
-    assert.match(r.out, /outbox: [A-Za-z0-9_-]{22} stored/, r.out + r.err);
+    assert.match(r.err, /outbox: [A-Za-z0-9_-]{22} stored/, r.out + r.err);
     r = await cli(A, ["inbox"]);
     assert.match(r.out, /from bob[\s\S]*\| sent with a skewed clock/);
     // (2) a non-member recipient: only that recipient is refused, in words that say so
@@ -617,7 +617,22 @@ test("CLI refusals in plain words; a skewed clock keeps the message queued and d
     r = await cli(SLOW(-600), ["outbox"]);
     assert.match(r.out, /to boss: \d+ tries/);
     r = await cli(B, ["outbox"]);
-    assert.match(r.out, /outbox: [A-Za-z0-9_-]{22} stored/, r.out + r.err);
+    assert.match(r.err, /outbox: [A-Za-z0-9_-]{22} stored/, r.out + r.err);
+    // (9b) the clock a day slow, then a retry that fails on the network (proves nothing about the clock), then the
+    //  clock fixed while the network is still down: still queued; then delivered, and inbox --json stays parseable with
+    //  the flush's line on stderr (Codex #933 r2)
+    const DOWN = (env) => ({ ...env, SB_MSG_URL: "http://127.0.0.1:1" });
+    r = await cli(SLOW(-86400), ["send", "boss"], "a day slow, then a network failure");
+    assert.equal(r.code, 75, r.out + r.err);
+    await cli(DOWN(SLOW(-86400)), ["outbox"]);
+    r = await cli(DOWN(B), ["outbox"]);
+    assert.match(r.out, /to boss: \d+ tries/, "kept: the failed retry didn't establish the clock, so it didn't age out");
+    // (the failed retry scheduled an ordinary backoff of a few seconds: inbox --json until the flush delivers it)
+    for (let i = 0; i < 15; i++) { r = await cli(B, ["inbox", "--json"]); if (/stored/.test(r.err)) break; await new Promise((res) => setTimeout(res, 1500)); }
+    assert.match(r.err, /outbox: [A-Za-z0-9_-]{22} stored/, r.out + r.err);
+    assert.doesNotThrow(() => JSON.parse(r.out), "inbox --json output is only JSON");
+    r = await cli(A, ["inbox"]);
+    assert.match(r.out, /a day slow, then a network failure/);
     // (10) a service's retry_ms is honoured: no attempt before it, however many commands run (#934, Codex #933 r1 #3);
     //  but a clock moved back to before the schedule makes it due at once
     const seen = { sends: 0 };

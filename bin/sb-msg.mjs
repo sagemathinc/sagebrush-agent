@@ -274,7 +274,8 @@ async function main() {
   const agent = needsAgent ? loadAgent(process.env, opt.network) : null;
   // (every command first sends what the outbox holds and is due, except the read-only count, Codex #739 r2)
   if (agent && !(cmd === "inbox" && opt.count) && cmd !== "watch") {
-    for (const f of await flush(agent)) if (f.code !== 75) out(`outbox: ${f.id} ${f.code === 0 ? "stored" : `refused: ${refusalText(f.answer)}`}`);
+    // (on stderr: a command's own output, inbox --json above all, stays machine-readable, Codex #933 r2 backlog)
+    for (const f of await flush(agent)) if (f.code !== 75) err(`outbox: ${f.id} ${f.code === 0 ? "stored" : `refused: ${refusalText(f.answer)}`}`);
   }
   return (await commands[cmd]({ args, opt, agent })) ?? 0;
 }

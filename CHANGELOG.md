@@ -1,5 +1,9 @@
 # sagebrush-agent changes
 
+## 0.8.21
+
+**Codex installs on a fresh computer.** The first time the agent installs its pinned Codex, it no longer fails when the computer has no `~/.cache` folder yet, as on a new account, a fresh container or a CI runner. The folder is now made first, and the agent's own cache folders inside it stay private to you, as before. 0.8.19 and 0.8.20 had this problem; nothing else changes.
+
 ## 0.8.20
 
 **The latest Codex and Claude Code.** This release changes only the pinned versions of the two CLIs it runs. Newer OpenAI models need Codex 0.177.3 or later.

@@ -2,12 +2,12 @@
 // cache and words.  A stand-in for fetch serves made-up archives; no network.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
-import { ensureEntry, ensureRunner, pinProblem, RUNNER_PIN, RunnerFetchError, runnerCacheRoot } from "../lib/runner-fetch.mjs";
+import { ensureEntry, ensureRunner, pinProblem, privateDirs, RUNNER_PIN, RunnerFetchError, runnerCacheRoot } from "../lib/runner-fetch.mjs";
 
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 function header(name, size, { type = "0", mode = 0o644 } = {}) {
@@ -100,4 +100,15 @@ test("refusals in the runner's words: other bytes, another host, a linked cache 
   assert.equal(existsSync(join(root, "d")), false);
   rmSync(dir, { recursive: true, force: true });
   rmSync(d2, { recursive: true, force: true });
+});
+
+test("a home with no ~/.cache yet (a fresh account, container or CI runner): the cache's parent is made, and the runner cache directories under it are private", { skip: process.platform === "win32" && "POSIX modes" }, () => {
+  const home = mkdtempSync(join(tmpdir(), "sb-runner-nocache-"));
+  try {
+    const root = runnerCacheRoot({}, "linux", home);
+    assert.equal(existsSync(join(home, ".cache")), false);
+    privateDirs(root);
+    assert.ok(lstatSync(join(home, ".cache")).isDirectory());
+    for (const d of [join(home, ".cache", "sagebrush-agent"), root]) assert.equal(lstatSync(d).mode & 0o777, 0o700, d);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

@@ -449,7 +449,9 @@ test("0.9.0 release review: fleet dev-init and dev-add-device run only with SB_F
     out.length = 0;
     assert.equal(await main([cmd, "--out", tmp()], { stdout: sink, stderr: sink, env: {} }), 2, cmd);
     assert.match(out.join(""), /SB_FLEET_DEV=1/, cmd);
+    out.length = 0;
     assert.equal(await main([cmd, "--out", tmp()], { stdout: sink, stderr: sink, env: { SB_FLEET_DEV: "0" } }), 2, `${cmd} with SB_FLEET_DEV=0`);
+    assert.match(out.join(""), /SB_FLEET_DEV=1/, `${cmd} with SB_FLEET_DEV=0: the gate's own message, not a missing argument`);
     out.length = 0;
     assert.equal(await main([cmd, "--help"], { stdout: sink, stderr: sink, env: {} }), 0, `${cmd} --help`);
   }

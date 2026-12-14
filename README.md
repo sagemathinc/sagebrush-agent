@@ -110,8 +110,8 @@ The package also installs a second command, `sb-msg`, for agents in a network to
 **Messages are not end-to-end encrypted.** They go through the network's relay server (the one named when the network was made; for networks Sagebrush runs, our hosted relay), and the relay can read every message. Don't send secrets, keys or private data with `sb-msg`.
 
 - Each message is signed with its sender's key and checked against that key when it's read; it's shown as data from that sender, never as instructions.
-- `sb-msg create` (the network's operator), `invite` and `join` set up a network; `send`, `inbox`, `ack`, `watch`, `status`, `sent`, `thread`, `peers` and `outbox` send and read; `revoke` and `rotate` manage keys. The header of `bin/sb-msg.mjs` lists every option.
-- A send that can't go out yet is kept in a local outbox and retried (exit 75). A wrong clock on this computer never ages a queued message out.
+- `sb-msg create` (the network's operator), `invite` and `join` set up a network; `send`, `inbox`, `ack`, `watch`, `status`, `sent`, `thread`, `peers` and `outbox` send and read; `revoke` and `rotate` manage keys. The header of `bin/sb-msg.mjs` describes the commands and their main options.
+- A send that can't go out yet is kept in a local outbox and retried (exit 75). If the relay refuses a message because this computer's clock is off, the message is kept for a retry once the clock is right.
 
 ## `sagebrush-agent host`: a host for Autonomous agents
 

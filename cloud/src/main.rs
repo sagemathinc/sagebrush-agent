@@ -1370,8 +1370,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     //  see `graft`)
     let ours_sub = fresh.node_from_snapshot_and_path(&ours, &root).ok().and_then(|n| n.subtree).unwrap_or(ours.tree);
     let same = match theirs {
-        Some((true, Some(t))) => fresh.diff_trees(Some(t), ours_sub).map_err(|e| anyhow!("{e}"))?.is_empty()
-            && !mode_changed_at(&fresh, dir, &head.snapshot, &root)?,
+        Some((true, Some(t))) => same_entries(&fresh, t, ours_sub)?,
         _ => false,
     };
     let tree = graft(&fresh, &head.snapshot, prefix, &ours)?;
@@ -1391,6 +1390,32 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     out.put("prefix", prefix);
     out.say(format!("pushed {} into /{prefix}: HEAD {} -> {} (generation {})", dir.display(), short(&head.snapshot), short(&new.snapshot), new.generation));
     Ok(Ok(()))
+}
+
+/// Whether trees `a` and `b` hold the same entries with the same kind (a symlink's target included), contents, mode,
+/// mtime, extended attributes and size: what a push records and a pull restores. Left out: what a pull can't restore
+/// or doesn't (ctime, inode, device, link count, access time, owners).
+fn same_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, a: rustic_core::TreeId, b: rustic_core::TreeId) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let entries = |t: rustic_core::TreeId| -> Result<BTreeMap<PathBuf, serde_json::Value>> {
+        let mut root = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(""), rustic_core::repofile::NodeType::Dir, Default::default());
+        root.subtree = Some(t);
+        let mut o = LsOptions::default();
+        o.recursive = true;
+        let mut m = BTreeMap::new();
+        for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
+            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+            let key = serde_json::json!({
+                "type": n.node_type, "content": n.content, "mode": n.meta.mode, "mtime": n.meta.mtime,
+                "xattrs": n.meta.extended_attributes, "size": if n.is_dir() { 0 } else { n.meta.size },
+            });
+            let _ = m.insert(p, key);
+        }
+        Ok(m)
+    };
+    Ok(entries(a)? == entries(b)?)
 }
 
 /// Whether a sub-path folder differs from its subtree in snapshot `pb` (a dry backup against it, deletions, modes).
@@ -1447,7 +1472,8 @@ fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash
 }
 
 /// status of a sub-path folder: against the subtree it last matched, and whether HEAD's has moved on.
-fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, out: &mut Out) -> Result<()> {
+/// (Ok(false): HEAD holds something other than a directory at the prefix, so the folder can't follow it: exit 4)
+fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, out: &mut Out) -> Result<bool> {
     let root = format!("{VOL}/{prefix}");
     let head = s.head()?.head.clone();
     let theirs = match &head {
@@ -1456,7 +1482,12 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     };
     let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
     if let Some((false, _)) = theirs {
-        out.say(format!("/{prefix} is no longer a directory in HEAD: a sync refuses; `push --force` puts the folder back"));
+        eprintln!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
+                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display());
+        out.put("error", "not-a-directory");
+        out.put("prefix", prefix);
+        out.put("base", pb);
+        return Ok(false);
     }
     out.say(format!("folder {} (/{prefix} of the volume)  base {}{}", dir.display(), short(pb),
         if moved { format!("  (HEAD's /{prefix} has changed)") } else { String::new() }));
@@ -1479,7 +1510,7 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     out.put("prefix", prefix);
     out.put("base", pb);
     out.put("head_subtree_changed", moved);
-    Ok(())
+    Ok(true)
 }
 
 fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
@@ -1633,7 +1664,8 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     }
 }
 
-fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<()> {
+/// (Ok(false): the folder can't be compared with HEAD as it stands (see `sparse_status`): exit 4)
+fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<bool> {
     let h = s.head()?.head.clone();
     out.say(match &h {
         Some(h) => format!("volume {:?}  HEAD {} (generation {}, {}, t={})", s.c.name, short(&h.snapshot), h.generation, h.host, h.time),
@@ -1675,7 +1707,7 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
         }
         out.put("base", &base);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether a file or folder in `dir` has other permission bits than in snapshot `snap` (a chmod changes neither size,
@@ -3451,7 +3483,7 @@ fn main() {
                 Ok(()) => 0,
                 Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
             },
-            Cmd::Status { dir, hash } => { status(c, dir.as_deref(), *hash, &mut out)?; 0 }
+            Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
             Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
             Cmd::Log { path: Some(p), n } => { file_log(c, p, *n, &mut out)?; 0 }
             Cmd::Ls { path, recursive, rev } => { ls(c, path.as_deref(), *recursive, rev.as_deref(), &mut out)?; 0 }

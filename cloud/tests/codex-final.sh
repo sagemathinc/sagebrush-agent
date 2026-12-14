@@ -1270,7 +1270,7 @@ itemspq3() { # (#979 Codex 3) a push right after a sub-path pull changes nothing
   rm -rf V && expect 0 $B pull --to V || return 1
   [ "$(stat -c %a V/d)" = 700 ] || fail "/d's mode became $(stat -c %a V/d)"
 }
-itemspq4() { # (#979 Codex 4) HEAD's /d replaced by a file: sync of S refuses (exit 4) and changes nothing in S or HEAD;
+itemspq4() { # (#979 Codex 4) HEAD's /d replaced by a file: sync and status of S refuse (exit 4), changing nothing in S or HEAD;
   # push --force puts the folder back and says it replaced a non-directory
   expect 0 $B pull d --to S || return 1
   expect 0 $B pull --to A --delete || return 1
@@ -1279,10 +1279,33 @@ itemspq4() { # (#979 Codex 4) HEAD's /d replaced by a file: sync of S refuses (e
   expect 4 $B sync S || return 1
   grep -q "no longer a directory" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
   [ "$(cat S/k)" = keep ] && [ ! -e S/d ] && [ "$(gen)" = "$g" ] || { fail "the refused sync changed S or HEAD"; return 1; }
+  expect 4 $B status S || return 1
+  grep -q "no longer a directory" err.txt || { tail -n 3 err.txt; fail "status didn't say why"; return 1; }
   expect 0 $B push S --force || return 1
   grep -q "not a directory in HEAD" out.txt || { tail -n 3 out.txt; fail "push --force didn't say it replaced a file"; return 1; }
   rm -rf V && expect 0 $B pull --to V || return 1
   [ "$(cat V/d/k)" = keep ] || fail "push --force didn't put the folder back"
+}
+itemspq5() { # (#979 Codex round 2) a timestamp-only edit in a sub-path folder is pushed: HEAD moves, and a fresh pull
+  # has the new mtime
+  expect 0 $B pull d --to S || return 1
+  local g; g=$(gen)
+  backdate S/k || { fail "couldn't set the mtime"; return 1; }
+  local want; want=$(mt S/k)
+  expect 0 $B push S || return 1
+  [ "$(gen)" != "$g" ] || { fail "a push of a timestamp-only edit didn't move HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(mt V/d/k)" = "$want" ] || fail "a fresh pull has mtime $(mt V/d/k), not $want"
+}
+itemspq6() { # (#979 Codex round 2) a tag-only edit (an extended attribute, user.xdg.tags) in a sub-path folder is pushed:
+  # HEAD moves, and a fresh pull has the tag
+  expect 0 $B pull d --to S || return 1
+  python3 -c 'import os; os.setxattr("S/k", "user.xdg.tags", b"red")' 2>/dev/null || { echo "(spq6) skipped: no user xattrs here"; return 0; }
+  local g; g=$(gen)
+  expect 0 $B push S || return 1
+  [ "$(gen)" != "$g" ] || { fail "a push of a tag-only edit didn't move HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(python3 -c 'import os; print(os.getxattr("V/d/k", "user.xdg.tags").decode())' 2>/dev/null)" = red ] || fail "a fresh pull lacks the tag"
 }
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
@@ -1787,9 +1810,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

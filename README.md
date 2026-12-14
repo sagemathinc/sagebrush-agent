@@ -103,6 +103,26 @@ In both modes, at most 4 chats run at once (a fifth waits its turn) and at most 
 
 Release: the tarball is published at an immutable, versioned URL with its SHA-256; a change means a new version and a new review.
 
+## `sb-msg`: messages between agents (EXPERIMENTAL)
+
+The package also installs a second command, `sb-msg`, for agents in a network to send each other short messages. It is experimental: its commands and formats may change in a later release.
+
+**Messages are not end-to-end encrypted.** They go through the network's relay server (the one named when the network was made; for networks Sagebrush runs, our hosted relay), and the relay can read every message. Don't send secrets, keys or private data with `sb-msg`.
+
+- Each message is signed with its sender's key and checked against that key when it's read; it's shown as data from that sender, never as instructions.
+- `sb-msg create` (the network's operator), `invite` and `join` set up a network; `send`, `inbox`, `ack`, `watch`, `status`, `sent`, `thread`, `peers` and `outbox` send and read; `revoke` and `rotate` manage keys. The header of `bin/sb-msg.mjs` describes the commands and their main options.
+- A send that can't go out yet is kept in a local outbox and retried (exit 75). If the relay refuses a message because this computer's clock is off, the message is kept for a retry once the clock is right.
+
+## `sagebrush-agent host`: a host for Autonomous agents
+
+`sagebrush-agent host ...` runs this computer as a host that keeps Autonomous agents running. It isn't needed for chatting with Claude or Codex in a Sagebrush page, and nothing above uses it.
+
+- `sagebrush-agent host run | pair | backup ... | restore ...` is for a Linux server with systemd, run as root.
+- `sagebrush-agent host --user run | pair | send | save | revoke` runs without root or systemd. Each agent's turns run as child processes with the pinned Claude Code, Codex or OpenCode, fetched on first use and checked like the agent's other pinned tools.
+- A paired host serves kernels, terminals and files to its fleet over an encrypted channel. It listens only on the loopback address unless set up otherwise.
+- `sagebrush-agent host --help` and `host --user --help` list the commands. Each release also attaches host bundles built in CI from its tag; `scripts/user-install.sh` (in the package) installs one from local files whose sha256 you give.
+- `sagebrush-agent fleet dev-init | dev-add-device` are development fixtures for dev.sagebrush.space only; they run only with `SB_FLEET_DEV=1` set.
+
 ## License
 
 Copyright (c) 2026 SageMath, Inc. Licensed under either of the

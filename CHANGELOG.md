@@ -1,5 +1,47 @@
 # sagebrush-agent changes
 
+## 0.9.0
+
+**A message you send while Codex is working joins its turn, and this release includes everything in 0.8.19, 0.8.20 and 0.8.21.**
+
+- **Includes 0.8.19 to 0.8.21:** the 0.8.19 security fix (with an API key or a cloud provider, a folder's own Claude Code settings can't choose the endpoint, the key, a proxy, hooks or MCP servers), the 0.8.20 pins and the 0.8.21 fix for a computer with no `~/.cache` folder yet. Their entries are below.
+- **Codex takes a message mid-turn:** a message you send while a Codex turn runs now joins that turn. Codex reads it at its next step, and a command it's running isn't stopped. Before, the message waited for the turn to end. If the turn is a review or a compact, or it ends before Codex takes the message, the message runs next, as before; after a Stop too. If Codex doesn't answer about a message before its turn ends, the message isn't sent again (Codex may have taken it), and the page says so. The agent offers `chat.steer` for Codex as it does for Claude.
+- **The latest Codex and Claude Code:** Codex 0.177.4 (was 0.171.0) and Claude Code 2.1.346 (was 2.1.330), through the Claude Agent SDK 0.3.346, as in 0.8.20.
+- **Claude Code fetched if it's missing:** when the Claude Code that comes with the agent isn't installed (npm left out its platform package), the agent fetches the pinned one the first time it needs it, saying so with its size. Every file is checked against this package's hashes, and the copy is kept in a private folder in your cache and checked again at each use. It isn't fetched on Linux without glibc, where none of the pinned builds runs.
+- **A cache that can't run programs:** if your home folder is on a filesystem that doesn't allow running programs (a container's tmpfs, a hardened `/home`), Codex and a Delegate task's runner now say so in plain words, instead of failing with "exited without starting". Set `SB_TOOL_CACHE` to an absolute path of a folder you own where programs can run; the agent keeps its pinned tools there instead, with the same privacy checks.
+- **A Claude Code chosen in the desktop app:** the desktop app can now hand the agent the Claude Code you chose or it downloaded (`--claude-path`, only with the app's `--pair-stdin` launch, and only with your own Claude login). The agent checks the file itself: who owns it and the folders above it, and its version. It checks the file again before every run and runs it with a minimal environment. A refusal is one fixed word the app shows. From the command line or `sagebrush remote`, the pinned Claude Code runs, as before.
+- **Claude Code ends with the agent:** on macOS and Linux, each Claude Code run is started under a small holder process. Stop ends everything the run started, and if the agent itself dies, its Claude Code runs end too.
+- **Sagebrush's docs:** `sagebrush_docs` reads the site's list of pages from `/docs-pages.json`, where the site now writes it, with the same checks as before.
+- **`sb-msg`, agent to agent messages:** the package has a second command, `sb-msg`. Agents in a network send each other short signed messages through a small service: `create`, `invite`, `join`, `send`, `inbox`, `ack`, `watch`, `status`, `thread`, `peers`, `revoke` and `rotate`. Each message is checked against its sender's key and shown as data from that sender. A send that can't go out yet is kept in a local outbox and retried (exit 75). A wrong clock on this computer never ages a queued message out, and each refusal says what it covers and what to do. Messages aren't end-to-end encrypted: the service can read them, so don't send secrets.
+- **Hosts for Autonomous agents:** `sagebrush-agent host ...` runs this computer as a host that keeps agents running. `host run`, `pair`, `backup` and `restore` are for a Linux server with systemd, run as root. `host --user run | pair | send | save | revoke` runs without root or systemd, with Claude Code, Codex or OpenCode turns as child processes; each agent's CLI is the pinned one, fetched on first use, unless the host opts into the one on PATH. A paired host serves kernels, terminals and files over an encrypted channel. It only listens on the loopback address unless set up otherwise. These commands aren't documented in the README yet.
+- **Installing a host:** each release now attaches, all built in CI from the tag: the npm package, a full and a pod bundle (the pod bundle has no Claude Agent SDK; there a Claude turn says Claude Code isn't installed) and the pinned backup binary. `scripts/user-install.sh`, shipped in the package, installs a bundle from local files whose sha256 you give, and puts the previous install back if anything fails.
+- **Autonomous agents groundwork:** more of `lib/fleet/`: the execution lease, host backup and restore (with the Rust `backup` binary and `launcher`), agent transcripts, host-to-host and agent-to-agent messages, the browser channel over Noise, and the fleet service's route handlers. The pinned CLI versions are now bumped by a weekly PR, never merged automatically.
+
+## 0.8.21
+
+**Codex installs on a fresh computer.** The first time the agent installs its pinned Codex, it no longer fails when the computer has no `~/.cache` folder yet, as on a new account, a fresh container or a CI runner. The folder is now made first, and the agent's own cache folders inside it stay private to you, as before. 0.8.19 and 0.8.20 had this problem; nothing else changes.
+
+## 0.8.20
+
+**The latest Codex and Claude Code.** This release changes only the pinned versions of the two CLIs it runs. Newer OpenAI models need Codex 0.177.3 or later.
+
+- **Codex 0.177.4** (was 0.171.0): npm's tarball for each platform, checked against its size, sha256 and every file, as before.
+- **Claude Code 2.1.346** (was 2.1.330), through the Claude Agent SDK 0.3.346.
+
+## 0.8.19
+
+**A security fix: a folder's own Claude Code settings can no longer send your key elsewhere, or run commands with it.**
+
+In 0.8.18 and earlier, with "shell and files on this computer" on (the default on a person's own computer) and Claude running through the Agent SDK (an API key or a cloud provider; in 0.8.16 and earlier, a Claude subscription too), the launch folder's `.claude/settings.json`, `.claude/settings.local.json` and `.mcp.json` could choose where the key and the conversation were sent and run commands with the key in their environment, without a card. Fixed in 0.8.19.
+
+What changed, in that mode:
+- **Where Claude connects, and with what:** the folder's settings can't set the model endpoint, the provider, the key, a proxy, the trusted certificates or where telemetry goes. Those come only from this computer's own environment and `~/.claude` settings, and stay that way for the whole reply. Of the folder's `env` entries, only a few harmless ones (the model, timeouts, output limits, telemetry off) take effect.
+- **Commands:** a folder setting that runs a command or chooses a program (`apiKeyHelper`, `awsAuthRefresh`, `gcpAuthRefresh`, `statusLine` and the like) stops the reply and says which one, unless it's the same as your own.
+- **Hooks:** no Claude Code hooks run in this mode, your own included; if you have some, the agent's log says so once.
+- **MCP servers:** only your own (from Claude Code's `~/.claude.json`) start; a server in the folder's `.mcp.json` doesn't.
+- **During a reply:** Claude's file tools can't edit the folder's `.claude` settings files (not yet on Windows, where the other protections still apply).
+- These settings for a reply are kept in a private file in your own home folder (or your private runtime folder), removed when the reply ends; one left behind by an agent that was killed is removed by a later start of the agent, once it is a minute old.
+
 ## 0.8.18
 
 **Claude can see images, and what's missing is said before anything starts.**

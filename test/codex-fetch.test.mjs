@@ -14,7 +14,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { CodexFetchError, FETCH, archiveBounds, cacheRoot, download, ensureCodex, memberPath, platformKey, tarSink, treeMatches } from "../lib/codex-fetch.mjs";
+import { CodexFetchError, FETCH, archiveBounds, cacheRoot, download, ensureCodex, memberPath, platformKey, privateDirs, tarSink, treeMatches } from "../lib/codex-fetch.mjs";
 
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 
@@ -454,4 +454,15 @@ test("every request: no credentials or cookies, and redirects never followed by 
       assert.deepEqual(names, ["accept"]);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a home with no ~/.cache yet (a fresh account, container or CI runner): the cache's parent is made, and the Codex cache directories under it are private", { skip: process.platform === "win32" && "POSIX modes" }, () => {
+  const home = mkdtempSync(join(tmpdir(), "codex-nocache-"));
+  try {
+    const root = cacheRoot({}, "linux", home);
+    assert.equal(existsSync(join(home, ".cache")), false);
+    privateDirs(root);
+    assert.ok(lstatSync(join(home, ".cache")).isDirectory());
+    for (const d of [join(home, ".cache", "sagebrush-agent"), root]) assert.equal(lstatSync(d).mode & 0o777, 0o700, d);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

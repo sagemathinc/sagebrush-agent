@@ -923,6 +923,22 @@ itemv7() { # (#883) a verified file on another device than the clock probe (a mo
     || { grep "proof:" trace.txt; fail "files on another device than the probe were recorded from their read"; return 1; }
   expect 0 $B status C || return 1; grep -q " 0 changed" out.txt || fail "after it, status sees changes"
 }
+itemv9() { # (#886) an unchanged plain pull reads each verified file once: the bytes it reads from the folder equal the
+  # files' total size. On a build that reads a verified blob again in the restore, it reads more (needs strace, Linux)
+  command -v strace >/dev/null || { echo "(v9) skipped: no strace"; return 0; }
+  head -c 3000000 /dev/urandom > A/big && touch -d "2 hours ago" A/x A/z A/d/k A/big && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  # (past the racy window: the files the first pull wrote are then old enough to be recorded from one verifying read;
+  #  their metadata is HEAD's already, so nothing is rewritten or read back)
+  sleep 3
+  strace -f -y -e trace=read,pread64,readv,preadv -o strace.txt $B pull --to C --delete >out.txt 2>err.txt \
+    || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  local c want got; c=$(cd C && pwd -P)
+  want=$(python3 -c 'import os,sys
+print(sum(os.lstat(os.path.join(r,f)).st_size for r,_,fs in os.walk(sys.argv[1]) for f in fs if os.path.isfile(os.path.join(r,f))))' "$c")
+  got=$(grep -F "<$c/" strace.txt | grep -oE '= [0-9]+$' | awk '{s+=$2} END {print s+0}')
+  [ "$got" = "$want" ] || fail "an unchanged plain pull read $got bytes from the folder; its files hold $want"
+}
 itemp5() { # (#884, #877 HOLD) a clock probe this CLI recorded and a crash left behind is removed by its recorded name
   # on the next backup (also a dry one, so it isn't counted as a change) or pull, and never pushed; a person's own
   # files of probe-like names, empty or not, are never touched
@@ -1398,9 +1414,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

@@ -1,5 +1,12 @@
 # sagebrush-agent changes
 
+## 0.8.20
+
+**The latest Codex and Claude Code.** This release changes only the pinned versions of the two CLIs it runs. Newer OpenAI models need Codex 0.177.3 or later.
+
+- **Codex 0.177.4** (was 0.171.0): npm's tarball for each platform, checked against its size, sha256 and every file, as before.
+- **Claude Code 2.1.346** (was 2.1.330), through the Claude Agent SDK 0.3.346.
+
 ## 0.8.19
 
 **A security fix: a folder's own Claude Code settings can no longer send your key elsewhere, or run commands with it.**

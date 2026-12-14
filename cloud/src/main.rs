@@ -2532,24 +2532,24 @@ fn probe_clock(dir: &Path, state_dir: &Path) -> Option<(i64, u64)> {
     // (a secret only the probe and its record hold, not in the name: an inode number can be reused once the probe is
     //  gone, so a file made later under the same name may have the probe's device and inode (#896))
     let secret: String = rand[8..].iter().map(|b| format!("{b:02x}")).collect();
-    // (recorded first: one small file per probe under the state directory's probes/, holding the probe's path)
-    let list = state_dir.join("probes");
-    std::fs::create_dir_all(&list).ok()?;
-    let entry = list.join(p.file_name()?);
-    std::fs::write(&entry, probe_record(&p, None)).ok()?;
-    let md = make_probe(&p, &entry, &secret);
+    // (recorded first: one small file per probe under the state directory's probes/, holding the probe's path; that
+    //  directory only if it is a real one of this user's, never a symlink (#973): otherwise no probe is made)
+    let list = ProbeDir::open(state_dir, true)?;
+    let entry = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.file_name()?)).ok()?;
+    list.write(&entry, &probe_record(&p, None)).ok()?;
+    let md = make_probe(&p, &list, &entry, &secret);
     // (only a probe this call created is removed: a file already at the name (the create failed with AlreadyExists)
     //  isn't ours (#914))
     if !md.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
         let _ = std::fs::remove_file(&p);
     }
-    let _ = std::fs::remove_file(&entry);
+    list.unlink(&entry);
     let md = md.ok()?;
     // (test hooks: SBCLOUD_TEST_PROBE_OTHER_DEV=1 records another device for the probe, as for a folder on a mount
     //  the probe isn't on; SBCLOUD_TEST_PROBE_KEEP=1 leaves the probe and its record behind, as a crash would)
     #[cfg(feature = "test-index-hooks")]
     if std::env::var_os("SBCLOUD_TEST_PROBE_KEEP").is_some() {
-        let _ = make_probe(&p, &entry, &secret);
+        let _ = make_probe(&p, &list, &entry, &secret);
     }
     #[cfg(feature = "test-index-hooks")]
     let dev = if std::env::var_os("SBCLOUD_TEST_PROBE_OTHER_DEV").is_some() { dev ^ 1 } else { dev };
@@ -2568,13 +2568,122 @@ fn probe_clock(_: &Path, _: &Path) -> Option<(i64, u64)> {
 /// alone) so it names this very file: its device, its inode and the secret. The probe's metadata, read after the
 /// write, so its ctime is the filesystem's clock.
 #[cfg(unix)]
-fn make_probe(p: &Path, entry: &Path, secret: &str) -> std::io::Result<std::fs::Metadata> {
+fn make_probe(p: &Path, list: &ProbeDir, entry: &std::ffi::CStr, secret: &str) -> std::io::Result<std::fs::Metadata> {
     use std::os::unix::fs::MetadataExt;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p)?;
     std::io::Write::write_all(&mut f, secret.as_bytes())?;
     let m = f.metadata()?;
-    let _ = std::fs::write(entry, probe_record(p, Some((m.dev(), m.ino(), secret))));
+    let _ = list.write(entry, &probe_record(p, Some((m.dev(), m.ino(), secret))));
     Ok(m)
+}
+
+/// The state directory's probes/ (the clock probes' records), held open: a real directory of this user's, opened
+/// without following a symlink, so every record is read, written and removed through this one handle and nothing
+/// outside it is ever touched (#973: with probes/ a symlink to another folder, cleanup removed aged files there).
+#[cfg(unix)]
+struct ProbeDir(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+impl ProbeDir {
+    /// `state_dir`'s probes/, made first (0700) with `create`. None if it is missing, isn't a directory, is a symlink,
+    /// or belongs to someone else.
+    fn open(state_dir: &Path, create: bool) -> Option<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        let path = state_dir.join("probes");
+        if create {
+            let mut b = std::fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            let _ = b.create(&path);
+        }
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: a NUL-terminated path; the descriptor is owned below.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` was just opened here.
+        let dir = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid descriptor and a stat buffer of the right type.
+        let ok = unsafe { libc::fstat(dir.0.as_raw_fd(), &mut st) } == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            // SAFETY: geteuid has no preconditions.
+            && st.st_uid == unsafe { libc::geteuid() };
+        ok.then_some(dir)
+    }
+    /// The entry `name` itself, not followed.
+    fn stat(&self, name: &std::ffi::CStr) -> Option<libc::stat> {
+        use std::os::fd::AsRawFd;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid directory descriptor, a NUL-terminated name, and a stat buffer of the right type.
+        ((unsafe { libc::fstatat(self.0.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }) == 0).then_some(st)
+    }
+    /// Up to `max` bytes of the regular file `name` (never followed, never blocking on a FIFO).
+    fn read(&self, name: &std::ffi::CStr, max: u64) -> Option<Vec<u8>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: as above; the descriptor is owned by the File below.
+        let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` was just opened here.
+        let f = unsafe { std::fs::File::from_raw_fd(fd) };
+        if !f.metadata().is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        let mut out = vec![];
+        std::io::Read::read_to_end(&mut std::io::Read::take(f, max), &mut out).ok()?;
+        Some(out)
+    }
+    /// Write `bytes` as the whole of `name` (created 0600 if missing; a symlink there fails).
+    fn write(&self, name: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: as above; the descriptor is owned by the File below.
+        let fd = unsafe {
+            libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint)
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just opened here.
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        std::io::Write::write_all(&mut f, bytes)
+    }
+    fn unlink(&self, name: &std::ffi::CStr) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid directory descriptor and a NUL-terminated name.
+        let _ = unsafe { libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0) };
+    }
+    /// The entries' names (not . or ..).
+    fn names(&self) -> Vec<std::ffi::CString> {
+        use std::os::fd::AsRawFd;
+        let mut out = vec![];
+        // SAFETY: dup of a valid descriptor; fdopendir takes ownership of the copy, closedir releases it.
+        unsafe {
+            let fd = libc::dup(self.0.as_raw_fd());
+            if fd < 0 {
+                return out;
+            }
+            let d = libc::fdopendir(fd);
+            if d.is_null() {
+                libc::close(fd);
+                return out;
+            }
+            loop {
+                let e = libc::readdir(d);
+                if e.is_null() {
+                    break;
+                }
+                let name = std::ffi::CStr::from_ptr((*e).d_name.as_ptr());
+                if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                    out.push(name.to_owned());
+                }
+            }
+            libc::closedir(d);
+        }
+        out
+    }
 }
 
 /// A probe's record: its absolute path, then (once the probe exists) its device, its inode and the secret it holds,
@@ -2659,27 +2768,34 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
 /// another process's probe in flight.
 #[cfg(unix)]
 fn clean_probes(state_dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(state_dir.join("probes")) else { return };
+    // (only a real probes/ directory of this user's: never through a symlink (#973))
+    let Some(list) = ProbeDir::open(state_dir, false) else { return };
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-    for e in rd.flatten() {
-        #[cfg(feature = "test-index-hooks")]
-        let old = if std::env::var_os("SBCLOUD_TEST_PROBE_AGE_0").is_some() { std::time::SystemTime::now() } else { old };
-        if e.metadata().and_then(|m| m.modified()).map_or(true, |t| t > old) {
+    #[cfg(feature = "test-index-hooks")]
+    let old = if std::env::var_os("SBCLOUD_TEST_PROBE_AGE_0").is_some() { std::time::SystemTime::now() } else { old };
+    let old = old.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    for name in list.names() {
+        // (only regular files, by their own times: a FIFO or anything else there is left alone, never opened (#973))
+        let Some(st) = list.stat(&name) else { continue };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_mtime as i64 > old {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(e.path()) {
+        if let Some(bytes) = list.read(&name, 8192) {
             let mut parts = bytes.split(|&b| b == 0);
             let path = parts.next().map(|p| PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(p.to_vec())));
             let num = |x: Option<&[u8]>| x.and_then(|x| std::str::from_utf8(x).ok()).and_then(|x| x.parse::<u64>().ok());
             let (dev, ino) = (num(parts.next()), num(parts.next()));
             let secret = parts.next().filter(|x| x.len() == 32 && x.iter().all(u8::is_ascii_hexdigit));
             if let (Some(path), Some(dev), Some(ino), Some(secret)) = (path, dev, ino, secret) {
-                if path.is_absolute() && path.file_name() == Some(e.file_name().as_os_str()) {
+                if path.is_absolute() && path.file_name().map(std::os::unix::ffi::OsStrExt::as_bytes) == Some(name.to_bytes()) {
                     remove_probe(&path, dev, ino, secret);
                 }
             }
         }
-        let _ = std::fs::remove_file(e.path());
+        // (the record goes, if it is still the regular file looked at)
+        if list.stat(&name).is_some_and(|now| now.st_ino == st.st_ino && now.st_dev == st.st_dev) {
+            list.unlink(&name);
+        }
     }
 }
 

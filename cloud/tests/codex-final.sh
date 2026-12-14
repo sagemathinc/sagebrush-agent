@@ -1257,6 +1257,23 @@ itemp9() { # (#903) cleanup re-checks the very file right before the unlink, aga
   SBCLOUD_TEST_PROBE_AGE_0=1 SBCLOUD_TEST_PROBE_SWAP=1 $SBH sync C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the sync failed"; return 1; }
   [ "$(cat "$p" 2>/dev/null)" = mine ] || fail "a file renamed over the probe between the checks and the unlink was removed"
 }
+itemp10() { # (#973) the state directory's probes/ replaced by a symlink to another folder: nothing there is touched (an
+  # hour-old notes.txt stays), and pulls and syncs still work (without a clock probe, every verified file is read back)
+  local HOME; ownhome || { fail "couldn't make the row's HOME"; return 1; }
+  expect 0 $B pull --to C --delete || return 1
+  mkdir X && echo notes > X/notes.txt && touch -d "1 hour ago" X/notes.txt
+  rm -rf ~/.sb-cloud/probes && ln -s "$(pwd -P)/X" ~/.sb-cloud/probes
+  expect 0 $B pull --to C --delete || return 1
+  echo more > C/more && expect 0 $B sync C || return 1
+  [ "$(cat X/notes.txt 2>/dev/null)" = notes ] || fail "a file in the folder probes/ points to was removed"
+}
+itemp11() { # (#973) an hour-old FIFO in probes/ is left alone and never opened: a pull doesn't block on it
+  local HOME; ownhome || { fail "couldn't make the row's HOME"; return 1; }
+  expect 0 $B pull --to C --delete || return 1
+  mkdir -p ~/.sb-cloud/probes && mkfifo ~/.sb-cloud/probes/ff && touch -h -d "1 hour ago" ~/.sb-cloud/probes/ff
+  timeout -k 5 60 $B pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed or blocked on the FIFO"; return 1; }
+  [ -p ~/.sb-cloud/probes/ff ] || fail "the FIFO was removed"
+}
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
   # unchanged (a record stamped on this machine's clock would be 10 s too early to vouch for anything)
@@ -1436,9 +1453,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

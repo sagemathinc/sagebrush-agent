@@ -2526,6 +2526,9 @@ fn probe_clock(dir: &Path, state_dir: &Path) -> Option<(i64, u64)> {
     let mut rand = [0_u8; 24];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").ok()?, &mut rand).ok()?;
     let p = at.join(format!(".sb-cloud-clock-{}-{:016x}", std::process::id(), u64::from_le_bytes(rand[..8].try_into().ok()?)));
+    // (test hook: SBCLOUD_TEST_PROBE_NAME fixes the probe's name, so a row can put a file there first)
+    #[cfg(feature = "test-index-hooks")]
+    let p = std::env::var_os("SBCLOUD_TEST_PROBE_NAME").map(|n| at.join(n)).unwrap_or(p);
     // (a secret only the probe and its record hold, not in the name: an inode number can be reused once the probe is
     //  gone, so a file made later under the same name may have the probe's device and inode (#896))
     let secret: String = rand[8..].iter().map(|b| format!("{b:02x}")).collect();
@@ -2535,7 +2538,11 @@ fn probe_clock(dir: &Path, state_dir: &Path) -> Option<(i64, u64)> {
     let entry = list.join(p.file_name()?);
     std::fs::write(&entry, probe_record(&p, None)).ok()?;
     let md = make_probe(&p, &entry, &secret);
-    let _ = std::fs::remove_file(&p);
+    // (only a probe this call created is removed: a file already at the name (the create failed with AlreadyExists)
+    //  isn't ours (#914))
+    if !md.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+        let _ = std::fs::remove_file(&p);
+    }
     let _ = std::fs::remove_file(&entry);
     let md = md.ok()?;
     // (test hooks: SBCLOUD_TEST_PROBE_OTHER_DEV=1 records another device for the probe, as for a folder on a mount
@@ -2581,17 +2588,65 @@ fn probe_record(p: &Path, id: Option<(u64, u64, &str)>) -> Vec<u8> {
     v
 }
 
-/// Whether the regular file at `path` (never followed through a symlink, never blocking on a FIFO) is on device `dev`
-/// with inode `ino` and holds exactly `secret`. At most one byte more than the secret is read.
+/// Remove the probe at `path` if it is still the very file its record names: a regular file on device `dev` with
+/// inode `ino`, holding exactly `secret`. Every check and the unlink are made against one handle on its directory,
+/// opened without following a symlink (#903: separate path lookups let someone who can write that directory rename
+/// another file over the name, or swap the directory, between the check and the unlink), and the inode is checked
+/// again right before the unlink.
 #[cfg(unix)]
-fn holds_secret(path: &Path, dev: u64, ino: u64, secret: &[u8]) -> bool {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else { return false };
-    if !f.metadata().is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
-        return false;
+fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
+    let (Ok(cparent), Ok(cname)) = (std::ffi::CString::new(parent.as_os_str().as_bytes()), std::ffi::CString::new(name.as_bytes())) else { return };
+    // SAFETY: a NUL-terminated path; the descriptor is owned below.
+    let dfd = unsafe { libc::open(cparent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if dfd < 0 {
+        return;
+    }
+    // SAFETY: `dfd` is a descriptor this function just opened.
+    let dir = unsafe { OwnedFd::from_raw_fd(dfd) };
+    // (the entry itself, not followed: a regular file with the recorded device and inode)
+    let same = |dir: &OwnedFd| -> bool {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid directory descriptor, a NUL-terminated name, and a stat buffer of the right type.
+        (unsafe { libc::fstatat(dir.as_raw_fd(), cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && st.st_dev as u64 == dev
+            && st.st_ino as u64 == ino
+    };
+    if !same(&dir) {
+        return;
+    }
+    // SAFETY: as above; the descriptor is owned by the File below.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), cname.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: `fd` was just opened here.
+    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !f.metadata().is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
+            return;
+        }
     }
     let mut got = Vec::with_capacity(secret.len() + 1);
-    std::io::Read::read_to_end(&mut std::io::Read::take(f, secret.len() as u64 + 1), &mut got).is_ok() && got == secret
+    if std::io::Read::read_to_end(&mut std::io::Read::take(f, secret.len() as u64 + 1), &mut got).is_err() || got != secret {
+        return;
+    }
+    // (test hook: SBCLOUD_TEST_PROBE_SWAP=1 renames `<name>.swap` over the probe here, between the checks and the
+    //  unlink, as someone writing the directory could)
+    #[cfg(feature = "test-index-hooks")]
+    if std::env::var_os("SBCLOUD_TEST_PROBE_SWAP").is_some() {
+        let mut swap = name.to_os_string();
+        swap.push(".swap");
+        let _ = std::fs::rename(parent.join(swap), path);
+    }
+    if same(&dir) {
+        // SAFETY: a valid directory descriptor and a NUL-terminated name.
+        let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), 0) };
+    }
 }
 
 /// Remove the clock probes this CLI recorded under `state_dir`'s probes/ and a crash left behind. A recorded file is
@@ -2604,7 +2659,6 @@ fn holds_secret(path: &Path, dev: u64, ino: u64, secret: &[u8]) -> bool {
 /// another process's probe in flight.
 #[cfg(unix)]
 fn clean_probes(state_dir: &Path) {
-    use std::os::unix::fs::MetadataExt;
     let Ok(rd) = std::fs::read_dir(state_dir.join("probes")) else { return };
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
     for e in rd.flatten() {
@@ -2620,12 +2674,8 @@ fn clean_probes(state_dir: &Path) {
             let (dev, ino) = (num(parts.next()), num(parts.next()));
             let secret = parts.next().filter(|x| x.len() == 32 && x.iter().all(u8::is_ascii_hexdigit));
             if let (Some(path), Some(dev), Some(ino), Some(secret)) = (path, dev, ino, secret) {
-                let ours = path.is_absolute()
-                    && path.file_name() == Some(e.file_name().as_os_str())
-                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino)
-                    && holds_secret(&path, dev, ino, secret);
-                if ours {
-                    let _ = std::fs::remove_file(&path);
+                if path.is_absolute() && path.file_name() == Some(e.file_name().as_os_str()) {
+                    remove_probe(&path, dev, ino, secret);
                 }
             }
         }

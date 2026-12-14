@@ -252,7 +252,9 @@ test("a canonical read erases a whole UTF-8 character with one Backspace (IUTF8,
 });
 
 test("the configured environment reaches the command exactly (no wrapper shell, Codex #507): SHELLOPTS, PWD, SB_PTY_BASH_ENV", { skip: !BUN && "no bun" }, async () => {
-  const run = async (cmd, env) => { const { p } = setup({ cmd, env }); const s = fakeStream(); await within(p.run(s), "the run"); return s; };
+  // (60 s, not the default 20: what's asserted is the environment, never a duration; each run starts bun and a PTY, and a
+  //  loaded machine took over 20 s for one of them, where the whole test takes about 13 idle)
+  const run = async (cmd, env) => { const { p } = setup({ cmd, env }); const s = fakeStream(); await within(p.run(s), "the run", 60_000); return s; };
   const ran = await run(["printf", "ran"], { SHELLOPTS: "noexec" });
   assert.match(ran.out, /ran/);
   assert.deepEqual(ran.closes, [["done", "exited 0"]]);

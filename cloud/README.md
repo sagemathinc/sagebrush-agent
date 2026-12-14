@@ -52,6 +52,20 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both 
 Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the
 pull finished.
 
+**A folder pulled from a sub-path** (`pull foo/blah --to S`) holds only that subtree, fetching only its chunks, like a
+sparse checkout. Its state records the prefix (`foo/blah`) and the snapshot whose `/foo/blah` it last matched, and
+`push`, `sync` and `status` work on that subtree only:
+
+- `push S` backs S up as `/foo/blah` and grafts it into HEAD's tree; nothing else in HEAD changes. It is stale (exit
+  3) only when HEAD's `/foo/blah` changed since S last matched it: others' changes elsewhere in the volume don't
+  count. `--force` replaces `/foo/blah` only (if someone removed `/foo`, it comes back holding just `blah`).
+- `sync S`: up to date, a push of the subtree, or a pull of it (with `--delete`), as for a whole folder. When both S
+  and HEAD's `/foo/blah` changed, it stops with exit 4: a merge within a sub-path, and `push --keep-both`, aren't
+  supported yet.
+- `status S` lists S's changes as paths under `/foo/blah`, and says whether HEAD's `/foo/blah` changed since.
+- Deleting every file in S and pushing leaves `/foo/blah` as an empty directory in HEAD; `rm foo/blah` removes it.
+- A whole pull into S (`pull --to S --delete`) makes it a whole folder again.
+
 ## How changes are detected
 
 A file is unchanged if its size, mtime, ctime and inode all match its node in HEAD, as restic does. Two refinements:

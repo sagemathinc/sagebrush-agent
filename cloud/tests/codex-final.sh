@@ -1203,6 +1203,32 @@ itemsp6() { # (#913 Codex 1) two commands update the folder state at once: a who
   grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
   [ "$(gen)" = "$g" ] || fail "HEAD moved"
 }
+itemsc1() { # (#898) a pull that clearly won't fit refuses before writing anything (free space faked by the hook):
+  # a whole pull, sync's pull side, and a sub-path pull; a plan says so; enough space passes; --no-space-check proceeds;
+  # the margin refuses 5 bytes into 7 free (a small pull needs twice its size) and passes 5 into 10
+  needhooks || return 1
+  head -c 3000000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  mkdir C
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull --to C >out.txt 2>err.txt && { fail "a pull of about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "this pull needs about" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  [ -z "$(ls -A C)" ] || { fail "the refused pull wrote $(ls -A C | tr '\n' ' ')"; return 1; }
+  [ -z "$(ls ~/.sb-cloud/index/"$SBCLOUD_NAME"-* 2>/dev/null)" ] || { fail "the refused pull made a local index"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH sync C >out.txt 2>err.txt && { fail "a sync pulling about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "this pull needs about" err.txt || { tail -n 3 err.txt; fail "sync's refusal didn't say why"; return 1; }
+  [ -z "$(ls -A C)" ] || { fail "the refused sync wrote $(ls -A C | tr '\n' ' ')"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull --to C --plan >out.txt 2>err.txt || { tail -n 3 err.txt; fail "a plan that wouldn't fit failed"; return 1; }
+  grep -q "would be refused" out.txt || { tail -n 3 out.txt; fail "the plan didn't say the pull would be refused"; return 1; }
+  [ -z "$(ls -A C)" ] || { fail "the plan wrote something"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=100000000 $SBH pull --to D >out.txt 2>err.txt || { tail -n 3 err.txt; fail "a pull with enough space failed"; return 1; }
+  cmp -s A/big D/big || { fail "the pull with enough space differs"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH --no-space-check pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "--no-space-check didn't proceed"; return 1; }
+  cmp -s A/big C/big || { fail "the --no-space-check pull differs"; return 1; }
+  # (a sub-path pull of d, whose one file is 5 bytes)
+  SBCLOUD_TEST_FREE_BYTES=7 $SBH pull d --to S >out.txt 2>err.txt && { fail "5 bytes into 7 free passed: no margin"; return 1; }
+  [ -z "$(ls -A S 2>/dev/null)" ] || { fail "the refused sub-path pull wrote $(ls -A S | tr '\n' ' ')"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=10 $SBH pull d --to S >out.txt 2>err.txt || { tail -n 3 err.txt; fail "5 bytes into 10 free was refused"; return 1; }
+  [ "$(cat S/k)" = keep ] || fail "the sub-path pull with enough space didn't restore k"
+}
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
   # unchanged (a record stamped on this machine's clock would be 10 s too early to vouch for anything)
@@ -1382,9 +1408,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

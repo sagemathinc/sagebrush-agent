@@ -48,6 +48,10 @@ struct Cli {
     /// base, instead of reading every existing file. Not yet safe against every local change (see the README)
     #[arg(long, global = true)]
     fast_pull: bool,
+    /// Don't refuse a pull that looks too big for the destination's free space (estimates can be off: compression,
+    /// sparse files, quotas)
+    #[arg(long, global = true)]
+    no_space_check: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -1268,7 +1272,9 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         Ok(t) if rel.is_empty() && node.is_dir() => Some(t),
         _ => None,
     };
-    let (counts, bytes, stamp) = restore_folder(s, repo, whole.as_deref(), &snap, ls, &dest, &mut ropts, plan, out)?;
+    // (free space is read where the files will land: the folder, or a single file's directory)
+    let space_at = if node.is_dir() { target.clone() } else { target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")) };
+    let (counts, bytes, stamp) = restore_folder(s, repo, whole.as_deref(), &space_at, &snap, ls, &dest, &mut ropts, plan, out)?;
     out.put("restore_files", counts);
     out.say(format!("plan: {} to restore", human(bytes)));
     out.put("restore_bytes", bytes);
@@ -2127,6 +2133,50 @@ fn check_case_collisions(repo: &Repo, node: &rustic_core::repofile::Node, dir: &
 
 /// --fast-pull, set once from the command line.
 static FAST_PULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--no-space-check`: pulls skip `fits`.
+static NO_SPACE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The bytes free to this user on the filesystem holding `at` (statvfs: `f_bavail * f_frsize`), or None if that
+/// can't be read. (With the test hooks built in, `SBCLOUD_TEST_FREE_BYTES` stands in for it.)
+#[cfg(unix)]
+fn free_bytes(at: &Path) -> Option<u64> {
+    #[cfg(feature = "test-index-hooks")]
+    if let Some(n) = std::env::var("SBCLOUD_TEST_FREE_BYTES").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Some(n);
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(at.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a struct of the right type, both owned here.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+#[cfg(not(unix))]
+fn free_bytes(_: &Path) -> Option<u64> {
+    None
+}
+
+/// Whether a restore writing about `need` bytes fits where `at` is: `Err` with the message when it clearly doesn't
+/// (#898: refuse before changing anything, rather than fail part-way). A margin covers files being replaced, which keep
+/// their old blocks until the end: 5% of `need`, and at least `need` itself up to 1 GiB, so a small pull isn't refused
+/// on a nearly full disk that holds it twice over. Free space that can't be read passes. `--no-space-check` skips it.
+fn fits(at: &Path, need: u64) -> std::result::Result<(), String> {
+    if need == 0 || NO_SPACE_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let Some(free) = free_bytes(at) else { return Ok(()) };
+    let margin = (need / 20).max(need.min(1 << 30));
+    if need.saturating_add(margin) <= free {
+        return Ok(());
+    }
+    Err(format!(
+        "this pull needs about {} (and a margin of {} while files are replaced), but only {} is free where {} is. \
+         Nothing was changed. Free some space, or run it again with --no-space-check to try anyway (the estimate \
+         can be off: compression, sparse files, quotas)",
+        human(need), human(margin), human(free), at.display()))
+}
 
 /// Which existing files a pull into the synced folder `dir` may trust without reading, so that a routine pull costs
 /// in proportion to what changed, not to the folder's size (a hard requirement: 10 TB folders). The restore asks
@@ -2279,6 +2329,24 @@ fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
 #[cfg(not(feature = "test-index-hooks"))]
 fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
 
+/// After planning a restore of `need` bytes into `at`: a real pull that clearly won't fit stops here, before it
+/// changes anything (#898, #969: the plan is made dry, so the planner hasn't yet made a folder or, with --delete,
+/// removed anything); a plan says so and goes on.
+fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()> {
+    match fits(at, need) {
+        Ok(()) => Ok(()),
+        Err(why) if dry => {
+            out.say(format!("plan: this would be refused: {why}"));
+            out.put("too_big", &why);
+            Ok(())
+        }
+        Err(why) => {
+            out.put("too_big", &why);
+            bail!(why)
+        }
+    }
+}
+
 /// Restore `target` (its listing `ls`) into `dest`, and with `dry`, only plan it. `whole`: the folder's canonical
 /// path when this restores the whole volume into a folder (the only case the fast path applies to).
 ///
@@ -2291,15 +2359,18 @@ fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
 /// stamp to record: `Some` only on a system without the local index (not unix); on unix none, so files are trusted
 /// only per file, by their index records (#780).
 #[allow(clippy::too_many_arguments)]
-fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
     let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
     // (every whole-folder pull on unix records the local index, with or without --fast-pull (#783): the next backup
     //  trusts its files per file, never by a folder-wide time. A path inside the volume, or another system, doesn't)
     let Some(dir) = whole.filter(|_| cfg!(unix)) else {
         ropts.verify_existing = true;
-        let plan = repo.prepare_restore(ropts, ls.clone(), dest, dry).map_err(|e| anyhow!("{e}"))?;
+        // (planned dry, then checked, then the planner's changes made: see space_or_refuse)
+        let plan = repo.prepare_restore(ropts, ls.clone(), dest, true).map_err(|e| anyhow!("{e}"))?;
         let r = (restore_counts(&plan), plan.restore_size);
+        space_or_refuse(space_at, plan.restore_size, dry, out)?;
         if !dry {
+            plan.apply_pending(dest, ropts).map_err(|e| anyhow!("{e}"))?;
             repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
             // (no local index on this system: the folder-wide stamp for the next backup)
             if whole.is_some() {
@@ -2336,11 +2407,12 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
     //  are both older than this by the racy window (see index::proven_by_read). None: every such file is read back)
     let t0 = if dry { None } else { fs_now(dir, &state_dir) };
     let plan = match (&rule, &ix) {
-        (Some(r), Some(ix)) => repo.prepare_restore_trusting(ropts, ls.clone(), dest, dry, &mut |p, n, md| {
+        // (planned dry, then checked, then the planner's changes made: see space_or_refuse)
+        (Some(r), Some(ix)) => repo.prepare_restore_trusting(ropts, ls.clone(), dest, true, &mut |p, n, md| {
             test_hook("in-trust", dir, Some(p));
             r.trusts(ix, &damaged, p, n, md)
         }),
-        _ => repo.prepare_restore_trusting(ropts, ls.clone(), dest, dry, &mut |p, _, _| {
+        _ => repo.prepare_restore_trusting(ropts, ls.clone(), dest, true, &mut |p, _, _| {
             test_hook("in-trust", dir, Some(p));
             false
         }),
@@ -2352,9 +2424,11 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, target: &Snaps
         out.put("verify_all", why);
     }
     let r = (restore_counts(&plan), plan.restore_size);
+    space_or_refuse(space_at, plan.restore_size, dry, out)?;
     if dry {
         return Ok((r.0, r.1, None));
     }
+    plan.apply_pending(dest, ropts).map_err(|e| anyhow!("{e}"))?;
     // (a damaged or missing index is replaced by a new one, filled by this pull)
     let mut ix = match ix.filter(|_| !damaged.get()) {
         Some(ix) => ix,
@@ -2924,7 +2998,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
-    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), &snap, ls, &dest, &mut ropts, false, out)?;
+    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), dir, &snap, ls, &dest, &mut ropts, false, out)?;
     out.put("restore_files", counts);
     set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), client: String::new(), state_version: STATE_VERSION, prefix: None })?;
     out.put("pulled", id);
@@ -3022,6 +3096,7 @@ fn main() {
         std::process::exit(2);
     }
     FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
+    NO_SPACE_CHECK.store(cli.no_space_check, std::sync::atomic::Ordering::Relaxed);
     let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {

@@ -2159,7 +2159,7 @@ fn free_bytes(_: &Path) -> Option<u64> {
 }
 
 /// Whether a restore writing about `need` bytes fits where `at` is: `Err` with the message when it clearly doesn't
-/// (#898: refuse before writing anything, rather than fail part-way). A margin covers files being replaced, which keep
+/// (#898: refuse before writing any file, rather than fail part-way; the planner has made missing directories by then). A margin covers files being replaced, which keep
 /// their old blocks until the end: 5% of `need`, and at least `need` itself up to 1 GiB, so a small pull isn't refused
 /// on a nearly full disk that holds it twice over. Free space that can't be read passes. `--no-space-check` skips it.
 fn fits(at: &Path, need: u64) -> std::result::Result<(), String> {
@@ -2173,7 +2173,7 @@ fn fits(at: &Path, need: u64) -> std::result::Result<(), String> {
     }
     Err(format!(
         "this pull needs about {} (and a margin of {} while files are replaced), but only {} is free where {} is. \
-         Nothing was written. Free some space, or run it again with --no-space-check to try anyway (the estimate \
+         No file was written (only missing folders may have been made). Free some space, or run it again with --no-space-check to try anyway (the estimate \
          can be off: compression, sparse files, quotas)",
         human(need), human(margin), human(free), at.display()))
 }

@@ -2660,7 +2660,7 @@ struct ProbeDir(std::os::fd::OwnedFd);
 #[cfg(unix)]
 impl ProbeDir {
     /// `state_dir`'s probes/, made first (0700) with `create`. None if it is missing, isn't a directory, is a symlink,
-    /// or belongs to someone else.
+    /// belongs to someone else, or others can write to it (group or other write bit).
     fn open(state_dir: &Path, create: bool) -> Option<Self> {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::ffi::OsStrExt;
@@ -2683,7 +2683,8 @@ impl ProbeDir {
         let ok = unsafe { libc::fstat(dir.0.as_raw_fd(), &mut st) } == 0
             && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
             // SAFETY: geteuid has no preconditions.
-            && st.st_uid == unsafe { libc::geteuid() };
+            && st.st_uid == unsafe { libc::geteuid() }
+            && (st.st_mode & 0o022) == 0;
         ok.then_some(dir)
     }
     /// The entry `name` itself, not followed.

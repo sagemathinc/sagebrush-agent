@@ -13,9 +13,9 @@
 // Every option may also be given as --network N. Exit codes: 0 ok; send: 75 held in the outbox for retry, 1 refused
 // for good; watch: 1 timed out, 2 a fatal configuration or authentication error.
 import { readFileSync } from "node:fs";
-import { TAGS, b64u, fingerprint, generateKeys, sign, verify } from "../lib/msg/proto.mjs";
+import { ID_RE, TAGS, b64u, fingerprint, generateKeys, sign, verify } from "../lib/msg/proto.mjs";
 import {
-  attempt, buildRecord, call, flush, joinWith, loadAgent, loadPins, makeInvite, openWatch, outboxList, outboxPut, parsePrivate, readPrivate, register, savePins, saveMembership, unsigned, verifyChain, verifyRecord,
+  attempt, buildRecord, call, explain, flush, joinWith, loadAgent, loadPins, makeInvite, openWatch, outboxList, outboxPut, parsePrivate, readPrivate, refusalText, register, rememberThreads, threadOf, savePins, saveMembership, unsigned, verifyChain, verifyRecord,
 } from "../lib/msg/client.mjs";
 
 const NOT_SECRET = "sb-msg isn't for secrets: the service can read message bodies (end-to-end sealing is v2).";
@@ -26,6 +26,10 @@ function parse(argv) {
   const args = [], opt = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    // ("--" ends the options; a message id, 22 base64url characters, is an argument even when it starts with "-",
+    //  #879 run 1: `sb-msg ack -4_pj...` was read as an option and refused as a usage error)
+    if (a === "--") { args.push(...argv.slice(i + 1)); break; }
+    if (ID_RE.test(a)) { args.push(a); continue; }
     if (a.startsWith("--")) {
       const k = a.slice(2);
       if (["urgent", "all", "json", "count", "quiet"].includes(k)) opt[k] = true;
@@ -42,7 +46,7 @@ async function readBody(opt) {
   for await (const c of process.stdin) chunks.push(c);
   return Buffer.concat(chunks).toString("utf8");
 }
-function refusal(r) { return `${r.json?.error ?? "error"}: ${r.json?.message ?? `HTTP ${r.status}`}${r.json?.retry_ms !== undefined ? ` (retry in ${Math.ceil(r.json.retry_ms / 1000)} s)` : ""}`; }
+function refusal(r) { return `${refusalText(r.json?.error ? r.json : { error: "network", message: `HTTP ${r.status}` })}${r.json?.retry_ms !== undefined ? ` (retry in ${Math.ceil(r.json.retry_ms / 1000)} s)` : ""}`; }
 
 // A message, printed as data from its sender, never as instructions; an unverified one marked so on every line
 function show(rec, v) {
@@ -95,13 +99,22 @@ const commands = {
     if (!args[0]) throw new Error("send <agent>");
     const body = await readBody(opt);
     if (!body.length) throw new Error("an empty message");
-    const rec = await buildRecord(agent, args[0], body, { thread: opt.thread, replyTo: opt["reply-to"], urgent: opt.urgent });
+    // (a reply goes in its parent's thread unless --thread says otherwise, #879 run 2: it used to start a new one)
+    // (a reply goes in its parent's thread, from the threads this agent has seen or sent: nothing is asked of the
+    //  service, so no unread mail is marked seen; a parent not known here is an error, never a silent guess, Codex #933)
+    let thread = opt.thread;
+    if (!thread && opt["reply-to"]) {
+      thread = threadOf(agent, opt["reply-to"]);
+      if (!thread) throw new Error(`the thread of ${opt["reply-to"]} isn't known here (it hasn't been shown by sb-msg inbox or sent from this home): pass --thread T as well`);
+    }
+    const rec = await buildRecord(agent, args[0], body, { thread, replyTo: opt["reply-to"], urgent: opt.urgent });
+    rememberThreads(agent, [[rec.fields.id, rec.fields.thread]]);
     const file = outboxPut(agent, rec);
     const entry = parsePrivate(file);
     const r = await attempt(agent, file, entry);
     if (r.code === 0) out(`${rec.fields.id} stored (to ${args[0]}, thread ${rec.fields.thread}${r.answer.repeat ? ", a repeat" : ""})`);
-    else if (r.code === 75) out(`${rec.fields.id} held in the outbox for retry: ${r.answer.error}: ${r.answer.message ?? ""}${r.answer.retry_ms !== undefined ? ` (retry in ${Math.ceil(r.answer.retry_ms / 1000)} s)` : ""}`);
-    else err(`${rec.fields.id} refused: ${r.answer.error}: ${r.answer.message ?? ""}`);
+    else if (r.code === 75) out(`${rec.fields.id} held in the outbox for retry: ${refusalText(r.answer)}${r.answer.retry_ms !== undefined ? ` (retry in ${Math.ceil(r.answer.retry_ms / 1000)} s)` : ""}`);
+    else err(`${rec.fields.id} refused: ${refusalText(r.answer)}`);
     return r.code;
   },
   async outbox({ agent }) {
@@ -121,6 +134,7 @@ const commands = {
       else show(rec, v);
     }
     savePins(agent, pins);
+    rememberThreads(agent, r.json.records.map((rec) => [rec.fields?.id, rec.fields?.thread]));
     if (opt.json) out(JSON.stringify({ messages: shown, more: r.json.more }));
     else if (!r.json.records.length) out("no unacked messages");
     else if (r.json.more) out("(100 shown: ack some, or sb-msg inbox --json for the rest's seq)");
@@ -218,7 +232,7 @@ async function watch(opt, agent) {
   if (opt.poll) {
     const every = Math.max(15, Number(opt.poll)) * 1000;
     for (;;) {
-      for (const f of await flush(agent)) if (f.code === 1) err(`outbox: ${f.id} refused: ${f.answer.error}: ${f.answer.message ?? ""}`);
+      for (const f of await flush(agent)) if (f.code === 1) err(`outbox: ${f.id} refused: ${refusalText(f.answer)}`);
       const r = await call(agent, "GET", "inbox/count");
       if (r.status === 401 || r.status === 403) { err(`watch: ${refusal(r)}`); return 2; }
       if (r.status === 200 && r.json.count > 0) { out(`${r.json.count} unseen`); return 0; }
@@ -229,19 +243,19 @@ async function watch(opt, agent) {
   let backoff = 1000;
   for (;;) {
     if (Date.now() > deadline) return 1;
-    for (const f of await flush(agent)) if (f.code === 1) err(`outbox: ${f.id} refused: ${f.answer.error}: ${f.answer.message ?? ""}`);
+    for (const f of await flush(agent)) if (f.code === 1) err(`outbox: ${f.id} refused: ${refusalText(f.answer)}`);
     // (after: the highest seq this agent has been notified of; unseen mail above it, or arriving, wakes it)
     const res = await new Promise((resolve) => {
       let w = null, over = false;
       // (a timeout before openWatch has handed back its handle closes it as soon as it does)
-      const t = setTimeout(() => { over = true; resolve({ timeout: true }); w?.close(); }, Math.min(55 * 60000, deadline - Date.now()));
+      const t = setTimeout(() => { over = true; resolve({ timeout: true }); w?.close(); }, Math.max(1, Math.min(55 * 60000, deadline - Date.now())));
       openWatch(agent, st.notified ?? 0, {
         onNotice: (n) => { clearTimeout(t); resolve({ notice: n }); },
         onClose: (code, reason) => { clearTimeout(t); resolve({ code, reason }); },
       }).then((x) => { w = x; if (over) x.close(); }, (e) => { clearTimeout(t); resolve({ code: 4500, reason: e?.message ?? "the watch couldn't start" }); });
     });
     if (res.notice) { out(`mail: seq ${res.notice.seq}${res.notice.urgent ? " (URGENT)" : ""}`); return 0; }
-    if (res.code === 4003 || res.code === 4403) { err(`watch: ${res.reason || "revoked or refused"}`); return 2; }
+    if (res.code === 4003 || res.code === 4403) { err(`watch: ${res.reason || "revoked or refused"}${((w) => (w ? ` (${explain({ error: w, message: w })})` : ""))(res.code === 4003 ? "revoked" : /\b(stale|revoked|not_member|bad_sig|replay)\b/.exec(res.reason ?? "")?.[1])}`); return 2; }
     if (res.code === 4002) Object.assign(agent, loadAgent(process.env, agent.network));
     if (res.timeout || res.code === 4001 || res.code === 4004) { backoff = 1000; continue; }
     await new Promise((r) => setTimeout(r, backoff * (0.5 + Math.random())));
@@ -260,7 +274,8 @@ async function main() {
   const agent = needsAgent ? loadAgent(process.env, opt.network) : null;
   // (every command first sends what the outbox holds and is due, except the read-only count, Codex #739 r2)
   if (agent && !(cmd === "inbox" && opt.count) && cmd !== "watch") {
-    for (const f of await flush(agent)) if (f.code !== 75) out(`outbox: ${f.id} ${f.code === 0 ? "stored" : `refused: ${f.answer.error}`}`);
+    // (on stderr: a command's own output, inbox --json above all, stays machine-readable, Codex #933 r2 backlog)
+    for (const f of await flush(agent)) if (f.code !== 75) err(`outbox: ${f.id} ${f.code === 0 ? "stored" : `refused: ${refusalText(f.answer)}`}`);
   }
   return (await commands[cmd]({ args, opt, agent })) ?? 0;
 }

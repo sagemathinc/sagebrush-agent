@@ -1371,6 +1371,31 @@ itemsc6() { # (#968) the other name order: on a case-folding filesystem the snap
   [ "$(cat S/K)" = keep ] && [ ! -e S/k ] || bad="$bad sub-path(state)"
   [ -z "$bad" ] || fail "u/K was taken as already there through the alias the pull removes later:$bad"
 }
+itemsc7() { # (#968 Codex round 5) a partial match against a file the pull removes: the snapshot's 9 MiB w/K matches the
+  # folder's file in every chunk but the last, and that file is also the extra w/k the pull removes (one file on a
+  # case-folding filesystem; a hard link here). No chunk may be taken from it: the pull writes all 9 MiB and its space
+  # check counts them, so with 5 MiB free it refuses before anything changes. Whole plain, whole fast, sub-path
+  needhooks || return 1
+  mkdir -p A/w && head -c 9437184 /dev/urandom > A/w/K && expect 0 $B push A || return 1
+  local size=9437184 c bad=""
+  alias_it() { python3 -c 'import os,sys
+p=sys.argv[1]
+with open(p,"r+b") as f:
+    f.seek(-1, 2); b=f.read(1); f.seek(-1, 2); f.write(bytes([b[0]^0xff]))' "$1/K" && ln "$1/K" "$1/k"; }
+  bytes_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["restore_bytes"])' "$1"; }
+  for c in plain fast sub; do
+    local d="C$c" from="" to="--to C$c" fl=""
+    [ $c = fast ] && fl="$FAST"
+    if [ $c = sub ]; then rm -rf "$d" && expect 0 $B pull w --to "$d" || return 1; from=w; else rm -rf "$d" && expect 0 $B pull --to "$d" --delete || return 1; d="$d/w"; fi
+    alias_it "$d" || return 1
+    SBCLOUD_TEST_FREE_BYTES=5242880 $SBH $fl pull $from $to --delete >out.txt 2>err.txt && bad="$bad $c(5MiB-free-accepted)"
+    [ -e "$d/k" ] || bad="$bad $c(refusal-removed-k)"
+    $B $fl --json pull $from $to --delete >p.json 2>err.txt || { tail -n 3 err.txt; fail "($c) the pull failed"; return 1; }
+    [ "$(bytes_of p.json)" -ge $size ] || bad="$bad $c(restore_bytes=$(bytes_of p.json))"
+    cmp -s A/w/K "$d/K" && [ ! -e "$d/k" ] || bad="$bad $c(state)"
+  done
+  [ -z "$bad" ] || fail "chunks were taken from the file the pull removes:$bad"
+}
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
   # unchanged (a record stamped on this machine's clock would be 10 s too early to vouch for anything)
@@ -1550,9 +1575,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

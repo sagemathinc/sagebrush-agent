@@ -61,27 +61,29 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   back, stat), and a file the pull only verified is recorded from that verifying read if its ctime and mtime are
   older than the read (#824). The next sync trusts a file only by its own record, never by a folder-wide time, so a
   freshly pulled folder shows 0 changed and any change made during or after the pull is compared as usual. (On other
-  systems, which have no local index, the pull's end time still stands in; see `--fast-pull` below.)
+  systems, which have no local index, the pull's end time still stands in; see fast pulls below.)
 - **Permissions:** a change of permission bits alone counts as a local change, so `sync` pushes it (or merges it).
 - **Racy files (git's rule):** a file whose recorded mtime is within 2 s of, or after, the start of the scan that
   recorded it might have been written again in the same timestamp tick, with the same size and mtime. Such files are
   always re-read and hashed, and count as changed only if their content differs. This costs almost nothing, because
   only files written just before a push are racy.
 - **`--hash`** re-reads and hashes every file, for when you don't trust the metadata at all.
-- **A no-op `sync` skips the backup when it can prove nothing changed** (opt-in with `--fast-pull`, like the fast pull itself; by default every sync runs the backup). One single-threaded walk beside the
+- **A no-op `sync` skips the backup when it can prove nothing changed** (opt-in with `--fast-sync`; by default every sync runs the backup, until the shortcut also checks device boundaries and the index's contents, #736). One single-threaded walk beside the
   base snapshot's listing checks that every entry exists with the same type, mode and symlink target. Every file
   must be vouched for by its local-index record (its stat, plus the base node's content) or by the base node's own
   inode and ctime. Every directory must have exactly the base's entries. Anything uncertain runs the dry-run
   backup as before (`proven_unchanged` in `--json` says which ran). On 100k files at load 58: 2.5 s instead of
   18 s.
-- **Pulls verify content:** a file already in the folder is read and compared, never trusted on size and mtime, so a
-  pull never leaves other bytes behind. That reads the whole folder on every pull. Every whole-folder pull (on unix)
-  also records what it proved in the folder's local index (below), and the next sync trusts a file only by its own
-  record, never by a folder-wide time (#783).
-  - **`--fast-pull` (experimental, off by default; unix only)** reads only what may differ, for a whole-folder pull.
-    sb cloud is built for unix (Linux, macOS). On other systems there is no local index: `--fast-pull` is refused,
-    and the next sync after a pull trusts the pulled files by the pull's end time, so an edit made during a pull that
-    keeps size and mtime can be taken for the pull's write.
+- **Pulls verify content:** a file already in the folder is never trusted on size and mtime alone, so a pull never
+  leaves other bytes behind. Every whole-folder pull (on unix) records what it proved in the folder's local index
+  (below), and the next sync trusts a file only by its own record, never by a folder-wide time (#783).
+  - **Fast pulls (on by default on unix)** read only what may differ, for a whole-folder pull: a file the local index
+    vouches for, and HEAD didn't change, isn't read again. `--no-fast-pull` (or `SBCLOUD_FAST_PULL=0` in the
+    environment) makes a pull read every existing file, as before; a flag wins over the environment. `--fast-pull` is
+    still accepted. Before this became the default, a 72-round trial of fast pulls found no mismatch.
+    sb cloud is built for unix (Linux, macOS). On other systems there is no local index: every pull reads every file,
+    `--fast-pull` is refused, and the next sync after a pull trusts the pulled files by the pull's end time, so an
+    edit made during a pull that keeps size and mtime can be taken for the pull's write.
     The pull keeps a **local index** for the folder: a SQLite file under `~/.sb-cloud/index/`, keyed by path. It
     records each file's inode, ctime, size and mtime at the moment the pull proved the file equal to HEAD's
     version. A later pull trusts a file without reading it only if:

@@ -211,7 +211,11 @@ for i in range(10000): open("A/many/f%05d"%i,"w").write("file %d\n"%i)'
 }
 
 # ---- #637's Codex round 1: the routine pull's fast path (--fast-pull: off by default, see the README)
-FAST=--fast-pull
+# (rows written while fast pulls were opt-in: SBCLOUD_FAST_PULL=0 keeps every unflagged pull plain, as they assume, and
+#  $FAST turns on both the fast pull and the no-op sync shortcut, as --fast-pull alone did then. Row fd1 checks the
+#  defaults themselves)
+export SBCLOUD_FAST_PULL=0
+FAST="--fast-pull --fast-sync"
 mt() { python3 -c 'import os,sys;print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
 
 itemc0() { # by default a pull into a synced folder still reads every existing file (as before the fast path)
@@ -484,11 +488,29 @@ itemn6b() { # the folder that pushed, right after the push: its files are within
 linked() { ln -s x A/l && expect 0 $B push A || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
   [ "$(syncj)" = True ] || { fail "an untouched pulled folder with a symlink wasn't proven unchanged"; return 1; }; }
-itemn20() { # the shortcut is off by default: a sync without --fast-pull runs the backup, even on an untouched folder
+itemfd1() { # fast pulls are on by default (unix): with no flag and no SBCLOUD_FAST_PULL, an unchanged pull into a synced
+  # folder trusts its files without reading them; --no-fast-pull and SBCLOUD_FAST_PULL=0 read every one; --fast-pull
+  # with --no-fast-pull is refused; and the default doesn't turn on the no-op sync shortcut (that stays --fast-sync)
+  touch -d "2 hours ago" A/x A/z A/d/k && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  sleep 3
+  fdcounts() { python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["restore_files"]; print(f["unchanged"], f["verified"])' "$1"; }
+  env -u SBCLOUD_FAST_PULL $B --json pull --to C --delete >def.json 2>err.txt || { tail -n 3 err.txt; fail "the default pull failed"; return 1; }
+  [ "$(fdcounts def.json)" = "3 0" ] || { fail "the default pull didn't trust the 3 unchanged files (unchanged, verified: $(fdcounts def.json))"; return 1; }
+  env -u SBCLOUD_FAST_PULL $B --no-fast-pull --json pull --to C --delete >nf.json 2>err.txt || { tail -n 3 err.txt; fail "the --no-fast-pull pull failed"; return 1; }
+  [ "$(fdcounts nf.json)" = "0 3" ] || { fail "--no-fast-pull didn't read every file (unchanged, verified: $(fdcounts nf.json))"; return 1; }
+  SBCLOUD_FAST_PULL=0 $B --json pull --to C --delete >env0.json 2>err.txt || { tail -n 3 err.txt; fail "the SBCLOUD_FAST_PULL=0 pull failed"; return 1; }
+  [ "$(fdcounts env0.json)" = "0 3" ] || { fail "SBCLOUD_FAST_PULL=0 didn't read every file (unchanged, verified: $(fdcounts env0.json))"; return 1; }
+  expect 2 $B --fast-pull --no-fast-pull pull --to C || return 1
+  grep -q "contradict" err.txt || { tail -n 3 err.txt; fail "the contradiction wasn't named"; return 1; }
+  env -u SBCLOUD_FAST_PULL $B --json sync C >sync.json 2>err.txt || { tail -n 3 err.txt; fail "the default sync failed"; return 1; }
+  [ "$(python3 -c 'import json; print(json.load(open("sync.json")).get("proven_unchanged"))')" = False ] || fail "the default sync used the no-op shortcut"
+}
+itemn20() { # the shortcut is off by default: a sync without --fast-sync runs the backup, even on an untouched folder
   expect 0 $B $FAST pull --to C --delete || return 1
   $B --json sync C > sync.json 2>sync.err || { tail -n 3 sync.err; fail "sync failed"; return 1; }
-  [ "$(proven sync.json)" != True ] || { fail "a sync without --fast-pull used the no-op shortcut"; return 1; }
-  [ "$(syncj)" = True ] || fail "with --fast-pull, the untouched folder wasn't proven unchanged"
+  [ "$(proven sync.json)" != True ] || { fail "a sync without --fast-sync used the no-op shortcut"; return 1; }
+  [ "$(syncj)" = True ] || fail "with --fast-sync, the untouched folder wasn't proven unchanged"
 }
 itemn21() { # a new file at the folder's root (the last directory the walk closes): not proven, and pushed
   expect 0 $B $FAST pull --to C --delete || return 1
@@ -1333,20 +1355,20 @@ itemsc5() { # (#968 Codex round 3) on a case-folding filesystem, the snapshot's 
   # --delete pull removes: k must not count as already there. Simulated with a hard link (one inode, two names), so
   # what's checked is the pull's own count: k isn't taken as unchanged or verified. Whole plain, whole fast, sub-path
   mkdir -p A/t/d && echo keep > A/t/d/k && expect 0 $B push A || return 1
-  counts() { python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["restore_files"]; print(f["unchanged"] + f["verified"])' "$1"; }
+  sccounts() { python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["restore_files"]; print(f["unchanged"] + f["verified"])' "$1"; }
   local c bad=""
   for c in plain fast; do
     rm -rf "C$c" && expect 0 $B pull --to "C$c" --delete || return 1
     ln "C$c/d/k" "C$c/d/K" || return 1
     if [ $c = plain ]; then $B --json pull --to "C$c" --delete >p.json 2>err.txt; else $B $FAST --json pull --to "C$c" --delete >p.json 2>err.txt; fi || { tail -n 3 err.txt; fail "($c) the pull failed"; return 1; }
     # (x, z and t/d/k are already there; d/k isn't, once its alias K is removed)
-    [ "$(counts p.json)" = 3 ] || bad="$bad $c(unchanged+verified=$(counts p.json))"
+    [ "$(sccounts p.json)" = 3 ] || bad="$bad $c(unchanged+verified=$(sccounts p.json))"
     [ "$(cat "C$c/d/k")" = keep ] && [ ! -e "C$c/d/K" ] || bad="$bad $c(state)"
   done
   rm -rf S && expect 0 $B pull t --to S || return 1
   ln S/d/k S/d/K || return 1
   $B --json pull t --to S --delete >p.json 2>err.txt || { tail -n 3 err.txt; fail "(sub-path) the pull failed"; return 1; }
-  [ "$(counts p.json)" = 0 ] || bad="$bad sub-path(unchanged+verified=$(counts p.json))"
+  [ "$(sccounts p.json)" = 0 ] || bad="$bad sub-path(unchanged+verified=$(sccounts p.json))"
   [ "$(cat S/d/k)" = keep ] && [ ! -e S/d/K ] || bad="$bad sub-path(state)"
   [ -z "$bad" ] || fail "d/k was taken as already there through the alias the pull removes:$bad"
 }
@@ -1354,20 +1376,20 @@ itemsc6() { # (#968) the other name order: on a case-folding filesystem the snap
   # extra u/k, which is the same file; once the walk schedules k for removal, K must be restored, not taken as there.
   # Simulated with a hard link; what's checked is the pull's own count. Whole plain, whole fast, sub-path
   mkdir -p A/u && echo keep > A/u/K && expect 0 $B push A || return 1
-  counts() { python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["restore_files"]; print(f["unchanged"] + f["verified"])' "$1"; }
+  sccounts() { python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["restore_files"]; print(f["unchanged"] + f["verified"])' "$1"; }
   local c bad=""
   for c in plain fast; do
     rm -rf "C$c" && expect 0 $B pull --to "C$c" --delete || return 1
     ln "C$c/u/K" "C$c/u/k" || return 1
     if [ $c = plain ]; then $B --json pull --to "C$c" --delete >p.json 2>err.txt; else $B $FAST --json pull --to "C$c" --delete >p.json 2>err.txt; fi || { tail -n 3 err.txt; fail "($c) the pull failed"; return 1; }
     # (x, z and d/k are already there; u/K isn't, once its alias k is removed)
-    [ "$(counts p.json)" = 3 ] || bad="$bad $c(unchanged+verified=$(counts p.json))"
+    [ "$(sccounts p.json)" = 3 ] || bad="$bad $c(unchanged+verified=$(sccounts p.json))"
     [ "$(cat "C$c/u/K")" = keep ] && [ ! -e "C$c/u/k" ] || bad="$bad $c(state)"
   done
   rm -rf S && expect 0 $B pull u --to S || return 1
   ln S/K S/k || return 1
   $B --json pull u --to S --delete >p.json 2>err.txt || { tail -n 3 err.txt; fail "(sub-path) the pull failed"; return 1; }
-  [ "$(counts p.json)" = 0 ] || bad="$bad sub-path(unchanged+verified=$(counts p.json))"
+  [ "$(sccounts p.json)" = 0 ] || bad="$bad sub-path(unchanged+verified=$(sccounts p.json))"
   [ "$(cat S/K)" = keep ] && [ ! -e S/k ] || bad="$bad sub-path(state)"
   [ -z "$bad" ] || fail "u/K was taken as already there through the alias the pull removes later:$bad"
 }
@@ -1624,9 +1646,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

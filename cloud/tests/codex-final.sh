@@ -715,6 +715,22 @@ itemi20() { # (#805) an in-place edit after the pull's proof (same inode, size a
   expect 0 $B cat x || return 1
   [ "$(cat out.txt)" = XXXX ] || fail "HEAD lacks the edit (HEAD has $(cat out.txt))"
 }
+itemi20s() { # (#828) i20 with this machine's clock 10 s ahead of the filesystem's, for files whose records are stamped
+  # on this machine's clock (files on another device than the clock probe, as on a mount inside the folder; faked by
+  # the hook). The edit's ctime then looks old by the racy bound, and only the record's ctime comparison notices it
+  needhooks || return 1
+  touch -d "2 hours ago" A/x && expect 0 $B push A || return 1
+  SBCLOUD_TEST_PROBE_OTHER_DEV=1 SBCLOUD_TEST_CLOCK_OFFSET_MS=10000 $SBH $FAST pull --to C --delete >out.txt 2>err.txt \
+    || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
+  local ino; ino=$(python3 -c 'import os;print(os.stat("C/x").st_ino)')
+  python3 -c 'import os;st=os.stat("C/x");f=open("C/x","r+b");f.write(b"XXXX");f.close();os.utime("C/x",ns=(st.st_atime_ns,st.st_mtime_ns))' || { fail "the in-place edit failed"; return 1; }
+  [ "$(python3 -c 'import os;print(os.stat("C/x").st_ino)')" = "$ino" ] || { fail "the edit changed the inode"; return 1; }
+  echo y > A/y && expect 0 $B push A || return 1
+  expect 0 $B sync C || return 1
+  [ "$(cat C/x)" = XXXX ] || { fail "the edit was overwritten"; return 1; }
+  expect 0 $B cat x || return 1
+  [ "$(cat out.txt)" = XXXX ] || fail "HEAD lacks the edit (HEAD has $(cat out.txt))"
+}
 itemi21() { # (#818) a plain pull's files are trusted by their own index records (#823: no folder-wide stamp on unix):
   # right after it, status sees every file unmodified
   expect 0 $B pull --to P --delete || return 1
@@ -1382,9 +1398,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

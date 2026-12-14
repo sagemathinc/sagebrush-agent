@@ -1277,6 +1277,42 @@ os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))' C/big || { fail "couldn't chan
   [ "$(cat C/extra.txt 2>/dev/null)" = extra ] && [ "$(cat C/sub/f 2>/dev/null)" = s ] || { fail "the refused --delete pull removed the folder's own files"; return 1; }
   [ "$(cksum < C/big)" = "$sum" ] || fail "the refused pull changed big"
 }
+# (a folder's shape: each path with its type, and a file's hash or a symlink's target, for comparing two folders)
+shape() { python3 -c 'import hashlib,os,sys
+r=sys.argv[1]; out=[]
+for d,ds,fs in os.walk(r):
+    for n in ds+fs:
+        p=os.path.join(d,n); rel=os.path.relpath(p,r)
+        if os.path.islink(p): out.append(rel+" link "+os.readlink(p))
+        elif os.path.isdir(p): out.append(rel+" dir")
+        else: out.append(rel+" file "+hashlib.sha256(open(p,"rb").read()).hexdigest())
+print("\n".join(sorted(out)))' "$1"; }
+itemsc4() { # (#968 Codex round 2) a folder's directory replaced by a symlink to a local folder that holds an equal file:
+  # the pull that puts the directory back restores that file into it, not 'already there' through the symlink it removes.
+  # On a whole plain pull, a whole fast pull, a sub-path pull, and the restore after a keep-both merge (pull_snapshot)
+  mkdir -p A/t/d && echo keep > A/t/d/k && expect 0 $B push A || return 1
+  local c bad=""
+  for c in plain fast; do
+    rm -rf "C$c" && expect 0 $B pull --to "C$c" --delete || return 1
+    rm -rf "C$c/d" && mkdir "C$c/shared" && echo keep > "C$c/shared/k" && ln -s shared "C$c/d"
+    if [ $c = plain ]; then expect 0 $B pull --to "C$c" --delete || return 1; else expect 0 $B $FAST pull --to "C$c" --delete || return 1; fi
+    [ -d "C$c/d" ] && [ ! -L "C$c/d" ] && [ "$(cat "C$c/d/k" 2>/dev/null)" = keep ] && [ ! -e "C$c/shared" ] \
+      || bad="$bad $c"
+  done
+  rm -rf S && expect 0 $B pull t --to S || return 1
+  rm -rf S/d && mkdir S/shared && echo keep > S/shared/k && ln -s shared S/d
+  expect 0 $B pull t --to S --delete || return 1
+  [ -d S/d ] && [ ! -L S/d ] && [ "$(cat S/d/k 2>/dev/null)" = keep ] && [ ! -e S/shared ] || bad="$bad sub-path"
+  # (keep-both: HEAD's d/k changes to 'new'; the folder's d becomes a symlink to shared/, whose k is 'new' too. Whatever
+  #  the merge keeps, the folder must end up exactly as a fresh pull of the new HEAD)
+  rm -rf M && expect 0 $B pull --to M --delete || return 1
+  echo new > A/d/k && expect 0 $B push A || return 1
+  rm -rf M/d && mkdir M/shared && echo new > M/shared/k && ln -s shared M/d
+  expect 0 $B push M --keep-both || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(shape M)" = "$(shape V)" ] || bad="$bad keep-both"
+  [ -z "$bad" ] || fail "d/k wasn't restored beneath the replaced symlink on:$bad"
+}
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
   # unchanged (a record stamped on this machine's clock would be 10 s too early to vouch for anything)
@@ -1456,9 +1492,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

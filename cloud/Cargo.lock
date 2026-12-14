@@ -2563,7 +2563,7 @@ checksum = "fbcebf2228827bc4b61cb54dfd84cf43aacf06ca2dfe4c014b136a0e32b876e2"
 [[package]]
 name = "rustic_core"
 version = "0.13.0"
-source = "git+https://github.com/sagemathinc/rustic_core.git?rev=61b604f073bc57f2a31ef95c7d61891a36829704#61b604f073bc57f2a31ef95c7d61891a36829704"
+source = "git+https://github.com/sagemathinc/rustic_core.git?rev=af9277856b75971527e0c4b149c8d586e828fd8b#af9277856b75971527e0c4b149c8d586e828fd8b"
 dependencies = [
  "aes256ctr_poly1305aes",
  "backon",
@@ -2620,7 +2620,7 @@ dependencies = [
 [[package]]
 name = "rustic_extents"
 version = "0.1.0"
-source = "git+https://github.com/sagemathinc/rustic_core.git?rev=61b604f073bc57f2a31ef95c7d61891a36829704#61b604f073bc57f2a31ef95c7d61891a36829704"
+source = "git+https://github.com/sagemathinc/rustic_core.git?rev=af9277856b75971527e0c4b149c8d586e828fd8b#af9277856b75971527e0c4b149c8d586e828fd8b"
 dependencies = [
  "libc",
 ]

@@ -1235,6 +1235,167 @@ itemsp6() { # (#913 Codex 1) two commands update the folder state at once: a who
   grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
   [ "$(gen)" = "$g" ] || fail "HEAD moved"
 }
+itemsc1() { # (#898) a pull that clearly won't fit refuses before changing anything (free space faked by the hook; the
+  # plan is made dry, so not even a folder is made):
+  # a whole pull, sync's pull side, and a sub-path pull; a plan says so; enough space passes; --no-space-check proceeds;
+  # the margin refuses 5 bytes into 7 free (a small pull needs twice its size) and passes 5 into 10
+  needhooks || return 1
+  head -c 3000000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  mkdir C
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull --to C >out.txt 2>err.txt && { fail "a pull of about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "this pull needs about" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  [ -z "$(ls -A C)" ] || { fail "the refused pull made $(ls -A C | tr '\n' ' ')"; return 1; }
+  [ -z "$(ls ~/.sb-cloud/index/"$SBCLOUD_NAME"-* 2>/dev/null)" ] || { fail "the refused pull made a local index"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH sync C >out.txt 2>err.txt && { fail "a sync pulling about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "this pull needs about" err.txt || { tail -n 3 err.txt; fail "sync's refusal didn't say why"; return 1; }
+  [ -z "$(ls -A C)" ] || { fail "the refused sync made $(ls -A C | tr '\n' ' ')"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull --to C --plan >out.txt 2>err.txt || { tail -n 3 err.txt; fail "a plan that wouldn't fit failed"; return 1; }
+  grep -q "would be refused" out.txt || { tail -n 3 out.txt; fail "the plan didn't say the pull would be refused"; return 1; }
+  [ -z "$(find C -type f)" ] || { fail "the plan wrote a file"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=100000000 $SBH pull --to D >out.txt 2>err.txt || { tail -n 3 err.txt; fail "a pull with enough space failed"; return 1; }
+  cmp -s A/big D/big || { fail "the pull with enough space differs"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH --no-space-check pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "--no-space-check didn't proceed"; return 1; }
+  cmp -s A/big C/big || { fail "the --no-space-check pull differs"; return 1; }
+  # (a sub-path pull of d, whose one file is 5 bytes)
+  SBCLOUD_TEST_FREE_BYTES=7 $SBH pull d --to S >out.txt 2>err.txt && { fail "5 bytes into 7 free passed (no check on a sub-path pull, or no margin)"; return 1; }
+  [ -z "$(ls -A S 2>/dev/null)" ] || { fail "the refused sub-path pull made $(ls -A S | tr '\n' ' ')"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=10 $SBH pull d --to S >out.txt 2>err.txt || { tail -n 3 err.txt; fail "5 bytes into 10 free was refused"; return 1; }
+  [ "$(cat S/k)" = keep ] || fail "the sub-path pull with enough space didn't restore k"
+}
+itemsc2() { # (#969) a --delete pull refused for space removes nothing: the folder's own files and folders that HEAD
+  # doesn't have are still there (the planner would have removed them before the plan's size was known), no file was
+  # written, and the refusal is the early one; with --no-space-check the pull goes on and removes them
+  needhooks || return 1
+  expect 0 $B pull --to C --delete || return 1
+  echo extra > C/extra.txt && mkdir -p C/sub && echo s > C/sub/f
+  head -c 3000000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull --to C --delete >out.txt 2>err.txt && { fail "a --delete pull of about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "this pull needs about" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  [ "$(cat C/extra.txt 2>/dev/null)" = extra ] && [ "$(cat C/sub/f 2>/dev/null)" = s ] || { fail "the refused --delete pull removed the folder's own files"; return 1; }
+  [ ! -e C/big ] || { fail "the refused pull wrote big"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH --no-space-check pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "--no-space-check didn't proceed"; return 1; }
+  [ ! -e C/extra.txt ] && [ ! -e C/sub ] && cmp -s A/big C/big || fail "the --no-space-check --delete pull didn't take HEAD"
+}
+itemsc3() { # (#968 Codex) the case no size-and-mtime estimate covers: the folder's own extras, and a file whose bytes
+  # differ from HEAD's with its size and mtime kept. A --delete pull that must rewrite it can't fit: refused before
+  # anything changes, extras intact (the plan is exact and dry; its changes are made only once it fits)
+  needhooks || return 1
+  head -c 3000000 /dev/urandom > A/big && touch -d "2 hours ago" A/big && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  echo extra > C/extra.txt && mkdir -p C/sub && echo s > C/sub/f
+  python3 -c 'import os,sys
+p=sys.argv[1]; st=os.stat(p)
+with open(p,"r+b") as f: f.write(os.urandom(4096))
+os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))' C/big || { fail "couldn't change big in place"; return 1; }
+  local sum; sum=$(cksum < C/big)
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull --to C --delete >out.txt 2>err.txt && { fail "a --delete pull that must rewrite 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "this pull needs about" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  [ "$(cat C/extra.txt 2>/dev/null)" = extra ] && [ "$(cat C/sub/f 2>/dev/null)" = s ] || { fail "the refused --delete pull removed the folder's own files"; return 1; }
+  [ "$(cksum < C/big)" = "$sum" ] || fail "the refused pull changed big"
+}
+# (a folder's shape: each path with its type, and a file's hash or a symlink's target, for comparing two folders)
+shape() { python3 -c 'import hashlib,os,sys
+r=sys.argv[1]; out=[]
+for d,ds,fs in os.walk(r):
+    for n in ds+fs:
+        p=os.path.join(d,n); rel=os.path.relpath(p,r)
+        if os.path.islink(p): out.append(rel+" link "+os.readlink(p))
+        elif os.path.isdir(p): out.append(rel+" dir")
+        else: out.append(rel+" file "+hashlib.sha256(open(p,"rb").read()).hexdigest())
+print("\n".join(sorted(out)))' "$1"; }
+itemsc4() { # (#968 Codex round 2) a folder's directory replaced by a symlink to a local folder that holds an equal file:
+  # the pull that puts the directory back restores that file into it, not 'already there' through the symlink it removes.
+  # On a whole plain pull, a whole fast pull, a sub-path pull, and the restore after a keep-both merge (pull_snapshot)
+  mkdir -p A/t/d && echo keep > A/t/d/k && expect 0 $B push A || return 1
+  local c bad=""
+  for c in plain fast; do
+    rm -rf "C$c" && expect 0 $B pull --to "C$c" --delete || return 1
+    rm -rf "C$c/d" && mkdir "C$c/shared" && echo keep > "C$c/shared/k" && ln -s shared "C$c/d"
+    if [ $c = plain ]; then expect 0 $B pull --to "C$c" --delete || return 1; else expect 0 $B $FAST pull --to "C$c" --delete || return 1; fi
+    [ -d "C$c/d" ] && [ ! -L "C$c/d" ] && [ "$(cat "C$c/d/k" 2>/dev/null)" = keep ] && [ ! -e "C$c/shared" ] \
+      || bad="$bad $c"
+  done
+  rm -rf S && expect 0 $B pull t --to S || return 1
+  rm -rf S/d && mkdir S/shared && echo keep > S/shared/k && ln -s shared S/d
+  expect 0 $B pull t --to S --delete || return 1
+  [ -d S/d ] && [ ! -L S/d ] && [ "$(cat S/d/k 2>/dev/null)" = keep ] && [ ! -e S/shared ] || bad="$bad sub-path"
+  # (keep-both: HEAD's d/k changes to 'new'; the folder's d becomes a symlink to shared/, whose k is 'new' too. Whatever
+  #  the merge keeps, the folder must end up exactly as a fresh pull of the new HEAD)
+  rm -rf M && expect 0 $B pull --to M --delete || return 1
+  echo new > A/d/k && expect 0 $B push A || return 1
+  rm -rf M/d && mkdir M/shared && echo new > M/shared/k && ln -s shared M/d
+  expect 0 $B push M --keep-both || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(shape M)" = "$(shape V)" ] || bad="$bad keep-both"
+  [ -z "$bad" ] || fail "d/k wasn't restored beneath the replaced symlink on:$bad"
+}
+itemsc5() { # (#968 Codex round 3) on a case-folding filesystem, the snapshot's d/k opens the folder's extra d/K, which a
+  # --delete pull removes: k must not count as already there. Simulated with a hard link (one inode, two names), so
+  # what's checked is the pull's own count: k isn't taken as unchanged or verified. Whole plain, whole fast, sub-path
+  mkdir -p A/t/d && echo keep > A/t/d/k && expect 0 $B push A || return 1
+  counts() { python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["restore_files"]; print(f["unchanged"] + f["verified"])' "$1"; }
+  local c bad=""
+  for c in plain fast; do
+    rm -rf "C$c" && expect 0 $B pull --to "C$c" --delete || return 1
+    ln "C$c/d/k" "C$c/d/K" || return 1
+    if [ $c = plain ]; then $B --json pull --to "C$c" --delete >p.json 2>err.txt; else $B $FAST --json pull --to "C$c" --delete >p.json 2>err.txt; fi || { tail -n 3 err.txt; fail "($c) the pull failed"; return 1; }
+    # (x, z and t/d/k are already there; d/k isn't, once its alias K is removed)
+    [ "$(counts p.json)" = 3 ] || bad="$bad $c(unchanged+verified=$(counts p.json))"
+    [ "$(cat "C$c/d/k")" = keep ] && [ ! -e "C$c/d/K" ] || bad="$bad $c(state)"
+  done
+  rm -rf S && expect 0 $B pull t --to S || return 1
+  ln S/d/k S/d/K || return 1
+  $B --json pull t --to S --delete >p.json 2>err.txt || { tail -n 3 err.txt; fail "(sub-path) the pull failed"; return 1; }
+  [ "$(counts p.json)" = 0 ] || bad="$bad sub-path(unchanged+verified=$(counts p.json))"
+  [ "$(cat S/d/k)" = keep ] && [ ! -e S/d/K ] || bad="$bad sub-path(state)"
+  [ -z "$bad" ] || fail "d/k was taken as already there through the alias the pull removes:$bad"
+}
+itemsc6() { # (#968) the other name order: on a case-folding filesystem the snapshot's u/K is planned before the folder's
+  # extra u/k, which is the same file; once the walk schedules k for removal, K must be restored, not taken as there.
+  # Simulated with a hard link; what's checked is the pull's own count. Whole plain, whole fast, sub-path
+  mkdir -p A/u && echo keep > A/u/K && expect 0 $B push A || return 1
+  counts() { python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["restore_files"]; print(f["unchanged"] + f["verified"])' "$1"; }
+  local c bad=""
+  for c in plain fast; do
+    rm -rf "C$c" && expect 0 $B pull --to "C$c" --delete || return 1
+    ln "C$c/u/K" "C$c/u/k" || return 1
+    if [ $c = plain ]; then $B --json pull --to "C$c" --delete >p.json 2>err.txt; else $B $FAST --json pull --to "C$c" --delete >p.json 2>err.txt; fi || { tail -n 3 err.txt; fail "($c) the pull failed"; return 1; }
+    # (x, z and d/k are already there; u/K isn't, once its alias k is removed)
+    [ "$(counts p.json)" = 3 ] || bad="$bad $c(unchanged+verified=$(counts p.json))"
+    [ "$(cat "C$c/u/K")" = keep ] && [ ! -e "C$c/u/k" ] || bad="$bad $c(state)"
+  done
+  rm -rf S && expect 0 $B pull u --to S || return 1
+  ln S/K S/k || return 1
+  $B --json pull u --to S --delete >p.json 2>err.txt || { tail -n 3 err.txt; fail "(sub-path) the pull failed"; return 1; }
+  [ "$(counts p.json)" = 0 ] || bad="$bad sub-path(unchanged+verified=$(counts p.json))"
+  [ "$(cat S/K)" = keep ] && [ ! -e S/k ] || bad="$bad sub-path(state)"
+  [ -z "$bad" ] || fail "u/K was taken as already there through the alias the pull removes later:$bad"
+}
+itemsc7() { # (#968 Codex round 5) a partial match against a file the pull removes: the snapshot's 9 MiB w/K matches the
+  # folder's file in every chunk but the last, and that file is also the extra w/k the pull removes (one file on a
+  # case-folding filesystem; a hard link here). No chunk may be taken from it: the pull writes all 9 MiB and its space
+  # check counts them, so with 5 MiB free it refuses before anything changes. Whole plain, whole fast, sub-path
+  needhooks || return 1
+  mkdir -p A/w && head -c 9437184 /dev/urandom > A/w/K && expect 0 $B push A || return 1
+  local size=9437184 c bad=""
+  alias_it() { python3 -c 'import os,sys
+p=sys.argv[1]
+with open(p,"r+b") as f:
+    f.seek(-1, 2); b=f.read(1); f.seek(-1, 2); f.write(bytes([b[0]^0xff]))' "$1/K" && ln "$1/K" "$1/k"; }
+  bytes_of() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["restore_bytes"])' "$1"; }
+  for c in plain fast sub; do
+    local d="C$c" from="" to="--to C$c" fl=""
+    [ $c = fast ] && fl="$FAST"
+    if [ $c = sub ]; then rm -rf "$d" && expect 0 $B pull w --to "$d" || return 1; from=w; else rm -rf "$d" && expect 0 $B pull --to "$d" --delete || return 1; d="$d/w"; fi
+    alias_it "$d" || return 1
+    SBCLOUD_TEST_FREE_BYTES=5242880 $SBH $fl pull $from $to --delete >out.txt 2>err.txt && bad="$bad $c(5MiB-free-accepted)"
+    [ -e "$d/k" ] || bad="$bad $c(refusal-removed-k)"
+    $B $fl --json pull $from $to --delete >p.json 2>err.txt || { tail -n 3 err.txt; fail "($c) the pull failed"; return 1; }
+    [ "$(bytes_of p.json)" -ge $size ] || bad="$bad $c(restore_bytes=$(bytes_of p.json))"
+    cmp -s A/w/K "$d/K" && [ ! -e "$d/k" ] || bad="$bad $c(state)"
+  done
+  [ -z "$bad" ] || fail "chunks were taken from the file the pull removes:$bad"
+}
 itemp8() { # (#914) a clock probe whose exclusive create fails (a file is already at its name) leaves that file alone:
   # the probe's name is fixed by the hook, and a person's file waits there in the state directory and in the folder
   needhooks || return 1
@@ -1436,9 +1597,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

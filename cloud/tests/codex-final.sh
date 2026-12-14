@@ -1232,6 +1232,68 @@ itemspp8() { # (#899 part 2) status of a sub-path folder lists its changes under
   expect 0 $B status S || return 1
   grep -q "HEAD's /d has changed" out.txt || { cat out.txt; fail "status didn't say HEAD's /d changed"; }
 }
+itemspq1() { # (#979 Codex 1) deletions in a sub-path folder count as changes: a deleted file is pushed (not brought
+  # back), also when HEAD's /d changed meanwhile (then both changed: exit 4, and b stays deleted); a deleted symlink too
+  mkdir -p A/d && echo a > A/d/a && echo b > A/d/b && ln -s a A/d/current && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  rm S/b && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ ! -e V/d/b ] && [ "$(cat V/d/a)" = a ] || { fail "sync didn't push the deletion of b"; return 1; }
+  rm S/current && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ ! -L V/d/current ] || { fail "sync didn't push the deletion of the symlink"; return 1; }
+  expect 0 $B pull --to A --delete || return 1
+  echo theirs > A/d/a && expect 0 $B push A || return 1
+  rm S/k && expect 4 $B sync S || return 1
+  [ ! -e S/k ] || fail "the deleted file came back"
+}
+itemspq2() { # (#979 Codex 2) a new empty directory in a sub-path folder is a change: alone it is pushed; with HEAD's /d
+  # changed too, sync stops (exit 4) and the directory stays
+  expect 0 $B pull d --to S || return 1
+  mkdir S/empty && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ -d V/d/empty ] || { fail "sync didn't push the new empty directory"; return 1; }
+  mkdir S/empty2
+  expect 0 $B pull --to A --delete || return 1
+  echo theirs > A/d/k && expect 0 $B push A || return 1
+  expect 4 $B sync S || return 1
+  [ -d S/empty2 ] || fail "the new empty directory was removed"
+}
+itemspq3() { # (#979 Codex 3) a push right after a sub-path pull changes nothing: HEAD doesn't move, and /d keeps its
+  # mode (0700) though the folder itself was made with another
+  chmod 700 A/d && expect 0 $B push A || return 1
+  local g; g=$(gen)
+  expect 0 $B pull d --to S || return 1
+  expect 0 $B push S || return 1
+  [ "$(gen)" = "$g" ] || { fail "a push with nothing changed moved HEAD"; return 1; }
+  echo more > S/new && expect 0 $B push S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 700 ] || fail "/d's mode became $(stat -c %a V/d)"
+}
+itemspq4() { # (#979 Codex 4) HEAD's /d replaced by a file: sync of S refuses (exit 4) and changes nothing in S or HEAD;
+  # push --force puts the folder back and says it replaced a non-directory
+  expect 0 $B pull d --to S || return 1
+  expect 0 $B pull --to A --delete || return 1
+  rm -rf A/d && echo now-a-file > A/d && expect 0 $B push A || return 1
+  local g; g=$(gen)
+  expect 4 $B sync S || return 1
+  grep -q "no longer a directory" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  [ "$(cat S/k)" = keep ] && [ ! -e S/d ] && [ "$(gen)" = "$g" ] || { fail "the refused sync changed S or HEAD"; return 1; }
+  expect 0 $B push S --force || return 1
+  grep -q "not a directory in HEAD" out.txt || { tail -n 3 out.txt; fail "push --force didn't say it replaced a file"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/d/k)" = keep ] || fail "push --force didn't put the folder back"
+}
+itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
+  # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
+  expect 0 $B pull --to C || return 1
+  mkdir C/empty
+  echo BBBB > A/x && expect 0 $B push A || return 1
+  expect 0 $B sync C || return 1
+  [ -d C/empty ] || { fail "the sync removed the new empty directory"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ -d V/empty ] && [ "$(cat V/x)" = BBBB ] || fail "HEAD lacks the empty directory or the other side's change"
+}
 itemsp2() { # (#913 Codex 2) an older CLI rewrites the folder state without the prefix it doesn't know: the sentinel base
   # alone still marks S, and push --force refuses it
   local g; g=$(gen)
@@ -1725,9 +1787,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

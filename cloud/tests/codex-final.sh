@@ -1225,7 +1225,7 @@ itemsc1() { # (#898) a pull that clearly won't fit refuses before writing any fi
   SBCLOUD_TEST_FREE_BYTES=1000000 $SBH --no-space-check pull --to C >out.txt 2>err.txt || { tail -n 3 err.txt; fail "--no-space-check didn't proceed"; return 1; }
   cmp -s A/big C/big || { fail "the --no-space-check pull differs"; return 1; }
   # (a sub-path pull of d, whose one file is 5 bytes)
-  SBCLOUD_TEST_FREE_BYTES=7 $SBH pull d --to S >out.txt 2>err.txt && { fail "5 bytes into 7 free passed: no margin"; return 1; }
+  SBCLOUD_TEST_FREE_BYTES=7 $SBH pull d --to S >out.txt 2>err.txt && { fail "5 bytes into 7 free passed (no check on a sub-path pull, or no margin)"; return 1; }
   [ -z "$(find S -type f 2>/dev/null)" ] || { fail "the refused sub-path pull wrote $(find S -type f | tr '\n' ' ')"; return 1; }
   SBCLOUD_TEST_FREE_BYTES=10 $SBH pull d --to S >out.txt 2>err.txt || { tail -n 3 err.txt; fail "5 bytes into 10 free was refused"; return 1; }
   [ "$(cat S/k)" = keep ] || fail "the sub-path pull with enough space didn't restore k"

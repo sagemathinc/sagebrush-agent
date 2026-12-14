@@ -1313,6 +1313,27 @@ itemsc4() { # (#968 Codex round 2) a folder's directory replaced by a symlink to
   [ "$(shape M)" = "$(shape V)" ] || bad="$bad keep-both"
   [ -z "$bad" ] || fail "d/k wasn't restored beneath the replaced symlink on:$bad"
 }
+itemsc5() { # (#968 Codex round 3) on a case-folding filesystem, the snapshot's d/k opens the folder's extra d/K, which a
+  # --delete pull removes: k must not count as already there. Simulated with a hard link (one inode, two names), so
+  # what's checked is the pull's own count: k isn't taken as unchanged or verified. Whole plain, whole fast, sub-path
+  mkdir -p A/t/d && echo keep > A/t/d/k && expect 0 $B push A || return 1
+  counts() { python3 -c 'import json,sys; f=json.load(open(sys.argv[1]))["restore_files"]; print(f["unchanged"] + f["verified"])' "$1"; }
+  local c bad=""
+  for c in plain fast; do
+    rm -rf "C$c" && expect 0 $B pull --to "C$c" --delete || return 1
+    ln "C$c/d/k" "C$c/d/K" || return 1
+    if [ $c = plain ]; then $B --json pull --to "C$c" --delete >p.json 2>err.txt; else $B $FAST --json pull --to "C$c" --delete >p.json 2>err.txt; fi || { tail -n 3 err.txt; fail "($c) the pull failed"; return 1; }
+    # (x, z and t/d/k are already there; d/k isn't, once its alias K is removed)
+    [ "$(counts p.json)" = 3 ] || bad="$bad $c(unchanged+verified=$(counts p.json))"
+    [ "$(cat "C$c/d/k")" = keep ] && [ ! -e "C$c/d/K" ] || bad="$bad $c(state)"
+  done
+  rm -rf S && expect 0 $B pull t --to S || return 1
+  ln S/d/k S/d/K || return 1
+  $B --json pull t --to S --delete >p.json 2>err.txt || { tail -n 3 err.txt; fail "(sub-path) the pull failed"; return 1; }
+  [ "$(counts p.json)" = 0 ] || bad="$bad sub-path(unchanged+verified=$(counts p.json))"
+  [ "$(cat S/d/k)" = keep ] && [ ! -e S/d/K ] || bad="$bad sub-path(state)"
+  [ -z "$bad" ] || fail "d/k was taken as already there through the alias the pull removes:$bad"
+}
 itemv8() { # (#877 Codex item 3) the read-back's record is stamped on the filesystem's clock: with this machine's clock
   # 10 s behind the filesystem's, files a pull wrote still get records that vouch, so the no-op sync after it is proven
   # unchanged (a record stamped on this machine's clock would be 10 s too early to vouch for anything)
@@ -1492,9 +1513,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

@@ -2331,8 +2331,14 @@ fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
 
 /// After planning a restore of `need` bytes into `at`: a real pull that clearly won't fit stops here, before its first
 /// write (#898); a plan says so and goes on.
-fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()> {
-    match fits(at, need) {
+fn space_or_refuse(at: &Path, need: u64, dry: bool, deleted: bool, out: &mut Out) -> Result<()> {
+    match fits(at, need).map_err(|why| if deleted {
+        // (the real plan of a --delete pull removes what HEAD doesn't have as it goes: reached only when the stat-only
+        //  estimate before it fit, and a file that looked unchanged turned out to need rewriting)
+        format!("{why} (but with --delete, files and folders HEAD doesn't have may already have been removed while planning)")
+    } else {
+        why
+    }) {
         Ok(()) => Ok(()),
         Err(why) if dry => {
             out.say(format!("plan: this would be refused: {why}"));
@@ -2344,6 +2350,26 @@ fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()>
             bail!(why)
         }
     }
+}
+
+/// Before a real `--delete` pull plans (#969): the planner removes what HEAD doesn't have as it walks, before the plan's
+/// size is known, so a pull refused for space after it would already have deleted them. So first a dry plan that
+/// changes nothing and reads only what it must: it takes every existing file of the right size and mtime as equal,
+/// without reading it, which makes its size a lower bound of the real plan's. If even that doesn't fit, refuse here,
+/// before anything is touched. (Skipped where the check can't apply: no --delete, a plan, --no-space-check, or free
+/// space that can't be read.)
+fn space_before_delete(repo: &Repo, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &RestoreOptions, at: &Path, dry: bool, out: &mut Out) -> Result<()> {
+    if dry || !ropts.delete || NO_SPACE_CHECK.load(std::sync::atomic::Ordering::Relaxed) || free_bytes(at).is_none() {
+        return Ok(());
+    }
+    let mut o = *ropts;
+    o.verify_existing = false;
+    let lower = repo.prepare_restore_trusting(&o, ls, dest, true, &mut |_, _, _| true).map_err(|e| anyhow!("{e}"))?.restore_size;
+    if let Err(why) = fits(at, lower) {
+        out.put("too_big", &why);
+        bail!(why);
+    }
+    Ok(())
 }
 
 /// Restore `target` (its listing `ls`) into `dest`, and with `dry`, only plan it. `whole`: the folder's canonical
@@ -2359,6 +2385,7 @@ fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()>
 /// only per file, by their index records (#780).
 #[allow(clippy::too_many_arguments)]
 fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+    space_before_delete(repo, ls.clone(), dest, ropts, space_at, dry, out)?;
     let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
     // (every whole-folder pull on unix records the local index, with or without --fast-pull (#783): the next backup
     //  trusts its files per file, never by a folder-wide time. A path inside the volume, or another system, doesn't)
@@ -2366,7 +2393,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, space_at: &Pat
         ropts.verify_existing = true;
         let plan = repo.prepare_restore(ropts, ls.clone(), dest, dry).map_err(|e| anyhow!("{e}"))?;
         let r = (restore_counts(&plan), plan.restore_size);
-        space_or_refuse(space_at, plan.restore_size, dry, out)?;
+        space_or_refuse(space_at, plan.restore_size, dry, ropts.delete, out)?;
         if !dry {
             repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
             // (no local index on this system: the folder-wide stamp for the next backup)
@@ -2420,7 +2447,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, space_at: &Pat
         out.put("verify_all", why);
     }
     let r = (restore_counts(&plan), plan.restore_size);
-    space_or_refuse(space_at, plan.restore_size, dry, out)?;
+    space_or_refuse(space_at, plan.restore_size, dry, ropts.delete, out)?;
     if dry {
         return Ok((r.0, r.1, None));
     }

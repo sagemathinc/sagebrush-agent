@@ -266,7 +266,7 @@ async function watch(opt, agent) {
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   if (!cmd || !commands[cmd]) {
-    err("usage: sb-msg create|operator-key|invite|join|send|inbox|ack|status|sent|thread|peers|outbox|whoami|watch|revoke|rotate ... (see the header of bin/sb-msg.mjs)");
+    err("usage: sb-msg create|operator-key|invite|join|send|inbox|ack|status|sent|thread|peers|outbox|whoami|watch|revoke|rotate ... (see the header of bin/sb-msg.mjs)\nEXPERIMENTAL. Messages are not end-to-end encrypted: the network's relay server can read every message. Don't send secrets.");
     return 2;
   }
   const { args, opt } = parse(rest);

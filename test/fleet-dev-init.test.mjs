@@ -126,7 +126,7 @@ test("dev-init --host-engine: the grant says host_engine: true and still verifie
   const keysFile = join(tmp(), "host-keys.json");
   writeFileSync(keysFile, JSON.stringify(h.out));
   const quiet = { write: () => true };
-  assert.equal(await main(["dev-init", "--out", on, "--host-keys", keysFile, "--agent", "hello", "--client", "codex", "--host-engine", "--client-config", join(on, "c.json")], { stdout: quiet, stderr: quiet }), 0);
+  assert.equal(await main(["dev-init", "--out", on, "--host-keys", keysFile, "--agent", "hello", "--client", "codex", "--host-engine", "--client-config", join(on, "c.json")], { stdout: quiet, stderr: quiet, env: { SB_FLEET_DEV: "1" } }), 0);
   const body = (dir) => JSON.parse(json(join(dir, "bundle.json")).grant).body;
   assert.equal("host_engine" in body(plain), false);
   assert.equal(hostScopeAllowed(body(plain)), false);
@@ -247,7 +247,7 @@ test("the CLI: dev-init --host-keys, --client-only, dev-add-device and --complet
   const project = tmp(), h = await hostKeys(), home = tmp();
   const keysFile = join(tmp(), "host-keys.json");
   writeFileSync(keysFile, JSON.stringify(h.out));
-  const run = (args, input) => spawnSync(process.execPath, [BIN, "fleet", ...args], { encoding: "utf8", input, env: { ...process.env, HOME: home, USERPROFILE: home } });
+  const run = (args, input) => spawnSync(process.execPath, [BIN, "fleet", ...args], { encoding: "utf8", input, env: { ...process.env, HOME: home, USERPROFILE: home, SB_FLEET_DEV: "1" } });
   const projectCfg = join(project, "cfg", "client.json");
   const r = run(["dev-init", "--out", project, "--host-keys", "-", "--agent", "hello", "--client", "claude", "--aud", DEV_AUD, "--client-config", projectCfg], JSON.stringify(h.out));
   assert.equal(r.status, 0, r.stderr);
@@ -278,7 +278,7 @@ test("the CLI: dev-init --host-keys, --client-only, dev-add-device and --complet
 test("dev-init --aud https://sagebrush.space (production) exits 2, names the reason and writes nothing", async () => {
   const out = join(tmp(), "fleet"), cfg = join(tmp(), "cfg", "client.json"), h = await hostKeys();
   const r = spawnSync(process.execPath, [BIN, "fleet", "dev-init", "--out", out, "--host-keys", "-", "--agent", "hello", "--client", "claude",
-    "--aud", "https://sagebrush.space", "--client-config", cfg], { encoding: "utf8", input: JSON.stringify(h.out) });
+    "--aud", "https://sagebrush.space", "--client-config", cfg], { encoding: "utf8", input: JSON.stringify(h.out), env: { ...process.env, SB_FLEET_DEV: "1" } });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /dev audience https:\/\/dev\.sagebrush\.space only/);
   assert.match(r.stderr, /never for the production audience/);
@@ -308,7 +308,7 @@ test("the keys apart: a key beginning with \"-\" passes in the = form (--host-si
   const host = newId(), out = tmp();
   assert.ok(b64(sign.raw).startsWith("-") && b64(encRaw).startsWith("-"));
   const r = spawnSync(process.execPath, [BIN, "fleet", "dev-init", "--out", out, `--host-id=${host}`, `--host-sign-key=${b64(sign.raw)}`, `--host-enc-key=${b64(encRaw)}`,
-    "--agent", "hello", "--client", "claude"], { encoding: "utf8" });
+    "--agent", "hello", "--client", "claude"], { encoding: "utf8", env: { ...process.env, SB_FLEET_DEV: "1" } });
   assert.equal(r.status, 0, r.stderr);
   const c = json(join(out, "bundle.json"));
   const v = await verifyBundle(c);
@@ -401,7 +401,7 @@ test("H3: dev-add-device refuses a production-audience bundle (otherwise valid, 
   assert.match(e.message, /dev audience/);
   assert.deepEqual(readFileSync(join(out, "bundle.json")), before);
   const sink = { text: "", write(s) { this.text += s; } };
-  assert.equal(await main(["dev-add-device", "--out", out, `--device=${line}`], { stdout: sink, stderr: sink }), 2);
+  assert.equal(await main(["dev-add-device", "--out", out, `--device=${line}`], { stdout: sink, stderr: sink, env: { SB_FLEET_DEV: "1" } }), 2);
   assert.deepEqual(readFileSync(join(out, "bundle.json")), before);
 });
 
@@ -440,4 +440,17 @@ test("main: an unknown fleet command is a usage error", async () => {
   const sink = { text: "", write(s) { this.text += s; } };
   assert.equal(await main(["nope"], { stdout: sink, stderr: sink }), 2);
   assert.match(sink.text, /dev-init/);
+});
+
+test("0.9.0 release review: fleet dev-init and dev-add-device run only with SB_FLEET_DEV=1 (not reachable from a plain install); --help still answers", async () => {
+  const out = [];
+  const sink = { write: (s) => { out.push(String(s)); return true; } };
+  for (const cmd of ["dev-init", "dev-add-device"]) {
+    out.length = 0;
+    assert.equal(await main([cmd, "--out", tmp()], { stdout: sink, stderr: sink, env: {} }), 2, cmd);
+    assert.match(out.join(""), /SB_FLEET_DEV=1/, cmd);
+    assert.equal(await main([cmd, "--out", tmp()], { stdout: sink, stderr: sink, env: { SB_FLEET_DEV: "0" } }), 2, `${cmd} with SB_FLEET_DEV=0`);
+    out.length = 0;
+    assert.equal(await main([cmd, "--help"], { stdout: sink, stderr: sink, env: {} }), 0, `${cmd} --help`);
+  }
 });

@@ -92,6 +92,17 @@ pub struct ContentPaths {
     pub scan_directly: BTreeSet<Vec<u8>>,
     /// Files holding content the index recorded but didn't index, by class: reported (and scanned on request).
     pub not_indexed: BTreeMap<Vec<u8>, BTreeSet<DocClass>>,
+    /// Segments (by position in `segs`) that failed: missing, damaged, or inconsistent. Their content isn't covered,
+    /// so the search is incomplete. Never silently empty.
+    pub unreadable: BTreeMap<usize, IndexError>,
+}
+
+/// What a filename search found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NamePaths {
+    pub paths: BTreeSet<Vec<u8>>,
+    /// Segments that failed, as in [`ContentPaths`].
+    pub unreadable: BTreeMap<usize, IndexError>,
 }
 
 /// The key a doc is found under in the blob dictionary.
@@ -112,41 +123,63 @@ fn holds(node: &FileNode, d: &DocKey) -> bool {
     }
 }
 
-/// Every Add row's path holding each key, across all segments.
-fn paths_holding(segs: &[SegmentReader], keys: &BTreeSet<BlobId>)
-                 -> Result<HashMap<BlobId, BTreeSet<Vec<u8>>>, IndexError> {
+/// Every Add row's path holding each key, across all readable segments. A segment that fails is recorded and skipped.
+fn paths_holding(segs: &[SegmentReader], keys: &BTreeSet<BlobId>, unreadable: &mut BTreeMap<usize, IndexError>)
+                 -> HashMap<BlobId, BTreeSet<Vec<u8>>> {
     let mut out: HashMap<BlobId, BTreeSet<Vec<u8>>> = HashMap::new();
     if keys.is_empty() {
-        return Ok(out);
+        return out;
     }
-    for s in segs {
-        let by_key = s.rows_holding(keys)?;
-        let nums: BTreeSet<u32> = by_key.values().flatten().copied().collect();
-        let rows: HashMap<u32, _> = s.rows(&nums.into_iter().collect::<Vec<_>>())?.into_iter()
-            .map(|r| (r.num, r.row)).collect();
-        for (k, ns) in by_key {
-            for n in ns {
-                let row = &rows[&n];
-                if row.op == RowOp::Add {
-                    out.entry(k).or_default().insert(row.path.clone());
+    for (i, s) in segs.iter().enumerate() {
+        if unreadable.contains_key(&i) {
+            continue;
+        }
+        let found = (|| {
+            let by_key = s.rows_holding(keys)?;
+            let nums: BTreeSet<u32> = by_key.values().flatten().copied().collect();
+            let rows: HashMap<u32, _> = s.rows(&nums.into_iter().collect::<Vec<_>>())?.into_iter()
+                .map(|r| (r.num, r.row)).collect();
+            Ok::<_, IndexError>((by_key, rows))
+        })();
+        match found {
+            Ok((by_key, rows)) => {
+                for (k, ns) in by_key {
+                    for n in ns {
+                        let row = &rows[&n];
+                        if row.op == RowOp::Add {
+                            out.entry(k).or_default().insert(row.path.clone());
+                        }
+                    }
                 }
+            }
+            Err(e) => {
+                unreadable.insert(i, e);
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Resolves a content search over `segs` (a volume's live segments) into paths of `snap`.
 pub fn resolve_content(segs: &[SegmentReader], q: &Query, filter: &Filter, snap: &dyn Snapshot,
-                       changed: &BTreeSet<Vec<u8>>) -> Result<ContentPaths, IndexError> {
+                       changed: &BTreeSet<Vec<u8>>) -> ContentPaths {
+    let mut out = ContentPaths::default();
     let mut docs: BTreeSet<DocKey> = BTreeSet::new();
     let mut unindexed: BTreeMap<DocKey, DocClass> = BTreeMap::new();
-    for s in segs {
-        docs.extend(s.docs(&s.candidates(q)?)?.into_iter().map(|d| d.key));
-        unindexed.extend(s.not_indexed()?.into_iter().map(|d| (d.key, d.class)));
+    for (i, s) in segs.iter().enumerate() {
+        let found = (|| Ok::<_, IndexError>((s.docs(&s.candidates(q)?)?, s.not_indexed()?)))();
+        match found {
+            Ok((c, n)) => {
+                docs.extend(c.into_iter().map(|d| d.key));
+                unindexed.extend(n.into_iter().map(|d| (d.key, d.class)));
+            }
+            Err(e) => {
+                out.unreadable.insert(i, e);
+            }
+        }
     }
     let keys: BTreeSet<BlobId> = docs.iter().chain(unindexed.keys()).map(lookup_key).collect();
-    let paths = paths_holding(segs, &keys)?;
+    let paths = paths_holding(segs, &keys, &mut out.unreadable);
     let mut nodes: HashMap<Vec<u8>, Option<FileNode>> = HashMap::new();
     let mut confirmed = |path: &Vec<u8>, d: &DocKey| -> bool {
         if changed.contains(path) || !filter.allows(path) {
@@ -154,7 +187,6 @@ pub fn resolve_content(segs: &[SegmentReader], q: &Query, filter: &Filter, snap:
         }
         nodes.entry(path.clone()).or_insert_with(|| snap.file(path)).as_ref().is_some_and(|n| holds(n, d))
     };
-    let mut out = ContentPaths::default();
     for d in &docs {
         for p in paths.get(&lookup_key(d)).into_iter().flatten() {
             if confirmed(p, d) {
@@ -170,26 +202,33 @@ pub fn resolve_content(segs: &[SegmentReader], q: &Query, filter: &Filter, snap:
         }
     }
     out.scan_directly = changed.iter().filter(|p| filter.allows(p) && snap.file(p).is_some()).cloned().collect();
-    Ok(out)
+    out
 }
 
 /// Resolves a filename search: the paths of `snap` (files only) that `is_match` accepts, using `q` (the plan of the
 /// same pattern) to narrow the rows. Paths changed since the index's snapshot are matched directly, so a new name is
 /// never missed.
 pub fn resolve_names(segs: &[SegmentReader], q: &Query, is_match: &dyn Fn(&[u8]) -> bool, filter: &Filter,
-                     snap: &dyn Snapshot, changed: &BTreeSet<Vec<u8>>) -> Result<BTreeSet<Vec<u8>>, IndexError> {
-    let mut out = BTreeSet::new();
+                     snap: &dyn Snapshot, changed: &BTreeSet<Vec<u8>>) -> NamePaths {
+    let mut out = NamePaths::default();
     let ok = |p: &[u8]| filter.allows(p) && is_match(p) && snap.file(p).is_some();
-    for s in segs {
-        for r in s.rows(&s.name_candidates(q)?)? {
-            let p = &r.row.path;
-            if r.row.op == RowOp::Add && !changed.contains(p) && ok(p) {
-                out.insert(p.clone());
+    for (i, s) in segs.iter().enumerate() {
+        match s.name_candidates(q).and_then(|c| s.rows(&c)) {
+            Ok(rows) => {
+                for r in rows {
+                    let p = &r.row.path;
+                    if r.row.op == RowOp::Add && !changed.contains(p) && ok(p) {
+                        out.paths.insert(p.clone());
+                    }
+                }
+            }
+            Err(e) => {
+                out.unreadable.insert(i, e);
             }
         }
     }
-    out.extend(changed.iter().filter(|p| ok(p)).cloned());
-    Ok(out)
+    out.paths.extend(changed.iter().filter(|p| ok(p)).cloned());
+    out
 }
 
 #[cfg(test)]

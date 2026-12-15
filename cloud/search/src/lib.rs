@@ -11,16 +11,23 @@
 //! - [`build`]: documents in, one sealed segment object out.
 //! - [`search`]: a query against a segment, fetching only the parts it needs.
 //! - [`resolve`]: from candidates to the paths of a snapshot, with filters; filename search.
+//! - [`manifest`], [`volume`]: the live segments and what they cover; a whole-volume search with coverage.
+//! - [`merge`]: size-tiered merging, folded by push order, never deleting.
+//! - [`verify`]: `--verify-index`, sampling files against the index.
 //! - [`seal`], [`store`]: the sealing and storage interfaces, with test implementations.
 
 pub mod build;
 pub mod docs;
 mod format;
+pub mod manifest;
+pub mod merge;
 pub mod plan;
 pub mod resolve;
 pub mod seal;
 pub mod search;
 pub mod store;
+pub mod verify;
+pub mod volume;
 
 pub use build::{Built, Params, SegmentBuilder};
 pub use docs::{seam, BlobId, DocClass, DocKey, Extractor, SEAM_CAP};
@@ -29,6 +36,10 @@ pub use seal::{SealError, Sealer};
 #[cfg(any(test, feature = "test-sealer"))]
 pub use seal::TestSealer;
 pub use format::{Row, RowOp, MAX_PATH};
-pub use resolve::{resolve_content, resolve_names, ContentPaths, FileNode, Filter, Snapshot};
+pub use manifest::{append_segment, commit, read_manifest, CommitError, Manifest, SegmentEntry, MANIFEST};
+pub use resolve::{resolve_content, resolve_names, ContentPaths, FileNode, Filter, NamePaths, Snapshot};
 pub use search::{open_segment, DocInfo, Estimate, IndexError, RowInfo, SegmentReader};
+pub use merge::{merge_segments, merge_step, plan_merge, MergeOutcome, MAX_LIVE};
 pub use store::{MemStore, Stats, Store, StoreError};
+pub use verify::{verify_index, Finding, SnapshotData};
+pub use volume::{open_live, search_volume, Coverage, VolumeSearch};

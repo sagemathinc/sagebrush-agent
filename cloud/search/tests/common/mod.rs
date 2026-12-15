@@ -1,6 +1,8 @@
 //! Shared test generators: a seeded RNG, random regexes, strings sampled from a regex's HIR, and documents.
 #![allow(dead_code)]
 
+pub mod history;
+
 use regex_syntax::hir::{Class, Hir, HirKind};
 
 /// xorshift64*: enough randomness for test generation, no dependency.

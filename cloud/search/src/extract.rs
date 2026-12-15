@@ -92,14 +92,14 @@ mod tests {
 
     #[test]
     fn cells_decoded_outputs_skipped() {
-        let raw = br#"{"cells":[
+        let raw = r##"{"cells":[
             {"cell_type":"code","source":["x = \"key\"\n","print(x)"],"outputs":[{"text":"OUTPUT-ONLY"}]},
             {"cell_type":"markdown","source":"# Title é"},
             {"cell_type":"code"}
-        ],"metadata":{"kernelspec":{}}}"#;
-        let e = extract_notebook(raw).unwrap();
+        ],"metadata":{"kernelspec":{}}}"##;
+        let e = extract_notebook(raw.as_bytes()).unwrap();
         assert_eq!(e.text, "x = \"key\"\nprint(x)\n# Title é\n".as_bytes());
-        assert_eq!(e.cells, vec![(0, 0), (1, 18), (2, 30)]);
+        assert_eq!(e.cells, vec![(0, 0), (1, 19), (2, 30)]);
         assert_eq!(e.cell_text(1), "# Title é".as_bytes());
         assert_eq!(e.cell_text(2), b"");
         assert!(!String::from_utf8_lossy(&e.text).contains("OUTPUT-ONLY"));

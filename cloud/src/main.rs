@@ -1811,10 +1811,13 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
 }
 
 fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
-    let mut h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
-    if let Some(r) = rev {
-        h.snapshot = resolve_rev(s, r)?; // (an older version; the folder's base becomes that version)
-    }
+    let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    // (the version restored: HEAD's, or with --rev an older one, which becomes the folder's base; `h` stays HEAD, as
+    //  reported (#928))
+    let version = match rev {
+        Some(r) => resolve_rev(s, r)?,
+        None => h.snapshot.clone(),
+    };
     let rel = norm_rel(path.unwrap_or(""))?;
     let rel = rel.as_str();
     let target = match to {
@@ -1823,9 +1826,9 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         None => PathBuf::from(rel.rsplit('/').next().unwrap_or(rel)),
     };
     let repo = s.repo()?;
-    let snap = snapshot(repo, &h.snapshot)?;
+    let snap = snapshot(repo, &version)?;
     let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
-        .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
+        .map_err(|e| anyhow!("no /{rel} in {}: {e}", rev.unwrap_or("HEAD")))?;
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
@@ -1906,14 +1909,18 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     }
     if !rel.is_empty() && node.is_dir() {
         restore_prefix_meta(&target, &node)?;
-        set_prefix_base(s.c, &std::fs::canonicalize(&target)?, rel, &h.snapshot)?;
+        set_prefix_base(s.c, &std::fs::canonicalize(&target)?, rel, &version)?;
     }
     if rel.is_empty() {
         let restored_before = stamp.map(|t| t.to_string());
-        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, ..Default::default() })?;
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: version.clone(), restored_before, ..Default::default() })?;
     }
-    out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
+    match rev {
+        Some(r) => out.say(format!("pulled {r} ({}) into {}; HEAD is {} (generation {})", short(&version), target.display(), short(&h.snapshot), h.generation)),
+        None => out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display())),
+    }
     out.put("head", &h);
+    out.put("restored", &version);
     Ok(())
 }
 

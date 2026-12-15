@@ -372,6 +372,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
     }
+    race_head(&s.op);
     if !cas_head(&s.op, &new, etag.as_deref())? {
         out.put("applied", false);
         out.put("error", "stale");
@@ -384,6 +385,19 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("head", &new);
     Ok(0)
 }
+
+/// Test hook (hooks build only): `SBCLOUD_TEST_HOOK=repair-before-cas:FILE` writes FILE's bytes to HEAD just before
+/// the repair's conditional write, as another writer moving HEAD meanwhile would (#1039).
+#[cfg(feature = "test-index-hooks")]
+fn race_head(op: &opendal::Operator) {
+    let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
+    let Some(f) = spec.strip_prefix("repair-before-cas:") else { return };
+    if let Ok(b) = std::fs::read(f) {
+        let _ = rt().block_on(op.write("HEAD", b));
+    }
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn race_head(_: &opendal::Operator) {}
 
 #[cfg(test)]
 mod tests {

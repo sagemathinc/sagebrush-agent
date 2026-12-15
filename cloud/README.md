@@ -35,7 +35,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 |---|---|
 | `init` | create the repository (idempotent) |
 | `push DIR [--plan] [--force] [--hash]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it |
-| `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version (`--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base) |
+| `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
 | `sync DIR [--plan] [--hash]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
 | `log [PATH] [-n N]` | HEAD's history along the snapshot parents, each with its kind; with PATH, only the versions where that file changed (a file's history) |
@@ -111,7 +111,7 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
     ctime, so a skewed NFS or SMB server's clock is the one compared); otherwise it is read back like a written
     file. A server clock stepped backwards by more than 2 s during a pull is outside this guarantee (#884).
     A trusted or verified file whose metadata (permissions, mtime, extended attributes) already matches is left
-    untouched, so its ctime stays valid. Owners are never restored.
+    untouched, so its ctime stays valid. Owners are never restored, and a pull as root restores no setuid or setgid bit (anyone who can write the volume could otherwise place such a binary for root to restore; the pull says how many it left out).
   - **The index is a cache: deleting it is always safe.** A missing, damaged or other-version index makes the pull
     read every file, say why (`verify_all` in `--json`), and rebuild the index.
 - **Unreadable files stop a push:** a file or folder that can't be read would be missing from the snapshot, and so

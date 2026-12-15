@@ -1305,7 +1305,7 @@ fn folder_meta_differs(dir: &Path, n: &rustic_core::repofile::Node) -> Result<bo
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if n.meta.mode.map(unix_mode_bits) != Some(md.permissions().mode() & 0o7777) {
+        if n.meta.mode.map(recorded_mode_bits) != Some(md.permissions().mode() & 0o7777) {
             return Ok(true);
         }
     }
@@ -1619,8 +1619,11 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
     if let Some(mode) = node.meta.mode {
         use std::os::unix::fs::PermissionsExt;
         // (as root, no setuid or setgid bit: as for files, #910)
-        let bits = if running_as_root() { unix_mode_bits(mode) & !0o6000 } else { unix_mode_bits(mode) };
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(bits))?;
+        // (only when it differs: an unchanged folder keeps its ctime)
+        let want = recorded_mode_bits(mode);
+        if std::fs::metadata(&target)?.permissions().mode() & 0o7777 != want {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(want))?;
+        }
     }
     Ok(())
 }
@@ -2073,7 +2076,7 @@ fn mode_changed_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
         if md.file_type().is_symlink() {
             continue;
         }
-        if md.permissions().mode() & 0o7777 != unix_mode_bits(mode) {
+        if md.permissions().mode() & 0o7777 != recorded_mode_bits(mode) {
             return Ok(true);
         }
     }
@@ -2129,7 +2132,7 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
         top.2 += 1;
         let local = dir.join(&p);
         let Ok(md) = std::fs::symlink_metadata(&local) else { return Ok(false) };
-        let mode_ok = n.meta.mode.is_none_or(|m| md.permissions().mode() & 0o7777 == unix_mode_bits(m));
+        let mode_ok = n.meta.mode.is_none_or(|m| md.permissions().mode() & 0o7777 == recorded_mode_bits(m));
         // (a file's or symlink's own mtime is part of what a push records: a change to it alone is a change)
         let mtime_ok = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
         match &n.node_type {
@@ -3119,6 +3122,13 @@ fn unix_mode_bits(go: u32) -> u32 {
         m |= 0o1000;
     }
     m
+}
+
+/// What a local entry's `mode & 0o7777` is compared with for a recorded mode: its unix bits, without the setuid and
+/// setgid bits when running as root, since a pull as root doesn't restore them (#910). So an entry a pull as root left
+/// without them is unchanged, and an unchanged sync pushes nothing that would drop them from the volume.
+fn recorded_mode_bits(go: u32) -> u32 {
+    if running_as_root() { unix_mode_bits(go) & !0o6000 } else { unix_mode_bits(go) }
 }
 
 /// A directory's mode (`mode & 0o7777` of its own) in Go's encoding, as a backup records it.

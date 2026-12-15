@@ -1819,6 +1819,13 @@ fn single_file_target_ok(c: &Conf, rel: &str, target: &Path) -> Result<()> {
     let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
     let shown = target.display();
     let pull_dir = if dir.is_empty() { "sb-cloud pull --to DIR".to_string() } else { format!("sb-cloud pull {dir} --to DIR") };
+    // (a target written as a directory, `Live/` or `.`, names a directory whether or not it exists: one that doesn't
+    //  would be made to hold the file, with no state)
+    let as_dir = target.as_os_str().as_encoded_bytes().ends_with(b"/") || target.file_name().is_none();
+    if as_dir && !target.is_dir() {
+        bail!("{shown} doesn't exist; a single file is pulled into a directory that exists, and nothing was changed. \
+               Pull it to a file path, or pull the file's directory ({pull_dir})");
+    }
     if target.is_dir() {
         let canon = std::fs::canonicalize(target)?;
         let here = load_state_checked(c)?.get(&canon.to_string_lossy().to_string()).map(|f| f.prefix.clone().unwrap_or_default());

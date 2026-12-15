@@ -1665,13 +1665,15 @@ itemrd5() { # (#989 follow-up, sub-path) a folder pulled from /d whose directory
 }
 itemfp1() { # (#981) a single file pulled into a folder that would record nothing of it is refused, changing nothing: a
   # plain directory, a path whose directory doesn't exist, or a whole folder where /d/k would land at /k. A file path
-  # in an existing directory, and a sub-path folder of the file's own directory, still work
+  # in an existing directory, and a sub-path folder of the file's own directory, still work; a missing `Live/` is refused too
   mkdir X
   expect_fail $B pull d/k --to X || return 1
   grep -q "isn't a synced folder" err.txt || { cat err.txt; fail "the refusal for a plain directory doesn't say why"; return 1; }
   [ -z "$(ls -A X)" ] || { fail "the refused pull wrote into X: $(ls -A X)"; return 1; }
   expect_fail $B pull d/k --to Y/k || return 1
   [ ! -e Y ] || { fail "the refused pull made Y"; return 1; }
+  expect_fail $B pull d/k --to Live/ || return 1
+  [ ! -e Live ] || { fail "the refused pull made Live ($(find Live | tr '\n' ' '))"; return 1; }
   expect 0 $B pull --to C || return 1
   expect_fail $B pull d/k --to C || return 1
   grep -q "wrong path" err.txt || { cat err.txt; fail "the refusal for a whole folder doesn't say why"; return 1; }

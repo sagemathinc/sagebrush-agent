@@ -1866,11 +1866,13 @@ fn single_file_target_ok(c: &Conf, rel: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A directory this pull's own `mkdir` made: its path (as made, relative to the working directory or absolute) and
-/// identity, so the cleanup can tell it from one put in its place since.
+/// A directory this pull's own `mkdir` made: its path (as made, relative to the working directory or absolute), and the
+/// directory itself, held open from just after its mkdir until the cleanup. Held open, its inode can't be freed and
+/// reused: a directory put in its place since always has another (ext4 reuses a removed directory's inode at once, and
+/// a coarse clock can give a replacement the same birth time, so neither inode nor times alone tell them apart, #1005).
 struct MadeDir {
     path: PathBuf,
-    id: (u64, u64),
+    held: Option<std::fs::File>,
 }
 
 /// Make the directory `target` and any missing parents, one level at a time, and return the levels this call's own
@@ -1889,9 +1891,9 @@ fn make_dirs(target: &Path) -> std::io::Result<Vec<MadeDir>> {
         mkdir_race_hook("before", &p);
         match std::fs::create_dir(&p) {
             Ok(()) => {
-                let md = std::fs::symlink_metadata(&p)?;
+                let held = open_dir_nofollow(&p);
                 if !foreign {
-                    made.push(MadeDir { path: p.clone(), id: dir_id(&md) });
+                    made.push(MadeDir { path: p.clone(), held });
                 }
                 mkdir_race_hook("after", &p);
             }
@@ -1904,31 +1906,34 @@ fn make_dirs(target: &Path) -> std::io::Result<Vec<MadeDir>> {
     Ok(made)
 }
 
-/// Remove the directories `made` lists, innermost first, each only if it is still the one made (same device and inode)
-/// and empty (`rmdir`): one put in its place, or one that has gained an entry, stays.
-fn remove_made_dirs(made: &[MadeDir]) {
-    for d in made.iter().rev() {
-        match std::fs::symlink_metadata(&d.path) {
-            Ok(md) if md.is_dir() && dir_id(&md) == d.id => {
-                let _ = std::fs::remove_dir(&d.path);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// A directory's identity: device and inode (on other systems none, so only emptiness guards the cleanup there).
-fn dir_id(md: &std::fs::Metadata) -> (u64, u64) {
+/// The directory at `p` opened (read-only, not following a symlink at its last name), or None.
+fn open_dir_nofollow(p: &Path) -> Option<std::fs::File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        (md.dev(), md.ino())
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(p).ok()
     }
     #[cfg(not(unix))]
     {
-        let _ = md;
-        (0, 0)
+        let _ = p;
+        None
     }
+}
+
+/// Remove the directories `made` lists, innermost first, each only if what is at its path is still the directory held
+/// open since its mkdir (same device and inode, and not removed meanwhile) and empty (`rmdir`): one put in its place,
+/// or one that has gained an entry, stays. One that couldn't be held open is left.
+fn remove_made_dirs(made: &[MadeDir]) {
+    #[cfg(unix)]
+    for d in made.iter().rev() {
+        use std::os::unix::fs::MetadataExt;
+        let (Some(held), Ok(now)) = (d.held.as_ref().and_then(|f| f.metadata().ok()), std::fs::symlink_metadata(&d.path)) else { continue };
+        if now.is_dir() && held.nlink() > 0 && (held.dev(), held.ino()) == (now.dev(), now.ino()) {
+            let _ = std::fs::remove_dir(&d.path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = made;
 }
 
 /// With the test hooks built in, `SBCLOUD_TEST_MKDIR_RACE=<when>:<path>` plays another process at `make_dirs`: `before`

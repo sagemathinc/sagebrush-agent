@@ -289,3 +289,85 @@ fn c2v_a_damaged_part_makes_the_search_incomplete() {
     let (_, cov) = v.found(&re, &q, &Filter::all(), &fin);
     assert!(!cov.complete && cov.unreadable_segments == 1, "{cov:?}");
 }
+
+#[test]
+fn m4_a_merge_folds_a_rewritten_path_by_push_order() {
+    // f.txt is written in push 1, rewritten in push 3; a merge of pushes 1-4 must keep push 3's row
+    let mut v = Vol::new();
+    let mut fin = Files::new();
+    for i in 0..4 {
+        match i {
+            0 => fin.insert(b"f.txt".to_vec(), b"old content alpha-old\n".to_vec()),
+            2 => fin.insert(b"f.txt".to_vec(), b"new content beta-new\n".to_vec()),
+            _ => fin.insert(format!("g{i}.txt").into_bytes(), format!("filler {i}\n").into_bytes()),
+        };
+        v.push(fin.clone(), Params::default());
+    }
+    // (the four pushes differ in tier, so merge them by hand: the fold order lives in merge_segments)
+    let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
+    let (segs, _) = open_live(&v.store, &v.sealer, &m);
+    let built = merge_segments(&segs, Params::default(), &v.sealer, [77; 16], true).unwrap();
+    v.store.put_new(&built.name, &built.bytes).unwrap();
+    let entry = SegmentEntry { name: built.name, docs: built.n_docs, rows: built.n_rows };
+    commit(&v.store, &v.sealer, |m| {
+        m.segments = vec![entry.clone()];
+        Ok(())
+    }).unwrap();
+    for (pat, n) in [("beta-new", 1), ("alpha-old", 0)] {
+        let (hir, q) = plan_pattern(pat, false).unwrap();
+        let re = Regex::builder().build_from_hir(&hir).unwrap();
+        assert_eq!(v.found(&re, &q, &Filter::all(), &fin).0.len(), n, "{pat}");
+        let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
+        let (segs, _) = open_live(&v.store, &v.sealer, &m);
+        let res = resolve_content(&segs, &q, &Filter::all(), &Snap(&fin), &BTreeSet::new());
+        assert_eq!(res.candidates.contains_key(b"f.txt".as_slice()), n == 1, "{pat}: candidates {res:?}");
+    }
+}
+
+#[test]
+fn m5_two_pushes_race_and_the_loser_is_stale() {
+    let (v, mut fin) = four_pushes();
+    let mut indexed = v.indexed.clone();
+    fin.insert(b"a.txt".to_vec(), b"push A\n".to_vec());
+    let ea = push(v.states.last().unwrap(), &fin, &mut indexed, Params::default(), &v.sealer, &v.store, 21);
+    let mut fin_b = v.states.last().unwrap().clone();
+    fin_b.insert(b"b.txt".to_vec(), b"push B\n".to_vec());
+    let mut indexed_b = v.indexed.clone();
+    let eb = push(v.states.last().unwrap(), &fin_b, &mut indexed_b, Params::default(), &v.sealer, &v.store, 22);
+    // push A is about to swap; push B commits first, from the same base
+    let eb2 = eb.clone();
+    v.store.before_next_cas(move |st| {
+        append_segment(st, &TestSealer::new([11; 32]), &snap_id(4), Some(eb2.clone()), b"snap-B", &BTreeSet::new(),
+                       &BTreeSet::new()).unwrap();
+    });
+    let a = append_segment(&v.store, &v.sealer, &snap_id(4), Some(ea), b"snap-A", &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(a, Err(CommitError::Stale), "A re-reads after losing the swap, and finds itself stale");
+    let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
+    assert_eq!(m.covers_snapshot, b"snap-B".to_vec());
+    assert!(m.segments.iter().any(|s| s.name == eb.name), "B's segment survives A");
+}
+
+/// Four pushes of short lines: every chunk of 4 bytes or more holds a newline, so nothing is a long line and an
+/// intact index covers everything.
+fn four_short_pushes() -> (Vol, Files) {
+    let mut v = Vol::new();
+    let mut fin = Files::new();
+    for i in 0..4 {
+        fin.insert(format!("s{i}.txt").into_bytes(), format!("k{i}\nab\ncd\n").into_bytes());
+        v.push(fin.clone(), Params::default());
+    }
+    (v, fin)
+}
+
+#[test]
+fn c1v_complete_only_when_every_segment_reads() {
+    let (v, fin) = four_short_pushes();
+    let q = plan_pattern("cd", false).unwrap().1;
+    let none = |_: &[u8]| BTreeSet::new();
+    let res = search_volume(&v.store, &v.sealer, &q, &Filter::all(), &Snap(&fin), &none).unwrap();
+    assert!(res.coverage.complete, "an intact index of short lines is complete: {:?}", res.coverage);
+    let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
+    v.store.remove(&m.segments[0].name);
+    let res = search_volume(&v.store, &v.sealer, &q, &Filter::all(), &Snap(&fin), &none).unwrap();
+    assert!(!res.coverage.complete && res.coverage.unreadable_segments == 1, "{:?}", res.coverage);
+}

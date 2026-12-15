@@ -1,7 +1,7 @@
 //! Building a segment: documents in, one sealed object out.
 
-use crate::docs::{is_binary, seam, BlobId, DocClass, DocKey};
-use crate::format::{put_doc, put_entry, put_postings, Entry, Footer, PartRef};
+use crate::docs::{is_binary, seam, BlobId, DocClass, DocKey, Extractor};
+use crate::format::{put_doc, put_entry, put_part, put_postings, put_varint, Entry, Footer, PartRef};
 use crate::plan::fold;
 use crate::seal::Sealer;
 use std::collections::{HashMap, HashSet};
@@ -20,6 +20,9 @@ impl Default for Params {
         Params { docs_per_block: 4096, posting_block: 64 * 1024, dict_page: 32 * 1024 }
     }
 }
+
+/// A dictionary page locates at most about this many posting blocks (one list longer than that gets its own page).
+const MAX_PAGE_BLOCKS: u64 = 512;
 
 /// A finished segment: its keyed object name (relative to the volume's `sbx/search/`) and its bytes.
 pub struct Built {
@@ -67,10 +70,21 @@ impl SegmentBuilder {
         self.add(key, class, &text)
     }
 
-    /// A notebook's decoded cell sources, keyed by the file's content id.
-    pub fn add_notebook(&mut self, content_id: BlobId, decoded: &[u8]) -> bool {
-        let class = if is_binary(decoded) { DocClass::Binary } else { DocClass::Text };
-        self.add(DocKey::Notebook(content_id), class, decoded)
+    /// A derived doc: an extractor's output for a whole file, or why there is none. `Err(class)` must be
+    /// `DerivedFailed` or `DerivedCapped`; the doc is then recorded, unindexed, so a search reports it.
+    pub fn add_derived(&mut self, content_id: BlobId, extractor: Extractor, version: u16,
+                       output: Result<&[u8], DocClass>) -> bool {
+        let key = DocKey::Derived(content_id, extractor, version);
+        match output {
+            Ok(text) => {
+                let class = if is_binary(text) { DocClass::Binary } else { DocClass::Text };
+                self.add(key, class, text)
+            }
+            Err(class) => {
+                assert!(matches!(class, DocClass::DerivedFailed | DocClass::DerivedCapped), "not a derived failure");
+                self.add(key, class, &[])
+            }
+        }
     }
 
     fn add(&mut self, key: DocKey, class: DocClass, bytes: &[u8]) -> bool {
@@ -136,22 +150,39 @@ impl SegmentBuilder {
             });
         }
 
-        let mut dict_pages = Vec::new();
-        let mut page = Vec::new();
-        let mut first = None;
-        for e in &entries {
-            first.get_or_insert(e.tri);
-            put_entry(&mut page, e);
-            if page.len() >= p.dict_page as usize {
-                dict_pages.push((first.take().unwrap(), part(&mut obj, &page)));
-                page.clear();
+        // posting blocks first: each dictionary page records where the blocks its entries use are
+        let posting_blocks: Vec<PartRef> = stream.chunks(p.posting_block as usize).map(|b| part(&mut obj, b)).collect();
+        let pb = p.posting_block as u64;
+        let mut groups: Vec<&[Entry]> = Vec::new();
+        let (mut start, mut size) = (0usize, 0usize);
+        for (i, e) in entries.iter().enumerate() {
+            let mut enc = Vec::new();
+            put_entry(&mut enc, e);
+            size += enc.len();
+            // a page also closes once its entries span MAX_PAGE_BLOCKS posting blocks, so its header stays small
+            let span = (e.offset + e.len - 1) / pb - entries[start].offset / pb + 1;
+            if size >= p.dict_page as usize || span >= MAX_PAGE_BLOCKS {
+                groups.push(&entries[start..=i]);
+                start = i + 1;
+                size = 0;
             }
         }
-        if let Some(f) = first {
-            dict_pages.push((f, part(&mut obj, &page)));
+        if start < entries.len() {
+            groups.push(&entries[start..]);
         }
-
-        let posting_blocks = stream.chunks(p.posting_block as usize).map(|b| part(&mut obj, b)).collect();
+        let mut dict_pages = Vec::new();
+        for g in groups {
+            let first_block = g[0].offset / pb;
+            let last_block = g.iter().map(|e| (e.offset + e.len - 1) / pb).max().unwrap();
+            let mut page = Vec::new();
+            put_varint(&mut page, first_block);
+            put_varint(&mut page, last_block - first_block + 1);
+            for k in first_block..=last_block {
+                put_part(&mut page, &posting_blocks[k as usize]);
+            }
+            g.iter().for_each(|e| put_entry(&mut page, e));
+            dict_pages.push((g[0].tri, part(&mut obj, &page)));
+        }
 
         let footer = Footer {
             n_text,
@@ -161,7 +192,6 @@ impl SegmentBuilder {
             posting_len: stream.len() as u64,
             doc_blocks,
             dict_pages,
-            posting_blocks,
         };
         let sealed = sealer.seal(&footer.encode());
         obj.extend_from_slice(&sealed);

@@ -6,21 +6,23 @@
 //! Parts are sealed one by one, so a part is the unit of fetch and of authentication. The footer locates every part.
 //! - **Doc blocks:** `docs_per_block` doc records each, in doc-number order. Text docs come first (0..n_text) and are
 //!   the only ones with postings; the rest are recorded for coverage.
-//! - **Dictionary pages:** dictionary entries (trigram, doc count, offset and length in the posting stream), sorted by
-//!   trigram. The footer keeps each page's first trigram.
+//! - **Dictionary pages:** a header locating the posting blocks the page's entries use, then the entries (trigram,
+//!   doc count, offset and length in the posting stream), sorted by trigram. The footer keeps each page's first
+//!   trigram. Block locations live in the pages, not the footer, so the footer grows with the dictionary's page count
+//!   only: a query on a large merged segment still reads a small footer.
 //! - **Posting blocks:** the posting stream (each trigram's doc numbers, delta+varint), cut into `posting_block`-byte
 //!   pieces.
 //!
 //! Trigrams are stored raw (ASCII-folded): every part is sealed, so they're never visible to the store.
 //! Every decoder checks what it reads: anything inconsistent is [`Corrupt`], never a shorter answer.
 
-use crate::docs::{DocClass, DocKey};
+use crate::docs::{DocClass, DocKey, Extractor};
 use crate::plan::Trigram;
 
 pub(crate) const MAGIC: &[u8; 4] = b"SBXS";
 pub(crate) const FORMAT_VERSION: u8 = 1;
 /// The tail a reader fetches first: normally the whole footer.
-pub(crate) const TAIL_FETCH: u64 = 64 * 1024;
+pub(crate) const TAIL_FETCH: u64 = 16 * 1024;
 
 /// Something in a segment doesn't add up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,15 +102,14 @@ pub(crate) struct Footer {
     pub posting_len: u64,
     pub doc_blocks: Vec<PartRef>,
     pub dict_pages: Vec<(Trigram, PartRef)>,
-    pub posting_blocks: Vec<PartRef>,
 }
 
-fn put_part(out: &mut Vec<u8>, p: &PartRef) {
+pub(crate) fn put_part(out: &mut Vec<u8>, p: &PartRef) {
     put_varint(out, p.offset);
     put_varint(out, p.len);
 }
 
-fn get_part(c: &mut Cursor, body_len: u64) -> Result<PartRef, Corrupt> {
+pub(crate) fn get_part(c: &mut Cursor, body_len: u64) -> Result<PartRef, Corrupt> {
     let p = PartRef { offset: c.varint()?, len: c.varint()? };
     match p.offset.checked_add(p.len) {
         Some(end) if end <= body_len => Ok(p),
@@ -131,8 +132,6 @@ impl Footer {
             out.extend_from_slice(t);
             put_part(&mut out, p);
         }
-        put_varint(&mut out, self.posting_blocks.len() as u64);
-        self.posting_blocks.iter().for_each(|p| put_part(&mut out, p));
         out
     }
 
@@ -167,15 +166,10 @@ impl Footer {
             }
             dict_pages.push((t, get_part(&mut c, body_len)?));
         }
-        let n = c.varint()? as usize;
-        if n as u64 != posting_len.div_ceil(posting_block as u64) {
-            return Err(Corrupt("posting block count"));
-        }
-        let posting_blocks = (0..n).map(|_| get_part(&mut c, body_len)).collect::<Result<Vec<_>, _>>()?;
         if !c.done() {
             return Err(Corrupt("trailing bytes in the footer"));
         }
-        Ok(Footer { n_text, n_docs, docs_per_block, posting_block, posting_len, doc_blocks, dict_pages, posting_blocks })
+        Ok(Footer { n_text, n_docs, docs_per_block, posting_block, posting_len, doc_blocks, dict_pages })
     }
 }
 
@@ -194,11 +188,13 @@ pub(crate) fn put_doc(out: &mut Vec<u8>, key: &DocKey, class: DocClass, len: u64
             out.extend_from_slice(a);
             out.extend_from_slice(b);
         }
-        DocKey::Notebook(id) => {
+        DocKey::Derived(id, ex, ver) => {
             out.push(2);
             out.push(class.code());
             put_varint(out, len);
             out.extend_from_slice(id);
+            out.extend_from_slice(&ex.code().to_le_bytes());
+            out.extend_from_slice(&ver.to_le_bytes());
         }
     }
 }
@@ -210,7 +206,12 @@ pub(crate) fn get_doc(c: &mut Cursor) -> Result<(DocKey, DocClass, u64), Corrupt
     let key = match kind {
         0 => DocKey::Blob(c.id()?),
         1 => DocKey::Seam(c.id()?, c.id()?),
-        2 => DocKey::Notebook(c.id()?),
+        2 => {
+            let id = c.id()?;
+            let ex = u16::from_le_bytes(c.bytes(2)?.try_into().unwrap());
+            let ver = u16::from_le_bytes(c.bytes(2)?.try_into().unwrap());
+            DocKey::Derived(id, Extractor::from_code(ex).ok_or(Corrupt("unknown extractor"))?, ver)
+        }
         _ => return Err(Corrupt("unknown doc kind")),
     };
     Ok((key, class, len))

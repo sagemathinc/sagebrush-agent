@@ -1,7 +1,7 @@
 //! sb cloud's client-side search index.
 //!
 //! Volumes are end-to-end encrypted, so the index is built and queried only on clients. It narrows a regex search to
-//! the documents that may match: data chunks, the seams between adjacent chunks, and notebooks' decoded cells. Every
+//! the documents that may match: data chunks, the seams between adjacent chunks, and text derived from whole files (notebooks' decoded cells first). Every
 //! match is then verified on the real bytes, so the index never decides a result on its own, and anything it didn't
 //! index is reported, never silently skipped.
 //!
@@ -21,8 +21,8 @@ pub mod search;
 pub mod store;
 
 pub use build::{Built, Params, SegmentBuilder};
-pub use docs::{seam, BlobId, DocClass, DocKey, SEAM_CAP};
+pub use docs::{seam, BlobId, DocClass, DocKey, Extractor, SEAM_CAP};
 pub use plan::{fold, parse_line_mode, plan, plan_pattern, trigrams, PlanError, Query, Trigram};
 pub use seal::{SealError, Sealer, TestSealer};
-pub use search::{open_segment, DocInfo, IndexError, SegmentReader};
+pub use search::{open_segment, DocInfo, Estimate, IndexError, SegmentReader};
 pub use store::{MemStore, Stats, Store, StoreError};

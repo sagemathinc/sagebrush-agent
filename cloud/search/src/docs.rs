@@ -4,7 +4,10 @@
 //! - A **seam** doc covers the line that crosses the boundary between two adjacent chunks A and B of a file, keyed by
 //!   the pair (A, B): from just after the last `\n` in A to just before the first `\n` in B. In line mode a match never
 //!   contains `\n`, so a match that crosses the boundary lies inside that line, hence inside the seam.
-//! - A **notebook** doc holds a notebook's decoded cell sources, keyed by the file's content id.
+//! - A **derived** doc holds text an extractor produced from a whole file (a notebook's decoded cell sources first;
+//!   later gzip, JSON strings, UTF-16, PDF text), keyed by (the file's content id, the extractor, its version).
+//!   Extractors read untrusted bytes, so each is capped (output size, expansion ratio, time, memory); a failure or a
+//!   cap hit is recorded as a class, and reported.
 //!
 //! A doc that can't be indexed is still recorded, with a class saying why, so a search reports it as not covered.
 
@@ -15,7 +18,29 @@ pub type BlobId = [u8; 32];
 pub enum DocKey {
     Blob(BlobId),
     Seam(BlobId, BlobId),
-    Notebook(BlobId),
+    Derived(BlobId, Extractor, u16),
+}
+
+/// The extractors a derived doc can come from. A new one needs its own SEC review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Extractor {
+    /// `.ipynb`: the cell sources, decoded from JSON and joined with `\n`.
+    Notebook,
+}
+
+impl Extractor {
+    pub(crate) fn code(self) -> u16 {
+        match self {
+            Extractor::Notebook => 1,
+        }
+    }
+
+    pub(crate) fn from_code(c: u16) -> Option<Extractor> {
+        match c {
+            1 => Some(Extractor::Notebook),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,6 +51,10 @@ pub enum DocClass {
     Binary,
     /// A seam whose line is longer than [`SEAM_CAP`], or has no line start in A: not indexed (`--scan-unindexed`).
     LongLine,
+    /// A derived doc whose extractor failed (malformed input): not indexed; the raw chunks still are.
+    DerivedFailed,
+    /// A derived doc whose extractor hit a cap (output size, expansion, time, memory): not indexed.
+    DerivedCapped,
 }
 
 impl DocClass {
@@ -34,6 +63,8 @@ impl DocClass {
             DocClass::Text => 0,
             DocClass::Binary => 1,
             DocClass::LongLine => 2,
+            DocClass::DerivedFailed => 3,
+            DocClass::DerivedCapped => 4,
         }
     }
 
@@ -42,6 +73,8 @@ impl DocClass {
             0 => DocClass::Text,
             1 => DocClass::Binary,
             2 => DocClass::LongLine,
+            3 => DocClass::DerivedFailed,
+            4 => DocClass::DerivedCapped,
             _ => return None,
         })
     }

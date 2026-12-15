@@ -23,6 +23,8 @@ pub mod store;
 pub use build::{Built, Params, SegmentBuilder};
 pub use docs::{seam, BlobId, DocClass, DocKey, Extractor, SEAM_CAP};
 pub use plan::{fold, parse_line_mode, plan, plan_pattern, trigrams, PlanError, Query, Trigram};
-pub use seal::{SealError, Sealer, TestSealer};
+pub use seal::{SealError, Sealer};
+#[cfg(any(test, feature = "test-sealer"))]
+pub use seal::TestSealer;
 pub use search::{open_segment, DocInfo, Estimate, IndexError, SegmentReader};
 pub use store::{MemStore, Stats, Store, StoreError};

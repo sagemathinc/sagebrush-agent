@@ -13,6 +13,12 @@ regex-syntax = { version = "0.8", default-features = false, features = ["std", "
 hmac = "0.12"
 sha2 = "0.10"
 
+[features]
+# (the test-only sealer: a deterministic IV, never for real data; off by default, so production builds can't reach it)
+test-sealer = []
+
 [dev-dependencies]
+# (the crate's own tests and rows use the test sealer)
+sb-cloud-search = { path = ".", features = ["test-sealer"] }
 # (the oracle in the planner's soundness test: rg's own regex engine, compiled from the same HIR)
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa", "dfa", "hybrid", "unicode", "perf"] }

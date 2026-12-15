@@ -1,0 +1,12 @@
+# A fixture for tests/features.rs: a crate that depends on sb-cloud-search with DEFAULT features and names TestSealer.
+# It must fail to compile; if it compiles, the test sealer has leaked into production builds.
+[package]
+name = "no-test-sealer-fixture"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sb-cloud-search = { path = "../../.." }
+
+[workspace]

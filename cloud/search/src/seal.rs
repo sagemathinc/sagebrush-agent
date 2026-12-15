@@ -5,10 +5,13 @@
 //! so phase 1 uses [`TestSealer`], which has the same interface and the same failure behaviour: a part that doesn't
 //! open (a wrong key, a flipped bit, truncation) is an error, never bytes.
 
+#[cfg(any(test, feature = "test-sealer"))]
 use hmac::{Hmac, Mac};
+#[cfg(any(test, feature = "test-sealer"))]
 use sha2::{Digest, Sha256};
 use std::fmt;
 
+#[cfg(any(test, feature = "test-sealer"))]
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,15 +34,21 @@ pub trait Sealer {
     fn name_mac(&self, domain: &str, data: &[u8]) -> [u8; 32];
 }
 
-/// A test-only sealer: an HMAC-SHA256 keystream and an HMAC-SHA256 tag (encrypt-then-MAC). NOT the production format.
+/// A test-only sealer: an HMAC-SHA256 keystream and an HMAC-SHA256 tag (encrypt-then-MAC). NOT the production format,
+/// and its IV is deterministic, so it exists only in tests and behind the off-by-default `test-sealer` feature.
+#[cfg(any(test, feature = "test-sealer"))]
 pub struct TestSealer {
     key: [u8; 32],
 }
 
+#[cfg(any(test, feature = "test-sealer"))]
 const VERSION: u8 = 2;
+#[cfg(any(test, feature = "test-sealer"))]
 const IV: usize = 16;
+#[cfg(any(test, feature = "test-sealer"))]
 const TAG: usize = 16;
 
+#[cfg(any(test, feature = "test-sealer"))]
 impl TestSealer {
     pub fn new(key: [u8; 32]) -> TestSealer {
         TestSealer { key }
@@ -74,6 +83,7 @@ impl TestSealer {
     }
 }
 
+#[cfg(any(test, feature = "test-sealer"))]
 impl Sealer for TestSealer {
     fn seal(&self, plain: &[u8]) -> Vec<u8> {
         // (a deterministic IV from the plaintext: fine for a test sealer, where nothing is secret)

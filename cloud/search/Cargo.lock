@@ -111,6 +111,7 @@ dependencies = [
  "hmac",
  "regex-automata",
  "regex-syntax",
+ "sb-cloud-search",
  "sha2",
 ]
 

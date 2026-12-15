@@ -50,6 +50,8 @@ pub struct Stats {
     pub gets: u64,
     pub bytes_read: u64,
     pub puts: u64,
+    /// The largest single read.
+    pub max_read: u64,
 }
 
 impl MemStore {
@@ -89,6 +91,7 @@ impl MemStore {
         let mut s = self.stats.lock().unwrap();
         s.gets += 1;
         s.bytes_read += n as u64;
+        s.max_read = s.max_read.max(n as u64);
     }
 }
 

@@ -7,6 +7,9 @@ use crate::seal::Sealer;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug)]
+/// Part sizes. The defaults keep every part at or under 64 KiB, so a reader can always fetch a whole part with one
+/// GET (the fallback where ranged reads aren't available): 896 doc records of at most 73 bytes, 64 KiB posting
+/// blocks, and dictionary pages of about 32 KiB of entries plus at most 512 block locations.
 pub struct Params {
     pub docs_per_block: u32,
     /// Plaintext bytes per posting block.
@@ -17,7 +20,7 @@ pub struct Params {
 
 impl Default for Params {
     fn default() -> Params {
-        Params { docs_per_block: 4096, posting_block: 64 * 1024, dict_page: 32 * 1024 }
+        Params { docs_per_block: 896, posting_block: 64 * 1024, dict_page: 32 * 1024 }
     }
 }
 

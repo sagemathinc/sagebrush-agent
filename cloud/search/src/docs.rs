@@ -125,6 +125,11 @@ mod tests {
     }
 
     #[test]
+    fn seam_starts_after_the_last_newline() {
+        assert_eq!(seam(b"a\nb\nc d", b"e\nf"), (DocClass::Text, b"c de".to_vec()));
+    }
+
+    #[test]
     fn seam_to_the_end_of_a_last_chunk() {
         assert_eq!(seam(b"x\nab", b"cd"), (DocClass::Text, b"abcd".to_vec()));
     }

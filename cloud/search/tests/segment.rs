@@ -352,3 +352,59 @@ fn an_empty_segment_answers_nothing() {
     assert_eq!(seg.candidates(&Query::All).unwrap(), Vec::<u32>::new());
     assert!(seg.not_indexed().unwrap().is_empty());
 }
+
+/// A segment with every kind of doc and long posting lists, under the given parts.
+fn big_segment(params: Params) -> (MemStore, TestSealer, String) {
+    let sealer = TestSealer::new([12; 32]);
+    let store = MemStore::new();
+    let mut b = SegmentBuilder::new(params);
+    let mut r = Rng::new(9);
+    let words = ["alpha", "beta", "gamma", "delta", "modular", "symbol", "newform", "curve", "class", "group"];
+    let mut prev: Option<Vec<u8>> = None;
+    for i in 0..3000u32 {
+        let mut doc = Vec::new();
+        for _ in 0..30 {
+            doc.extend_from_slice(r.pick(&words).as_bytes());
+            doc.push(if r.below(6) == 0 { b'\n' } else { b' ' });
+        }
+        doc.extend_from_slice(&i.to_le_bytes().map(|x| b'a' + x % 26));
+        b.add_blob(id(&doc), &doc);
+        if let Some(p) = &prev {
+            b.add_seam(id(p), id(&doc), p, &doc);
+        }
+        b.add_derived(id(&doc), Extractor::Notebook, 1, if i % 7 == 0 { Err(DocClass::DerivedCapped) } else { Ok(&doc) });
+        prev = Some(doc);
+    }
+    let built = b.finish(&sealer, [3; 16]);
+    store.put_new(&built.name, &built.bytes).unwrap();
+    (store, sealer, built.name)
+}
+
+#[test]
+fn every_part_fits_one_64k_get() {
+    // gpu3: the browser may only be able to GET whole parts; the defaults keep each part at or under 64 KiB
+    let (store, sealer, name) = big_segment(Params::default());
+    let seg = open_segment(&store, &sealer, &name).unwrap();
+    store.reset_stats();
+    seg.check().unwrap();
+    let s = store.stats();
+    eprintln!("parts: {} reads, the largest {} bytes", s.gets, s.max_read);
+    assert!(s.max_read <= 64 * 1024 + 64, "{s:?}");
+}
+
+#[test]
+fn a_dictionary_page_locates_at_most_512_blocks() {
+    // tiny posting blocks: a page of about 32 KiB of entries would otherwise span thousands of blocks, and every
+    // query on that page would read all their locations
+    let (store, sealer, name) = big_segment(Params { docs_per_block: 896, posting_block: 16, dict_page: 32 * 1024 });
+    let seg = open_segment(&store, &sealer, &name).unwrap();
+    seg.check().unwrap();
+    // estimate() reads dictionary pages only (no postings, no doc table)
+    let q = plan_pattern("alpha|beta|gamma|delta|modular|symbol|newform|curve|class|group", false).unwrap().1;
+    store.reset_stats();
+    seg.estimate(&q).unwrap();
+    let s = store.stats();
+    eprintln!("pages: {} reads, the largest {} bytes", s.gets, s.max_read);
+    // a page: at most 32 KiB of entries (plus one), and about 512 locations (plus one list's) of at most 10 bytes
+    assert!(s.gets >= 2 && s.max_read <= 33 * 1024 + 2 * 512 * 10, "{s:?}");
+}

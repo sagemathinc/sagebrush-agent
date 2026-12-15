@@ -22,7 +22,6 @@ serde_json = "1"
 anyhow = "1"
 hostname = "0.4"
 libc = "=0.2.191"
-simplelog = "0.12"
 jiff = "0.2.19"
 # (step 4: the volume-key wrap, byte-compatible with the web client's E2E crypto)
 hkdf = "0.12"

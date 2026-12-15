@@ -961,7 +961,7 @@ struct Out {
 impl Out {
     fn say(&mut self, line: impl AsRef<str>) {
         if !self.json {
-            println!("{}", line.as_ref());
+            println!("{}", redact::scrub(line.as_ref()));
         }
     }
     fn put(&mut self, k: &str, v: impl Serialize) {
@@ -1009,7 +1009,7 @@ impl Out {
             if self.json {
                 self.put("incomplete", true);
             } else {
-                writeln!(w, "(incomplete: the listing failed after {n} entries: {e})")?;
+                writeln!(w, "{}", redact::scrub(&format!("(incomplete: the listing failed after {n} entries: {e})")))?;
             }
         }
         w.flush()?;
@@ -1032,9 +1032,10 @@ impl Out {
                 for (k, v) in &self.obj {
                     rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
                 }
-                writeln!(w, "{rest}}}")?;
+                // (every value through the credentials' redaction, #1009)
+                writeln!(w, "{}}}", redact::scrub(&rest))?;
             } else {
-                writeln!(w, "{}", serde_json::Value::Object(self.obj))?;
+                writeln!(w, "{}", redact::scrub(&serde_json::Value::Object(self.obj).to_string()))?;
             }
         }
         Ok(())
@@ -1087,6 +1088,23 @@ mod out_tests {
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(&lines[..3], ["f0", "f1", "f2"]);
         assert!(lines[3].starts_with("(incomplete: the listing failed after 3 entries"), "{s}");
+    }
+
+    #[test]
+    fn a_listing_failure_never_shows_a_registered_credential() {
+        crate::redact::register("FAKETOKENLISTING9");
+        for json in [false, true] {
+            let mut out = Out { json, obj: Default::default(), opened: false };
+            let mut w = Vec::new();
+            let items = (0..3u32).map(|i| if i < 1 { Ok(i) } else { Err(anyhow!("ExpiredToken: x-amz-security-token: FAKETOKENLISTING9")) });
+            let r = out.stream_to(&mut w, "items", items, |i| format!("f{i}"), |i| serde_json::json!({"path": format!("f{i}")}));
+            if let Err(e) = r {
+                out.put("error", e.to_string());
+            }
+            out.done_to(&mut w).unwrap();
+            let s = String::from_utf8(w).unwrap();
+            assert!(!s.contains("FAKETOKENLISTING9") && s.contains("ExpiredToken"), "{s}");
+        }
     }
 
     #[test]
@@ -4170,13 +4188,33 @@ fn bases(s: &Session, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
+/// The log lines `SBCLOUD_LOG` turns on, on stderr: every one passed through the credentials' redaction, and none from the
+/// request signer (reqsign, any target under it) below info, whose debug and trace lines print the key id, the secret
+/// and the session token (#1009 Codex).
+struct ScrubLogger(log::LevelFilter);
+
+impl log::Log for ScrubLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= self.0 && !(m.target().starts_with("reqsign") && m.level() > log::Level::Info)
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
+            eprintln!("{line}");
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn main() {
     trace("start");
     if let Ok(level) = std::env::var("SBCLOUD_LOG") {
-        // (local debugging only: rustic_core's and opendal's own log lines, with times)
-        let lf = match level.as_str() { "debug" => simplelog::LevelFilter::Debug, "trace" => simplelog::LevelFilter::Trace, _ => simplelog::LevelFilter::Info };
-        let cfg = simplelog::ConfigBuilder::new().set_time_format_rfc3339().set_time_offset_to_local().unwrap_or_else(|b| b).build();
-        let _ = simplelog::TermLogger::init(lf, cfg, simplelog::TerminalMode::Stderr, simplelog::ColorChoice::Never);
+        // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
+        //  and the request signer's capped at info, since its debug lines hold them)
+        let lf = match level.as_str() { "debug" => log::LevelFilter::Debug, "trace" => log::LevelFilter::Trace, _ => log::LevelFilter::Info };
+        if log::set_boxed_logger(Box::new(ScrubLogger(lf))).is_ok() {
+            log::set_max_level(lf);
+        }
     }
     let cli = Cli::parse();
     // (sb cloud ships for unix only: the local index that per-file trust needs is unix-only. Elsewhere every pull reads

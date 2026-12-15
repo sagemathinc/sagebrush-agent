@@ -1737,11 +1737,14 @@ itemdm1() { # a sub-path folder's own mode is recorded and restored in the encod
   sudo -n true 2>/dev/null || { echo "(dm1) as root: skipped (no passwordless sudo)"; return 0; }
   mkdir -p rh && chmod 700 rh
   sudo -n env HOME="$PWD/rh" SBCLOUD_CREDS="$SBCLOUD_CREDS" SBCLOUD_BUCKET="$SBCLOUD_BUCKET" SBCLOUD_NAME="$SBCLOUD_NAME" \
-    SBCLOUD_PASSWORD="$SBCLOUD_PASSWORD" SBCLOUD_FAST_PULL=0 $B pull d --to S3 >out.txt 2>err.txt; local rc=$?
+    SBCLOUD_PASSWORD="$SBCLOUD_PASSWORD" SBCLOUD_FAST_PULL=0 $B --json pull d --to S3 >out.txt 2>err.txt; local rc=$?
   local got; got="$(stat -c %a S3 2>&1)"
   sudo -n rm -rf S3 rh
   [ $rc = 0 ] || { tail -n 3 out.txt err.txt; fail "the sub-path pull as root exited $rc"; return 1; }
-  [ "$got" = 1775 ] || fail "a sub-path pull as root gave the folder the mode $got"
+  [ "$got" = 1775 ] || { fail "a sub-path pull as root gave the folder the mode $got"; return 1; }
+  # (#1001: the folder's own bit is counted, as a whole pull counts the directory's)
+  [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("setid_cleared"))' out.txt)" = 1 ] \
+    || fail "the sub-path pull as root didn't count the folder's setgid bit: $(head -c 300 out.txt)"
 }
 itemdm2() { # (#999 Codex) a pull as root leaves a setgid directory (2775) without the bit, and an unchanged sync as root
   # then pushes nothing: the volume keeps 2775 (a later pull as the user restores it)
@@ -1761,6 +1764,20 @@ itemdm2() { # (#999 Codex) a pull as root leaves a setgid directory (2775) witho
   [ "$(gen)" = "$g1" ] || { fail "the unchanged sync as root pushed (generation $g1 -> $(gen))"; return 1; }
   expect 0 $B pull --to V || return 1
   [ "$(stat -c %a V/g)" = 2775 ] || fail "after it, a pull as the user gave g the mode $(stat -c %a V/g)"
+}
+itempm1() { # (#1001) a repeated sub-path pull of an unchanged folder (its own mode, mtime and a tag) changes nothing in
+  # it: the folder's ctime stays (its attributes, mtime and mode are set only when they differ). (The state directory is
+  # put on the folder's filesystem: with it elsewhere, the pull probes that filesystem's clock with a file in the
+  # folder, which moves its ctime)
+  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"t")' 2>/dev/null || { echo "(pm1) skipped: no user xattrs here"; return 0; }
+  chmod 750 A/d && expect 0 $B push A || return 1
+  mkdir -m 700 hh
+  expect 0 env HOME="$PWD/hh" $B pull d --to S || return 1
+  sleep 1.1
+  local c1; c1=$(stat -c %Z.%z S)
+  expect 0 env HOME="$PWD/hh" $B pull d --to S || return 1
+  local c2; c2=$(stat -c %Z.%z S)
+  [ "$c2" = "$c1" ] || fail "a repeated, unchanged sub-path pull changed the folder's ctime ($c1 -> $c2)"
 }
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
@@ -2265,9 +2282,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 fp1 sc8 rs2 dm1 dm2 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 fp1 sc8 rs2 dm1 dm2 pm1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 fp1 sc8 rs2 dm1 dm2 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 fp1 sc8 rs2 dm1 dm2 pm1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

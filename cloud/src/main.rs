@@ -1810,6 +1810,37 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     Ok(true)
 }
 
+/// Where a single file (or symlink) `rel` may be pulled to (#981): a path in a directory that exists, or a folder synced
+/// where the file lands at its own path there (a whole folder for a file at the top, a sub-path folder of the file's
+/// directory). Any other directory, or a path whose directory doesn't exist, is refused before anything is written:
+/// the file would land in a folder that records nothing of it, whose pushes are then always stale and whose sync merges
+/// it at the wrong path.
+fn single_file_target_ok(c: &Conf, rel: &str, target: &Path) -> Result<()> {
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let shown = target.display();
+    let pull_dir = if dir.is_empty() { "sb-cloud pull --to DIR".to_string() } else { format!("sb-cloud pull {dir} --to DIR") };
+    if target.is_dir() {
+        let canon = std::fs::canonicalize(target)?;
+        let here = load_state_checked(c)?.get(&canon.to_string_lossy().to_string()).map(|f| f.prefix.clone().unwrap_or_default());
+        if here.as_deref() == Some(dir) {
+            return Ok(());
+        }
+        let what = match here {
+            Some(p) if p.is_empty() => "a folder synced with the whole volume".to_string(),
+            Some(p) => format!("a folder synced with /{p}"),
+            None => "a directory that isn't a synced folder".to_string(),
+        };
+        bail!("{shown} is {what}, so /{rel} would land at the wrong path in it; nothing was changed. Pull the file to a file \
+               path ({}), or its directory ({pull_dir})", target.join(name).display());
+    }
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        bail!("{} doesn't exist; a single file is pulled into a directory that exists, and nothing was changed. Create it, \
+               or pull the file's directory ({pull_dir})", parent.display());
+    }
+    Ok(())
+}
+
 fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
     let mut h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     if let Some(r) = rev {
@@ -1826,6 +1857,9 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     let snap = snapshot(repo, &h.snapshot)?;
     let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
         .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
+    if !node.is_dir() {
+        single_file_target_ok(s.c, rel, &target)?;
+    }
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;

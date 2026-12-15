@@ -416,6 +416,72 @@ mod tests {
         assert!(get_postings(&b, u32::MAX, u32::MAX).is_err(), "a huge claimed count is refused before allocating");
     }
 
+    fn part(offset: u64, len: u64) -> PartRef {
+        PartRef { offset, len }
+    }
+
+    /// A consistent footer: 5 docs in blocks of 2 (3 blocks), 3 rows in 2 blocks, and three dictionaries.
+    fn good() -> Footer {
+        let dict = |pages: Vec<(Vec<u8>, PartRef)>| DictFooter { posting_block: 16, posting_len: 20, pages };
+        Footer {
+            n_text: 4,
+            n_docs: 5,
+            docs_per_block: 2,
+            doc_blocks: vec![part(0, 10), part(10, 10), part(20, 10)],
+            n_rows: 3,
+            row_blocks: vec![(0, part(30, 10)), (2, part(40, 10))],
+            dicts: vec![dict(vec![(b"abc".to_vec(), part(50, 10)), (b"abd".to_vec(), part(60, 10))]),
+                        dict(vec![(vec![1; 32], part(70, 10))]),
+                        dict(vec![(b"xyz".to_vec(), part(80, 10))])],
+        }
+    }
+
+    fn decode(f: &Footer) -> Result<Footer, Corrupt> {
+        Footer::decode(&f.encode(), 100)
+    }
+
+    // Each footer check, reached directly (in a real segment the footer is sealed, so only a key holder could write
+    // these): every one is an error, never a footer that decodes.
+    #[test]
+    fn footer_checks_each_refuse() {
+        assert_eq!(decode(&good()).unwrap(), good());
+        let bad = |f: &dyn Fn(&mut Footer), why: &str| {
+            let mut x = good();
+            f(&mut x);
+            assert_eq!(decode(&x).map_err(|e| e.0), Err(why), "{why}");
+        };
+        bad(&|f| f.n_text = 6, "bad counts");
+        bad(&|f| f.docs_per_block = 0, "bad counts");
+        bad(&|f| f.doc_blocks.pop().map(|_| ()).unwrap(), "doc block count");
+        bad(&|f| f.doc_blocks.push(part(0, 1)), "doc block count");
+        bad(&|f| f.doc_blocks[1] = part(95, 10), "part outside the object");
+        bad(&|f| f.row_blocks.clear(), "row block count");
+        bad(&|f| f.n_rows = 0, "row block count");
+        bad(&|f| f.row_blocks[0].0 = 1, "row blocks out of order");
+        bad(&|f| f.row_blocks[1].0 = 0, "row blocks out of order");
+        bad(&|f| f.row_blocks[1].0 = 3, "row blocks out of order");
+        bad(&|f| f.dicts[0].pages.swap(0, 1), "dictionary pages out of order");
+        bad(&|f| f.dicts[0].pages[1].0 = b"abc".to_vec(), "dictionary pages out of order");
+        bad(&|f| f.dicts[1].posting_block = 0, "bad posting block size");
+        bad(&|f| f.dicts[2].posting_len = 0, "dictionary without postings");
+        bad(&|f| f.dicts[2].pages.clear(), "dictionary without postings");
+        let mut b = good().encode();
+        b.push(0);
+        assert_eq!(Footer::decode(&b, 100), Err(Corrupt("trailing bytes in the footer")));
+        let mut b = good().encode();
+        b[4] = 99;
+        assert_eq!(Footer::decode(&b, 100), Err(Corrupt("unknown segment version")));
+        assert_eq!(Footer::decode(b"XXXX", 100), Err(Corrupt("not a search segment")));
+        // a page count the footer's bytes can't hold is refused before allocating
+        let mut f = good();
+        f.dicts.truncate(2);
+        let mut b = f.encode();
+        for v in [16, 20, u32::MAX as u64] {
+            put_varint(&mut b, v);
+        }
+        assert_eq!(Footer::decode(&b, 100), Err(Corrupt("dictionary page count")));
+    }
+
     #[test]
     fn rows_round_trip_and_checks() {
         let r = Row { op: RowOp::Del, path: b"a/b\xffc".to_vec(), content_id: [7; 32] };

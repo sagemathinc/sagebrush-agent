@@ -369,3 +369,57 @@ fn r5_a_derived_doc_resolves_by_content_id() {
     assert_eq!(res.candidates.keys().collect::<Vec<_>>(), [&b"nb/a.ipynb".to_vec()]);
     assert!(res.candidates[&b"nb/a.ipynb".to_vec()].contains(&DocKey::Derived(n.content_id, Extractor::Notebook, 1)));
 }
+
+#[test]
+fn r6_a_rewritten_file_is_not_a_candidate_for_its_old_content() {
+    // precision: a path whose content changed must not stay a candidate through the old row (it would be verified
+    // for nothing). A one-chunk file, so the old content is one blob doc, not a seam.
+    let text = (0..2000).map(|i| format!("{i} secret\n").into_bytes()).find(|t| chunks(t).len() == 1).unwrap();
+    let mut h = History::new();
+    h.push(|f| {
+        f.insert(b"s.txt".to_vec(), text.clone());
+    });
+    assert_eq!(h.search("secret"), ["s.txt"]);
+    h.push(|f| {
+        f.insert(b"s.txt".to_vec(), b"plain\n".to_vec());
+    });
+    assert!(h.search("secret").is_empty(), "the old row's blob no longer confirms");
+}
+
+#[test]
+fn r7_rows_across_many_row_blocks() {
+    // 3,000 rows of long paths span several 60 KiB row blocks: every row resolves, by content and by name
+    let sealer = TestSealer::new([10; 32]);
+    let store = MemStore::new();
+    let mut b = SegmentBuilder::new(Params::default());
+    let mut files = Files::new();
+    for i in 0..3000u32 {
+        let path = format!("deep/{}/file-{i:05}-with-a-fairly-long-name.txt", "sub/".repeat(4)).into_bytes();
+        let bytes = format!("needle-{i:05}\n").into_bytes();
+        let n = node(&bytes);
+        assert!(b.add_file(RowOp::Add, &path, n.content_id, &n.blobs));
+        for c in chunks(&bytes) {
+            b.add_blob(id(c), c);
+        }
+        for w in chunks(&bytes).windows(2) {
+            b.add_seam(id(w[0]), id(w[1]), w[0], w[1]);
+        }
+        files.insert(path, bytes);
+    }
+    let built = b.finish(&sealer, [1; 16]);
+    store.put_new(&built.name, &built.bytes).unwrap();
+    let segs = vec![open_segment(&store, &sealer, &built.name).unwrap()];
+    segs[0].check().unwrap();
+    for i in [0u32, 1, 499, 1234, 2999] {
+        let q = plan_pattern(&format!("needle-{i:05}"), false).unwrap().1;
+        let res = resolve_content(&segs, &q, &Filter::all(), &Snap(&files), &BTreeSet::new()).unwrap();
+        let want = format!("deep/{}/file-{i:05}-with-a-fairly-long-name.txt", "sub/".repeat(4)).into_bytes();
+        let got: BTreeSet<&Vec<u8>> = res.candidates.keys().chain(res.not_indexed.keys()).collect();
+        assert!(got.contains(&want), "row {i}");
+        let (hir, q) = plan_pattern(&format!("file-{i:05}"), false).unwrap();
+        let re = Regex::builder().build_from_hir(&hir).unwrap();
+        let names = resolve_names(&segs, &q, &|p| re.is_match(p), &Filter::all(), &Snap(&files), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(names, [want].into(), "name {i}");
+    }
+}

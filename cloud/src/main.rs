@@ -660,6 +660,12 @@ struct FolderState {
     /// (#899). Such a folder is refused by those commands (`whole_folder`) and records no base ([`NO_BASE`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix: Option<String>,
+    /// For a sub-path folder: the snapshot whose `/<prefix>` subtree the folder last matched, set when a sub-path pull
+    /// finishes and by each push or sync of the folder (#899 part 2). The folder pushes as that subtree only: a push
+    /// is stale when HEAD's subtree differs from this snapshot's, whatever changed elsewhere in the volume. None
+    /// (a pull that didn't finish, or an older CLI's state): push, sync and status refuse, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix_base: Option<String>,
 }
 
 /// The folder state format written by this CLI (see [`FolderState::state_version`]).
@@ -683,7 +689,7 @@ fn load_state_checked(c: &Conf) -> Result<BTreeMap<String, FolderState>> {
         serde_json::from_slice(&b).with_context(|| format!("the folder state {} is damaged; fix or remove it", p.display()))?;
     v.into_iter()
         .map(|(k, v)| match v {
-            serde_json::Value::String(base) => Ok((k, FolderState { base, restored_before: None, client: String::new(), state_version: 0, prefix: None })),
+            serde_json::Value::String(base) => Ok((k, FolderState { base, state_version: 0, ..Default::default() })),
             other => serde_json::from_value(other).map(|f| (k.clone(), f))
                 .with_context(|| format!("the folder state {} has a damaged entry for {k}; fix or remove it", p.display())),
         })
@@ -725,7 +731,7 @@ fn base_of(c: &Conf, dir: &Path) -> Option<String> {
 }
 
 fn set_base(c: &Conf, dir: &Path, snap: &str) -> Result<()> {
-    set_state(c, dir, FolderState { base: snap.to_string(), restored_before: None, client: String::new(), state_version: STATE_VERSION, prefix: None })
+    set_state(c, dir, FolderState { base: snap.to_string(), ..Default::default() })
 }
 
 /// An exclusive lock on the volume's folder state (`<volume>.lock` beside it), held while it is read, changed and
@@ -822,10 +828,15 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
         let _ = std::fs::File::open("/dev/urandom").and_then(|mut r| { use std::io::Read; r.read_exact(&mut b) });
         b.iter().map(|x| format!("{x:02x}")).collect()
     });
-    // (a sub-path folder has no base to keep, and a browser volume has no base registry here: nothing is registered
-    //  for either. The registry is written before the lock is taken, so no network call holds it)
-    if let (Ok(op), false) = (c.op(), is_partial(&f) || browser_layout()) {
-        let rec = serde_json::json!({"base": f.base, "host": host(), "time": now()});
+    // (a browser volume has no base registry here, and a sub-path folder registers the snapshot its subtree last
+    //  matched, with its prefix (#899 part 2), or nothing before its pull finished. The registry is written before the
+    //  lock is taken, so no network call holds it)
+    let registered = if is_partial(&f) { f.prefix_base.clone() } else { Some(f.base.clone()) };
+    if let (Ok(op), Some(base), false) = (c.op(), registered, browser_layout()) {
+        let mut rec = serde_json::json!({"base": base, "host": host(), "time": now()});
+        if let (true, Some(p)) = (is_partial(&f), &f.prefix) {
+            rec["prefix"] = serde_json::Value::String(p.clone());
+        }
         let name = format!("bases/{}.json", f.client);
         let _ = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await });
     }
@@ -1030,22 +1041,28 @@ fn backup(s: &Session, dir: &Path, parent: Option<&str>, plan: bool, hash: bool)
     with_ids!(s, r => backup_in(s, r, dir, parent, plan, hash))
 }
 
+/// A backup of `dir` stored at volume path `root` (a sub-path folder's `/volume/<prefix>`, #899 part 2).
+fn backup_at(s: &Session, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+    with_ids!(s, r => backup_at_in(s, r, dir, root, parent, plan, hash))
+}
+
 /// The per-file answer for a backup of folder `dir` (see `backup_in`): `None` without a usable local index (no
 /// fast pull recorded here, or it can't be opened), and then nothing is trusted this way.
 #[cfg(unix)]
-fn restored_by_index(s: &Session, dir: &Path) -> Option<rustic_core::RestoredFn> {
+fn restored_by_index(s: &Session, dir: &Path, root: &str) -> Option<rustic_core::RestoredFn> {
+    let root = PathBuf::from(root);
     let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
     let ix = index::Index::open(&index::path_for(&state_dir, &s.c.name, dir)).ok()?;
     let ix = std::sync::Mutex::new(ix);
     Some(std::sync::Arc::new(move |path: &Path, local: &rustic_core::repofile::Node, parent: &rustic_core::repofile::Node| {
-        // (the backup names a file by its directory, as stored (under VOL), and the node by its name; the index
-        //  keys files by their path relative to the folder)
+        // (the backup names a file by its directory, as stored (under the folder's root: VOL, or VOL/<prefix> for a
+        //  sub-path folder), and the node by its name; the index keys files by their path relative to the folder)
         // (a symlink's target is compared as part of its node type, with its size and mtime, whatever this answers:
         //  only its new inode and ctime are left out, which carry nothing a pull could have changed)
         if local.is_symlink() {
             return true;
         }
-        let Ok(rel_dir) = path.strip_prefix(VOL) else { return false };
+        let Ok(rel_dir) = path.strip_prefix(&root) else { return false };
         let rel = rel_dir.join(local.name());
         let Ok(ix) = ix.lock() else { return false };
         // (a failed lookup, like a missing record, vouches for nothing: the file is read)
@@ -1053,7 +1070,7 @@ fn restored_by_index(s: &Session, dir: &Path) -> Option<rustic_core::RestoredFn>
     }))
 }
 #[cfg(not(unix))]
-fn restored_by_index(_: &Session, _: &Path) -> Option<rustic_core::RestoredFn> {
+fn restored_by_index(_: &Session, _: &Path, _: &str) -> Option<rustic_core::RestoredFn> {
     None
 }
 
@@ -1070,19 +1087,29 @@ fn has_fast_pull_state(s: &Session, dir: &Path) -> bool {
 }
 
 fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+    backup_at_in(s, repo, dir, VOL, parent, plan, hash)
+}
+
+/// `backup_in`, with the folder stored at volume path `root` (`VOL`, or `VOL/<prefix>` for a sub-path folder): the
+/// parent's tree at that path is the comparison. A sub-path folder keeps no local index, so nothing is trusted by
+/// record there: every file that looks changed is read.
+fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
     // (a clock probe this CLI made and a crash left behind is never backed up as one of the person's files, nor counted
     //  as a change (#884): removed first, by its recorded name only, on every backup path, dry or resumed)
     #[cfg(unix)]
     clean_probes(&state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default());
     let mut opts = BackupOptions::default();
-    opts.as_path = Some(PathBuf::from(VOL));
+    opts.as_path = Some(PathBuf::from(root));
     opts.dry_run = plan;
     // (the parent comparison without ctime and inode: a folder restored from HEAD is unchanged (prototype finding 4))
     // (files a fast pull proved are trusted per file, by their local index records (#780): a file whose record
     //  vouches for it as the backup reads it (same inode, ctime, size and mtime, the parent node's content, and both
     //  times older than the record's proof by the racy window) still holds what the pull wrote, so its new ctime and
     //  inode aren't compared with the parent's. Any other file is compared in full. No folder-wide time is used then)
-    let restored = parent.filter(|p| folder_state(s.c, dir).is_some_and(|f| f.base == *p)).and_then(|_| restored_by_index(s, dir));
+    // (a sub-path folder's pull records the index too, relative to the folder: it vouches against the subtree the
+    //  folder last matched (#899 part 2))
+    let matched = |f: FolderState| if root == VOL { !is_partial(&f) && f.base == parent.unwrap_or_default() } else { f.prefix_base.as_deref() == parent };
+    let restored = parent.filter(|_| folder_state(s.c, dir).is_some_and(matched)).and_then(|_| restored_by_index(s, dir, root));
     match parent {
         Some(p) => {
             opts.parent_opts.parents = vec![p.to_string()];
@@ -1184,6 +1211,9 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
+    if let Some((prefix, pb)) = sparse_of(s.c, &dir)? {
+        return sparse_push(s, &dir, &prefix, &pb, plan, force, hash, out);
+    }
     whole_folder(s.c, &dir)?;
     let h = s.head()?;
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
@@ -1236,6 +1266,439 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     Ok(Ok(()))
 }
 
+// ---------- sub-path folders: push and sync as one subtree (#899 part 2) ----------
+
+/// A sub-path folder's prefix and the snapshot its subtree last matched, when `dir` is one whose pull finished (see
+/// [`FolderState::prefix_base`]); None for any other folder. A sub-path folder whose pull didn't finish, or whose state
+/// an older CLI rewrote (the sentinel base alone), is refused: nothing shows what it last matched.
+fn sparse_of(c: &Conf, dir: &Path) -> Result<Option<(String, String)>> {
+    let Some(f) = load_state_checked(c)?.get(&dir.to_string_lossy().to_string()).filter(|f| is_partial(f)).cloned() else {
+        return Ok(None);
+    };
+    match (f.prefix, f.prefix_base) {
+        (Some(p), Some(b)) => Ok(Some((p, b))),
+        (p, _) => {
+            let p = p.map(|p| format!("/{p}")).unwrap_or_else(|| "a sub-path".into());
+            bail!(
+                "{} holds only {p} of the volume, and its pull didn't finish (or a CLI before this one changed its \
+                 state), so nothing shows what it last matched. Pull it again: `sb-cloud pull {} --to {}`.",
+                dir.display(), p.trim_start_matches('/'), dir.display()
+            )
+        }
+    }
+}
+
+/// What snapshot `snap` holds at volume path `root`: None if nothing; else whether it is a directory, its tree, and
+/// what a push records of the entry itself (`entry_key`: its mode, mtime and extended attributes, say), so that a
+/// change to the prefix directory's own metadata counts as a change there too.
+type AtRoot = Option<(bool, Option<rustic_core::TreeId>, serde_json::Value)>;
+fn subtree_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, root: &str) -> Result<AtRoot> {
+    let sn = snapshot(repo, snap)?;
+    Ok(repo.node_from_snapshot_and_path(&sn, root).ok().map(|n| (n.is_dir(), n.subtree, entry_key(&n))))
+}
+
+/// Whether the folder's own mode, mtime or extended attributes differ from the directory node `n` it stands for.
+fn folder_meta_differs(dir: &Path, n: &rustic_core::repofile::Node) -> Result<bool> {
+    let md = std::fs::metadata(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if n.meta.mode.map(|m| m & 0o7777) != Some(md.permissions().mode() & 0o7777) {
+            return Ok(true);
+        }
+    }
+    if n.meta.mtime != md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) {
+        return Ok(true);
+    }
+    let mut want: Vec<(String, Vec<u8>)> = n.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
+    want.sort();
+    Ok(want != local_xattrs(dir))
+}
+
+fn set_prefix_base(c: &Conf, dir: &Path, prefix: &str, snap: &str) -> Result<()> {
+    set_state(c, dir, FolderState { base: NO_BASE.into(), prefix: Some(prefix.to_string()), prefix_base: Some(snap.to_string()), ..Default::default() })
+}
+
+/// HEAD's tree with `/volume/<prefix>` replaced by the backup `ours`'s subtree there. Where HEAD lacks a directory on
+/// the way (someone removed it), the backup's node at the first missing name goes in whole (the backup's tree holds
+/// the whole chain); a name on the way that HEAD holds as something other than a directory is refused. An empty
+/// folder's backup holds no path at all (its root tree is empty): /<prefix> becomes an empty directory, that tree.
+fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, dir: &Path) -> Result<rustic_core::TreeId> {
+    let hsnap = snapshot(repo, head)?;
+    if repo.node_from_snapshot_and_path(ours, VOL).is_err() {
+        let parent = prefix.rsplit_once('/').map(|(p, _)| p);
+        if let Some(p) = parent.filter(|p| !repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{p}")).is_ok_and(|n| n.is_dir())) {
+            bail!("/{p} is gone from HEAD (or isn't a directory there), and the folder is empty: there is nothing to put back; nothing was changed");
+        }
+        let node = prefix_node(repo, &hsnap, prefix, ours, dir)?;
+        let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{prefix}", &VOL[1..])), node: Some(node) };
+        return repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"));
+    }
+    let names: Vec<&str> = prefix.split('/').collect();
+    for i in 1..=names.len() {
+        let at = names[..i].join("/");
+        let path = format!("{VOL}/{at}");
+        match repo.node_from_snapshot_and_path(&hsnap, &path) {
+            Ok(n) if i < names.len() && !n.is_dir() => {
+                bail!("/{at} is not a directory in HEAD (someone replaced it), so /{prefix} can't go there; nothing was changed. \
+                       Take HEAD's version with `sb-cloud pull {prefix} --to DIR --delete`, or move it aside first")
+            }
+            Ok(_) if i < names.len() => continue,
+            _ => {
+                // (at the prefix itself, the folder's own node; higher up (a directory HEAD lacks), the backup's chain,
+                //  with the folder's node at its end)
+                if i == names.len() {
+                    let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{at}", &VOL[1..])), node: Some(prefix_node(repo, &hsnap, prefix, ours, dir)?) };
+                    return repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"));
+                }
+                let mut n = repo.node_from_snapshot_and_path(ours, &path).map_err(|e| anyhow!("our backup has no /{at}: {e}"))?;
+                let edit = rustic_core::PathEdit { path: PathBuf::from(names[i..].join("/")), node: Some(prefix_node(repo, &hsnap, prefix, ours, dir)?) };
+                n.subtree = Some(repo.edit_tree_paths(n.subtree.ok_or_else(|| anyhow!("/{at} in our backup isn't a directory"))?, &[edit]).map_err(|e| anyhow!("{e}"))?);
+                // (the chain's new trees were just written: a fresh open reads them)
+                let again = c.indexed()?;
+                let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{at}", &VOL[1..])), node: Some(n) };
+                return again.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"));
+            }
+        }
+    }
+    unreachable!("the last name always takes the edit")
+}
+
+/// The node a push of a sub-path folder puts at /<prefix>: the backup's subtree there (an empty tree for an empty folder,
+/// whose backup holds no path), with the folder's own mode, mtime and extended attributes. (The backup's node at its
+/// `as_path` doesn't carry the folder's metadata.) The rest of the metadata, which a pull doesn't restore (owners,
+/// ctime, inode), is HEAD's when HEAD has a directory there.
+fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &SnapshotFile, prefix: &str, ours: &SnapshotFile, dir: &Path) -> Result<rustic_core::repofile::Node> {
+    let root = format!("{VOL}/{prefix}");
+    let subtree = repo.node_from_snapshot_and_path(ours, &root).ok().and_then(|n| n.subtree).unwrap_or(ours.tree);
+    let name = prefix.rsplit('/').next().unwrap_or(prefix);
+    let mut node = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(name), rustic_core::repofile::NodeType::Dir, Default::default());
+    if let Some(h) = repo.node_from_snapshot_and_path(hsnap, &root).ok().filter(|h| h.is_dir()) {
+        node.meta = h.meta;
+    }
+    let md = std::fs::metadata(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        node.meta.mode = Some(md.permissions().mode());
+    }
+    node.meta.mtime = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
+    // (the fork doesn't export the attribute type: built through its serde form, values in standard base64)
+    let x: Vec<serde_json::Value> = local_xattrs(dir).into_iter().map(|(n, v)| serde_json::json!({"name": n, "value": base64(&v)})).collect();
+    node.meta.extended_attributes = serde_json::from_value(serde_json::Value::Array(x))?;
+    node.subtree = Some(subtree);
+    Ok(node)
+}
+
+/// Standard base64, padded.
+fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            out.push(if i <= c.len() { A[((n >> shift) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// The extended attributes of `p` itself (not followed), sorted by name; none where they can't be read.
+#[cfg(target_os = "linux")]
+fn local_xattrs(p: &Path) -> Vec<(String, Vec<u8>)> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return vec![] };
+    // SAFETY: a NUL-terminated path; a null buffer of length 0 asks for the size.
+    let n = unsafe { libc::llistxattr(c.as_ptr(), std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return vec![];
+    }
+    let mut names = vec![0u8; n as usize];
+    // SAFETY: the buffer is `names.len()` bytes, owned here.
+    let n = unsafe { libc::llistxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    if n <= 0 {
+        return vec![];
+    }
+    let mut out = vec![];
+    for name in names[..n as usize].split(|&b| b == 0).filter(|x| !x.is_empty()) {
+        let Ok(cn) = std::ffi::CString::new(name) else { continue };
+        // SAFETY: as above.
+        let len = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), std::ptr::null_mut(), 0) };
+        if len < 0 {
+            continue;
+        }
+        let mut v = vec![0u8; len as usize];
+        // SAFETY: the buffer is `v.len()` bytes, owned here.
+        let got = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), v.as_mut_ptr().cast(), v.len()) };
+        if got < 0 {
+            continue;
+        }
+        v.truncate(got as usize);
+        out.push((String::from_utf8_lossy(name).into_owned(), v));
+    }
+    out.sort();
+    out
+}
+#[cfg(not(target_os = "linux"))]
+fn local_xattrs(_: &Path) -> Vec<(String, Vec<u8>)> {
+    vec![]
+}
+
+/// What a push records and a pull restores of one entry (see `same_entries`).
+fn entry_key(n: &rustic_core::repofile::Node) -> serde_json::Value {
+    let mut x: Vec<(String, Vec<u8>)> = n.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
+    x.sort();
+    serde_json::json!({
+        "type": n.node_type, "content": n.content, "mode": n.meta.mode.map(|m| m & 0o7777), "mtime": n.meta.mtime,
+        "xattrs": x, "size": if n.is_dir() { 0 } else { n.meta.size },
+    })
+}
+
+/// After a sub-path pull: the folder takes /<prefix>'s own mode, extended attributes and mtime (the restore sets those
+/// of what's in it, not of the folder itself), so the folder matches the subtree it stands for.
+///
+/// Done on the folder's resolved path (a `--to` that is a symlink: the directory it leads to, as the restore did),
+/// owner-writable while its extended attributes change (a read-only directory keeps its tags too), tags HEAD's node
+/// lacks removed, the mtime set by path (no open, so a mode without owner read doesn't stop it), and the mode last.
+fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Result<()> {
+    let target = std::fs::canonicalize(target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let now = std::fs::metadata(&target)?.permissions().mode() & 0o7777;
+        if now & 0o700 != 0o700 {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700))?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        let want: Vec<(String, Vec<u8>)> = node.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
+        for (name, _) in local_xattrs(&target).into_iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)) {
+            let Ok(n) = std::ffi::CString::new(name) else { continue };
+            // SAFETY: NUL-terminated path and name.
+            let _ = unsafe { libc::lremovexattr(p.as_ptr(), n.as_ptr()) };
+        }
+        for (name, v) in &want {
+            let Ok(n) = std::ffi::CString::new(name.as_bytes()) else { continue };
+            // SAFETY: NUL-terminated path and name, and a buffer of the given length, all owned here.
+            let _ = unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+        }
+    }
+    #[cfg(unix)]
+    if let Some(t) = node.meta.mtime {
+        use std::os::unix::ffi::OsStrExt;
+        let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        let times = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+            libc::timespec { tv_sec: t.as_second() as libc::time_t, tv_nsec: t.subsec_nanosecond() as libc::c_long },
+        ];
+        // SAFETY: a NUL-terminated path and two timespecs, all owned here.
+        if unsafe { libc::utimensat(libc::AT_FDCWD, p.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(t) = node.meta.mtime {
+        let t = std::time::SystemTime::try_from(t).map_err(|e| anyhow!("{e}"))?;
+        std::fs::File::open(&target)?.set_modified(t)?;
+    }
+    #[cfg(unix)]
+    if let Some(mode) = node.meta.mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o7777))?;
+    }
+    Ok(())
+}
+
+/// push of a sub-path folder: back it up as `/volume/<prefix>` against the subtree it last matched, graft that
+/// subtree into HEAD's tree (nothing else in HEAD changes), and commit by CAS. Stale when HEAD's subtree isn't the one
+/// the folder last matched (unless `force`); changes elsewhere in the volume never are.
+fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    let root = format!("{VOL}/{prefix}");
+    let h = s.head()?;
+    let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
+    if theirs != mine && !force {
+        return Ok(Err(Stale(format!(
+            "someone changed /{prefix} since {} last matched it: HEAD is {} (generation {}, from {}), and its /{prefix} \
+             isn't the one in {}.\n  run `sb-cloud sync {}` to take their changes, or `sb-cloud push {} --force` to \
+             replace /{prefix} with yours (only /{prefix}; theirs stay in history).",
+            dir.display(), short(&head.snapshot), head.generation, head.host, short(pb), dir.display(), dir.display()))));
+    }
+    if let Some((false, _, _)) = theirs {
+        out.say(format!("/{prefix} is not a directory in HEAD {} (someone replaced it): {} replaces it with the folder; \
+                         the old /{prefix} stays in history", short(&head.snapshot), if plan { "a push would" } else { "this push" }));
+        out.put("replaces_non_directory", true);
+    }
+    if plan {
+        let dry = backup_at(s, dir, &root, Some(pb), true, hash)?;
+        out.say(format!("plan: {} into /{prefix}", plan_line(&dry)));
+        out.put("plan", &dry.summary);
+        out.put("prefix", prefix);
+        return Ok(Ok(()));
+    }
+    let ours = backup_at(s, dir, &root, Some(pb), false, hash)?;
+    // (our backup's trees aren't in the index this session loaded: open the repository again, once)
+    let fresh = s.c.indexed()?;
+    // (nothing to push when the backup's /<prefix> holds the same entries, contents and modes as HEAD's: tree ids alone
+    //  would differ by metadata a pull can't restore (ctimes, inodes). The prefix directory's own metadata stays HEAD's,
+    //  see `graft`)
+    // (the prefix directory's own node too: a chmod, a new mtime or a tag on the folder itself is a change)
+    let hsnap = snapshot(&fresh, &head.snapshot)?;
+    let our_node = prefix_node(&fresh, &hsnap, prefix, &ours, dir)?;
+    let same = match (theirs, fresh.node_from_snapshot_and_path(&hsnap, &root).ok()) {
+        (Some((true, Some(t), _)), Some(h)) => {
+            entry_key(&h) == entry_key(&our_node) && same_entries(&fresh, t, our_node.subtree.unwrap_or(ours.tree))?
+        }
+        _ => false,
+    };
+    let tree = graft(s.c, &fresh, &head.snapshot, prefix, &ours, dir)?;
+    if same {
+        set_prefix_base(s.c, dir, prefix, &head.snapshot)?;
+        out.say(format!("{} matches HEAD's /{prefix}: nothing to push (HEAD {}, generation {})", dir.display(), short(&head.snapshot), head.generation));
+        out.put("head", &head);
+        return Ok(Ok(()));
+    }
+    let new = match commit_tree(s, &fresh, tree, "push-subtree", out)? {
+        Ok(new) => new,
+        Err(Stale(m)) => return Ok(Err(Stale(m))),
+    };
+    set_prefix_base(s.c, dir, prefix, &new.snapshot)?;
+    out.say(format!("pushed: {}", plan_line(&ours)));
+    out.put("summary", &ours.summary);
+    out.put("prefix", prefix);
+    out.say(format!("pushed {} into /{prefix}: HEAD {} -> {} (generation {})", dir.display(), short(&head.snapshot), short(&new.snapshot), new.generation));
+    Ok(Ok(()))
+}
+
+/// Whether trees `a` and `b` hold the same entries with the same kind (a symlink's target included), contents, mode,
+/// mtime, extended attributes and size: what a push records and a pull restores. Left out: what a pull can't restore
+/// or doesn't (ctime, inode, device, link count, access time, owners).
+fn same_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, a: rustic_core::TreeId, b: rustic_core::TreeId) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let entries = |t: rustic_core::TreeId| -> Result<BTreeMap<PathBuf, serde_json::Value>> {
+        let mut root = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(""), rustic_core::repofile::NodeType::Dir, Default::default());
+        root.subtree = Some(t);
+        let mut o = LsOptions::default();
+        o.recursive = true;
+        let mut m = BTreeMap::new();
+        for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
+            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+            let _ = m.insert(p, entry_key(&n));
+        }
+        Ok(m)
+    };
+    Ok(entries(a)? == entries(b)?)
+}
+
+/// Whether a sub-path folder differs from its subtree in snapshot `pb` (a dry backup against it, deletions, modes).
+fn sparse_changed(s: &Session, dir: &Path, root: &str, pb: &str, hash: bool) -> Result<bool> {
+    let dry = backup_at(s, dir, root, Some(pb), true, hash)?;
+    // (the folder's own mode, mtime and extended attributes too, against /<prefix>'s own node in `pb`)
+    let own = with_trees!(s, r => {
+        let sn = snapshot(r, pb)?;
+        match r.node_from_snapshot_and_path(&sn, root) {
+            Ok(n) if n.is_dir() => folder_meta_differs(dir, &n)?,
+            _ => false,
+        }
+    });
+    Ok(own
+        || changes(&dry) > 0
+        || with_trees!(s, r => deleted_since_at(r, pb, root, &dry)? || mode_changed_at(r, dir, pb, root)?)
+        || paths_differ(s, dir, pb, root)?)
+}
+
+/// sync of a sub-path folder: by whether the folder and HEAD's subtree changed since the subtree it last matched.
+/// Neither: up to date (and HEAD, if it moved elsewhere, is what it now matches); only the folder: a sparse push; only
+/// HEAD's subtree: a pull of it with --delete; both: stop (a merge within the subtree is #899's part B).
+fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
+    let root = format!("{VOL}/{prefix}");
+    let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
+    if let Some((false, _, _)) = theirs {
+        return Ok(Err(Both(format!(
+            "/{prefix} is no longer a directory in HEAD {} (generation {}): someone replaced it, so {} can't follow it, \
+             and nothing was changed. `sb-cloud push {} --force` puts the folder back at /{prefix} (the other version \
+             stays in history); or pull /{prefix} somewhere else to look at it.",
+            short(&head.snapshot), head.generation, dir.display(), dir.display()))));
+    }
+    let local = sparse_changed(s, dir, &root, pb, hash)?;
+    out.put("prefix", prefix);
+    match (local, theirs != mine) {
+        (false, false) => {
+            if !plan && pb != head.snapshot {
+                set_prefix_base(s.c, dir, prefix, &head.snapshot)?;
+            }
+            out.say(format!("up to date with /{prefix} in HEAD {} (generation {})", short(&head.snapshot), head.generation));
+            Ok(Ok(()))
+        }
+        (true, false) => {
+            sparse_push(s, dir, prefix, pb, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+            Ok(Ok(()))
+        }
+        (false, true) => {
+            if theirs.is_none() {
+                return Ok(Err(Both(format!(
+                    "/{prefix} is gone from HEAD {} (generation {}), and {} has no changes of its own. Keep it with \
+                     `sb-cloud push {} --force`, or remove the folder.", short(&head.snapshot), head.generation, dir.display(), dir.display()))));
+            }
+            out.say(format!("/{prefix} changed in HEAD {} (generation {}); no local changes: pulling", short(&head.snapshot), head.generation));
+            pull(s, Some(prefix), Some(dir), true, plan, None, out)?;
+            Ok(Ok(()))
+        }
+        (true, true) => Ok(Err(Both(format!(
+            "both changed /{prefix}: {} and HEAD {} (generation {}). Merging within a sub-path isn't supported yet; choose \
+             `sb-cloud pull {prefix} --to {} --delete` (take HEAD's), or `sb-cloud push {} --force` (take yours; theirs \
+             stay in history).", dir.display(), short(&head.snapshot), head.generation, dir.display(), dir.display())))),
+    }
+}
+
+/// status of a sub-path folder: against the subtree it last matched, and whether HEAD's has moved on.
+/// (Ok(false): HEAD holds something other than a directory at the prefix, so the folder can't follow it: exit 4)
+fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, out: &mut Out) -> Result<bool> {
+    let root = format!("{VOL}/{prefix}");
+    let head = s.head()?.head.clone();
+    let theirs = match &head {
+        Some(h) => with_trees!(s, r => subtree_at(r, &h.snapshot, &root)?),
+        None => None,
+    };
+    let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
+    if let Some((false, _, _)) = theirs {
+        eprintln!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
+                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display());
+        out.put("error", "not-a-directory");
+        out.put("prefix", prefix);
+        out.put("base", pb);
+        return Ok(false);
+    }
+    out.say(format!("folder {} (/{prefix} of the volume)  base {}{}", dir.display(), short(pb),
+        if moved { format!("  (HEAD's /{prefix} has changed)") } else { String::new() }));
+    let dry = backup_at(s, dir, &root, Some(pb), true, hash)?;
+    let del = with_trees!(s, r => deleted_since_at(r, pb, &root, &dry)?);
+    out.say(format!("vs base: {}{}", plan_line(&dry), if del { "; some files deleted" } else { "" }));
+    out.put("vs_base", &dry.summary);
+    out.put("deleted", del);
+    let changes = local_changes_at(s, dir, pb, &root)?;
+    if !changes.is_empty() {
+        out.say(format!("local changes since {} ({}):", short(pb), changes.len()));
+    }
+    for (k, p) in changes.iter().take(200) {
+        out.say(format!("  {k} /{prefix}/{p}"));
+    }
+    if changes.len() > 200 {
+        out.say(format!("  ... and {} more (--json lists all)", changes.len() - 200));
+    }
+    out.put("local_changes", changes.iter().map(|(k, p)| serde_json::json!({"kind": k, "path": format!("/{prefix}/{p}")})).collect::<Vec<_>>());
+    out.put("prefix", prefix);
+    out.put("base", pb);
+    out.put("head_subtree_changed", moved);
+    Ok(true)
+}
+
 fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
     let mut h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     if let Some(r) = rev {
@@ -1271,13 +1734,25 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     if !plan && !rel.is_empty() && node.is_dir() {
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
     }
+    // (a sub-path folder takes /<prefix>'s own mode at the end of its pull (`restore_prefix_meta`), which may lack owner
+    //  write (0555): owner-writable while the restore writes into it, that mode set again afterwards)
+    #[cfg(unix)]
+    if !plan && !rel.is_empty() && node.is_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let now = std::fs::metadata(&target)?.permissions().mode() & 0o7777;
+        if now & 0o700 != 0o700 {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700))?;
+        }
+    }
     let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = delete;
     // (a file with the same size and mtime can still hold other bytes. By default every existing file is read; with
     //  --fast-pull, a whole-folder pull reads only the files that may differ: see restore_folder)
+    // (a sub-path folder records it too, its paths relative to the folder (#899 part 2): its next backup, stored under
+    //  /volume/<prefix>, looks them up from there)
     let whole = match std::fs::canonicalize(&target) {
-        Ok(t) if rel.is_empty() && node.is_dir() => Some(t),
+        Ok(t) if node.is_dir() => Some(t),
         _ => None,
     };
     // (free space is read where the files will land: the folder, or a single file's directory)
@@ -1289,9 +1764,13 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     if plan {
         return Ok(());
     }
+    if !rel.is_empty() && node.is_dir() {
+        restore_prefix_meta(&target, &node)?;
+        set_prefix_base(s.c, &std::fs::canonicalize(&target)?, rel, &h.snapshot)?;
+    }
     if rel.is_empty() {
         let restored_before = stamp.map(|t| t.to_string());
-        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, client: String::new(), state_version: STATE_VERSION, prefix: None })?;
+        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: h.snapshot.clone(), restored_before, ..Default::default() })?;
     }
     out.say(format!("pulled HEAD {} (generation {}) into {}", short(&h.snapshot), h.generation, target.display()));
     out.put("head", &h);
@@ -1311,17 +1790,24 @@ fn deleted_since(s: &Session, base: &str, dry: &SnapshotFile) -> Result<bool> {
 }
 
 fn deleted_since_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &str, dry: &SnapshotFile) -> Result<bool> {
+    deleted_since_at(repo, base, VOL, dry)
+}
+
+/// `deleted_since_in` for a backup stored at volume path `root`: below the root, the files are counted (the base's
+/// summary counts the whole volume).
+fn deleted_since_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &str, root: &str, dry: &SnapshotFile) -> Result<bool> {
     let snap = snapshot(repo, base)?;
     // (a tree edit's snapshot (rm, restore, a merge) has no backup summary: count its files)
-    let before = match snap.summary.as_ref() {
+    let before = match snap.summary.as_ref().filter(|_| root == VOL) {
         Some(m) => m.total_files_processed,
         None => {
-            let node = repo.node_from_snapshot_and_path(&snap, VOL).map_err(|e| anyhow!("{e}"))?;
+            let Ok(node) = repo.node_from_snapshot_and_path(&snap, root) else { return Ok(false) }; // (nothing there)
             let mut o = LsOptions::default();
             o.recursive = true;
             let mut n = 0;
+            // (every entry but a directory, as the backup's summary counts them: symlinks too)
             for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-                if item.map_err(|e| anyhow!("{e}"))?.1.is_file() {
+                if !item.map_err(|e| anyhow!("{e}"))?.1.is_dir() {
                     n += 1;
                 }
             }
@@ -1337,6 +1823,9 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
+    if let Some((prefix, pb)) = sparse_of(s.c, &dir)? {
+        return sparse_sync(s, &dir, &prefix, &pb, plan, hash, out);
+    }
     whole_folder(s.c, &dir)?;
     let h = s.head()?;
     let Some(head) = h.head.clone() else {
@@ -1372,7 +1861,8 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     }
 }
 
-fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<()> {
+/// (Ok(false): the folder can't be compared with HEAD as it stands (see `sparse_status`): exit 4)
+fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<bool> {
     let h = s.head()?.head.clone();
     out.say(match &h {
         Some(h) => format!("volume {:?}  HEAD {} (generation {}, {}, t={})", s.c.name, short(&h.snapshot), h.generation, h.host, h.time),
@@ -1381,6 +1871,9 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
     out.put("head", &h);
     if let Some(d) = dir {
         let d = std::fs::canonicalize(d)?;
+        if let Some((prefix, pb)) = sparse_of(s.c, &d)? {
+            return sparse_status(s, &d, &prefix, &pb, hash, out);
+        }
         whole_folder(s.c, &d)?;
         let base = base_of(s.c, &d);
         let moved = h.as_ref().map(|h| Some(&h.snapshot) != base.as_ref()).unwrap_or(false);
@@ -1411,7 +1904,7 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
         }
         out.put("base", &base);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether a file or folder in `dir` has other permission bits than in snapshot `snap` (a chmod changes neither size,
@@ -1420,11 +1913,15 @@ fn mode_changed(s: &Session, dir: &Path, snap: &str) -> Result<bool> {
     with_trees!(s, r => mode_changed_in(r, dir, snap))
 }
 
-#[cfg(unix)]
 fn mode_changed_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, snap: &str) -> Result<bool> {
+    mode_changed_at(repo, dir, snap, VOL)
+}
+
+#[cfg(unix)]
+fn mode_changed_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, snap: &str, root: &str) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let sn = snapshot(repo, snap)?;
-    let node = repo.node_from_snapshot_and_path(&sn, VOL).map_err(|e| anyhow!("{e}"))?;
+    let Ok(node) = repo.node_from_snapshot_and_path(&sn, root) else { return Ok(false) }; // (nothing there to compare)
     let mut o = LsOptions::default();
     o.recursive = true;
     for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
@@ -1548,27 +2045,67 @@ fn unchanged_since(s: &Session, dir: &Path, base: &str, hash: bool, out: &mut Ou
     }
     out.put("proven_unchanged", false);
     let dry = backup(s, dir, Some(base), true, hash)?;
-    Ok(changes(&dry) == 0 && !deleted_since(s, base, &dry)? && !mode_changed(s, dir, base)?)
+    Ok(changes(&dry) == 0 && !deleted_since(s, base, &dry)? && !mode_changed(s, dir, base)? && !paths_differ(s, dir, base, VOL)?)
 }
 
 #[cfg(not(unix))]
-fn mode_changed_in<S: rustic_core::IndexedTree>(_repo: &Repository<S>, _dir: &Path, _snap: &str) -> Result<bool> {
+fn mode_changed_at<S: rustic_core::IndexedTree>(_repo: &Repository<S>, _dir: &Path, _snap: &str, _root: &str) -> Result<bool> {
     Ok(false)
+}
+
+/// Whether the folder's entries (every path, with its kind: directory, symlink or other) differ from those of snapshot
+/// `snap`'s tree at volume path `root`. A dry backup's counts miss some changes: a new empty directory, a deleted
+/// directory or symlink. Contents and modes are compared elsewhere.
+fn paths_differ(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<bool> {
+    let kind = |is_dir: bool, is_link: bool| if is_dir { 'd' } else if is_link { 'l' } else { 'f' };
+    let mut remote = std::collections::BTreeSet::new();
+    with_trees!(s, repo => {
+        let sn = snapshot(repo, snap)?;
+        if let Ok(node) = repo.node_from_snapshot_and_path(&sn, root) {
+            let mut o = LsOptions::default();
+            o.recursive = true;
+            for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
+                let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+                let _ = remote.insert((p.to_string_lossy().to_string(), kind(n.is_dir(), n.is_symlink())));
+            }
+        }
+    });
+    let mut local = std::collections::BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            let md = std::fs::symlink_metadata(e.path())?;
+            let rel = e.path().strip_prefix(dir).unwrap().to_string_lossy().to_string();
+            let _ = local.insert((rel, kind(md.is_dir(), md.file_type().is_symlink())));
+            if md.is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    Ok(remote != local)
 }
 
 /// The folder's files against snapshot `snap`, by size and mtime (restic's comparison, without hashing):
 /// `+` new, `M` size or mtime differs, `-` gone.  Directories aren't listed, only files and symlinks.
 fn local_changes(s: &Session, dir: &Path, snap: &str) -> Result<Vec<(char, String)>> {
+    local_changes_at(s, dir, snap, VOL)
+}
+
+/// `local_changes` against the snapshot's tree at volume path `root` (paths relative to it).
+fn local_changes_at(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<Vec<(char, String)>> {
     with_trees!(s, repo => {
     let sn = snapshot(repo, snap)?;
-    let node = repo.node_from_snapshot_and_path(&sn, VOL).map_err(|e| anyhow!("{e}"))?;
+    let node = repo.node_from_snapshot_and_path(&sn, root).ok();
     let mut o = LsOptions::default();
     o.recursive = true;
     let mut remote: BTreeMap<String, (u64, Option<jiff::Timestamp>)> = BTreeMap::new();
-    for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-        let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
-        if !n.is_dir() {
-            remote.insert(p.to_string_lossy().to_string(), (n.meta.size, n.meta.mtime));
+    if let Some(node) = &node {
+        for item in repo.ls(node, &o).map_err(|e| anyhow!("{e}"))? {
+            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+            if !n.is_dir() {
+                remote.insert(p.to_string_lossy().to_string(), (n.meta.size, n.meta.mtime));
+            }
         }
     }
     let mut local: BTreeMap<String, (u64, Option<jiff::Timestamp>)> = BTreeMap::new();
@@ -1930,6 +2467,10 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
+    if sparse_of(s.c, &dir)?.is_some() {
+        bail!("{} holds only part of the volume; merging within a sub-path isn't supported yet. Choose `sb-cloud sync {}`                (when only one side changed), or `sb-cloud push {} --force` (take yours; theirs stay in history).",
+              dir.display(), dir.display(), dir.display());
+    }
     whole_folder(s.c, &dir)?;
     let head = s.head()?.head.clone();
     let base = base_of(s.c, &dir);
@@ -2161,7 +2702,7 @@ fn fast_pull_on(fast: bool, no_fast: bool, env: Option<&str>) -> std::result::Re
     if no_fast || !cfg!(unix) {
         return Ok(false);
     }
-    Ok(!matches!(env.map(str::trim), Some("0" | "false" | "no" | "off")))
+    Ok(!matches!(env.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no" | "off")))
 }
 
 /// `--no-space-check`: pulls skip `fits`.
@@ -3032,7 +3573,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     ropts.delete = true;
     let (counts, _, stamp) = restore_folder(s, repo, Some(dir), dir, &snap, ls, &dest, &mut ropts, false, out)?;
     out.put("restore_files", counts);
-    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), client: String::new(), state_version: STATE_VERSION, prefix: None })?;
+    set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), ..Default::default() })?;
     out.put("pulled", id);
     Ok(())
 }
@@ -3042,6 +3583,9 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     with_trees!(s, repo => {
     if let Some(d) = rev.strip_prefix("base:") {
         let d = std::fs::canonicalize(if d.is_empty() { "." } else { d })?;
+        if let Some((_, pb)) = sparse_of(s.c, &d)? {
+            return Ok(pb);
+        }
         return base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()));
     }
     let (head_part, back) = match rev.split_once('~') {
@@ -3166,7 +3710,7 @@ fn main() {
                 Ok(()) => 0,
                 Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
             },
-            Cmd::Status { dir, hash } => { status(c, dir.as_deref(), *hash, &mut out)?; 0 }
+            Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
             Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
             Cmd::Log { path: Some(p), n } => { file_log(c, p, *n, &mut out)?; 0 }
             Cmd::Ls { path, recursive, rev } => { ls(c, path.as_deref(), *recursive, rev.as_deref(), &mut out)?; 0 }
@@ -3206,13 +3750,22 @@ mod path_tests {
     fn fast_pull_is_on_by_default_and_flags_win_over_the_environment() {
         assert_eq!(fast_pull_on(false, false, None), Ok(true));
         assert_eq!(fast_pull_on(false, false, Some("1")), Ok(true));
-        for off in ["0", "false", "no", "off", " 0 "] {
+        for off in ["0", "false", "no", "off", " 0 ", "FALSE", "Off", "NO"] {
             assert_eq!(fast_pull_on(false, false, Some(off)), Ok(false), "{off:?}");
         }
         assert_eq!(fast_pull_on(false, true, None), Ok(false));
         assert_eq!(fast_pull_on(true, false, Some("0")), Ok(true));
         assert_eq!(fast_pull_on(false, true, Some("1")), Ok(false));
         assert!(fast_pull_on(true, true, None).is_err());
+    }
+
+    #[test]
+    fn base64_is_standard_and_padded() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"\xff\xfe\xfd\x00"), "//79AA==");
     }
 
     #[test]

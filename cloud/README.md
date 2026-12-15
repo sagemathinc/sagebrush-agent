@@ -11,7 +11,7 @@ Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/
 ## Setup
 
 ```bash
-export SBCLOUD_CREDS=~/.config/sb-cloud/creds SBCLOUD_BUCKET=your-bucket   # key=value: access_key_id, secret_access_key, s3_endpoint
+export SBCLOUD_CREDS=~/.config/sb-cloud/creds SBCLOUD_BUCKET=your-bucket   # key=value: access_key_id, secret_access_key, s3_endpoint[, session_token]
 export SBCLOUD_NAME=yourname SBCLOUD_PASSWORD='pick-one'                  # or SBCLOUD_PASSWORD_FILE=...
 B=target/release/sb-cloud                                                 # cargo build --release (debug is ~10x slower)
 $B init
@@ -19,7 +19,11 @@ $B push ~/some-folder --plan && $B push ~/some-folder
 ```
 
 The S3/R2 credential comes from the file `SBCLOUD_CREDS` names. It is read at runtime only, never printed, and never
-put on a command line. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
+put on a command line. Temporary credentials add a `session_token` line. The token, the secret and the access key id
+are redacted from every message, and a value with a control character or any non-printable byte is refused when the
+file is read. A file that its group or others can read draws a warning. When S3 refuses the credentials, the command
+exits 1 and says so: expired or invalid, outside the credential's scope or revoked, or with no reason given. It never
+falls back to other credentials. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
 builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries).
 
 **A volume the browser wrote** (`v/<vid>/` in the bucket) is opened with `SBCLOUD_VID=<vid>` instead of

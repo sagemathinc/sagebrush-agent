@@ -1798,6 +1798,80 @@ itempm1() { # (#1001) a repeated sub-path pull of an unchanged folder (its own m
   local c2; c2=$(stat -c %Z.%z S)
   [ "$c2" = "$c1" ] || fail "a repeated, unchanged sub-path pull changed the folder's ctime ($c1 -> $c2)"
 }
+# (a loopback "S3" that answers every request with one S3 error: for the credential rows, hooks build only; prints its port)
+refuser() { python3 - "$1" > refuser.port 2>/dev/null <<'PYR' &
+import http.server, sys, socketserver
+code = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def _r(self):
+        path = self.path.split("?")[0]
+        head = path.endswith("/HEAD")
+        with open("refuser.seen", "a") as f:
+            f.write("%s %s %s\n" % (self.command, "HEAD-key" if head else "other",
+                                     "token" if self.headers.get("x-amz-security-token") == "FAKETOKEN3X" else "no-token"))
+        # (the volume's HEAD is "not there", so commands go on to the repository's own requests; everything else refused)
+        c = "NoSuchKey" if head else code
+        body = ('<?xml version="1.0"?><Error><Code>%s</Code><Message>refused</Message></Error>' % c).encode()
+        self.send_response(404 if head else 403); self.send_header("Content-Type", "application/xml")
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+    do_GET = do_PUT = do_POST = do_DELETE = do_HEAD = _r
+    def log_message(self, *a): pass
+s = socketserver.TCPServer(("127.0.0.1", 0), H); print(s.server_address[1], flush=True); s.serve_forever()
+PYR
+  REFUSER=$!; local i; for i in $(seq 50); do [ -s refuser.port ] && break; sleep 0.1; done; }
+fakecreds() { printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=http://127.0.0.1:%s\nsession_token=FAKETOKEN3X\n' "$1" > fake.creds; chmod 600 fake.creds; }
+itemct1() { # (#1008) temporary credentials the endpoint refuses: one clear message per kind (expired or invalid; outside the
+  # scope or revoked), exit 1, and none of the token, secret or key id in any output (stdout, stderr, --json, the trace) or
+  # any file the run writes
+  needhooks || return 1
+  local code want rc k
+  for code in ExpiredToken AccessDenied; do
+    refuser $code; fakecreds "$(cat refuser.port)"
+    # (each refusal said as such; when S3's response names why, the matching reason, never the other one)
+    case $code in ExpiredToken) wrong="outside the credential's scope";; *) wrong="expired or invalid";; esac
+    mkdir -p hc && chmod 700 hc
+    # (HEAD reads as missing, so status says so and exits 0; init and push go on to the repository and are refused)
+    for spec in "0:status" "0:--json status" "1:init" "1:--json init" "1:push A" "1:--json push A" "1:pull --to R"; do
+      local want_rc=${spec%%:*} cmd=${spec#*:}
+      HOME=$PWD/hc SBCLOUD_CREDS=$PWD/fake.creds SBCLOUD_TRACE=1 $SBH $cmd > ct.out 2> ct.err; rc=$?
+      [ $rc = $want_rc ] || { kill $REFUSER; tail -n 3 ct.err; fail "$cmd against $code exited $rc, wanted $want_rc"; return 1; }
+      case $cmd in *init*|*push*)
+        grep -q "credentials were refused" ct.err || { kill $REFUSER; tail -n 3 ct.err; fail "$cmd against $code didn't say the credentials were refused"; return 1; }
+        ! grep -q "$wrong" ct.err || { kill $REFUSER; fail "$cmd against $code gave the wrong reason ($wrong)"; return 1; };;
+      esac
+      for k in FAKETOKEN3X FAKESECRET9Z FAKEKEYID7Q; do
+        if grep -rqa "$k" ct.out ct.err hc 2>/dev/null; then kill $REFUSER; fail "$cmd against $code wrote $k ($(grep -rla "$k" ct.out ct.err hc | tr '\n' ' '))"; return 1; fi
+      done
+    done
+    kill $REFUSER; wait $REFUSER 2>/dev/null; rm -rf hc R
+    # (every request carried the session token: both S3 clients send it)
+    grep -q "other token" refuser.seen && ! grep -q "no-token" refuser.seen \
+      || { fail "requests without the session token: $(sort refuser.seen | uniq -c | tr '\n' ' ')"; return 1; }
+    rm -f refuser.seen
+  done
+}
+itemct2() { # (#1008) a credential file whose token holds a CR (or a NUL) is refused at load, naming the key and nothing of
+  # the value; one others can read draws a warning naming only its path
+  printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=https://127.0.0.1:9\nsession_token=FAKE\rTOKEN3X\n' > cr.creds; chmod 600 cr.creds
+  SBCLOUD_CREDS=$PWD/cr.creds $B status > ct.out 2> ct.err && { fail "a token with a CR was accepted"; return 1; }
+  grep -q "session_token holds a control character" ct.err || { tail -n 3 ct.err; fail "the refusal doesn't name session_token"; return 1; }
+  ! grep -qa "TOKEN3X\|FAKESECRET9Z\|FAKEKEYID7Q" ct.out ct.err || { fail "the refusal showed a credential"; return 1; }
+  printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=https://127.0.0.1:9\nsession_token=FAKETOKEN3X\n' > open.creds; chmod 644 open.creds
+  SBCLOUD_CREDS=$PWD/open.creds $B status > ct.out 2> ct.err
+  grep -q "can be read by its group or others" ct.err || { tail -n 3 ct.err; fail "no warning for a credential file others can read"; return 1; }
+  ! grep -qa "FAKETOKEN3X\|FAKESECRET9Z\|FAKEKEYID7Q" ct.out ct.err || fail "the warning or error showed a credential"
+}
+itemct3() { # (#1008) uploads that start failing part-way through a push (as when its temporary credentials expire): the
+  # push exits non-zero and HEAD doesn't move; a later push with working ones completes
+  needhooks || return 1
+  local g; g=$(gen_n) || return 1
+  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
+  SB_TEST_FAIL_PACK=2 $SBH push A > ct.out 2> ct.err && { fail "a push whose second pack upload failed succeeded"; return 1; }
+  [ "$(gen_n)" = "$g" ] || { fail "a failed push moved HEAD ($g -> $(gen_n))"; return 1; }
+  expect 0 $B push A || return 1
+  [ "$(gen_n)" -gt "$g" ] || fail "the later push didn't commit"
+}
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
   expect 0 $B pull --to C || return 1
@@ -2311,9 +2385,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 rs2 dm1 dm2 pm1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 rs2 dm1 dm2 pm1 ct1 ct2 ct3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 rs2 dm1 dm2 pm1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 rs2 dm1 dm2 pm1 ct1 ct2 ct3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

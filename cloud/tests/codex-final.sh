@@ -1811,8 +1811,11 @@ class H(http.server.BaseHTTPRequestHandler):
                                      "token" if self.headers.get("x-amz-security-token") == "FAKETOKEN3X" else "no-token"))
         # (the volume's HEAD is "not there", so commands go on to the repository's own requests; everything else refused)
         c = "NoSuchKey" if head else code
-        body = ('<?xml version="1.0"?><Error><Code>%s</Code><Message>refused</Message></Error>' % c).encode()
+        # (the error names all three credentials, as a careless server might echo them: none may reach any output, #1009 TESTS)
+        body = ('<?xml version="1.0"?><Error><Code>%s</Code><Message>refused FAKETOKEN3X FAKESECRET9Z FAKEKEYID7Q</Message></Error>' % c).encode()
         self.send_response(404 if head else 403); self.send_header("Content-Type", "application/xml")
+        # (and so do two headers, which the client's errors quote even when no body is read, as for a HEAD request)
+        self.send_header("x-amz-request-id", "FAKETOKEN3X"); self.send_header("x-amz-id-2", "FAKESECRET9Z FAKEKEYID7Q")
         self.send_header("Content-Length", str(len(body))); self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
     do_GET = do_PUT = do_POST = do_DELETE = do_HEAD = _r

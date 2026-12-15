@@ -1414,6 +1414,34 @@ itemspq14() { # (#979 SEC round 4) a --to that is a symlink to a directory: the 
   [ "$(cat R/k)" = keep ] && [ "$(stat -c %a R)" = 750 ] || { fail "R's files or mode aren't /d's"; return 1; }
   [ "$(python3 -c 'import os; print(os.getxattr("R", "user.xdg.tags").decode())' 2>/dev/null)" = via ] || fail "R lacks /d's tag"
 }
+itemfm1() { # (#984 item 2) a sub-path pull into a read-only (0555) folder that the space check refuses leaves the folder's
+  # mode as it was (it says nothing changed), and a pull that fits afterwards works
+  needhooks || return 1
+  chmod 555 A/d && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  [ "$(stat -c %a S)" = 555 ] || { fail "S's mode is $(stat -c %a S), not 555"; return 1; }
+  expect 0 $B pull --to A --delete || return 1
+  chmod 755 A/d && head -c 3000000 /dev/urandom > A/d/big && chmod 555 A/d && expect 0 $B push A || return 1
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull d --to S >out.txt 2>err.txt && { fail "a pull of about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "Nothing was changed" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say nothing changed"; return 1; }
+  [ "$(stat -c %a S)" = 555 ] || { fail "the refused pull left S at $(stat -c %a S)"; return 1; }
+  expect 0 $B pull d --to S || return 1
+  [ -e S/big ] && [ "$(stat -c %a S)" = 555 ] || fail "the pull that fits didn't bring big, or changed S's mode"
+}
+itemfm2() { # (#984 item 3) a /d dated before 1970: a sub-path pull works, and the folder takes that mtime
+  touch -d "1969-06-01 12:00:00.25 UTC" A/d && expect 0 $B push A || return 1
+  local want; want=$(mt A/d)
+  expect 0 $B pull d --to S || return 1
+  [ "$(mt S)" = "$want" ] || fail "S's mtime is $(mt S), not $want"
+}
+itemfm3() { # (#984 item 5) push --force of S over a file now at /d says it replaced one, and the file stays in history
+  expect 0 $B pull d --to S || return 1
+  expect 0 $B pull --to A --delete || return 1
+  rm -rf A/d && echo now-a-file > A/d && expect 0 $B push A || return 1
+  expect 0 $B push S --force || return 1
+  grep -q "not a directory in HEAD" out.txt || { tail -n 3 out.txt; fail "push --force didn't say it replaced a file"; return 1; }
+  [ "$($B cat d --rev HEAD~1 2>/dev/null)" = now-a-file ] || fail "the replaced file isn't in HEAD~1"
+}
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
   expect 0 $B pull --to C || return 1
@@ -1917,9 +1945,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 fm1 fm2 fm3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 fm1 fm2 fm3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

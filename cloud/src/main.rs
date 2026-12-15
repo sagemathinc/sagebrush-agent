@@ -1310,9 +1310,30 @@ fn folder_meta_differs(dir: &Path, n: &rustic_core::repofile::Node) -> Result<bo
     if n.meta.mtime != md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) {
         return Ok(true);
     }
-    let mut want: Vec<(String, Vec<u8>)> = n.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
-    want.sort();
+    let want: Vec<(String, Vec<u8>)> = node_xattrs(n).into_iter().filter(|(n, _)| is_user_xattr(n)).collect();
     Ok(want != local_xattrs(dir))
+}
+
+/// Whether an extended attribute is in the user namespace: the only one a sub-path folder's own attributes are synced
+/// in. ACLs (`system.posix_acl_*`) and labels (`security.*`) of the folder are the system's: never copied, removed or
+/// compared (#984).
+fn is_user_xattr(name: &str) -> bool {
+    name.starts_with("user.")
+}
+
+/// A node's extended attributes as (name, value) pairs, sorted.
+fn node_xattrs(n: &rustic_core::repofile::Node) -> Vec<(String, Vec<u8>)> {
+    let mut x: Vec<(String, Vec<u8>)> = n.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
+    x.sort();
+    x
+}
+
+/// The attributes a push records for the folder itself: HEAD's, if any, outside the user namespace (left as they
+/// are), and the folder's own user attributes (`local`), sorted.
+fn merged_folder_xattrs(head: Vec<(String, Vec<u8>)>, local: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    let mut x: Vec<(String, Vec<u8>)> = head.into_iter().filter(|(n, _)| !is_user_xattr(n)).chain(local.into_iter().filter(|(n, _)| is_user_xattr(n))).collect();
+    x.sort();
+    x
 }
 
 fn set_prefix_base(c: &Conf, dir: &Path, prefix: &str, snap: &str) -> Result<()> {
@@ -1384,7 +1405,8 @@ fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &Snapsh
     }
     node.meta.mtime = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
     // (the fork doesn't export the attribute type: built through its serde form, values in standard base64)
-    let x: Vec<serde_json::Value> = local_xattrs(dir).into_iter().map(|(n, v)| serde_json::json!({"name": n, "value": base64(&v)})).collect();
+    let x: Vec<serde_json::Value> = merged_folder_xattrs(node_xattrs(&node), local_xattrs(dir)).into_iter()
+        .map(|(n, v)| serde_json::json!({"name": n, "value": base64(&v)})).collect();
     node.meta.extended_attributes = serde_json::from_value(serde_json::Value::Array(x))?;
     node.subtree = Some(subtree);
     Ok(node)
@@ -1403,7 +1425,7 @@ fn base64(b: &[u8]) -> String {
     out
 }
 
-/// The extended attributes of `p` itself (not followed), sorted by name; none where they can't be read.
+/// The user-namespace extended attributes of `p` itself (not followed), sorted by name; none where they can't be read.
 #[cfg(target_os = "linux")]
 fn local_xattrs(p: &Path) -> Vec<(String, Vec<u8>)> {
     use std::os::unix::ffi::OsStrExt;
@@ -1420,7 +1442,7 @@ fn local_xattrs(p: &Path) -> Vec<(String, Vec<u8>)> {
         return vec![];
     }
     let mut out = vec![];
-    for name in names[..n as usize].split(|&b| b == 0).filter(|x| !x.is_empty()) {
+    for name in names[..n as usize].split(|&b| b == 0).filter(|x| !x.is_empty() && x.starts_with(b"user.")) {
         let Ok(cn) = std::ffi::CString::new(name) else { continue };
         // SAFETY: as above.
         let len = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), std::ptr::null_mut(), 0) };
@@ -1454,6 +1476,18 @@ fn entry_key(n: &rustic_core::repofile::Node) -> serde_json::Value {
     })
 }
 
+/// A timestamp as utimensat wants it: whole seconds rounded down, nanoseconds in 0..1e9 (a time before 1970 has a
+/// negative fraction in jiff, which the kernel refuses, #984).
+#[cfg(unix)]
+fn utime_parts(t: jiff::Timestamp) -> libc::timespec {
+    let (mut sec, mut nsec) = (t.as_second(), i64::from(t.subsec_nanosecond()));
+    if nsec < 0 {
+        sec -= 1;
+        nsec += 1_000_000_000;
+    }
+    libc::timespec { tv_sec: sec as libc::time_t, tv_nsec: nsec as libc::c_long }
+}
+
 /// After a sub-path pull: the folder takes /<prefix>'s own mode, extended attributes and mtime (the restore sets those
 /// of what's in it, not of the folder itself), so the folder matches the subtree it stands for.
 ///
@@ -1474,7 +1508,7 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
     {
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
-        let want: Vec<(String, Vec<u8>)> = node.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
+        let want: Vec<(String, Vec<u8>)> = node_xattrs(node).into_iter().filter(|(n, _)| is_user_xattr(n)).collect();
         for (name, _) in local_xattrs(&target).into_iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)) {
             let Ok(n) = std::ffi::CString::new(name) else { continue };
             // SAFETY: NUL-terminated path and name.
@@ -1492,7 +1526,7 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
         let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
         let times = [
             libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
-            libc::timespec { tv_sec: t.as_second() as libc::time_t, tv_nsec: t.subsec_nanosecond() as libc::c_long },
+            utime_parts(t),
         ];
         // SAFETY: a NUL-terminated path and two timespecs, all owned here.
         if unsafe { libc::utimensat(libc::AT_FDCWD, p.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
@@ -1736,12 +1770,16 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     }
     // (a sub-path folder takes /<prefix>'s own mode at the end of its pull (`restore_prefix_meta`), which may lack owner
     //  write (0555): owner-writable while the restore writes into it, that mode set again afterwards)
+    // (and put back as it was if the pull stops before then: a space check that refuses says nothing changed, #984)
+    #[cfg(unix)]
+    let mut writable_from: Option<u32> = None;
     #[cfg(unix)]
     if !plan && !rel.is_empty() && node.is_dir() {
         use std::os::unix::fs::PermissionsExt;
         let now = std::fs::metadata(&target)?.permissions().mode() & 0o7777;
         if now & 0o700 != 0o700 {
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700))?;
+            writable_from = Some(now);
         }
     }
     let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
@@ -1757,7 +1795,13 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     // (free space is read where the files will land: the folder, or a single file's directory)
     let space_at = if node.is_dir() { target.clone() } else { target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")) };
-    let (counts, bytes, stamp) = restore_folder(s, repo, whole.as_deref(), &space_at, &snap, ls, &dest, &mut ropts, plan, out)?;
+    let restored = restore_folder(s, repo, whole.as_deref(), &space_at, &snap, ls, &dest, &mut ropts, plan, out);
+    #[cfg(unix)]
+    if let (Err(_), Some(mode)) = (&restored, writable_from) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
+    }
+    let (counts, bytes, stamp) = restored?;
     out.put("restore_files", counts);
     out.say(format!("plan: {} to restore", human(bytes)));
     out.put("restore_bytes", bytes);
@@ -3757,6 +3801,29 @@ mod path_tests {
         assert_eq!(fast_pull_on(true, false, Some("0")), Ok(true));
         assert_eq!(fast_pull_on(false, true, Some("1")), Ok(false));
         assert!(fast_pull_on(true, true, None).is_err());
+    }
+
+    #[test]
+    fn a_folders_own_xattrs_sync_in_the_user_namespace_only() {
+        let a = |n: &str, v: &str| (n.to_string(), v.as_bytes().to_vec());
+        let head = vec![a("security.selinux", "label"), a("system.posix_acl_access", "acl"), a("user.xdg.tags", "old")];
+        let local = vec![a("user.xdg.tags", "new"), a("user.other", "x")];
+        assert_eq!(
+            merged_folder_xattrs(head, local),
+            vec![a("security.selinux", "label"), a("system.posix_acl_access", "acl"), a("user.other", "x"), a("user.xdg.tags", "new")]
+        );
+        assert!(is_user_xattr("user.a") && !is_user_xattr("system.posix_acl_access") && !is_user_xattr("security.selinux"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn utime_parts_normalizes_times_before_1970() {
+        let t: jiff::Timestamp = "1969-12-31T23:59:59.25Z".parse().unwrap();
+        let p = utime_parts(t);
+        assert_eq!((p.tv_sec as i64, p.tv_nsec as i64), (-1, 250_000_000));
+        let t: jiff::Timestamp = "2026-12-15T00:00:00.5Z".parse().unwrap();
+        let p = utime_parts(t);
+        assert_eq!((p.tv_sec as i64, p.tv_nsec as i64), (t.as_second(), 500_000_000));
     }
 
     #[test]

@@ -1294,7 +1294,9 @@ fn sparse_of(c: &Conf, dir: &Path) -> Result<Option<(String, String)>> {
 type AtRoot = Option<(bool, Option<rustic_core::TreeId>, serde_json::Value)>;
 fn subtree_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, root: &str) -> Result<AtRoot> {
     let sn = snapshot(repo, snap)?;
-    Ok(repo.node_from_snapshot_and_path(&sn, root).ok().map(|n| (n.is_dir(), n.subtree, entry_key(&n))))
+    // (the prefix directory itself compared on what a sub-path folder syncs of it: its user attributes, not ACLs or
+    //  labels (#987))
+    Ok(repo.node_from_snapshot_and_path(&sn, root).ok().map(|n| (n.is_dir(), n.subtree, folder_key(&n))))
 }
 
 /// Whether the folder's own mode, mtime or extended attributes differ from the directory node `n` it stands for.
@@ -1352,10 +1354,23 @@ fn acl_with_mode(acl: &[u8], mode: u32) -> Option<Vec<u8>> {
     const GROUP_OBJ: u16 = 0x04;
     const MASK: u16 = 0x10;
     const OTHER: u16 = 0x20;
+    const USER: u16 = 0x02;
+    const GROUP: u16 = 0x08;
     if acl.len() < 4 || (acl.len() - 4) % 8 != 0 || u32::from_le_bytes(acl[..4].try_into().ok()?) != 2 {
         return None;
     }
-    let tags: Vec<u16> = acl[4..].chunks(8).map(|e| u16::from_le_bytes([e[0], e[1]])).collect();
+    let entries: Vec<(u16, u32)> = acl[4..].chunks(8).map(|e| (u16::from_le_bytes([e[0], e[1]]), u32::from_le_bytes([e[4], e[5], e[6], e[7]]))).collect();
+    // (valid as the kernel checks an access ACL (posix_acl_valid): entries in tag order, named ones by id without
+    //  duplicates; exactly one owner, owning-group and other entry; at most one mask, and one whenever there are named
+    //  users or groups (#988))
+    let count = |t: u16| entries.iter().filter(|(x, _)| *x == t).count();
+    let ordered = entries.windows(2).all(|w| w[0].0 < w[1].0 || (w[0].0 == w[1].0 && matches!(w[0].0, USER | GROUP) && w[0].1 < w[1].1));
+    let known = entries.iter().all(|(t, _)| matches!(*t, USER_OBJ | USER | GROUP_OBJ | GROUP | MASK | OTHER));
+    let named = count(USER) + count(GROUP) > 0;
+    if !ordered || !known || count(USER_OBJ) != 1 || count(GROUP_OBJ) != 1 || count(OTHER) != 1 || count(MASK) > 1 || (named && count(MASK) != 1) {
+        return None;
+    }
+    let tags: Vec<u16> = entries.iter().map(|(t, _)| *t).collect();
     let has_mask = tags.contains(&MASK);
     let mut out = acl.to_vec();
     for (i, tag) in tags.iter().enumerate() {
@@ -1502,6 +1517,15 @@ fn local_xattrs(_: &Path) -> Vec<(String, Vec<u8>)> {
     vec![]
 }
 
+/// `entry_key` with only the user-namespace attributes: what a sub-path folder syncs of its own directory.
+fn folder_key(n: &rustic_core::repofile::Node) -> serde_json::Value {
+    let mut k = entry_key(n);
+    if let Some(x) = k.get_mut("xattrs").and_then(|x| x.as_array_mut()) {
+        x.retain(|e| e.get(0).and_then(|n| n.as_str()).is_some_and(is_user_xattr));
+    }
+    k
+}
+
 /// What a push records and a pull restores of one entry (see `same_entries`).
 fn entry_key(n: &rustic_core::repofile::Node) -> serde_json::Value {
     let mut x: Vec<(String, Vec<u8>)> = n.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
@@ -1510,6 +1534,23 @@ fn entry_key(n: &rustic_core::repofile::Node) -> serde_json::Value {
         "type": n.node_type, "content": n.content, "mode": n.meta.mode.map(|m| m & 0o7777), "mtime": n.meta.mtime,
         "xattrs": x, "size": if n.is_dir() { 0 } else { n.meta.size },
     })
+}
+
+/// Run `f`, a probe that makes and removes an entry in directory `dir`, and put `dir`'s mtime back as it was before:
+/// a pull that changes nothing in a folder leaves its mtime alone (#987). Only where the mtime moved.
+fn keeping_dir_mtime<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    let before = std::fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+    let r = f();
+    #[cfg(unix)]
+    if let Some(t) = before.filter(|b| std::fs::metadata(dir).ok().and_then(|m| m.modified().ok()).as_ref() != Some(b)) {
+        use std::os::unix::ffi::OsStrExt;
+        if let (Ok(t), Ok(c)) = (jiff::Timestamp::try_from(t), std::ffi::CString::new(dir.as_os_str().as_bytes())) {
+            let times = [libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }, utime_parts(t)];
+            // SAFETY: a NUL-terminated path and two timespecs, all owned here.
+            let _ = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+        }
+    }
+    r
 }
 
 /// A timestamp as utimensat wants it: whole seconds rounded down, nanoseconds in 0..1e9 (a time before 1970 has a
@@ -1620,7 +1661,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     let our_node = prefix_node(&fresh, &hsnap, prefix, &ours, dir)?;
     let same = match (theirs, fresh.node_from_snapshot_and_path(&hsnap, &root).ok()) {
         (Some((true, Some(t), _)), Some(h)) => {
-            entry_key(&h) == entry_key(&our_node) && same_entries(&fresh, t, our_node.subtree.unwrap_or(ours.tree))?
+            folder_key(&h) == folder_key(&our_node) && same_entries(&fresh, t, our_node.subtree.unwrap_or(ours.tree))?
         }
         _ => false,
     };
@@ -1809,8 +1850,13 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
             .filter(|f| f.prefix.as_deref() == Some(rel)).and_then(|f| f.prefix_base.clone()),
         _ => None,
     };
+    // (the folder's state before the mark: put back if the pull is refused before changing anything, so a refused pull
+    //  leaves a sub-path folder as synced as it was, #987)
+    let mut before_mark: Option<FolderState> = None;
     if !plan && !rel.is_empty() && node.is_dir() {
-        set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
+        let canon = std::fs::canonicalize(&target)?;
+        before_mark = load_state_checked(s.c)?.get(&canon.to_string_lossy().to_string()).cloned();
+        set_state(s.c, &canon, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
     }
     // (a sub-path folder takes /<prefix>'s own mode at the end of its pull (`restore_prefix_meta`), which may lack owner
     //  write (0555): owner-writable while the restore writes into it, that mode set again afterwards)
@@ -1845,6 +1891,11 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     if let (Err(_), Some(mode)) = (&restored, writable_from) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
+    }
+    if let (Err(e), Some(prev)) = (&restored, before_mark) {
+        if e.downcast_ref::<NothingChanged>().is_some() {
+            set_state(s.c, &std::fs::canonicalize(&target)?, prev)?;
+        }
     }
     let (counts, bytes, stamp) = restored?;
     out.put("restore_files", counts);
@@ -2723,6 +2774,12 @@ fn case_insensitive(dir: &Path, may_write: bool) -> bool {
     if !may_write {
         return false;
     }
+    // (the probe file would move the folder's mtime: kept as it was (#987))
+    keeping_dir_mtime(dir, || case_probe(dir))
+}
+
+/// `case_insensitive`'s probe: make `.sbcloud-Case-Probe-…` in `dir` and look for it under its lower-case name.
+fn case_probe(dir: &Path) -> bool {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     for attempt in 0..8 {
         let tag = format!("{}-{nanos:09}-{attempt}", std::process::id());
@@ -3013,6 +3070,16 @@ fn test_hook(_: &str, _: &Path, _: Option<&Path>) {}
 /// After planning a restore of `need` bytes into `at`: a real pull that clearly won't fit stops here, before it
 /// changes anything (#898, #969: the plan is made dry, so the planner hasn't yet made a folder or, with --delete,
 /// removed anything); a plan says so and goes on.
+/// A pull refused before it changed anything (the space check): the caller can put back what it marked (#987).
+#[derive(Debug)]
+struct NothingChanged(String);
+impl std::fmt::Display for NothingChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NothingChanged {}
+
 fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()> {
     match fits(at, need) {
         Ok(()) => Ok(()),
@@ -3023,7 +3090,7 @@ fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()>
         }
         Err(why) => {
             out.put("too_big", &why);
-            bail!(why)
+            Err(NothingChanged(why).into())
         }
     }
 }
@@ -3296,12 +3363,16 @@ fn probe_clock(dir: &Path, state_dir: &Path) -> Option<(i64, u64)> {
     let list = ProbeDir::open(state_dir, true)?;
     let entry = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.file_name()?)).ok()?;
     list.write(&entry, &probe_record(&p, None)).ok()?;
-    let md = make_probe(&p, &list, &entry, &secret);
-    // (only a probe this call created is removed: a file already at the name (the create failed with AlreadyExists)
-    //  isn't ours (#914))
-    if !md.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
-        let _ = std::fs::remove_file(&p);
-    }
+    // (a probe made in the folder itself would move the folder's mtime: kept as it was (#987))
+    let md = keeping_dir_mtime(at, || {
+        let md = make_probe(&p, &list, &entry, &secret);
+        // (only a probe this call created is removed: a file already at the name (the create failed with
+        //  AlreadyExists) isn't ours (#914))
+        if !md.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+            let _ = std::fs::remove_file(&p);
+        }
+        md
+    });
     list.unlink(&entry);
     let md = md.ok()?;
     // (test hooks: SBCLOUD_TEST_PROBE_OTHER_DEV=1 records another device for the probe, as for a folder on a mount
@@ -3910,6 +3981,18 @@ mod path_tests {
         // (unreadable: none)
         assert!(acl_with_mode(b"acl", 0o700).is_none());
         assert!(acl_with_mode(&acl(&[(1, 7, U)])[..7], 0o700).is_none());
+        // (not a valid ACL, as the kernel judges it: none)
+        for bad in [
+            acl(&[(1, 7, U)]),                                                   // owner only
+            acl(&[(1, 7, U), (4, 5, U)]),                                        // no other entry
+            acl(&[(4, 5, U), (1, 7, U), (0x20, 5, U)]),                          // out of order
+            acl(&[(1, 7, U), (2, 5, 1234), (4, 5, U), (0x20, 0, U)]),           // a named user, no mask
+            acl(&[(1, 7, U), (2, 5, 9), (2, 5, 9), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]), // a duplicate named user
+            acl(&[(1, 7, U), (1, 7, U), (4, 5, U), (0x20, 0, U)]),               // two owner entries
+            acl(&[(1, 7, U), (4, 5, U), (0x40, 5, U), (0x20, 0, U)]),            // an unknown tag
+        ] {
+            assert!(acl_with_mode(&bad, 0o700).is_none(), "{bad:?}");
+        }
         // (merged: HEAD's ACL rewritten for the folder's mode)
         let m = merged_folder_xattrs(vec![("system.posix_acl_access".into(), before)], vec![], Some(0o550));
         assert_eq!(m, vec![("system.posix_acl_access".to_string(), acl(&[(1, 5, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]))]);

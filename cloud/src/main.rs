@@ -3095,6 +3095,22 @@ fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()>
     }
 }
 
+/// Go's os.ModeSetuid | os.ModeSetgid, as restic (and rustic) record a node's mode.
+const GO_MODE_SETID: u32 = (1 << 23) | (1 << 22);
+
+/// Whether this process runs as root (effective uid 0).
+fn running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and can't fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Restore `target` (its listing `ls`) into `dest`, and with `dry`, only plan it. `whole`: the folder's canonical
 /// path when this restores the whole volume into a folder (the only case the fast path applies to).
 ///
@@ -3109,6 +3125,23 @@ fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()>
 #[allow(clippy::too_many_arguments)]
 /// `sub`: for a sub-path pull, the path pulled and what the folder last matched of it (see `changed_since_base`).
 fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+    // (#910: as root, no file is restored setuid or setgid: anyone who can write the volume (any of the account's
+    //  devices, or a browser tab) could otherwise place a binary that root then restores with those bits. Cleared in the
+    //  listing itself, so the plan, the restore and the local index all see the mode as restored, and said)
+    let root = running_as_root();
+    let setid = if root { ls.clone().filter(|r| r.as_ref().is_ok_and(|(_, n)| n.meta.mode.is_some_and(|m| m & GO_MODE_SETID != 0))).count() } else { 0 };
+    if setid > 0 {
+        out.say(format!("restoring as root: the setuid and setgid bits of {setid} file(s) are not restored"));
+        out.put("setid_cleared", setid);
+    }
+    let ls = ls.map(move |r| {
+        r.map(|(p, mut n)| {
+            if root {
+                n.meta.mode = n.meta.mode.map(|m| m & !GO_MODE_SETID);
+            }
+            (p, n)
+        })
+    });
     let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
     // (every whole-folder pull on unix records the local index, with or without --fast-pull (#783): the next backup
     //  trusts its files per file, never by a folder-wide time. A path inside the volume, or another system, doesn't)

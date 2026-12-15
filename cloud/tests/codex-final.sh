@@ -1663,6 +1663,24 @@ itemrd5() { # (#989 follow-up, sub-path) a folder pulled from /d whose directory
   chmod -R u+w S
   [ -z "$got" ] || fail "S/w after the pull: $got"
 }
+itemrs2() { # (#910) a pull as root doesn't restore setuid or setgid bits, and says so; a pull as the user keeps them.
+  # Needs passwordless sudo (else skipped); root's state goes in a HOME of its own here, removed after
+  sudo -n true 2>/dev/null || { echo "(rs2) skipped: no passwordless sudo"; return 0; }
+  echo s > A/suid && echo g > A/sgid && chmod 4755 A/suid && chmod 2755 A/sgid
+  [ "$(stat -c %a A/suid A/sgid | tr '\n' ' ')" = "4755 2755 " ] || { echo "(rs2) skipped: setuid/setgid bits can't be set here"; return 0; }
+  expect 0 $B push A || return 1
+  expect 0 $B pull --to C || return 1
+  [ "$(stat -c %a C/suid C/sgid | tr '\n' ' ')" = "4755 2755 " ] || { fail "a pull as the user changed the modes: $(stat -c %a C/suid C/sgid | tr '\n' ' ')"; return 1; }
+  mkdir -p rh && chmod 700 rh
+  sudo -n env HOME="$PWD/rh" SBCLOUD_CREDS="$SBCLOUD_CREDS" SBCLOUD_BUCKET="$SBCLOUD_BUCKET" SBCLOUD_NAME="$SBCLOUD_NAME" \
+    SBCLOUD_PASSWORD="$SBCLOUD_PASSWORD" SBCLOUD_FAST_PULL=0 $B pull --to R >out.txt 2>err.txt; local rc=$?
+  local got; got="$(stat -c %a R/suid R/sgid 2>&1 | tr '\n' ' ')"
+  local said; said=$(grep -c "setuid and setgid bits of 2 file" out.txt)
+  sudo -n rm -rf R rh
+  [ $rc = 0 ] || { tail -n 3 out.txt err.txt; fail "the pull as root exited $rc"; return 1; }
+  [ "$got" = "755 755 " ] || { fail "a pull as root restored the modes $got"; return 1; }
+  [ "$said" = 1 ] || fail "the pull as root didn't say it left the bits out"
+}
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
   expect 0 $B pull --to C || return 1
@@ -2166,9 +2184,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rs2 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rs2 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

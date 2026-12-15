@@ -48,6 +48,17 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `repair-head [--apply] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply`, move HEAD to it by CAS (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 
+`--progress` (any command) writes progress as JSON lines on stderr, one object per line, while stdout (and `--json`'s
+single object) is unchanged:
+- A line starts each phase (`{"phase": ...}`). The phases are `plan` (a pull's plan), `restore` (file contents
+  written), `metadata`, `upload` (a push or sync's backup), `commit` (moving HEAD), `verify` (`repair-head`'s checks)
+  and `read` (index and snapshot reads).
+- Within a phase, at most about one line a second: `bytes_done` and `bytes_total` (or `files_done` and
+  `files_total`), and a smoothed `bytes_per_second`. A total is left out until it is known.
+- Each phase ends with a line carrying `"end": true` and its final counts.
+- A final `{"phase": "done", "exit_code", "bytes", "head": {"generation", "snapshot"}}` names the HEAD the command
+  ended with: the new one after a push or sync, the one it found on a refusal (exit 3).
+
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have;
 `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.

@@ -1305,7 +1305,7 @@ fn folder_meta_differs(dir: &Path, n: &rustic_core::repofile::Node) -> Result<bo
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if n.meta.mode.map(|m| m & 0o7777) != Some(md.permissions().mode() & 0o7777) {
+        if n.meta.mode.map(recorded_mode_bits) != Some(md.permissions().mode() & 0o7777) {
             return Ok(true);
         }
     }
@@ -1452,7 +1452,7 @@ fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &Snapsh
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        node.meta.mode = Some(md.permissions().mode());
+        node.meta.mode = Some(go_dir_mode(md.permissions().mode() & 0o7777));
     }
     node.meta.mtime = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
     // (the fork doesn't export the attribute type: built through its serde form, values in standard base64)
@@ -1531,7 +1531,7 @@ fn entry_key(n: &rustic_core::repofile::Node) -> serde_json::Value {
     let mut x: Vec<(String, Vec<u8>)> = n.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
     x.sort();
     serde_json::json!({
-        "type": n.node_type, "content": n.content, "mode": n.meta.mode.map(|m| m & 0o7777), "mtime": n.meta.mtime,
+        "type": n.node_type, "content": n.content, "mode": n.meta.mode.map(unix_mode_bits), "mtime": n.meta.mtime,
         "xattrs": x, "size": if n.is_dir() { 0 } else { n.meta.size },
     })
 }
@@ -1618,7 +1618,12 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
     #[cfg(unix)]
     if let Some(mode) = node.meta.mode {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o7777))?;
+        // (as root, no setuid or setgid bit: as for files, #910)
+        // (only when it differs: an unchanged folder keeps its ctime)
+        let want = recorded_mode_bits(mode);
+        if std::fs::metadata(&target)?.permissions().mode() & 0o7777 != want {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(want))?;
+        }
     }
     Ok(())
 }
@@ -2071,7 +2076,7 @@ fn mode_changed_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
         if md.file_type().is_symlink() {
             continue;
         }
-        if md.permissions().mode() & 0o7777 != mode & 0o7777 {
+        if md.permissions().mode() & 0o7777 != recorded_mode_bits(mode) {
             return Ok(true);
         }
     }
@@ -2127,7 +2132,7 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
         top.2 += 1;
         let local = dir.join(&p);
         let Ok(md) = std::fs::symlink_metadata(&local) else { return Ok(false) };
-        let mode_ok = n.meta.mode.is_none_or(|m| md.permissions().mode() & 0o7777 == m & 0o7777);
+        let mode_ok = n.meta.mode.is_none_or(|m| md.permissions().mode() & 0o7777 == recorded_mode_bits(m));
         // (a file's or symlink's own mtime is part of what a push records: a change to it alone is a change)
         let mtime_ok = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) == n.meta.mtime;
         match &n.node_type {
@@ -3097,6 +3102,49 @@ fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()>
 
 /// Go's os.ModeSetuid | os.ModeSetgid, as restic (and rustic) record a node's mode.
 const GO_MODE_SETID: u32 = (1 << 23) | (1 << 22);
+const GO_MODE_SETUID: u32 = 1 << 23;
+const GO_MODE_SETGID: u32 = 1 << 22;
+const GO_MODE_STICKY: u32 = 1 << 20;
+const GO_MODE_DIR: u32 = 1 << 31;
+
+/// A node's recorded mode (Go's encoding, as restic and rustic record it) as the unix permission and special bits, what
+/// `mode & 0o7777` of the file's own mode gives: the permissions, and Go's setuid, setgid and sticky bits mapped to
+/// theirs. Nothing else in the recorded value counts.
+fn unix_mode_bits(go: u32) -> u32 {
+    let mut m = go & 0o777;
+    if go & GO_MODE_SETUID != 0 {
+        m |= 0o4000;
+    }
+    if go & GO_MODE_SETGID != 0 {
+        m |= 0o2000;
+    }
+    if go & GO_MODE_STICKY != 0 {
+        m |= 0o1000;
+    }
+    m
+}
+
+/// What a local entry's `mode & 0o7777` is compared with for a recorded mode: its unix bits, without the setuid and
+/// setgid bits when running as root, since a pull as root doesn't restore them (#910). So an entry a pull as root left
+/// without them is unchanged, and an unchanged sync pushes nothing that would drop them from the volume.
+fn recorded_mode_bits(go: u32) -> u32 {
+    if running_as_root() { unix_mode_bits(go) & !0o6000 } else { unix_mode_bits(go) }
+}
+
+/// A directory's mode (`mode & 0o7777` of its own) in Go's encoding, as a backup records it.
+fn go_dir_mode(unix: u32) -> u32 {
+    let mut g = GO_MODE_DIR | (unix & 0o777);
+    if unix & 0o4000 != 0 {
+        g |= GO_MODE_SETUID;
+    }
+    if unix & 0o2000 != 0 {
+        g |= GO_MODE_SETGID;
+    }
+    if unix & 0o1000 != 0 {
+        g |= GO_MODE_STICKY;
+    }
+    g
+}
 
 /// Whether this process runs as root (effective uid 0).
 fn running_as_root() -> bool {
@@ -4032,6 +4080,21 @@ mod path_tests {
         // (merged: HEAD's ACL rewritten for the folder's mode)
         let m = merged_folder_xattrs(vec![("system.posix_acl_access".into(), before)], vec![], Some(0o550));
         assert_eq!(m, vec![("system.posix_acl_access".to_string(), acl(&[(1, 5, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]))]);
+    }
+
+    #[test]
+    fn recorded_modes_map_through_go_encoding() {
+        // (Go's bits: dir 1<<31, setuid 1<<23, setgid 1<<22, sticky 1<<20)
+        assert_eq!(unix_mode_bits((1 << 31) | 0o755), 0o755);
+        assert_eq!(unix_mode_bits((1 << 31) | (1 << 22) | (1 << 20) | 0o775), 0o3775);
+        assert_eq!(unix_mode_bits((1 << 23) | 0o755), 0o4755);
+        // (a value with the kernel's own special or type bits isn't Go's: they don't count)
+        assert_eq!(unix_mode_bits(0o47755), 0o755);
+        assert_eq!(unix_mode_bits(0o42775), 0o775);
+        for m in [0o700, 0o755, 0o1777, 0o2775, 0o4755, 0o6555] {
+            assert_eq!(go_dir_mode(m) & (1 << 31), 1 << 31);
+            assert_eq!(unix_mode_bits(go_dir_mode(m)), m, "{m:o}");
+        }
     }
 
     #[test]

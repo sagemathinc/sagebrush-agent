@@ -1599,19 +1599,24 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
         let want: Vec<(String, Vec<u8>)> = node_xattrs(node).into_iter().filter(|(n, _)| is_user_xattr(n)).collect();
-        for (name, _) in local_xattrs(&target).into_iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)) {
+        // (only the attributes that differ are set or removed: an unchanged folder keeps its ctime, #1001)
+        let have = local_xattrs(&target);
+        for (name, _) in have.iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)).cloned() {
             let Ok(n) = std::ffi::CString::new(name) else { continue };
             // SAFETY: NUL-terminated path and name.
             let _ = unsafe { libc::lremovexattr(p.as_ptr(), n.as_ptr()) };
         }
-        for (name, v) in &want {
+        for (name, v) in want.iter().filter(|w| !have.contains(w)) {
             let Ok(n) = std::ffi::CString::new(name.as_bytes()) else { continue };
             // SAFETY: NUL-terminated path and name, and a buffer of the given length, all owned here.
             let _ = unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
         }
     }
     #[cfg(unix)]
-    if let Some(t) = node.meta.mtime {
+    if let Some(t) = node.meta.mtime.filter(|t| {
+        // (only when it differs, #1001)
+        std::fs::metadata(&target).ok().and_then(|m| m.modified().ok()).and_then(|m| jiff::Timestamp::try_from(m).ok()) != Some(*t)
+    }) {
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
         let times = [
@@ -1958,7 +1963,9 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     //  (a file that is already there is measured itself: it may be on a filesystem of its own, a bind mount, #970 item 2)
     let space_at = if node.is_dir() || target.exists() { target.clone() } else { target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")) };
     let sub = (!rel.is_empty()).then(|| (rel, sub_base.as_deref()));
-    let restored = restore_folder(s, repo, whole.as_deref(), sub, &space_at, &snap, ls, &dest, &mut ropts, plan, out);
+    // (a sub-path folder's own mode is applied by restore_prefix_meta, outside the listing: counted with it)
+    let prefix_setid = usize::from(!rel.is_empty() && node.is_dir() && node.meta.mode.is_some_and(|m| m & GO_MODE_SETID != 0));
+    let restored = restore_folder(s, repo, whole.as_deref(), sub, &space_at, &snap, ls, &dest, &mut ropts, plan, prefix_setid, out);
     #[cfg(unix)]
     if let (Err(_), Some(mode)) = (&restored, writable_from) {
         use std::os::unix::fs::PermissionsExt;
@@ -3258,7 +3265,7 @@ fn running_as_root() -> bool {
 /// only per file, by their index records (#780).
 #[allow(clippy::too_many_arguments)]
 /// `sub`: for a sub-path pull, the path pulled and what the folder last matched of it (see `changed_since_base`).
-fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, extra_setid: usize, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
     // (#910: as root, no file is restored setuid or setgid: anyone who can write the volume (any of the account's
     //  devices, or a browser tab) could otherwise place a binary that root then restores with those bits. Cleared in the
     //  listing itself, so the plan, the restore and the local index all see the mode as restored, and said)
@@ -3266,7 +3273,8 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
     //  was restored with its recorded owner when run as root)
     ropts.no_ownership = true;
     let root = running_as_root();
-    let setid = if root { ls.clone().filter(|r| r.as_ref().is_ok_and(|(_, n)| n.meta.mode.is_some_and(|m| m & GO_MODE_SETID != 0))).count() } else { 0 };
+    // (`extra_setid`: entries restored outside the listing whose bits are left out too, a sub-path folder's own, #1001)
+    let setid = if root { ls.clone().filter(|r| r.as_ref().is_ok_and(|(_, n)| n.meta.mode.is_some_and(|m| m & GO_MODE_SETID != 0))).count() + extra_setid } else { 0 };
     if setid > 0 {
         out.say(format!("restoring as root: the setuid and setgid bits of {setid} file(s) are not restored"));
         out.put("setid_cleared", setid);
@@ -3925,7 +3933,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
-    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, out)?;
+    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, 0, out)?;
     out.put("restore_files", counts);
     set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), ..Default::default() })?;
     out.put("pulled", id);

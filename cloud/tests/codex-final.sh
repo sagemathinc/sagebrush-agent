@@ -1483,6 +1483,65 @@ PY11
   [ "$(stat -c %a V/d)" = 700 ] || { fail "chmod 700: a whole-volume pull gives /d mode $(stat -c %a V/d), not 700"; return 1; }
   [ "$(acl get V/d)" = "1:7:- 2:5:1234 4:5:- 10:0:- 20:0:-" ] || fail "chmod 700: /d's ACL is $(acl get V/d)"
 }
+itemfx1() { # (#987 item 1) a sub-path pull the space check refuses leaves the folder synced as it was: status and sync of
+  # it work after the refusal (they don't ask to pull again)
+  needhooks || return 1
+  expect 0 $B pull d --to S || return 1
+  head -c 3000000 /dev/urandom > A/d/big && expect 0 $B push A || return 1
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull d --to S >out.txt 2>err.txt && { fail "a pull of about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "Nothing was changed" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say nothing changed"; return 1; }
+  expect 0 $B status S || return 1
+  expect 0 $B sync S || return 1
+  [ -e S/big ] || fail "the sync after the refusal didn't pull big"
+}
+itemfx2() { # (#987 item 2) a pull the space check refuses into an empty folder leaves the folder's mtime as it was (the
+  # clock probe made there doesn't move it)
+  needhooks || return 1
+  head -c 3000000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  mkdir E && backdate E || { fail "couldn't set E's mtime"; return 1; }
+  local want; want=$(mt E)
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull --to E >out.txt 2>err.txt && { fail "a pull of about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "Nothing was changed" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say nothing changed"; return 1; }
+  [ "$(mt E)" = "$want" ] && [ -z "$(ls -A E)" ] || fail "the refused pull changed E (mtime $(mt E), was $want; entries: $(ls -A E))"
+}
+itemfx3() { # (#987 item 3) a change to HEAD's default ACL on /d alone isn't a change to /d for a sub-path folder: status
+  # doesn't report it, and a local edit syncs (a push), not exit 4
+  expect 0 $B pull d --to S || return 1
+  python3 - <<'PY12' 2>/dev/null || { echo "(fx3) skipped: no POSIX ACLs here"; return 0; }
+import os, struct
+U = 0xFFFFFFFF
+e = [(1, 7, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 5, U)]
+os.setxattr("A/d", "system.posix_acl_default", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *x) for x in e))
+PY12
+  expect 0 $B push A || return 1
+  expect 0 $B status S || return 1
+  ! grep -q "HEAD's /d has changed" out.txt || { fail "status reported a default-ACL-only change of /d"; return 1; }
+  echo mine > S/k && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/d/k)" = mine ] || fail "the sync didn't push the local edit"
+}
+itemfm6() { # (#988 item 2) /d with the owning group at --- and the mask at r-x (u:1234:r-x): chmod u-w of the sub-path
+  # folder and a push keep the owning group's entry at ---, the mask at r-x, the named user's entry as it was
+  acl() { python3 - "$@" <<'PY13'
+import os, struct, sys
+U = 0xFFFFFFFF
+if sys.argv[1] == "set":
+    e = [(1, 7, U), (2, 5, 1234), (4, 0, U), (0x10, 5, U), (0x20, 0, U)]
+    os.setxattr(sys.argv[2], "system.posix_acl_access", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *x) for x in e))
+else:
+    b = os.getxattr(sys.argv[2], "system.posix_acl_access")
+    print(" ".join("%x:%o:%s" % (t, p, "-" if i == U else i) for t, p, i in struct.iter_unpack("<HHI", b[4:])))
+PY13
+  }
+  acl set A/d 2>/dev/null || { echo "(fm6) skipped: no POSIX ACLs here"; return 0; }
+  expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  chmod u-w S && expect 0 $B push S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  local got; got=$(acl get V/d)
+  chmod -R u+w V
+  [ "$got" = "1:5:- 2:5:1234 4:0:- 10:5:- 20:0:-" ] || fail "/d's ACL is $got"
+}
 itemfm5() { # (#984 item 1) a read-only directory (0555) and file (0444), each with a tag (user.xdg.tags): a whole-volume
   # pull gives both their mode and their tag (the restore sets attributes before the mode)
   mkdir -p A/ro && echo f > A/ro/f
@@ -2107,9 +2166,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

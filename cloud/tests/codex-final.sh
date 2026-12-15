@@ -18,8 +18,8 @@ case "$(stat -c %a ~/.sb-cloud 2>/dev/null || stat -f %Lp ~/.sb-cloud)" in
 esac
 FAILED=""; ITEM=""
 fail() { echo "FAIL ($ITEM): $*"; return 1; }
-expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { tail -3 out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
-expect_fail() { "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -ne 0 ] || { tail -3 out.txt err.txt; fail "$* succeeded, wanted a refusal"; }; }
+expect() { local want=$1; shift; "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -eq $want ] || { tail -n 3 out.txt err.txt; fail "$* exited $rc, wanted $want"; }; }
+expect_fail() { "$@" >out.txt 2>err.txt; local rc=$?; [ $rc -ne 0 ] || { tail -n 3 out.txt err.txt; fail "$* succeeded, wanted a refusal"; }; }
 # (portable: no GNU touch -d or find -printf, so the script also runs on macOS)
 # (both fail closed: a python3 failure, or an mtime that didn't take, is an error the caller turns into a FAIL)
 backdate() { python3 -c 'import os,sys,time
@@ -111,9 +111,9 @@ item3() { # an edit right after a pull (same size and mtime) was overwritten whe
   $B pull --to C --delete >out.txt 2>err.txt && touch -r C/x ref && printf 'EDIT\n' > C/x && touch -r ref C/x || { fail "pull or edit failed"; return 1; }
   echo y > A/y; expect 0 $B push A || return 1
   $B sync C >sync.out 2>sync.err; local rc=$?
-  [ "$(cat C/x)" = EDIT ] || { tail -3 sync.out sync.err; fail "the local edit was overwritten"; return 1; }
+  [ "$(cat C/x)" = EDIT ] || { tail -n 3 sync.out sync.err; fail "the local edit was overwritten"; return 1; }
   [ $rc = 4 ] && return 0                          # (stopped on a reported conflict: fine)
-  [ $rc = 0 ] || { tail -3 sync.out sync.err; fail "sync exited $rc"; return 1; }
+  [ $rc = 0 ] || { tail -n 3 sync.out sync.err; fail "sync exited $rc"; return 1; }
   expect 0 $B cat x || return 1
   [ "$(cat out.txt)" = EDIT ] || fail "sync succeeded but HEAD lacks the local edit"
 }
@@ -128,7 +128,7 @@ item4() { # edits made while a merge restored the folder were erased: they are k
   [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; fail "the merge never reached its restore"; return 1; }
   echo late > C/w; echo new > C/late-new
   touch "$hook.go"; wait $pid
-  [ "$(cat C/w)" = late ] || { tail -3 sync.out sync.err; fail "an edit made during the merge's restore was overwritten"; return 1; }
+  [ "$(cat C/w)" = late ] || { tail -n 3 sync.out sync.err; fail "an edit made during the merge's restore was overwritten"; return 1; }
   [ -e C/late-new ] || { fail "a file added during the merge's restore was deleted"; return 1; }
   expect 0 $B sync C || return 1
   expect 0 $B cat w || return 1; [ "$(cat out.txt)" = late ] || { fail "the next sync did not push the late edit"; return 1; }
@@ -189,7 +189,7 @@ item1d() { # (pull cost) a sync that brings one changed file reads no unchanged 
   head -c 20000000 /dev/urandom > A/big; expect 0 $B push A || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
   echo TTTT > A/x; expect 0 $B push A || return 1
-  $B $FAST --json sync C > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
+  $B $FAST --json sync C > sync.json 2>sync.err || { tail -n 3 sync.err; fail "sync failed"; return 1; }
   local c; c=$(counts sync.json); read -r restore unchanged verified modify <<< "$c"
   [ "$c" != none ] || { fail "sync's pull reported no restore counts"; return 1; }
   [ "$verified" = 0 ] || { fail "sync's pull read $verified unchanged file(s) (counts: $c)"; return 1; }
@@ -203,7 +203,7 @@ os.makedirs("A/many",exist_ok=True)
 for i in range(10000): open("A/many/f%05d"%i,"w").write("file %d\n"%i)'
   expect 0 $B push A || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
-  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the second pull failed"; return 1; }
+  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -n 3 pull.err; fail "the second pull failed"; return 1; }
   local c; c=$(counts pull.json); read -r restore unchanged verified modify <<< "$c"
   [ "$c" != none ] || { fail "the pull reported no restore counts"; return 1; }
   [ "$verified" = 0 ] && [ "$modify" = 0 ] && [ "$restore" = 0 ] || { fail "an unchanged folder's pull read or wrote files (counts: $c)"; return 1; }
@@ -220,7 +220,7 @@ mt() { python3 -c 'import os,sys;print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; 
 
 itemc0() { # by default a pull into a synced folder still reads every existing file (as before the fast path)
   expect 0 $B pull --to C --delete || return 1
-  $B --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the second pull failed"; return 1; }
+  $B --json pull --to C --delete > pull.json 2>pull.err || { tail -n 3 pull.err; fail "the second pull failed"; return 1; }
   local c; c=$(counts pull.json); read -r restore unchanged verified modify <<< "$c"
   [ "$unchanged" = 0 ] && [ "$verified" -ge 3 ] || fail "a default pull trusted files without reading them (counts: $c)"
 }
@@ -295,7 +295,7 @@ PY
 itemc7() { # --plan counts what the pull will rewrite
   expect 0 $B $FAST pull --to C --delete || return 1
   echo BBBB > A/new && touch -r A/x A/new && mv A/new A/x; expect 0 $B push A || return 1
-  $B $FAST --json pull --to C --delete --plan > plan.json 2>plan.err || { tail -3 plan.err; fail "the plan failed"; return 1; }
+  $B $FAST --json pull --to C --delete --plan > plan.json 2>plan.err || { tail -n 3 plan.err; fail "the plan failed"; return 1; }
   local b; b=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["restore_bytes"])' plan.json)
   [ "$b" -ge 5 ] || fail "the plan reports $b bytes to restore for a changed 5-byte file"
 }
@@ -306,7 +306,7 @@ itemc8() { # adding files doesn't re-read the tree per added file: 64 adds open 
   python3 -c 'import os
 for i in range(64): open("A/d/n%02d" % i, "w").write("n%d\n" % i)'
   expect 0 $B push A || return 1
-  strace -f -e trace=openat -o st.txt $B $FAST pull --to C --delete >out.txt 2>err.txt || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  strace -f -e trace=openat -o st.txt $B $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
   local n; n=$(grep -c '/data/' st.txt)
   [ "$n" -lt 32 ] || fail "the pull opened the tree packs $n times for 64 added files"
 }
@@ -314,7 +314,7 @@ for i in range(64): open("A/d/n%02d" % i, "w").write("n%d\n" % i)'
 # ---- the local index (--fast-pull): safe to lose or damage, and never vouching for a file it didn't prove
 ixfile() { ls ~/.sb-cloud/index/"$SBCLOUD_NAME"-*.db 2>/dev/null | head -1; }
 # (a fast pull with --json: prints its counts; pull.json keeps the rest, verify_all included)
-fastpull() { $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull failed"; return 1; }
+fastpull() { $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -n 3 pull.err; fail "the pull failed"; return 1; }
   counts pull.json; }
 # (the index is lost or damaged in the way given, then: the pull reads every file, says why, and the next one is fast)
 recovers() {
@@ -393,7 +393,7 @@ itemi7() { # a state directory that can't hold an index (here a symlinked ~/.sb-
   mkdir -p H/real && mkdir H/home && ln -s ../real H/home/.sb-cloud
   local i
   for i in 1 2; do
-    HOME=$PWD/H/home $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "pull $i failed instead of falling back"; return 1; }
+    HOME=$PWD/H/home $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -n 3 pull.err; fail "pull $i failed instead of falling back"; return 1; }
     python3 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("index_unusable") else 1)' pull.json || { fail "pull $i didn't say it keeps no index"; return 1; }
     diff -r A C >/dev/null || { fail "pull $i left the folder unlike HEAD"; return 1; }
   done
@@ -405,7 +405,7 @@ for d in range(50):
     os.makedirs("A/m%02d" % d, exist_ok=True)
     for i in range(1000): open("A/m%02d/f%04d" % (d, i), "w").write("")'
   expect 0 $B push A || return 1
-  peak() { /usr/bin/time -f %M -o rss.txt "$@" > ls.out 2>ls.err || { tail -3 ls.err; return 1; }; echo $(( $(tail -1 rss.txt) / 1024 )); }
+  peak() { /usr/bin/time -f %M -o rss.txt "$@" > ls.out 2>ls.err || { tail -n 3 ls.err; return 1; }; echo $(( $(tail -n 1 rss.txt) / 1024 )); }
   local one all allj n
   one=$(peak $B ls) || { fail "ls failed"; return 1; }
   all=$(peak $B ls -r) || { fail "ls -r failed"; return 1; }
@@ -419,7 +419,7 @@ for d in range(50):
 # ---- the no-op sync shortcut: a stat walk proves "unchanged" or the backup runs, and a change is never missed
 proven() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("proven_unchanged"))' "$1"; }
 # (sync C with --json into sync.json; prints proven_unchanged)
-syncj() { $B $FAST --json sync C > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }; proven sync.json; }
+syncj() { $B $FAST --json sync C > sync.json 2>sync.err || { tail -n 3 sync.err; fail "sync failed"; return 1; }; proven sync.json; }
 headcat() { $B cat "$1" 2>/dev/null; }
 itemn1() { # a folder a fast pull recorded, untouched: proven unchanged, no backup
   expect 0 $B $FAST pull --to C --delete || return 1
@@ -454,7 +454,7 @@ itemn5() { # a permission change alone: not proven, and pushed
 itemn6() { # the folder that pushed, untouched: proven unchanged by its own inodes and ctimes
   # (its files must be older than the push's start by the racy window, or the own rule rightly refuses them)
   sleep 3; echo w > A/w; sleep 3; expect 0 $B push A || return 1
-  $B $FAST --json sync A > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
+  $B $FAST --json sync A > sync.json 2>sync.err || { tail -n 3 sync.err; fail "sync failed"; return 1; }
   [ "$(proven sync.json)" = True ] || fail "the pushing folder wasn't proven unchanged"
 }
 itemn7() { # a symlink retargeted: not proven, and pushed
@@ -481,7 +481,7 @@ itemn9() { # a file replaced by cp -p (other bytes, same size and mtime, a new i
 
 itemn6b() { # the folder that pushed, right after the push: its files are within the racy window, not proven
   echo w > A/w; expect 0 $B push A || return 1
-  $B $FAST --json sync A > sync.json 2>sync.err || { tail -3 sync.err; fail "sync failed"; return 1; }
+  $B $FAST --json sync A > sync.json 2>sync.err || { tail -n 3 sync.err; fail "sync failed"; return 1; }
   [ "$(proven sync.json)" = False ] || fail "files changed within 2 s of the push's start were proven unchanged"
 }
 # (A gains a symlink l to x, pushed; C is a fast pull of it, proven unchanged while untouched)
@@ -537,7 +537,7 @@ itemn19() { # a record made after an mtime-only change (during the pull's proof)
   needhooks || return 1
   touch -d @1500000000 A/x && expect 0 $B push A || return 1
   SBCLOUD_TEST_HOOK=before-wait:x SBCLOUD_TEST_HOOK_MTIME=1000000000 $SBH $FAST pull --to C --delete >out.txt 2>err.txt \
-    || { tail -3 err.txt; fail "the pull failed"; return 1; }
+    || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
   [ "$(stat -c %Y C/x)" = 1000000000 ] || { fail "the hook didn't change x's mtime ($(stat -c %Y C/x))"; return 1; }
   [ "$(syncj)" = False ] || { fail "an mtime-only change recorded during the proof was proven unchanged"; return 1; }
   rm -rf D && expect 0 $B pull --to D || return 1
@@ -638,7 +638,7 @@ itemi8() { # a lookup that fails (damaged interior pages, valid header) vouches 
   expect 0 $B $FAST pull --to C --delete || return 1
   samestat C/r2999 $'XXXXX\n'; [ "$(stat -c %s C/r2999)" = 6 ] || { fail "the edit changed the size"; return 1; }
   damage interior || { fail "couldn't damage the index"; return 1; }
-  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull failed"; return 1; }
+  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -n 3 pull.err; fail "the pull failed"; return 1; }
   [ "$(cat C/r2999)" = r2999 ] || { fail "a file whose lookup failed was trusted"; return 1; }
   verify_all pull.json | grep -q damaged || fail "the pull didn't say the index is damaged ($(verify_all pull.json))"
 }
@@ -646,14 +646,14 @@ itemi9() { # open() refuses an index whose table root is damaged, before any loo
   manyfiles; expect 0 $B push A || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
   damage root || { fail "couldn't damage the index"; return 1; }
-  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull failed"; return 1; }
+  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -n 3 pull.err; fail "the pull failed"; return 1; }
   verify_all pull.json | grep -q "^the local index is damaged (" || fail "open() didn't refuse the index ($(verify_all pull.json))"
 }
 itemi13() { # a damaged pending table: open() refuses the index (a full read, then a rebuild), the pull doesn't abort
   manyfiles; expect 0 $B push A || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
   damage pending || { fail "couldn't damage the index"; return 1; }
-  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -3 pull.err; fail "the pull aborted on a damaged pending table"; return 1; }
+  $B $FAST --json pull --to C --delete > pull.json 2>pull.err || { tail -n 3 pull.err; fail "the pull aborted on a damaged pending table"; return 1; }
   verify_all pull.json | grep -q "^the local index is damaged (" || { fail "open() didn't refuse the index ($(verify_all pull.json))"; return 1; }
   expect 0 $B $FAST pull --to C --delete || fail "the pull after the rebuild failed"
 }
@@ -2193,7 +2193,7 @@ itemi10() { # a file whose bytes don't match after the restore wrote it (changed
   needhooks || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
   echo TTTT > A/x; expect 0 $B push A || return 1
-  SBCLOUD_TEST_HOOK=before-stat:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  SBCLOUD_TEST_HOOK=before-stat:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
   [ "$(hasrow x)" = no ] || { fail "a file that didn't match its node was recorded"; return 1; }
   expect 0 $B $FAST pull --to C --delete || return 1
   [ "$(cat C/x)" = TTTT ] || fail "the next pull trusted the unmatched file"
@@ -2202,14 +2202,14 @@ itemi11() { # a file changed between the two stats gets no row
   needhooks || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
   echo TTTT > A/x; expect 0 $B push A || return 1
-  SBCLOUD_TEST_HOOK=between-stats:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  SBCLOUD_TEST_HOOK=between-stats:x $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
   [ "$(hasrow x)" = no ] || fail "a file changed between its two stats was recorded"
 }
 itemi12() { # a trusted file changed before its record is written (trusted, but no longer proved) gets no row
   needhooks || return 1
   expect 0 $B $FAST pull --to C --delete || return 1
   [ "$(hasrow d/k)" = yes ] || { fail "the first pull didn't record d/k"; return 1; }
-  SBCLOUD_TEST_HOOK=after-trust:d/k $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -3 err.txt; fail "the pull failed"; return 1; }
+  SBCLOUD_TEST_HOOK=after-trust:d/k $SBH $FAST pull --to C --delete >out.txt 2>err.txt || { tail -n 3 err.txt; fail "the pull failed"; return 1; }
   [ "$(hasrow d/k)" = no ] || { fail "a trusted file changed before its record was recorded"; return 1; }
   expect 0 $B $FAST pull --to C --delete || return 1
   [ "$(cat C/d/k)" = keep ] || fail "the next pull trusted the changed file"
@@ -2218,7 +2218,7 @@ itemi12() { # a trusted file changed before its record is written (trusted, but 
 # ---- index levels (#683): each command opens the level it needs, and the ids level still deduplicates
 itemd1() { # a second push of the same bytes (mtimes moved) adds no data: the ids level knows the stored blobs
   touch -d @1500000000 A/x A/d/k A/z
-  $B --json push A > push.json 2>push.err || { tail -3 push.err; fail "the push failed"; return 1; }
+  $B --json push A > push.json 2>push.err || { tail -n 3 push.err; fail "the push failed"; return 1; }
   local c; c=$(python3 -c 'import json,sys;m=json.load(open(sys.argv[1]))["summary"];print(m["data_blobs"], m["data_added_files"], m["files_changed"])' push.json)
   read -r blobs bytes changed <<< "$c"
   [ "$changed" -ge 3 ] || { fail "the push didn't see the files as changed ($c)"; return 1; }
@@ -2235,13 +2235,16 @@ itemrs1() { # restore of a regular file failed ("isn't a usable node"): restore 
 }
 
 itemo1() { # a failed final write (file size limit, SIGXFSZ ignored) exited 0 with truncated JSON: now non-zero
+  # (stderr goes to a pipe, not a regular file: the size limit applies to every regular-file write, and a refused
+  #  stderr write would fail the command whatever its exit-code logic does, #778)
   local f rc
   for f in "--json ls" "--json ls -r" "--json status"; do
-    ( trap '' XFSZ; ulimit -f 0; exec $B $f > o1.json 2> o1.err ); rc=$?
-    [ $rc != 0 ] || { fail "$f into a full file exited 0 (wrote $(wc -c < o1.json) bytes)"; return 1; }
+    rc=$( ( trap '' XFSZ; ulimit -f 0; exec $B $f > o1.json ) 2>&1 >/dev/null | cat > o1.err; echo "${PIPESTATUS[0]}" )
+    [ "$rc" != 0 ] || { fail "$f into a full file exited 0 (wrote $(wc -c < o1.json) bytes)"; return 1; }
+    grep -q "panicked" o1.err && { fail "$f panicked writing its message: $(head -n 2 o1.err)"; return 1; }
   done
-  ( trap '' XFSZ; ulimit -f 0; exec $B ls -r > o1.txt 2> o1.err ); rc=$?
-  [ $rc != 0 ] || fail "ls -r into a full file exited 0"
+  rc=$( ( trap '' XFSZ; ulimit -f 0; exec $B ls -r > o1.txt ) 2>&1 >/dev/null | cat > o1.err; echo "${PIPESTATUS[0]}" )
+  [ "$rc" != 0 ] || fail "ls -r into a full file exited 0"
 }
 
 itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
@@ -2251,6 +2254,13 @@ itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
   # (restore with no path only lists the Trash: no index at all)
   for spec in "Trees:ls" "Trees:ls -r" "Trees:log" "Trees:diff HEAD HEAD" ":restore" "Trees:rm x --plan" \
               "Ids:status A" "Ids:push A" "Full:cat x" "Full:pull --to P" "Full:sync P"; do
+    local want=${spec%%:*} cmd=${spec#*:} got
+    got=$(level $B $cmd)
+    [ "$got" = "$want" ] || bad="$bad [$cmd: $got, wanted $want]"
+  done
+  # (restore of a path: its plan reads trees only, and the restore itself opens the index once, in full, #775)
+  expect 0 $B rm x || return 1
+  for spec in "Trees:restore x --plan" "Full:restore x"; do
     local want=${spec%%:*} cmd=${spec#*:} got
     got=$(level $B $cmd)
     [ "$got" = "$want" ] || bad="$bad [$cmd: $got, wanted $want]"

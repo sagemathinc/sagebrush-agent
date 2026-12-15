@@ -125,3 +125,28 @@ pub fn document(h: &Hir, r: &mut Rng) -> Vec<u8> {
     d
 }
 
+
+pub fn id(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+/// A content-defined test chunker with tiny chunks (4 to 24 bytes), so boundaries fall everywhere, inside words and
+/// lines, and identical content dedups.
+pub fn chunks(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let (mut start, mut h) = (0usize, 0u32);
+    for i in 0..data.len() {
+        h = h.wrapping_mul(31).wrapping_add(data[i] as u32);
+        let len = i + 1 - start;
+        if (len >= 4 && (h >> 3) % 8 == 0) || len >= 24 {
+            out.push(&data[start..=i]);
+            start = i + 1;
+            h = 0;
+        }
+    }
+    if start < data.len() {
+        out.push(&data[start..]);
+    }
+    out
+}

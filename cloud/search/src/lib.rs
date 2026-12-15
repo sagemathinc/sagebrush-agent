@@ -10,12 +10,14 @@
 //! - [`docs`]: what is indexed, and the seam rule.
 //! - [`build`]: documents in, one sealed segment object out.
 //! - [`search`]: a query against a segment, fetching only the parts it needs.
+//! - [`resolve`]: from candidates to the paths of a snapshot, with filters; filename search.
 //! - [`seal`], [`store`]: the sealing and storage interfaces, with test implementations.
 
 pub mod build;
 pub mod docs;
 mod format;
 pub mod plan;
+pub mod resolve;
 pub mod seal;
 pub mod search;
 pub mod store;
@@ -27,5 +29,6 @@ pub use seal::{SealError, Sealer};
 #[cfg(any(test, feature = "test-sealer"))]
 pub use seal::TestSealer;
 pub use format::{Row, RowOp, MAX_PATH};
+pub use resolve::{resolve_content, resolve_names, ContentPaths, FileNode, Filter, Snapshot};
 pub use search::{open_segment, DocInfo, Estimate, IndexError, RowInfo, SegmentReader};
 pub use store::{MemStore, Stats, Store, StoreError};

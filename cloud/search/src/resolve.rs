@@ -1,0 +1,225 @@
+//! From candidates to paths: which files of a snapshot a search must verify, scan or report.
+//!
+//! A candidate doc is content (a blob, a seam, a derived doc), not a path. Each segment's blob dictionary leads from a
+//! blob id (or a content id) to the rows of the files its push added or changed holding it, and every row's path is
+//! then CONFIRMED in the target snapshot: the file must exist there and still hold that doc. So:
+//! - a copy or a rename, which adds no blob, is still found: its push wrote a row, and every segment's blob
+//!   dictionary is consulted for every candidate, not just the segment that indexed the doc;
+//! - a deleted, renamed-away or rewritten path is never reported: confirmation fails;
+//! - files changed since the index's snapshot (`changed`: the tree diff from `covers_snapshot`, plus the page's
+//!   `localChanges()`) are not trusted to the index at all: their index hits are dropped and they are scanned in full.
+//!
+//! Directories have no rows: a search finds a directory's name only through its files' paths, and never finds an
+//! empty directory.
+
+use crate::docs::{BlobId, DocClass, DocKey};
+use crate::format::RowOp;
+use crate::plan::Query;
+use crate::search::{IndexError, SegmentReader};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// A file in the snapshot being searched: what confirmation checks a candidate against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileNode {
+    pub content_id: BlobId,
+    /// The file's chunks, in order.
+    pub blobs: Vec<BlobId>,
+}
+
+/// The snapshot a search targets. Phase 2 implements it over the repository's trees (a lookup is O(depth)); the
+/// browser, over its sync core.
+pub trait Snapshot {
+    /// The regular file at `path` (relative, `/`-separated), or None (absent, a directory, a symlink).
+    fn file(&self, path: &[u8]) -> Option<FileNode>;
+}
+
+/// Which paths a search covers: an optional path prefix (`--path`), and globs with rg's `-g` semantics.
+pub struct Filter {
+    prefix: Option<Vec<u8>>,
+    globs: Option<ignore::overrides::Override>,
+}
+
+impl Filter {
+    /// Everything.
+    pub fn all() -> Filter {
+        Filter { prefix: None, globs: None }
+    }
+
+    /// `prefix`: only paths at or under it. `globs`: as rg's `-g` (gitignore syntax; `!` excludes; with any
+    /// non-`!` glob, only files matching one are searched; a pattern without `/` matches at any depth).
+    pub fn new(prefix: Option<&[u8]>, globs: &[&str]) -> Result<Filter, String> {
+        let prefix = prefix.map(|p| p.strip_suffix(b"/").unwrap_or(p).to_vec()).filter(|p| !p.is_empty());
+        if globs.is_empty() {
+            return Ok(Filter { prefix, globs: None });
+        }
+        let mut b = ignore::overrides::OverrideBuilder::new("");
+        for g in globs {
+            b.add(g).map_err(|e| e.to_string())?;
+        }
+        Ok(Filter { prefix, globs: Some(b.build().map_err(|e| e.to_string())?) })
+    }
+
+    /// Whether a file at `path` is searched. As rg's walk: a directory excluded by a glob excludes everything in it.
+    pub fn allows(&self, path: &[u8]) -> bool {
+        if let Some(p) = &self.prefix {
+            if !(path == p.as_slice() || (path.starts_with(p) && path.get(p.len()) == Some(&b'/'))) {
+                return false;
+            }
+        }
+        let Some(o) = &self.globs else { return true };
+        let s = String::from_utf8_lossy(path);
+        let mut dir = String::new();
+        let parts: Vec<&str> = s.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(part);
+            if o.matched(&dir, true).is_ignore() {
+                return false;
+            }
+        }
+        !o.matched(&*s, false).is_ignore()
+    }
+}
+
+/// What a content search must do, path by path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentPaths {
+    /// Files to verify, each with the candidate docs that led to it.
+    pub candidates: BTreeMap<Vec<u8>, BTreeSet<DocKey>>,
+    /// Files changed since the index's snapshot: scanned in full, never trusted to the index.
+    pub scan_directly: BTreeSet<Vec<u8>>,
+    /// Files holding content the index recorded but didn't index, by class: reported (and scanned on request).
+    pub not_indexed: BTreeMap<Vec<u8>, BTreeSet<DocClass>>,
+}
+
+/// The key a doc is found under in the blob dictionary.
+fn lookup_key(d: &DocKey) -> BlobId {
+    match d {
+        DocKey::Blob(x) => *x,
+        DocKey::Seam(a, _) => *a,
+        DocKey::Derived(cid, ..) => *cid,
+    }
+}
+
+/// Whether the file still holds the doc.
+fn holds(node: &FileNode, d: &DocKey) -> bool {
+    match d {
+        DocKey::Blob(x) => node.blobs.contains(x),
+        DocKey::Seam(a, b) => node.blobs.windows(2).any(|w| w[0] == *a && w[1] == *b),
+        DocKey::Derived(cid, ..) => node.content_id == *cid,
+    }
+}
+
+/// Every Add row's path holding each key, across all segments.
+fn paths_holding(segs: &[SegmentReader], keys: &BTreeSet<BlobId>)
+                 -> Result<HashMap<BlobId, BTreeSet<Vec<u8>>>, IndexError> {
+    let mut out: HashMap<BlobId, BTreeSet<Vec<u8>>> = HashMap::new();
+    if keys.is_empty() {
+        return Ok(out);
+    }
+    for s in segs {
+        let by_key = s.rows_holding(keys)?;
+        let nums: BTreeSet<u32> = by_key.values().flatten().copied().collect();
+        let rows: HashMap<u32, _> = s.rows(&nums.into_iter().collect::<Vec<_>>())?.into_iter()
+            .map(|r| (r.num, r.row)).collect();
+        for (k, ns) in by_key {
+            for n in ns {
+                let row = &rows[&n];
+                if row.op == RowOp::Add {
+                    out.entry(k).or_default().insert(row.path.clone());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolves a content search over `segs` (a volume's live segments) into paths of `snap`.
+pub fn resolve_content(segs: &[SegmentReader], q: &Query, filter: &Filter, snap: &dyn Snapshot,
+                       changed: &BTreeSet<Vec<u8>>) -> Result<ContentPaths, IndexError> {
+    let mut docs: BTreeSet<DocKey> = BTreeSet::new();
+    let mut unindexed: BTreeMap<DocKey, DocClass> = BTreeMap::new();
+    for s in segs {
+        docs.extend(s.docs(&s.candidates(q)?)?.into_iter().map(|d| d.key));
+        unindexed.extend(s.not_indexed()?.into_iter().map(|d| (d.key, d.class)));
+    }
+    let keys: BTreeSet<BlobId> = docs.iter().chain(unindexed.keys()).map(lookup_key).collect();
+    let paths = paths_holding(segs, &keys)?;
+    let mut nodes: HashMap<Vec<u8>, Option<FileNode>> = HashMap::new();
+    let mut confirmed = |path: &Vec<u8>, d: &DocKey| -> bool {
+        if changed.contains(path) || !filter.allows(path) {
+            return false;
+        }
+        nodes.entry(path.clone()).or_insert_with(|| snap.file(path)).as_ref().is_some_and(|n| holds(n, d))
+    };
+    let mut out = ContentPaths::default();
+    for d in &docs {
+        for p in paths.get(&lookup_key(d)).into_iter().flatten() {
+            if confirmed(p, d) {
+                out.candidates.entry(p.clone()).or_default().insert(*d);
+            }
+        }
+    }
+    for (d, class) in &unindexed {
+        for p in paths.get(&lookup_key(d)).into_iter().flatten() {
+            if confirmed(p, d) {
+                out.not_indexed.entry(p.clone()).or_default().insert(*class);
+            }
+        }
+    }
+    out.scan_directly = changed.iter().filter(|p| filter.allows(p) && snap.file(p).is_some()).cloned().collect();
+    Ok(out)
+}
+
+/// Resolves a filename search: the paths of `snap` (files only) that `is_match` accepts, using `q` (the plan of the
+/// same pattern) to narrow the rows. Paths changed since the index's snapshot are matched directly, so a new name is
+/// never missed.
+pub fn resolve_names(segs: &[SegmentReader], q: &Query, is_match: &dyn Fn(&[u8]) -> bool, filter: &Filter,
+                     snap: &dyn Snapshot, changed: &BTreeSet<Vec<u8>>) -> Result<BTreeSet<Vec<u8>>, IndexError> {
+    let mut out = BTreeSet::new();
+    let ok = |p: &[u8]| filter.allows(p) && is_match(p) && snap.file(p).is_some();
+    for s in segs {
+        for r in s.rows(&s.name_candidates(q)?)? {
+            let p = &r.row.path;
+            if r.row.op == RowOp::Add && !changed.contains(p) && ok(p) {
+                out.insert(p.clone());
+            }
+        }
+    }
+    out.extend(changed.iter().filter(|p| ok(p)).cloned());
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allows(globs: &[&str], path: &str) -> bool {
+        Filter::new(None, globs).unwrap().allows(path.as_bytes())
+    }
+
+    // F1: rg's -g semantics (ripgrep's guide and its override behaviour; tests/paths.rs also compares against a real
+    // rg when one is installed)
+    #[test]
+    fn globs_follow_rg() {
+        assert!(allows(&["*.rs"], "src/main.rs"), "a pattern without / matches at any depth");
+        assert!(!allows(&["*.rs"], "README.md"), "with a whitelist glob, other files are excluded");
+        assert!(allows(&["!*.md"], "src/main.rs"), "only negations: everything else is searched");
+        assert!(!allows(&["!*.md"], "docs/a.md"));
+        assert!(allows(&["src/**"], "src/a/b.rs"));
+        assert!(!allows(&["src/**"], "lib/src/a.rs"), "a pattern with / is anchored at the root");
+        assert!(!allows(&["!target/"], "target/debug/x.rs"), "an excluded directory excludes its contents");
+        assert!(allows(&["*.rs", "!gen_*.rs"], "src/main.rs"));
+        assert!(!allows(&["*.rs", "!gen_*.rs"], "src/gen_x.rs"), "the later negation wins");
+        assert!(allows(&["*.{tex,md}"], "paper/a.tex"), "brace alternation");
+    }
+
+    #[test]
+    fn prefix_is_component_wise() {
+        let f = Filter::new(Some(b"notes/"), &[]).unwrap();
+        assert!(f.allows(b"notes/a.md") && f.allows(b"notes"));
+        assert!(!f.allows(b"notes2/a.md"));
+    }
+}

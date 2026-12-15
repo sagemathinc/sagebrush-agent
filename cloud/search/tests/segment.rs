@@ -12,35 +12,10 @@
 
 mod common;
 
-use common::{regex, sample, Rng, LETTERS};
+use common::{chunks, id, regex, sample, Rng, LETTERS};
 use regex_automata::meta::Regex;
 use sb_cloud_search::*;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-
-fn id(bytes: &[u8]) -> BlobId {
-    Sha256::digest(bytes).into()
-}
-
-/// A content-defined test chunker with tiny chunks (4 to 24 bytes), so boundaries fall everywhere, inside words and
-/// lines, and identical content dedups.
-fn chunks(data: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    let (mut start, mut h) = (0usize, 0u32);
-    for i in 0..data.len() {
-        h = h.wrapping_mul(31).wrapping_add(data[i] as u32);
-        let len = i + 1 - start;
-        if (len >= 4 && (h >> 3) % 8 == 0) || len >= 24 {
-            out.push(&data[start..=i]);
-            start = i + 1;
-            h = 0;
-        }
-    }
-    if start < data.len() {
-        out.push(&data[start..]);
-    }
-    out
-}
 
 fn small_params() -> Params {
     Params { docs_per_block: 3, posting_block: 16, dict_page: 24 }

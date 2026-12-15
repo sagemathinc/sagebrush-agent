@@ -12,6 +12,8 @@ regex-syntax = { version = "0.8", default-features = false, features = ["std", "
 # (keyed object names, and the test sealer; the real sealing is the rustic_core fork's seal_extension, phase 2)
 hmac = "0.12"
 sha2 = "0.10"
+# (path filters with rg's own -g semantics: gitignore-style overrides, the code rg uses)
+ignore = "0.4"
 
 [features]
 # (the test-only sealer: a deterministic IV, never for real data; off by default, so production builds can't reach it)

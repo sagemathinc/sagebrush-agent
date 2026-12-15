@@ -1332,9 +1332,9 @@ fn node_xattrs(n: &rustic_core::repofile::Node) -> Vec<(String, Vec<u8>)> {
 
 /// The attributes a push records for the folder itself: HEAD's, if any, outside the user namespace, and the folder's
 /// own user attributes (`local`), sorted. HEAD's access ACL is kept with its mode-dependent entries taken from the
-/// folder's mode (`mode`), as chmod does to an ACL: a restore applies the ACL after the mode, so an ACL carrying the
-/// old mode's bits would undo a chmod (#986 Codex). An access ACL that can't be read is left out (the mode alone then
-/// governs: never more access than the mode gives).
+/// folder's mode (`mode`), as chmod does to an ACL, so the recorded ACL and mode agree: a restore by an older CLI
+/// applied the ACL after the mode, and an ACL carrying the old mode's bits would undo a chmod (#986 Codex). An access
+/// ACL that can't be read is left out (the mode alone then governs: never more access than the mode gives).
 fn merged_folder_xattrs(head: Vec<(String, Vec<u8>)>, local: Vec<(String, Vec<u8>)>, mode: Option<u32>) -> Vec<(String, Vec<u8>)> {
     let head = head.into_iter().filter(|(n, _)| !is_user_xattr(n)).filter_map(|(n, v)| match (n.as_str(), mode) {
         ("system.posix_acl_access", Some(m)) => acl_with_mode(&v, m).map(|v| (n, v)),

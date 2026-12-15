@@ -1542,6 +1542,61 @@ PY13
   chmod -R u+w V
   [ "$got" = "1:5:- 2:5:1234 4:0:- 10:5:- 20:0:-" ] || fail "/d's ACL is $got"
 }
+itemfm5() { # (#984 item 1) a read-only directory (0555) and file (0444), each with a tag (user.xdg.tags): a whole-volume
+  # pull gives both their mode and their tag (the restore sets attributes before the mode)
+  mkdir -p A/ro && echo f > A/ro/f
+  python3 -c 'import os; os.setxattr("A/ro", "user.xdg.tags", b"dir"); os.setxattr("A/ro/f", "user.xdg.tags", b"file")' 2>/dev/null || { echo "(fm5) skipped: no user xattrs here"; return 0; }
+  chmod 444 A/ro/f && chmod 555 A/ro && expect 0 $B push A || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  local modes tags
+  modes="$(stat -c %a V/ro) $(stat -c %a V/ro/f)"
+  tags=$(python3 -c 'import os; print(os.getxattr("V/ro", "user.xdg.tags").decode(), os.getxattr("V/ro/f", "user.xdg.tags").decode())' 2>/dev/null)
+  chmod -R u+w V A/ro 2>/dev/null
+  [ "$modes" = "555 444" ] || { fail "modes: $modes"; return 1; }
+  [ "$tags" = "dir file" ] || fail "a whole-volume pull lost a read-only entry's tag (got: $tags)"
+}
+itemro1() { # (#989 TESTS) a file and a directory read-only here (0444, 0555) that HEAD keeps writable, now with a new tag:
+  # a pull gives both the mode and the tag
+  mkdir -p A/w && echo f > A/w/f && expect 0 $B push A || return 1
+  expect 0 $B pull --to C || return 1
+  chmod 444 C/w/f && chmod 555 C/w
+  python3 -c 'import os; os.setxattr("A/w", "user.xdg.tags", b"new"); os.setxattr("A/w/f", "user.xdg.tags", b"new")' 2>/dev/null || { chmod -R u+w C; echo "(ro1) skipped: no user xattrs here"; return 0; }
+  expect 0 $B push A || { chmod -R u+w C; return 1; }
+  expect 0 $B pull --to C --delete || { chmod -R u+w C; return 1; }
+  local got; got="$(stat -c %a C/w) $(stat -c %a C/w/f) $(python3 -c 'import os; print(os.getxattr("C/w", "user.xdg.tags").decode(), os.getxattr("C/w/f", "user.xdg.tags").decode())' 2>/dev/null)"
+  chmod -R u+w C
+  [ "$got" = "755 644 new new" ] || fail "modes and tags after the pull: $got"
+}
+itemro2() { # (#989 TESTS) a file that stays read-only (0444) with a changed tag in HEAD: a pull gives the new tag
+  echo f > A/ro && python3 -c 'import os; os.setxattr("A/ro", "user.xdg.tags", b"t1")' 2>/dev/null || { echo "(ro2) skipped: no user xattrs here"; return 0; }
+  chmod 444 A/ro && expect 0 $B push A || return 1
+  expect 0 $B pull --to C || return 1
+  chmod 644 A/ro && python3 -c 'import os; os.setxattr("A/ro", "user.xdg.tags", b"t2")' && chmod 444 A/ro && expect 0 $B push A || return 1
+  expect 0 $B pull --to C --delete || return 1
+  local got; got="$(stat -c %a C/ro) $(python3 -c 'import os; print(os.getxattr("C/ro", "user.xdg.tags").decode())' 2>/dev/null)"
+  [ "$got" = "444 t2" ] || fail "mode and tag after the pull: $got"
+}
+itemro3() { # (#989 Codex) a directory read-only here (0555, no ACL) that HEAD gives an access ACL (u:1234:r-x, owning group
+  # ---, mask r-x) and a tag: a pull sets the ACL (the owning group gets no access) whatever happens to the tag
+  mkdir -p A/acl && expect 0 $B push A || return 1
+  expect 0 $B pull --to C || return 1
+  chmod 555 C/acl
+  python3 - <<'PY14' 2>/dev/null || { chmod -R u+w C; echo "(ro3) skipped: no POSIX ACLs here"; return 0; }
+import os, struct
+U = 0xFFFFFFFF
+e = [(1, 7, U), (2, 5, 1234), (4, 0, U), (0x10, 5, U), (0x20, 0, U)]
+os.setxattr("A/acl", "system.posix_acl_access", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *x) for x in e))
+os.setxattr("A/acl", "user.xdg.tags", b"a")
+PY14
+  expect 0 $B push A || { chmod -R u+w C; return 1; }
+  expect 0 $B pull --to C --delete || { chmod -R u+w C; return 1; }
+  local got; got=$(python3 -c '
+import os, struct
+b = os.getxattr("C/acl", "system.posix_acl_access")
+print(oct(os.stat("C/acl").st_mode & 0o777), " ".join("%x:%o" % (t, p) for t, p, i in struct.iter_unpack("<HHI", b[4:])), os.getxattr("C/acl", "user.xdg.tags").decode())' 2>&1)
+  chmod -R u+w C
+  [ "$got" = "0o750 1:7 2:5 4:0 10:5 20:0 a" ] || fail "C/acl after the pull: $got"
+}
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
   expect 0 $B pull --to C || return 1
@@ -2045,9 +2100,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm6 fx1 fx2 fx3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm6 fx1 fx2 fx3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

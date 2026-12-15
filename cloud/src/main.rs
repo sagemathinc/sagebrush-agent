@@ -1731,6 +1731,14 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         (false, true) => Some(lock_folder(s.c, &std::fs::canonicalize(&target)?)?),
         _ => None,
     };
+    // (what this folder last matched of /<rel>, if it is a sub-path folder of that same path: a fast pull's trust rule
+    //  diffs HEAD's subtree there against it, as a whole folder's diffs HEAD against its base. Read before the mark
+    //  below clears it)
+    let sub_base: Option<String> = match (rel.is_empty(), node.is_dir(), std::fs::canonicalize(&target)) {
+        (false, true, Ok(t)) => load_state_checked(s.c)?.get(&t.to_string_lossy().to_string())
+            .filter(|f| f.prefix.as_deref() == Some(rel)).and_then(|f| f.prefix_base.clone()),
+        _ => None,
+    };
     if !plan && !rel.is_empty() && node.is_dir() {
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
     }
@@ -1757,7 +1765,8 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     // (free space is read where the files will land: the folder, or a single file's directory)
     let space_at = if node.is_dir() { target.clone() } else { target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")) };
-    let (counts, bytes, stamp) = restore_folder(s, repo, whole.as_deref(), &space_at, &snap, ls, &dest, &mut ropts, plan, out)?;
+    let sub = (!rel.is_empty()).then(|| (rel, sub_base.as_deref()));
+    let (counts, bytes, stamp) = restore_folder(s, repo, whole.as_deref(), sub, &space_at, &snap, ls, &dest, &mut ropts, plan, out)?;
     out.put("restore_files", counts);
     out.say(format!("plan: {} to restore", human(bytes)));
     out.put("restore_bytes", bytes);
@@ -2845,6 +2854,26 @@ fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFil
     Ok(Some((changed, gone)))
 }
 
+/// `changed_since_base` for a sub-path folder: what changed in the subtree at /<prefix> between the snapshot the folder
+/// last matched of it (`pb`) and `target`, as paths relative to the subtree (the restore's paths). None without such a
+/// snapshot (a first pull, another path's folder), or where either has no directory there: nothing is trusted then.
+fn changed_since_subtree(repo: &Repo, prefix: &str, pb: Option<&str>, target: &SnapshotFile) -> Result<Option<(std::collections::BTreeSet<PathBuf>, Vec<PathBuf>)>> {
+    let Some(pb) = pb else { return Ok(None) };
+    let Ok(bsnap) = snapshot(repo, pb) else { return Ok(None) };
+    let root = format!("{VOL}/{prefix}");
+    let sub = |sn: &SnapshotFile| repo.node_from_snapshot_and_path(sn, &root).ok().filter(|n| n.is_dir()).and_then(|n| n.subtree);
+    let (Some(b), Some(t)) = (sub(&bsnap), sub(target)) else { return Ok(None) };
+    let (mut changed, mut gone) = (std::collections::BTreeSet::new(), vec![]);
+    for c in repo.diff_trees(Some(b), t).map_err(|e| anyhow!("{e}"))? {
+        match c {
+            rustic_core::TreeChange::Added(p) | rustic_core::TreeChange::Modified(p) => { changed.insert(p); }
+            rustic_core::TreeChange::Renamed { from, to } => { changed.insert(to); gone.push(from); }
+            rustic_core::TreeChange::Removed(p) => gone.push(p),
+        }
+    }
+    Ok(Some((changed, gone)))
+}
+
 /// Test-only fault hooks for the local index's live tests (feature `test-index-hooks`, never in a release build):
 /// `SBCLOUD_TEST_HOOK=<point>:<path>` scribbles over the start of file `<path>` (relative to the folder), keeping
 /// its size and mtime, when the pull reaches `<point>`: `after-trust` (the trust decisions are made, nothing is
@@ -2931,7 +2960,8 @@ fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()>
 /// stamp to record: `Some` only on a system without the local index (not unix); on unix none, so files are trusted
 /// only per file, by their index records (#780).
 #[allow(clippy::too_many_arguments)]
-fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+/// `sub`: for a sub-path pull, the path pulled and what the folder last matched of it (see `changed_since_base`).
+fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
     let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed) && cfg!(unix);
     // (every whole-folder pull on unix records the local index, with or without --fast-pull (#783): the next backup
     //  trusts its files per file, never by a folder-wide time. A path inside the volume, or another system, doesn't)
@@ -2961,7 +2991,10 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, space_at: &Pat
         Ok(ix) => (Some(ix), None),
         Err(why) => (None, Some(why)),
     };
-    let base = changed_since_base(s, repo, dir, target)?;
+    let base = match sub {
+        Some((prefix, pb)) => changed_since_subtree(repo, prefix, pb, target)?,
+        None => changed_since_base(s, repo, dir, target)?,
+    };
     // (only --fast-pull trusts files without reading them; a plain pull reads every existing one, as before)
     let rule = match (&ix, &base) {
         (Some(_), Some((changed, _))) if fast => Some(TrustRule { changed: changed.clone(), own_before: racy_before(target) }),
@@ -3571,7 +3604,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
-    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), dir, &snap, ls, &dest, &mut ropts, false, out)?;
+    let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, out)?;
     out.put("restore_files", counts);
     set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), ..Default::default() })?;
     out.put("pulled", id);

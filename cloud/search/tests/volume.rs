@@ -444,3 +444,31 @@ fn r8_a_replayed_older_manifest_is_safe() {
         assert_eq!(got, reference(&re, &Filter::all(), &fin), "{pat}");
     }
 }
+
+#[test]
+fn d1_indexed_docs_knows_exactly_what_is_indexed() {
+    // the push-side question "is this doc indexed already?" must be exact: a doc reported indexed that isn't would be
+    // skipped while covers_snapshot advances (a silent miss)
+    for seed in 0..60u64 {
+        let mut r = Rng::new(seed + 4_000);
+        let hir = plan_pattern("ab", false).unwrap().0;
+        let mut v = Vol::new();
+        let mut fin = Files::new();
+        for k in 0..3 + r.below(6) {
+            fin = mutate(&mut r, &fin, &hir);
+            v.push(fin.clone(), if r.below(2) == 0 { Params::default() }
+                                else { Params { docs_per_block: 3, posting_block: 16, dict_page: 24 } });
+            if r.below(3) == 0 {
+                v.merge_all(k as u8);
+            }
+        }
+        let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
+        let (segs, failed) = open_live(&v.store, &v.sealer, &m);
+        assert_eq!(failed, 0);
+        // absent keys: blobs and seams of content never pushed
+        let absent: BTreeSet<DocKey> = (0..20u8).flat_map(|i| [DocKey::Blob([i; 32]), DocKey::Seam([i; 32], [i ^ 1; 32]),
+            DocKey::Derived([i; 32], Extractor::Notebook, 1)]).collect();
+        let ask: BTreeSet<DocKey> = v.indexed.iter().copied().chain(absent.iter().copied()).collect();
+        assert_eq!(indexed_docs(&segs, &ask), v.indexed.iter().copied().collect::<BTreeSet<_>>(), "seed {seed}");
+    }
+}

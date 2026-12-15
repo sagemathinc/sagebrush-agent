@@ -6,8 +6,8 @@
 //! [`IndexError`]: the caller reports the whole segment's content as not covered. It is never an empty answer.
 
 use crate::docs::{BlobId, DocClass, DocKey};
-use crate::format::{get_doc, get_entry, get_part, get_postings, get_row, Corrupt, Cursor, DictFooter, Entry, Footer, PartRef,
-                    Row, RowOp, DICT_BLOBS, DICT_CONTENT, DICT_NAMES, KEY_WIDTH, TAIL_FETCH};
+use crate::format::{doc_key_hash, get_doc, get_entry, get_part, get_postings, get_row, Corrupt, Cursor, DictFooter, Entry,
+                    Footer, PartRef, Row, RowOp, DICT_BLOBS, DICT_CONTENT, DICT_DOCS, DICT_NAMES, KEY_WIDTH, TAIL_FETCH};
 use crate::plan::Query;
 use crate::seal::Sealer;
 use crate::store::{Store, StoreError};
@@ -134,6 +134,20 @@ impl SegmentReader<'_> {
     pub fn rows_holding(&self, keys: &BTreeSet<BlobId>) -> Result<HashMap<BlobId, Vec<u32>>, IndexError> {
         let want: BTreeSet<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
         Ok(self.postings(DICT_BLOBS, &want)?.into_iter().map(|(k, v)| (k.try_into().unwrap(), v)).collect())
+    }
+
+    /// Which of these docs this segment holds, and their numbers: the docs dictionary's pages and lists only.
+    pub fn holds_docs(&self, keys: &BTreeSet<DocKey>) -> Result<HashMap<DocKey, u32>, IndexError> {
+        let by_hash: HashMap<Vec<u8>, DocKey> = keys.iter().map(|k| (doc_key_hash(k).to_vec(), *k)).collect();
+        let want: BTreeSet<Vec<u8>> = by_hash.keys().cloned().collect();
+        let mut out = HashMap::new();
+        for (h, list) in self.postings(DICT_DOCS, &want)? {
+            if list.len() != 1 {
+                return Err(Corrupt("a doc key with more than one doc").into());
+            }
+            out.insert(by_hash[&h], list[0]);
+        }
+        Ok(out)
     }
 
     /// What a query would cost, before any posting list or file is fetched: an upper bound on its candidates, from the

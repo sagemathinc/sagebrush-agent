@@ -12,7 +12,9 @@
 //! - **Three dictionaries**, one format, different keys:
 //!   - *content*: a folded trigram (3 bytes) -> text doc numbers;
 //!   - *blobs*: a blob id or a file content id (32 bytes) -> the row numbers of the files holding it;
-//!   - *names*: a folded trigram of a path (3 bytes) -> row numbers.
+//!   - *names*: a folded trigram of a path (3 bytes) -> row numbers;
+//!   - *docs*: the hash of a doc key (32 bytes, [`doc_key_hash`]) -> that doc's number: "is this doc indexed here?",
+//!     answered from dictionary pages, without reading the doc table.
 //!
 //!   Each has dictionary pages (a header locating the posting blocks the page's entries use, then the entries: key,
 //!   count, offset and length in that dictionary's posting stream, sorted by key) and posting blocks (the stream,
@@ -37,7 +39,18 @@ pub const MAX_PATH: usize = 32 * 1024;
 pub(crate) const DICT_CONTENT: usize = 0;
 pub(crate) const DICT_BLOBS: usize = 1;
 pub(crate) const DICT_NAMES: usize = 2;
-pub(crate) const KEY_WIDTH: [usize; 3] = [3, 32, 3];
+pub(crate) const DICT_DOCS: usize = 3;
+pub(crate) const KEY_WIDTH: [usize; 4] = [3, 32, 3, 32];
+
+/// A doc key's fixed-width name in the docs dictionary: SHA-256 over the key's encoding (kind, ids, extractor and
+/// version), so a seam's 64 bytes and a derived doc's 36 fit one key width. Sealed with the rest; never in a name.
+pub fn doc_key_hash(key: &DocKey) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut enc = Vec::with_capacity(80);
+    put_doc(&mut enc, key, DocClass::Text, 0);
+    // (the class and length bytes are fixed above, so the hash depends on the key alone)
+    Sha256::digest(&enc).into()
+}
 
 /// Something in a segment doesn't add up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,14 +158,18 @@ pub(crate) struct Footer {
     pub n_rows: u32,
     /// Each row block's first row number, and where the block is.
     pub row_blocks: Vec<(u32, PartRef)>,
-    /// Content, blobs, names (see [`DICT_CONTENT`] and the others).
+    /// Content, blobs, names, docs (see [`DICT_CONTENT`] and the others).
     pub dicts: Vec<DictFooter>,
 }
 
 impl Footer {
     /// What posting lists in dictionary `d` may hold: doc numbers below n_text, or row numbers below n_rows.
     pub(crate) fn limit(&self, d: usize) -> u32 {
-        if d == DICT_CONTENT { self.n_text } else { self.n_rows }
+        match d {
+            DICT_CONTENT => self.n_text,
+            DICT_DOCS => self.n_docs,
+            _ => self.n_rows,
+        }
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -215,7 +232,7 @@ impl Footer {
             }
             row_blocks.push((first, get_part(&mut c, body_len)?));
         }
-        let mut dicts = Vec::with_capacity(3);
+        let mut dicts = Vec::with_capacity(KEY_WIDTH.len());
         for width in KEY_WIDTH {
             let posting_block = c.varint_u32()?;
             let posting_len = c.varint()?;
@@ -432,7 +449,8 @@ mod tests {
             row_blocks: vec![(0, part(30, 10)), (2, part(40, 10))],
             dicts: vec![dict(vec![(b"abc".to_vec(), part(50, 10)), (b"abd".to_vec(), part(60, 10))]),
                         dict(vec![(vec![1; 32], part(70, 10))]),
-                        dict(vec![(b"xyz".to_vec(), part(80, 10))])],
+                        dict(vec![(b"xyz".to_vec(), part(80, 10))]),
+                        dict(vec![(vec![2; 32], part(90, 10))])],
         }
     }
 
@@ -474,7 +492,7 @@ mod tests {
         assert_eq!(Footer::decode(b"XXXX", 100), Err(Corrupt("not a search segment")));
         // a page count the footer's bytes can't hold is refused before allocating
         let mut f = good();
-        f.dicts.truncate(2);
+        f.dicts.truncate(3);
         let mut b = f.encode();
         for v in [16, 20, u32::MAX as u64] {
             put_varint(&mut b, v);

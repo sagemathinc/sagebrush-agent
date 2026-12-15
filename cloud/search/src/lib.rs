@@ -42,11 +42,11 @@ pub use plan::{fold, parse_line_mode, plan, plan_pattern, trigrams, PlanError, Q
 pub use seal::{SealError, Sealer};
 #[cfg(any(test, feature = "test-sealer"))]
 pub use seal::TestSealer;
-pub use format::{Row, RowOp, MAX_PATH};
+pub use format::{doc_key_hash, Row, RowOp, MAX_PATH};
 pub use manifest::{append_segment, commit, read_manifest, CommitError, Manifest, SegmentEntry, MANIFEST};
 pub use resolve::{resolve_content, resolve_names, ContentPaths, FileNode, Filter, NamePaths, Snapshot};
 pub use search::{open_segment, DocInfo, Estimate, IndexError, RowInfo, SegmentReader};
 pub use merge::{merge_segments, merge_step, plan_merge, MergeCheck, MergeOutcome, MAX_LIVE};
 pub use store::{MemStore, Stats, Store, StoreError};
 pub use verify::{verify_index, Finding, SnapshotData};
-pub use volume::{open_live, search_volume, Coverage, VolumeSearch};
+pub use volume::{indexed_docs, open_live, search_volume, Coverage, VolumeSearch};

@@ -1,15 +1,16 @@
-//! Building a segment: documents in, one sealed object out.
+//! Building a segment: documents and file rows in, one sealed object out.
 
 use crate::docs::{is_binary, seam, BlobId, DocClass, DocKey, Extractor};
-use crate::format::{put_doc, put_entry, put_part, put_postings, put_varint, Entry, Footer, PartRef};
+use crate::format::{put_doc, put_entry, put_part, put_postings, put_row, put_varint, DictFooter, Entry, Footer,
+                    PartRef, Row, RowOp, MAX_PATH, ROW_BLOCK};
 use crate::plan::fold;
 use crate::seal::Sealer;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug)]
 /// Part sizes. The defaults keep every part at or under 64 KiB, so a reader can always fetch a whole part with one
-/// GET (the fallback where ranged reads aren't available): 896 doc records of at most 73 bytes, 64 KiB posting
-/// blocks, and dictionary pages of about 32 KiB of entries plus at most 512 block locations.
+/// GET (the fallback where ranged reads aren't available): 896 doc records of at most 73 bytes, row blocks of at most
+/// 60 KiB, 64 KiB posting blocks, and dictionary pages of about 32 KiB of entries plus at most 512 block locations.
 pub struct Params {
     pub docs_per_block: u32,
     /// Plaintext bytes per posting block.
@@ -33,6 +34,7 @@ pub struct Built {
     pub bytes: Vec<u8>,
     pub n_text: u32,
     pub n_docs: u32,
+    pub n_rows: u32,
 }
 
 #[derive(Default)]
@@ -41,11 +43,27 @@ pub struct SegmentBuilder {
     seen: HashSet<DocKey>,
     text: Vec<(DocKey, u64)>,
     other: Vec<(DocKey, DocClass, u64)>,
-    postings: HashMap<u32, Vec<u32>>,
+    content: HashMap<u32, Vec<u32>>,
+    rows: Vec<Row>,
+    blobs: HashMap<BlobId, Vec<u32>>,
+    names: HashMap<u32, Vec<u32>>,
 }
 
 fn pack(t: &[u8]) -> u32 {
     (t[0] as u32) << 16 | (t[1] as u32) << 8 | t[2] as u32
+}
+
+fn unpack(t: u32) -> Vec<u8> {
+    vec![(t >> 16) as u8, (t >> 8) as u8, t as u8]
+}
+
+/// The distinct folded trigrams of some bytes, packed.
+fn trigram_set(bytes: &[u8]) -> Vec<u32> {
+    let folded = fold(bytes);
+    let mut tris: Vec<u32> = folded.windows(3).map(pack).collect();
+    tris.sort_unstable();
+    tris.dedup();
+    tris
 }
 
 impl SegmentBuilder {
@@ -100,18 +118,38 @@ impl SegmentBuilder {
         }
         let doc = self.text.len() as u32;
         self.text.push((key, bytes.len() as u64));
-        let folded = fold(bytes);
-        let mut tris: Vec<u32> = folded.windows(3).map(pack).collect();
-        tris.sort_unstable();
-        tris.dedup();
-        for t in tris {
-            self.postings.entry(t).or_default().push(doc);
+        for t in trigram_set(bytes) {
+            self.content.entry(t).or_default().push(doc);
+        }
+        true
+    }
+
+    /// A file row: what this push did to `path`. For [`RowOp::Add`], `blobs` is the file's chunk list. The row makes
+    /// every one of those blobs (and the content id) lead to this path, and the path's name searchable; that holds
+    /// even when the blobs' docs are already indexed by an earlier segment (a copy, a rename). Returns false, adding
+    /// nothing, for a path longer than [`MAX_PATH`]: the caller records it as a gap.
+    pub fn add_file(&mut self, op: RowOp, path: &[u8], content_id: BlobId, blobs: &[BlobId]) -> bool {
+        if path.len() > MAX_PATH {
+            return false;
+        }
+        let r = self.rows.len() as u32;
+        self.rows.push(Row { op, path: path.to_vec(), content_id });
+        if op == RowOp::Add {
+            let mut keys: Vec<BlobId> = blobs.iter().copied().chain(std::iter::once(content_id)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for k in keys {
+                self.blobs.entry(k).or_default().push(r);
+            }
+            for t in trigram_set(path) {
+                self.names.entry(t).or_default().push(r);
+            }
         }
         true
     }
 
     pub fn is_empty(&self) -> bool {
-        self.seen.is_empty()
+        self.seen.is_empty() && self.rows.is_empty()
     }
 
     /// Seals the segment. `random_id` makes the object's name; the caller draws it from a CSPRNG.
@@ -138,64 +176,29 @@ impl SegmentBuilder {
             doc_blocks.push(part(&mut obj, &plain));
         }
 
-        let mut tris: Vec<(u32, Vec<u32>)> = self.postings.into_iter().collect();
-        tris.sort_unstable_by_key(|(t, _)| *t);
-        let mut stream = Vec::new();
-        let mut entries = Vec::with_capacity(tris.len());
-        for (t, list) in &tris {
-            let offset = stream.len() as u64;
-            put_postings(&mut stream, list);
-            entries.push(Entry {
-                tri: [(t >> 16) as u8, (t >> 8) as u8, *t as u8],
-                count: list.len() as u32,
-                offset,
-                len: stream.len() as u64 - offset,
-            });
-        }
-
-        // posting blocks first: each dictionary page records where the blocks its entries use are
-        let posting_blocks: Vec<PartRef> = stream.chunks(p.posting_block as usize).map(|b| part(&mut obj, b)).collect();
-        let pb = p.posting_block as u64;
-        let mut groups: Vec<&[Entry]> = Vec::new();
-        let (mut start, mut size) = (0usize, 0usize);
-        for (i, e) in entries.iter().enumerate() {
+        let n_rows = self.rows.len() as u32;
+        let mut row_blocks = Vec::new();
+        let (mut plain, mut first) = (Vec::new(), 0u32);
+        for (i, r) in self.rows.iter().enumerate() {
             let mut enc = Vec::new();
-            put_entry(&mut enc, e);
-            size += enc.len();
-            // a page also closes once its entries span MAX_PAGE_BLOCKS posting blocks, so its header stays small
-            let span = (e.offset + e.len - 1) / pb - entries[start].offset / pb + 1;
-            if size >= p.dict_page as usize || span >= MAX_PAGE_BLOCKS {
-                groups.push(&entries[start..=i]);
-                start = i + 1;
-                size = 0;
+            put_row(&mut enc, r);
+            if !plain.is_empty() && plain.len() + enc.len() > ROW_BLOCK {
+                row_blocks.push((first, part(&mut obj, &plain)));
+                plain.clear();
+                first = i as u32;
             }
+            plain.extend_from_slice(&enc);
         }
-        if start < entries.len() {
-            groups.push(&entries[start..]);
-        }
-        let mut dict_pages = Vec::new();
-        for g in groups {
-            let first_block = g[0].offset / pb;
-            let last_block = g.iter().map(|e| (e.offset + e.len - 1) / pb).max().unwrap();
-            let mut page = Vec::new();
-            put_varint(&mut page, first_block);
-            put_varint(&mut page, last_block - first_block + 1);
-            for k in first_block..=last_block {
-                put_part(&mut page, &posting_blocks[k as usize]);
-            }
-            g.iter().for_each(|e| put_entry(&mut page, e));
-            dict_pages.push((g[0].tri, part(&mut obj, &page)));
+        if !plain.is_empty() {
+            row_blocks.push((first, part(&mut obj, &plain)));
         }
 
-        let footer = Footer {
-            n_text,
-            n_docs,
-            docs_per_block: p.docs_per_block,
-            posting_block: p.posting_block,
-            posting_len: stream.len() as u64,
-            doc_blocks,
-            dict_pages,
-        };
+        let content = self.content.into_iter().map(|(t, l)| (unpack(t), l)).collect();
+        let blobs = self.blobs.into_iter().map(|(k, l)| (k.to_vec(), l)).collect();
+        let names = self.names.into_iter().map(|(t, l)| (unpack(t), l)).collect();
+        let dicts = [content, blobs, names].into_iter().map(|lists| write_dict(&mut obj, &part, lists, &p)).collect();
+
+        let footer = Footer { n_text, n_docs, docs_per_block: p.docs_per_block, doc_blocks, n_rows, row_blocks, dicts };
         let sealed = sealer.seal(&footer.encode());
         obj.extend_from_slice(&sealed);
         obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
@@ -205,6 +208,52 @@ impl SegmentBuilder {
         for b in mac {
             name.push_str(&format!("{b:02x}"));
         }
-        Built { name, bytes: obj, n_text, n_docs }
+        Built { name, bytes: obj, n_text, n_docs, n_rows }
     }
+}
+
+/// Writes one dictionary: its posting blocks, then its pages (each locating the blocks its entries use).
+fn write_dict(obj: &mut Vec<u8>, part: &dyn Fn(&mut Vec<u8>, &[u8]) -> PartRef, mut lists: Vec<(Vec<u8>, Vec<u32>)>,
+              p: &Params) -> DictFooter {
+    lists.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut stream = Vec::new();
+    let mut entries = Vec::with_capacity(lists.len());
+    for (key, list) in lists {
+        let offset = stream.len() as u64;
+        put_postings(&mut stream, &list);
+        entries.push(Entry { key, count: list.len() as u32, offset, len: stream.len() as u64 - offset });
+    }
+    let blocks: Vec<PartRef> = stream.chunks(p.posting_block as usize).map(|b| part(obj, b)).collect();
+    let pb = p.posting_block as u64;
+    let mut groups: Vec<&[Entry]> = Vec::new();
+    let (mut start, mut size) = (0usize, 0usize);
+    for (i, e) in entries.iter().enumerate() {
+        let mut enc = Vec::new();
+        put_entry(&mut enc, e);
+        size += enc.len();
+        // a page also closes once its entries span MAX_PAGE_BLOCKS posting blocks, so its header stays small
+        let span = (e.offset + e.len - 1) / pb - entries[start].offset / pb + 1;
+        if size >= p.dict_page as usize || span >= MAX_PAGE_BLOCKS {
+            groups.push(&entries[start..=i]);
+            start = i + 1;
+            size = 0;
+        }
+    }
+    if start < entries.len() {
+        groups.push(&entries[start..]);
+    }
+    let mut pages = Vec::new();
+    for g in groups {
+        let first_block = g[0].offset / pb;
+        let last_block = g.iter().map(|e| (e.offset + e.len - 1) / pb).max().unwrap();
+        let mut page = Vec::new();
+        put_varint(&mut page, first_block);
+        put_varint(&mut page, last_block - first_block + 1);
+        for k in first_block..=last_block {
+            put_part(&mut page, &blocks[k as usize]);
+        }
+        g.iter().for_each(|e| put_entry(&mut page, e));
+        pages.push((g[0].key.clone(), part(obj, &page)));
+    }
+    DictFooter { posting_block: p.posting_block, posting_len: stream.len() as u64, pages }
 }

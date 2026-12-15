@@ -26,5 +26,6 @@ pub use plan::{fold, parse_line_mode, plan, plan_pattern, trigrams, PlanError, Q
 pub use seal::{SealError, Sealer};
 #[cfg(any(test, feature = "test-sealer"))]
 pub use seal::TestSealer;
-pub use search::{open_segment, DocInfo, Estimate, IndexError, SegmentReader};
+pub use format::{Row, RowOp, MAX_PATH};
+pub use search::{open_segment, DocInfo, Estimate, IndexError, RowInfo, SegmentReader};
 pub use store::{MemStore, Stats, Store, StoreError};

@@ -3,26 +3,41 @@
 //! ```text
 //! [sealed part]...[sealed part][sealed footer][footer length: u32 LE]
 //! ```
-//! Parts are sealed one by one, so a part is the unit of fetch and of authentication. The footer locates every part.
+//! Parts are sealed one by one, so a part is the unit of fetch and of authentication. The footer locates every part,
+//! directly or through a dictionary page. Every part is at most 64 KiB.
 //! - **Doc blocks:** `docs_per_block` doc records each, in doc-number order. Text docs come first (0..n_text) and are
-//!   the only ones with postings; the rest are recorded for coverage.
-//! - **Dictionary pages:** a header locating the posting blocks the page's entries use, then the entries (trigram,
-//!   doc count, offset and length in the posting stream), sorted by trigram. The footer keeps each page's first
-//!   trigram. Block locations live in the pages, not the footer, so the footer grows with the dictionary's page count
-//!   only: a query on a large merged segment still reads a small footer.
-//! - **Posting blocks:** the posting stream (each trigram's doc numbers, delta+varint), cut into `posting_block`-byte
-//!   pieces.
+//!   the only ones with content postings; the rest are recorded for coverage.
+//! - **Row blocks:** file rows `(op, path, content id)`, one per file node a push added, changed or removed, packed
+//!   up to [`ROW_BLOCK`] bytes. The footer keeps each block's first row number.
+//! - **Three dictionaries**, one format, different keys:
+//!   - *content*: a folded trigram (3 bytes) -> text doc numbers;
+//!   - *blobs*: a blob id or a file content id (32 bytes) -> the row numbers of the files holding it;
+//!   - *names*: a folded trigram of a path (3 bytes) -> row numbers.
 //!
-//! Trigrams are stored raw (ASCII-folded): every part is sealed, so they're never visible to the store.
-//! Every decoder checks what it reads: anything inconsistent is [`Corrupt`], never a shorter answer.
+//!   Each has dictionary pages (a header locating the posting blocks the page's entries use, then the entries: key,
+//!   count, offset and length in that dictionary's posting stream, sorted by key) and posting blocks (the stream,
+//!   delta+varint, cut into `posting_block`-byte pieces). The footer keeps each page's first key. Block locations
+//!   live in the pages, so the footer grows only with the number of pages.
+//!
+//! Keys, paths and ids are stored raw: every part is sealed, so the store never sees them. Every decoder checks what it
+//! reads: anything inconsistent is [`Corrupt`], never a shorter answer.
 
-use crate::docs::{DocClass, DocKey, Extractor};
-use crate::plan::Trigram;
+use crate::docs::{BlobId, DocClass, DocKey, Extractor};
 
 pub(crate) const MAGIC: &[u8; 4] = b"SBXS";
 pub(crate) const FORMAT_VERSION: u8 = 1;
 /// The tail a reader fetches first: normally the whole footer.
 pub(crate) const TAIL_FETCH: u64 = 16 * 1024;
+/// A row block closes before it would pass this many plaintext bytes.
+pub(crate) const ROW_BLOCK: usize = 60 * 1024;
+/// The longest path a row holds; a longer one isn't indexed (the builder says so, and the push records a gap).
+pub const MAX_PATH: usize = 32 * 1024;
+
+/// The three dictionaries, by index, and their key widths.
+pub(crate) const DICT_CONTENT: usize = 0;
+pub(crate) const DICT_BLOBS: usize = 1;
+pub(crate) const DICT_NAMES: usize = 2;
+pub(crate) const KEY_WIDTH: [usize; 3] = [3, 32, 3];
 
 /// Something in a segment doesn't add up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,17 +108,6 @@ pub(crate) struct PartRef {
     pub len: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Footer {
-    pub n_text: u32,
-    pub n_docs: u32,
-    pub docs_per_block: u32,
-    pub posting_block: u32,
-    pub posting_len: u64,
-    pub doc_blocks: Vec<PartRef>,
-    pub dict_pages: Vec<(Trigram, PartRef)>,
-}
-
 pub(crate) fn put_part(out: &mut Vec<u8>, p: &PartRef) {
     put_varint(out, p.offset);
     put_varint(out, p.len);
@@ -117,20 +121,62 @@ pub(crate) fn get_part(c: &mut Cursor, body_len: u64) -> Result<PartRef, Corrupt
     }
 }
 
+/// One dictionary's place in the footer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DictFooter {
+    pub posting_block: u32,
+    pub posting_len: u64,
+    /// Each page's first key, and where the page is.
+    pub pages: Vec<(Vec<u8>, PartRef)>,
+}
+
+impl DictFooter {
+    pub(crate) fn n_blocks(&self) -> u64 {
+        self.posting_len.div_ceil(self.posting_block as u64)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Footer {
+    pub n_text: u32,
+    pub n_docs: u32,
+    pub docs_per_block: u32,
+    pub doc_blocks: Vec<PartRef>,
+    pub n_rows: u32,
+    /// Each row block's first row number, and where the block is.
+    pub row_blocks: Vec<(u32, PartRef)>,
+    /// Content, blobs, names (see [`DICT_CONTENT`] and the others).
+    pub dicts: Vec<DictFooter>,
+}
+
 impl Footer {
+    /// What posting lists in dictionary `d` may hold: doc numbers below n_text, or row numbers below n_rows.
+    pub(crate) fn limit(&self, d: usize) -> u32 {
+        if d == DICT_CONTENT { self.n_text } else { self.n_rows }
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
         out.push(FORMAT_VERSION);
-        for v in [self.n_text as u64, self.n_docs as u64, self.docs_per_block as u64, self.posting_block as u64,
-                  self.posting_len] {
-            put_varint(&mut out, v);
+        for v in [self.n_text, self.n_docs, self.docs_per_block] {
+            put_varint(&mut out, v as u64);
         }
         put_varint(&mut out, self.doc_blocks.len() as u64);
         self.doc_blocks.iter().for_each(|p| put_part(&mut out, p));
-        put_varint(&mut out, self.dict_pages.len() as u64);
-        for (t, p) in &self.dict_pages {
-            out.extend_from_slice(t);
+        put_varint(&mut out, self.n_rows as u64);
+        put_varint(&mut out, self.row_blocks.len() as u64);
+        for (first, p) in &self.row_blocks {
+            put_varint(&mut out, *first as u64);
             put_part(&mut out, p);
+        }
+        for d in &self.dicts {
+            put_varint(&mut out, d.posting_block as u64);
+            put_varint(&mut out, d.posting_len);
+            put_varint(&mut out, d.pages.len() as u64);
+            for (k, p) in &d.pages {
+                out.extend_from_slice(k);
+                put_part(&mut out, p);
+            }
         }
         out
     }
@@ -147,9 +193,7 @@ impl Footer {
         let n_text = c.varint_u32()?;
         let n_docs = c.varint_u32()?;
         let docs_per_block = c.varint_u32()?;
-        let posting_block = c.varint_u32()?;
-        let posting_len = c.varint()?;
-        if n_text > n_docs || docs_per_block == 0 || posting_block == 0 {
+        if n_text > n_docs || docs_per_block == 0 {
             return Err(Corrupt("bad counts"));
         }
         let n = c.varint()? as usize;
@@ -157,19 +201,49 @@ impl Footer {
             return Err(Corrupt("doc block count"));
         }
         let doc_blocks = (0..n).map(|_| get_part(&mut c, body_len)).collect::<Result<Vec<_>, _>>()?;
+        let n_rows = c.varint_u32()?;
         let n = c.varint()? as usize;
-        let mut dict_pages = Vec::with_capacity(n.min(1 << 20));
-        for _ in 0..n {
-            let t: Trigram = c.bytes(3)?.try_into().unwrap();
-            if dict_pages.last().is_some_and(|(prev, _)| *prev >= t) {
-                return Err(Corrupt("dictionary pages out of order"));
+        if (n == 0) != (n_rows == 0) || n > n_rows as usize {
+            return Err(Corrupt("row block count"));
+        }
+        let mut row_blocks: Vec<(u32, PartRef)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let first = c.varint_u32()?;
+            let ok = if i == 0 { first == 0 } else { first > row_blocks[i - 1].0 && first < n_rows };
+            if !ok {
+                return Err(Corrupt("row blocks out of order"));
             }
-            dict_pages.push((t, get_part(&mut c, body_len)?));
+            row_blocks.push((first, get_part(&mut c, body_len)?));
+        }
+        let mut dicts = Vec::with_capacity(3);
+        for width in KEY_WIDTH {
+            let posting_block = c.varint_u32()?;
+            let posting_len = c.varint()?;
+            if posting_block == 0 {
+                return Err(Corrupt("bad posting block size"));
+            }
+            let n = c.varint()? as usize;
+            // each page costs at least its key and two varints in this footer: a claimed count can't outrun the bytes
+            if n > b.len() / (width + 2) {
+                return Err(Corrupt("dictionary page count"));
+            }
+            let mut pages: Vec<(Vec<u8>, PartRef)> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let k = c.bytes(width)?.to_vec();
+                if pages.last().is_some_and(|(prev, _)| *prev >= k) {
+                    return Err(Corrupt("dictionary pages out of order"));
+                }
+                pages.push((k, get_part(&mut c, body_len)?));
+            }
+            if pages.is_empty() != (posting_len == 0) {
+                return Err(Corrupt("dictionary without postings"));
+            }
+            dicts.push(DictFooter { posting_block, posting_len, pages });
         }
         if !c.done() {
             return Err(Corrupt("trailing bytes in the footer"));
         }
-        Ok(Footer { n_text, n_docs, docs_per_block, posting_block, posting_len, doc_blocks, dict_pages })
+        Ok(Footer { n_text, n_docs, docs_per_block, doc_blocks, n_rows, row_blocks, dicts })
     }
 }
 
@@ -217,30 +291,71 @@ pub(crate) fn get_doc(c: &mut Cursor) -> Result<(DocKey, DocClass, u64), Corrupt
     Ok((key, class, len))
 }
 
-/// A dictionary entry: a trigram's posting list is `len` bytes at `offset` in the posting stream, `count` docs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a push did to a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowOp {
+    /// Added or changed: the path holds `content_id` from this push on.
+    Add,
+    /// Removed (or renamed away) in this push.
+    Del,
+}
+
+/// A file row: what a push did to one path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Row {
+    pub op: RowOp,
+    pub path: Vec<u8>,
+    pub content_id: BlobId,
+}
+
+pub(crate) fn put_row(out: &mut Vec<u8>, r: &Row) {
+    out.push(match r.op {
+        RowOp::Add => 0,
+        RowOp::Del => 1,
+    });
+    put_varint(out, r.path.len() as u64);
+    out.extend_from_slice(&r.path);
+    out.extend_from_slice(&r.content_id);
+}
+
+pub(crate) fn get_row(c: &mut Cursor) -> Result<Row, Corrupt> {
+    let op = match c.u8()? {
+        0 => RowOp::Add,
+        1 => RowOp::Del,
+        _ => return Err(Corrupt("unknown row op")),
+    };
+    let n = c.varint()? as usize;
+    if n > MAX_PATH {
+        return Err(Corrupt("path too long"));
+    }
+    let path = c.bytes(n)?.to_vec();
+    Ok(Row { op, path, content_id: c.id()? })
+}
+
+/// A dictionary entry: a key's posting list is `len` bytes at `offset` in its dictionary's stream, `count` numbers.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
-    pub tri: Trigram,
+    pub key: Vec<u8>,
     pub count: u32,
     pub offset: u64,
     pub len: u64,
 }
 
 pub(crate) fn put_entry(out: &mut Vec<u8>, e: &Entry) {
-    out.extend_from_slice(&e.tri);
+    out.extend_from_slice(&e.key);
     put_varint(out, e.count as u64);
     put_varint(out, e.offset);
     put_varint(out, e.len);
 }
 
-pub(crate) fn get_entry(c: &mut Cursor) -> Result<Entry, Corrupt> {
-    Ok(Entry { tri: c.bytes(3)?.try_into().unwrap(), count: c.varint_u32()?, offset: c.varint()?, len: c.varint()? })
+pub(crate) fn get_entry(c: &mut Cursor, width: usize) -> Result<Entry, Corrupt> {
+    Ok(Entry { key: c.bytes(width)?.to_vec(), count: c.varint_u32()?, offset: c.varint()?, len: c.varint()? })
 }
 
-/// Encodes a strictly increasing doc list: the first number, then each gap minus one.
-pub(crate) fn put_postings(out: &mut Vec<u8>, docs: &[u32]) {
+/// Encodes a strictly increasing list: the first number, then each gap minus one.
+pub(crate) fn put_postings(out: &mut Vec<u8>, nums: &[u32]) {
     let mut prev: Option<u32> = None;
-    for &d in docs {
+    for &d in nums {
         put_varint(out, match prev {
             None => d as u64,
             Some(p) => (d - p - 1) as u64,
@@ -249,15 +364,19 @@ pub(crate) fn put_postings(out: &mut Vec<u8>, docs: &[u32]) {
     }
 }
 
-/// Decodes exactly `count` doc numbers from `b` (all of it), each below `limit`.
+/// Decodes exactly `count` numbers from `b` (all of it), each below `limit`.
 pub(crate) fn get_postings(b: &[u8], count: u32, limit: u32) -> Result<Vec<u32>, Corrupt> {
+    // every number takes at least one byte: a claimed count can't outrun the bytes
+    if count as usize > b.len() {
+        return Err(Corrupt("posting count"));
+    }
     let mut c = Cursor::new(b);
-    let mut out = Vec::with_capacity(count.min(1 << 20) as usize);
+    let mut out = Vec::with_capacity(count as usize);
     let mut next: u64 = 0;
     for _ in 0..count {
         let d = next.checked_add(c.varint()?).ok_or(Corrupt("posting overflow"))?;
         if d >= limit as u64 {
-            return Err(Corrupt("posting past the last text doc"));
+            return Err(Corrupt("posting past the end"));
         }
         out.push(d as u32);
         next = d + 1;
@@ -294,5 +413,19 @@ mod tests {
         assert!(get_postings(&b, 5, 70_000).is_err(), "a doc past the limit");
         assert!(get_postings(&b, 4, 70_001).is_err(), "bytes left over");
         assert!(get_postings(&b, 6, 70_001).is_err(), "too few bytes");
+        assert!(get_postings(&b, u32::MAX, u32::MAX).is_err(), "a huge claimed count is refused before allocating");
+    }
+
+    #[test]
+    fn rows_round_trip_and_checks() {
+        let r = Row { op: RowOp::Del, path: b"a/b\xffc".to_vec(), content_id: [7; 32] };
+        let mut b = Vec::new();
+        put_row(&mut b, &r);
+        let mut c = Cursor::new(&b);
+        assert_eq!(get_row(&mut c).unwrap(), r);
+        assert!(c.done());
+        let mut long = vec![0u8];
+        put_varint(&mut long, (MAX_PATH + 1) as u64);
+        assert_eq!(get_row(&mut Cursor::new(&long)), Err(Corrupt("path too long")));
     }
 }

@@ -539,6 +539,12 @@ mod tests {
     }
 
     #[test]
+    fn concat_keeps_an_inner_groups_match() {
+        // The group's own trigrams sit in its `m` (not its prefix or suffix): the concatenation must keep them.
+        assert_eq!(q(r"a(\d+bcde\d+)"), r#"("bcd" AND "cde")"#);
+    }
+
+    #[test]
     fn no_trigrams_is_all() {
         assert_eq!(q(r"\d+"), "ALL");
         assert_eq!(q(r"\w+@\w+"), "ALL");

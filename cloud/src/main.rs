@@ -44,10 +44,18 @@ struct Cli {
     /// Machine-readable output (one JSON object per command)
     #[arg(long, global = true)]
     json: bool,
-    /// (Experimental, off by default) A pull into a synced folder trusts files that can't have changed since its
-    /// base, instead of reading every existing file. Not yet safe against every local change (see the README)
+    /// A pull into a synced folder trusts the files its local index vouches for and HEAD didn't change, instead of
+    /// reading every existing file. On by default on unix; this flag is kept for scripts that pass it
     #[arg(long, global = true)]
     fast_pull: bool,
+    /// Every pull reads every existing file (the default before fast pulls were on). SBCLOUD_FAST_PULL=0 does the
+    /// same for every command
+    #[arg(long, global = true)]
+    no_fast_pull: bool,
+    /// (Opt-in) A sync of a folder its stat walk proves unchanged skips the backup. Not on by default until it checks
+    /// device boundaries and the index's contents (#736)
+    #[arg(long, global = true)]
+    fast_sync: bool,
     /// Don't refuse a pull that looks too big for the destination's free space (estimates can be off: compression,
     /// sparse files, quotas)
     #[arg(long, global = true)]
@@ -2027,9 +2035,9 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(_s: &Session, _repo: &Repositor
 /// Whether folder `dir` has no local changes since `base`: proven by the stat walk when it can be, else by a
 /// dry-run backup (new or changed files), the deletion check and the permission check.
 fn unchanged_since(s: &Session, dir: &Path, base: &str, hash: bool, out: &mut Out) -> Result<bool> {
-    // (the shortcut is opt-in with --fast-pull, like the fast pull itself, until it checks devices and the index's
-    //  blobs (#736); by default every sync runs the backup)
-    let fast = FAST_PULL.load(std::sync::atomic::Ordering::Relaxed);
+    // (the shortcut is opt-in with --fast-sync until it checks devices and the index's blobs (#736); by default every
+    //  sync runs the backup. Fast pulls, on by default, don't turn it on)
+    let fast = FAST_SYNC.load(std::sync::atomic::Ordering::Relaxed);
     if fast && !hash && with_trees!(s, r => proven_unchanged(s, r, dir, base))? {
         trace("sync: proven unchanged by the stat walk (no backup)");
         out.put("proven_unchanged", true);
@@ -2672,8 +2680,31 @@ fn check_case_collisions(repo: &Repo, node: &rustic_core::repofile::Node, dir: &
     Ok(())
 }
 
-/// --fast-pull, set once from the command line.
+/// Whether pulls are fast (see `fast_pull_on`), set once from the command line and the environment.
 static FAST_PULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// --fast-sync: the no-op sync shortcut, opt-in (#736).
+static FAST_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether pulls trust what the local index vouches for: on by default on unix (the only systems with the local
+/// index); off with --no-fast-pull, or with SBCLOUD_FAST_PULL=0 (a flag wins over the environment). Err: a request
+/// that can't be met (both flags, or --fast-pull where there is no local index).
+fn fast_pull_on(fast: bool, no_fast: bool, env: Option<&str>) -> std::result::Result<bool, String> {
+    if fast && no_fast {
+        return Err("--fast-pull and --no-fast-pull contradict each other".into());
+    }
+    if fast && !cfg!(unix) {
+        return Err("--fast-pull needs unix (its local index); this build isn't supported here: every pull reads every \
+                    file, and an edit made during a pull that keeps size and mtime can be taken for the pull's write (#783)".into());
+    }
+    if fast {
+        return Ok(true);
+    }
+    if no_fast || !cfg!(unix) {
+        return Ok(false);
+    }
+    Ok(!matches!(env.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no" | "off")))
+}
+
 /// `--no-space-check`: pulls skip `fits`.
 static NO_SPACE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -3635,12 +3666,19 @@ fn main() {
     let cli = Cli::parse();
     // (sb cloud ships for unix only: the local index that per-file trust needs is unix-only. Elsewhere every pull reads
     //  every file, and an edit made during a pull that keeps size and mtime can still be taken for the pull's write)
-    if cli.fast_pull && !cfg!(unix) {
-        eprintln!("sb-cloud: --fast-pull needs unix (its local index); this build isn't supported here: every pull reads every \
-                   file, and an edit made during a pull that keeps size and mtime can be taken for the pull's write (#783)");
+    let fast = match fast_pull_on(cli.fast_pull, cli.no_fast_pull, std::env::var("SBCLOUD_FAST_PULL").ok().as_deref()) {
+        Ok(f) => f,
+        Err(why) => {
+            eprintln!("sb-cloud: {why}");
+            std::process::exit(2);
+        }
+    };
+    if cli.fast_sync && !cfg!(unix) {
+        eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
         std::process::exit(2);
     }
-    FAST_PULL.store(cli.fast_pull, std::sync::atomic::Ordering::Relaxed);
+    FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
+    FAST_SYNC.store(cli.fast_sync, std::sync::atomic::Ordering::Relaxed);
     NO_SPACE_CHECK.store(cli.no_space_check, std::sync::atomic::Ordering::Relaxed);
     let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
@@ -3706,6 +3744,20 @@ fn main() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn fast_pull_is_on_by_default_and_flags_win_over_the_environment() {
+        assert_eq!(fast_pull_on(false, false, None), Ok(true));
+        assert_eq!(fast_pull_on(false, false, Some("1")), Ok(true));
+        for off in ["0", "false", "no", "off", " 0 ", "FALSE", "Off", "NO"] {
+            assert_eq!(fast_pull_on(false, false, Some(off)), Ok(false), "{off:?}");
+        }
+        assert_eq!(fast_pull_on(false, true, None), Ok(false));
+        assert_eq!(fast_pull_on(true, false, Some("0")), Ok(true));
+        assert_eq!(fast_pull_on(false, true, Some("1")), Ok(false));
+        assert!(fast_pull_on(true, true, None).is_err());
+    }
 
     #[test]
     fn base64_is_standard_and_padded() {

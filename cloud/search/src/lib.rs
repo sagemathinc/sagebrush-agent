@@ -1,10 +1,28 @@
 //! sb cloud's client-side search index.
 //!
 //! Volumes are end-to-end encrypted, so the index is built and queried only on clients. It narrows a regex search to
-//! the data chunks that may match; every match is then verified on the real bytes, so the index never decides a
-//! result on its own. Phase 1 starts with the query planner ([`plan`]): a regex becomes a boolean query over byte
-//! trigrams, following Russ Cox, "Regular Expression Matching with a Trigram Index" (2012), written from the paper.
+//! the documents that may match: data chunks, the seams between adjacent chunks, and notebooks' decoded cells. Every
+//! match is then verified on the real bytes, so the index never decides a result on its own, and anything it didn't
+//! index is reported, never silently skipped.
+//!
+//! - [`plan`]: a regex becomes a boolean trigram query (Russ Cox, "Regular Expression Matching with a Trigram
+//!   Index", 2012, written from the paper).
+//! - [`docs`]: what is indexed, and the seam rule.
+//! - [`build`]: documents in, one sealed segment object out.
+//! - [`search`]: a query against a segment, fetching only the parts it needs.
+//! - [`seal`], [`store`]: the sealing and storage interfaces, with test implementations.
 
+pub mod build;
+pub mod docs;
+mod format;
 pub mod plan;
+pub mod seal;
+pub mod search;
+pub mod store;
 
+pub use build::{Built, Params, SegmentBuilder};
+pub use docs::{seam, BlobId, DocClass, DocKey, SEAM_CAP};
 pub use plan::{fold, parse_line_mode, plan, plan_pattern, trigrams, PlanError, Query, Trigram};
+pub use seal::{SealError, Sealer, TestSealer};
+pub use search::{open_segment, DocInfo, IndexError, SegmentReader};
+pub use store::{MemStore, Stats, Store, StoreError};

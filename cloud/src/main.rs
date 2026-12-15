@@ -1328,15 +1328,48 @@ fn node_xattrs(n: &rustic_core::repofile::Node) -> Vec<(String, Vec<u8>)> {
     x
 }
 
-/// The attributes a push records for the folder itself: HEAD's, if any, outside the user namespace (left as they
-/// are), and the folder's own user attributes (`local`), sorted. When the folder's mode differs from HEAD's
-/// (`mode_changed`), HEAD's access ACL is left out: it carries the old mode's bits (a restore applies it after the mode,
-/// and would give back access a chmod took away), so the new mode alone governs (#986 Codex).
-fn merged_folder_xattrs(head: Vec<(String, Vec<u8>)>, local: Vec<(String, Vec<u8>)>, mode_changed: bool) -> Vec<(String, Vec<u8>)> {
-    let keep = |n: &str| !is_user_xattr(n) && !(mode_changed && n == "system.posix_acl_access");
-    let mut x: Vec<(String, Vec<u8>)> = head.into_iter().filter(|(n, _)| keep(n)).chain(local.into_iter().filter(|(n, _)| is_user_xattr(n))).collect();
+/// The attributes a push records for the folder itself: HEAD's, if any, outside the user namespace, and the folder's
+/// own user attributes (`local`), sorted. HEAD's access ACL is kept with its mode-dependent entries taken from the
+/// folder's mode (`mode`), as chmod does to an ACL: a restore applies the ACL after the mode, so an ACL carrying the
+/// old mode's bits would undo a chmod (#986 Codex). An access ACL that can't be read is left out (the mode alone then
+/// governs: never more access than the mode gives).
+fn merged_folder_xattrs(head: Vec<(String, Vec<u8>)>, local: Vec<(String, Vec<u8>)>, mode: Option<u32>) -> Vec<(String, Vec<u8>)> {
+    let head = head.into_iter().filter(|(n, _)| !is_user_xattr(n)).filter_map(|(n, v)| match (n.as_str(), mode) {
+        ("system.posix_acl_access", Some(m)) => acl_with_mode(&v, m).map(|v| (n, v)),
+        _ => Some((n, v)),
+    });
+    let mut x: Vec<(String, Vec<u8>)> = head.chain(local.into_iter().filter(|(n, _)| is_user_xattr(n))).collect();
     x.sort();
     x
+}
+
+/// A POSIX access ACL (the `system.posix_acl_access` value: version 2, then entries of tag, permissions and id) with
+/// its mode-dependent entries set from `mode`, as chmod sets them: the owner's from the owner bits, the mask's (or,
+/// without a mask, the owning group's) from the group bits, and the others' from the other bits. Named users and groups
+/// are kept. None if it can't be read.
+fn acl_with_mode(acl: &[u8], mode: u32) -> Option<Vec<u8>> {
+    const USER_OBJ: u16 = 0x01;
+    const GROUP_OBJ: u16 = 0x04;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    if acl.len() < 4 || (acl.len() - 4) % 8 != 0 || u32::from_le_bytes(acl[..4].try_into().ok()?) != 2 {
+        return None;
+    }
+    let tags: Vec<u16> = acl[4..].chunks(8).map(|e| u16::from_le_bytes([e[0], e[1]])).collect();
+    let has_mask = tags.contains(&MASK);
+    let mut out = acl.to_vec();
+    for (i, tag) in tags.iter().enumerate() {
+        let perm = match *tag {
+            USER_OBJ => (mode >> 6) & 7,
+            MASK => (mode >> 3) & 7,
+            GROUP_OBJ if !has_mask => (mode >> 3) & 7,
+            OTHER => mode & 7,
+            _ => continue,
+        } as u16;
+        let at = 4 + i * 8 + 2;
+        out[at..at + 2].copy_from_slice(&perm.to_le_bytes());
+    }
+    Some(out)
 }
 
 fn set_prefix_base(c: &Conf, dir: &Path, prefix: &str, snap: &str) -> Result<()> {
@@ -1400,7 +1433,6 @@ fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &Snapsh
     if let Some(h) = repo.node_from_snapshot_and_path(hsnap, &root).ok().filter(|h| h.is_dir()) {
         node.meta = h.meta;
     }
-    let head_mode = node.meta.mode;
     let md = std::fs::metadata(dir)?;
     #[cfg(unix)]
     {
@@ -1409,8 +1441,7 @@ fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &Snapsh
     }
     node.meta.mtime = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
     // (the fork doesn't export the attribute type: built through its serde form, values in standard base64)
-    let mode_changed = head_mode.map(|m| m & 0o7777) != node.meta.mode.map(|m| m & 0o7777);
-    let x: Vec<serde_json::Value> = merged_folder_xattrs(node_xattrs(&node), local_xattrs(dir), mode_changed).into_iter()
+    let x: Vec<serde_json::Value> = merged_folder_xattrs(node_xattrs(&node), local_xattrs(dir), node.meta.mode).into_iter()
         .map(|(n, v)| serde_json::json!({"name": n, "value": base64(&v)})).collect();
     node.meta.extended_attributes = serde_json::from_value(serde_json::Value::Array(x))?;
     node.subtree = Some(subtree);
@@ -3846,16 +3877,42 @@ mod path_tests {
         let a = |n: &str, v: &str| (n.to_string(), v.as_bytes().to_vec());
         let head = vec![a("security.selinux", "label"), a("system.posix_acl_access", "acl"), a("user.xdg.tags", "old")];
         let local = vec![a("user.xdg.tags", "new"), a("user.other", "x")];
+        // (an access ACL that can't be read is left out; the other namespaces are kept as they are)
         assert_eq!(
-            merged_folder_xattrs(head.clone(), local.clone(), false),
-            vec![a("security.selinux", "label"), a("system.posix_acl_access", "acl"), a("user.other", "x"), a("user.xdg.tags", "new")]
-        );
-        // (a changed mode: HEAD's access ACL, which carries the old mode's bits, is left out)
-        assert_eq!(
-            merged_folder_xattrs(head, local, true),
+            merged_folder_xattrs(head, local, Some(0o700)),
             vec![a("security.selinux", "label"), a("user.other", "x"), a("user.xdg.tags", "new")]
         );
         assert!(is_user_xattr("user.a") && !is_user_xattr("system.posix_acl_access") && !is_user_xattr("security.selinux"));
+    }
+
+    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut b = 2u32.to_le_bytes().to_vec();
+        for (t, p, i) in entries {
+            b.extend_from_slice(&t.to_le_bytes());
+            b.extend_from_slice(&p.to_le_bytes());
+            b.extend_from_slice(&i.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn an_access_acl_takes_the_mode_as_chmod_sets_it() {
+        const U: u32 = u32::MAX;
+        // (u:1234:r-x with a mask, at 0750; chmod u-w gives 0550: owner r-x, mask r-x, others ---, the named user and
+        //  the owning group kept as they were)
+        let before = acl(&[(1, 7, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]);
+        assert_eq!(acl_with_mode(&before, 0o550).unwrap(), acl(&[(1, 5, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]));
+        // (chmod 700: the mask closes, the named user's entry stays as written)
+        assert_eq!(acl_with_mode(&before, 0o700).unwrap(), acl(&[(1, 7, U), (2, 5, 1234), (4, 5, U), (0x10, 0, U), (0x20, 0, U)]));
+        // (without a mask, the owning group's entry takes the group bits)
+        let plain = acl(&[(1, 7, U), (4, 5, U), (0x20, 5, U)]);
+        assert_eq!(acl_with_mode(&plain, 0o710).unwrap(), acl(&[(1, 7, U), (4, 1, U), (0x20, 0, U)]));
+        // (unreadable: none)
+        assert!(acl_with_mode(b"acl", 0o700).is_none());
+        assert!(acl_with_mode(&acl(&[(1, 7, U)])[..7], 0o700).is_none());
+        // (merged: HEAD's ACL rewritten for the folder's mode)
+        let m = merged_folder_xattrs(vec![("system.posix_acl_access".into(), before)], vec![], Some(0o550));
+        assert_eq!(m, vec![("system.posix_acl_access".to_string(), acl(&[(1, 5, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]))]);
     }
 
     #[test]

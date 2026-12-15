@@ -1457,19 +1457,31 @@ itemspf1() { # (fast pulls, sub-path folders) with fast pulls at the default, a 
   [ "$(spcounts p2.json)" = "0 1 2 0" ] || { fail "after an edit of d/a, the pull's counts are $(spcounts p2.json), not 0 1 2 0"; return 1; }
   [ "$(cat S/a)" = edited ] && [ "$(cat S/b)" = b ] && [ "$(cat S/k)" = keep ] || fail "S doesn't match HEAD's /d"
 }
-itemfm4() { # (#986 Codex 1) /d with a POSIX access ACL (u:1234:r-x): a sub-path folder chmod'ed to 700 and pushed gives a
-  # whole-volume pull /d at 700, not the old ACL's 755 (HEAD's access ACL isn't kept once the mode changed)
-  python3 - <<'PY11' 2>/dev/null || { echo "(fm4) skipped: no POSIX ACLs here"; return 0; }
-import os, struct
+itemfm4() { # (#986 Codex 1-2) /d with a POSIX access ACL (u:1234:r-x, mask r-x): a sub-path folder chmod'ed and pushed
+  # keeps the ACL, its owner, mask and other entries set from the new mode as chmod sets them, the named user's entry
+  # and the owning group's kept: chmod u-w at 0750 gives 0550 with mask r-x; chmod 700 gives 0700 with mask ---
+  acl() { python3 - "$@" <<'PY11'
+import os, struct, sys
 U = 0xFFFFFFFF
-e = [(1, 7, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 5, U)]
-os.setxattr("A/d", "system.posix_acl_access", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *x) for x in e))
+if sys.argv[1] == "set":
+    e = [(1, 7, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]
+    os.setxattr(sys.argv[2], "system.posix_acl_access", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *x) for x in e))
+else:
+    b = os.getxattr(sys.argv[2], "system.posix_acl_access")
+    print(" ".join("%x:%o:%s" % (t, p, "-" if i == U else i) for t, p, i in struct.iter_unpack("<HHI", b[4:])))
 PY11
-  chmod 755 A/d && expect 0 $B push A || return 1
+  }
+  chmod 750 A/d && acl set A/d 2>/dev/null || { echo "(fm4) skipped: no POSIX ACLs here"; return 0; }
+  expect 0 $B push A || return 1
   expect 0 $B pull d --to S || return 1
-  chmod 700 S && expect 0 $B push S || return 1
+  chmod u-w S && expect 0 $B push S || return 1
   rm -rf V && expect 0 $B pull --to V || return 1
-  [ "$(stat -c %a V/d)" = 700 ] || fail "a whole-volume pull gives /d mode $(stat -c %a V/d), not 700"
+  [ "$(stat -c %a V/d)" = 550 ] || { fail "chmod u-w: a whole-volume pull gives /d mode $(stat -c %a V/d), not 550"; return 1; }
+  [ "$(acl get V/d)" = "1:5:- 2:5:1234 4:5:- 10:5:- 20:0:-" ] || { fail "chmod u-w: /d's ACL is $(acl get V/d)"; return 1; }
+  chmod 700 S && expect 0 $B push S || return 1
+  chmod -R u+w V; rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 700 ] || { fail "chmod 700: a whole-volume pull gives /d mode $(stat -c %a V/d), not 700"; return 1; }
+  [ "$(acl get V/d)" = "1:7:- 2:5:1234 4:5:- 10:0:- 20:0:-" ] || fail "chmod 700: /d's ACL is $(acl get V/d)"
 }
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)

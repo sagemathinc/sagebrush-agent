@@ -45,9 +45,12 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `diff [FROM] [TO]` | files changed between two versions (`HEAD`, `HEAD~N`, `base:DIR`, a snapshot id); default `base:.` to `HEAD`, i.e. what the others changed since this folder last synced; renames shown as `R from -> to` |
 | `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
+| `repair-head [--apply] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply`, move HEAD to it by CAS (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 
-Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
+Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed, 5 a HEAD problem (HEAD
+missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have;
+`--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
 
 Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the
 pull finished.
@@ -162,6 +165,46 @@ A three-way merge needs the folder's base snapshot. Each folder therefore regist
 `sb-cloud bases` lists the registry. Retention (slice 3) must keep every base registered by a folder seen within its
 window. A folder whose base was dropped anyway falls back to a two-way merge, where every difference is a conflict
 and both versions are kept, so nothing is lost silently.
+
+## Repairing HEAD
+
+`repair-head` is for a HEAD that is broken (exit 5) or names a snapshot that no longer verifies. It never deletes or
+rewrites anything. Without `--apply` it is a dry run: it says what it found and what `--apply` would do.
+
+- **What it reads:** HEAD as raw bytes, so a broken one is reported rather than an error. The repository is read from
+  the volume alone, with no local cache, and every index file is listed rather than taken from HEAD.
+- **If HEAD names a snapshot that verifies,** there is nothing to repair, and nothing is written.
+- **Otherwise it tries each snapshot, newest first,** and takes the first that verifies:
+  - `--verify=full` (the default) reads every object the snapshot uses, decrypts it and checks it against its id;
+  - `--verify=index` (fast triage) reads and checks its trees, and checks that its blobs are in the index and its packs
+    are present at the index's size.
+  A snapshot that fails is skipped for the next one, and the output says why each was rejected. Problems in other
+  snapshots' packs don't count against it.
+- **Newest means latest in history, not by clock.** Each HEAD move makes a child of the previous HEAD, so a
+  snapshot's depth along its parents is the generation it was committed at. Among snapshots of the same depth, it
+  prefers, in order:
+  1. one with children (it was HEAD);
+  2. one a folder registered as its base (it was HEAD);
+  3. the later time.
+
+  A push that lost the race for HEAD leaves a snapshot that never was HEAD: one with no children that no folder
+  registered. If the chosen snapshot looks like that, and another such snapshot of the same depth also verifies,
+  the choice would be a guess. `--apply` then refuses (exit 1) until `--snapshot` names one.
+- **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
+  generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
+  lists every index file.
+- **`--json`:**
+  - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot` or `fails-verification`);
+  - `verify`;
+  - `rejected` (each with its `problems`);
+  - `chosen`;
+  - `ambiguous`;
+  - `would_set` (a dry run) or `head` (applied);
+  - `applied`.
+- **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
+  base in `bases/`.
+
+The hub's flow on exit 5 is `repair-head` (logged), then `repair-head --apply`.
 
 ## Interrupted pushes resume
 

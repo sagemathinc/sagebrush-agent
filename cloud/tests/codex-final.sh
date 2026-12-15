@@ -2317,6 +2317,201 @@ itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
   [ -z "$bad" ] || fail "levels:$bad"
 }
 
+# ---------- repair-head and exit 5 (#1011) ----------
+# (a minimal S3 client for the volume's own objects: get, put, delete and list one key or prefix under the volume,
+#  credentials read from the file, never printed; plain HTTP only for a loopback endpoint)
+cat > "$ROOT/s3.py" <<'PY'
+import datetime, hashlib, hmac, http.client, os, re, sys, urllib.parse
+creds = {}
+for line in open(os.environ["SBCLOUD_CREDS"]):
+    m = re.match(r"\s*([A-Za-z0-9_]+)\s*[:=]\s*(.*?)\s*$", line)
+    if m: creds[m.group(1)] = m.group(2).strip("\"'")
+ep = creds["s3_endpoint"]; ep = ep if "://" in ep else "https://" + ep
+u = urllib.parse.urlparse(ep); host, bucket = u.netloc, os.environ["SBCLOUD_BUCKET"]
+plain = u.scheme == "http" and u.hostname == "127.0.0.1"
+vol = "vols/%s/" % os.environ["SBCLOUD_NAME"]
+def q(s): return urllib.parse.quote(s, safe="-_.~")
+def req(method, key, query=None, body=b"", ok404=False):
+    path = "/%s/%s" % (bucket, urllib.parse.quote(key, safe="/-_.~")) if key else "/%s" % bucket
+    cq = "&".join("%s=%s" % (q(k), q(v)) for k, v in sorted((query or {}).items()))
+    now = datetime.datetime.now(datetime.timezone.utc); amz, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    ph = hashlib.sha256(body).hexdigest()
+    h = {"host": host, "x-amz-date": amz, "x-amz-content-sha256": ph}
+    if "session_token" in creds and creds["session_token"]: h["x-amz-security-token"] = creds["session_token"]
+    names = sorted(h)
+    canon = "\n".join([method, path, cq, "".join("%s:%s\n" % (n, h[n]) for n in names), ";".join(names), ph])
+    scope = "%s/auto/s3/aws4_request" % day
+    sts = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    k = ("AWS4" + creds["secret_access_key"]).encode()
+    for part in (day, "auto", "s3", "aws4_request"): k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    h["Authorization"] = "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (creds["access_key_id"], scope, ";".join(names), sig)
+    c = (http.client.HTTPConnection if plain else http.client.HTTPSConnection)(host, timeout=60)
+    c.request(method, path + ("?" + cq if cq else ""), body=body, headers=h)
+    r = c.getresponse(); data = r.read()
+    if r.status == 404 and ok404: return None
+    if r.status >= 300: sys.exit("%s %s: HTTP %d" % (method, key[len(vol):], r.status))
+    return data
+def listing(prefix):
+    out, tok = [], None
+    while True:
+        qs = {"list-type": "2", "prefix": prefix}
+        if tok: qs["continuation-token"] = tok
+        x = req("GET", "", qs).decode()
+        out += re.findall(r"<Key>(.*?)</Key>.*?<Size>(\d+)</Size>", x, re.S)
+        m = re.search(r"<NextContinuationToken>(.*?)</NextContinuationToken>", x)
+        if not m: return sorted(out)
+        tok = m.group(1)
+cmd, key = sys.argv[1], vol + sys.argv[2]
+if cmd == "get":
+    d = req("GET", key, ok404=True)
+    if d is None: sys.exit(3)
+    sys.stdout.buffer.write(d)
+elif cmd == "put": req("PUT", key, body=open(sys.argv[3], "rb").read())
+elif cmd == "delete": req("DELETE", key)
+elif cmd == "list":
+    for k, n in listing(key): print(k[len(vol):], n)
+PY
+s3() { python3 -I "$ROOT/s3.py" "$@"; }
+headsnap() { $B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])'; }
+jget() { python3 -c 'import json,sys
+v=json.load(open(sys.argv[1]))
+for k in sys.argv[2].split("."): v=v.get(k) if isinstance(v,dict) else None
+print("" if v is None else v)' "$@"; }
+sethead() { printf '%s' "$1" > head.new && s3 put HEAD head.new; }
+# (HEAD's bytes are what they were: a dry run, a refusal or an exit 5 wrote nothing)
+same_head() { s3 get HEAD > head.now 2>/dev/null; cmp -s head.now "$1"; }
+# (the commands that read HEAD all stop with exit 5, writing nothing)
+all_exit5() {
+  local c
+  for c in "ls" "status" "status A" "log" "push A" "sync A" "pull --to P5"; do
+    $B $c >out.txt 2>err.txt; local rc=$?
+    [ $rc = 5 ] || { tail -n 3 err.txt; fail "$c exited $rc on $1, wanted 5"; return 1; }
+    grep -q "repair-head" err.txt || { fail "$c on $1 doesn't say what to run"; return 1; }
+  done
+  $B --json ls > ls5.json 2>/dev/null
+  [ "$(jget ls5.json error)" = head ] || { fail "--json ls on $1 lacks error: head"; return 1; }
+}
+
+itemrh1() { # a HEAD of garbage: every command exits 5; repair-head is a dry run; --apply moves HEAD to the newest
+  echo two > A/two && expect 0 $B push A || return 1
+  local s2 g2; s2=$(headsnap) && g2=$(gen) || { fail "status failed"; return 1; }
+  sethead 'not json at all' && cp head.new head.bad || { fail "writing HEAD failed"; return 1; }
+  all_exit5 "a HEAD of garbage" || return 1
+  same_head head.bad || { fail "a command wrote HEAD while it was broken"; return 1; }
+  $B --json repair-head > rh.json 2>rh.err || { tail -n 3 rh.err; fail "the dry run failed"; return 1; }
+  [ "$(jget rh.json chosen.snapshot)" = "$s2" ] || { fail "the dry run chose $(jget rh.json chosen.snapshot), not $s2"; return 1; }
+  [ "$(jget rh.json verify)" = full ] && [ "$(jget rh.json head_found.state)" = unreadable ] && [ "$(jget rh.json applied)" = False ] \
+    || { fail "the dry run's JSON: $(head -c 300 rh.json)"; return 1; }
+  same_head head.bad || { fail "the dry run wrote HEAD"; return 1; }
+  expect 0 $B repair-head --apply || return 1
+  [ "$(headsnap)" = "$s2" ] || { fail "HEAD isn't $s2 after the repair"; return 1; }
+  [ "$(gen)" -gt "$g2" ] || { fail "the repaired HEAD's generation $(gen) isn't above $g2"; return 1; }
+  expect 0 $B sync A || return 1; grep -q "up to date" out.txt || { fail "the folder isn't up to date after the repair: $(cat out.txt)"; return 1; }
+  # (HEAD now verifies: nothing to repair, nothing written)
+  s3 get HEAD > head.ok || { fail "reading HEAD failed"; return 1; }
+  expect 0 $B repair-head --apply || return 1
+  grep -q "nothing to repair" out.txt && same_head head.ok || fail "a repair of a good HEAD wrote it"
+}
+
+itemrh2() { # HEAD naming a snapshot the volume doesn't have: exit 5; the repair's generation is above the broken one's
+  echo two > A/two && expect 0 $B push A || return 1
+  local s2; s2=$(headsnap) || { fail "status failed"; return 1; }
+  sethead "{\"snapshot\":\"$(printf 'f%.0s' $(seq 64))\",\"generation\":7,\"host\":\"x\",\"time\":1}" || { fail "writing HEAD failed"; return 1; }
+  all_exit5 "a HEAD naming an absent snapshot" || return 1
+  expect 0 $B --json repair-head || return 1
+  [ "$(jget out.txt head_found.state)" = absent-snapshot ] || { fail "the dry run says HEAD is $(jget out.txt head_found.state)"; return 1; }
+  expect 0 $B repair-head --apply || return 1
+  [ "$(headsnap)" = "$s2" ] && [ "$(gen)" = 8 ] || fail "after the repair HEAD is $(headsnap) generation $(gen), wanted $s2 generation 8"
+}
+
+itemrh3() { # HEAD deleted while the volume has snapshots: a push exits 5 instead of starting a new history
+  echo two > A/two && expect 0 $B push A || return 1
+  local s2; s2=$(headsnap) || { fail "status failed"; return 1; }
+  s3 delete HEAD || { fail "deleting HEAD failed"; return 1; }
+  echo three > A/three
+  expect 5 $B push A || return 1
+  s3 get HEAD > /dev/null 2>&1; [ $? = 3 ] || { fail "the refused push wrote a HEAD"; return 1; }
+  expect 0 $B repair-head --apply || return 1
+  [ "$(headsnap)" = "$s2" ] && [ "$(gen)" = 3 ] || { fail "after the repair HEAD is $(headsnap) generation $(gen), wanted $s2 generation 3"; return 1; }
+  expect 0 $B push A || return 1
+  expect 0 $B cat three && [ "$(cat out.txt)" = three ] || fail "the push after the repair didn't reach HEAD"
+}
+
+# (the packs a push adds: data/ before and after)
+packs() { s3 list repo/data/ | sort; }
+itemrh4() { # the newest snapshot's packs gone: it is rejected (both verify levels), and HEAD goes to the one before
+  local s1; s1=$(headsnap) || { fail "status failed"; return 1; }
+  packs > p0.txt || { fail "listing packs failed"; return 1; }
+  head -c 300000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  local s2; s2=$(headsnap)
+  packs > p1.txt; comm -13 p0.txt p1.txt | cut -d' ' -f1 > new.txt
+  [ -s new.txt ] || { fail "the push added no pack"; return 1; }
+  while read -r k; do s3 delete "$k" || { fail "deleting a pack failed"; return 1; }; done < new.txt
+  sethead 'garbage' || return 1
+  local v
+  for v in full index; do
+    $B --json repair-head --verify=$v > rh.json 2>rh.err || { tail -n 3 rh.err; fail "the $v dry run failed"; return 1; }
+    [ "$(jget rh.json chosen.snapshot)" = "$s1" ] || { fail "the $v dry run chose $(jget rh.json chosen.snapshot), not $s1"; return 1; }
+    python3 -c 'import json,sys
+r=json.load(open(sys.argv[1]))["rejected"]
+sys.exit(0 if any(c["snapshot"]==sys.argv[2] and any("missing" in p for p in c["problems"]) for c in r) else 1)' rh.json "$s2" \
+      || { fail "the $v dry run doesn't reject $s2 for its missing packs"; return 1; }
+  done
+  expect 0 $B repair-head --apply || return 1
+  grep -q "rejected ${s2:0:8}" out.txt || { fail "the text output doesn't name the rejected snapshot"; return 1; }
+  [ "$(headsnap)" = "$s1" ] || { fail "HEAD isn't $s1 after the repair"; return 1; }
+  expect 0 $B pull --to P || return 1
+  [ ! -e P/big ] && cmp -s P/x A/x || fail "the repaired HEAD doesn't pull as the earlier snapshot"
+}
+
+itemrh5() { # a byte flipped in the newest snapshot's data pack (same size): the full verify rejects it, the index one doesn't
+  local s1; s1=$(headsnap) || { fail "status failed"; return 1; }
+  packs > p0.txt || { fail "listing packs failed"; return 1; }
+  head -c 300000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  local s2; s2=$(headsnap)
+  packs > p1.txt
+  # (the largest new pack holds big's data)
+  local k; k=$(comm -13 p0.txt p1.txt | sort -k2 -n | tail -n 1 | cut -d' ' -f1)
+  [ -n "$k" ] || { fail "the push added no pack"; return 1; }
+  s3 get "$k" > pack.bin && python3 -c 'import sys
+b=bytearray(open(sys.argv[1],"rb").read()); b[len(b)//3]^=1; open(sys.argv[1],"wb").write(b)' pack.bin && s3 put "$k" pack.bin \
+    || { fail "flipping a byte of the pack failed"; return 1; }
+  sethead 'garbage' || return 1
+  $B --json repair-head --verify=index > rh.json 2>rh.err || { tail -n 3 rh.err; fail "the index dry run failed"; return 1; }
+  [ "$(jget rh.json chosen.snapshot)" = "$s2" ] || { fail "the index verify chose $(jget rh.json chosen.snapshot), not $s2 (its packs are all present)"; return 1; }
+  expect 0 $B --json repair-head --apply || return 1
+  [ "$(jget out.txt chosen.snapshot)" = "$s1" ] && [ "$(headsnap)" = "$s1" ] || fail "the full verify didn't reject the corrupt snapshot: HEAD is $(headsnap)"
+}
+
+# (the base registry record naming snapshot $1)
+base_record() { local k; for k in $(s3 list bases/ | cut -d' ' -f1); do s3 get "$k" | grep -q "$1" && echo "$k"; done; }
+itemrh6() { # two snapshots at one depth (a push made on an older HEAD): the one a folder registered wins; with neither
+            # registered, the choice is refused until --snapshot names one
+  mkdir B && expect 0 $B pull --to B || return 1
+  s3 get HEAD > head.s1 || { fail "reading HEAD failed"; return 1; }
+  echo a > A/a && expect 0 $B push A || return 1
+  local sa; sa=$(headsnap)
+  # (HEAD put back to the first snapshot, so B's push is a second child of it: the shape a push that lost the race
+  #  for HEAD leaves)
+  s3 put HEAD head.s1 || return 1
+  echo b > B/b && expect 0 $B push B || return 1
+  local sb; sb=$(headsnap)
+  [ "$sa" != "$sb" ] || { fail "the two pushes made one snapshot"; return 1; }
+  local ra rb; ra=$(base_record "$sa"); rb=$(base_record "$sb")
+  [ -n "$ra" ] && [ -n "$rb" ] || { fail "no base records for the two snapshots"; return 1; }
+  s3 delete "$rb" || return 1
+  sethead garbage && cp head.new head.bad || return 1
+  expect 0 $B --json repair-head || return 1
+  [ "$(jget out.txt chosen.snapshot)" = "$sa" ] || { fail "with only $sa registered, the dry run chose $(jget out.txt chosen.snapshot)"; return 1; }
+  s3 delete "$ra" || return 1
+  expect 1 $B repair-head --apply || return 1
+  grep -q "ambiguous" out.txt err.txt || { fail "the refusal doesn't say the choice is ambiguous"; return 1; }
+  same_head head.bad || { fail "the refused repair wrote HEAD"; return 1; }
+  expect 0 $B repair-head --apply --snapshot "${sb:0:12}" || return 1
+  [ "$(headsnap)" = "$sb" ] || fail "--snapshot didn't set HEAD to $sb"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2324,9 +2519,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 rh1 rh2 rh3 rh4 rh5 rh6}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 rh1 rh2 rh3 rh4 rh5 rh6})"

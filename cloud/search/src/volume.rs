@@ -8,11 +8,16 @@ use crate::search::{open_segment, IndexError, SegmentReader};
 use crate::store::Store;
 use std::collections::BTreeSet;
 
-/// What a search could not vouch for. `complete` is true only when nothing was skipped: then, and only then, "no
-/// matches" means none.
+/// What a search could not vouch for.
+///
+/// `complete_per_index` is true when, PER THE INDEX, nothing was skipped: every live segment read, no gap under the
+/// filter, nothing found unindexed. It is not a proof. A writer holding the volume key can make the index lie (drop a
+/// segment from the manifest, or omit postings from a segment) without anything here noticing; `--verify-index`, which
+/// re-derives sampled files' docs from their real bytes ([`crate::verify_index`]), is the check, and every merge runs
+/// it. Say "complete per the index", never "no matches anywhere".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Coverage {
-    pub complete: bool,
+    pub complete_per_index: bool,
     /// The snapshot the index covers; files differing from it were scanned directly.
     pub covers_snapshot: Vec<u8>,
     /// Live segments that couldn't be read (missing, damaged): their content isn't covered.
@@ -51,7 +56,7 @@ pub fn search_volume(store: &dyn Store, sealer: &dyn Sealer, q: &Query, filter: 
     let gaps: BTreeSet<Vec<u8>> =
         m.gaps.iter().filter(|g| filter.allows(g) && !ch.contains(*g) && snap.file(g).is_some()).cloned().collect();
     let unreadable_segments = failed + paths.unreadable.len();
-    let complete = unreadable_segments == 0 && gaps.is_empty() && paths.not_indexed.is_empty();
-    Ok(VolumeSearch { coverage: Coverage { complete, covers_snapshot: m.covers_snapshot, unreadable_segments, gaps },
+    let complete_per_index = unreadable_segments == 0 && gaps.is_empty() && paths.not_indexed.is_empty();
+    Ok(VolumeSearch { coverage: Coverage { complete_per_index, covers_snapshot: m.covers_snapshot, unreadable_segments, gaps },
                       paths })
 }

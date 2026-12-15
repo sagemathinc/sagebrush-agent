@@ -51,16 +51,17 @@ impl Vol {
     }
 
     fn merge_all(&mut self, seed: u8) -> usize {
+        let cur = Check::all(self.states.last().unwrap());
         let mut n = 0;
         loop {
-            match merge_step(&self.store, &self.sealer, Params::default(), [200u8.wrapping_add(seed).wrapping_add(n as u8); 16])
-                .unwrap() {
+            let id = [200u8.wrapping_add(seed).wrapping_add(n as u8); 16];
+            match merge_step(&self.store, &self.sealer, Params::default(), id, &cur.view()).unwrap() {
                 MergeOutcome::Merged { name, .. } => {
                     self.written.push(name);
                     n += 1;
                 }
                 MergeOutcome::Nothing => return n,
-                MergeOutcome::Lost => panic!("no competing writer here"),
+                other => panic!("no competing writer or forgery here: {other:?}"),
             }
         }
     }
@@ -157,11 +158,13 @@ fn all_markers_found(v: &Vol, fin: &Files, n: usize) {
 fn m3_two_merges_race_and_nothing_is_lost() {
     let (mut v, fin) = four_pushes();
     // merger A has built its segment and is about to swap the manifest; merger B runs to completion first
-    v.store.before_next_cas(|st| {
-        let b = merge_step(st, &TestSealer::new([11; 32]), Params::default(), [103; 16]).unwrap();
+    let c = Check::all(&fin);
+    v.store.before_next_cas(move |st| {
+        let b = merge_step(st, &TestSealer::new([11; 32]), Params::default(), [103; 16], &c.view()).unwrap();
         assert!(matches!(b, MergeOutcome::Merged { .. }), "B merges first");
     });
-    assert_eq!(merge_step(&v.store, &v.sealer, Params::default(), [104; 16]).unwrap(), MergeOutcome::Lost, "A loses");
+    assert_eq!(merge_step(&v.store, &v.sealer, Params::default(), [104; 16], &Check::all(&fin).view()).unwrap(), MergeOutcome::Lost,
+               "A loses");
     let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
     assert_eq!(m.segments.len(), 1, "B's merge stands");
     assert_eq!(v.store.stats().overwrites, 0);
@@ -184,7 +187,9 @@ fn m3_a_push_racing_a_merge_wins_and_is_kept() {
         append_segment(st, &TestSealer::new([11; 32]), &snap_id(4), Some(e.clone()), &snap_id(5), &BTreeSet::new(),
                        &BTreeSet::new()).unwrap();
     });
-    assert_eq!(merge_step(&v.store, &v.sealer, Params::default(), [105; 16]).unwrap(), MergeOutcome::Lost);
+    let before = v.states.last().unwrap().clone();
+    assert_eq!(merge_step(&v.store, &v.sealer, Params::default(), [105; 16], &Check::all(&before).view()).unwrap(),
+               MergeOutcome::Lost);
     let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
     assert_eq!((m.segments.len(), m.covers_snapshot.clone()), (5, snap_id(5)), "the push's commit is in");
     v.states.push(fin.clone());
@@ -202,9 +207,9 @@ fn c1v_a_missing_segment_makes_the_search_incomplete() {
     let re = Regex::builder().build_from_hir(&hir).unwrap();
     let (got, cov) = v.found(&re, &q, &Filter::all(), &fin);
     assert!(got.is_empty(), "the segment holding it is gone");
-    assert!(!cov.complete && cov.unreadable_segments == 1, "and the search says so: {cov:?}");
+    assert!(!cov.complete_per_index && cov.unreadable_segments == 1, "and the search says so: {cov:?}");
     // and a merge refuses to fold around it
-    assert!(merge_step(&v.store, &v.sealer, Params::default(), [9; 16]).is_err());
+    assert!(merge_step(&v.store, &v.sealer, Params::default(), [9; 16], &Check::all(&fin).view()).is_err());
 }
 
 #[test]
@@ -267,7 +272,7 @@ fn stale_gaps_and_no_index() {
     append_segment(&v.store, &v.sealer, &snap_id(4), None, &snap_id(5), &BTreeSet::new(), &gap).unwrap();
     let q = plan_pattern("anything", false).unwrap().1;
     let res = search_volume(&v.store, &v.sealer, &q, &Filter::all(), &Snap(&fin), &|_| BTreeSet::new()).unwrap();
-    assert!(!res.coverage.complete && res.coverage.gaps == gap);
+    assert!(!res.coverage.complete_per_index && res.coverage.gaps == gap);
     append_segment(&v.store, &v.sealer, &snap_id(5), None, &snap_id(6), &gap, &BTreeSet::new()).unwrap();
     let res = search_volume(&v.store, &v.sealer, &q, &Filter::all(), &Snap(&fin), &|_| BTreeSet::new()).unwrap();
     assert!(res.coverage.gaps.is_empty());
@@ -287,7 +292,7 @@ fn c2v_a_damaged_part_makes_the_search_incomplete() {
     let (hir, q) = plan_pattern("marker-1", false).unwrap();
     let re = Regex::builder().build_from_hir(&hir).unwrap();
     let (_, cov) = v.found(&re, &q, &Filter::all(), &fin);
-    assert!(!cov.complete && cov.unreadable_segments == 1, "{cov:?}");
+    assert!(!cov.complete_per_index && cov.unreadable_segments == 1, "{cov:?}");
 }
 
 #[test]
@@ -365,9 +370,77 @@ fn c1v_complete_only_when_every_segment_reads() {
     let q = plan_pattern("cd", false).unwrap().1;
     let none = |_: &[u8]| BTreeSet::new();
     let res = search_volume(&v.store, &v.sealer, &q, &Filter::all(), &Snap(&fin), &none).unwrap();
-    assert!(res.coverage.complete, "an intact index of short lines is complete: {:?}", res.coverage);
+    assert!(res.coverage.complete_per_index, "an intact index of short lines is complete: {:?}", res.coverage);
     let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
     v.store.remove(&m.segments[0].name);
     let res = search_volume(&v.store, &v.sealer, &q, &Filter::all(), &Snap(&fin), &none).unwrap();
-    assert!(!res.coverage.complete && res.coverage.unreadable_segments == 1, "{:?}", res.coverage);
+    assert!(!res.coverage.complete_per_index && res.coverage.unreadable_segments == 1, "{:?}", res.coverage);
+}
+
+#[test]
+fn c3m_a_merge_refuses_to_fold_a_forged_index() {
+    // pushes 1-4 are honest; push 5's segment is forged (one trigram's postings dropped). Every merge verifies sampled
+    // files against the view it would leave, so it refuses, and the manifest is untouched.
+    let (mut v, mut fin) = four_pushes();
+    fin.insert(b"f4.txt".to_vec(), b"line 4\nmarker-4 here\n".to_vec());
+    let mut b = SegmentBuilder::new(Params::default());
+    let bytes = fin[&b"f4.txt".to_vec()].clone();
+    let n = node(&bytes);
+    b.add_file(RowOp::Add, b"f4.txt", n.content_id, &n.blobs);
+    for c in common::chunks(&bytes) {
+        if v.indexed.insert(DocKey::Blob(common::id(c))) {
+            b.add_blob(common::id(c), c);
+        }
+    }
+    for w in common::chunks(&bytes).windows(2) {
+        if v.indexed.insert(DocKey::Seam(common::id(w[0]), common::id(w[1]))) {
+            b.add_seam(common::id(w[0]), common::id(w[1]), w[0], w[1]);
+        }
+    }
+    b.forge_drop_trigram(*b"rke");
+    let built = b.finish(&v.sealer, [5; 16]);
+    v.store.put_new(&built.name, &built.bytes).unwrap();
+    append_segment(&v.store, &v.sealer, &snap_id(4), Some(SegmentEntry { name: built.name, docs: built.n_docs,
+                   rows: built.n_rows }), &snap_id(5), &BTreeSet::new(), &BTreeSet::new()).unwrap();
+    v.states.push(fin.clone());
+    let (before, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
+    match merge_step(&v.store, &v.sealer, Params::default(), [55; 16], &Check::all(&fin).view()).unwrap() {
+        MergeOutcome::Refused { findings } => {
+            assert!(findings.iter().any(|f| matches!(f, Finding::MissingPostings { path, .. } if path == b"f4.txt")),
+                    "{findings:?}");
+        }
+        other => panic!("a merge folded a forged index: {other:?}"),
+    }
+    let (after, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
+    assert_eq!(after, before, "nothing committed");
+}
+
+#[test]
+fn r8_a_replayed_older_manifest_is_safe() {
+    // the store serves an OLDER sealed manifest (authentic, replayed): fewer segments and an older covers_snapshot.
+    // The search then scans directly everything that differs from that older snapshot, so it still finds exactly
+    // what a full scan finds.
+    let mut v = Vol::new();
+    let mut fin = Files::new();
+    let mut old = None;
+    for i in 0..5 {
+        fin.insert(format!("f{i}.txt").into_bytes(), format!("x\nmarker-{i} y\n").into_bytes());
+        if i == 2 {
+            fin.remove(b"f0.txt".as_slice());
+        }
+        v.push(fin.clone(), Params::default());
+        if i == 1 {
+            old = Some(v.store.get_tagged(MANIFEST).unwrap().0);
+        }
+    }
+    let old = old.unwrap();
+    v.store.mutate(MANIFEST, |b| *b = old.clone());
+    let (m, _) = read_manifest(&v.store, &v.sealer).unwrap().unwrap();
+    assert_eq!(m.covers_snapshot, snap_id(2), "the replayed manifest is the older one");
+    for pat in ["marker-0", "marker-1", "marker-3", "marker-4", r"marker-\d"] {
+        let (hir, q) = plan_pattern(pat, false).unwrap();
+        let re = Regex::builder().build_from_hir(&hir).unwrap();
+        let (got, _) = v.found(&re, &q, &Filter::all(), &fin);
+        assert_eq!(got, reference(&re, &Filter::all(), &fin), "{pat}");
+    }
 }

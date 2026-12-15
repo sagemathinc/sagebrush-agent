@@ -1538,6 +1538,72 @@ print(oct(os.stat("C/acl").st_mode & 0o777), " ".join("%x:%o" % (t, p) for t, p,
   chmod -R u+w C
   [ "$got" = "0o750 1:7 2:5 4:0 10:5 20:0 a" ] || fail "C/acl after the pull: $got"
 }
+itemrd1() { # (#989 follow-up) HEAD removes a file and a read-only directory (0555, with a file) from a directory that is read-only
+  # here (0555): `pull --delete` removes both and the directory takes HEAD's mode. Before, the removals were only
+  # logged: the pull exited 0, the folder was synced at HEAD with the file still there, and the next sync pushed it back
+  mkdir -p A/w/sub && echo f > A/w/f && echo s > A/w/sub/s && expect 0 $B push A || return 1
+  expect 0 $B pull --to C || return 1
+  chmod 555 C/w/sub C/w
+  rm -r A/w/f A/w/sub && expect 0 $B push A || { chmod -R u+w C; return 1; }
+  expect 0 $B pull --to C --delete || { chmod -R u+w C; return 1; }
+  local got; got="$(ls -A C/w | tr '\n' ' ')$(stat -c %a C/w)"
+  chmod -R u+w C
+  [ "$got" = "755" ] || { fail "C/w after the pull (entries, then mode): $got"; return 1; }
+  expect 0 $B sync C || return 1
+  mkdir V && expect 0 $B pull --to V || return 1
+  [ -z "$(ls -A V/w)" ] || fail "HEAD's /w after a sync of C: $(ls -A V/w | tr '\n' ' ')"
+}
+itemrd2() { # (#989 follow-up) HEAD adds a directory with a file in a directory that is read-only here (0555): the pull makes it,
+  # and the directory takes HEAD's mode (before, "Failed to create the directory", exit 1)
+  mkdir -p A/w && expect 0 $B push A || return 1
+  expect 0 $B pull --to C || return 1
+  chmod 555 C/w
+  mkdir A/w/s && echo k > A/w/s/k && expect 0 $B push A || { chmod -R u+w C; return 1; }
+  expect 0 $B pull --to C --delete || { chmod -R u+w C; return 1; }
+  local got; got="$(cat C/w/s/k) $(stat -c %a C/w)"
+  chmod -R u+w C
+  [ "$got" = "k 755" ] || fail "C/w/s/k and C/w's mode after the pull: $got"
+}
+itemrd3() { # (#989 follow-up) a sync of a folder whose directory is read-only here (0555) when HEAD removed a file in it: the file
+  # goes, and isn't pushed back
+  mkdir -p A/w && echo f > A/w/f && expect 0 $B push A || return 1
+  expect 0 $B pull --to C || return 1
+  chmod 555 C/w
+  rm A/w/f && expect 0 $B push A || { chmod -R u+w C; return 1; }
+  expect 0 $B sync C || { chmod -R u+w C; return 1; }
+  local got; got="$(ls -A C/w | tr '\n' ' ')"
+  chmod -R u+w C
+  [ -z "$got" ] || { fail "C/w after the sync: $got"; return 1; }
+  mkdir V && expect 0 $B pull --to V || return 1
+  [ -z "$(ls -A V/w)" ] || fail "HEAD's /w after the sync: $(ls -A V/w | tr '\n' ' ')"
+}
+itemrd4() { # (#989 follow-up) a directory here that can't be read (0000), where HEAD removed a file: `pull --delete` can't see what
+  # to remove, so it fails and names it, and the folder isn't taken as synced; once readable, a pull works. Before, the
+  # pull exited 0 and kept the file
+  [ "$(id -u)" != 0 ] || { echo "(rd4) skipped as root"; return 0; }
+  mkdir -p A/w && echo f > A/w/f && expect 0 $B push A || return 1
+  expect 0 $B pull --to C || return 1
+  chmod 000 C/w
+  rm A/w/f && expect 0 $B push A || { chmod -R u+rwx C; return 1; }
+  expect_fail $B pull --to C --delete || { chmod -R u+rwx C; return 1; }
+  chmod 755 C/w
+  grep -q "inspect the destination" err.txt || { cat err.txt; fail "the refusal doesn't say what it couldn't read"; return 1; }
+  expect 0 $B status C || return 1
+  grep -q "HEAD has moved\|pull it again" out.txt || { cat out.txt; fail "after the refusal, C is taken as synced"; return 1; }
+  expect 0 $B pull --to C --delete || return 1
+  [ -z "$(ls -A C/w)" ] || fail "C/w after the second pull: $(ls -A C/w | tr '\n' ' ')"
+}
+itemrd5() { # (#989 follow-up, sub-path) a folder pulled from /d whose directory w is read-only here (0555): HEAD removes d/w/f, and
+  # a sub-path `pull --delete` removes it
+  mkdir -p A/d/w && echo f > A/d/w/f && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  chmod 555 S/w
+  rm A/d/w/f && expect 0 $B push A || { chmod -R u+w S; return 1; }
+  expect 0 $B pull d --to S --delete || { chmod -R u+w S; return 1; }
+  local got; got="$(ls -A S/w | tr '\n' ' ')"
+  chmod -R u+w S
+  [ -z "$got" ] || fail "S/w after the pull: $got"
+}
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
   expect 0 $B pull --to C || return 1
@@ -2041,9 +2107,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 ro1 ro2 ro3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 ro1 ro2 ro3 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

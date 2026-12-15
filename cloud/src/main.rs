@@ -8,6 +8,7 @@
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
 mod index;
+mod progress;
 mod keyring;
 // (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
 //  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
@@ -60,6 +61,11 @@ struct Cli {
     /// sparse files, quotas)
     #[arg(long, global = true)]
     no_space_check: bool,
+    /// Progress as JSON lines on stderr: a line when each phase starts and ends, about one a second within a phase
+    /// (bytes and files done and total, a smoothed bytes_per_second), and a final line with the exit code, the totals
+    /// and the HEAD the command ended with. --json's stdout is unchanged
+    #[arg(long, global = true)]
+    progress: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -305,7 +311,7 @@ impl Conf {
         redact::register(&d.secret_access_key);
         let be = s3::S3Backend::new(&d, s3::UploadPlan::default()).map_err(|e| anyhow!("S3 backend: {e}"))?;
         let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
-        Repository::new(&RepositoryOptions::default(), &backends).map_err(|e| anyhow!("{e}"))
+        Repository::new_with_progress(&RepositoryOptions::default(), &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
         let b = opendal::services::S3::default()
@@ -552,6 +558,9 @@ impl<'a> Session<'a> {
         }
         let job = self.head_job.lock().unwrap().take().ok_or_else(|| anyhow!("HEAD read failed earlier"))?;
         let h = job.join().map_err(|_| anyhow!("HEAD reader panicked"))??;
+        if let Some(hd) = &h.head {
+            progress::saw_head(hd.generation, &hd.snapshot);
+        }
         Ok(self.head.get_or_init(|| h))
     }
     /// The repository with the full index (file contents can be read).
@@ -595,6 +604,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
 
 /// Ok(false): someone moved HEAD first (412).
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
+    progress::phase("commit");
     writable()?;
     let body = serde_json::to_vec(new)?;
     rt().block_on(async {
@@ -3358,6 +3368,7 @@ fn running_as_root() -> bool {
 #[allow(clippy::too_many_arguments)]
 /// `sub`: for a sub-path pull, the path pulled and what the folder last matched of it (see `changed_since_base`).
 fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, extra_setid: usize, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+    progress::phase("plan");
     // (#910: as root, no file is restored setuid or setgid: anyone who can write the volume (any of the account's
     //  devices, or a browser tab) could otherwise place a binary that root then restores with those bits. Cleared in the
     //  listing itself, so the plan, the restore and the local index all see the mode as restored, and said)
@@ -4134,6 +4145,9 @@ fn main() {
     FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
     FAST_SYNC.store(cli.fast_sync, std::sync::atomic::Ordering::Relaxed);
     NO_SPACE_CHECK.store(cli.no_space_check, std::sync::atomic::Ordering::Relaxed);
+    if cli.progress {
+        progress::enable();
+    }
     let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
@@ -4186,6 +4200,9 @@ fn main() {
         Err(e) => { eprintln!("sb-cloud: {e:#}"); out.put("error", e.to_string()); 1 }
     };
     let mut code = code;
+    // (--progress: the final line, with the HEAD the command ended with, before stdout's object is written)
+    let head = out.obj.get("head").cloned();
+    progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     if !is_cat {
         if let Err(e) = out.done() {
             eprintln!("sb-cloud: writing the output failed: {e}");

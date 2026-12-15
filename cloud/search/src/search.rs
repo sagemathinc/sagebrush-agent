@@ -9,6 +9,7 @@ use crate::format::{get_doc, get_entry, get_part, get_postings, Corrupt, Cursor,
 use crate::plan::{Query, Trigram};
 use crate::seal::Sealer;
 use crate::store::{Store, StoreError};
+use std::collections::hash_map::Entry as Slot;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
@@ -168,14 +169,14 @@ impl SegmentReader<'_> {
             let end = e.offset + e.len;
             let mut bytes = Vec::with_capacity(e.len as usize);
             for k in e.offset / pb..=(end - 1) / pb {
-                if !blocks.contains_key(&k) {
+                if let Slot::Vacant(slot) = blocks.entry(k) {
                     let r = refs.get(&k).ok_or(Corrupt("posting block not located by its page"))?;
                     let b = self.part(r)?;
                     let want_len = pb.min(self.footer.posting_len - k * pb);
                     if b.len() as u64 != want_len {
                         return Err(Corrupt("posting block length").into());
                     }
-                    blocks.insert(k, b);
+                    slot.insert(b);
                 }
                 let b = &blocks[&k];
                 let base = k * pb;

@@ -186,8 +186,10 @@ fn i1_i2_i3_every_match_is_a_candidate_or_reported() {
             "the test isn't exercising what it claims");
 }
 
-fn answers(store: &MemStore, sealer: &TestSealer, name: &str, qs: &[Query])
-           -> Result<Vec<(Vec<DocInfo>, Vec<DocInfo>)>, IndexError> {
+/// Per query: the candidate docs, and the docs reported as not indexed.
+type Answers = Vec<(Vec<DocInfo>, Vec<DocInfo>)>;
+
+fn answers(store: &MemStore, sealer: &TestSealer, name: &str, qs: &[Query]) -> Result<Answers, IndexError> {
     let seg = open_segment(store, sealer, name)?;
     qs.iter().map(|q| Ok((seg.docs(&seg.candidates(q)?)?, seg.not_indexed()?))).collect()
 }

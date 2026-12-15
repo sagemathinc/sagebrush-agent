@@ -1414,6 +1414,34 @@ itemspq14() { # (#979 SEC round 4) a --to that is a symlink to a directory: the 
   [ "$(cat R/k)" = keep ] && [ "$(stat -c %a R)" = 750 ] || { fail "R's files or mode aren't /d's"; return 1; }
   [ "$(python3 -c 'import os; print(os.getxattr("R", "user.xdg.tags").decode())' 2>/dev/null)" = via ] || fail "R lacks /d's tag"
 }
+itemfm1() { # (#984 item 2) a sub-path pull into a read-only (0555) folder that the space check refuses leaves the folder's
+  # mode as it was (it says nothing changed), and a pull that fits afterwards works
+  needhooks || return 1
+  chmod 555 A/d && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  [ "$(stat -c %a S)" = 555 ] || { fail "S's mode is $(stat -c %a S), not 555"; return 1; }
+  expect 0 $B pull --to A --delete || return 1
+  chmod 755 A/d && head -c 3000000 /dev/urandom > A/d/big && chmod 555 A/d && expect 0 $B push A || return 1
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH pull d --to S >out.txt 2>err.txt && { fail "a pull of about 3 MB into 1 MB of free space succeeded"; return 1; }
+  grep -q "Nothing was changed" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say nothing changed"; return 1; }
+  [ "$(stat -c %a S)" = 555 ] || { fail "the refused pull left S at $(stat -c %a S)"; return 1; }
+  expect 0 $B pull d --to S || return 1
+  [ -e S/big ] && [ "$(stat -c %a S)" = 555 ] || fail "the pull that fits didn't bring big, or changed S's mode"
+}
+itemfm2() { # (#984 item 3) a /d dated before 1970: a sub-path pull works, and the folder takes that mtime
+  touch -d "1969-06-01 12:00:00.25 UTC" A/d && expect 0 $B push A || return 1
+  local want; want=$(mt A/d)
+  expect 0 $B pull d --to S || return 1
+  [ "$(mt S)" = "$want" ] || fail "S's mtime is $(mt S), not $want"
+}
+itemfm3() { # (#984 item 5) push --force of S over a file now at /d says it replaced one, and the file stays in history
+  expect 0 $B pull d --to S || return 1
+  expect 0 $B pull --to A --delete || return 1
+  rm -rf A/d && echo now-a-file > A/d && expect 0 $B push A || return 1
+  expect 0 $B push S --force || return 1
+  grep -q "not a directory in HEAD" out.txt || { tail -n 3 out.txt; fail "push --force didn't say it replaced a file"; return 1; }
+  [ "$($B cat d --rev HEAD~1 2>/dev/null)" = now-a-file ] || fail "the replaced file isn't in HEAD~1"
+}
 itemspf1() { # (fast pulls, sub-path folders) with fast pulls at the default, a repeated sub-path pull trusts what the
   # folder's index vouches for and HEAD's /d didn't change: unchanged, nothing is read; after an edit of d/a in HEAD,
   # only d/a is rewritten (modify), the rest trusted, and S matches HEAD's /d
@@ -1428,6 +1456,32 @@ itemspf1() { # (fast pulls, sub-path folders) with fast pulls at the default, a 
   env -u SBCLOUD_FAST_PULL $B --json pull d --to S --delete >p2.json 2>err.txt || { tail -n 3 err.txt; fail "the pull after the edit failed"; return 1; }
   [ "$(spcounts p2.json)" = "0 1 2 0" ] || { fail "after an edit of d/a, the pull's counts are $(spcounts p2.json), not 0 1 2 0"; return 1; }
   [ "$(cat S/a)" = edited ] && [ "$(cat S/b)" = b ] && [ "$(cat S/k)" = keep ] || fail "S doesn't match HEAD's /d"
+}
+itemfm4() { # (#986 Codex 1-2) /d with a POSIX access ACL (u:1234:r-x, mask r-x): a sub-path folder chmod'ed and pushed
+  # keeps the ACL, its owner, mask and other entries set from the new mode as chmod sets them, the named user's entry
+  # and the owning group's kept: chmod u-w at 0750 gives 0550 with mask r-x; chmod 700 gives 0700 with mask ---
+  acl() { python3 - "$@" <<'PY11'
+import os, struct, sys
+U = 0xFFFFFFFF
+if sys.argv[1] == "set":
+    e = [(1, 7, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]
+    os.setxattr(sys.argv[2], "system.posix_acl_access", struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *x) for x in e))
+else:
+    b = os.getxattr(sys.argv[2], "system.posix_acl_access")
+    print(" ".join("%x:%o:%s" % (t, p, "-" if i == U else i) for t, p, i in struct.iter_unpack("<HHI", b[4:])))
+PY11
+  }
+  chmod 750 A/d && acl set A/d 2>/dev/null || { echo "(fm4) skipped: no POSIX ACLs here"; return 0; }
+  expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  chmod u-w S && expect 0 $B push S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 550 ] || { fail "chmod u-w: a whole-volume pull gives /d mode $(stat -c %a V/d), not 550"; return 1; }
+  [ "$(acl get V/d)" = "1:5:- 2:5:1234 4:5:- 10:5:- 20:0:-" ] || { fail "chmod u-w: /d's ACL is $(acl get V/d)"; return 1; }
+  chmod 700 S && expect 0 $B push S || return 1
+  chmod -R u+w V; rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 700 ] || { fail "chmod 700: a whole-volume pull gives /d mode $(stat -c %a V/d), not 700"; return 1; }
+  [ "$(acl get V/d)" = "1:7:- 2:5:1234 4:5:- 10:0:- 20:0:-" ] || fail "chmod 700: /d's ACL is $(acl get V/d)"
 }
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
@@ -1932,9 +1986,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

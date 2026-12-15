@@ -1110,28 +1110,297 @@ PY5
   [ -e C/target ] || { fail "a symlink in a probe's place led cleanup to delete its target"; return 1; }
   [ -L "$p" ] || fail "the symlink in the probe's place was deleted"
 }
-itemsp1() { # (#899) a folder pulled from a sub-path holds only that subtree: push (plain, --force, --keep-both), sync and
-  # status refuse it, saying so, and HEAD keeps everything outside the sub-path; a whole pull into it lifts the refusal
+itemsp1() { # (#899) a folder pulled from a sub-path holds only that subtree: push --keep-both refuses it (no merge within
+  # a sub-path yet), saying so, and HEAD doesn't move; a plain push sends only /d, and HEAD keeps everything outside it.
+  # Emptied, it is still a sub-path folder: a sync empties /d, never the volume; a whole pull into it makes it whole
   local g; g=$(gen)
   expect 0 $B pull d --to S || return 1
   [ "$(cat S/k)" = keep ] || { fail "the sub-path pull didn't restore d/k"; return 1; }
   echo more > S/new
-  local cmd
-  for cmd in "push S --force" "push S --keep-both" "push S" "sync S" "status S"; do
-    $B $cmd >out.txt 2>err.txt && { fail "$cmd on a sub-path folder succeeded"; return 1; }
-    grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "$cmd didn't say S holds only /d"; return 1; }
-  done
-  # (emptied, it is still a sub-path folder: a sync refuses it rather than filling it with the whole volume)
-  find S -mindepth 1 -delete && $B sync S >out.txt 2>err.txt && { fail "sync of an emptied sub-path folder succeeded"; return 1; }
-  grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "sync of the emptied S didn't say S holds only /d"; return 1; }
+  $B push S --keep-both >out.txt 2>err.txt && { fail "push --keep-both of a sub-path folder succeeded"; return 1; }
+  grep -q "merging within a sub-path isn't supported yet" err.txt || { tail -n 3 err.txt; fail "push --keep-both didn't say why"; return 1; }
   [ "$(gen)" = "$g" ] || { fail "a refused command moved HEAD"; return 1; }
+  expect 0 $B push S || return 1
   rm -rf V && expect 0 $B pull --to V || return 1
-  [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] && [ "$(cat V/d/k)" = keep ] || { fail "HEAD lost files outside /d"; return 1; }
+  [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] && [ "$(cat V/d/k)" = keep ] && [ "$(cat V/d/new)" = more ] || { fail "HEAD lost files, or lacks the push"; return 1; }
+  [ ! -e V/k ] && [ ! -e V/new ] || { fail "S's files landed at the volume's root"; return 1; }
+  find S -mindepth 1 -delete && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ -d V/d ] && [ -z "$(ls -A V/d)" ] && [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] || { fail "the sync of an emptied S didn't just empty /d"; return 1; }
   # (a whole pull into the same folder makes it a whole folder again)
   expect 0 $B pull --to S --delete || return 1
   echo more > S/new && expect 0 $B push S || return 1
   rm -rf V && expect 0 $B pull --to V || return 1
   [ "$(cat V/x)" = AAAA ] && [ "$(cat V/new)" = more ] || fail "the push after a whole pull lost files"
+}
+itemspp1() { # (#899 part 2) an edit in a sub-path folder, pushed: HEAD's /d has it, and nothing outside /d changes (x, z
+  # and /e keep their trees and bytes); S's state then matches the new HEAD, so a second push sends nothing
+  mkdir -p A/e && echo f > A/e/f && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  echo edited > S/k && expect 0 $B push S || return 1
+  local g; g=$(gen)
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/d/k)" = edited ] || { fail "HEAD's /d/k lacks the edit"; return 1; }
+  [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] && [ "$(cat V/e/f)" = f ] || { fail "HEAD changed outside /d"; return 1; }
+  [ "$($B diff HEAD~1 HEAD | grep -c '^  ')" = 1 ] && $B diff HEAD~1 HEAD | grep -q "M /d/k" || { $B diff HEAD~1 HEAD; fail "the push changed more than /d/k"; return 1; }
+  expect 0 $B push S || return 1
+  [ "$(gen)" = "$g" ] || fail "a push with nothing changed moved HEAD"
+}
+itemspp2() { # (#899 part 2) a concurrent change outside the prefix (a whole folder pushes x) doesn't make the sub-path
+  # folder's push stale: it succeeds, and HEAD keeps both
+  expect 0 $B pull d --to S || return 1
+  echo BBBB > A/x && expect 0 $B push A || return 1
+  echo edited > S/k && expect 0 $B push S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/x)" = BBBB ] && [ "$(cat V/d/k)" = edited ] && [ "$(cat V/z)" = z ] || fail "HEAD doesn't keep both changes"
+}
+itemspp3() { # (#899 part 2) a concurrent change inside the prefix makes a plain push stale (exit 3, HEAD unmoved);
+  # push --force replaces only /d: the other side's change outside it stays
+  expect 0 $B pull d --to S || return 1
+  echo theirs > A/d/k && echo BBBB > A/x && expect 0 $B push A || return 1
+  local g; g=$(gen)
+  echo mine > S/k && expect 3 $B push S || return 1
+  grep -q "someone changed /d since" err.txt || { tail -n 3 err.txt; fail "the stale push didn't say /d changed"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "a stale push moved HEAD"; return 1; }
+  expect 0 $B push S --force || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/d/k)" = mine ] && [ "$(cat V/x)" = BBBB ] && [ "$(cat V/z)" = z ] || fail "push --force didn't replace only /d"
+}
+itemspp4() { # (#899 part 2) sync of a sub-path folder, each case: nothing changed (up to date, also after HEAD moved
+  # elsewhere), only S (a push into /d), only HEAD's /d (a pull of it, with deletions), both (exit 4, nothing changes)
+  expect 0 $B pull d --to S || return 1
+  expect 0 $B sync S || return 1
+  grep -q "up to date with /d" out.txt || { tail -n 3 out.txt; fail "an unchanged S wasn't up to date"; return 1; }
+  echo BBBB > A/x && expect 0 $B push A || return 1
+  local g; g=$(gen)
+  expect 0 $B sync S || return 1
+  grep -q "up to date with /d" out.txt && [ "$(gen)" = "$g" ] || { tail -n 3 out.txt; fail "a change outside /d wasn't up to date for S"; return 1; }
+  echo mine > S/new && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/d/new)" = mine ] && [ "$(cat V/x)" = BBBB ] || { fail "sync with only S changed didn't push into /d"; return 1; }
+  expect 0 $B pull --to A --delete || return 1
+  echo theirs > A/d/k && rm A/d/new && expect 0 $B push A || return 1
+  expect 0 $B sync S || return 1
+  [ "$(cat S/k)" = theirs ] && [ ! -e S/new ] || { fail "sync with only HEAD's /d changed didn't pull it"; return 1; }
+  echo again > A/d/k && expect 0 $B push A || return 1
+  g=$(gen)
+  echo both > S/k && expect 4 $B sync S || return 1
+  grep -q "both changed /d" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say both changed /d"; return 1; }
+  [ "$(gen)" = "$g" ] && [ "$(cat S/k)" = both ] || fail "the refused sync changed HEAD or S"
+}
+itemspp5() { # (#899 part 2) deleting S's last file, pushed: /d stays in HEAD as an empty directory (deliberately: the
+  # folder still stands for /d); the rest of the volume is untouched
+  expect 0 $B pull d --to S || return 1
+  rm S/k && expect 0 $B push S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ -d V/d ] && [ -z "$(ls -A V/d)" ] && [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] || fail "HEAD's /d isn't an empty directory, or the rest changed"
+}
+itemspp6() { # (#899 part 2) the prefix's parent removed from HEAD (rm d): a plain push of S (pulled from d/e) is stale;
+  # --force puts /d/e back, holding S's files, and leaves the rest as HEAD has it
+  mkdir -p A/d/e && echo f > A/d/e/f && expect 0 $B push A || return 1
+  expect 0 $B pull d/e --to S || return 1
+  expect 0 $B rm d || return 1
+  echo g > S/g && expect 3 $B push S || return 1
+  expect 0 $B push S --force || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/d/e/f)" = f ] && [ "$(cat V/d/e/g)" = g ] && [ ! -e V/d/k ] && [ "$(cat V/x)" = AAAA ] || fail "push --force didn't put back just /d/e"
+}
+itemspp7() { # (#899 part 2) a sub-path folder that records no matched subtree (its pull didn't finish, or an older CLI
+  # dropped the field) refuses push --force, sync and status, saying to pull it again; HEAD doesn't move
+  local g; g=$(gen)
+  expect 0 $B pull d --to S || return 1
+  python3 - "$(cd S && pwd -P)" "$SBCLOUD_NAME" <<'PY10' || { fail "couldn't drop prefix_base"; return 1; }
+import json, os, sys
+p = os.path.expanduser("~/.sb-cloud/%s.json" % sys.argv[2]); st = json.load(open(p))
+assert "prefix_base" in st[sys.argv[1]]; del st[sys.argv[1]]["prefix_base"]; json.dump(st, open(p, "w"))
+PY10
+  echo more > S/new
+  local c
+  for c in "push S --force" "sync S" "status S"; do
+    $B $c >out.txt 2>err.txt && { fail "$c succeeded without a matched subtree"; return 1; }
+    grep -q "Pull it again" err.txt || { tail -n 3 err.txt; fail "$c didn't say to pull again"; return 1; }
+  done
+  [ "$(gen)" = "$g" ] || fail "HEAD moved"
+}
+itemspp8() { # (#899 part 2) status of a sub-path folder lists its changes under /d, against the subtree it last matched,
+  # and says when HEAD's /d has changed since
+  expect 0 $B pull d --to S || return 1
+  echo more > S/new && expect 0 $B status S || return 1
+  grep -q "+ /d/new" out.txt || { cat out.txt; fail "status didn't list + /d/new"; return 1; }
+  ! grep -q "HEAD's /d has changed" out.txt || { fail "status said HEAD's /d changed when it hadn't"; return 1; }
+  echo theirs > A/d/k && expect 0 $B push A || return 1
+  expect 0 $B status S || return 1
+  grep -q "HEAD's /d has changed" out.txt || { cat out.txt; fail "status didn't say HEAD's /d changed"; }
+}
+itemspq1() { # (#979 Codex 1) deletions in a sub-path folder count as changes: a deleted file is pushed (not brought
+  # back), also when HEAD's /d changed meanwhile (then both changed: exit 4, and b stays deleted); a deleted symlink too
+  mkdir -p A/d && echo a > A/d/a && echo b > A/d/b && ln -s a A/d/current && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  rm S/b && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ ! -e V/d/b ] && [ "$(cat V/d/a)" = a ] || { fail "sync didn't push the deletion of b"; return 1; }
+  rm S/current && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ ! -L V/d/current ] || { fail "sync didn't push the deletion of the symlink"; return 1; }
+  expect 0 $B pull --to A --delete || return 1
+  echo theirs > A/d/a && expect 0 $B push A || return 1
+  rm S/k && expect 4 $B sync S || return 1
+  [ ! -e S/k ] || fail "the deleted file came back"
+}
+itemspq2() { # (#979 Codex 2) a new empty directory in a sub-path folder is a change: alone it is pushed; with HEAD's /d
+  # changed too, sync stops (exit 4) and the directory stays
+  expect 0 $B pull d --to S || return 1
+  mkdir S/empty && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ -d V/d/empty ] || { fail "sync didn't push the new empty directory"; return 1; }
+  mkdir S/empty2
+  expect 0 $B pull --to A --delete || return 1
+  echo theirs > A/d/k && expect 0 $B push A || return 1
+  expect 4 $B sync S || return 1
+  [ -d S/empty2 ] || fail "the new empty directory was removed"
+}
+itemspq3() { # (#979 Codex 3) a push right after a sub-path pull changes nothing: HEAD doesn't move, and /d keeps its
+  # mode (0700) though the folder itself was made with another
+  chmod 700 A/d && expect 0 $B push A || return 1
+  local g; g=$(gen)
+  expect 0 $B pull d --to S || return 1
+  expect 0 $B push S || return 1
+  [ "$(gen)" = "$g" ] || { fail "a push with nothing changed moved HEAD"; return 1; }
+  echo more > S/new && expect 0 $B push S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 700 ] || fail "/d's mode became $(stat -c %a V/d)"
+}
+itemspq4() { # (#979 Codex 4) HEAD's /d replaced by a file: sync and status of S refuse (exit 4), changing nothing in S or HEAD;
+  # push --force puts the folder back and says it replaced a non-directory
+  expect 0 $B pull d --to S || return 1
+  expect 0 $B pull --to A --delete || return 1
+  rm -rf A/d && echo now-a-file > A/d && expect 0 $B push A || return 1
+  local g; g=$(gen)
+  expect 4 $B sync S || return 1
+  grep -q "no longer a directory" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
+  [ "$(cat S/k)" = keep ] && [ ! -e S/d ] && [ "$(gen)" = "$g" ] || { fail "the refused sync changed S or HEAD"; return 1; }
+  expect 4 $B status S || return 1
+  grep -q "no longer a directory" err.txt || { tail -n 3 err.txt; fail "status didn't say why"; return 1; }
+  expect 0 $B push S --force || return 1
+  grep -q "not a directory in HEAD" out.txt || { tail -n 3 out.txt; fail "push --force didn't say it replaced a file"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/d/k)" = keep ] || fail "push --force didn't put the folder back"
+}
+itemspq5() { # (#979 Codex round 2) a timestamp-only edit in a sub-path folder is pushed: HEAD moves, and a fresh pull
+  # has the new mtime
+  expect 0 $B pull d --to S || return 1
+  local g; g=$(gen)
+  backdate S/k || { fail "couldn't set the mtime"; return 1; }
+  local want; want=$(mt S/k)
+  expect 0 $B push S || return 1
+  [ "$(gen)" != "$g" ] || { fail "a push of a timestamp-only edit didn't move HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(mt V/d/k)" = "$want" ] || fail "a fresh pull has mtime $(mt V/d/k), not $want"
+}
+itemspq6() { # (#979 Codex round 2) a tag-only edit (an extended attribute, user.xdg.tags) in a sub-path folder is pushed:
+  # HEAD moves, and a fresh pull has the tag
+  expect 0 $B pull d --to S || return 1
+  python3 -c 'import os; os.setxattr("S/k", "user.xdg.tags", b"red")' 2>/dev/null || { echo "(spq6) skipped: no user xattrs here"; return 0; }
+  local g; g=$(gen)
+  expect 0 $B push S || return 1
+  [ "$(gen)" != "$g" ] || { fail "a push of a tag-only edit didn't move HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(python3 -c 'import os; print(os.getxattr("V/d/k", "user.xdg.tags").decode())' 2>/dev/null)" = red ] || fail "a fresh pull lacks the tag"
+}
+itemspq7() { # (#979 TESTS round 3) a chmod of the sub-path folder itself is pushed: HEAD moves, and a fresh pull has /d
+  # at the new mode (the pull sets the folder's own mode from /d's, so a push right after it changes nothing: spq3)
+  expect 0 $B pull d --to S || return 1
+  local g; g=$(gen)
+  chmod 700 S && expect 0 $B push S || return 1
+  [ "$(gen)" != "$g" ] || { fail "a push of a chmod of the folder itself didn't move HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 700 ] || fail "/d's mode is $(stat -c %a V/d), not 700"
+}
+itemspq8() { # (#979 TESTS round 3) a timestamp-only edit of the sub-path folder itself is pushed
+  expect 0 $B pull d --to S || return 1
+  local g; g=$(gen)
+  backdate S || { fail "couldn't set the folder's mtime"; return 1; }
+  local want; want=$(mt S)
+  expect 0 $B push S || return 1
+  [ "$(gen)" != "$g" ] || { fail "a push of the folder's own new mtime didn't move HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(mt V/d)" = "$want" ] || fail "/d's mtime is $(mt V/d), not $want"
+}
+itemspq9() { # (#979 TESTS round 3) a tag (user.xdg.tags) on the sub-path folder itself is pushed, and a sub-path pull
+  # into a new folder sets it there too
+  expect 0 $B pull d --to S || return 1
+  python3 -c 'import os; os.setxattr("S", "user.xdg.tags", b"blue")' 2>/dev/null || { echo "(spq9) skipped: no user xattrs here"; return 0; }
+  local g; g=$(gen)
+  expect 0 $B push S || return 1
+  [ "$(gen)" != "$g" ] || { fail "a push of a tag on the folder itself didn't move HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(python3 -c 'import os; print(os.getxattr("V/d", "user.xdg.tags").decode())' 2>/dev/null)" = blue ] || { fail "a fresh pull lacks /d's tag"; return 1; }
+  expect 0 $B pull d --to S2 || return 1
+  [ "$(python3 -c 'import os; print(os.getxattr("S2", "user.xdg.tags").decode())' 2>/dev/null)" = blue ] || fail "a sub-path pull didn't set the folder's own tag"
+}
+itemspq10() { # (#979 Codex round 4) a change to /d's own mode in HEAD makes a push of S stale (exit 3), and /d keeps it
+  expect 0 $B pull d --to S || return 1
+  chmod 700 A/d && expect 0 $B push A || return 1
+  local g; g=$(gen)
+  expect 3 $B push S || return 1
+  [ "$(gen)" = "$g" ] || { fail "a stale push moved HEAD"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 700 ] || fail "/d's mode became $(stat -c %a V/d)"
+}
+itemspq11() { # (#979 Codex round 4) a chmod of S is a local change for sync: alone it is pushed; with HEAD's /d changed
+  # too, sync stops (exit 4) and S keeps its mode
+  expect 0 $B pull d --to S || return 1
+  chmod 700 S && expect 0 $B sync S || return 1
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 700 ] || { fail "sync didn't push the folder's chmod"; return 1; }
+  chmod 750 S
+  expect 0 $B pull --to A --delete || return 1
+  echo theirs > A/d/k && expect 0 $B push A || return 1
+  expect 4 $B sync S || return 1
+  [ "$(stat -c %a S)" = 750 ] && [ "$(cat S/k)" = keep ] || fail "the refused sync changed S"
+}
+itemspq12() { # (#979 Codex round 4) a tag removed from /d in HEAD is removed from S by a sub-path pull, and a push after it
+  # changes nothing
+  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"blue")' 2>/dev/null || { echo "(spq12) skipped: no user xattrs here"; return 0; }
+  expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  python3 -c 'import os; os.removexattr("A/d", "user.xdg.tags")' && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S --delete || return 1
+  python3 -c 'import os,sys; sys.exit("user.xdg.tags" in os.listxattr("S"))' || { fail "S kept the tag HEAD's /d no longer has"; return 1; }
+  local g; g=$(gen)
+  expect 0 $B push S || return 1
+  [ "$(gen)" = "$g" ] || fail "a push after the pull moved HEAD"
+}
+itemspq13() { # (#979 Codex round 4 backlog) a read-only (0555), tagged /d: a sub-path pull gives S both, a push after it
+  # changes nothing, and a second pull into S works
+  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"ro")' 2>/dev/null || { echo "(spq13) skipped: no user xattrs here"; return 0; }
+  chmod 555 A/d && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1
+  [ "$(stat -c %a S)" = 555 ] || { fail "S's mode is $(stat -c %a S), not 555"; return 1; }
+  [ "$(python3 -c 'import os; print(os.getxattr("S", "user.xdg.tags").decode())' 2>/dev/null)" = ro ] || { fail "S lacks the tag"; return 1; }
+  local g; g=$(gen)
+  expect 0 $B push S || return 1
+  [ "$(gen)" = "$g" ] || { fail "a push after the pull moved HEAD"; return 1; }
+  expect 0 $B pull d --to S --delete || return 1
+  [ "$(cat S/k)" = keep ] && [ "$(stat -c %a S)" = 555 ] || fail "a second pull into the read-only S failed or changed its mode"
+}
+itemspq14() { # (#979 SEC round 4) a --to that is a symlink to a directory: the directory it leads to takes /d's own mode
+  # and tag, as it takes /d's files
+  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"via")' 2>/dev/null || { echo "(spq14) skipped: no user xattrs here"; return 0; }
+  chmod 750 A/d && expect 0 $B push A || return 1
+  mkdir R && ln -s R L && expect 0 $B pull d --to L || return 1
+  [ "$(cat R/k)" = keep ] && [ "$(stat -c %a R)" = 750 ] || { fail "R's files or mode aren't /d's"; return 1; }
+  [ "$(python3 -c 'import os; print(os.getxattr("R", "user.xdg.tags").decode())' 2>/dev/null)" = via ] || fail "R lacks /d's tag"
+}
+itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
+  # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
+  expect 0 $B pull --to C || return 1
+  mkdir C/empty
+  echo BBBB > A/x && expect 0 $B push A || return 1
+  expect 0 $B sync C || return 1
+  [ -d C/empty ] || { fail "the sync removed the new empty directory"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ -d V/empty ] && [ "$(cat V/x)" = BBBB ] || fail "HEAD lacks the empty directory or the other side's change"
 }
 itemsp2() { # (#913 Codex 2) an older CLI rewrites the folder state without the prefix it doesn't know: the sentinel base
   # alone still marks S, and push --force refuses it
@@ -1222,7 +1491,8 @@ itemsp7() { # (#913 Codex round 2) two pulls into one folder at once: a whole pu
   [ "$(cat V/z)" = z ] && [ "$(cat V/d/k)" = keep ] || fail "HEAD lost files"
 }
 itemsp6() { # (#913 Codex 1) two commands update the folder state at once: a whole pull into W holds after reading the
-  # state, and a sub-path pull into S runs meanwhile. S's mark survives W's write, and push --force of S refuses
+  # state, and a sub-path pull into S runs meanwhile. S's mark survives W's write: push --force of S sends only /d
+  # (#899 part 2), and HEAD keeps everything outside it
   needhooks || return 1
   local g; g=$(gen)
   mkdir -p W && echo ready > W/sig
@@ -1231,9 +1501,10 @@ itemsp6() { # (#913 Codex 1) two commands update the folder state at once: a who
   [ "$(head -c 4 W/sig)" = XXXX ] || { wait $wp; tail -n 3 w.err; fail "the whole pull never reached its state write"; return 1; }
   $B pull d --to S >out.txt 2>err.txt || { wait $wp; tail -n 3 err.txt; fail "the sub-path pull failed"; return 1; }
   wait $wp || { tail -n 3 w.err; fail "the whole pull failed"; return 1; }
-  $B push S --force >out.txt 2>err.txt && { fail "push --force of S succeeded: W's state write dropped S's mark"; return 1; }
-  grep -q "holds only /d of the volume" err.txt || { tail -n 3 err.txt; fail "the refusal didn't say why"; return 1; }
-  [ "$(gen)" = "$g" ] || fail "HEAD moved"
+  echo more > S/new && expect 0 $B push S --force || return 1
+  grep -q "into /d" out.txt || { tail -n 3 out.txt; fail "push --force of S didn't push into /d: W's state write dropped S's mark"; return 1; }
+  rm -rf V && expect 0 $B pull --to V || return 1
+  [ "$(cat V/x)" = AAAA ] && [ "$(cat V/z)" = z ] && [ "$(cat V/d/new)" = more ] && [ ! -e V/new ] || fail "HEAD lost files outside /d, or S landed at the root"
 }
 itemsc1() { # (#898) a pull that clearly won't fit refuses before changing anything (free space faked by the hook; the
   # plan is made dry, so not even a folder is made):
@@ -1624,9 +1895,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21})"

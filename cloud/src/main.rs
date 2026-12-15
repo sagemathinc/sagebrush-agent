@@ -851,6 +851,19 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
     Ok(())
 }
 
+/// Forget the folder `dir` (its entry in the state file), as if it had never been pulled or synced here.
+fn drop_state(c: &Conf, dir: &Path) -> Result<()> {
+    let p = state_path(c);
+    let _lock = state_lock(&p)?;
+    let mut st = load_state_checked(c)?;
+    if st.remove(&dir.to_string_lossy().to_string()).is_some() {
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&st)?)?;
+        std::fs::rename(tmp, p)?;
+    }
+    Ok(())
+}
+
 // ---------- helpers ----------
 
 fn now() -> u64 {
@@ -1878,10 +1891,19 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
+    // (the topmost directory this pull makes for the folder, if any: removed again, with those below it, when the pull
+    //  is only planned or is refused before changing anything, so either leaves the destination as it found it (#970
+    //  item 4))
+    let made_from: Option<PathBuf> = if node.is_dir() && !target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        target.ancestors().take_while(|a| !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_err()).last().map(Path::to_path_buf)
+    } else {
+        None
+    };
     if node.is_dir() {
         std::fs::create_dir_all(&target)?;
         check_case_collisions(repo, &node, &target, !plan)?;
     }
+    let made_canon = made_from.as_ref().and_then(|_| std::fs::canonicalize(&target).ok());
     // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
     //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
     //  It records no base, so push, sync and status refuse it instead of taking it for the whole volume. A single file
@@ -1933,7 +1955,8 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         _ => None,
     };
     // (free space is read where the files will land: the folder, or a single file's directory)
-    let space_at = if node.is_dir() { target.clone() } else { target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")) };
+    //  (a file that is already there is measured itself: it may be on a filesystem of its own, a bind mount, #970 item 2)
+    let space_at = if node.is_dir() || target.exists() { target.clone() } else { target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")) };
     let sub = (!rel.is_empty()).then(|| (rel, sub_base.as_deref()));
     let restored = restore_folder(s, repo, whole.as_deref(), sub, &space_at, &snap, ls, &dest, &mut ropts, plan, out);
     #[cfg(unix)]
@@ -1941,9 +1964,24 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
     }
-    if let (Err(e), Some(prev)) = (&restored, before_mark) {
-        if e.downcast_ref::<NothingChanged>().is_some() {
-            set_state(s.c, &std::fs::canonicalize(&target)?, prev)?;
+    let refused = matches!(&restored, Err(e) if e.downcast_ref::<NothingChanged>().is_some());
+    if refused {
+        match before_mark {
+            Some(prev) => set_state(s.c, &std::fs::canonicalize(&target)?, prev)?,
+            // (the mark was this folder's first state: forgotten again)
+            None if !plan && !rel.is_empty() && node.is_dir() => drop_state(s.c, &std::fs::canonicalize(&target)?)?,
+            None => {}
+        }
+    }
+    if refused || (plan && restored.is_ok()) {
+        if let (Some(top), Some(canon)) = (&made_from, &made_canon) {
+            // (only directories still empty: anything else in them isn't this pull's)
+            let depth = target.ancestors().take_while(|a| a != top).count() + 1;
+            for d in canon.ancestors().take(depth) {
+                if std::fs::remove_dir(d).is_err() {
+                    break;
+                }
+            }
         }
     }
     let (counts, bytes, stamp) = restored?;

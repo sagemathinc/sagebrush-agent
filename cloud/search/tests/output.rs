@@ -123,7 +123,10 @@ fn o2_lines_agree_with_rg_when_installed() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-fn text_files(n: usize, lines_each: usize) -> (Vec<Vec<u8>>, BTreeMap<Vec<u8>, Vec<u8>>) {
+type Paths = Vec<Vec<u8>>;
+type Contents = BTreeMap<Vec<u8>, Vec<u8>>;
+
+fn text_files(n: usize, lines_each: usize) -> (Paths, Contents) {
     let files: BTreeMap<Vec<u8>, Vec<u8>> = (0..n).map(|i| {
         let body: String = (0..lines_each).map(|j| format!("hit {i}-{j} {}\n", "x".repeat(j % 7))).collect();
         (format!("f{i:03}.txt").into_bytes(), body.into_bytes())
@@ -237,7 +240,7 @@ fn o5_notebooks_match_their_decoded_cells() {
         let re = Regex::builder().build_from_hir(p.hir()).unwrap();
         let (raw, cells) = notebook(&mut r, p.hir());
         let path = b"nb/t.ipynb".to_vec();
-        let res = collect(&p, &[path.clone()], &mut |_| Some(raw.clone()), Mode::Lines, &Caps::none(), &never);
+        let res = collect(&p, std::slice::from_ref(&path), &mut |_| Some(raw.clone()), Mode::Lines, &Caps::none(), &never);
         assert!(res.extractor_failed.is_empty());
         let want: BTreeSet<(usize, u64, u64)> = cells.iter().enumerate()
             .flat_map(|(c, src)| reference_lines(&re, src.as_bytes()).into_iter().map(move |(l, col)| (c, l, col)))

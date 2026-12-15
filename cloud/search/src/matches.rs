@@ -175,9 +175,17 @@ fn cut(line: &[u8], col: usize, max: usize) -> (Vec<u8>, bool) {
     (line[start..start + max].to_vec(), true)
 }
 
-/// One text (a file, or one notebook cell): its matching lines.
-fn search_text(p: &Pattern, text: &[u8], cell: Option<usize>, mode: Mode, caps: &Caps, fm: &mut FileMatches,
-               budget: &mut usize, truncated: &mut BTreeSet<Truncation>) -> bool {
+/// What every text of one search shares.
+struct Run<'a> {
+    p: &'a Pattern,
+    mode: Mode,
+    caps: &'a Caps,
+}
+
+/// One text (a file, or one notebook cell): its matching lines. True when the result budget ran out.
+fn search_text(run: &Run, text: &[u8], cell: Option<usize>, fm: &mut FileMatches, budget: &mut usize,
+               truncated: &mut BTreeSet<Truncation>) -> bool {
+    let (p, mode, caps) = (run.p, run.mode, run.caps);
     let ls = lines(text);
     for (i, line) in ls.iter().enumerate() {
         let Some(col) = p.find_in_line(line) else { continue };
@@ -216,6 +224,7 @@ pub fn collect(p: &Pattern, paths: &[Vec<u8>], read: &mut dyn FnMut(&[u8]) -> Op
                caps: &Caps, out_of_time: &dyn Fn() -> bool) -> Results {
     let mut out = Results::default();
     let mut budget = caps.max_result_bytes;
+    let run = Run { p, mode, caps };
     for (i, path) in paths.iter().enumerate() {
         let stop = if out_of_time() {
             Some(Truncation::Time)
@@ -254,19 +263,17 @@ pub fn collect(p: &Pattern, paths: &[Vec<u8>], read: &mut dyn FnMut(&[u8]) -> Op
                 fm.kind = FileKind::Notebook;
                 for c in 0..e.cells.len() {
                     let before = fm.count;
-                    over = search_text(p, e.cell_text(c), Some(e.cells[c].0), mode, caps, &mut fm, &mut budget,
+                    over = search_text(&run, e.cell_text(c), Some(e.cells[c].0), &mut fm, &mut budget,
                                        &mut out.truncated_by);
                     if over || (mode == Mode::FilesWithMatches && fm.count > before) {
                         break;
                     }
                 }
             }
-            None => over = search_text(p, &bytes, None, mode, caps, &mut fm, &mut budget, &mut out.truncated_by),
+            None => over = search_text(&run, &bytes, None, &mut fm, &mut budget, &mut out.truncated_by),
         }
+        // (in -l mode the search stopped at the first match, so count is 1)
         if fm.count > 0 {
-            if mode == Mode::FilesWithMatches {
-                fm.count = 1;
-            }
             out.files.push(fm);
         }
         if over {

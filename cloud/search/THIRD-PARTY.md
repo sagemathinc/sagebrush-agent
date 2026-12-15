@@ -20,6 +20,7 @@ listed). All are permissively licensed. Versions are pinned by `Cargo.lock`. Reg
 | globset | 0.4.22 | Unlicense OR MIT |
 | hmac | 0.12.1 | MIT OR Apache-2.0 |
 | ignore | 0.4.35 | Unlicense OR MIT |
+| itoa | 1.0.19 | MIT OR Apache-2.0 |
 | libc | 0.2.191 | MIT OR Apache-2.0 |
 | log | 0.4.35 | MIT OR Apache-2.0 |
 | memchr | 2.8.4 | Unlicense OR MIT |
@@ -28,8 +29,10 @@ listed). All are permissively licensed. Versions are pinned by `Cargo.lock`. Reg
 | regex-automata | 0.4.19 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.12 | MIT OR Apache-2.0 |
 | same-file | 1.0.6 | Unlicense/MIT |
+| serde | 1.0.230 | MIT OR Apache-2.0 |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.230 | MIT OR Apache-2.0 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | subtle | 2.6.1 | BSD-3-Clause |
 | syn | 3.0.10 | MIT OR Apache-2.0 |
@@ -39,8 +42,11 @@ listed). All are permissively licensed. Versions are pinned by `Cargo.lock`. Reg
 | winapi-util | 0.1.11 | Unlicense OR MIT |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
+| zmij | 1.0.23 | MIT |
 
 Direct dependencies and why:
 - `regex-syntax`: the regex parser; the planner reads its HIR, and verification compiles the same HIR.
 - `hmac`, `sha2`: keyed names and the test sealer (production sealing is the rustic_core fork's `seal_extension`, phase 2).
+- `regex-automata`: verification on the real bytes (rg's regex engine), compiled from the planner's HIR.
+- `serde`, `serde_json`: the `.ipynb` extractor (typed parsing; outputs are skipped unbuilt).
 - `ignore`: path filters with rg's own `-g` semantics (its gitignore-style overrides); its directory-walking parts are unused here.

@@ -120,3 +120,35 @@ impl SnapshotData for Snap<'_> {
         self.0.values().flat_map(|b| chunks(b).into_iter()).find(|c| id(c) == *want).map(|c| c.to_vec())
     }
 }
+
+/// A snapshot that owns its files (for closures that must be 'static, like a store hook).
+pub struct OwnedSnap(pub Files);
+
+impl Snapshot for OwnedSnap {
+    fn file(&self, path: &[u8]) -> Option<FileNode> {
+        Snap(&self.0).file(path)
+    }
+}
+
+impl SnapshotData for OwnedSnap {
+    fn blob(&self, id: &BlobId) -> Option<Vec<u8>> {
+        Snap(&self.0).blob(id)
+    }
+}
+
+/// A merge check over every file of a state the index covers (nothing changed since).
+pub struct Check {
+    snap: OwnedSnap,
+    sample: Vec<Vec<u8>>,
+    changed: std::collections::BTreeSet<Vec<u8>>,
+}
+
+impl Check {
+    pub fn all(files: &Files) -> Check {
+        Check { sample: files.keys().cloned().collect(), snap: OwnedSnap(files.clone()), changed: Default::default() }
+    }
+
+    pub fn view(&self) -> MergeCheck<'_> {
+        MergeCheck { snap: &self.snap, sample: &self.sample, changed: &self.changed }
+    }
+}

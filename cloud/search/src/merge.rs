@@ -6,6 +6,8 @@
 //!   segment may reuse a blob without re-indexing it), and their rows folded by POSITION in the manifest: for a path,
 //!   the latest push's row wins. A run at the start of the manifest drops Del rows (nothing earlier can hold an Add
 //!   for them).
+//! - **Verify:** before committing, every merge runs `verify_index` on sampled files against the view it would leave;
+//!   any finding refuses the merge (a forged or broken index is never folded into a bigger one).
 //! - **Commit:** the merged segment is written create-only, then the manifest is compare-and-swapped with the run
 //!   replaced in place. A lost swap leaves the new segment unreferenced (retention collects it); the inputs stay
 //!   referenced or are only unreferenced. A merge never deletes or overwrites any object, so it runs with credentials
@@ -18,6 +20,7 @@ use crate::manifest::{read_manifest, SegmentEntry, MANIFEST};
 use crate::search::{open_segment, IndexError, SegmentReader};
 use crate::seal::Sealer;
 use crate::store::{Store, StoreError};
+use crate::verify::{verify_index, Finding, SnapshotData};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -94,10 +97,22 @@ pub enum MergeOutcome {
     Merged { range: Range<usize>, name: String },
     /// Another writer moved the manifest first; the merged segment is left unreferenced. Try again.
     Lost,
+    /// `verify_index` found the index lying about sampled files (a forgery, or a bug): nothing is committed.
+    Refused { findings: Vec<Finding> },
 }
 
-/// One merge, if the manifest calls for one: build, write create-only, compare-and-swap the manifest.
-pub fn merge_step(store: &dyn Store, sealer: &dyn Sealer, params: Params, random_id: [u8; 16])
+/// What every merge verifies before it commits: `verify_index` over `sample` (paths of `snap`, which the merging
+/// client holds), against the view the merge would leave. `changed` lists the paths of `snap` that differ from the
+/// manifest's `covers_snapshot`; they aren't the index's to vouch for. The caller samples (say 32 random files).
+pub struct MergeCheck<'a> {
+    pub snap: &'a dyn SnapshotData,
+    pub sample: &'a [Vec<u8>],
+    pub changed: &'a BTreeSet<Vec<u8>>,
+}
+
+/// One merge, if the manifest calls for one: build, write create-only, verify the resulting view against sampled
+/// files, then compare-and-swap the manifest.
+pub fn merge_step(store: &dyn Store, sealer: &dyn Sealer, params: Params, random_id: [u8; 16], check: &MergeCheck)
                   -> Result<MergeOutcome, IndexError> {
     let Some((m, tag)) = read_manifest(store, sealer)? else { return Ok(MergeOutcome::Nothing) };
     let Some(range) = plan_merge(&m.segments) else { return Ok(MergeOutcome::Nothing) };
@@ -106,6 +121,24 @@ pub fn merge_step(store: &dyn Store, sealer: &dyn Sealer, params: Params, random
         .collect::<Result<Vec<_>, _>>()?;
     let built = merge_segments(&segs, params, sealer, random_id, range.start == 0)?;
     store.put_new(&built.name, &built.bytes)?;
+    // the view this merge would leave: everything before the run, the merged segment, everything after
+    let mut view = Vec::with_capacity(m.segments.len() - range.len() + 1);
+    let mut findings = Vec::new();
+    for (i, e) in m.segments.iter().enumerate() {
+        if i == range.start {
+            view.push(open_segment(store, sealer, &built.name)?);
+        }
+        if !range.contains(&i) {
+            match open_segment(store, sealer, &e.name) {
+                Ok(s) => view.push(s),
+                Err(err) => findings.push(Finding::Unreadable(i, err)),
+            }
+        }
+    }
+    findings.extend(verify_index(&view, check.snap, check.sample, check.changed));
+    if !findings.is_empty() {
+        return Ok(MergeOutcome::Refused { findings });
+    }
     let mut next = m.clone();
     next.segments.splice(range.clone(), [SegmentEntry { name: built.name.clone(), docs: built.n_docs, rows: built.n_rows }]);
     match store.put_if(MANIFEST, &sealer.seal(&next.encode()), Some(&tag)) {

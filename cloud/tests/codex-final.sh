@@ -1707,6 +1707,45 @@ itemrs2() { # (#910) a pull as root doesn't restore setuid or setgid bits, and s
   [ "$got" = "755 755 " ] || { fail "a pull as root restored the modes $got"; return 1; }
   [ "$said" = 1 ] || fail "the pull as root didn't say it left the bits out"
 }
+itemdm1() { # a sub-path folder's own mode is recorded and restored in the encoding every other directory's is: a setgid,
+  # sticky folder (3775) pushed from S comes back 3775 in a whole pull and in a sub-path pull, and as root without its
+  # setgid bit (1775, as for files, #910)
+  expect 0 $B pull d --to S || return 1
+  chmod 3775 S
+  [ "$(stat -c %a S)" = 3775 ] || { echo "(dm1) skipped: setgid/sticky can't be set here"; return 0; }
+  expect 0 $B push S || return 1
+  expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/d)" = 3775 ] || { fail "a whole pull gave /d the mode $(stat -c %a V/d)"; return 1; }
+  expect 0 $B pull d --to S2 || return 1
+  [ "$(stat -c %a S2)" = 3775 ] || { fail "a sub-path pull gave the folder the mode $(stat -c %a S2)"; return 1; }
+  sudo -n true 2>/dev/null || { echo "(dm1) as root: skipped (no passwordless sudo)"; return 0; }
+  mkdir -p rh && chmod 700 rh
+  sudo -n env HOME="$PWD/rh" SBCLOUD_CREDS="$SBCLOUD_CREDS" SBCLOUD_BUCKET="$SBCLOUD_BUCKET" SBCLOUD_NAME="$SBCLOUD_NAME" \
+    SBCLOUD_PASSWORD="$SBCLOUD_PASSWORD" SBCLOUD_FAST_PULL=0 $B pull d --to S3 >out.txt 2>err.txt; local rc=$?
+  local got; got="$(stat -c %a S3 2>&1)"
+  sudo -n rm -rf S3 rh
+  [ $rc = 0 ] || { tail -n 3 out.txt err.txt; fail "the sub-path pull as root exited $rc"; return 1; }
+  [ "$got" = 1775 ] || fail "a sub-path pull as root gave the folder the mode $got"
+}
+itemdm2() { # (#999 Codex) a pull as root leaves a setgid directory (2775) without the bit, and an unchanged sync as root
+  # then pushes nothing: the volume keeps 2775 (a later pull as the user restores it)
+  sudo -n true 2>/dev/null || { echo "(dm2) skipped: no passwordless sudo"; return 0; }
+  mkdir -p A/g && echo f > A/g/f && chmod 2775 A/g
+  [ "$(stat -c %a A/g)" = 2775 ] || { echo "(dm2) skipped: setgid can't be set here"; return 0; }
+  expect 0 $B push A || return 1
+  local g1; g1=$(gen)
+  mkdir -p rh && chmod 700 rh
+  local as_root="sudo -n env HOME=$PWD/rh SBCLOUD_CREDS=$SBCLOUD_CREDS SBCLOUD_BUCKET=$SBCLOUD_BUCKET SBCLOUD_NAME=$SBCLOUD_NAME SBCLOUD_PASSWORD=$SBCLOUD_PASSWORD SBCLOUD_FAST_PULL=0"
+  $as_root $B pull --to R >out.txt 2>err.txt || { sudo -n rm -rf R rh; tail -n 3 out.txt err.txt; fail "the pull as root failed"; return 1; }
+  local m; m=$(stat -c %a R/g)
+  $as_root $B sync R >out.txt 2>err.txt; local rc=$?
+  sudo -n rm -rf R rh
+  [ "$m" = 775 ] || { fail "the pull as root gave g the mode $m"; return 1; }
+  [ $rc = 0 ] || { tail -n 3 out.txt err.txt; fail "the unchanged sync as root exited $rc"; return 1; }
+  [ "$(gen)" = "$g1" ] || { fail "the unchanged sync as root pushed (generation $g1 -> $(gen))"; return 1; }
+  expect 0 $B pull --to V || return 1
+  [ "$(stat -c %a V/g)" = 2775 ] || fail "after it, a pull as the user gave g the mode $(stat -c %a V/g)"
+}
 itemwq1() { # (#979 Codex 2, whole folder) a new empty directory is a local change for a whole folder's sync too: with
   # HEAD changed meanwhile, the sync merges, and the directory stays (in the folder and in HEAD)
   expect 0 $B pull --to C || return 1
@@ -2210,9 +2249,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 fp1 rs2 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 fp1 rs2 dm1 dm2 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 fp1 rs2 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 fp1 rs2 dm1 dm2 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1})"

@@ -480,7 +480,10 @@ itemn9() { # a file replaced by cp -p (other bytes, same size and mtime, a new i
 }
 
 itemn6b() { # the folder that pushed, right after the push: its files are within the racy window, not proven
-  echo w > A/w; expect 0 $B push A || return 1
+  # (w's mtime is a minute ahead, so it is inside the window however late the push records its start on a loaded
+  #  machine; a write just before the push could fall outside it, and then proving it unchanged is right, #1033)
+  echo w > A/w && python3 -c 'import os,sys,time; t=time.time()+60; os.utime(sys.argv[1],(t,t))' A/w || { fail "setting the mtime failed"; return 1; }
+  expect 0 $B push A || return 1
   $B $FAST --json sync A > sync.json 2>sync.err || { tail -n 3 sync.err; fail "sync failed"; return 1; }
   [ "$(proven sync.json)" = False ] || fail "files changed within 2 s of the push's start were proven unchanged"
 }

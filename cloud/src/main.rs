@@ -1280,10 +1280,31 @@ fn sparse_of(c: &Conf, dir: &Path) -> Result<Option<(String, String)>> {
     }
 }
 
-/// What snapshot `snap` holds at volume path `root`: None if nothing; else whether it is a directory and its tree.
-fn subtree_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, root: &str) -> Result<Option<(bool, Option<rustic_core::TreeId>)>> {
+/// What snapshot `snap` holds at volume path `root`: None if nothing; else whether it is a directory, its tree, and
+/// what a push records of the entry itself (`entry_key`: its mode, mtime and extended attributes, say), so that a
+/// change to the prefix directory's own metadata counts as a change there too.
+type AtRoot = Option<(bool, Option<rustic_core::TreeId>, serde_json::Value)>;
+fn subtree_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, root: &str) -> Result<AtRoot> {
     let sn = snapshot(repo, snap)?;
-    Ok(repo.node_from_snapshot_and_path(&sn, root).ok().map(|n| (n.is_dir(), n.subtree)))
+    Ok(repo.node_from_snapshot_and_path(&sn, root).ok().map(|n| (n.is_dir(), n.subtree, entry_key(&n))))
+}
+
+/// Whether the folder's own mode, mtime or extended attributes differ from the directory node `n` it stands for.
+fn folder_meta_differs(dir: &Path, n: &rustic_core::repofile::Node) -> Result<bool> {
+    let md = std::fs::metadata(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if n.meta.mode.map(|m| m & 0o7777) != Some(md.permissions().mode() & 0o7777) {
+            return Ok(true);
+        }
+    }
+    if n.meta.mtime != md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok()) {
+        return Ok(true);
+    }
+    let mut want: Vec<(String, Vec<u8>)> = n.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
+    want.sort();
+    Ok(want != local_xattrs(dir))
 }
 
 fn set_prefix_base(c: &Conf, dir: &Path, prefix: &str, snap: &str) -> Result<()> {
@@ -1427,23 +1448,58 @@ fn entry_key(n: &rustic_core::repofile::Node) -> serde_json::Value {
 
 /// After a sub-path pull: the folder takes /<prefix>'s own mode, extended attributes and mtime (the restore sets those
 /// of what's in it, not of the folder itself), so the folder matches the subtree it stands for.
+///
+/// Done on the folder's resolved path (a `--to` that is a symlink: the directory it leads to, as the restore did),
+/// owner-writable while its extended attributes change (a read-only directory keeps its tags too), tags HEAD's node
+/// lacks removed, the mtime set by path (no open, so a mode without owner read doesn't stop it), and the mode last.
 fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Result<()> {
+    let target = std::fs::canonicalize(target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let now = std::fs::metadata(&target)?.permissions().mode() & 0o7777;
+        if now & 0o700 != 0o700 {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700))?;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        let want: Vec<(String, Vec<u8>)> = node.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
+        for (name, _) in local_xattrs(&target).into_iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)) {
+            let Ok(n) = std::ffi::CString::new(name) else { continue };
+            // SAFETY: NUL-terminated path and name.
+            let _ = unsafe { libc::lremovexattr(p.as_ptr(), n.as_ptr()) };
+        }
+        for (name, v) in &want {
+            let Ok(n) = std::ffi::CString::new(name.as_bytes()) else { continue };
+            // SAFETY: NUL-terminated path and name, and a buffer of the given length, all owned here.
+            let _ = unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+        }
+    }
+    #[cfg(unix)]
+    if let Some(t) = node.meta.mtime {
+        use std::os::unix::ffi::OsStrExt;
+        let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+        let times = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+            libc::timespec { tv_sec: t.as_second() as libc::time_t, tv_nsec: t.subsec_nanosecond() as libc::c_long },
+        ];
+        // SAFETY: a NUL-terminated path and two timespecs, all owned here.
+        if unsafe { libc::utimensat(libc::AT_FDCWD, p.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(unix))]
+    if let Some(t) = node.meta.mtime {
+        let t = std::time::SystemTime::try_from(t).map_err(|e| anyhow!("{e}"))?;
+        std::fs::File::open(&target)?.set_modified(t)?;
+    }
     #[cfg(unix)]
     if let Some(mode) = node.meta.mode {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o7777))?;
-    }
-    #[cfg(target_os = "linux")]
-    for x in &node.meta.extended_attributes {
-        use std::os::unix::ffi::OsStrExt;
-        let (Ok(p), Ok(n)) = (std::ffi::CString::new(target.as_os_str().as_bytes()), std::ffi::CString::new(x.name.as_bytes())) else { continue };
-        let v = x.value.clone().unwrap_or_default();
-        // SAFETY: NUL-terminated path and name, and a buffer of the given length, all owned here.
-        let _ = unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
-    }
-    if let Some(t) = node.meta.mtime {
-        let t = std::time::SystemTime::try_from(t).map_err(|e| anyhow!("{e}"))?;
-        std::fs::File::open(target)?.set_modified(t)?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode & 0o7777))?;
     }
     Ok(())
 }
@@ -1463,7 +1519,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
              replace /{prefix} with yours (only /{prefix}; theirs stay in history).",
             dir.display(), short(&head.snapshot), head.generation, head.host, short(pb), dir.display(), dir.display()))));
     }
-    if let Some((false, _)) = theirs {
+    if let Some((false, _, _)) = theirs {
         out.say(format!("/{prefix} is not a directory in HEAD {} (someone replaced it): {} replaces it with the folder; \
                          the old /{prefix} stays in history", short(&head.snapshot), if plan { "a push would" } else { "this push" }));
         out.put("replaces_non_directory", true);
@@ -1485,7 +1541,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     let hsnap = snapshot(&fresh, &head.snapshot)?;
     let our_node = prefix_node(&fresh, &hsnap, prefix, &ours, dir)?;
     let same = match (theirs, fresh.node_from_snapshot_and_path(&hsnap, &root).ok()) {
-        (Some((true, Some(t))), Some(h)) => {
+        (Some((true, Some(t), _)), Some(h)) => {
             entry_key(&h) == entry_key(&our_node) && same_entries(&fresh, t, our_node.subtree.unwrap_or(ours.tree))?
         }
         _ => false,
@@ -1534,7 +1590,16 @@ fn same_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, a: rustic_cor
 /// Whether a sub-path folder differs from its subtree in snapshot `pb` (a dry backup against it, deletions, modes).
 fn sparse_changed(s: &Session, dir: &Path, root: &str, pb: &str, hash: bool) -> Result<bool> {
     let dry = backup_at(s, dir, root, Some(pb), true, hash)?;
-    Ok(changes(&dry) > 0
+    // (the folder's own mode, mtime and extended attributes too, against /<prefix>'s own node in `pb`)
+    let own = with_trees!(s, r => {
+        let sn = snapshot(r, pb)?;
+        match r.node_from_snapshot_and_path(&sn, root) {
+            Ok(n) if n.is_dir() => folder_meta_differs(dir, &n)?,
+            _ => false,
+        }
+    });
+    Ok(own
+        || changes(&dry) > 0
         || with_trees!(s, r => deleted_since_at(r, pb, root, &dry)? || mode_changed_at(r, dir, pb, root)?)
         || paths_differ(s, dir, pb, root)?)
 }
@@ -1546,7 +1611,7 @@ fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash
     let root = format!("{VOL}/{prefix}");
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
-    if let Some((false, _)) = theirs {
+    if let Some((false, _, _)) = theirs {
         return Ok(Err(Both(format!(
             "/{prefix} is no longer a directory in HEAD {} (generation {}): someone replaced it, so {} can't follow it, \
              and nothing was changed. `sb-cloud push {} --force` puts the folder back at /{prefix} (the other version \
@@ -1594,7 +1659,7 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
         None => None,
     };
     let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
-    if let Some((false, _)) = theirs {
+    if let Some((false, _, _)) = theirs {
         eprintln!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
                    sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display());
         out.put("error", "not-a-directory");
@@ -1660,6 +1725,16 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     if !plan && !rel.is_empty() && node.is_dir() {
         set_state(s.c, &std::fs::canonicalize(&target)?, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
+    }
+    // (a sub-path folder takes /<prefix>'s own mode at the end of its pull (`restore_prefix_meta`), which may lack owner
+    //  write (0555): owner-writable while the restore writes into it, that mode set again afterwards)
+    #[cfg(unix)]
+    if !plan && !rel.is_empty() && node.is_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let now = std::fs::metadata(&target)?.permissions().mode() & 0o7777;
+        if now & 0o700 != 0o700 {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700))?;
+        }
     }
     let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();

@@ -3128,6 +3128,9 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
     // (#910: as root, no file is restored setuid or setgid: anyone who can write the volume (any of the account's
     //  devices, or a browser tab) could otherwise place a binary that root then restores with those bits. Cleared in the
     //  listing itself, so the plan, the restore and the local index all see the mode as restored, and said)
+    // (owners are never restored, on this path too: a single file pulled alone, or a system without the local index,
+    //  was restored with its recorded owner when run as root)
+    ropts.no_ownership = true;
     let root = running_as_root();
     let setid = if root { ls.clone().filter(|r| r.as_ref().is_ok_and(|(_, n)| n.meta.mode.is_some_and(|m| m & GO_MODE_SETID != 0))).count() } else { 0 };
     if setid > 0 {

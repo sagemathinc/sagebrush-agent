@@ -1676,7 +1676,12 @@ itemrs2() { # (#910) a pull as root doesn't restore setuid or setgid bits, and s
     SBCLOUD_PASSWORD="$SBCLOUD_PASSWORD" SBCLOUD_FAST_PULL=0 $B pull --to R >out.txt 2>err.txt; local rc=$?
   local got; got="$(stat -c %a R/suid R/sgid 2>&1 | tr '\n' ' ')"
   local said; said=$(grep -c "setuid and setgid bits of 2 file" out.txt)
-  sudo -n rm -rf R rh
+  # (a single file pulled alone as root: no setuid bit, and not the recorded owner either)
+  sudo -n env HOME="$PWD/rh" SBCLOUD_CREDS="$SBCLOUD_CREDS" SBCLOUD_BUCKET="$SBCLOUD_BUCKET" SBCLOUD_NAME="$SBCLOUD_NAME" \
+    SBCLOUD_PASSWORD="$SBCLOUD_PASSWORD" SBCLOUD_FAST_PULL=0 $B pull suid --to F1 >/dev/null 2>&1
+  local one; one="$(stat -c '%a %u' F1 2>&1)"
+  sudo -n rm -rf R rh F1
+  [ "$one" = "755 0" ] || { fail "a single file pulled as root came back as $one (mode, owner)"; return 1; }
   [ $rc = 0 ] || { tail -n 3 out.txt err.txt; fail "the pull as root exited $rc"; return 1; }
   [ "$got" = "755 755 " ] || { fail "a pull as root restored the modes $got"; return 1; }
   [ "$said" = 1 ] || fail "the pull as root didn't say it left the bits out"

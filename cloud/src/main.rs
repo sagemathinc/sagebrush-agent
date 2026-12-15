@@ -1329,9 +1329,12 @@ fn node_xattrs(n: &rustic_core::repofile::Node) -> Vec<(String, Vec<u8>)> {
 }
 
 /// The attributes a push records for the folder itself: HEAD's, if any, outside the user namespace (left as they
-/// are), and the folder's own user attributes (`local`), sorted.
-fn merged_folder_xattrs(head: Vec<(String, Vec<u8>)>, local: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
-    let mut x: Vec<(String, Vec<u8>)> = head.into_iter().filter(|(n, _)| !is_user_xattr(n)).chain(local.into_iter().filter(|(n, _)| is_user_xattr(n))).collect();
+/// are), and the folder's own user attributes (`local`), sorted. When the folder's mode differs from HEAD's
+/// (`mode_changed`), HEAD's access ACL is left out: it carries the old mode's bits (a restore applies it after the mode,
+/// and would give back access a chmod took away), so the new mode alone governs (#986 Codex).
+fn merged_folder_xattrs(head: Vec<(String, Vec<u8>)>, local: Vec<(String, Vec<u8>)>, mode_changed: bool) -> Vec<(String, Vec<u8>)> {
+    let keep = |n: &str| !is_user_xattr(n) && !(mode_changed && n == "system.posix_acl_access");
+    let mut x: Vec<(String, Vec<u8>)> = head.into_iter().filter(|(n, _)| keep(n)).chain(local.into_iter().filter(|(n, _)| is_user_xattr(n))).collect();
     x.sort();
     x
 }
@@ -1397,6 +1400,7 @@ fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &Snapsh
     if let Some(h) = repo.node_from_snapshot_and_path(hsnap, &root).ok().filter(|h| h.is_dir()) {
         node.meta = h.meta;
     }
+    let head_mode = node.meta.mode;
     let md = std::fs::metadata(dir)?;
     #[cfg(unix)]
     {
@@ -1405,7 +1409,8 @@ fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &Snapsh
     }
     node.meta.mtime = md.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
     // (the fork doesn't export the attribute type: built through its serde form, values in standard base64)
-    let x: Vec<serde_json::Value> = merged_folder_xattrs(node_xattrs(&node), local_xattrs(dir)).into_iter()
+    let mode_changed = head_mode.map(|m| m & 0o7777) != node.meta.mode.map(|m| m & 0o7777);
+    let x: Vec<serde_json::Value> = merged_folder_xattrs(node_xattrs(&node), local_xattrs(dir), mode_changed).into_iter()
         .map(|(n, v)| serde_json::json!({"name": n, "value": base64(&v)})).collect();
     node.meta.extended_attributes = serde_json::from_value(serde_json::Value::Array(x))?;
     node.subtree = Some(subtree);
@@ -3842,8 +3847,13 @@ mod path_tests {
         let head = vec![a("security.selinux", "label"), a("system.posix_acl_access", "acl"), a("user.xdg.tags", "old")];
         let local = vec![a("user.xdg.tags", "new"), a("user.other", "x")];
         assert_eq!(
-            merged_folder_xattrs(head, local),
+            merged_folder_xattrs(head.clone(), local.clone(), false),
             vec![a("security.selinux", "label"), a("system.posix_acl_access", "acl"), a("user.other", "x"), a("user.xdg.tags", "new")]
+        );
+        // (a changed mode: HEAD's access ACL, which carries the old mode's bits, is left out)
+        assert_eq!(
+            merged_folder_xattrs(head, local, true),
+            vec![a("security.selinux", "label"), a("user.other", "x"), a("user.xdg.tags", "new")]
         );
         assert!(is_user_xattr("user.a") && !is_user_xattr("system.posix_acl_access") && !is_user_xattr("security.selinux"));
     }

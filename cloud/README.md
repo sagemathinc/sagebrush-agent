@@ -111,7 +111,7 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
     ctime, so a skewed NFS or SMB server's clock is the one compared); otherwise it is read back like a written
     file. A server clock stepped backwards by more than 2 s during a pull is outside this guarantee (#884).
     A trusted or verified file whose metadata (permissions, mtime, extended attributes) already matches is left
-    untouched, so its ctime stays valid. Owners are never restored.
+    untouched, so its ctime stays valid. Owners are never restored, and a pull as root restores no setuid or setgid bit (anyone who can write the volume could otherwise place such a binary for root to restore; the pull says how many it left out).
   - **The index is a cache: deleting it is always safe.** A missing, damaged or other-version index makes the pull
     read every file, say why (`verify_all` in `--json`), and rebuild the index.
 - **Unreadable files stop a push:** a file or folder that can't be read would be missing from the snapshot, and so

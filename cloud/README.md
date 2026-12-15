@@ -91,7 +91,7 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
 - **Pulls verify content:** a file already in the folder is never trusted on size and mtime alone, so a pull never
   leaves other bytes behind. Every whole-folder pull (on unix) records what it proved in the folder's local index
   (below), and the next sync trusts a file only by its own record, never by a folder-wide time (#783).
-  - **Fast pulls (on by default on unix)** read only what may differ, for a whole-folder pull: a file the local index
+  - **Fast pulls (on by default on unix)** read only what may differ, for a whole-folder pull or a repeated sub-path pull (against the subtree the folder last matched): a file the local index
     vouches for, and HEAD didn't change, isn't read again. `--no-fast-pull` (or `SBCLOUD_FAST_PULL=0`, also `false`, `no` or `off` in any case, in the
     environment) makes a pull read every existing file, as before; a flag wins over the environment. `--fast-pull` is
     still accepted. Before this became the default, a 72-round trial of fast pulls found no mismatch.

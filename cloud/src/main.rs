@@ -127,17 +127,68 @@ struct Conf {
     password: String,
 }
 
-fn conf() -> Result<Conf> {
-    let path = std::env::var("SBCLOUD_CREDS").map_err(|_| anyhow!("set SBCLOUD_CREDS (an S3 credential file of key=value lines)"))?;
+/// The credential file's key=value lines (or key: value). Values are trimmed of surrounding whitespace and quotes, and
+/// one with a control character or any other non-printable byte is refused, naming only its key: values go into HTTP
+/// headers, where a stray CR or LF must never reach the client (#1008). An empty `session_token` is as good as none.
+fn parse_creds(text: &str) -> Result<BTreeMap<String, String>> {
     let mut creds = BTreeMap::new();
-    for line in std::fs::read_to_string(&path).with_context(|| format!("can't read the credential file {path}"))?.lines() {
+    for line in text.lines() {
         if let Some((k, v)) = line.split_once(['=', ':']) {
-            creds.insert(k.trim().to_string(), v.trim().trim_matches(['"', '\'']).to_string());
+            let k = k.trim().to_string();
+            let v = v.trim().trim_matches(['"', '\'']).to_string();
+            if v.chars().any(|c| c.is_control() || !(c.is_ascii_graphic() || c == ' ')) {
+                bail!("the credential file's {k} holds a control character or a non-printable byte; nothing was sent");
+            }
+            if k == "session_token" && v.is_empty() {
+                continue;
+            }
+            creds.insert(k, v);
         }
     }
     for k in ["access_key_id", "secret_access_key", "s3_endpoint"] {
         if !creds.contains_key(k) {
             bail!("the credential file lacks {k}");
+        }
+    }
+    Ok(creds)
+}
+
+/// A credential file others can read: said on stderr (its path only, never what it holds).
+fn warn_if_shared(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            eprintln!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// An S3 refusal of the credentials themselves, said plainly (#1008): expired, invalid or unknown temporary
+/// credentials, or access denied (outside the credential's scope, or revoked). None for any other error.
+fn credential_refusal(text: &str) -> Option<&'static str> {
+    if ["ExpiredToken", "InvalidToken", "InvalidAccessKeyId", "TokenRefreshRequired"].iter().any(|c| text.contains(c)) {
+        Some("the S3 credentials were refused: expired or invalid (temporary credentials?); get fresh ones")
+    } else if text.contains("AccessDenied") {
+        Some("the S3 credentials were refused: outside the credential's scope, or revoked")
+    } else if text.contains("PermissionDenied") || text.contains("status: 403") {
+        // (a response with no body to say why, as to a HEAD request: no guess at which)
+        Some("the S3 credentials were refused (the response gave no reason: expired, revoked, or outside their scope)")
+    } else {
+        None
+    }
+}
+
+fn conf() -> Result<Conf> {
+    let path = std::env::var("SBCLOUD_CREDS").map_err(|_| anyhow!("set SBCLOUD_CREDS (an S3 credential file of key=value lines)"))?;
+    warn_if_shared(Path::new(&path));
+    let creds = parse_creds(&std::fs::read_to_string(&path).with_context(|| format!("can't read the credential file {path}"))?)?;
+    // (none of them is ever shown: the access key id isn't secret, but nothing needs it in the output, #1008)
+    for k in ["secret_access_key", "session_token", "access_key_id"] {
+        if let Some(v) = creds.get(k) {
+            redact::register(v);
         }
     }
     let password = match std::env::var("SBCLOUD_PASSWORD") {
@@ -181,6 +232,11 @@ impl Conf {
     fn endpoint(&self) -> String {
         let e = &self.creds["s3_endpoint"];
         if e.contains("://") { e.clone() } else { format!("https://{e}") }
+    }
+    /// Plain HTTP to the endpoint: never, except in a build with the test hooks, to a loopback one (`http://127.0.0.1:`)
+    /// that plays S3 for the credential rows (#1008).
+    fn plain_http(&self) -> bool {
+        cfg!(feature = "test-index-hooks") && self.endpoint().starts_with("http://127.0.0.1:")
     }
     fn prefix(&self) -> String {
         match &self.vid {
@@ -305,8 +361,8 @@ impl Conf {
             region: "auto".into(),
             access_key_id: self.creds["access_key_id"].clone(),
             secret_access_key: self.creds["secret_access_key"].clone(),
-            session_token: None,
-            plain_http: false,
+            session_token: self.creds.get("session_token").cloned(),
+            plain_http: self.plain_http(),
         };
         redact::register(&d.secret_access_key);
         let be = s3::S3Backend::new(&d, s3::UploadPlan::default()).map_err(|e| anyhow!("S3 backend: {e}"))?;
@@ -323,8 +379,13 @@ impl Conf {
             .secret_access_key(&self.creds["secret_access_key"])
             .disable_config_load()
             .disable_ec2_metadata();
+        // (temporary credentials: their session token, #1008)
+        let b = match self.creds.get("session_token") {
+            Some(t) => b.session_token(t),
+            None => b,
+        };
         // (HTTP through the backup binary's own reqwest client, as its S3 backend does)
-        let client = s3::http_client(false).map_err(|e| anyhow!("HTTP client: {e}"))?;
+        let client = s3::http_client(self.plain_http()).map_err(|e| anyhow!("HTTP client: {e}"))?;
         let ctx = opendal::OperationContext::new()
             .with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client)));
         Ok(opendal::Operator::new(b)?.with_context(ctx))
@@ -403,7 +464,7 @@ fn trace(what: &str) {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     let t0 = T0.get_or_init(std::time::Instant::now);
     if std::env::var_os("SBCLOUD_TRACE").is_some() {
-        eprintln!("[{:7.3}s] {what}", t0.elapsed().as_secs_f64());
+        eprintln!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), redact::scrub(what));
     }
 }
 
@@ -910,7 +971,7 @@ struct Out {
 impl Out {
     fn say(&mut self, line: impl AsRef<str>) {
         if !self.json {
-            println!("{}", line.as_ref());
+            println!("{}", redact::scrub(line.as_ref()));
         }
     }
     fn put(&mut self, k: &str, v: impl Serialize) {
@@ -958,7 +1019,7 @@ impl Out {
             if self.json {
                 self.put("incomplete", true);
             } else {
-                writeln!(w, "(incomplete: the listing failed after {n} entries: {e})")?;
+                writeln!(w, "{}", redact::scrub(&format!("(incomplete: the listing failed after {n} entries: {e})")))?;
             }
         }
         w.flush()?;
@@ -981,9 +1042,10 @@ impl Out {
                 for (k, v) in &self.obj {
                     rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
                 }
-                writeln!(w, "{rest}}}")?;
+                // (every value through the credentials' redaction, #1009)
+                writeln!(w, "{}}}", redact::scrub(&rest))?;
             } else {
-                writeln!(w, "{}", serde_json::Value::Object(self.obj))?;
+                writeln!(w, "{}", redact::scrub(&serde_json::Value::Object(self.obj).to_string()))?;
             }
         }
         Ok(())
@@ -1036,6 +1098,23 @@ mod out_tests {
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(&lines[..3], ["f0", "f1", "f2"]);
         assert!(lines[3].starts_with("(incomplete: the listing failed after 3 entries"), "{s}");
+    }
+
+    #[test]
+    fn a_listing_failure_never_shows_a_registered_credential() {
+        crate::redact::register("FAKETOKENLISTING9");
+        for json in [false, true] {
+            let mut out = Out { json, obj: Default::default(), opened: false };
+            let mut w = Vec::new();
+            let items = (0..3u32).map(|i| if i < 1 { Ok(i) } else { Err(anyhow!("ExpiredToken: x-amz-security-token: FAKETOKENLISTING9")) });
+            let r = out.stream_to(&mut w, "items", items, |i| format!("f{i}"), |i| serde_json::json!({"path": format!("f{i}")}));
+            if let Err(e) = r {
+                out.put("error", e.to_string());
+            }
+            out.done_to(&mut w).unwrap();
+            let s = String::from_utf8(w).unwrap();
+            assert!(!s.contains("FAKETOKENLISTING9") && s.contains("ExpiredToken"), "{s}");
+        }
     }
 
     #[test]
@@ -4120,13 +4199,33 @@ fn bases(s: &Session, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
+/// The log lines `SBCLOUD_LOG` turns on, on stderr: every one passed through the credentials' redaction, and none from the
+/// request signer (reqsign, any target under it) below info, whose debug and trace lines print the key id, the secret
+/// and the session token (#1009 Codex).
+struct ScrubLogger(log::LevelFilter);
+
+impl log::Log for ScrubLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= self.0 && !(m.target().starts_with("reqsign") && m.level() > log::Level::Info)
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
+            eprintln!("{line}");
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn main() {
     trace("start");
     if let Ok(level) = std::env::var("SBCLOUD_LOG") {
-        // (local debugging only: rustic_core's and opendal's own log lines, with times)
-        let lf = match level.as_str() { "debug" => simplelog::LevelFilter::Debug, "trace" => simplelog::LevelFilter::Trace, _ => simplelog::LevelFilter::Info };
-        let cfg = simplelog::ConfigBuilder::new().set_time_format_rfc3339().set_time_offset_to_local().unwrap_or_else(|b| b).build();
-        let _ = simplelog::TermLogger::init(lf, cfg, simplelog::TerminalMode::Stderr, simplelog::ColorChoice::Never);
+        // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
+        //  and the request signer's capped at info, since its debug lines hold them)
+        let lf = match level.as_str() { "debug" => log::LevelFilter::Debug, "trace" => log::LevelFilter::Trace, _ => log::LevelFilter::Info };
+        if log::set_boxed_logger(Box::new(ScrubLogger(lf))).is_ok() {
+            log::set_max_level(lf);
+        }
     }
     let cli = Cli::parse();
     // (sb cloud ships for unix only: the local index that per-file trust needs is unix-only. Elsewhere every pull reads
@@ -4197,7 +4296,19 @@ fn main() {
     })();
     let code = match code {
         Ok(c) => c,
-        Err(e) => { eprintln!("sb-cloud: {e:#}"); out.put("error", e.to_string()); 1 }
+        Err(e) => {
+            // (every message through the redaction of the credentials, #1008)
+            let full = redact::scrub(&format!("{e:#}"));
+            match credential_refusal(&full) {
+                Some(why) => eprintln!("sb-cloud: {why}\nsb-cloud: {full}"),
+                None => eprintln!("sb-cloud: {full}"),
+            }
+            out.put("error", redact::scrub(&e.to_string()));
+            if let Some(why) = credential_refusal(&full) {
+                out.put("credentials_refused", why);
+            }
+            1
+        }
     };
     let mut code = code;
     // (--progress: the final line, with the HEAD the command ended with, before stdout's object is written)
@@ -4228,6 +4339,30 @@ mod path_tests {
         assert_eq!(fast_pull_on(true, false, Some("0")), Ok(true));
         assert_eq!(fast_pull_on(false, true, Some("1")), Ok(false));
         assert!(fast_pull_on(true, true, None).is_err());
+    }
+
+    #[test]
+    fn credential_files_parse_and_refuse_header_breaking_bytes() {
+        let base = "access_key_id=AK\nsecret_access_key=SK\ns3_endpoint=https://e.example\n";
+        let c = parse_creds(base).unwrap();
+        assert!(!c.contains_key("session_token"));
+        let c = parse_creds(&format!("{base}session_token = \"TOK\"\r\n")).unwrap();
+        assert_eq!(c["session_token"], "TOK");
+        assert!(!parse_creds(&format!("{base}session_token=\n")).unwrap().contains_key("session_token"));
+        for bad in ["session_token=TO\rK", "session_token=TO\0K", "session_token=T\tOK", "secret_access_key=S\u{7f}K", "session_token=TÖK"] {
+            let e = parse_creds(&format!("{base}{bad}\n")).expect_err(bad).to_string();
+            assert!(e.contains("non-printable") && !e.contains("TO") && !e.contains("TÖK"), "{e}");
+        }
+        assert!(parse_creds("access_key_id=AK\n").is_err());
+    }
+
+    #[test]
+    fn credential_refusals_are_told_apart() {
+        assert!(credential_refusal("S3 error: ExpiredToken: The provided token has expired").unwrap().contains("expired"));
+        assert!(credential_refusal("<Code>InvalidAccessKeyId</Code>").unwrap().contains("expired"));
+        assert!(credential_refusal("<Code>AccessDenied</Code>").unwrap().contains("scope"));
+        assert!(credential_refusal("PermissionDenied (permanent) at stat, response: Parts { status: 403 }").unwrap().contains("no reason"));
+        assert!(credential_refusal("connection reset").is_none());
     }
 
     #[test]

@@ -1932,6 +1932,102 @@ fn single_file_target_ok(c: &Conf, rel: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A directory this pull's own `mkdir` made: its path (as made, relative to the working directory or absolute), and the
+/// directory itself, held open from just after its mkdir until the cleanup. Held open, its inode can't be freed and
+/// reused: a directory put in its place since always has another (ext4 reuses a removed directory's inode at once, and
+/// a coarse clock can give a replacement the same birth time, so neither inode nor times alone tell them apart, #1005).
+struct MadeDir {
+    path: PathBuf,
+    held: Option<std::fs::File>,
+}
+
+/// Make the directory `target` and any missing parents, one level at a time, and return the levels this call's own
+/// `mkdir` made, outermost first. A level already there (EEXIST) is not this call's, whoever made it; and once one is
+/// found under a level made here (another process got there between two mkdirs), nothing below it is taken as this
+/// call's either (#1005 Codex).
+fn make_dirs(target: &Path) -> std::io::Result<Vec<MadeDir>> {
+    let mut made: Vec<MadeDir> = vec![];
+    let mut foreign = false;
+    let mut p = PathBuf::new();
+    for c in target.components() {
+        p.push(c);
+        if !matches!(c, std::path::Component::Normal(_)) {
+            continue;
+        }
+        mkdir_race_hook("before", &p);
+        match std::fs::create_dir(&p) {
+            Ok(()) => {
+                let held = open_dir_nofollow(&p);
+                if !foreign {
+                    made.push(MadeDir { path: p.clone(), held });
+                }
+                mkdir_race_hook("after", &p);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => {
+                foreign |= !made.is_empty();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(made)
+}
+
+/// The directory at `p` opened (read-only, not following a symlink at its last name), or None.
+fn open_dir_nofollow(p: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(p).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
+}
+
+/// Remove the directories `made` lists, innermost first, each only if what is at its path is still the directory held
+/// open since its mkdir (same device and inode, and not removed meanwhile) and empty (`rmdir`): one put in its place,
+/// or one that has gained an entry, stays. One that couldn't be held open is left.
+fn remove_made_dirs(made: &[MadeDir]) {
+    #[cfg(unix)]
+    for d in made.iter().rev() {
+        use std::os::unix::fs::MetadataExt;
+        let (Some(held), Ok(now)) = (d.held.as_ref().and_then(|f| f.metadata().ok()), std::fs::symlink_metadata(&d.path)) else { continue };
+        if now.is_dir() && held.nlink() > 0 && (held.dev(), held.ino()) == (now.dev(), now.ino()) {
+            let _ = std::fs::remove_dir(&d.path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = made;
+}
+
+/// With the test hooks built in, `SBCLOUD_TEST_MKDIR_RACE=<when>:<path>` plays another process at `make_dirs`: `before`
+/// makes `<path>` (with a user attribute) just before this pull's own mkdir of it, so that mkdir finds it there;
+/// `after` replaces `<path>` with a new directory just after this pull made it.
+#[cfg(feature = "test-index-hooks")]
+fn mkdir_race_hook(when: &str, p: &Path) {
+    let Ok(spec) = std::env::var("SBCLOUD_TEST_MKDIR_RACE") else { return };
+    let Some((w, target)) = spec.split_once(':') else { return };
+    if w != when || p != Path::new(target) {
+        return;
+    }
+    if when == "after" {
+        let _ = std::fs::remove_dir(p);
+    }
+    let _ = std::fs::create_dir(p);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) {
+            // SAFETY: NUL-terminated path, name and a buffer of the given length.
+            let _ = unsafe { libc::setxattr(c.as_ptr(), c"user.xdg.tags".as_ptr(), b"theirs".as_ptr().cast(), 6, 0) };
+        }
+    }
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn mkdir_race_hook(_: &str, _: &Path) {}
+
 fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (the version restored: HEAD's, or with --rev an older one, which becomes the folder's base; `h` stays HEAD, as
@@ -1960,16 +2056,17 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     // (the topmost directory this pull makes for the folder, if any: removed again, with those below it, when the pull
     //  is only planned or is refused before changing anything, so either leaves the destination as it found it (#970
     //  item 4))
-    let made_from: Option<PathBuf> = if node.is_dir() && !target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        target.ancestors().take_while(|a| !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_err()).last().map(Path::to_path_buf)
-    } else {
-        None
-    };
+    // (made one level at a time: a directory is this pull's only if its own mkdir made it, so one another process makes
+    //  or renames into place meanwhile is never taken for this pull's and removed, #1000 item 1)
+    let mut made: Vec<MadeDir> = vec![];
     if node.is_dir() {
-        std::fs::create_dir_all(&target)?;
+        if target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            std::fs::create_dir_all(&target)?;
+        } else {
+            made = make_dirs(&target)?;
+        }
         check_case_collisions(repo, &node, &target, !plan)?;
     }
-    let made_canon = made_from.as_ref().and_then(|_| std::fs::canonicalize(&target).ok());
     // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
     //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
     //  It records no base, so push, sync and status refuse it instead of taking it for the whole volume. A single file
@@ -2022,7 +2119,9 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     // (free space is read where the files will land: the folder, or a single file's directory)
     //  (a file that is already there is measured itself: it may be on a filesystem of its own, a bind mount, #970 item 2)
-    let space_at = if node.is_dir() || target.exists() { target.clone() } else { target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")) };
+    //  (and a single file into a folder lands at the folder's <name>: measured there when that exists, #1000 item 2)
+    let landing = if !node.is_dir() && target.is_dir() { target.join(rel.rsplit('/').next().unwrap_or(rel)) } else { target.clone() };
+    let space_at = if node.is_dir() { target.clone() } else if landing.exists() { landing } else if target.is_dir() { target.clone() } else { target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")) };
     let sub = (!rel.is_empty()).then(|| (rel, sub_base.as_deref()));
     // (a sub-path folder's own mode is applied by restore_prefix_meta, outside the listing: counted with it)
     let prefix_setid = usize::from(!rel.is_empty() && node.is_dir() && node.meta.mode.is_some_and(|m| m & GO_MODE_SETID != 0));
@@ -2042,15 +2141,8 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         }
     }
     if refused || (plan && restored.is_ok()) {
-        if let (Some(top), Some(canon)) = (&made_from, &made_canon) {
-            // (only directories still empty: anything else in them isn't this pull's)
-            let depth = target.ancestors().take_while(|a| a != top).count() + 1;
-            for d in canon.ancestors().take(depth) {
-                if std::fs::remove_dir(d).is_err() {
-                    break;
-                }
-            }
-        }
+        // (only the directories this pull's own mkdir made, each still the same one and empty)
+        remove_made_dirs(&made);
     }
     let (counts, bytes, stamp) = restored?;
     out.put("restore_files", counts);
@@ -4271,6 +4363,26 @@ mod path_tests {
         // (merged: HEAD's ACL rewritten for the folder's mode)
         let m = merged_folder_xattrs(vec![("system.posix_acl_access".into(), before)], vec![], Some(0o550));
         assert_eq!(m, vec![("system.posix_acl_access".to_string(), acl(&[(1, 5, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 0, U)]))]);
+    }
+
+    #[test]
+    fn make_dirs_reports_only_the_directories_it_made() {
+        let d = std::env::temp_dir().join(format!("sbc-make-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        let paths = |v: Vec<MadeDir>| v.into_iter().map(|m| m.path).collect::<Vec<_>>();
+        assert_eq!(paths(make_dirs(&d.join("a/b/c")).unwrap()), [d.join("a"), d.join("a/b"), d.join("a/b/c")]);
+        assert_eq!(paths(make_dirs(&d.join("a/b/c/e")).unwrap()), [d.join("a/b/c/e")]);
+        assert!(make_dirs(&d.join("a/b")).unwrap().is_empty());
+        std::fs::write(d.join("f"), "x").unwrap();
+        assert!(make_dirs(&d.join("f/g")).is_err());
+        // (a made directory replaced since is left; the others go, innermost first)
+        let made = make_dirs(&d.join("p/q/r")).unwrap();
+        std::fs::remove_dir(d.join("p/q/r")).unwrap();
+        std::fs::create_dir(d.join("p/q/r")).unwrap();
+        remove_made_dirs(&made);
+        assert!(d.join("p/q/r").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

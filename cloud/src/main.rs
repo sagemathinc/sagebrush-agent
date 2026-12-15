@@ -118,6 +118,20 @@ enum Cmd {
     Diff { from: Option<String>, to: Option<String> },
     /// For a broken HEAD (exit 5): find the newest snapshot that verifies and, with --apply, move HEAD to it by
     /// compare-and-swap. A dry run by default; nothing is ever deleted or rewritten
+    ///
+    /// "Newest" is by position in history, not by clock: a snapshot's depth along its parents is the generation it
+    /// was committed at, since every HEAD move makes a child of the HEAD before it. Candidates are tried deepest
+    /// first; at equal depth, one with children (it was HEAD) comes first, then one a folder registered as its base
+    /// in bases/ (it was HEAD), then the later time. A candidate that fails verification is skipped for the next, and
+    /// the output says why.
+    ///
+    /// A snapshot with no children that no folder registered may be from a push that lost the race for HEAD. If the
+    /// chosen snapshot is one of those and another of the same depth also verifies, both are named and --apply
+    /// refuses (exit 1) until --snapshot chooses one.
+    ///
+    /// The new HEAD's generation is one more than both the broken HEAD's (when readable) and the deepest snapshot's
+    /// depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or the choice is ambiguous, 3 HEAD changed
+    /// meanwhile.
     RepairHead {
         /// Move HEAD (without it, only say what would be done)
         #[arg(long)] apply: bool,

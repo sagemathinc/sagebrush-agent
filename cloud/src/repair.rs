@@ -351,12 +351,16 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         short(&c.id), c.depth, c.host, c.time, verify.name(), v.trees, v.packs, human(v.pack_bytes)));
     out.put("chosen", cand_json(&c, Some(v)));
     if !ambiguous.is_empty() {
-        let others: Vec<&str> = ambiguous.iter().filter_map(|a| a["snapshot"].as_str()).collect();
-        out.say(format!("ambiguous: {} also verifies at the same depth, and neither was HEAD for sure (one may be a push \
-                         that lost the race for HEAD). Choose with --snapshot.", others.iter().map(|o| short(o)).collect::<Vec<_>>().join(", ")));
+        // (every candidate named in full, the chosen one first, so the operator can pass one to --snapshot as it is)
+        let mut all = vec![c.id.clone()];
+        all.extend(ambiguous.iter().filter_map(|a| a["snapshot"].as_str().map(str::to_string)));
+        let named = all.join(", ");
+        out.say(format!("ambiguous: {named} all verify at depth {}, and none is known to have been HEAD (one may be a \
+                         push that lost the race for HEAD)", c.depth));
         out.put("ambiguous", &ambiguous);
         out.put("applied", false);
-        bail!("the newest snapshot is ambiguous; name one with --snapshot");
+        bail!("the newest snapshot is ambiguous: {named} all verify at depth {}, and none is known to have been HEAD; \
+               choose one with `sb-cloud repair-head --apply --snapshot <id>`", c.depth);
     }
     if !apply {
         out.say(format!("dry run: --apply would set HEAD to {} (generation {})", short(&c.id), generation));

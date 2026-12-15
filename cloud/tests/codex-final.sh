@@ -2536,7 +2536,8 @@ itemrh6() { # two snapshots at one depth (a push made on an older HEAD): the one
   [ "$(jget out.txt chosen.snapshot)" = "$sa" ] || { fail "with only $sa registered, the dry run chose $(jget out.txt chosen.snapshot)"; return 1; }
   s3 delete "$ra" || return 1
   expect 1 $B repair-head --apply || return 1
-  grep -q "ambiguous" out.txt err.txt || { fail "the refusal doesn't say the choice is ambiguous"; return 1; }
+  grep -q "ambiguous" err.txt && grep -q "$sa" err.txt && grep -q "$sb" err.txt \
+    || { fail "the refusal doesn't name both candidates as ambiguous: $(cat err.txt)"; return 1; }
   same_head head.bad || { fail "the refused repair wrote HEAD"; return 1; }
   expect 0 $B repair-head --apply --snapshot "${sb:0:12}" || return 1
   [ "$(headsnap)" = "$sb" ] || fail "--snapshot didn't set HEAD to $sb"

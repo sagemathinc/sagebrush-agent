@@ -47,6 +47,17 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 
+`--progress` (any command) writes progress as JSON lines on stderr, one object per line, while stdout (and `--json`'s
+single object) is unchanged:
+- A line starts each phase (`{"phase": ...}`). The phases are `plan` (a pull's plan), `restore` (file contents
+  written), `metadata`, `upload` (a push or sync's backup), `commit` (moving HEAD) and `read` (index and snapshot
+  reads).
+- Within a phase, at most about one line a second: `bytes_done` and `bytes_total` (or `files_done` and
+  `files_total`), and a smoothed `bytes_per_second`. A total is left out until it is known.
+- Each phase ends with a line carrying `"end": true` and its final counts.
+- A final `{"phase": "done", "exit_code", "bytes", "head": {"generation", "snapshot"}}` names the HEAD the command
+  ended with: the new one after a push or sync, the one it found on a refusal (exit 3).
+
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
 Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the

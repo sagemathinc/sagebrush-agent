@@ -226,7 +226,9 @@ impl Footer {
             return Err(Corrupt("bad counts"));
         }
         let n = c.varint()? as usize;
-        if n != (n_docs as usize).div_ceil(docs_per_block as usize) {
+        // (every list below is bounded by the footer's own bytes before anything is allocated for it: a doc block's
+        // location takes at least 2 bytes, a row block's at least 3)
+        if n != (n_docs as usize).div_ceil(docs_per_block as usize) || n > b.len() / 2 {
             return Err(Corrupt("doc block count"));
         }
         let doc_blocks = (0..n).map(|_| get_part(&mut c, body_len)).collect::<Result<Vec<_>, _>>()?;
@@ -239,7 +241,7 @@ impl Footer {
         }
         let n_rows = c.varint_u32()?;
         let n = c.varint()? as usize;
-        if (n == 0) != (n_rows == 0) || n > n_rows as usize {
+        if (n == 0) != (n_rows == 0) || n > n_rows as usize || n > b.len() / 3 {
             return Err(Corrupt("row block count"));
         }
         let mut row_blocks: Vec<(u32, PartRef)> = Vec::with_capacity(n);
@@ -260,7 +262,7 @@ impl Footer {
         for width in KEY_WIDTH {
             let posting_block = c.varint_u32()?;
             let posting_len = c.varint()?;
-            if posting_block == 0 {
+            if posting_block == 0 || posting_block as usize > PART_CAP {
                 return Err(Corrupt("bad posting block size"));
             }
             let n = c.varint()? as usize;
@@ -536,6 +538,7 @@ mod tests {
         bad(&|f| f.dicts[0].pages.swap(0, 1), "dictionary pages out of order");
         bad(&|f| f.dicts[0].pages[1].0 = b"abc".to_vec(), "dictionary pages out of order");
         bad(&|f| f.dicts[1].posting_block = 0, "bad posting block size");
+        bad(&|f| f.dicts[1].posting_block = PART_CAP as u32 + 1, "bad posting block size");
         bad(&|f| f.dicts[2].posting_len = 0, "dictionary without postings");
         bad(&|f| f.dicts[2].pages.clear(), "dictionary without postings");
         bad(&|f| {
@@ -557,6 +560,11 @@ mod tests {
             f.row_blocks = vec![(0, part(0, 100))];
             f.doc_blocks = vec![part(0, 10), part(10, 10), part(20, 10)];
         }, "more rows than their blocks can hold");
+        // GB4 alone: enough sealed bytes for the rows, but more rows than one block can hold under PART_CAP
+        let mut f = good();
+        f.n_rows = (PART_CAP / MIN_ROW_RECORD) as u32 + 1;
+        f.row_blocks = vec![(0, part(0, 100_000))];
+        assert_eq!(Footer::decode(&f.encode(), 200_000).map_err(|e| e.0), Err("more rows than their blocks can hold"));
         let mut b = good().encode();
         b.push(0);
         assert_eq!(Footer::decode(&b, 100), Err(Corrupt("trailing bytes in the footer")));

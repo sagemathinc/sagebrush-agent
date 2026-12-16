@@ -72,6 +72,16 @@ pub struct SegmentReader<'a> {
     body_len: u64,
 }
 
+/// The most plaintext a sealed part of `sealed_len` bytes may open to: at most `RATIO` times its size (honest parts,
+/// mostly random ids and varints, compress about 3x), at least `FLOOR` (tiny honest parts), never past `cap`. So the
+/// plaintext a reader ever handles is proportional to the bytes really stored: a key holder's bombs (tiny parts that
+/// expand to the cap) can't multiply a small object into gigabytes.
+pub(crate) fn plain_cap(sealed_len: usize, cap: usize) -> usize {
+    const RATIO: usize = 64;
+    const FLOOR: usize = 4096;
+    sealed_len.saturating_mul(RATIO).max(FLOOR).min(cap)
+}
+
 /// Opens a segment: one tail read, plus one more only if the footer is larger than the tail.
 pub fn open_segment<'a>(store: &'a dyn Store, sealer: &'a dyn Sealer, name: &str)
                         -> Result<SegmentReader<'a>, IndexError> {
@@ -86,7 +96,7 @@ pub fn open_segment<'a>(store: &'a dyn Store, sealer: &'a dyn Sealer, name: &str
     } else {
         store.get_range(name, body_len, flen)?
     };
-    let plain = sealer.open(&sealed, FOOTER_CAP).map_err(|_| IndexError::BadMac)?;
+    let plain = sealer.open(&sealed, plain_cap(sealed.len(), FOOTER_CAP)).map_err(|_| IndexError::BadMac)?;
     let footer = Footer::decode(&plain, body_len)?;
     Ok(SegmentReader { store, sealer, name: name.to_string(), footer, body_len })
 }
@@ -111,7 +121,7 @@ impl SegmentReader<'_> {
 
     fn part(&self, r: &PartRef) -> Result<Vec<u8>, IndexError> {
         let sealed = self.store.get_range(&self.name, r.offset, r.len)?;
-        self.sealer.open(&sealed, PART_CAP).map_err(|_| IndexError::BadMac)
+        self.sealer.open(&sealed, plain_cap(sealed.len(), PART_CAP)).map_err(|_| IndexError::BadMac)
     }
 
     /// The text docs the query can't rule out, ascending. Nothing here allocates from a count in the footer: an ALL
@@ -211,7 +221,8 @@ impl SegmentReader<'_> {
         let pages = &self.footer.dicts[d].pages;
         let plain = self.part(&pages[i].1)?;
         let next = pages.get(i + 1).map(|p| p.0.as_slice());
-        Ok(decode_page(&plain, &pages[i].0, next, self.body_len, &self.footer.dicts[d], KEY_WIDTH[d])?)
+        Ok(decode_page(&plain, &pages[i].0, next, self.body_len, &self.footer.dicts[d], KEY_WIDTH[d],
+                       self.footer.limit(d))?)
     }
 
     /// The entries of dictionary `d` for the wanted keys it has, and their posting blocks' locations.
@@ -252,10 +263,14 @@ impl SegmentReader<'_> {
         let mut blocks: HashMap<u64, Vec<u8>> = HashMap::new();
         let mut out = HashMap::new();
         for e in found {
-            // (decode_page checked the range against the stream and the page's blocks)
+            // (decode_page checked the range against the stream and the page's blocks, and len <= 5 * count <= 5 *
+            // limit, so the bytes gathered here are bounded by the segment's real size; nothing is pre-allocated from
+            // a claimed length, and only blocks this entry still needs are kept)
             let end = e.offset + e.len;
-            let mut bytes = Vec::with_capacity(e.len as usize);
-            for k in e.offset / pb..=(end - 1) / pb {
+            let first = e.offset / pb;
+            blocks.retain(|&k, _| k >= first);
+            let mut bytes = Vec::new();
+            for k in first..=(end - 1) / pb {
                 if let Slot::Vacant(slot) = blocks.entry(k) {
                     let r = refs.get(&k).ok_or(Corrupt("posting block not located by its page"))?;
                     let b = self.part(r)?;
@@ -437,7 +452,7 @@ fn bound(q: &Query, counts: &HashMap<Vec<u8>, u32>, n_text: u32) -> u32 {
 
 /// A page's posting-block locations and entries, checked: the entries strictly increasing, the first equal to the
 /// page index's key, all below the next page's, each list inside the stream and inside the page's blocks.
-fn decode_page(plain: &[u8], first: &[u8], next: Option<&[u8]>, body_len: u64, f: &DictFooter, width: usize)
+fn decode_page(plain: &[u8], first: &[u8], next: Option<&[u8]>, body_len: u64, f: &DictFooter, width: usize, limit: u32)
                -> Result<(Vec<Entry>, HashMap<u64, PartRef>), Corrupt> {
     let mut c = Cursor::new(plain);
     let first_block = c.varint()?;
@@ -453,6 +468,10 @@ fn decode_page(plain: &[u8], first: &[u8], next: Option<&[u8]>, body_len: u64, f
     let mut out: Vec<Entry> = Vec::new();
     while !c.done() {
         let e = get_entry(&mut c, width)?;
+        // a list holds at most `limit` numbers, each at most a 5-byte varint (gaps below 2^32)
+        if e.count > limit || e.len > 5 * e.count as u64 {
+            return Err(Corrupt("posting list size"));
+        }
         if out.last().map_or(e.key != first, |p| p.key >= e.key) || next.is_some_and(|n| e.key.as_slice() >= n) {
             return Err(Corrupt("dictionary page out of order"));
         }
@@ -717,6 +736,41 @@ mod compressible {
         fx.store.remove(&fx.name);
         fx.store.put_new(&fx.name, &obj).unwrap();
         assert_eq!(open_segment(&fx.store, &fx.sealer, &fx.name).err(), Some(IndexError::BadMac));
+    }
+
+    #[test]
+    fn a_part_past_the_ratio_cap_is_refused() {
+        // 512 KiB of identical records from a few sealed bytes: under PART_CAP, but far over 64x its sealed size,
+        // so open() refuses it (honest parts compress about 3x)
+        let mut fx = fixture();
+        let n = (512 << 10) / MIN_DOC_RECORD;
+        let p = append(&mut fx, &identical_records(n));
+        assert!(p.len < 200 && plain_cap(p.len as usize, PART_CAP) < 512 << 10);
+        let mut f = fx.footer.clone();
+        f.doc_blocks[0] = p;
+        install(&fx, &f);
+        let s = open_segment(&fx.store, &fx.sealer, &fx.name).unwrap();
+        assert_eq!(s.docs(&[0]).unwrap_err(), IndexError::BadMac);
+    }
+
+    #[test]
+    fn posting_entries_must_be_self_consistent() {
+        // a page whose one entry claims more numbers than the dictionary may hold, or more bytes than its numbers
+        let f = DictFooter { posting_block: 16, posting_len: 64, pages: vec![] };
+        let page = |count: u64, len: u64| {
+            let mut p = Vec::new();
+            put_varint(&mut p, 0);
+            put_varint(&mut p, 1);
+            crate::format::put_part(&mut p, &PartRef { offset: 0, len: 10 });
+            p.extend_from_slice(b"abc");
+            put_varint(&mut p, count);
+            put_varint(&mut p, 0);
+            put_varint(&mut p, len);
+            p
+        };
+        assert!(decode_page(&page(3, 15), b"abc", None, 100, &f, 3, 10).is_ok());
+        assert_eq!(decode_page(&page(11, 15), b"abc", None, 100, &f, 3, 10).err(), Some(Corrupt("posting list size")));
+        assert_eq!(decode_page(&page(2, 11), b"abc", None, 100, &f, 3, 10).err(), Some(Corrupt("posting list size")));
     }
 
     #[test]

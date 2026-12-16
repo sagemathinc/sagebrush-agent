@@ -24,8 +24,21 @@ struct Counting;
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static IN_TRAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// With FUZZ_TRAP set: print where any single allocation over 100 MB comes from (debugging a finding).
+fn trap(size: usize) {
+    if size > 100 << 20 && std::env::var_os("FUZZ_TRAP").is_some() && !IN_TRAP.with(|t| t.replace(true)) {
+        eprintln!("TRAP: allocation of {size} bytes at:\n{}", std::backtrace::Backtrace::force_capture());
+        IN_TRAP.with(|t| t.set(false));
+    }
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        trap(l.size());
         let now = CURRENT.fetch_add(l.size(), Ordering::Relaxed) + l.size();
         PEAK.fetch_max(now, Ordering::Relaxed);
         unsafe { System.alloc(l) }
@@ -35,6 +48,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        trap(n);
         if n > l.size() {
             let now = CURRENT.fetch_add(n - l.size(), Ordering::Relaxed) + (n - l.size());
             PEAK.fetch_max(now, Ordering::Relaxed);
@@ -171,11 +185,26 @@ fn exercise(store: &MemStore, t: &TamperSealer, fin: &Files, r: &mut Rng) {
     step("merge_step");
 }
 
+/// Seeds that found real allocation bugs in the spot-VM runs (Dec 16): footer lists sized from a claimed count, and
+/// posting reads sized from a claimed length. Each stays a regression row.
+const FOUND: &[u64] = &[10418904, 12185016, 10222661, 10923756, 11631400, 12660186, 12488463, 12385365, 11061844];
+
+#[test]
+fn gate3_regression_seeds() {
+    for &seed in FOUND {
+        run_cases(seed, 1);
+    }
+}
+
 #[test]
 fn gate3_decoders_survive_authentic_malformed_input() {
     let cases = std::env::var("FUZZ_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(300u64);
     // (shards of a long run take disjoint seeds)
     let first = std::env::var("FUZZ_SEED_BASE").ok().and_then(|s| s.parse().ok()).unwrap_or(0u64);
+    run_cases(first, cases);
+}
+
+fn run_cases(first: u64, cases: u64) {
     let (mut slowest, mut biggest) = (Duration::ZERO, 0usize);
     for seed in first..first + cases {
         let mut r = Rng::new(seed + 123_456);

@@ -115,7 +115,8 @@ impl Manifest {
 pub fn read_manifest(store: &dyn Store, sealer: &dyn Sealer) -> Result<Option<(Manifest, String)>, IndexError> {
     match store.get_tagged(MANIFEST) {
         Ok((sealed, tag)) => {
-            let plain = sealer.open(&sealed, MANIFEST_CAP).map_err(|_| IndexError::BadMac)?;
+            let plain = sealer.open(&sealed, crate::search::plain_cap(sealed.len(), MANIFEST_CAP))
+                .map_err(|_| IndexError::BadMac)?;
             Ok(Some((Manifest::decode(&plain)?, tag)))
         }
         Err(StoreError::NotFound) => Ok(None),

@@ -73,12 +73,12 @@ struct TamperSealer {
 }
 
 impl Sealer for TamperSealer {
-    fn seal(&self, plain: &[u8]) -> Vec<u8> {
-        self.inner.seal(plain)
+    fn seal(&self, ctx: &SealContext, plain: &[u8]) -> Vec<u8> {
+        self.inner.seal(ctx, plain)
     }
 
-    fn open(&self, sealed: &[u8], max_plain: usize) -> Result<Vec<u8>, SealError> {
-        let mut p = self.inner.open(sealed, max_plain)?;
+    fn open(&self, ctx: &SealContext, sealed: &[u8], max_plain: usize) -> Result<Vec<u8>, SealError> {
+        let mut p = self.inner.open(ctx, sealed, max_plain)?;
         let n = self.opened.fetch_add(1, Ordering::Relaxed);
         let mut r = Rng::new(self.seed.wrapping_mul(1_000_003).wrapping_add(n));
         if n < self.skip || r.below(3) != 0 {

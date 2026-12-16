@@ -10,7 +10,7 @@ use crate::format::{doc_key_hash, get_doc, get_entry, get_part, get_postings, ge
                     Footer, PartRef, Row, RowOp, DICT_BLOBS, DICT_CONTENT, DICT_DOCS, DICT_NAMES, FOOTER_CAP, KEY_WIDTH, PART_CAP,
                     TAIL_FETCH};
 use crate::plan::Query;
-use crate::seal::Sealer;
+use crate::seal::{SealContext, Sealer};
 use crate::store::{Store, StoreError};
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -96,7 +96,9 @@ pub fn open_segment<'a>(store: &'a dyn Store, sealer: &'a dyn Sealer, name: &str
     } else {
         store.get_range(name, body_len, flen)?
     };
-    let plain = sealer.open(&sealed, plain_cap(sealed.len(), FOOTER_CAP)).map_err(|_| IndexError::BadMac)?;
+    // (a name that isn't a segment name has no context: refused like a bad MAC)
+    let ctx = SealContext::footer(name).ok_or(IndexError::BadMac)?;
+    let plain = sealer.open(&ctx, &sealed, plain_cap(sealed.len(), FOOTER_CAP)).map_err(|_| IndexError::BadMac)?;
     let footer = Footer::decode(&plain, body_len)?;
     Ok(SegmentReader { store, sealer, name: name.to_string(), footer, body_len })
 }
@@ -121,7 +123,8 @@ impl SegmentReader<'_> {
 
     fn part(&self, r: &PartRef) -> Result<Vec<u8>, IndexError> {
         let sealed = self.store.get_range(&self.name, r.offset, r.len)?;
-        self.sealer.open(&sealed, plain_cap(sealed.len(), PART_CAP)).map_err(|_| IndexError::BadMac)
+        let ctx = SealContext::part(&self.name, r.offset).ok_or(IndexError::BadMac)?;
+        self.sealer.open(&ctx, &sealed, plain_cap(sealed.len(), PART_CAP)).map_err(|_| IndexError::BadMac)
     }
 
     /// The text docs the query can't rule out, ascending. Nothing here allocates from a count in the footer: an ALL
@@ -583,13 +586,14 @@ mod tests {
         let bytes = built.bytes;
         let flen = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
         let body = bytes[..bytes.len() - 4 - flen].to_vec();
-        let footer = Footer::decode(&sealer.open(&bytes[body.len()..bytes.len() - 4], FOOTER_CAP).unwrap(), body.len() as u64)
-            .unwrap();
+        let fctx = SealContext::footer(&built.name).unwrap();
+        let footer = Footer::decode(&sealer.open(&fctx, &bytes[body.len()..bytes.len() - 4], FOOTER_CAP).unwrap(),
+                                    body.len() as u64).unwrap();
         (store, sealer, built.name, body, footer)
     }
 
     fn put(store: &MemStore, sealer: &TestSealer, name: &str, body: &[u8], f: &Footer) {
-        let sealed = sealer.seal(&f.encode());
+        let sealed = sealer.seal(&SealContext::footer(name).unwrap(), &f.encode());
         let mut obj = body.to_vec();
         obj.extend_from_slice(&sealed);
         obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
@@ -717,21 +721,23 @@ mod compressible {
         let bytes = built.bytes;
         let flen = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
         let body = bytes[..bytes.len() - 4 - flen].to_vec();
-        let footer = Footer::decode(&sealer.open(&bytes[body.len()..bytes.len() - 4], FOOTER_CAP).unwrap(),
+        let fctx = SealContext::footer(&built.name).unwrap();
+        let footer = Footer::decode(&sealer.open(&fctx, &bytes[body.len()..bytes.len() - 4], FOOTER_CAP).unwrap(),
                                     body.len() as u64).unwrap();
         Fixture { store, sealer, name: built.name, body, footer }
     }
 
     /// Appends a sealed part (from a raw token stream) and returns where it is.
     fn append(fx: &mut Fixture, stream: &[u8]) -> PartRef {
-        let sealed = fx.sealer.seal_stream(stream);
+        let ctx = SealContext::part(&fx.name, fx.body.len() as u64).unwrap();
+        let sealed = fx.sealer.seal_stream(&ctx, stream);
         let r = PartRef { offset: fx.body.len() as u64, len: sealed.len() as u64 };
         fx.body.extend_from_slice(&sealed);
         r
     }
 
     fn install(fx: &Fixture, f: &Footer) {
-        let sealed = fx.sealer.seal(&f.encode());
+        let sealed = fx.sealer.seal(&SealContext::footer(&fx.name).unwrap(), &f.encode());
         let mut obj = fx.body.clone();
         obj.extend_from_slice(&sealed);
         obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
@@ -773,7 +779,7 @@ mod compressible {
         let fx = fixture();
         let mut st = vec![0u8, 1, b'x', 1, 1];
         put_varint(&mut st, 4 << 30);
-        let sealed = fx.sealer.seal_stream(&st);
+        let sealed = fx.sealer.seal_stream(&SealContext::footer(&fx.name).unwrap(), &st);
         let mut obj = fx.body.clone();
         obj.extend_from_slice(&sealed);
         obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
@@ -838,5 +844,146 @@ mod compressible {
         f.docs_per_block = f.n_docs;
         install(&fx, &f);
         assert!(matches!(open_segment(&fx.store, &fx.sealer, &fx.name).err(), Some(IndexError::Corrupt(_))));
+    }
+}
+
+/// Identity binding (PR A1; cloud-cli's rows): every part is sealed under its segment's name and its own offset, the
+/// footer under the name, the manifest under its own context. Each swap row runs twice: refused with the binding,
+/// and ACCEPTED (silently, with the wrong bytes) by a control sealer that ignores contexts, so the binding is what
+/// refuses it.
+#[cfg(test)]
+mod binding {
+    use super::*;
+    use crate::build::{Params, SegmentBuilder};
+    use crate::seal::{SealContext, TestSealer};
+    use crate::store::MemStore;
+
+    /// The control: a sealer that ignores the context (as sealing did before binding).
+    struct Unbound(TestSealer);
+
+    impl Sealer for Unbound {
+        fn seal(&self, _: &SealContext, plain: &[u8]) -> Vec<u8> {
+            self.0.seal(&SealContext::manifest(), plain)
+        }
+        fn open(&self, _: &SealContext, sealed: &[u8], max: usize) -> Result<Vec<u8>, crate::seal::SealError> {
+            self.0.open(&SealContext::manifest(), sealed, max)
+        }
+        fn name_mac(&self, domain: &str, data: &[u8]) -> [u8; 32] {
+            self.0.name_mac(domain, data)
+        }
+    }
+
+    /// A segment of five blob docs, one doc per block (so its doc blocks are equal-sized parts), ids from `base`.
+    fn built(sealer: &dyn Sealer, id: u8, base: u8) -> (String, Vec<u8>, Footer) {
+        let mut b = SegmentBuilder::new(Params { docs_per_block: 1, ..Params::default() });
+        for i in 0..5u8 {
+            b.add_blob([base + i; 32], format!("doc {i} alpha\n").as_bytes());
+        }
+        let built = b.finish(sealer, [id; 16]);
+        let bytes = built.bytes;
+        let flen = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
+        let body = bytes.len() - 4 - flen;
+        let fctx = SealContext::footer(&built.name).unwrap();
+        let footer = Footer::decode(&sealer.open(&fctx, &bytes[body..bytes.len() - 4], FOOTER_CAP).unwrap(),
+                                    body as u64).unwrap();
+        (built.name, bytes, footer)
+    }
+
+    fn sealers() -> [(&'static str, Box<dyn Sealer>); 2] {
+        [("bound", Box::new(TestSealer::new([5; 32]))), ("unbound", Box::new(Unbound(TestSealer::new([5; 32]))))]
+    }
+
+    #[test]
+    fn own_parts_open() {
+        for (what, s) in sealers() {
+            let store = MemStore::new();
+            let (name, bytes, _) = built(&*s, 1, 0);
+            store.put_new(&name, &bytes).unwrap();
+            let seg = open_segment(&store, &*s, &name).unwrap();
+            assert!(seg.check().is_ok(), "{what}");
+            assert_eq!(seg.docs(&[3]).unwrap()[0].key, DocKey::Blob([3; 32]), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_part_from_another_segment_at_the_same_offset_is_refused() {
+        for (what, s) in sealers() {
+            let store = MemStore::new();
+            let (a, mut bytes, fa) = built(&*s, 1, 0);
+            let (_, other, fb) = built(&*s, 2, 100);
+            let (ra, rb) = (fa.doc_blocks[0], fb.doc_blocks[0]);
+            assert_eq!((ra.offset, ra.len), (rb.offset, rb.len), "same layout");
+            let (o, l) = (ra.offset as usize, ra.len as usize);
+            bytes[o..o + l].copy_from_slice(&other[o..o + l]);
+            store.put_new(&a, &bytes).unwrap();
+            let seg = open_segment(&store, &*s, &a).unwrap();
+            match what {
+                "bound" => assert_eq!(seg.docs(&[0]).unwrap_err(), IndexError::BadMac),
+                // (the control opens it: segment B's doc stands in for A's, silently)
+                _ => assert_eq!(seg.docs(&[0]).unwrap()[0].key, DocKey::Blob([100; 32])),
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_moved_to_another_offset_is_refused() {
+        for (what, s) in sealers() {
+            let store = MemStore::new();
+            let (a, mut bytes, f) = built(&*s, 1, 0);
+            let (r0, r1) = (f.doc_blocks[0], f.doc_blocks[1]);
+            assert_eq!(r0.len, r1.len, "equal-sized parts");
+            let part0 = bytes[r0.offset as usize..(r0.offset + r0.len) as usize].to_vec();
+            bytes[r1.offset as usize..(r1.offset + r1.len) as usize].copy_from_slice(&part0);
+            store.put_new(&a, &bytes).unwrap();
+            let seg = open_segment(&store, &*s, &a).unwrap();
+            match what {
+                "bound" => assert_eq!(seg.docs(&[1]).unwrap_err(), IndexError::BadMac),
+                // (the control: doc 1's slot silently holds doc 0)
+                _ => assert_eq!(seg.docs(&[1]).unwrap()[0].key, DocKey::Blob([0; 32])),
+            }
+        }
+    }
+
+    #[test]
+    fn a_segment_under_another_name_is_refused() {
+        for (what, s) in sealers() {
+            let store = MemStore::new();
+            let (_, bytes, _) = built(&*s, 1, 0);
+            let (b, _, _) = built(&*s, 2, 100);
+            store.put_new(&b, &bytes).unwrap();
+            let r = open_segment(&store, &*s, &b);
+            match what {
+                "bound" => assert_eq!(r.err(), Some(IndexError::BadMac)),
+                _ => assert!(r.is_ok(), "the control opens A's bytes as segment B"),
+            }
+        }
+    }
+
+    #[test]
+    fn cross_kind_and_cross_volume_are_refused() {
+        let s = TestSealer::new([5; 32]);
+        let store = MemStore::new();
+        let (a, bytes, f) = built(&s, 1, 0);
+        store.put_new(&a, &bytes).unwrap();
+        // a segment's footer stored as the manifest
+        let flen = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
+        let footer_sealed = &bytes[bytes.len() - 4 - flen..bytes.len() - 4];
+        let ms = MemStore::new();
+        ms.put_if(crate::manifest::MANIFEST, footer_sealed, None).unwrap();
+        assert_eq!(crate::manifest::read_manifest(&ms, &s).err(), Some(IndexError::BadMac));
+        // a part opened as a footer, and as the manifest
+        let r = f.doc_blocks[0];
+        let part = &bytes[r.offset as usize..(r.offset + r.len) as usize];
+        assert!(s.open(&SealContext::footer(&a).unwrap(), part, PART_CAP).is_err());
+        assert!(s.open(&SealContext::manifest(), part, PART_CAP).is_err());
+        // a manifest stored as a segment (its sealed bytes as the footer)
+        let m = s.seal(&SealContext::manifest(), &crate::manifest::Manifest::default().encode());
+        let mut obj = m.clone();
+        obj.extend_from_slice(&(m.len() as u32).to_le_bytes());
+        let (b, _, _) = built(&s, 2, 100);
+        store.put_new(&b, &obj).unwrap();
+        assert_eq!(open_segment(&store, &s, &b).err(), Some(IndexError::BadMac));
+        // another volume's key
+        assert_eq!(open_segment(&store, &TestSealer::new([6; 32]), &a).err(), Some(IndexError::BadMac));
     }
 }

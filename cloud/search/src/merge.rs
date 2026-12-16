@@ -18,7 +18,7 @@ use crate::docs::BlobId;
 use crate::format::{Row, RowOp, DICT_BLOBS, DICT_CONTENT};
 use crate::manifest::{read_manifest, SegmentEntry, MANIFEST};
 use crate::search::{open_segment, IndexError, SegmentReader};
-use crate::seal::Sealer;
+use crate::seal::{SealContext, Sealer};
 use crate::store::{Store, StoreError};
 use crate::verify::{verify_index, Finding, SnapshotData};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -141,7 +141,7 @@ pub fn merge_step(store: &dyn Store, sealer: &dyn Sealer, params: Params, random
     }
     let mut next = m.clone();
     next.segments.splice(range.clone(), [SegmentEntry { name: built.name.clone(), docs: built.n_docs, rows: built.n_rows }]);
-    match store.put_if(MANIFEST, &sealer.seal(&next.encode()), Some(&tag)) {
+    match store.put_if(MANIFEST, &sealer.seal(&SealContext::manifest(), &next.encode()), Some(&tag)) {
         Ok(_) => Ok(MergeOutcome::Merged { range, name: built.name }),
         Err(StoreError::Conflict) => Ok(MergeOutcome::Lost),
         Err(e) => Err(e.into()),

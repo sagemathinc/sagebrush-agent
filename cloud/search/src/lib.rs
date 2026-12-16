@@ -34,7 +34,7 @@ pub mod verify;
 pub mod volume;
 
 pub use build::{Built, Params, SegmentBuilder};
-pub use extract::{extract_notebook, is_notebook, Extracted, NOTEBOOK_VERSION};
+pub use extract::{extract_notebook, is_notebook, Extracted, MAX_CELLS, NOTEBOOK_VERSION};
 pub use matches::{collect, compile, lines, Caps, FileKind, FileMatches, LineMatch, Mode, Pattern, PatternOpts, Results,
                   Truncation};
 pub use docs::{seam, BlobId, DocClass, DocKey, Extractor, SEAM_CAP};

@@ -186,8 +186,10 @@ credential, bucket name or local path.
     SBCLOUD_CREDS=... SBCLOUD_BUCKET=... SB=target/release/sb-cloud FILES=150000 MB=30000 CONCURRENT=4 \
       tests/measure.sh out.jsonl
 
-It needs about (2 + `CONCURRENT`) × `MB` of free space (`WORK=`, default under `TMPDIR`). Volumes are named
-`measure-<time>-<n>`, and nothing is deleted from the bucket.
+It needs about (2 + `CONCURRENT`) × `MB` of free space. The run makes its own new directory inside `WORK` (default
+`TMPDIR`) and removes only that one at the end. Volumes are named `measure-<time>-<n>`, and nothing is deleted from the
+bucket. **Never point it at a bucket that holds real volumes:** use a test bucket, or credentials scoped to a test
+prefix.
 
 ## Case-folding filesystems
 

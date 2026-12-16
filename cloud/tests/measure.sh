@@ -8,11 +8,12 @@
 #   MB=2000            total size in MB (a /home is 20-40 GB: MB=30000)
 #   SEED=1             the generator's seed: the same FILES, MB and SEED give the same tree, byte for byte
 #   CONCURRENT=1       independent volumes pushed and pulled at once (each its own volume, all from the one tree)
-#   WORK=<dir>         where the tree and the pulls go (default: a new directory under TMPDIR); needs about
+#   WORK=<dir>         an existing directory the run makes its own new directory in (default TMPDIR); only that new
+#                      directory is removed at the end, never WORK or anything else in it. It needs about
 #                      (2 + CONCURRENT) x MB of space
 #   STEPS="..."        which steps to run (default: all, in order): push0 push_same sync_same push_small pull_cold
 #                      pull_same repair_index repair_full
-#   KEEP=1             keep WORK afterwards
+#   KEEP=1             keep the run's directory afterwards
 #
 # Each step is one line of JSON in OUT.jsonl (default measure-<time>.jsonl): the step, the volume, wall seconds,
 # the peak RSS (kB), the exit code, and the --progress final line's bytes and HEAD. A first line describes the run:
@@ -27,9 +28,10 @@ STEPS=${STEPS:-push0 push_same sync_same push_small pull_cold pull_same repair_i
 STAMP=$(date +%Y%m%d-%H%M%S)-$$
 OUT=${1:-measure-$STAMP.jsonl}
 export SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-measure-pass}
-WORK=${WORK:-$(mktemp -d)}
-mkdir -p "$WORK"
-[ -n "${KEEP:-}" ] || trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf -- "$WORK"' EXIT
+# (the run's own new directory inside WORK: the trap removes only it, so WORK may be any existing directory)
+RUN_DIR=$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/measure.XXXXXX") || { echo "measure: can't make a directory in ${WORK:-${TMPDIR:-/tmp}}"; exit 2; }
+[ -n "${KEEP:-}" ] || trap 'chmod -R u+rwX "$RUN_DIR" 2>/dev/null; rm -rf -- "$RUN_DIR"' EXIT
+WORK=$RUN_DIR
 # (a HOME of its own: folder state, key caches and clock probes stay apart from the person's)
 export HOME=$WORK/home; mkdir -p -m 700 "$HOME"
 TIME=$(command -v /usr/bin/time || true)

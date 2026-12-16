@@ -30,8 +30,18 @@ pub(crate) const MAGIC: &[u8; 4] = b"SBXS";
 pub(crate) const FORMAT_VERSION: u8 = 1;
 /// The tail a reader fetches first: normally the whole footer.
 pub(crate) const TAIL_FETCH: u64 = 16 * 1024;
+/// The largest plaintext a part may open to (a sealed part is at most about 64 KiB; zstd can't make an honest one
+/// expand 16 times). `Sealer::open` refuses more, so a decompression bomb is refused at this size.
+pub const PART_CAP: usize = 1 << 20;
+/// The same for a segment's footer, and for the manifest.
+pub const FOOTER_CAP: usize = 4 << 20;
+pub const MANIFEST_CAP: usize = 16 << 20;
+/// The smallest a doc record or a row can be (kind, class, a 1-byte length, a 32-byte id; op, a 1-byte path length,
+/// an empty path, a 32-byte content id): with [`PART_CAP`], it bounds how many records a block can really hold.
+pub(crate) const MIN_DOC_RECORD: usize = 35;
+pub(crate) const MIN_ROW_RECORD: usize = 34;
 /// The most doc records a doc block may claim (the builder writes 896).
-pub(crate) const MAX_DOCS_PER_BLOCK: u32 = 65_536;
+pub(crate) const MAX_DOCS_PER_BLOCK: u32 = (PART_CAP / MIN_DOC_RECORD) as u32;
 /// A row block closes before it would pass this many plaintext bytes.
 pub(crate) const ROW_BLOCK: usize = 60 * 1024;
 /// The longest path a row holds; a longer one isn't indexed (the builder says so, and the push records a gap).
@@ -220,9 +230,10 @@ impl Footer {
             return Err(Corrupt("doc block count"));
         }
         let doc_blocks = (0..n).map(|_| get_part(&mut c, body_len)).collect::<Result<Vec<_>, _>>()?;
-        // counts must be backed by bytes: every doc record takes at least one sealed byte (its 32-byte id alone can't
-        // compress below that), so a footer can't claim more docs than its blocks hold. This bounds every allocation
-        // derived from n_docs or n_text (an ALL query, check, merge, verify) by the object's real size.
+        // counts must be backed by bytes. Two bounds, since production compresses (a key holder's identical ids cost
+        // almost no sealed bytes): a block opens to at most PART_CAP, so it holds at most PART_CAP / MIN_DOC_RECORD
+        // docs; and, the tighter bound for honest data (random 32-byte ids don't compress), no more docs than sealed
+        // bytes. Readers also never allocate from a count (they decode block by block); these refuse the lie early.
         if docs_per_block > MAX_DOCS_PER_BLOCK || n_docs as u64 > doc_blocks.iter().map(|p| p.len).sum::<u64>() {
             return Err(Corrupt("more docs than their blocks can hold"));
         }
@@ -241,7 +252,8 @@ impl Footer {
             row_blocks.push((first, get_part(&mut c, body_len)?));
         }
         // (the same for rows)
-        if n_rows as u64 > row_blocks.iter().map(|(_, p)| p.len).sum::<u64>() {
+        if n_rows as u64 > row_blocks.iter().map(|(_, p)| p.len).sum::<u64>()
+            || n_rows as u64 > row_blocks.len() as u64 * (PART_CAP / MIN_ROW_RECORD) as u64 {
             return Err(Corrupt("more rows than their blocks can hold"));
         }
         let mut dicts = Vec::with_capacity(KEY_WIDTH.len());
@@ -274,6 +286,37 @@ impl Footer {
         }
         Ok(Footer { n_text, n_docs, docs_per_block, doc_blocks, n_rows, row_blocks, dicts })
     }
+}
+
+/// Test-only structured mutation (gate 3's generator): a footer plaintext with its counts set huge but CONSISTENT
+/// with each other, so it passes the cheap cross-checks and reaches the bounds and the block decoders. `pick` chooses
+/// the lie. None if `plain` isn't a footer.
+#[cfg(any(test, feature = "test-sealer"))]
+pub fn forge_footer_counts(plain: &[u8], pick: u64) -> Option<Vec<u8>> {
+    let mut f = Footer::decode(plain, u64::MAX).ok()?;
+    let huge = (u32::MAX / 2) - (pick >> 8) as u32 % 1000;
+    match pick % 5 {
+        0 if !f.doc_blocks.is_empty() => {
+            // ~2^31 docs in one block
+            f.n_docs = huge;
+            f.n_text = huge;
+            f.docs_per_block = huge;
+            f.doc_blocks.truncate(1);
+        }
+        1 if !f.row_blocks.is_empty() => {
+            f.n_rows = huge;
+            f.row_blocks.truncate(1);
+        }
+        2 => f.dicts.iter_mut().for_each(|d| d.posting_len = u64::MAX / 4),
+        3 if !f.doc_blocks.is_empty() => {
+            // the most docs per block the cap allows, every block "full": consistent, and within the per-block cap
+            f.docs_per_block = MAX_DOCS_PER_BLOCK;
+            f.n_docs = MAX_DOCS_PER_BLOCK.saturating_mul(f.doc_blocks.len() as u32);
+            f.n_text = f.n_docs;
+        }
+        _ => f.n_text = f.n_docs,
+    }
+    Some(f.encode())
 }
 
 pub(crate) fn put_doc(out: &mut Vec<u8>, key: &DocKey, class: DocClass, len: u64) {
@@ -508,6 +551,11 @@ mod tests {
         bad(&|f| {
             f.n_rows = 21;
             f.row_blocks = vec![(0, part(30, 20))];
+        }, "more rows than their blocks can hold");
+        bad(&|f| {
+            f.n_rows = (PART_CAP / MIN_ROW_RECORD) as u32 + 1;
+            f.row_blocks = vec![(0, part(0, 100))];
+            f.doc_blocks = vec![part(0, 10), part(10, 10), part(20, 10)];
         }, "more rows than their blocks can hold");
         let mut b = good().encode();
         b.push(0);

@@ -41,8 +41,10 @@ pub use docs::{seam, BlobId, DocClass, DocKey, Extractor, SEAM_CAP};
 pub use plan::{fold, parse_line_mode, plan, plan_pattern, trigrams, PlanError, Query, Trigram};
 pub use seal::{SealError, Sealer};
 #[cfg(any(test, feature = "test-sealer"))]
-pub use seal::TestSealer;
-pub use format::{doc_key_hash, Row, RowOp, MAX_PATH};
+pub use seal::{CompressingSealer, TestSealer};
+pub use format::{doc_key_hash, Row, RowOp, FOOTER_CAP, MANIFEST_CAP, MAX_PATH, PART_CAP};
+#[cfg(any(test, feature = "test-sealer"))]
+pub use format::forge_footer_counts;
 pub use manifest::{append_segment, commit, read_manifest, CommitError, Manifest, SegmentEntry, MANIFEST};
 pub use resolve::{resolve_content, resolve_names, ContentPaths, FileNode, Filter, NamePaths, Snapshot};
 pub use search::{open_segment, DocInfo, Estimate, IndexError, RowInfo, SegmentReader};

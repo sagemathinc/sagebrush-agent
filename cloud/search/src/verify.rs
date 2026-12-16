@@ -44,8 +44,7 @@ pub fn verify_index(segs: &[SegmentReader], snap: &dyn SnapshotData, sample: &[V
     let mut docs: HashMap<DocKey, (usize, DocInfo)> = HashMap::new();
     let mut readable = Vec::new();
     for (i, s) in segs.iter().enumerate() {
-        let all: Vec<u32> = (0..s.n_docs()).collect();
-        match s.docs(&all) {
+        match s.all_docs() {
             Ok(ds) => {
                 for d in ds {
                     docs.entry(d.key).or_insert((i, d));

@@ -7,7 +7,8 @@
 
 use crate::docs::{BlobId, DocClass, DocKey};
 use crate::format::{doc_key_hash, get_doc, get_entry, get_part, get_postings, get_row, Corrupt, Cursor, DictFooter, Entry,
-                    Footer, PartRef, Row, RowOp, DICT_BLOBS, DICT_CONTENT, DICT_DOCS, DICT_NAMES, KEY_WIDTH, TAIL_FETCH};
+                    Footer, PartRef, Row, RowOp, DICT_BLOBS, DICT_CONTENT, DICT_DOCS, DICT_NAMES, FOOTER_CAP, KEY_WIDTH, PART_CAP,
+                    TAIL_FETCH};
 use crate::plan::Query;
 use crate::seal::Sealer;
 use crate::store::{Store, StoreError};
@@ -85,7 +86,7 @@ pub fn open_segment<'a>(store: &'a dyn Store, sealer: &'a dyn Sealer, name: &str
     } else {
         store.get_range(name, body_len, flen)?
     };
-    let plain = sealer.open(&sealed).map_err(|_| IndexError::BadMac)?;
+    let plain = sealer.open(&sealed, FOOTER_CAP).map_err(|_| IndexError::BadMac)?;
     let footer = Footer::decode(&plain, body_len)?;
     Ok(SegmentReader { store, sealer, name: name.to_string(), footer, body_len })
 }
@@ -110,24 +111,70 @@ impl SegmentReader<'_> {
 
     fn part(&self, r: &PartRef) -> Result<Vec<u8>, IndexError> {
         let sealed = self.store.get_range(&self.name, r.offset, r.len)?;
-        self.sealer.open(&sealed).map_err(|_| IndexError::BadMac)
+        self.sealer.open(&sealed, PART_CAP).map_err(|_| IndexError::BadMac)
     }
 
-    /// The text docs the query can't rule out, ascending.
+    /// The text docs the query can't rule out, ascending. Nothing here allocates from a count in the footer: an ALL
+    /// answer is read from the doc blocks themselves, so it grows only with records that really decode.
     pub fn candidates(&self, q: &Query) -> Result<Vec<u32>, IndexError> {
         let lists = self.postings(DICT_CONTENT, &tri_keys(q))?;
-        Ok(eval(q, &lists, self.footer.n_text))
+        match eval(q, &lists) {
+            Set::List(v) => Ok(v),
+            Set::All => Ok(self.all_docs_while(|n| n < self.footer.n_text)?.into_iter().map(|d| d.num).collect()),
+        }
     }
 
     /// The rows whose PATH the query can't rule out (filename search), ascending. Del rows are never candidates.
     pub fn name_candidates(&self, q: &Query) -> Result<Vec<u32>, IndexError> {
         let lists = self.postings(DICT_NAMES, &tri_keys(q))?;
-        let rows = eval(q, &lists, self.footer.n_rows);
-        if *q != Query::All {
-            return Ok(rows);
+        match eval(q, &lists) {
+            Set::List(v) => Ok(v),
+            // ALL: every Add row, read from the row blocks (an empty or 2-byte path has no trigrams, but may match)
+            Set::All => Ok(self.all_rows()?.into_iter().filter(|r| r.row.op == RowOp::Add).map(|r| r.num).collect()),
         }
-        // ALL: every Add row (an empty or 2-byte path has no trigrams, but may match)
-        Ok(self.rows(&rows)?.into_iter().filter(|r| r.row.op == RowOp::Add).map(|r| r.num).collect())
+    }
+
+    /// Every doc, block by block, while `keep(number)` holds (numbers ascend). Output grows only with records that
+    /// decode; each block decodes exactly the records the footer says it holds, or is Corrupt.
+    pub(crate) fn all_docs_while(&self, keep: impl Fn(u32) -> bool) -> Result<Vec<DocInfo>, IndexError> {
+        let dpb = self.footer.docs_per_block;
+        let mut out = Vec::new();
+        for k in 0..self.footer.doc_blocks.len() as u32 {
+            let first = k * dpb;
+            if !keep(first) {
+                break;
+            }
+            for (i, (key, class, len)) in self.doc_block(k)?.into_iter().enumerate() {
+                let num = first + i as u32;
+                if keep(num) {
+                    out.push(DocInfo { num, key, class, len });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every doc of the segment (merges and verification), block by block.
+    pub fn all_docs(&self) -> Result<Vec<DocInfo>, IndexError> {
+        self.all_docs_while(|_| true)
+    }
+
+    /// Every row of the segment, block by block.
+    pub fn all_rows(&self) -> Result<Vec<RowInfo>, IndexError> {
+        let blocks = &self.footer.row_blocks;
+        let mut out = Vec::new();
+        for (k, (first, part)) in blocks.iter().enumerate() {
+            let end = blocks.get(k + 1).map_or(self.footer.n_rows, |b| b.0);
+            let plain = self.part(part)?;
+            let mut c = Cursor::new(&plain);
+            for n in *first..end {
+                out.push(RowInfo { num: n, row: get_row(&mut c)? });
+            }
+            if !c.done() {
+                return Err(Corrupt("row block length").into());
+            }
+        }
+        Ok(out)
     }
 
     /// For each wanted blob id or content id, the rows of the files holding it in this segment's push.
@@ -248,10 +295,8 @@ impl SegmentReader<'_> {
     /// Reads and checks every part: the doc table, the rows, and every page and posting list of all three
     /// dictionaries. For `--verify-index` and for merges, which read a whole segment; a query reads only what it needs.
     pub fn check(&self) -> Result<(), IndexError> {
-        let all: Vec<u32> = (0..self.footer.n_docs).collect();
-        self.docs(&all)?;
-        let all: Vec<u32> = (0..self.footer.n_rows).collect();
-        self.rows(&all)?;
+        self.all_docs()?;
+        self.all_rows()?;
         for d in 0..KEY_WIDTH.len() {
             let mut used = BTreeSet::new();
             for i in 0..self.footer.dicts[d].pages.len() {
@@ -341,8 +386,18 @@ impl SegmentReader<'_> {
 
     /// The docs this segment recorded but didn't index (binary, long lines): what a search must report.
     pub fn not_indexed(&self) -> Result<Vec<DocInfo>, IndexError> {
-        let nums: Vec<u32> = (self.footer.n_text..self.footer.n_docs).collect();
-        self.docs(&nums)
+        // (block by block from the first block holding a non-text doc: never a vector sized by a count)
+        let dpb = self.footer.docs_per_block;
+        let mut out = Vec::new();
+        for k in self.footer.n_text / dpb..self.footer.doc_blocks.len() as u32 {
+            for (i, (key, class, len)) in self.doc_block(k)?.into_iter().enumerate() {
+                let num = k * dpb + i as u32;
+                if num >= self.footer.n_text {
+                    out.push(DocInfo { num, key, class, len });
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -414,28 +469,41 @@ fn decode_page(plain: &[u8], first: &[u8], next: Option<&[u8]>, body_len: u64, f
     Ok((out, refs))
 }
 
+/// A query's answer: every doc (resolved by the caller from the blocks themselves), or a list.
+enum Set {
+    All,
+    List(Vec<u32>),
+}
+
 /// Evaluates the query as set algebra over doc lists. Equal, doc by doc, to `Query::eval` on each doc's trigrams.
-fn eval(q: &Query, lists: &HashMap<Vec<u8>, Vec<u32>>, n_text: u32) -> Vec<u32> {
+/// ALL stays symbolic: nothing here allocates from a count.
+fn eval(q: &Query, lists: &HashMap<Vec<u8>, Vec<u32>>) -> Set {
     match q {
-        Query::All => (0..n_text).collect(),
-        Query::None => Vec::new(),
-        Query::Tri(t) => lists.get(t.as_slice()).cloned().unwrap_or_default(),
+        Query::All => Set::All,
+        Query::None => Set::List(Vec::new()),
+        Query::Tri(t) => Set::List(lists.get(t.as_slice()).cloned().unwrap_or_default()),
         Query::And(qs) => {
-            let mut sets: Vec<Vec<u32>> = qs.iter().map(|q| eval(q, lists, n_text)).collect();
+            let mut sets: Vec<Vec<u32>> = qs.iter().filter_map(|q| match eval(q, lists) {
+                Set::All => None,
+                Set::List(v) => Some(v),
+            }).collect();
             sets.sort_by_key(|s| s.len());
             let mut it = sets.into_iter();
-            let mut acc = it.next().unwrap_or_else(|| (0..n_text).collect());
+            let Some(mut acc) = it.next() else { return Set::All };
             for s in it {
                 acc = intersect(&acc, &s);
             }
-            acc
+            Set::List(acc)
         }
         Query::Or(qs) => {
             let mut acc = Vec::new();
             for q in qs {
-                acc = union(&acc, &eval(q, lists, n_text));
+                match eval(q, lists) {
+                    Set::All => return Set::All,
+                    Set::List(v) => acc = union(&acc, &v),
+                }
             }
-            acc
+            Set::List(acc)
         }
     }
 }
@@ -495,7 +563,8 @@ mod tests {
         let bytes = built.bytes;
         let flen = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
         let body = bytes[..bytes.len() - 4 - flen].to_vec();
-        let footer = Footer::decode(&sealer.open(&bytes[body.len()..bytes.len() - 4]).unwrap(), body.len() as u64).unwrap();
+        let footer = Footer::decode(&sealer.open(&bytes[body.len()..bytes.len() - 4], FOOTER_CAP).unwrap(), body.len() as u64)
+            .unwrap();
         (store, sealer, built.name, body, footer)
     }
 
@@ -552,5 +621,124 @@ mod tests {
             let _ = s.candidates(&crate::plan::plan_pattern("alpha", false).unwrap().1);
             let _ = s.holds_docs(&[DocKey::Blob([0; 32])].into());
         }
+    }
+}
+
+#[cfg(test)]
+mod compressible {
+    //! Gate 3 in a compressible form: production compresses before it encrypts, so a key holder's identical records
+    //! and decompression bombs cost almost no sealed bytes. Through [`CompressingSealer`] (the stand-in), each cap and
+    //! bound is shown to hold on its own.
+    use super::*;
+    use crate::build::{Params, SegmentBuilder};
+    use crate::format::{put_doc, put_varint, MIN_DOC_RECORD};
+    use crate::seal::CompressingSealer;
+    use crate::store::MemStore;
+
+    struct Fixture {
+        store: MemStore,
+        sealer: CompressingSealer,
+        name: String,
+        body: Vec<u8>,
+        footer: Footer,
+    }
+
+    fn fixture() -> Fixture {
+        let sealer = CompressingSealer::new([4; 32]);
+        let store = MemStore::new();
+        let mut b = SegmentBuilder::new(Params::default());
+        for i in 0..3u8 {
+            b.add_blob([i; 32], format!("doc {i} alpha\n").as_bytes());
+        }
+        let built = b.finish(&sealer, [1; 16]);
+        let bytes = built.bytes;
+        let flen = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
+        let body = bytes[..bytes.len() - 4 - flen].to_vec();
+        let footer = Footer::decode(&sealer.open(&bytes[body.len()..bytes.len() - 4], FOOTER_CAP).unwrap(),
+                                    body.len() as u64).unwrap();
+        Fixture { store, sealer, name: built.name, body, footer }
+    }
+
+    /// Appends a sealed part (from a raw token stream) and returns where it is.
+    fn append(fx: &mut Fixture, stream: &[u8]) -> PartRef {
+        let sealed = fx.sealer.seal_stream(stream);
+        let r = PartRef { offset: fx.body.len() as u64, len: sealed.len() as u64 };
+        fx.body.extend_from_slice(&sealed);
+        r
+    }
+
+    fn install(fx: &Fixture, f: &Footer) {
+        let sealed = fx.sealer.seal(&f.encode());
+        let mut obj = fx.body.clone();
+        obj.extend_from_slice(&sealed);
+        obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+        fx.store.remove(&fx.name);
+        fx.store.put_new(&fx.name, &obj).unwrap();
+    }
+
+    /// A doc block of `n` identical text records, as a few bytes of stream (one literal record, then a repeat).
+    fn identical_records(n: usize) -> Vec<u8> {
+        let mut rec = Vec::new();
+        put_doc(&mut rec, &DocKey::Blob([0; 32]), DocClass::Text, 1);
+        assert_eq!(rec.len(), MIN_DOC_RECORD);
+        let mut st = vec![0u8];
+        put_varint(&mut st, rec.len() as u64);
+        st.extend_from_slice(&rec);
+        st.push(1);
+        put_varint(&mut st, rec.len() as u64);
+        put_varint(&mut st, (rec.len() * (n - 1)) as u64);
+        st
+    }
+
+    #[test]
+    fn a_bomb_part_is_refused_at_the_cap() {
+        let mut fx = fixture();
+        // a doc block that expands to 4 GiB: refused by open() at PART_CAP, before it is produced
+        let mut st = vec![0u8, 1, b'x', 1, 1];
+        put_varint(&mut st, 4 << 30);
+        let p = append(&mut fx, &st);
+        let mut f = fx.footer.clone();
+        f.doc_blocks[0] = p;
+        install(&fx, &f);
+        let s = open_segment(&fx.store, &fx.sealer, &fx.name).unwrap();
+        assert_eq!(s.docs(&[0]).unwrap_err(), IndexError::BadMac);
+        assert!(s.check().is_err());
+    }
+
+    #[test]
+    fn a_bomb_footer_is_refused_at_the_cap() {
+        let fx = fixture();
+        let mut st = vec![0u8, 1, b'x', 1, 1];
+        put_varint(&mut st, 4 << 30);
+        let sealed = fx.sealer.seal_stream(&st);
+        let mut obj = fx.body.clone();
+        obj.extend_from_slice(&sealed);
+        obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+        fx.store.remove(&fx.name);
+        fx.store.put_new(&fx.name, &obj).unwrap();
+        assert_eq!(open_segment(&fx.store, &fx.sealer, &fx.name).err(), Some(IndexError::BadMac));
+    }
+
+    #[test]
+    fn identical_records_cant_back_a_huge_count() {
+        let mut fx = fixture();
+        let per_block = PART_CAP / MIN_DOC_RECORD; // 29,959 records fill the cap
+        let p = append(&mut fx, &identical_records(per_block));
+        assert!(p.len < 200, "~30k records in {} sealed bytes", p.len);
+        // a footer claiming ~2^31 docs in that block: refused (per-block cap)
+        let mut f = fx.footer.clone();
+        f.doc_blocks = vec![p];
+        f.n_docs = u32::MAX / 2;
+        f.n_text = f.n_docs;
+        f.docs_per_block = f.n_docs;
+        install(&fx, &f);
+        assert!(matches!(open_segment(&fx.store, &fx.sealer, &fx.name).err(), Some(IndexError::Corrupt(_))));
+        // claiming exactly what the block decodes to (within the per-block cap): refused by the sealed-length bound,
+        // since ~30k records can't honestly fit in ~100 sealed bytes
+        f.n_docs = per_block as u32;
+        f.n_text = f.n_docs;
+        f.docs_per_block = f.n_docs;
+        install(&fx, &f);
+        assert!(matches!(open_segment(&fx.store, &fx.sealer, &fx.name).err(), Some(IndexError::Corrupt(_))));
     }
 }

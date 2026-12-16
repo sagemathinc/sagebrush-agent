@@ -48,9 +48,10 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// Opens with the real key, then (sometimes) mutates the authentic plaintext.
+/// Opens with the real key, then (sometimes) mutates the authentic plaintext: bytes, or (for a footer) its counts,
+/// set huge but consistent. The inner sealer is the plain test sealer or the compressing stand-in.
 struct TamperSealer {
-    inner: TestSealer,
+    inner: Box<dyn Sealer>,
     seed: u64,
     opened: AtomicU64,
     /// Opens before the first tampering: cases reach every depth (the manifest, a footer, a page, a block...).
@@ -62,12 +63,18 @@ impl Sealer for TamperSealer {
         self.inner.seal(plain)
     }
 
-    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
-        let mut p = self.inner.open(sealed)?;
+    fn open(&self, sealed: &[u8], max_plain: usize) -> Result<Vec<u8>, SealError> {
+        let mut p = self.inner.open(sealed, max_plain)?;
         let n = self.opened.fetch_add(1, Ordering::Relaxed);
         let mut r = Rng::new(self.seed.wrapping_mul(1_000_003).wrapping_add(n));
         if n < self.skip || r.below(3) != 0 {
             return Ok(p);
+        }
+        // structured: a footer whose counts lie consistently (byte flips almost never make such a lie)
+        if r.below(2) == 0 {
+            if let Some(f) = forge_footer_counts(&p, r.next()) {
+                return Ok(f);
+            }
         }
         for _ in 0..1 + r.below(3) {
             let len = p.len();
@@ -107,6 +114,10 @@ impl Sealer for TamperSealer {
                 _ => p.clear(),
             }
         }
+        // (a real sealer never returns more than the cap: past it, the part is refused)
+        if p.len() > max_plain {
+            return Err(SealError);
+        }
         Ok(p)
     }
 
@@ -117,31 +128,47 @@ impl Sealer for TamperSealer {
 
 const KEY: [u8; 32] = [21; 32];
 
+/// With FUZZ_DEBUG set: how much each step allocated at its peak.
+fn step(name: &str) {
+    if std::env::var_os("FUZZ_DEBUG").is_some() {
+        eprintln!("  {name}: peak {}", PEAK.swap(CURRENT.load(Ordering::Relaxed), Ordering::Relaxed));
+    }
+}
+
 /// Every read path, under one tampering sealer.
 fn exercise(store: &MemStore, t: &TamperSealer, fin: &Files, r: &mut Rng) {
     let pattern = regex(r, 1);
     let Ok((hir, q)) = plan_pattern(&pattern, false) else { return };
     let _ = search_volume(store, t, &q, &Filter::all(), &Snap(fin), &|_| BTreeSet::new());
+    step("search_volume");
     let Ok(Some((m, _))) = read_manifest(store, t) else { return };
     let (segs, _) = open_live(store, t, &m);
     let re = regex_automata::meta::Regex::builder().build_from_hir(&hir).unwrap();
     let _ = resolve_names(&segs, &q, &|p| re.is_match(p), &Filter::all(), &Snap(fin), &BTreeSet::new());
+    step("resolve_names");
     for s in &segs {
         let _ = s.check();
+        step("check");
         let _ = s.not_indexed();
+        step("not_indexed");
         let all: Vec<u32> = (0..s.n_rows().min(64)).collect();
         let _ = s.rows(&all);
+        step("rows");
         let keys: BTreeSet<DocKey> = fin.values().flat_map(|b| common::chunks(b).into_iter())
             .map(|c| DocKey::Blob(common::id(c))).take(32).collect();
         let _ = s.holds_docs(&keys);
+        step("holds_docs");
         let _ = s.estimate(&q);
+        step("estimate");
     }
     let sample: Vec<Vec<u8>> = fin.keys().take(4).cloned().collect();
     let _ = verify_index(&segs, &Snap(fin), &sample, &BTreeSet::new());
+    step("verify_index");
     let none = BTreeSet::new();
     let snap = Snap(fin);
     let check = MergeCheck { snap: &snap, sample: &sample, changed: &none };
     let _ = merge_step(store, t, Params::default(), [r.next() as u8; 16], &check);
+    step("merge_step");
 }
 
 #[test]
@@ -149,10 +176,15 @@ fn gate3_decoders_survive_authentic_malformed_input() {
     let cases = std::env::var("FUZZ_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(300u64);
     // (shards of a long run take disjoint seeds)
     let first = std::env::var("FUZZ_SEED_BASE").ok().and_then(|s| s.parse().ok()).unwrap_or(0u64);
-    let honest = TestSealer::new(KEY);
     let (mut slowest, mut biggest) = (Duration::ZERO, 0usize);
     for seed in first..first + cases {
         let mut r = Rng::new(seed + 123_456);
+        // half the cases through the compressing stand-in (production compresses before it encrypts)
+        let compress = r.below(2) == 0;
+        let make = |k| -> Box<dyn Sealer> {
+            if compress { Box::new(CompressingSealer::new(k)) } else { Box::new(TestSealer::new(k)) }
+        };
+        let honest = make(KEY);
         // a small volume, written honestly
         let store = MemStore::new();
         let hir = plan_pattern("ab|cd", false).unwrap().0;
@@ -162,13 +194,13 @@ fn gate3_decoders_survive_authentic_malformed_input() {
                      else { Params { docs_per_block: 3, posting_block: 16, dict_page: 24 } };
         for k in 0..2 + r.below(3) {
             let next = mutate(&mut r, &prev, &hir);
-            let e = push(&prev, &next, &mut indexed, params, &honest, &store, k as u8 + 1);
+            let e = push_with(&prev, &next, &mut indexed, params, honest.as_ref(), &store, k as u8 + 1);
             let base = if k == 0 { vec![] } else { format!("s{k}").into_bytes() };
-            append_segment(&store, &honest, &base, Some(e), format!("s{}", k + 1).as_bytes(), &BTreeSet::new(),
+            append_segment(&store, honest.as_ref(), &base, Some(e), format!("s{}", k + 1).as_bytes(), &BTreeSet::new(),
                            &BTreeSet::new()).unwrap();
             prev = next;
         }
-        let t = TamperSealer { inner: TestSealer::new(KEY), seed, opened: AtomicU64::new(0), skip: r.below(12) as u64 };
+        let t = TamperSealer { inner: make(KEY), seed, opened: AtomicU64::new(0), skip: r.below(12) as u64 };
         let base = CURRENT.load(Ordering::Relaxed);
         PEAK.store(base, Ordering::Relaxed);
         let start = Instant::now();

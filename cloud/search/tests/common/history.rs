@@ -23,6 +23,12 @@ impl Snapshot for Snap<'_> {
 /// One push: rows for every path that changed from `prev` to `next`, and docs for content no segment indexed yet.
 pub fn push(prev: &Files, next: &Files, indexed: &mut HashSet<DocKey>, params: Params, sealer: &TestSealer,
         store: &MemStore, k: u8) -> SegmentEntry {
+    push_with(prev, next, indexed, params, sealer, store, k)
+}
+
+/// [`push`] over any sealer.
+pub fn push_with(prev: &Files, next: &Files, indexed: &mut HashSet<DocKey>, params: Params, sealer: &dyn Sealer,
+                 store: &MemStore, k: u8) -> SegmentEntry {
     let mut b = SegmentBuilder::new(params);
     for (p, bytes) in next {
         if prev.get(p) == Some(bytes) {

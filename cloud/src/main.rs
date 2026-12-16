@@ -1145,7 +1145,7 @@ fn backup(s: &Session, dir: &Path, parent: Option<&str>, plan: bool, hash: bool)
 
 /// A backup of `dir` stored at volume path `root` (a sub-path folder's `/volume/<prefix>`, #899 part 2).
 fn backup_at(s: &Session, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
-    with_ids!(s, r => backup_at_in(s, r, dir, root, parent, plan, hash))
+    with_ids!(s, r => backup_at_in(s, r, dir, root, parent, plan, hash, false))
 }
 
 /// The per-file answer for a backup of folder `dir` (see `backup_in`): `None` without a usable local index (no
@@ -1189,13 +1189,25 @@ fn has_fast_pull_state(s: &Session, dir: &Path) -> bool {
 }
 
 fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
-    backup_at_in(s, repo, dir, VOL, parent, plan, hash)
+    backup_at_in(s, repo, dir, VOL, parent, plan, hash, false)
+}
+
+/// A push's backup: as [`backup_in`], but a snapshot whose tree equals the parent's (HEAD's) isn't written (#1050). The
+/// returned snapshot then has no id ([`unchanged`]), and the push commits nothing.
+fn backup_in_unless_unchanged<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, parent: Option<&str>, hash: bool) -> Result<SnapshotFile> {
+    backup_at_in(s, repo, dir, VOL, parent, false, hash, true)
+}
+
+/// Whether a backup made with `skip_if_unchanged` found the tree equal to its parent's and wrote no snapshot.
+fn unchanged(snap: &SnapshotFile) -> bool {
+    snap.id == rustic_core::repofile::SnapshotId::default()
 }
 
 /// `backup_in`, with the folder stored at volume path `root` (`VOL`, or `VOL/<prefix>` for a sub-path folder): the
 /// parent's tree at that path is the comparison. A sub-path folder keeps no local index, so nothing is trusted by
 /// record there: every file that looks changed is read.
-fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+#[allow(clippy::too_many_arguments)]
+fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool, skip_unchanged: bool) -> Result<SnapshotFile> {
     // (a clock probe this CLI made and a crash left behind is never backed up as one of the person's files, nor counted
     //  as a change (#884): removed first, by its recorded name only, on every backup path, dry or resumed)
     #[cfg(unix)]
@@ -1215,6 +1227,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     match parent {
         Some(p) => {
             opts.parent_opts.parents = vec![p.to_string()];
+            opts.parent_opts.skip_if_unchanged = skip_unchanged && !plan;
             let psnap = snapshot(repo, p)?;
             opts.parent_opts.racy_since = if hash {
                 // (the earliest time, not the Unix epoch: a file can carry an mtime before 1970)
@@ -1346,13 +1359,27 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         let open = s.c.open()?;
         open.repair_index(&rustic_core::RepairIndexOptions::default(), false).map_err(|e| anyhow!("repair index: {e}"))?;
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
-        backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
+        backup_in_unless_unchanged(s, &fresh, &dir, hs.as_deref(), hash)?
     } else {
         if let Some(d) = marker.parent() { let _ = private_dir(d); }
         let _ = std::fs::write(&marker, b"");
-        backup(s, &dir, hs.as_deref(), false, hash)?
+        with_ids!(s, r => backup_in_unless_unchanged(s, r, &dir, hs.as_deref(), hash))?
     };
     let _ = std::fs::remove_file(&marker);
+    // (nothing changed since HEAD: the backup wrote no snapshot, and HEAD stays as it is (#1050). The folder matches HEAD,
+    //  so it is recorded as its base, as a pull would: with --force from another base, the folder now equals HEAD)
+    if unchanged(&snap) {
+        if let (Some(hh), Some(hsnap)) = (h.head.as_ref(), hs.as_deref()) {
+            if base_of(s.c, &dir).as_deref() != Some(hsnap) {
+                set_base(s.c, &dir, hsnap)?;
+            }
+            out.say(format!("{} matches HEAD {} (generation {}): nothing to push", dir.display(), short(hsnap), hh.generation));
+            out.put("unchanged", true);
+            out.put("summary", &snap.summary);
+            out.put("head", hh);
+            return Ok(Ok(()));
+        }
+    }
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
     let index = repo_index_ids(s)?;
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };

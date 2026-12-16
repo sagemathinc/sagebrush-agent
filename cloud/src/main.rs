@@ -418,7 +418,10 @@ impl Conf {
             plain_http: self.plain_http(),
         };
         redact::register(&d.secret_access_key);
-        let be = s3::S3Backend::new(&d, s3::UploadPlan::default()).map_err(|e| anyhow!("S3 backend: {e}"))?;
+        // (create-only: every object of the repository is written once and never replaced or removed, so a locked
+        //  bucket refuses nothing the CLI does, and a retried PUT after a lost answer is taken as done, #1044)
+        let plan = s3::UploadPlan { create_only: true, ..s3::UploadPlan::default() };
+        let be = s3::S3Backend::new(&d, plan).map_err(|e| anyhow!("S3 backend: {e}"))?;
         let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
         Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
@@ -2041,7 +2044,8 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         // (repair_index writes index entries for packs on R2 that no index names: the adopted blobs must be in a
         //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
         let open = s.c.open()?;
-        open.repair_index(&rustic_core::RepairIndexOptions::default(), false).map_err(|e| anyhow!("repair index: {e}"))?;
+        // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
+        open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {

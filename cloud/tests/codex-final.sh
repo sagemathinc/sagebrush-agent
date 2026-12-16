@@ -2900,6 +2900,50 @@ itempr11() { # backlog of #1093: --skip-larger-than 0 counts every nonempty file
   [ -z "$(ls P | grep '^odd')" ] || fail "the oversized odd-named file was uploaded and restored"
 }
 
+itemco1() { # (#1044) create-only writes: each pack written a second time (a retry after a lost answer), answered 412
+            # (a taken key) and then, simulated, 409 (a bucket lock): both are taken as the write's own; the push commits
+  needhooks || return 1
+  local g mode; g=$(gen)
+  for mode in SB_TEST_PUT_TWICE SB_TEST_LOCKED_409; do
+    head -c 300000 /dev/urandom > A/big-$mode
+    env $mode=1 $SBH push A > out.txt 2> err.txt || { tail -n 3 err.txt; fail "a push with $mode failed"; return 1; }
+  done
+  [ "$(gen)" = $((g + 2)) ] || { fail "the pushes didn't commit"; return 1; }
+  expect 0 $B pull --to P || return 1
+  cmp -s P/big-SB_TEST_PUT_TWICE A/big-SB_TEST_PUT_TWICE && cmp -s P/big-SB_TEST_LOCKED_409 A/big-SB_TEST_LOCKED_409 || fail "a pull gives other bytes"
+}
+
+itemco2() { # (#1044) a create-only write that finds another object at its key (of another size) fails: the push exits
+            # non-zero, HEAD doesn't move, and the other object is left as it was, never replaced
+  needhooks || return 1
+  local g; g=$(gen)
+  packs > p0.txt || { fail "listing packs failed"; return 1; }
+  head -c 300000 /dev/urandom > A/big
+  SB_TEST_PACK_TAKEN=1 $SBH push A > out.txt 2> err.txt && { fail "a push whose pack key was taken succeeded"; return 1; }
+  grep -q "another size" err.txt || { tail -n 3 err.txt; fail "the failure doesn't say the key holds another object"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "the failed push moved HEAD"; return 1; }
+  # (the taken keys still hold their 1-byte objects: nothing was overwritten)
+  packs > p1.txt; local k n bad=0
+  while read -r k n; do [ "$n" = 1 ] || bad=1; done < <(comm -13 p0.txt p1.txt)
+  [ $bad = 0 ] || { fail "a taken key's object was replaced"; return 1; }
+}
+
+itemco3() { # (#1044) an interrupted push resumes by adding an index file: no index file there before is rewritten or
+            # removed, and the resumed push commits every byte
+  needhooks || return 1
+  local g; g=$(gen)
+  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
+  SB_TEST_FAIL_PACK=2 $SBH push A > out.txt 2> err.txt && { fail "a push whose second pack failed succeeded"; return 1; }
+  s3 list repo/index/ | sort > i0.txt || { fail "listing index files failed"; return 1; }
+  expect 0 $B push A || return 1
+  grep -q "interrupted" out.txt || { fail "the second push didn't resume: $(head -n 2 out.txt)"; return 1; }
+  s3 list repo/index/ | sort > i1.txt
+  [ -z "$(comm -23 i0.txt i1.txt)" ] || { fail "an index file was rewritten or removed: $(comm -23 i0.txt i1.txt | head -n 2)"; return 1; }
+  [ "$(gen)" -gt "$g" ] || { fail "the resumed push didn't commit"; return 1; }
+  expect 0 $B pull --to P || return 1
+  for i in 1 2 3; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2907,9 +2951,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3})"

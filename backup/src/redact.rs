@@ -34,6 +34,7 @@ pub fn scrub(text: &str) -> String {
 
 /// [`scrub`], without waiting: `None` when the registry is locked (a panic while it was held, in this thread or
 /// another). For a panic hook, which must never block on the lock a panicking scrub may hold.
+#[allow(dead_code)] // (the sb-cloud CLI's panic hook calls it; the backup binary doesn't)
 pub fn try_scrub(text: &str) -> Option<String> {
     match SECRETS.try_lock() {
         Ok(s) => Some(scrub_with(&s, text)),

@@ -18,9 +18,13 @@ cargo build --release --locked --features test-index-hooks --target-dir target-h
 B=$PWD/target/release/sb-cloud H=$PWD/target-hooks/release/sb-cloud
 
 # (the release binary holds none of the test hooks' names: they exist only in a test-index-hooks build)
+# (both binaries must be there and readable: grep's "no match" (1) is told apart from its failure to read (2))
+for f in "$B" "$H"; do [ -f "$f" ] && [ -r "$f" ] && [ -s "$f" ] || die "no readable binary at $f"; done
 for n in SB_TEST_FAIL_PACK SB_TEST_PUT_DELAY_MS SBCLOUD_TEST_MKDIR_RACE SBCLOUD_TEST_HOOK SBCLOUD_TEST_FREE_BYTES; do
-  ! grep -aq "$n" "$B" || die "the release binary holds the test hook name $n"
-  grep -aq "$n" "$H" || die "the hooks build lacks $n (is this check still checking anything?)"
+  rc=0; grep -aq "$n" "$B" || rc=$?
+  case $rc in 0) die "the release binary holds the test hook name $n";; 1) ;; *) die "couldn't read the release binary ($rc)";; esac
+  rc=0; grep -aq "$n" "$H" || rc=$?
+  [ $rc = 0 ] || die "the hooks build lacks $n, or couldn't be read ($rc): is this check still checking anything?"
 done
 
 # (SeaweedFS on loopback: S3 on 18333, its other ports beside it, all below the ephemeral range)
@@ -42,5 +46,10 @@ out=$(SBCLOUD_CREDS=$W/creds SBCLOUD_BUCKET=sbci SB=$H SBH=$H ITEMS="$CI_ITEMS" 
 echo "$out"
 for i in $CI_ITEMS; do
   grep -qx "ok   ($i)" <<<"$out" || die "row $i didn't run to ok (skipped or missing)"
+  # (a row that skipped part of itself, saying so, and then printed ok, still skipped: any line saying "skip" that
+  #  names the row as a word fails, in each form the rows use: "(v9) skipped: ...", "(dm1) as root: skipped",
+  #  "(...: x1 skipped)")
+  skips=$(grep -i 'skip' <<<"$out" | grep -E "(^|[^A-Za-z0-9])$i([^A-Za-z0-9]|\$)" || true)
+  [ -z "$skips" ] || die "row $i skipped: $(head -n 1 <<<"$skips")"
 done
 echo "cloud ci: PASS ($CI_ITEMS)"

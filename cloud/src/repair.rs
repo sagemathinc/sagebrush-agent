@@ -50,19 +50,15 @@ impl Verify {
     }
 }
 
-/// The repository's directory under the operator's root (the volume's prefix).
-fn repo_dir(c: &Conf) -> &'static str {
-    if c.vid.is_some() { "" } else { "repo/" }
-}
-
 /// Whether snapshot `id` is in the volume (a stat of its file).
 pub(crate) fn snapshot_exists(s: &Session, id: &str) -> Result<bool> {
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(false);
     }
-    let key = format!("{}snapshots/{id}", repo_dir(s.c));
+    let key = format!("snapshots/{id}");
+    let op = s.c.repo_op()?;
     rt().block_on(async {
-        match s.op.stat(&key).await {
+        match op.stat(&key).await {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(anyhow!("snapshot {}: {e}", short(id))),
@@ -71,8 +67,8 @@ pub(crate) fn snapshot_exists(s: &Session, id: &str) -> Result<bool> {
 }
 
 /// Whether the volume has any snapshot (for a missing HEAD: a fresh volume has none).
-pub(crate) fn has_snapshots(op: &opendal::Operator, repo_dir: &str) -> Result<bool> {
-    let dir = format!("{repo_dir}snapshots/");
+pub(crate) fn has_snapshots(op: &opendal::Operator) -> Result<bool> {
+    let dir = "snapshots/".to_string();
     rt().block_on(async {
         match op.list(&dir).await {
             Ok(list) => Ok(list.iter().any(|e| e.path() != dir && !e.path().ends_with('/'))),

@@ -2491,6 +2491,10 @@ def listing(prefix):
         if not m: return sorted(out)
         tok = m.group(1)
 cmd, key = sys.argv[1], vol + sys.argv[2]
+if cmd == "listroot":
+    # (keys under a prefix of the bucket itself, not the volume's: the locked layout's repository, #1044)
+    for k, n in listing(sys.argv[2]): print(k, n)
+    sys.exit(0)
 if cmd == "get":
     d = req("GET", key, ok404=True)
     if d is None: sys.exit(3)
@@ -2722,6 +2726,48 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: no in
   for i in 1 2 3; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
 }
 
+itemlk1() { # (#1044) SBCLOUD_LAYOUT=locked: the repository lives under lock/vols/<name>/repo/ (packs, index, snapshots,
+            # keys, config), HEAD and bases/ stay under vols/<name>/; push, pull, sync, status and repair-head all work
+  export SBCLOUD_NAME=$SBCLOUD_NAME-lk SBCLOUD_LAYOUT=locked
+  local rc=0
+  expect 0 $B init && expect 0 $B push A || rc=1
+  [ $rc = 0 ] && { echo y > A/y; expect 0 $B sync A || rc=1; }
+  [ $rc = 0 ] && { expect 0 $B pull --to P && cmp -s P/x A/x && cmp -s P/y A/y || { fail "a pull in the locked layout gives other bytes"; rc=1; }; }
+  [ $rc = 0 ] && { expect 0 $B repair-head || rc=1; grep -q "nothing to repair" out.txt || { fail "repair-head in the locked layout: $(cat out.txt)"; rc=1; }; }
+  if [ $rc = 0 ]; then
+    s3 listroot "lock/vols/$SBCLOUD_NAME/repo/" > lk.txt || { fail "listing the locked layout failed"; rc=1; }
+    grep -q "/repo/config " lk.txt && grep -q "/repo/snapshots/" lk.txt && grep -q "/repo/data/" lk.txt || { fail "the repository isn't under lock/: $(head -n 3 lk.txt)"; rc=1; }
+    [ -z "$(s3 list repo/)" ] || { fail "repository objects under vols/<name>/repo/ too"; rc=1; }
+    s3 get HEAD > /dev/null || { fail "HEAD isn't under vols/<name>/"; rc=1; }
+  fi
+  unset SBCLOUD_LAYOUT
+  return $rc
+}
+
+itemlk2() { # (#1044) a wrong SBCLOUD_LAYOUT is refused, saying where the repository is, and writes nothing: a plain volume
+            # opened as locked (push, pull, init), and a locked one opened as plain
+  local c
+  for c in "push A" "pull --to Q" "init"; do
+    SBCLOUD_LAYOUT=locked $B $c > out.txt 2> err.txt && { fail "$c on a plain volume with SBCLOUD_LAYOUT=locked succeeded"; return 1; }
+    grep -q "SBCLOUD_LAYOUT=plain" err.txt || { fail "$c: the refusal doesn't name the right layout: $(head -n 2 err.txt)"; return 1; }
+  done
+  [ -z "$(s3 listroot "lock/vols/$SBCLOUD_NAME/")" ] || { fail "a refused command wrote under lock/"; return 1; }
+  export SBCLOUD_NAME=$SBCLOUD_NAME-lk2
+  SBCLOUD_LAYOUT=locked expect 0 env SBCLOUD_LAYOUT=locked $B init || return 1
+  SBCLOUD_LAYOUT=locked expect 0 env SBCLOUD_LAYOUT=locked $B push A || return 1
+  $B pull --to Q2 > out.txt 2> err.txt && { fail "a locked volume opened as plain pulled"; return 1; }
+  grep -q "SBCLOUD_LAYOUT=locked" err.txt || { fail "the refusal doesn't name the locked layout: $(head -n 2 err.txt)"; return 1; }
+  [ -z "$(s3 list repo/)" ] || fail "a refused command wrote under vols/<name>/repo/"
+}
+
+itemlk3() { # (#1044) SBCLOUD_LAYOUT takes only plain or locked: anything else is refused with exit 2
+  local v rc
+  for v in "" "Locked" "lock" "plain "; do
+    SBCLOUD_LAYOUT="$v" $B status > out.txt 2> err.txt; rc=$?
+    [ $rc = 2 ] && grep -q "SBCLOUD_LAYOUT must be plain or locked" err.txt || { fail "SBCLOUD_LAYOUT='$v' exited $rc: $(head -n 1 err.txt)"; return 1; }
+  done
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2729,9 +2775,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 co1 co2 co3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 co1 co2 co3 lk1 lk2 lk3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 co1 co2 co3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 co1 co2 co3 lk1 lk2 lk3})"

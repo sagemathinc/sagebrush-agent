@@ -152,6 +152,9 @@ struct Conf {
     bucket: String,
     creds: BTreeMap<String, String>,
     password: String,
+    /// SBCLOUD_LAYOUT=locked: the repository under `lock/vols/<name>/repo/`, where a bucket lock rule can cover it,
+    /// with HEAD, the Trash and `bases/` still under `vols/<name>/` (#1044). Explicit, never detected.
+    locked: bool,
 }
 
 /// The credential file's key=value lines (or key: value). Values are trimmed of surrounding whitespace and quotes, and
@@ -252,7 +255,11 @@ fn conf() -> Result<Conf> {
         }
     };
     let bucket = std::env::var("SBCLOUD_BUCKET").map_err(|_| anyhow!("set SBCLOUD_BUCKET"))?;
-    Ok(Conf { name, vid, bucket, creds, password })
+    let locked = layout_from_env().map_err(|e| anyhow!(e))?;
+    if locked && vid.is_some() {
+        bail!("SBCLOUD_LAYOUT=locked is for named volumes; a browser volume (SBCLOUD_VID) has its own layout");
+    }
+    Ok(Conf { name, vid, bucket, creds, password, locked })
 }
 
 impl Conf {
@@ -274,10 +281,39 @@ impl Conf {
     /// The repository's prefix in the bucket: `repo/` under a named volume; a browser volume's repository is the
     /// volume's prefix itself.
     fn repo_prefix(&self) -> String {
-        match &self.vid {
-            Some(_) => self.prefix()[1..].to_string(),
-            None => format!("{}/repo", &self.prefix()[1..]),
+        match (&self.vid, self.locked) {
+            (Some(_), _) => self.prefix()[1..].to_string(),
+            (None, false) => format!("{}/repo", &self.prefix()[1..]),
+            (None, true) => format!("lock/vols/{}/repo", self.name),
         }
+    }
+    /// This volume as seen with the other layout (to say so when the repository is there instead).
+    fn other_layout(&self) -> Conf {
+        Conf { name: self.name.clone(), vid: self.vid.clone(), bucket: self.bucket.clone(), creds: self.creds.clone(),
+               password: self.password.clone(), locked: !self.locked }
+    }
+    fn layout_name(&self) -> &'static str {
+        if self.locked { "locked" } else { "plain" }
+    }
+    /// Whether this layout's repository has a config (`init` made it).
+    fn has_repo(&self) -> Result<bool> {
+        let op = self.repo_op()?;
+        rt().block_on(async {
+            match op.stat("config").await {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(anyhow!("repository config: {e}")),
+            }
+        })
+    }
+    /// When this layout has no repository and the other one has: the message that says so (a wrong SBCLOUD_LAYOUT).
+    fn layout_mismatch(&self) -> Option<String> {
+        if self.vid.is_some() || self.has_repo().unwrap_or(true) || !self.other_layout().has_repo().unwrap_or(false) {
+            return None;
+        }
+        let o = self.other_layout();
+        Some(format!("volume {:?} has no repository in the {} layout, but has one in the {} layout: set SBCLOUD_LAYOUT={} \
+                      (nothing was written)", self.name, self.layout_name(), o.layout_name(), o.layout_name()))
     }
     /// The derived master key, cached (0600) after the first open with the password, so later opens skip the key
     /// listing, the key file read and scrypt (about 0.5 s).  A stale cache (another password) falls back to the password.
@@ -286,6 +322,13 @@ impl Conf {
         Path::new(&home).join(".cache").join("sb-cloud").join(format!("{}-{}.masterkey", self.bucket, self.name))
     }
     fn open(&self) -> Result<Repository<rustic_core::OpenStatus>> {
+        // (a repository that isn't there under this layout but is under the other: a wrong SBCLOUD_LAYOUT, said so)
+        self.open_here().map_err(|e| match self.layout_mismatch() {
+            Some(m) => anyhow!(m),
+            None => e,
+        })
+    }
+    fn open_here(&self) -> Result<Repository<rustic_core::OpenStatus>> {
         trace("repo: backends");
         let r = self.repo()?;
         if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() {
@@ -407,9 +450,16 @@ impl Conf {
         Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
+        self.op_at(&self.prefix())
+    }
+    /// An operator at the repository's own prefix (its files: `config`, `snapshots/`, …), wherever the layout puts it.
+    fn repo_op(&self) -> Result<opendal::Operator> {
+        self.op_at(&format!("/{}", self.repo_prefix()))
+    }
+    fn op_at(&self, root: &str) -> Result<opendal::Operator> {
         let b = opendal::services::S3::default()
             .bucket(&self.bucket)
-            .root(&self.prefix())
+            .root(root)
             .endpoint(&self.endpoint())
             .region("auto")
             .access_key_id(&self.creds["access_key_id"])
@@ -591,10 +641,10 @@ impl<'a> Session<'a> {
     fn new(c: &'a Conf, level: Option<Level>) -> Result<Self> {
         let op = c.op()?;
         let op2 = op.clone();
-        let dir = if c.vid.is_some() { "" } else { "repo/" };
-        let job = std::thread::spawn(move || read_head(&op2, dir));
+        let rop = c.repo_op()?;
+        let job = std::thread::spawn(move || read_head(&op2, &rop));
         let repo_job = level.map(|level| {
-            let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
+            let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone(), locked: c.locked };
             std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
@@ -673,12 +723,12 @@ impl<'a> Session<'a> {
 
 /// HEAD, or a [`HeadProblem`] (exit 5): one that doesn't parse, or none while the volume has snapshots (a fresh
 /// volume has none until its first push).
-fn read_head(op: &opendal::Operator, repo_dir: &str) -> Result<HeadRef> {
+fn read_head(op: &opendal::Operator, repo_op: &opendal::Operator) -> Result<HeadRef> {
     trace("HEAD: read start");
     let r = read_head_inner(op);
     trace("HEAD: read done");
     match r? {
-        HeadRef { head: None, .. } if repair::has_snapshots(op, repo_dir)? => {
+        HeadRef { head: None, .. } if repair::has_snapshots(repo_op)? => {
             Err(HeadProblem("HEAD is missing, but the volume has snapshots".into()).into())
         }
         r => Ok(r),
@@ -993,6 +1043,18 @@ fn host() -> String {
         Ok(Some(h)) => h,
         // (an invalid SBCLOUD_HOST never gets here: main refuses it before any command runs)
         _ => hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "?".into()),
+    }
+}
+
+/// `SBCLOUD_LAYOUT`: `plain` (the default; also when unset) or `locked`. Anything else is refused (exit 2 at startup).
+fn layout_from_env() -> Result<bool, String> {
+    match std::env::var_os("SBCLOUD_LAYOUT") {
+        None => Ok(false),
+        Some(v) => match v.to_str() {
+            Some("plain") => Ok(false),
+            Some("locked") => Ok(true),
+            _ => Err("SBCLOUD_LAYOUT must be plain or locked".into()),
+        },
     }
 }
 
@@ -1360,6 +1422,9 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
+    if let Some(m) = s.c.layout_mismatch() {
+        bail!(m);
+    }
     let repo = s.c.repo()?;
     match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
         Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
@@ -4308,7 +4373,7 @@ fn main() {
         eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
         std::process::exit(2);
     }
-    if let Err(why) = host_from_env() {
+    if let Err(why) = host_from_env().map(|_| ()).and(layout_from_env().map(|_| ())) {
         eprintln!("sb-cloud: {why}");
         std::process::exit(2);
     }
@@ -4375,6 +4440,10 @@ fn main() {
             Ok(code) => *code != 0 || matches!(cli.cmd, Cmd::Status { dir: None, .. }),
         };
         if check {
+            // (a wrong SBCLOUD_LAYOUT first: HEAD's snapshot is then "missing" only because the repository is elsewhere)
+            if let Some(m) = c.c.layout_mismatch() {
+                return Err(anyhow!(m));
+            }
             if let Ok(HeadRef { head: Some(h), .. }) = c.head() {
                 if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
                     return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume",

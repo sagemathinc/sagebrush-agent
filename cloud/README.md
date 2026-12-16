@@ -63,6 +63,15 @@ single object) is unchanged:
 - A final `{"phase": "done", "exit_code", "bytes", "head": {"generation", "snapshot"}}` names the HEAD the command
   ended with: the new one after a push or sync, the one it found on a refusal (exit 3).
 
+`SBCLOUD_LAYOUT=locked` puts a named volume's repository under `lock/vols/<name>/repo/` instead of
+`vols/<name>/repo/`, so one bucket lock rule on `lock/` can make every repository object immutable. HEAD, the Trash and
+`bases/` stay under `vols/<name>/`, where they are updated. The layout is explicit, never detected. A volume opened
+with the wrong one is refused with a message naming the right one, and nothing is written. `plain` (the default) is
+the original layout, and any other value is refused with exit 2. Either way the CLI never replaces or removes a
+repository object: every write is create-only, and an object already there with the same size counts as the write's
+own (a retried PUT, answered 412, or 409 under a lock). An interrupted push resumes by adding an index file, never by
+rewriting one.
+
 `SBCLOUD_HOST=<id>` sets the host id sb-cloud records: in HEAD (`host`), the `bases/` records, the Trash, and the names
 `--keep-both` gives conflict copies (`NAME.conflict-HOST-TIME`, HOST up to its first `.`). Use it for a stable id, such as a
 VM's, in place of the machine's hostname, which is what is recorded when it is unset. It must be 1 to 64 characters of

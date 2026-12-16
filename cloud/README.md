@@ -163,6 +163,32 @@ request). What makes it fast:
 - a CAS race between two pushes, where exactly one wins;
 - racy files.
 
+## Measuring (`tests/measure.sh`)
+
+For the GPU `/home` pilot's measurements: `tests/measure.sh` generates a `/home`-like tree and times each step against
+a bucket. The tree has `FILES` files, 150k by default; most are small and lognormal around 4 KiB, a few are large, and
+they come to `MB` in total. The contents are seeded and pseudo-random, so neither compression nor dedup flatters them,
+and the same settings give the same tree.
+
+The steps, on `CONCURRENT` independent volumes at once:
+- **`push0`:** the first push;
+- **`push_same`:** a push with no change;
+- **`sync_same`:** `--fast-sync sync` with no change;
+- **`push_small`:** 100 files edited, 10 added and 10 removed;
+- **`pull_cold`:** a pull into an empty folder, as on a VM's start;
+- **`pull_same`:** a pull with no change;
+- **`repair_index` and `repair_full`:** `repair-head` dry runs, at both verify levels.
+
+Each step is one JSON line: its wall time, the peak RSS, the exit code, and the `--progress` final line's bytes and
+HEAD. The first line describes the host and the settings, and a table is printed at the end. The output holds no
+credential, bucket name or local path.
+
+    SBCLOUD_CREDS=... SBCLOUD_BUCKET=... SB=target/release/sb-cloud FILES=150000 MB=30000 CONCURRENT=4 \
+      tests/measure.sh out.jsonl
+
+It needs about (2 + `CONCURRENT`) × `MB` of free space (`WORK=`, default under `TMPDIR`). Volumes are named
+`measure-<time>-<n>`, and nothing is deleted from the bucket.
+
 ## Case-folding filesystems
 
 Before a pull restores a directory, it probes whether the target filesystem folds case, as macOS and Windows do. It

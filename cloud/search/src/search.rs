@@ -473,3 +473,84 @@ fn union(a: &[u32], b: &[u32]) -> Vec<u32> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::{Params, SegmentBuilder};
+    use crate::seal::TestSealer;
+    use crate::store::MemStore;
+
+    /// A real segment, its footer decoded, and a way to put a changed footer back (sealed with the right key).
+    fn segment() -> (MemStore, TestSealer, String, Vec<u8>, Footer) {
+        let sealer = TestSealer::new([3; 32]);
+        let store = MemStore::new();
+        let mut b = SegmentBuilder::new(Params::default());
+        for i in 0..5u8 {
+            let doc = format!("doc {i} alpha beta\n").into_bytes();
+            b.add_blob([i; 32], &doc);
+            b.add_file(RowOp::Add, format!("f{i}.txt").as_bytes(), [i + 50; 32], &[[i; 32]]);
+        }
+        let built = b.finish(&sealer, [1; 16]);
+        let bytes = built.bytes;
+        let flen = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
+        let body = bytes[..bytes.len() - 4 - flen].to_vec();
+        let footer = Footer::decode(&sealer.open(&bytes[body.len()..bytes.len() - 4]).unwrap(), body.len() as u64).unwrap();
+        (store, sealer, built.name, body, footer)
+    }
+
+    fn put(store: &MemStore, sealer: &TestSealer, name: &str, body: &[u8], f: &Footer) {
+        let sealed = sealer.seal(&f.encode());
+        let mut obj = body.to_vec();
+        obj.extend_from_slice(&sealed);
+        obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+        store.remove(name);
+        store.put_new(name, &obj).unwrap();
+    }
+
+    /// Gate 3, structured: an authentic footer whose counts are huge but consistent with each other reaches the
+    /// block decoders, which must not allocate from those counts (a crash here is a finding) nor accept them.
+    #[test]
+    fn huge_consistent_counts_are_refused_without_allocating() {
+        let (store, sealer, name, body, good) = segment();
+        let huge = u32::MAX / 2;
+        let mut cases: Vec<Footer> = Vec::new();
+        // one doc block claiming ~2^31 docs
+        let mut f = good.clone();
+        f.n_docs = huge;
+        f.n_text = huge;
+        f.docs_per_block = huge;
+        f.doc_blocks.truncate(1);
+        cases.push(f);
+        // one row block claiming ~2^31 rows
+        let mut f = good.clone();
+        f.n_rows = huge;
+        f.row_blocks.truncate(1);
+        cases.push(f);
+        // dictionaries claiming huge posting streams
+        let mut f = good.clone();
+        for d in &mut f.dicts {
+            d.posting_len = u64::MAX / 4;
+        }
+        cases.push(f);
+        for (i, f) in cases.iter().enumerate() {
+            put(&store, &sealer, &name, &body, f);
+            let s = match open_segment(&store, &sealer, &name) {
+                Ok(s) => s,
+                Err(e) => {
+                    // the doc and row cases must be refused at the footer, before anything allocates from them
+                    assert!(i == 2 || matches!(e, IndexError::Corrupt(_)), "case {i}: {e}");
+                    continue;
+                }
+            };
+            assert_eq!(i, 2, "case {i}: a footer claiming ~2^31 records opened");
+            assert!(s.check().is_err(), "case {i}: an inconsistent footer passed check()");
+            let _ = s.docs(&[0]);
+            let _ = s.rows(&[0]);
+            let _ = s.not_indexed();
+            let _ = s.candidates(&Query::All);
+            let _ = s.candidates(&crate::plan::plan_pattern("alpha", false).unwrap().1);
+            let _ = s.holds_docs(&[DocKey::Blob([0; 32])].into());
+        }
+    }
+}

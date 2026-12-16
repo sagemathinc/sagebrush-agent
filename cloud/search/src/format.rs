@@ -30,6 +30,8 @@ pub(crate) const MAGIC: &[u8; 4] = b"SBXS";
 pub(crate) const FORMAT_VERSION: u8 = 1;
 /// The tail a reader fetches first: normally the whole footer.
 pub(crate) const TAIL_FETCH: u64 = 16 * 1024;
+/// The most doc records a doc block may claim (the builder writes 896).
+pub(crate) const MAX_DOCS_PER_BLOCK: u32 = 65_536;
 /// A row block closes before it would pass this many plaintext bytes.
 pub(crate) const ROW_BLOCK: usize = 60 * 1024;
 /// The longest path a row holds; a longer one isn't indexed (the builder says so, and the push records a gap).
@@ -218,6 +220,12 @@ impl Footer {
             return Err(Corrupt("doc block count"));
         }
         let doc_blocks = (0..n).map(|_| get_part(&mut c, body_len)).collect::<Result<Vec<_>, _>>()?;
+        // counts must be backed by bytes: every doc record takes at least one sealed byte (its 32-byte id alone can't
+        // compress below that), so a footer can't claim more docs than its blocks hold. This bounds every allocation
+        // derived from n_docs or n_text (an ALL query, check, merge, verify) by the object's real size.
+        if docs_per_block > MAX_DOCS_PER_BLOCK || n_docs as u64 > doc_blocks.iter().map(|p| p.len).sum::<u64>() {
+            return Err(Corrupt("more docs than their blocks can hold"));
+        }
         let n_rows = c.varint_u32()?;
         let n = c.varint()? as usize;
         if (n == 0) != (n_rows == 0) || n > n_rows as usize {
@@ -231,6 +239,10 @@ impl Footer {
                 return Err(Corrupt("row blocks out of order"));
             }
             row_blocks.push((first, get_part(&mut c, body_len)?));
+        }
+        // (the same for rows)
+        if n_rows as u64 > row_blocks.iter().map(|(_, p)| p.len).sum::<u64>() {
+            return Err(Corrupt("more rows than their blocks can hold"));
         }
         let mut dicts = Vec::with_capacity(KEY_WIDTH.len());
         for width in KEY_WIDTH {
@@ -483,6 +495,20 @@ mod tests {
         bad(&|f| f.dicts[1].posting_block = 0, "bad posting block size");
         bad(&|f| f.dicts[2].posting_len = 0, "dictionary without postings");
         bad(&|f| f.dicts[2].pages.clear(), "dictionary without postings");
+        bad(&|f| {
+            f.docs_per_block = MAX_DOCS_PER_BLOCK + 1;
+            f.doc_blocks = vec![part(0, 30)];
+        }, "more docs than their blocks can hold");
+        bad(&|f| {
+            f.n_docs = 31;
+            f.n_text = 31;
+            f.docs_per_block = 31;
+            f.doc_blocks = vec![part(0, 30)];
+        }, "more docs than their blocks can hold");
+        bad(&|f| {
+            f.n_rows = 21;
+            f.row_blocks = vec![(0, part(30, 20))];
+        }, "more rows than their blocks can hold");
         let mut b = good().encode();
         b.push(0);
         assert_eq!(Footer::decode(&b, 100), Err(Corrupt("trailing bytes in the footer")));

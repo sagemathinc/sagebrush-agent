@@ -1036,8 +1036,29 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The host id this CLI records (HEAD's `host`, the `bases/` records, the Trash, conflict names): `SBCLOUD_HOST` when
+/// set (a stable id such as a VM's, checked at startup by [`host_from_env`]), else the machine's hostname (#1041).
 fn host() -> String {
-    hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "?".into())
+    match host_from_env() {
+        Ok(Some(h)) => h,
+        // (an invalid SBCLOUD_HOST never gets here: main refuses it before any command runs)
+        _ => hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "?".into()),
+    }
+}
+
+/// `SBCLOUD_HOST`, checked: 1 to 64 characters of letters, digits, `.`, `_` and `-`, not starting with `.` (it becomes part
+/// of file names: `NAME.conflict-HOST-TIME`). Unset: `None`. Set but invalid (empty or not UTF-8 included): an error,
+/// never a fallback to the hostname.
+fn host_from_env() -> Result<Option<String>, String> {
+    let Some(v) = std::env::var_os("SBCLOUD_HOST") else { return Ok(None) };
+    let v = v.into_string().map_err(|_| "SBCLOUD_HOST isn't valid UTF-8".to_string())?;
+    let ok = (1..=64).contains(&v.len())
+        && !v.starts_with('.')
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+    if !ok {
+        return Err("SBCLOUD_HOST must be 1 to 64 characters of letters, digits, '.', '_' and '-', not starting with '.'".into());
+    }
+    Ok(Some(v))
 }
 
 fn human(n: u64) -> String {
@@ -4336,6 +4357,10 @@ fn main() {
         eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
         std::process::exit(2);
     }
+    if let Err(why) = host_from_env() {
+        eprintln!("sb-cloud: {why}");
+        std::process::exit(2);
+    }
     FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
     FAST_SYNC.store(cli.fast_sync, std::sync::atomic::Ordering::Relaxed);
     NO_SPACE_CHECK.store(cli.no_space_check, std::sync::atomic::Ordering::Relaxed);
@@ -4446,6 +4471,22 @@ fn main() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn sbcloud_host_is_checked_and_never_falls_back_when_invalid() {
+        // (one test owns the variable: tests run in parallel threads of one process)
+        for (v, ok) in [("vm-123", true), ("vm_1.example", true), (&"a".repeat(64)[..], true), ("", false), (".hidden", false),
+                        ("a b", false), ("../x", false), ("a/b", false), (&"a".repeat(65)[..], false), ("vm\n1", false), ("é", false)] {
+            unsafe { std::env::set_var("SBCLOUD_HOST", v) };
+            assert_eq!(host_from_env().is_ok(), ok, "{v:?}");
+            if ok {
+                assert_eq!(host(), v);
+            }
+        }
+        unsafe { std::env::remove_var("SBCLOUD_HOST") };
+        assert_eq!(host_from_env(), Ok(None));
+        assert!(!host().is_empty());
+    }
 
     #[test]
     fn an_endpoint_s_user_info_query_and_fragment_are_found_valid_url_or_not() {

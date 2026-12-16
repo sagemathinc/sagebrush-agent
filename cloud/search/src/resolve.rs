@@ -67,20 +67,28 @@ impl Filter {
             }
         }
         let Some(o) = &self.globs else { return true };
-        let s = String::from_utf8_lossy(path);
-        let mut dir = String::new();
-        let parts: Vec<&str> = s.split('/').collect();
-        for part in &parts[..parts.len() - 1] {
-            if !dir.is_empty() {
-                dir.push('/');
-            }
-            dir.push_str(part);
-            if o.matched(&dir, true).is_ignore() {
+        // (matched on the raw bytes, as rg matches the OS's bytes: a name that isn't UTF-8 must not be widened by a
+        //  lossy conversion, which would turn one byte into a 3-byte U+FFFD that `?` doesn't match)
+        for (i, _) in path.iter().enumerate().filter(|&(_, &c)| c == b'/') {
+            if o.matched(raw_path(&path[..i]), true).is_ignore() {
                 return false;
             }
         }
-        !o.matched(&*s, false).is_ignore()
+        !o.matched(raw_path(path), false).is_ignore()
     }
+}
+
+/// A path's bytes as a `Path`: exactly the bytes on unix; elsewhere (wasm, where paths are strings) a lossy
+/// conversion, which only differs for names that aren't UTF-8.
+#[cfg(unix)]
+fn raw_path(b: &[u8]) -> std::borrow::Cow<'_, std::path::Path> {
+    use std::os::unix::ffi::OsStrExt;
+    std::borrow::Cow::Borrowed(std::path::Path::new(std::ffi::OsStr::from_bytes(b)))
+}
+
+#[cfg(not(unix))]
+fn raw_path(b: &[u8]) -> std::borrow::Cow<'_, std::path::Path> {
+    std::borrow::Cow::Owned(std::path::PathBuf::from(String::from_utf8_lossy(b).into_owned()))
 }
 
 /// What a content search must do, path by path.
@@ -253,6 +261,19 @@ mod tests {
         assert!(allows(&["*.rs", "!gen_*.rs"], "src/main.rs"));
         assert!(!allows(&["*.rs", "!gen_*.rs"], "src/gen_x.rs"), "the later negation wins");
         assert!(allows(&["*.{tex,md}"], "paper/a.tex"), "brace alternation");
+    }
+
+    // #1046: names that aren't UTF-8 are matched on their bytes, as rg does (`?` is one byte there)
+    #[cfg(unix)]
+    #[test]
+    fn globs_match_raw_bytes() {
+        let f = |g: &[&str]| Filter::new(None, g).unwrap();
+        assert!(f(&["x?.rs"]).allows(b"x\xff.rs"));
+        assert!(f(&["x?.rs"]).allows(b"d/x\xff.rs"));
+        assert!(!f(&["x??.rs"]).allows(b"x\xff.rs"), "one byte, not the 3 of a lossy U+FFFD");
+        assert!(f(&["*.rs"]).allows(b"\xfe\xff/a.rs"));
+        assert!(!f(&["!d?/"]).allows(b"d\xff/a.rs"), "an excluded directory whose name isn't UTF-8");
+        assert!(f(&["!d?/"]).allows(b"dd\xff/a.rs"));
     }
 
     #[test]

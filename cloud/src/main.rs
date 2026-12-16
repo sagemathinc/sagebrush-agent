@@ -242,7 +242,7 @@ pub(crate) fn scrub_value(v: &mut serde_json::Value) {
 /// for redaction before anything can print the endpoint, so every sink masks them (#1055). This works on the text
 /// alone: an endpoint that isn't a valid URL is masked as well, and is never parsed, so no parse error can print it.
 /// The scheme is only recognised at the start, so a URL nested in the query isn't taken for the endpoint's own.
-/// Parts shorter than 6 characters, or all digits, aren't registered: masking every copy of a short string or a
+/// Parts shorter than 6 characters, or of fewer than 16 digits only, aren't registered: masking every copy of a short string or a
 /// number would garble the output, `--json` included, and they are too short to be a secret worth the cost.
 fn endpoint_secret_parts(e: &str) -> Vec<String> {
     fn walk(e: &str, out: &mut Vec<String>, depth: u32) {
@@ -290,7 +290,9 @@ fn endpoint_secret_parts(e: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for p in parts {
         for v in [p.as_str(), p.trim_matches('/'), p.trim_end_matches('/'), p.trim_start_matches('/')] {
-            if v.len() >= 6 && !v.bytes().all(|b| b.is_ascii_digit()) && !out.iter().any(|x| x == v) {
+            // (all digits and shorter than 16: a port or a count, not a secret; a longer number may be a token)
+            let short_number = v.len() < 16 && v.bytes().all(|b| b.is_ascii_digit());
+            if v.len() >= 6 && !short_number && !out.iter().any(|x| x == v) {
                 out.push(v.to_string());
             }
         }
@@ -4413,6 +4415,9 @@ impl log::Log for ScrubLogger {
 
 fn main() {
     trace("start");
+    // (a panic's message, a dependency's included, is scrubbed like every other line on stderr: the last path to it
+    //  that didn't go through the redaction, #1017 #1055)
+    std::panic::set_hook(Box::new(|info| eprintln_scrubbed!("sb-cloud: internal error: {info}")));
     if let Ok(level) = std::env::var("SBCLOUD_LOG") {
         // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
         //  and the request signer's capped at info, since its debug lines hold them)
@@ -4449,6 +4454,11 @@ fn main() {
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let code = (|| -> Result<i32> {
         let c = conf()?;
+        // (test hook, hooks build only: a panic whose message names a registered credential, for the panic hook's row)
+        #[cfg(feature = "test-index-hooks")]
+        if std::env::var_os("SBCLOUD_TEST_PANIC").is_some() {
+            panic!("test panic naming {}", c.creds.get("session_token").map(String::as_str).unwrap_or(""));
+        }
         let level = match &cli.cmd {
             Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases | Cmd::RepairHead { .. } => None,
             // (putting a path back checks its files' blobs against the index, so it needs Full; listing the Trash
@@ -4665,6 +4675,8 @@ mod path_tests {
         // (short and numeric parts aren't registered: they would garble the output)
         let p = endpoint_secret_parts("https://ab:cd@host/?x=1&port=443&n=123456789");
         assert!(!p.iter().any(|x| x == "1" || x == "443" || x == "ab" || x == "123456789"), "{p:?}");
+        // (a long all-digit token is a secret: registered)
+        assert!(endpoint_secret_parts("https://h/?t=1234567890123456").contains(&"1234567890123456".to_string()));
         assert!(endpoint_secret_parts("https://r2.example.com").is_empty());
         assert!(endpoint_secret_parts("r2.example.com:443").is_empty());
     }

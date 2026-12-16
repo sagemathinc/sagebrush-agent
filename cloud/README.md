@@ -11,7 +11,7 @@ Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/
 ## Setup
 
 ```bash
-export SBCLOUD_CREDS=~/.config/sb-cloud/creds SBCLOUD_BUCKET=your-bucket   # key=value: access_key_id, secret_access_key, s3_endpoint
+export SBCLOUD_CREDS=~/.config/sb-cloud/creds SBCLOUD_BUCKET=your-bucket   # key=value: access_key_id, secret_access_key, s3_endpoint[, session_token]
 export SBCLOUD_NAME=yourname SBCLOUD_PASSWORD='pick-one'                  # or SBCLOUD_PASSWORD_FILE=...
 B=target/release/sb-cloud                                                 # cargo build --release (debug is ~10x slower)
 $B init
@@ -19,7 +19,11 @@ $B push ~/some-folder --plan && $B push ~/some-folder
 ```
 
 The S3/R2 credential comes from the file `SBCLOUD_CREDS` names. It is read at runtime only, never printed, and never
-put on a command line. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
+put on a command line. Temporary credentials add a `session_token` line. The token, the secret and the access key id
+are redacted from every message, and a value with a control character or any non-printable byte is refused when the
+file is read. A file that its group or others can read draws a warning. When S3 refuses the credentials, the command
+exits 1 and says so: expired or invalid, outside the credential's scope or revoked, or with no reason given. It never
+falls back to other credentials. The repository goes through the backup binary's S3 backend (shared source: a typed OpenDAL
 builder that never reads the AWS environment or instance metadata, parallel pack uploads, retries).
 
 **A volume the browser wrote** (`v/<vid>/` in the bucket) is opened with `SBCLOUD_VID=<vid>` instead of
@@ -46,6 +50,17 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
+
+`--progress` (any command) writes progress as JSON lines on stderr, one object per line, while stdout (and `--json`'s
+single object) is unchanged:
+- A line starts each phase (`{"phase": ...}`). The phases are `plan` (a pull's plan), `restore` (file contents
+  written), `metadata`, `upload` (a push or sync's backup), `commit` (moving HEAD) and `read` (index and snapshot
+  reads).
+- Within a phase, at most about one line a second: `bytes_done` and `bytes_total` (or `files_done` and
+  `files_total`), and a smoothed `bytes_per_second`. A total is left out until it is known.
+- Each phase ends with a line carrying `"end": true` and its final counts.
+- A final `{"phase": "done", "exit_code", "bytes", "head": {"generation", "snapshot"}}` names the HEAD the command
+  ended with: the new one after a push or sync, the one it found on a refusal (exit 3).
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 

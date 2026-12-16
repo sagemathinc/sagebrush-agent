@@ -472,3 +472,28 @@ fn d1_indexed_docs_knows_exactly_what_is_indexed() {
         assert_eq!(indexed_docs(&segs, &ask), v.indexed.iter().copied().collect::<BTreeSet<_>>(), "seed {seed}");
     }
 }
+
+#[test]
+fn c3d_verify_catches_a_docs_dictionary_that_points_elsewhere() {
+    // A key holder indexes doc Y ("abc def") and makes the docs dictionary say the file's own doc X ("abc") IS Y. X's
+    // class matches Y's, and X's trigrams are all in Y, so only checking that the dictionary points at a doc with
+    // X's key reveals that X isn't indexed at all.
+    let sealer = TestSealer::new([14; 32]);
+    let store = MemStore::new();
+    let files: Files = [(b"x.txt".to_vec(), b"abc\n".to_vec())].into();
+    let n = node(&files[&b"x.txt".to_vec()]);
+    assert_eq!(n.blobs.len(), 1);
+    let x = DocKey::Blob(n.blobs[0]);
+    let y = DocKey::Blob([99; 32]);
+    let mut b = SegmentBuilder::new(Params::default());
+    b.add_file(RowOp::Add, b"x.txt", n.content_id, &n.blobs);
+    b.add_blob([99; 32], b"abc def\n");
+    b.forge_doc_alias(x, y);
+    let built = b.finish(&sealer, [1; 16]);
+    store.put_new(&built.name, &built.bytes).unwrap();
+    let segs = vec![open_segment(&store, &sealer, &built.name).unwrap()];
+    assert!(indexed_docs(&segs, &[x].into()).contains(&x), "the forged dictionary claims X is indexed");
+    let f = verify_index(&segs, &Snap(&files), &[b"x.txt".to_vec()], &BTreeSet::new());
+    assert!(f.iter().any(|x| matches!(x, Finding::Unreadable(_, IndexError::Corrupt(_)))), "{f:?}");
+    assert!(f.iter().any(|x| matches!(x, Finding::MissingDoc { .. })), "X is reported missing: {f:?}");
+}

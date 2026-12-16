@@ -663,6 +663,17 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
     })
 }
 
+/// Whether HEAD is still the object this command read (`etag`; `None`: no HEAD then).
+fn head_is(op: &opendal::Operator, etag: Option<&str>) -> Result<bool> {
+    rt().block_on(async {
+        match op.stat("HEAD").await {
+            Ok(m) => Ok(etag.is_some() && m.etag() == etag),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(etag.is_none()),
+            Err(e) => Err(anyhow!("HEAD: {e}")),
+        }
+    })
+}
+
 /// Ok(false): someone moved HEAD first (412).
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
     progress::phase("commit");
@@ -1370,6 +1381,15 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     //  so it is recorded as its base, as a pull would: with --force from another base, the folder now equals HEAD)
     if unchanged(&snap) {
         if let (Some(hh), Some(hsnap)) = (h.head.as_ref(), hs.as_deref()) {
+            // (nothing is committed, so no conditional write says whether HEAD moved meanwhile: HEAD is read again, and
+            //  if another client committed since this push read it, the push is stale (exit 3), as a lost write is.
+            //  Success would report a HEAD that is no longer HEAD, #1051 Codex)
+            test_hook("push-unchanged", &dir, None);
+            if !head_is(&s.op, h.etag.as_deref())? {
+                return Ok(Err(Stale(format!(
+                    "someone pushed first (while we checked for changes): {} matches HEAD {} as it was, but HEAD has moved \
+                     since. Run sync.", dir.display(), short(hsnap)))));
+            }
             if base_of(s.c, &dir).as_deref() != Some(hsnap) {
                 set_base(s.c, &dir, hsnap)?;
             }

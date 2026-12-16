@@ -4417,7 +4417,12 @@ fn main() {
     trace("start");
     // (a panic's message, a dependency's included, is scrubbed like every other line on stderr: the last path to it
     //  that didn't go through the redaction, #1017 #1055)
-    std::panic::set_hook(Box::new(|info| eprintln_scrubbed!("sb-cloud: internal error: {info}")));
+    //  The hook never waits on the redaction's lock (a panic inside the redaction may hold it): when it is taken, the
+    //  message is withheld and a fixed line printed instead)
+    std::panic::set_hook(Box::new(|info| match redact::try_scrub(&format!("sb-cloud: internal error: {info}")) {
+        Some(line) => eprintln!("{line}"),
+        None => eprintln!("sb-cloud: internal error (its message withheld: the redaction was busy)"),
+    }));
     if let Ok(level) = std::env::var("SBCLOUD_LOG") {
         // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
         //  and the request signer's capped at info, since its debug lines hold them)
@@ -4580,6 +4585,8 @@ mod path_tests {
         ("main.rs", "let stdout = std::io::stdout();", "Out::stream and Out::done: every line and value written through them is scrubbed"),
         ("main.rs", "std::io::stdout().write_all(&bytes)?;", "cat: the file's own bytes, which the person asked for; never a message"),
         ("progress.rs", "let _ = std::io::stderr().lock().write_all(render(&v).as_bytes());", "progress::emit: render scrubs the record"),
+        ("main.rs", "Some(line) => eprintln!(\"{line}\"),", "the panic hook: the line came from redact::try_scrub"),
+        ("main.rs", "None => eprintln!(\"sb-cloud: internal error (its message withheld: the redaction was busy)\"),", "the panic hook: a fixed line, no data"),
     ];
 
     #[test]

@@ -29,6 +29,20 @@ pub fn register(secret: &str) {
 /// in `xyxyx`).
 pub fn scrub(text: &str) -> String {
     let s = SECRETS.lock().unwrap_or_else(|e| e.into_inner());
+    scrub_with(&s, text)
+}
+
+/// [`scrub`], without waiting: `None` when the registry is locked (a panic while it was held, in this thread or
+/// another). For a panic hook, which must never block on the lock a panicking scrub may hold.
+pub fn try_scrub(text: &str) -> Option<String> {
+    match SECRETS.try_lock() {
+        Ok(s) => Some(scrub_with(&s, text)),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(scrub_with(&p.into_inner(), text)),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+fn scrub_with(s: &[String], text: &str) -> String {
     let t = text.as_bytes();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for i in 0..t.len() {
@@ -98,6 +112,17 @@ fn match_at(t: &[u8], secret: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_scrub_never_waits_on_a_held_registry() {
+        register("FAKETRYSCRUB7Q");
+        let held = SECRETS.lock().unwrap();
+        // (another thread, as a panic hook would run while the registry is held)
+        let r = std::thread::spawn(|| try_scrub("x FAKETRYSCRUB7Q")).join().unwrap();
+        assert_eq!(r, None, "try_scrub waited or ignored the lock");
+        drop(held);
+        assert_eq!(try_scrub("x FAKETRYSCRUB7Q").as_deref(), Some("x [redacted]"));
+    }
 
     #[test]
     fn a_registered_secret_is_redacted_as_written_and_percent_encoded_and_nothing_else_changes() {

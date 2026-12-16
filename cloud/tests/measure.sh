@@ -10,8 +10,9 @@
 #   FILES=150000       files in the tree, or its small files (a /home is 100-200k)
 #   MB=2000            uniform: the total size in MB (a /home is 20-40 GB: MB=30000)
 #   CKPTS=3 CKPT_MB=8192 SMALL_MB=4000   gpu-home's sizes
-#   COMPRESSIBLE=      1: the small files hold text-like, compressible bytes (as real .py files do); default:
-#                      pseudo-random bytes, which neither compress nor dedup. Large files are always pseudo-random
+#   COMPRESSIBLE=      1: the small files hold text-like bytes that compress about 2x (zlib; real code often more);
+#                      default: pseudo-random bytes, which neither compress nor dedup. Large files are always
+#                      pseudo-random
 #   SEED=1             the generator's seed: the same settings give the same tree, byte for byte
 #   CONCURRENT=1       independent volumes pushed and pulled at once (up to 16 is sensible on one host)
 #   COPIES=            1: each volume pushes its own copy of the tree; default: all push the one tree (folder state is
@@ -42,7 +43,7 @@ STAMP=$(date +%Y%m%d-%H%M%S)-$$
 OUT=${1:-measure-$STAMP.jsonl}
 export SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-measure-pass}
 # (the run's own new directory inside WORK: the trap removes only it, so WORK may be any existing directory)
-RUN_DIR=$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/measure.XXXXXX") || { echo "measure: can't make a directory in ${WORK:-${TMPDIR:-/tmp}}"; exit 2; }
+RUN_DIR=$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/measure.XXXXXX") || { echo "measure: can't make the run's directory in WORK (or TMPDIR)"; exit 2; }
 [ -n "${KEEP:-}" ] || trap 'chmod -R u+rwX "$RUN_DIR" 2>/dev/null; rm -rf -- "$RUN_DIR"' EXIT
 WORK=$RUN_DIR
 # (a HOME of its own per volume: folder state, folder locks, key caches and clock probes stay apart from the person's,
@@ -88,7 +89,7 @@ for k in range(max(1, len(small) // 100)):
     dirs.append(d)
 words = [bytes(rng.choice(b"abcdefghijklmnopqrstuvwxyz_") for _ in range(rng.randint(2, 10))) for _ in range(5000)]
 def text(size):
-    # (text-like bytes: words from a 5000-word vocabulary, indented lines; it compresses about 3-4x, as code does)
+    # (text-like bytes: words from a 5000-word vocabulary, indented lines; it compresses about 2x (zlib), real code often more)
     out, left = [], size
     while left > 0:
         line = b"    " * rng.randint(0, 3) + b" ".join(rng.choice(words) for _ in range(rng.randint(3, 12))) + b"\n"
@@ -233,8 +234,9 @@ with open(p, "wb") as f:
     f.write(os.urandom((mb % 4) << 20))
 PY
 }
-before_push_small() { local t; for t in $(trees); do mutate_small "$t"; done; }
-before_push_ckpt() { local t; for t in $(trees); do add_ckpt "$t"; done; }
+# (each tree read as a whole line, so a path with spaces stays one path; a failed change fails the run, never measured)
+before_push_small() { local t; while IFS= read -r t; do mutate_small "$t" || return 1; done < <(trees); }
+before_push_ckpt() { local t; while IFS= read -r t; do add_ckpt "$t" || return 1; done < <(trees); }
 do_push_small() { step push_small "$(vol "$1")" push "$(src "$1")"; }
 do_push_ckpt() { step push_ckpt "$(vol "$1")" push "$(src "$1")"; }
 do_pull_cold() { rm -rf -- "$WORK/pull$1"; step pull_cold "$(vol "$1")" pull --to "$WORK/pull$1"; }
@@ -245,7 +247,7 @@ do_repair_full() { step repair_full "$(vol "$1")" repair-head; }
 for s in $STEPS; do
   has "$s" || continue
   echo "measure: $s ..."
-  if declare -F "before_$s" > /dev/null; then "before_$s"; fi
+  if declare -F "before_$s" > /dev/null; then "before_$s" || { echo "measure: preparing $s failed; stopping"; exit 1; }; fi
   each "$s" "do_$s"
 done
 

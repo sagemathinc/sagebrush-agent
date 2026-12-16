@@ -172,7 +172,7 @@ and the same settings give the same tree.
 
 With `SHAPE=gpu-home`, the tree is instead `CKPTS` checkpoints of `CKPT_MB` each (3 × 8 GB by default) plus `FILES`
 small files coming to `SMALL_MB` (a venv: mostly `.py`, `.pyc` and `.so`). `COMPRESSIBLE=1` makes the small files
-text-like, compressing about 3–4×, as code does. All volumes push the one tree, with a `HOME` of their own each;
+text-like, compressing about 2× (zlib; real code often compresses more). All volumes push the one tree, with a `HOME` of their own each;
 `COPIES=1` gives each volume a copy instead. `PULLS=n` limits the pulls to the first n volumes, to save disk.
 
 The steps, on `CONCURRENT` independent volumes at once:

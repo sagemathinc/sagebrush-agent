@@ -7,6 +7,11 @@
 //! (required). SBCLOUD_VID (instead of SBCLOUD_NAME): a volume the browser wrote, at v/<vid>/, read-only (#900).
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
+/// `eprintln!`, with every registered secret scrubbed from the line: the only way this CLI writes to stderr (#1055).
+macro_rules! eprintln_scrubbed {
+    ($($t:tt)*) => { eprintln!("{}", crate::redact::scrub(&format!($($t)*))) };
+}
+
 mod index;
 mod progress;
 mod keyring;
@@ -186,7 +191,7 @@ fn warn_if_shared(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
-            eprintln!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display());
+            eprintln_scrubbed!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display());
         }
     }
     #[cfg(not(unix))]
@@ -208,38 +213,88 @@ fn credential_refusal(text: &str) -> Option<&'static str> {
     }
 }
 
-/// The parts of an S3 endpoint that may carry a secret: a URL's user info (whole, and its user and password), its query
-/// (whole, each `key=value`, and each value) and its fragment. They are registered for redaction before anything can
-/// print the endpoint, so every sink (the final error, `--json`, the logs, `--progress`) masks them (#1055). This
-/// works on the text alone: an endpoint that isn't a valid URL is masked as well, and is never parsed here, so no parse
-/// error can print it. (A part shorter than 4 characters, other than the whole user info, query or fragment, isn't
-/// registered: masking every copy of a short string would garble the output, and the whole is masked anyway.)
-fn endpoint_secret_parts(e: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let rest = e.split_once("://").map_or(e, |(_, r)| r);
-    // (the authority ends at the first '/', '?' or '#'; the user info is everything before its last '@')
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    if let Some(at) = rest[..auth_end].rfind('@') {
-        let ui = &rest[..at];
-        out.push(ui.to_string());
-        out.extend(ui.split(':').filter(|p| p.len() >= 4).map(str::to_string));
-    }
-    let (before_frag, frag) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
-    if let Some((_, q)) = before_frag.split_once('?') {
-        out.push(q.to_string());
-        for kv in q.split('&') {
-            if kv.len() >= 4 {
-                out.push(kv.to_string());
+/// `v` with every registered secret scrubbed from its strings and object keys, in place (#1055): the redaction runs
+/// on the values, before serializing, so the JSON stays valid whatever a secret looks like, and numbers, booleans and
+/// the structure are never changed.
+pub(crate) fn scrub_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            let t = redact::scrub(s);
+            if t != *s {
+                *s = t;
             }
-            if let Some((_, v)) = kv.split_once('=').filter(|(_, v)| v.len() >= 4) {
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_value),
+        serde_json::Value::Object(m) => {
+            let old = std::mem::take(m);
+            for (k, mut x) in old {
+                scrub_value(&mut x);
+                m.insert(redact::scrub(&k), x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The parts of an S3 endpoint that may carry a secret: a URL's user info (whole, and its user and password), its query
+/// (whole, each `key=value`, each value, and whatever a value holds that is itself a URL, recursively) and its
+/// fragment, each also without leading and trailing slashes (a library may print them trimmed). They are registered
+/// for redaction before anything can print the endpoint, so every sink masks them (#1055). This works on the text
+/// alone: an endpoint that isn't a valid URL is masked as well, and is never parsed, so no parse error can print it.
+/// The scheme is only recognised at the start, so a URL nested in the query isn't taken for the endpoint's own.
+/// Parts shorter than 6 characters, or all digits, aren't registered: masking every copy of a short string or a
+/// number would garble the output, `--json` included, and they are too short to be a secret worth the cost.
+fn endpoint_secret_parts(e: &str) -> Vec<String> {
+    fn walk(e: &str, out: &mut Vec<String>, depth: u32) {
+        // (a scheme only at the start: letters, then letters, digits, '+', '-' or '.', then "://")
+        let rest = match e.find("://") {
+            Some(i) if i > 0 && e[..i].bytes().enumerate().all(|(k, b)| b.is_ascii_alphabetic() || (k > 0 && (b.is_ascii_digit() || b"+-.".contains(&b)))) => &e[i + 3..],
+            _ => e,
+        };
+        let (before_frag, frag) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
+        let (before_query, query) = before_frag.split_once('?').map_or((before_frag, None), |(a, b)| (a, Some(b)));
+        // (the authority ends at the first '/'; the user info is everything before its last '@')
+        let authority = before_query.split('/').next().unwrap_or("");
+        // (and everything after the host, whole, when it holds a query, a fragment or a further '@': one part that
+        //  covers whatever a library prints after the host, however it splits the rest)
+        let after_host = &rest[authority.len()..];
+        if after_host.contains(['?', '#', '@']) {
+            out.push(after_host.to_string());
+        }
+        if let Some(at) = authority.rfind('@') {
+            let ui = &authority[..at];
+            out.push(ui.to_string());
+            out.extend(ui.split(':').map(str::to_string));
+        }
+        if let Some(q) = query {
+            out.push(q.to_string());
+            for kv in q.split('&') {
+                out.push(kv.to_string());
+                if let Some((_, v)) = kv.split_once('=') {
+                    out.push(v.to_string());
+                    if depth < 3 {
+                        walk(v, out, depth + 1);
+                    }
+                }
+            }
+        }
+        if let Some(f) = frag {
+            out.push(f.to_string());
+            if depth < 3 {
+                walk(f, out, depth + 1);
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    walk(e, &mut parts, 0);
+    let mut out: Vec<String> = Vec::new();
+    for p in parts {
+        for v in [p.as_str(), p.trim_matches('/'), p.trim_end_matches('/'), p.trim_start_matches('/')] {
+            if v.len() >= 6 && !v.bytes().all(|b| b.is_ascii_digit()) && !out.iter().any(|x| x == v) {
                 out.push(v.to_string());
             }
         }
     }
-    if let Some(f) = frag {
-        out.push(f.to_string());
-    }
-    out.retain(|p| !p.is_empty());
     out
 }
 
@@ -551,7 +606,7 @@ fn trace(what: &str) {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     let t0 = T0.get_or_init(std::time::Instant::now);
     if std::env::var_os("SBCLOUD_TRACE").is_some() {
-        eprintln!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), redact::scrub(what));
+        eprintln_scrubbed!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), redact::scrub(what));
     }
 }
 
@@ -1122,9 +1177,12 @@ impl Out {
                 if n > 0 {
                     w.write_all(b",")?;
                 }
-                serde_json::to_writer(&mut *w, &json(&item))?;
+                // (each entry scrubbed like every other output: a name or field can hold a registered value, #1055)
+                let mut v = json(&item);
+                scrub_value(&mut v);
+                serde_json::to_writer(&mut *w, &v)?;
             } else {
-                writeln!(w, "{}", line(&item))?;
+                writeln!(w, "{}", redact::scrub(&line(&item)))?;
             }
             n += 1;
         }
@@ -1153,15 +1211,18 @@ impl Out {
     }
     fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         if self.json {
+            // (every key and string value through the redaction before serializing, #1009 #1055: the JSON stays valid,
+            //  and numbers are never touched)
+            let mut obj = serde_json::Value::Object(self.obj);
+            scrub_value(&mut obj);
             if self.opened {
                 let mut rest = String::new();
-                for (k, v) in &self.obj {
+                for (k, v) in obj.as_object().into_iter().flatten() {
                     rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
                 }
-                // (every value through the credentials' redaction, #1009)
-                writeln!(w, "{}}}", redact::scrub(&rest))?;
+                writeln!(w, "{rest}}}")?;
             } else {
-                writeln!(w, "{}", redact::scrub(&serde_json::Value::Object(self.obj).to_string()))?;
+                writeln!(w, "{obj}")?;
             }
         }
         Ok(())
@@ -1171,6 +1232,23 @@ impl Out {
 #[cfg(test)]
 mod out_tests {
     use super::*;
+
+    #[test]
+    fn streamed_entries_are_scrubbed_in_text_and_json() {
+        redact::register("FAKESTREAM7Q");
+        for json in [false, true] {
+            let mut out = Out { json, obj: Default::default(), opened: false };
+            let mut w = Vec::new();
+            let items = ["a/FAKESTREAM7Q.txt", "b"].into_iter().map(|s| Ok(s.to_string()));
+            out.stream_to(&mut w, "entries", items, |s| s.clone(), |s| serde_json::json!({ "path": s, "FAKESTREAM7Q": 1 })).unwrap();
+            out.done_to(&mut w).unwrap();
+            let text = String::from_utf8(w).unwrap();
+            assert!(!text.contains("FAKESTREAM7Q"), "json={json}: {text}");
+            if json {
+                assert!(serde_json::from_str::<serde_json::Value>(text.trim()).is_ok(), "{text}");
+            }
+        }
+    }
 
     fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {
         (0..5u32).map(move |i| match fail_after {
@@ -2007,7 +2085,7 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     };
     let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
     if let Some((false, _, _)) = theirs {
-        eprintln!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
+        eprintln_scrubbed!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
                    sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display());
         out.put("error", "not-a-directory");
         out.put("prefix", prefix);
@@ -4327,7 +4405,7 @@ impl log::Log for ScrubLogger {
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
             let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
-            eprintln!("{line}");
+            eprintln_scrubbed!("{line}");
         }
     }
     fn flush(&self) {}
@@ -4349,16 +4427,16 @@ fn main() {
     let fast = match fast_pull_on(cli.fast_pull, cli.no_fast_pull, std::env::var("SBCLOUD_FAST_PULL").ok().as_deref()) {
         Ok(f) => f,
         Err(why) => {
-            eprintln!("sb-cloud: {why}");
+            eprintln_scrubbed!("sb-cloud: {why}");
             std::process::exit(2);
         }
     };
     if cli.fast_sync && !cfg!(unix) {
-        eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
+        eprintln_scrubbed!("sb-cloud: --fast-sync needs unix (its local index)");
         std::process::exit(2);
     }
     if let Err(why) = host_from_env() {
-        eprintln!("sb-cloud: {why}");
+        eprintln_scrubbed!("sb-cloud: {why}");
         std::process::exit(2);
     }
     FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
@@ -4389,16 +4467,16 @@ fn main() {
             Cmd::Init => { init(c, &mut out)?; 0 }
             Cmd::Push { dir, plan, force: _, hash, keep_both: true } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, *plan, *force, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Pull { path, to, delete, plan, rev } => { pull(c, path.as_deref(), to.as_deref(), *delete, *plan, rev.as_deref(), &mut out)?; 0 }
             Cmd::Sync { dir, plan, hash } => match sync(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
+                Err(Both(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
             },
             Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
             Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
@@ -4407,13 +4485,13 @@ fn main() {
             Cmd::Cat { path, range, rev } => { cat(c, path, range.as_deref(), rev.as_deref())?; 0 }
             Cmd::Rm { path, plan } => match rm(c, path, *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Bases => { bases(c, &mut out)?; 0 }
             Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
             Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::RepairHead { .. } => unreachable!("handled above"),
         }) })();
@@ -4439,8 +4517,8 @@ fn main() {
             // (every message through the redaction of the credentials, #1008)
             let full = redact::scrub(&format!("{e:#}"));
             match credential_refusal(&full) {
-                Some(why) => eprintln!("sb-cloud: {why}\nsb-cloud: {full}"),
-                None => eprintln!("sb-cloud: {full}"),
+                Some(why) => eprintln_scrubbed!("sb-cloud: {why}\nsb-cloud: {full}"),
+                None => eprintln_scrubbed!("sb-cloud: {full}"),
             }
             if e.downcast_ref::<HeadProblem>().is_some() {
                 out.put("error", "head");
@@ -4461,7 +4539,7 @@ fn main() {
     progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     if !is_cat {
         if let Err(e) = out.done() {
-            eprintln!("sb-cloud: writing the output failed: {e}");
+            eprintln_scrubbed!("sb-cloud: writing the output failed: {e}");
             if code == 0 { code = 1; }
         }
     }
@@ -4471,6 +4549,61 @@ fn main() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn scrubbing_a_json_value_keeps_it_valid_and_leaves_numbers_alone() {
+        redact::register("FAKEJSONSECRET1");
+        let mut v = serde_json::json!({ "a": "x FAKEJSONSECRET1 y", "FAKEJSONSECRET1": 7, "n": 123456, "l": ["FAKEJSONSECRET1", 1] });
+        scrub_value(&mut v);
+        let text = v.to_string();
+        assert!(!text.contains("FAKEJSONSECRET1"), "{text}");
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok(), "{text}");
+        assert_eq!(v["n"], 123456);
+        assert_eq!(v["l"][1], 1);
+    }
+
+    /// Every place cloud/ (and the backup modules it compiles in) writes to stdout or stderr directly. Each entry is
+    /// one line, as written, and the reason it doesn't bypass the redaction (#1055). Any other raw print fails this.
+    const RAW_PRINTS_ALLOWED: &[(&str, &str, &str)] = &[
+        ("main.rs", "($($t:tt)*) => { eprintln!(\"{}\", crate::redact::scrub(&format!($($t)*))) };", "eprintln_scrubbed!: scrubs the whole line"),
+        ("main.rs", "println!(\"{}\", redact::scrub(line.as_ref()));", "Out::say: scrubs the line"),
+        ("main.rs", "let stdout = std::io::stdout();", "Out::stream and Out::done: every line and value written through them is scrubbed"),
+        ("main.rs", "std::io::stdout().write_all(&bytes)?;", "cat: the file's own bytes, which the person asked for; never a message"),
+        ("progress.rs", "let _ = std::io::stderr().lock().write_all(render(&v).as_bytes());", "progress::emit: render scrubs the record"),
+    ];
+
+    #[test]
+    fn no_print_bypasses_the_redaction() {
+        let sources = [
+            ("main.rs", include_str!("main.rs")),
+            ("repair.rs", include_str!("repair.rs")),
+            ("progress.rs", include_str!("progress.rs")),
+            ("index.rs", include_str!("index.rs")),
+            ("keyring.rs", include_str!("keyring.rs")),
+            ("config.rs", include_str!("../../backup/src/config.rs")),
+            ("error.rs", include_str!("../../backup/src/error.rs")),
+            ("redact.rs", include_str!("../../backup/src/redact.rs")),
+            ("s3.rs", include_str!("../../backup/src/s3.rs")),
+        ];
+        let raw = ["println!(", "print!(", "eprintln!(", "eprint!(", "dbg!(", "stdout()", "stderr()"];
+        let mut bad = Vec::new();
+        for (file, text) in sources {
+            for (n, line) in text.lines().enumerate() {
+                let t = line.trim();
+                if t.starts_with("//") || !raw.iter().any(|r| t.contains(r)) {
+                    continue;
+                }
+                // (this test's own table and pattern list)
+                if file == "main.rs" && (t.starts_with("(\"main.rs\"") || t.starts_with("(\"progress.rs\"") || t.starts_with("let raw = [")) {
+                    continue;
+                }
+                if !RAW_PRINTS_ALLOWED.iter().any(|(f, l, _)| *f == file && *l == t) {
+                    bad.push(format!("{file}:{}: {t}", n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "raw prints that bypass the redaction (scrub them, or allow them here with a reason):\n{}", bad.join("\n"));
+    }
 
     #[test]
     fn sbcloud_host_is_checked_and_never_falls_back_when_invalid() {
@@ -4498,7 +4631,40 @@ mod path_tests {
         // (no scheme; not a valid URL at all; two '@'; a plain endpoint)
         assert!(endpoint_secret_parts("FAKEUSER7Q:FAKEPASS9Z@host").contains(&"FAKEPASS9Z".to_string()));
         assert!(endpoint_secret_parts("ht!tp://a b@@c d?FAKEQTOK5W").iter().any(|x| x.contains("FAKEQTOK5W")));
-        assert!(endpoint_secret_parts("https://x@y:z@host/").contains(&"x@y:z".to_string()));
+        assert!(endpoint_secret_parts("https://xuser@yhost:zpass@host/").contains(&"xuser@yhost:zpass".to_string()));
+        // (a query or fragment ending in '/', registered with and without it)
+        let p = endpoint_secret_parts("https://r2.example/?X-Tok=FAKESLASH7Q/#FAKEFRAG8Z/");
+        for want in ["X-Tok=FAKESLASH7Q/", "X-Tok=FAKESLASH7Q", "FAKESLASH7Q", "FAKEFRAG8Z"] {
+            assert!(p.iter().any(|x| x == want), "{want} missing from {p:?}");
+        }
+        // (no scheme, a URL nested in the query: its user info and query are found, the nested scheme isn't taken for
+        //  the endpoint's own)
+        let p = endpoint_secret_parts("r2.example/?next=https://FAKENESTU1:FAKENESTP2@other/x?t=FAKENESTQ3");
+        for want in ["FAKENESTU1", "FAKENESTP2", "FAKENESTQ3", "FAKENESTU1:FAKENESTP2"] {
+            assert!(p.iter().any(|x| x == want), "{want} missing from {p:?}");
+        }
+        // (a table: each endpoint, and a secret it holds that must be among its parts)
+        for (e, secret) in [
+            ("https://r2.example/?k=FAKETAB01/", "FAKETAB01"),
+            ("https://r2.example/x#FAKETAB02/", "FAKETAB02"),
+            ("r2.example?k=FAKETAB03", "FAKETAB03"),
+            ("r2.example#FAKETAB04", "FAKETAB04"),
+            ("r2.example/p?a=b#FAKETAB05", "FAKETAB05"),
+            ("https://FAKETAB06@FAKETAB07@r2.example/", "FAKETAB06@FAKETAB07"),
+            ("https://u:FAKETAB08@x@r2.example/", "FAKETAB08@x"),
+            ("r2.example/?u=http://FAKETAB09:pw0000@h/?q=FAKETAB10", "FAKETAB10"),
+            ("r2.example/?u=http://FAKETAB09:pw0000@h/?q=FAKETAB10", "FAKETAB09"),
+            ("ht!tp:/broken?FAKETAB11", "FAKETAB11"),
+        ] {
+            let parts = endpoint_secret_parts(e);
+            assert!(parts.iter().any(|p| p.contains(secret)), "{e}: no part holds {secret}: {parts:?}");
+        }
+        // (the whole text after the host is one part when it holds a query, a fragment or an '@')
+        assert!(endpoint_secret_parts("https://r2.example/x?t=FAKETAB12#f").contains(&"/x?t=FAKETAB12#f".to_string()));
+        assert!(endpoint_secret_parts("https://r2.example/plain/path").is_empty());
+        // (short and numeric parts aren't registered: they would garble the output)
+        let p = endpoint_secret_parts("https://ab:cd@host/?x=1&port=443&n=123456789");
+        assert!(!p.iter().any(|x| x == "1" || x == "443" || x == "ab" || x == "123456789"), "{p:?}");
         assert!(endpoint_secret_parts("https://r2.example.com").is_empty());
         assert!(endpoint_secret_parts("r2.example.com:443").is_empty());
     }

@@ -56,7 +56,9 @@ fn emit(v: Value) {
 /// One progress line as written: scrubbed of every registered secret like every other output (a HEAD that names a
 /// registered value as its snapshot must not show it in the final record, #1055, #1038).
 fn render(v: &Value) -> String {
-    let mut line = crate::redact::scrub(&v.to_string());
+    let mut v = v.clone();
+    crate::scrub_value(&mut v);
+    let mut line = v.to_string();
     line.push('\n');
     line
 }

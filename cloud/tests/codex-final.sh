@@ -2682,18 +2682,23 @@ itemhs1() { # (#1041) SBCLOUD_HOST is the host id in HEAD, the bases/ record and
 EPCAN="FAKEEPUSER4K FAKEEPPASS6M FAKEEPQTOK2R FAKEEPFRAG5T FAKESECRET9Z FAKETOKEN3X"
 # (every canary absent from out and err; $1 names the run)
 no_canary() { local k; for k in $EPCAN; do if grep -qa "$k" ep.out ep.err; then fail "$1 wrote $k: $(grep -ha "$k" ep.out ep.err | head -n 1 | cut -c1-160)"; return 1; fi; done; }
-itemep1() { # an endpoint's user info, query and fragment reach no output: every command against an unreachable endpoint
-            # carrying canaries, plain, --json and --progress, with the library logs off and at trace
-  printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=https://FAKEEPUSER4K:FAKEEPPASS6M@127.0.0.1:9/x?X-Tok=FAKEEPQTOK2R&b=1#FAKEEPFRAG5T\n' > ep.creds
-  chmod 600 ep.creds; mkdir -p hc && chmod 700 hc
-  local lvl cmd rc seen=0
-  for lvl in "" trace; do
-    for cmd in "status" "--json status" "--progress status" "status A" "push A" "--json push A" "--progress push A" \
-               "pull --to R" "--json pull --to R" "sync A" "repair-head" "--json repair-head" "ls" "log"; do
-      HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds env ${lvl:+SBCLOUD_LOG=$lvl} $B $cmd > ep.out 2> ep.err; rc=$?
-      [ $rc != 0 ] || { fail "$cmd against an unreachable endpoint exited 0"; return 1; }
-      no_canary "SBCLOUD_LOG=$lvl $cmd" || return 1
-      grep -qa "127.0.0.1" ep.out ep.err && seen=1
+itemep1() { # an endpoint's user info, query and fragment reach no output: every command against unreachable endpoints
+            # carrying canaries (plain; a query and fragment ending in '/'; scheme-less with a URL nested in the query),
+            # plain, --json and --progress, with the library logs off and at debug and trace
+  mkdir -p hc && chmod 700 hc
+  local ep lvl cmd rc seen=0
+  for ep in "https://FAKEEPUSER4K:FAKEEPPASS6M@127.0.0.1:9/x?X-Tok=FAKEEPQTOK2R&b=1#FAKEEPFRAG5T" \
+            "https://FAKEEPUSER4K:FAKEEPPASS6M@127.0.0.1:9/?X-Tok=FAKEEPQTOK2R/#FAKEEPFRAG5T/" \
+            "127.0.0.1:9/?next=https://FAKEEPUSER4K:FAKEEPPASS6M@other.example/x?t=FAKEEPQTOK2R#FAKEEPFRAG5T"; do
+    printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=%s\n' "$ep" > ep.creds; chmod 600 ep.creds
+    for lvl in "" debug trace; do
+      for cmd in "status" "--json status" "--progress status" "status A" "push A" "--json push A" "--progress push A" \
+                 "pull --to R" "--json pull --to R" "sync A" "repair-head" "--json repair-head" "ls" "log"; do
+        HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds env ${lvl:+SBCLOUD_LOG=$lvl} $B $cmd > ep.out 2> ep.err; rc=$?
+        [ $rc != 0 ] || { fail "$cmd against an unreachable endpoint exited 0"; return 1; }
+        no_canary "endpoint ${ep:0:12}…, SBCLOUD_LOG=$lvl $cmd" || return 1
+        grep -qa "127.0.0.1" ep.out ep.err && seen=1
+      done
     done
   done
   # (the endpoint's host was printed somewhere, its secret parts masked: the row exercised the path it checks)
@@ -2747,6 +2752,24 @@ itemep2() { # the credentials as canaries on the success path (status reads a go
   done
 }
 
+itemep3() { # a stale push whose HEAD (from another writer) holds a registered value in its host: the "someone pushed
+            # first" message, plain, --json and --progress, shows none of it
+  needhooks || return 1
+  local snap cmd rc; snap=$(printf 'b%.0s' $(seq 64))
+  printf '{"snapshot":"%s","generation":4,"host":"via-FAKETOKEN3X-host","time":1}' "$snap" > head.json
+  headserver head.json
+  printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\nsession_token=FAKETOKEN3X\ns3_endpoint=http://127.0.0.1:%s\n' "$(cat headserver.port)" > ep.creds
+  chmod 600 ep.creds; mkdir -p hc && chmod 700 hc
+  # (A has no base: HEAD exists, so a push is stale before it reads anything, and its message names HEAD's host)
+  for cmd in "push A" "--json push A" "--progress push A" "--progress --json push A"; do
+    HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds $SBH $cmd > ep.out 2> ep.err; rc=$?
+    [ $rc = 3 ] || { kill $HEADSERVER; tail -n 3 ep.err; fail "$cmd against a HEAD it never matched exited $rc, wanted 3"; return 1; }
+    no_canary "$cmd" || { kill $HEADSERVER; return 1; }
+  done
+  grep -q "someone pushed first" ep.err || { kill $HEADSERVER; fail "the stale message is missing: $(head -n 2 ep.err)"; return 1; }
+  kill $HEADSERVER; wait $HEADSERVER 2>/dev/null || true
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2754,9 +2777,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3})"

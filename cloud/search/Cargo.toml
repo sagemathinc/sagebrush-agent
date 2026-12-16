@@ -1,0 +1,26 @@
+[package]
+name = "sb-cloud-search"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "sb cloud: a client-side, end-to-end encrypted search index over a volume's data chunks (phase 1: the planner, the segment format, the builder and the query)"
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+# (the regex parser: its HIR is what the planner reads, and what verification will compile, so both see one meaning)
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode"] }
+# (keyed object names, and the test sealer; the real sealing is the rustic_core fork's seal_extension, phase 2)
+hmac = "0.12"
+sha2 = "0.10"
+# (path filters with rg's own -g semantics: gitignore-style overrides, the code rg uses)
+ignore = "0.4"
+
+[features]
+# (the test-only sealer: a deterministic IV, never for real data; off by default, so production builds can't reach it)
+test-sealer = []
+
+[dev-dependencies]
+# (the crate's own tests and rows use the test sealer)
+sb-cloud-search = { path = ".", features = ["test-sealer"] }
+# (the oracle in the planner's soundness test: rg's own regex engine, compiled from the same HIR)
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa", "dfa", "hybrid", "unicode", "perf"] }

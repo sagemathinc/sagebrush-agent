@@ -275,6 +275,18 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: SB_TEST_BACKUP_BIN="$RUNNER_TEMP/backup-1" node scripts/tmp-guard.mjs -- node --test test/fleet-host-prefix-contract.test.mjs
 
+  # The search index crate (cloud/search/): its planner rows and the planner's soundness property test (P2, seeded,
+  # about a minute in debug). Small and quick, so it runs on every change.
+  cloud-search:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
+      - run: cargo test --locked --manifest-path cloud/search/Cargo.toml
+
   # The launcher (launcher/, sagebrush-agent-launch, root-run and security-critical): its unit and CLI tests, then
   # the shipped release build. Its Landlock rows need the kernel's ABI 4; SB_TEST_REQUIRE_LANDLOCK makes a runner
   # kernel without it fail the job rather than skip them.

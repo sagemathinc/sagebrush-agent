@@ -12,14 +12,18 @@
 //! - [`search`]: a query against a segment, fetching only the parts it needs.
 //! - [`resolve`]: from candidates to the paths of a snapshot, with filters; filename search.
 //! - [`manifest`], [`volume`]: the live segments and what they cover; a whole-volume search with coverage.
+//! - [`matches`], [`extract`]: verification on the real bytes with rg's line semantics, output modes and caps; the
+//!   `.ipynb` extractor.
 //! - [`merge`]: size-tiered merging, folded by push order, never deleting.
 //! - [`verify`]: `--verify-index`, sampling files against the index.
 //! - [`seal`], [`store`]: the sealing and storage interfaces, with test implementations.
 
 pub mod build;
 pub mod docs;
+pub mod extract;
 mod format;
 pub mod manifest;
+pub mod matches;
 pub mod merge;
 pub mod plan;
 pub mod resolve;
@@ -30,6 +34,9 @@ pub mod verify;
 pub mod volume;
 
 pub use build::{Built, Params, SegmentBuilder};
+pub use extract::{extract_notebook, is_notebook, Extracted, NOTEBOOK_VERSION};
+pub use matches::{collect, compile, lines, Caps, FileKind, FileMatches, LineMatch, Mode, Pattern, PatternOpts, Results,
+                  Truncation};
 pub use docs::{seam, BlobId, DocClass, DocKey, Extractor, SEAM_CAP};
 pub use plan::{fold, parse_line_mode, plan, plan_pattern, trigrams, PlanError, Query, Trigram};
 pub use seal::{SealError, Sealer};

@@ -27,6 +27,9 @@ mod s3;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
+
+mod repair;
+use repair::HeadProblem;
 use rustic_core::{
     repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination, LsOptions,
     PathList, Repository, RepositoryOptions, RestoreOptions, SnapshotOptions,
@@ -113,6 +116,30 @@ enum Cmd {
     /// Files changed between two versions: REV is HEAD, HEAD~N, a snapshot id, or base:DIR (what DIR last matched).
     /// Default: base:. (or HEAD~1) to HEAD — "what did the others change since I last synced"
     Diff { from: Option<String>, to: Option<String> },
+    /// For a broken HEAD (exit 5): find the newest snapshot that verifies and, with --apply, move HEAD to it by
+    /// compare-and-swap. A dry run by default; nothing is ever deleted or rewritten
+    ///
+    /// "Newest" is by position in history, not by clock: a snapshot's depth along its parents is the generation it
+    /// was committed at, since every HEAD move makes a child of the HEAD before it. Candidates are tried deepest
+    /// first; at equal depth, one with children (it was HEAD) comes first, then one a folder registered as its base
+    /// in bases/ (it was HEAD), then the later time. A candidate that fails verification is skipped for the next, and
+    /// the output says why.
+    ///
+    /// A snapshot with no children that no folder registered may be from a push that lost the race for HEAD. If the
+    /// chosen snapshot is one of those and another of the same depth also verifies, both are named and --apply
+    /// refuses (exit 1) until --snapshot chooses one.
+    ///
+    /// The new HEAD's generation is one more than both the broken HEAD's (when readable) and the deepest snapshot's
+    /// depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or the choice is ambiguous, 3 HEAD changed
+    /// meanwhile.
+    RepairHead {
+        /// Move HEAD (without it, only say what would be done)
+        #[arg(long)] apply: bool,
+        /// full: every object a snapshot uses read and checked; index: its trees, and its packs present at their size
+        #[arg(long, value_enum, default_value = "full")] verify: repair::Verify,
+        /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the newest that verifies
+        #[arg(long)] snapshot: Option<String>,
+    },
 }
 
 // ---------- configuration and credentials (never printed) ----------
@@ -354,6 +381,13 @@ impl Conf {
         }
     }
     fn repo(&self) -> Result<Repository<()>> {
+        self.repo_with(RepositoryOptions::default())
+    }
+    /// The repository read from the volume alone, with no local cache (`repair-head`: nothing taken on trust).
+    fn open_uncached(&self) -> Result<Repository<rustic_core::OpenStatus>> {
+        self.open_with_password(self.repo_with(RepositoryOptions::default().no_cache(true))?)
+    }
+    fn repo_with(&self, options: RepositoryOptions) -> Result<Repository<()>> {
         let d = config::Destination {
             endpoint: self.endpoint(),
             bucket: self.bucket.clone(),
@@ -367,7 +401,7 @@ impl Conf {
         redact::register(&d.secret_access_key);
         let be = s3::S3Backend::new(&d, s3::UploadPlan::default()).map_err(|e| anyhow!("S3 backend: {e}"))?;
         let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
-        Repository::new_with_progress(&RepositoryOptions::default(), &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
+        Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
         let b = opendal::services::S3::default()
@@ -554,7 +588,8 @@ impl<'a> Session<'a> {
     fn new(c: &'a Conf, level: Option<Level>) -> Result<Self> {
         let op = c.op()?;
         let op2 = op.clone();
-        let job = std::thread::spawn(move || read_head(&op2));
+        let dir = if c.vid.is_some() { "" } else { "repo/" };
+        let job = std::thread::spawn(move || read_head(&op2, dir));
         let repo_job = level.map(|level| {
             let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
             std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
@@ -633,11 +668,18 @@ impl<'a> Session<'a> {
     }
 }
 
-fn read_head(op: &opendal::Operator) -> Result<HeadRef> {
+/// HEAD, or a [`HeadProblem`] (exit 5): one that doesn't parse, or none while the volume has snapshots (a fresh
+/// volume has none until its first push).
+fn read_head(op: &opendal::Operator, repo_dir: &str) -> Result<HeadRef> {
     trace("HEAD: read start");
     let r = read_head_inner(op);
     trace("HEAD: read done");
-    r
+    match r? {
+        HeadRef { head: None, .. } if repair::has_snapshots(op, repo_dir)? => {
+            Err(HeadProblem("HEAD is missing, but the volume has snapshots".into()).into())
+        }
+        r => Ok(r),
+    }
 }
 
 fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
@@ -652,7 +694,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
             let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("HEAD has no etag"))?;
             match op.read_with("HEAD").if_match(&etag).await {
                 Ok(buf) => {
-                    let head = parse_head(&buf.to_vec())?;
+                    let head = parse_head(&buf.to_vec()).map_err(|e| HeadProblem(format!("HEAD can't be read: {e:#}")))?;
                     return Ok(HeadRef { head: Some(head), etag: Some(etag) });
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
@@ -952,8 +994,29 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The host id this CLI records (HEAD's `host`, the `bases/` records, the Trash, conflict names): `SBCLOUD_HOST` when
+/// set (a stable id such as a VM's, checked at startup by [`host_from_env`]), else the machine's hostname (#1041).
 fn host() -> String {
-    hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "?".into())
+    match host_from_env() {
+        Ok(Some(h)) => h,
+        // (an invalid SBCLOUD_HOST never gets here: main refuses it before any command runs)
+        _ => hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "?".into()),
+    }
+}
+
+/// `SBCLOUD_HOST`, checked: 1 to 64 characters of letters, digits, `.`, `_` and `-`, not starting with `.` (it becomes part
+/// of file names: `NAME.conflict-HOST-TIME`). Unset: `None`. Set but invalid (empty or not UTF-8 included): an error,
+/// never a fallback to the hostname.
+fn host_from_env() -> Result<Option<String>, String> {
+    let Some(v) = std::env::var_os("SBCLOUD_HOST") else { return Ok(None) };
+    let v = v.into_string().map_err(|_| "SBCLOUD_HOST isn't valid UTF-8".to_string())?;
+    let ok = (1..=64).contains(&v.len())
+        && !v.starts_with('.')
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+    if !ok {
+        return Err("SBCLOUD_HOST must be 1 to 64 characters of letters, digits, '.', '_' and '-', not starting with '.'".into());
+    }
+    Ok(Some(v))
 }
 
 fn human(n: u64) -> String {
@@ -4288,6 +4351,10 @@ fn main() {
         eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
         std::process::exit(2);
     }
+    if let Err(why) = host_from_env() {
+        eprintln!("sb-cloud: {why}");
+        std::process::exit(2);
+    }
     FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
     FAST_SYNC.store(cli.fast_sync, std::sync::atomic::Ordering::Relaxed);
     NO_SPACE_CHECK.store(cli.no_space_check, std::sync::atomic::Ordering::Relaxed);
@@ -4299,7 +4366,7 @@ fn main() {
     let code = (|| -> Result<i32> {
         let c = conf()?;
         let level = match &cli.cmd {
-            Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases => None,
+            Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases | Cmd::RepairHead { .. } => None,
             // (putting a path back checks its files' blobs against the index, so it needs Full; listing the Trash
             //  or planning only reads trees)
             Cmd::Restore { path: Some(_), plan: false } => Some(Level::Full),
@@ -4309,7 +4376,10 @@ fn main() {
         };
         let s = Session::new(&c, level)?;
         let c = &s;
-        Ok(match &cli.cmd {
+        if let Cmd::RepairHead { apply, verify, snapshot } = &cli.cmd {
+            return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), &mut out);
+        }
+        let r = (|| -> Result<i32> { Ok(match &cli.cmd {
             Cmd::Init => { init(c, &mut out)?; 0 }
             Cmd::Push { dir, plan, force: _, hash, keep_both: true } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
@@ -4339,7 +4409,23 @@ fn main() {
                 Ok(()) => 0,
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
-        })
+            Cmd::RepairHead { .. } => unreachable!("handled above"),
+        }) })();
+        // (a command that failed or stopped (exit 3, 4) on a HEAD naming a snapshot the volume doesn't have: that is a
+        //  HEAD problem, exit 5. `status` alone reads no snapshot, so it checks every time: it is how HEAD is looked at)
+        let check = match &r {
+            Err(e) => e.downcast_ref::<HeadProblem>().is_none(),
+            Ok(code) => *code != 0 || matches!(cli.cmd, Cmd::Status { dir: None, .. }),
+        };
+        if check {
+            if let Ok(HeadRef { head: Some(h), .. }) = c.head() {
+                if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
+                    return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume",
+                        h.generation, short(&h.snapshot))).into());
+                }
+            }
+        }
+        r
     })();
     let code = match code {
         Ok(c) => c,
@@ -4350,11 +4436,17 @@ fn main() {
                 Some(why) => eprintln!("sb-cloud: {why}\nsb-cloud: {full}"),
                 None => eprintln!("sb-cloud: {full}"),
             }
-            out.put("error", redact::scrub(&e.to_string()));
-            if let Some(why) = credential_refusal(&full) {
-                out.put("credentials_refused", why);
+            if e.downcast_ref::<HeadProblem>().is_some() {
+                out.put("error", "head");
+                out.put("head_problem", redact::scrub(&e.to_string()));
+                5
+            } else {
+                out.put("error", redact::scrub(&e.to_string()));
+                if let Some(why) = credential_refusal(&full) {
+                    out.put("credentials_refused", why);
+                }
+                1
             }
-            1
         }
     };
     let mut code = code;
@@ -4373,6 +4465,22 @@ fn main() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn sbcloud_host_is_checked_and_never_falls_back_when_invalid() {
+        // (one test owns the variable: tests run in parallel threads of one process)
+        for (v, ok) in [("vm-123", true), ("vm_1.example", true), (&"a".repeat(64)[..], true), ("", false), (".hidden", false),
+                        ("a b", false), ("../x", false), ("a/b", false), (&"a".repeat(65)[..], false), ("vm\n1", false), ("é", false)] {
+            unsafe { std::env::set_var("SBCLOUD_HOST", v) };
+            assert_eq!(host_from_env().is_ok(), ok, "{v:?}");
+            if ok {
+                assert_eq!(host(), v);
+            }
+        }
+        unsafe { std::env::remove_var("SBCLOUD_HOST") };
+        assert_eq!(host_from_env(), Ok(None));
+        assert!(!host().is_empty());
+    }
 
     #[test]
     #[cfg(unix)]

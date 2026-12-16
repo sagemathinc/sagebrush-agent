@@ -1850,12 +1850,13 @@ itemct1() { # (#1008) temporary credentials the endpoint refuses: one clear mess
     # (each refusal said as such; when S3's response names why, the matching reason, never the other one)
     case $code in ExpiredToken) wrong="outside the credential's scope";; *) wrong="expired or invalid";; esac
     mkdir -p hc && chmod 700 hc
-    # (HEAD reads as missing, so status says so and exits 0; init and push go on to the repository and are refused)
-    for spec in "0:status" "0:--json status" "1:init" "1:--json init" "1:push A" "1:--json push A" "1:pull --to R"; do
+    # (HEAD reads as missing, so every command goes on to the repository, a missing HEAD's check of snapshots/ included
+    #  (#1027), and is refused)
+    for spec in "1:status" "1:--json status" "1:init" "1:--json init" "1:push A" "1:--json push A" "1:pull --to R"; do
       local want_rc=${spec%%:*} cmd=${spec#*:}
       HOME=$PWD/hc SBCLOUD_CREDS=$PWD/fake.creds SBCLOUD_TRACE=1 $SBH $cmd > ct.out 2> ct.err; rc=$?
       [ $rc = $want_rc ] || { kill $REFUSER; tail -n 3 ct.err; fail "$cmd against $code exited $rc, wanted $want_rc"; return 1; }
-      case $cmd in *init*|*push*)
+      case $cmd in *init*|*push*|*status*)
         grep -q "credentials were refused" ct.err || { kill $REFUSER; tail -n 3 ct.err; fail "$cmd against $code didn't say the credentials were refused"; return 1; }
         ! grep -q "$wrong" ct.err || { kill $REFUSER; fail "$cmd against $code gave the wrong reason ($wrong)"; return 1; };;
       esac

@@ -147,9 +147,11 @@ fn exercise(store: &MemStore, t: &TamperSealer, fin: &Files, r: &mut Rng) {
 #[test]
 fn gate3_decoders_survive_authentic_malformed_input() {
     let cases = std::env::var("FUZZ_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(300u64);
+    // (shards of a long run take disjoint seeds)
+    let first = std::env::var("FUZZ_SEED_BASE").ok().and_then(|s| s.parse().ok()).unwrap_or(0u64);
     let honest = TestSealer::new(KEY);
     let (mut slowest, mut biggest) = (Duration::ZERO, 0usize);
-    for seed in 0..cases {
+    for seed in first..first + cases {
         let mut r = Rng::new(seed + 123_456);
         // a small volume, written honestly
         let store = MemStore::new();
@@ -179,5 +181,5 @@ fn gate3_decoders_survive_authentic_malformed_input() {
         slowest = slowest.max(took);
         biggest = biggest.max(grew);
     }
-    eprintln!("gate3: {cases} cases; slowest {slowest:?}; largest allocation growth {biggest} bytes");
+    eprintln!("gate3: {cases} cases from seed {first}; slowest {slowest:?}; largest allocation growth {biggest} bytes");
 }

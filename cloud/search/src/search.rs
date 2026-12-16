@@ -216,6 +216,21 @@ impl SegmentReader<'_> {
         Ok(out)
     }
 
+    /// Every key and list of dictionary `d`, in key order (reads the whole dictionary: for merges and verification).
+    pub(crate) fn all_lists(&self, d: usize) -> Result<Lists, IndexError> {
+        let mut out = Vec::new();
+        for i in 0..self.footer.dicts[d].pages.len() {
+            let (entries, refs) = self.page(d, i)?;
+            let keys: Vec<Vec<u8>> = entries.iter().map(|e| e.key.clone()).collect();
+            let mut lists = self.lists(d, entries, &refs)?;
+            out.extend(keys.into_iter().map(|k| {
+                let l = lists.remove(&k).unwrap_or_default();
+                (k, l)
+            }));
+        }
+        Ok(out)
+    }
+
     /// Reads and checks every part: the doc table, the rows, and every page and posting list of all three
     /// dictionaries. For `--verify-index` and for merges, which read a whole segment; a query reads only what it needs.
     pub fn check(&self) -> Result<(), IndexError> {
@@ -316,6 +331,9 @@ impl SegmentReader<'_> {
         self.docs(&nums)
     }
 }
+
+/// A whole dictionary: each key and its list, in key order.
+pub(crate) type Lists = Vec<(Vec<u8>, Vec<u32>)>;
 
 /// One file row of a segment, with its number.
 #[derive(Clone, Debug, PartialEq, Eq)]

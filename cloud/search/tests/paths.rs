@@ -12,119 +12,11 @@
 
 mod common;
 
-use common::{chunks, id, regex, sample, Rng, LETTERS};
+use common::history::*;
+use common::{chunks, id, regex, Rng, LETTERS};
 use regex_automata::meta::Regex;
 use sb_cloud_search::*;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-
-type Files = BTreeMap<Vec<u8>, Vec<u8>>;
-
-fn node(bytes: &[u8]) -> FileNode {
-    let blobs: Vec<BlobId> = chunks(bytes).iter().map(|c| id(c)).collect();
-    FileNode { content_id: id(&blobs.concat()), blobs }
-}
-
-struct Snap<'a>(&'a Files);
-
-impl Snapshot for Snap<'_> {
-    fn file(&self, path: &[u8]) -> Option<FileNode> {
-        self.0.get(path).map(|b| node(b))
-    }
-}
-
-/// One push: rows for every path that changed from `prev` to `next`, and docs for content no segment indexed yet.
-fn push(prev: &Files, next: &Files, indexed: &mut HashSet<DocKey>, params: Params, sealer: &TestSealer,
-        store: &MemStore, k: u8) -> String {
-    let mut b = SegmentBuilder::new(params);
-    for (p, bytes) in next {
-        if prev.get(p) == Some(bytes) {
-            continue;
-        }
-        let n = node(bytes);
-        assert!(b.add_file(RowOp::Add, p, n.content_id, &n.blobs));
-        let cs = chunks(bytes);
-        for c in &cs {
-            if indexed.insert(DocKey::Blob(id(c))) {
-                b.add_blob(id(c), c);
-            }
-        }
-        for w in cs.windows(2) {
-            if indexed.insert(DocKey::Seam(id(w[0]), id(w[1]))) {
-                b.add_seam(id(w[0]), id(w[1]), w[0], w[1]);
-            }
-        }
-    }
-    for (p, bytes) in prev {
-        if !next.contains_key(p) {
-            assert!(b.add_file(RowOp::Del, p, node(bytes).content_id, &[]));
-        }
-    }
-    let built = b.finish(sealer, [k; 16]);
-    store.put_new(&built.name, &built.bytes).unwrap();
-    built.name
-}
-
-const DIRS: &[&str] = &["d1", "d2", "d1/sub", "notes"];
-const NAMES: &[&str] = &["a.txt", "b.md", "c.rs", "Data.TXT", "gen_x.rs", "x"];
-
-fn random_path(r: &mut Rng) -> Vec<u8> {
-    format!("{}/{}", r.pick(DIRS), r.pick(NAMES)).into_bytes()
-}
-
-fn content(r: &mut Rng, hir: &regex_syntax::hir::Hir) -> Vec<u8> {
-    let mut d = Vec::new();
-    for _ in 0..r.below(30) {
-        match r.below(10) {
-            0 | 1 => d.push(b'\n'),
-            2 => sample(hir, r, &mut d),
-            3 if r.below(10) == 0 => d.push(0),
-            _ => d.extend_from_slice(r.pick(LETTERS).as_bytes()),
-        }
-    }
-    d
-}
-
-/// The next state of the volume: a few adds, edits, copies, renames and deletes.
-fn mutate(r: &mut Rng, files: &Files, hir: &regex_syntax::hir::Hir) -> Files {
-    let mut next = files.clone();
-    for _ in 0..1 + r.below(4) {
-        let keys: Vec<Vec<u8>> = next.keys().cloned().collect();
-        match r.below(6) {
-            0 | 1 => {
-                next.insert(random_path(r), content(r, hir));
-            }
-            2 if !keys.is_empty() => {
-                let p = r.pick(&keys).clone();
-                let mut b = next[&p].clone();
-                b.extend(content(r, hir));
-                next.insert(p, b);
-            }
-            3 if !keys.is_empty() => {
-                let b = next[r.pick(&keys)].clone();
-                next.insert(random_path(r), b);
-            }
-            4 if !keys.is_empty() => {
-                let p = r.pick(&keys).clone();
-                let b = next.remove(&p).unwrap();
-                next.insert(random_path(r), b);
-            }
-            5 if !keys.is_empty() => {
-                next.remove(r.pick(&keys));
-            }
-            _ => {}
-        }
-    }
-    next
-}
-
-const FILTERS: &[(Option<&str>, &[&str])] = &[
-    (None, &[]),
-    (Some("d1"), &[]),
-    (None, &["*.txt"]),
-    (None, &["!*.md"]),
-    (None, &["d2/**"]),
-    (Some("d1"), &["*.rs", "!gen_*.rs"]),
-];
+use std::collections::{BTreeSet, HashSet};
 
 const NAME_PATTERNS: &[&str] = &["a", r"\.txt$", "sub/", "^d2", r"b.*md", r"(?i)DATA\.txt", "gen_", "x$", "notes/c"];
 
@@ -151,7 +43,7 @@ fn p1_paths_search_equals_a_scan_of_every_file() {
         let covered = states.len() - 1 - lag;
         let mut indexed = HashSet::new();
         let names: Vec<String> = (1..=covered)
-            .map(|i| push(&states[i - 1], &states[i], &mut indexed, params, &sealer, &store, i as u8)).collect();
+            .map(|i| push(&states[i - 1], &states[i], &mut indexed, params, &sealer, &store, i as u8).name).collect();
         let segs: Vec<SegmentReader> = names.iter().map(|n| open_segment(&store, &sealer, n).unwrap()).collect();
         let fin = states.last().unwrap();
         let cov = &states[covered];
@@ -161,7 +53,8 @@ fn p1_paths_search_equals_a_scan_of_every_file() {
         let filter = Filter::new(prefix.map(str::as_bytes), globs).unwrap();
         let snap = Snap(fin);
 
-        let res = resolve_content(&segs, &q, &filter, &snap, &changed).unwrap();
+        let res = resolve_content(&segs, &q, &filter, &snap, &changed);
+        assert!(res.unreadable.is_empty());
         for p in res.candidates.keys() {
             assert!(fin.contains_key(p) && filter.allows(p) && !changed.contains(p),
                     "seed {seed}: candidate {:?} isn't a searched file", String::from_utf8_lossy(p));
@@ -185,7 +78,7 @@ fn p1_paths_search_equals_a_scan_of_every_file() {
         let np = NAME_PATTERNS[r.below(NAME_PATTERNS.len())];
         let (nhir, nq) = plan_pattern(np, false).unwrap();
         let nre = Regex::builder().build_from_hir(&nhir).unwrap();
-        let got = resolve_names(&segs, &nq, &|p| nre.is_match(p), &filter, &snap, &changed).unwrap();
+        let got = resolve_names(&segs, &nq, &|p| nre.is_match(p), &filter, &snap, &changed).paths;
         let want: BTreeSet<Vec<u8>> = fin.keys().filter(|p| filter.allows(p) && nre.is_match(&p[..])).cloned().collect();
         assert_eq!(got, want, "seed {seed}: names {np:?} filter {prefix:?} {globs:?} lag {lag}");
         names_checked += want.len() as u64;
@@ -215,7 +108,7 @@ impl History {
         f(&mut next);
         let k = self.states.len() as u8;
         let name = push(self.states.last().unwrap(), &next, &mut self.indexed, Params::default(), &self.sealer,
-                        &self.store, k);
+                        &self.store, k).name;
         self.names.push(name);
         self.states.push(next);
     }
@@ -225,8 +118,7 @@ impl History {
         let segs: Vec<SegmentReader> =
             self.names.iter().map(|n| open_segment(&self.store, &self.sealer, n).unwrap()).collect();
         let q = plan_pattern(pattern, false).unwrap().1;
-        let res = resolve_content(&segs, &q, &Filter::all(), &Snap(self.states.last().unwrap()), &BTreeSet::new())
-            .unwrap();
+        let res = resolve_content(&segs, &q, &Filter::all(), &Snap(self.states.last().unwrap()), &BTreeSet::new());
         let s = |m: Vec<&Vec<u8>>| m.into_iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
         (s(res.candidates.keys().collect()), s(res.not_indexed.keys().collect()))
     }
@@ -309,7 +201,7 @@ fn n2_a_name_added_after_the_index_is_found() {
     let segs = vec![open_segment(&h.store, &h.sealer, &h.names[0]).unwrap()];
     let (hir, q) = plan_pattern("brand_new", false).unwrap();
     let re = Regex::builder().build_from_hir(&hir).unwrap();
-    let got = resolve_names(&segs, &q, &|p| re.is_match(p), &Filter::all(), &Snap(&fin), &changed).unwrap();
+    let got = resolve_names(&segs, &q, &|p| re.is_match(p), &Filter::all(), &Snap(&fin), &changed).paths;
     assert_eq!(got, [b"new/brand_new.txt".to_vec()].into());
 }
 
@@ -365,7 +257,7 @@ fn r5_a_derived_doc_resolves_by_content_id() {
     let segs = vec![open_segment(&store, &sealer, &built.name).unwrap()];
     let files: Files = [(b"nb/a.ipynb".to_vec(), raw)].into();
     let q = plan_pattern(r#"print\("decoded"#, false).unwrap().1;
-    let res = resolve_content(&segs, &q, &Filter::all(), &Snap(&files), &BTreeSet::new()).unwrap();
+    let res = resolve_content(&segs, &q, &Filter::all(), &Snap(&files), &BTreeSet::new());
     assert_eq!(res.candidates.keys().collect::<Vec<_>>(), [&b"nb/a.ipynb".to_vec()]);
     assert!(res.candidates[&b"nb/a.ipynb".to_vec()].contains(&DocKey::Derived(n.content_id, Extractor::Notebook, 1)));
 }
@@ -412,14 +304,13 @@ fn r7_rows_across_many_row_blocks() {
     segs[0].check().unwrap();
     for i in [0u32, 1, 499, 1234, 2999] {
         let q = plan_pattern(&format!("needle-{i:05}"), false).unwrap().1;
-        let res = resolve_content(&segs, &q, &Filter::all(), &Snap(&files), &BTreeSet::new()).unwrap();
+        let res = resolve_content(&segs, &q, &Filter::all(), &Snap(&files), &BTreeSet::new());
         let want = format!("deep/{}/file-{i:05}-with-a-fairly-long-name.txt", "sub/".repeat(4)).into_bytes();
         let got: BTreeSet<&Vec<u8>> = res.candidates.keys().chain(res.not_indexed.keys()).collect();
         assert!(got.contains(&want), "row {i}");
         let (hir, q) = plan_pattern(&format!("file-{i:05}"), false).unwrap();
         let re = Regex::builder().build_from_hir(&hir).unwrap();
-        let names = resolve_names(&segs, &q, &|p| re.is_match(p), &Filter::all(), &Snap(&files), &BTreeSet::new())
-            .unwrap();
+        let names = resolve_names(&segs, &q, &|p| re.is_match(p), &Filter::all(), &Snap(&files), &BTreeSet::new()).paths;
         assert_eq!(names, [want].into(), "name {i}");
     }
 }

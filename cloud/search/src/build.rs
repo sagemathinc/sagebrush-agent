@@ -5,7 +5,7 @@ use crate::format::{put_doc, put_entry, put_part, put_postings, put_row, put_var
                     PartRef, Row, RowOp, MAX_PATH, ROW_BLOCK};
 use crate::plan::fold;
 use crate::seal::Sealer;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug)]
 /// Part sizes. The defaults keep every part at or under 64 KiB, so a reader can always fetch a whole part with one
@@ -49,7 +49,7 @@ pub struct SegmentBuilder {
     names: HashMap<u32, Vec<u32>>,
 }
 
-fn pack(t: &[u8]) -> u32 {
+pub(crate) fn pack(t: &[u8]) -> u32 {
     (t[0] as u32) << 16 | (t[1] as u32) << 8 | t[2] as u32
 }
 
@@ -58,7 +58,7 @@ fn unpack(t: u32) -> Vec<u8> {
 }
 
 /// The distinct folded trigrams of some bytes, packed.
-fn trigram_set(bytes: &[u8]) -> Vec<u32> {
+pub(crate) fn trigram_set(bytes: &[u8]) -> Vec<u32> {
     let folded = fold(bytes);
     let mut tris: Vec<u32> = folded.windows(3).map(pack).collect();
     tris.sort_unstable();
@@ -106,6 +106,44 @@ impl SegmentBuilder {
                 self.add(key, class, &[])
             }
         }
+    }
+
+    /// A doc whose trigram set is already known (a merge copies docs between segments without their bytes).
+    pub(crate) fn add_with_trigrams(&mut self, key: DocKey, class: DocClass, len: u64, tris: &[u32]) -> bool {
+        if !self.seen.insert(key) {
+            return false;
+        }
+        if class != DocClass::Text {
+            self.other.push((key, class, len));
+            return true;
+        }
+        let doc = self.text.len() as u32;
+        self.text.push((key, len));
+        for &t in tris {
+            self.content.entry(t).or_default().push(doc);
+        }
+        true
+    }
+
+    /// A row whose blob keys are already known (a merge carries them over from the source segments).
+    pub(crate) fn add_row_with_keys(&mut self, row: Row, keys: &BTreeSet<BlobId>) {
+        let r = self.rows.len() as u32;
+        if row.op == RowOp::Add {
+            for k in keys {
+                self.blobs.entry(*k).or_default().push(r);
+            }
+            for t in trigram_set(&row.path) {
+                self.names.entry(t).or_default().push(r);
+            }
+        }
+        self.rows.push(row);
+    }
+
+    /// Test-only forgery: drop every posting of one trigram, as a hostile writer holding the key could (for the
+    /// `--verify-index` rows).
+    #[cfg(any(test, feature = "test-sealer"))]
+    pub fn forge_drop_trigram(&mut self, t: [u8; 3]) {
+        self.content.remove(&pack(&t));
     }
 
     fn add(&mut self, key: DocKey, class: DocClass, bytes: &[u8]) -> bool {

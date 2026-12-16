@@ -567,6 +567,7 @@ mod tests {
     use crate::build::{Params, SegmentBuilder};
     use crate::seal::TestSealer;
     use crate::store::MemStore;
+    use crate::format::put_varint;
 
     /// A real segment, its footer decoded, and a way to put a changed footer back (sealed with the right key).
     fn segment() -> (MemStore, TestSealer, String, Vec<u8>, Footer) {
@@ -594,6 +595,49 @@ mod tests {
         obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
         store.remove(name);
         store.put_new(name, &obj).unwrap();
+    }
+
+    /// The three witnesses from the Codex narrow on #1035, as rows: each must be a bounded `Corrupt` from the guard
+    /// named, before anything is allocated from the claimed count.
+    #[test]
+    fn codex_1035_witness_1_row_block_count_is_refused_before_allocating() {
+        // a footer declaring 131,072 row blocks while holding one: refused by the footer-bytes bound
+        let mut b = Vec::new();
+        b.extend_from_slice(crate::format::MAGIC);
+        b.push(crate::format::FORMAT_VERSION);
+        for v in [0u64, 0, 1, 0, 131_072, 131_072, 0, 0, 10] {
+            put_varint(&mut b, v);
+        }
+        assert_eq!(Footer::decode(&b, 1 << 20), Err(Corrupt("row block count")));
+    }
+
+    #[test]
+    fn codex_1035_witness_2_rows_claimed_in_one_block_are_refused() {
+        // 131,072 rows claimed in one single-row block: refused at open (rows backed by bytes), so a filename query
+        // or check never sees the count
+        let (store, sealer, name, body, good) = segment();
+        let mut f = good.clone();
+        f.n_rows = 131_072;
+        f.row_blocks.truncate(1);
+        put(&store, &sealer, &name, &body, &f);
+        assert_eq!(open_segment(&store, &sealer, &name).err(),
+                   Some(IndexError::Corrupt("more rows than their blocks can hold")));
+    }
+
+    #[test]
+    fn codex_1035_witness_3_a_huge_posting_backed_by_one_byte_is_refused() {
+        // a 2 MiB name posting backed by one byte: refused as the page decodes (len at most 5 per number, numbers at
+        // most the limit), before the posting bytes are gathered
+        let f = DictFooter { posting_block: 1, posting_len: 2 << 20, pages: vec![] };
+        let mut p = Vec::new();
+        put_varint(&mut p, 0);
+        put_varint(&mut p, 1);
+        crate::format::put_part(&mut p, &PartRef { offset: 0, len: 10 });
+        p.extend_from_slice(b"abc");
+        put_varint(&mut p, 1);
+        put_varint(&mut p, 0);
+        put_varint(&mut p, 2 << 20);
+        assert_eq!(decode_page(&p, b"abc", None, 100, &f, 3, 5).err(), Some(Corrupt("posting list size")));
     }
 
     /// Gate 3, structured: an authentic footer whose counts are huge but consistent with each other reaches the

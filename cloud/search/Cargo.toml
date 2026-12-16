@@ -14,6 +14,11 @@ hmac = "0.12"
 sha2 = "0.10"
 # (path filters with rg's own -g semantics: gitignore-style overrides, the code rg uses)
 ignore = "0.4"
+# (verification on the real bytes: rg's regex engine, compiled from the very HIR the planner read)
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa", "dfa", "hybrid", "unicode", "perf"] }
+# (the .ipynb extractor: decoding cell sources; pure Rust, builds for wasm)
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 
 [features]
 # (the test-only sealer: a deterministic IV, never for real data; off by default, so production builds can't reach it)
@@ -22,5 +27,3 @@ test-sealer = []
 [dev-dependencies]
 # (the crate's own tests and rows use the test sealer)
 sb-cloud-search = { path = ".", features = ["test-sealer"] }
-# (the oracle in the planner's soundness test: rg's own regex engine, compiled from the same HIR)
-regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa", "dfa", "hybrid", "unicode", "perf"] }

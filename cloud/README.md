@@ -63,6 +63,12 @@ single object) is unchanged:
 - A final `{"phase": "done", "exit_code", "bytes", "head": {"generation", "snapshot"}}` names the HEAD the command
   ended with: the new one after a push or sync, the one it found on a refusal (exit 3).
 
+`SBCLOUD_HOST=<id>` sets the host id sb-cloud records: in HEAD (`host`), the `bases/` records, the Trash, and the names
+`--keep-both` gives conflict copies (`NAME.conflict-HOST-TIME`, HOST up to its first `.`). Use it for a stable id, such as a
+VM's, in place of the machine's hostname, which is what is recorded when it is unset. It must be 1 to 64 characters of
+letters, digits, `.`, `_` and `-`, not starting with `.`. Any other value, empty included, is refused with exit 2 before
+anything is read or written. The snapshots' own host stays `sbcloud`.
+
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have;
 `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.

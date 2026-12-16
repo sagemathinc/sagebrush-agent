@@ -10,7 +10,7 @@
 //! is stale and recomputes, as a push against a moved HEAD does. Merges replace a contiguous run of segments with one,
 //! keeping its position, and never change `covers_snapshot`. Nothing here ever deletes an object.
 
-use crate::format::{put_varint, Corrupt, Cursor, MAX_PATH};
+use crate::format::{put_varint, Corrupt, Cursor, MANIFEST_CAP, MAX_PATH};
 use crate::seal::Sealer;
 use crate::search::IndexError;
 use crate::store::{Store, StoreError};
@@ -115,7 +115,8 @@ impl Manifest {
 pub fn read_manifest(store: &dyn Store, sealer: &dyn Sealer) -> Result<Option<(Manifest, String)>, IndexError> {
     match store.get_tagged(MANIFEST) {
         Ok((sealed, tag)) => {
-            let plain = sealer.open(&sealed).map_err(|_| IndexError::BadMac)?;
+            let plain = sealer.open(&sealed, crate::search::plain_cap(sealed.len(), MANIFEST_CAP))
+                .map_err(|_| IndexError::BadMac)?;
             Ok(Some((Manifest::decode(&plain)?, tag)))
         }
         Err(StoreError::NotFound) => Ok(None),
@@ -207,6 +208,13 @@ mod tests {
             m2.segments[0].name = bad.to_string();
             assert!(Manifest::decode(&m2.encode()).is_err(), "{bad}");
         }
+        // a manifest that expands to 4 GiB is refused at its cap, without being produced
+        let sealer = crate::seal::CompressingSealer::new([5; 32]);
+        let store = crate::store::MemStore::new();
+        let mut st = vec![0u8, 1, b'x', 1, 1];
+        put_varint(&mut st, 4 << 30);
+        store.put_if(MANIFEST, &sealer.seal_stream(&st), None).unwrap();
+        assert_eq!(read_manifest(&store, &sealer).err(), Some(IndexError::BadMac));
         let mut dup = m.clone();
         dup.segments.push(dup.segments[0].clone());
         assert!(Manifest::decode(&dup.encode()).is_err(), "a segment listed twice");

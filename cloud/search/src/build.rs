@@ -1,8 +1,8 @@
 //! Building a segment: documents and file rows in, one sealed object out.
 
 use crate::docs::{is_binary, seam, BlobId, DocClass, DocKey, Extractor};
-use crate::format::{put_doc, put_entry, put_part, put_postings, put_row, put_varint, DictFooter, Entry, Footer,
-                    PartRef, Row, RowOp, MAX_PATH, ROW_BLOCK};
+use crate::format::{doc_key_hash, put_doc, put_entry, put_part, put_postings, put_row, put_varint, DictFooter, Entry,
+                    Footer, PartRef, Row, RowOp, MAX_PATH, ROW_BLOCK};
 use crate::plan::fold;
 use crate::seal::Sealer;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -47,6 +47,8 @@ pub struct SegmentBuilder {
     rows: Vec<Row>,
     blobs: HashMap<BlobId, Vec<u32>>,
     names: HashMap<u32, Vec<u32>>,
+    /// (test-only forgeries of the docs dictionary)
+    aliases: Vec<(DocKey, DocKey)>,
 }
 
 pub(crate) fn pack(t: &[u8]) -> u32 {
@@ -137,6 +139,13 @@ impl SegmentBuilder {
             }
         }
         self.rows.push(row);
+    }
+
+    /// Test-only forgery: make the docs dictionary say `alias` is the doc `target` (a hostile writer holding the key
+    /// could), for the `verify_index` rows.
+    #[cfg(any(test, feature = "test-sealer"))]
+    pub fn forge_doc_alias(&mut self, alias: DocKey, target: DocKey) {
+        self.aliases.push((alias, target));
     }
 
     /// Test-only forgery: drop every posting of one trigram, as a hostile writer holding the key could (for the
@@ -234,7 +243,16 @@ impl SegmentBuilder {
         let content = self.content.into_iter().map(|(t, l)| (unpack(t), l)).collect();
         let blobs = self.blobs.into_iter().map(|(k, l)| (k.to_vec(), l)).collect();
         let names = self.names.into_iter().map(|(t, l)| (unpack(t), l)).collect();
-        let dicts = [content, blobs, names].into_iter().map(|lists| write_dict(&mut obj, &part, lists, &p)).collect();
+        // every doc, by its key's hash, to its number (text docs first, as numbered above)
+        let mut docs_by_key: Vec<(Vec<u8>, Vec<u32>)> =
+            docs.iter().enumerate().map(|(n, (k, _, _))| (doc_key_hash(k).to_vec(), vec![n as u32])).collect();
+        for (alias, target) in &self.aliases {
+            if let Some(n) = docs.iter().position(|(k, _, _)| k == target) {
+                docs_by_key.push((doc_key_hash(alias).to_vec(), vec![n as u32]));
+            }
+        }
+        let dicts = [content, blobs, names, docs_by_key].into_iter()
+            .map(|lists| write_dict(&mut obj, &part, lists, &p)).collect();
 
         let footer = Footer { n_text, n_docs, docs_per_block: p.docs_per_block, doc_blocks, n_rows, row_blocks, dicts };
         let sealed = sealer.seal(&footer.encode());

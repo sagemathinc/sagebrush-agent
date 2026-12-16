@@ -54,20 +54,20 @@ pub fn merge_segments(segs: &[SegmentReader], params: Params, sealer: &dyn Seale
     let mut folded: BTreeMap<Vec<u8>, (usize, u32, Row)> = BTreeMap::new();
     let mut keys: HashMap<(usize, u32), BTreeSet<BlobId>> = HashMap::new();
     for (i, s) in segs.iter().enumerate() {
-        let mut tris: Vec<Vec<u32>> = vec![Vec::new(); s.n_text() as usize];
+        // (sized by records that really decode, never by a count in the footer)
+        let docs = s.all_docs()?;
+        let mut tris: HashMap<u32, Vec<u32>> = HashMap::new();
         for (k, list) in s.all_lists(DICT_CONTENT)? {
             let t = pack(&k);
             for d in list {
-                tris[d as usize].push(t);
+                tris.entry(d).or_default().push(t);
             }
         }
-        let all: Vec<u32> = (0..s.n_docs()).collect();
-        for d in s.docs(&all)? {
-            let t = tris.get(d.num as usize).map(|v| v.as_slice()).unwrap_or(&[]);
+        for d in docs {
+            let t = tris.get(&d.num).map(|v| v.as_slice()).unwrap_or(&[]);
             b.add_with_trigrams(d.key, d.class, d.len, t);
         }
-        let all: Vec<u32> = (0..s.n_rows()).collect();
-        for r in s.rows(&all)? {
+        for r in s.all_rows()? {
             // a later segment's row for the same path replaces an earlier one: push order, not time
             folded.insert(r.row.path.clone(), (i, r.num, r.row));
         }

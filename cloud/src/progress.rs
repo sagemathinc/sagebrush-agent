@@ -9,8 +9,8 @@
 //!   snapshot}` of the HEAD the command ended with: the new one after a push or sync, the one found on a refusal).
 //!
 //! The phases come from the CLI itself (`plan`, `commit`) and from rustic_core's progress bars, named by their prefix:
-//! restoring file contents is `restore`, setting metadata `metadata`, backing up `upload`, index and snapshot reads
-//! `read`. Nothing is written unless `--progress` was given.
+//! restoring file contents is `restore`, setting metadata `metadata`, backing up `upload`, `repair-head`'s checks
+//! `verify`, index and snapshot reads `read`. Nothing is written unless `--progress` was given.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,6 +84,7 @@ fn phase_of(prefix: &str) -> &'static str {
         p if p.starts_with("restoring file contents") => "restore",
         p if p.starts_with("setting metadata") => "metadata",
         p if p.starts_with("backing up") => "upload",
+        p if p.starts_with("verifying") => "verify",
         _ => "read",
     }
 }
@@ -196,6 +197,7 @@ mod tests {
         assert_eq!(phase_of("restoring file contents..."), "restore");
         assert_eq!(phase_of("setting metadata..."), "metadata");
         assert_eq!(phase_of("backing up..."), "upload");
+        assert_eq!(phase_of("verifying pack data..."), "verify");
         assert_eq!(phase_of("getting snapshots..."), "read");
         assert_eq!(phase_of(""), "read");
     }

@@ -43,7 +43,7 @@ impl Extractor {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DocClass {
     /// Indexed: its trigrams are in the segment.
     Text,

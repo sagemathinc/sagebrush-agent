@@ -208,6 +208,41 @@ fn credential_refusal(text: &str) -> Option<&'static str> {
     }
 }
 
+/// The parts of an S3 endpoint that may carry a secret: a URL's user info (whole, and its user and password), its query
+/// (whole, each `key=value`, and each value) and its fragment. They are registered for redaction before anything can
+/// print the endpoint, so every sink (the final error, `--json`, the logs, `--progress`) masks them (#1055). This
+/// works on the text alone: an endpoint that isn't a valid URL is masked as well, and is never parsed here, so no parse
+/// error can print it. (A part shorter than 4 characters, other than the whole user info, query or fragment, isn't
+/// registered: masking every copy of a short string would garble the output, and the whole is masked anyway.)
+fn endpoint_secret_parts(e: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let rest = e.split_once("://").map_or(e, |(_, r)| r);
+    // (the authority ends at the first '/', '?' or '#'; the user info is everything before its last '@')
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if let Some(at) = rest[..auth_end].rfind('@') {
+        let ui = &rest[..at];
+        out.push(ui.to_string());
+        out.extend(ui.split(':').filter(|p| p.len() >= 4).map(str::to_string));
+    }
+    let (before_frag, frag) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
+    if let Some((_, q)) = before_frag.split_once('?') {
+        out.push(q.to_string());
+        for kv in q.split('&') {
+            if kv.len() >= 4 {
+                out.push(kv.to_string());
+            }
+            if let Some((_, v)) = kv.split_once('=').filter(|(_, v)| v.len() >= 4) {
+                out.push(v.to_string());
+            }
+        }
+    }
+    if let Some(f) = frag {
+        out.push(f.to_string());
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}
+
 fn conf() -> Result<Conf> {
     let path = std::env::var("SBCLOUD_CREDS").map_err(|_| anyhow!("set SBCLOUD_CREDS (an S3 credential file of key=value lines)"))?;
     warn_if_shared(Path::new(&path));
@@ -216,6 +251,12 @@ fn conf() -> Result<Conf> {
     for k in ["secret_access_key", "session_token", "access_key_id"] {
         if let Some(v) = creds.get(k) {
             redact::register(v);
+        }
+    }
+    // (an endpoint's user info, query and fragment may carry a secret: redacted from every output too, #1055)
+    if let Some(e) = creds.get("s3_endpoint") {
+        for part in endpoint_secret_parts(e) {
+            redact::register(&part);
         }
     }
     let password = match std::env::var("SBCLOUD_PASSWORD") {
@@ -473,18 +514,30 @@ fn writable() -> Result<()> {
     Ok(())
 }
 
+/// Whether `s` is a repository id: 64 hex digits.
+fn is_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// HEAD, parsed and checked: its snapshot and every index id must be repository ids, so nothing else in a malformed
+/// HEAD is ever echoed into a message, a JSON field or a progress record, not even as a short prefix (#1055, #1024).
 fn parse_head(b: &[u8]) -> Result<Head> {
-    if !browser_layout() {
-        return serde_json::from_slice(b).context("HEAD is not valid JSON");
-    }
-    let h: BrowserHead = serde_json::from_slice(b).context("HEAD is not a browser volume's HEAD")?;
-    if h.v != 1 {
-        bail!("HEAD has format version {}; this CLI reads version 1", h.v);
-    }
-    if h.snapshot.len() != 64 || !h.snapshot.bytes().all(|c| c.is_ascii_hexdigit()) {
+    let head = if !browser_layout() {
+        serde_json::from_slice::<Head>(b).context("HEAD is not valid JSON")?
+    } else {
+        let h: BrowserHead = serde_json::from_slice(b).context("HEAD is not a browser volume's HEAD")?;
+        if h.v != 1 {
+            bail!("HEAD has format version {}; this CLI reads version 1", h.v);
+        }
+        Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index }
+    };
+    if !is_id(&head.snapshot) {
         bail!("HEAD's snapshot isn't a snapshot id");
     }
-    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index })
+    if !head.index.iter().all(|i| is_id(i)) {
+        bail!("HEAD names an index file that isn't an id");
+    }
+    Ok(head)
 }
 
 struct HeadRef {
@@ -4393,6 +4446,36 @@ fn main() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn an_endpoint_s_user_info_query_and_fragment_are_found_valid_url_or_not() {
+        let p = endpoint_secret_parts("https://FAKEUSER7Q:FAKEPASS9Z@r2.example:443/x?tok=FAKEQTOK5W&b=1#FAKEFRAG3M");
+        for want in ["FAKEUSER7Q:FAKEPASS9Z", "FAKEUSER7Q", "FAKEPASS9Z", "tok=FAKEQTOK5W&b=1", "tok=FAKEQTOK5W", "FAKEQTOK5W", "FAKEFRAG3M"] {
+            assert!(p.iter().any(|x| x == want), "{want} missing from {p:?}");
+        }
+        assert!(!p.iter().any(|x| x.contains("r2.example")), "the host isn't a secret: {p:?}");
+        // (no scheme; not a valid URL at all; two '@'; a plain endpoint)
+        assert!(endpoint_secret_parts("FAKEUSER7Q:FAKEPASS9Z@host").contains(&"FAKEPASS9Z".to_string()));
+        assert!(endpoint_secret_parts("ht!tp://a b@@c d?FAKEQTOK5W").iter().any(|x| x.contains("FAKEQTOK5W")));
+        assert!(endpoint_secret_parts("https://x@y:z@host/").contains(&"x@y:z".to_string()));
+        assert!(endpoint_secret_parts("https://r2.example.com").is_empty());
+        assert!(endpoint_secret_parts("r2.example.com:443").is_empty());
+    }
+
+    #[test]
+    fn an_error_naming_the_endpoint_prints_none_of_its_secret_parts() {
+        let e = "https://FAKEUSR8Q:FAKEPWD8Z@127.0.0.1:9/?sig=FAKESIG8W";
+        for part in endpoint_secret_parts(e) {
+            redact::register(&part);
+        }
+        // (as an error chain would quote it: raw, and percent-encoded the way a URL library may re-encode it)
+        let msg = format!("HEAD: connect error for {e} (url: https://FAKEUSR8Q:FAKEPWD8Z%40x@127.0.0.1:9/?sig%3DFAKESIG8W)");
+        let out = redact::scrub(&msg);
+        for canary in ["FAKEUSR8Q", "FAKEPWD8Z", "FAKESIG8W"] {
+            assert!(!out.contains(canary), "{canary} in {out}");
+        }
+        assert!(out.contains("127.0.0.1:9"), "the host stays: {out}");
+    }
 
     #[test]
     #[cfg(unix)]

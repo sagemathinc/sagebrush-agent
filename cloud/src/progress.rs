@@ -50,9 +50,15 @@ fn emit(v: Value) {
     if !on() {
         return;
     }
-    let mut line = v.to_string();
+    let _ = std::io::stderr().lock().write_all(render(&v).as_bytes());
+}
+
+/// One progress line as written: scrubbed of every registered secret like every other output (a HEAD that names a
+/// registered value as its snapshot must not show it in the final record, #1055, #1038).
+fn render(v: &Value) -> String {
+    let mut line = crate::redact::scrub(&v.to_string());
     line.push('\n');
-    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    line
 }
 
 /// A phase of the CLI's own (`plan`, `commit`): its start line.
@@ -191,6 +197,15 @@ impl RusticProgress for JsonProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_progress_line_is_scrubbed_of_registered_secrets() {
+        crate::redact::register("FAKEPROGTOK7Q");
+        let v = json!({ "phase": "done", "exit_code": 5, "head": { "generation": 1, "snapshot": "FAKEPROGTOK7Q" } });
+        let line = render(&v);
+        assert!(!line.contains("FAKEPROGTOK7Q"), "{line}");
+        assert!(line.ends_with('\n') && line.contains("[redacted]"), "{line}");
+    }
 
     #[test]
     fn rustic_progress_bars_map_to_phases() {

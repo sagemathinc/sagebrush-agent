@@ -2656,6 +2656,75 @@ itemrh7() { # HEAD moved by another writer between repair-head's read and its wr
   done
 }
 
+# ---------- endpoint secrets never reach any output (#1055) ----------
+EPCAN="FAKEEPUSER4K FAKEEPPASS6M FAKEEPQTOK2R FAKEEPFRAG5T FAKESECRET9Z FAKETOKEN3X"
+# (every canary absent from out and err; $1 names the run)
+no_canary() { local k; for k in $EPCAN; do if grep -qa "$k" ep.out ep.err; then fail "$1 wrote $k: $(grep -ha "$k" ep.out ep.err | head -n 1 | cut -c1-160)"; return 1; fi; done; }
+itemep1() { # an endpoint's user info, query and fragment reach no output: every command against an unreachable endpoint
+            # carrying canaries, plain, --json and --progress, with the library logs off and at trace
+  printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=https://FAKEEPUSER4K:FAKEEPPASS6M@127.0.0.1:9/x?X-Tok=FAKEEPQTOK2R&b=1#FAKEEPFRAG5T\n' > ep.creds
+  chmod 600 ep.creds; mkdir -p hc && chmod 700 hc
+  local lvl cmd rc seen=0
+  for lvl in "" trace; do
+    for cmd in "status" "--json status" "--progress status" "status A" "push A" "--json push A" "--progress push A" \
+               "pull --to R" "--json pull --to R" "sync A" "repair-head" "--json repair-head" "ls" "log"; do
+      HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds env ${lvl:+SBCLOUD_LOG=$lvl} $B $cmd > ep.out 2> ep.err; rc=$?
+      [ $rc != 0 ] || { fail "$cmd against an unreachable endpoint exited 0"; return 1; }
+      no_canary "SBCLOUD_LOG=$lvl $cmd" || return 1
+      grep -qa "127.0.0.1" ep.out ep.err && seen=1
+    done
+  done
+  # (the endpoint's host was printed somewhere, its secret parts masked: the row exercised the path it checks)
+  [ $seen = 1 ] || fail "no output named the endpoint's host: the row checked nothing"
+}
+
+# (a loopback S3 for the success path: HEAD is $1 (a JSON file); a stat of a snapshot answers 200; anything else is
+#  404 NoSuchKey with the request line echoed back, as a careless server might; hooks build only; prints its port)
+headserver() { python3 - "$1" > headserver.port 2>/dev/null <<'PYH' &
+import http.server, sys, socketserver
+head = open(sys.argv[1], "rb").read()
+class H(http.server.BaseHTTPRequestHandler):
+    def _r(self):
+        p = self.path.split("?")[0]
+        if p.endswith("/HEAD"):
+            code, body, ctype = 200, head, "application/json"
+        elif "/snapshots/" in p and self.command == "HEAD":
+            code, body, ctype = 200, b"", "application/octet-stream"
+        else:
+            body = ('<?xml version="1.0"?><Error><Code>NoSuchKey</Code><Message>no such key: %s %s</Message></Error>'
+                    % (self.command, self.path)).encode()
+            code, ctype = 404, "application/xml"
+        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("ETag", '"e1"')
+        self.send_header("x-amz-request-id", self.path[-60:]); self.send_header("Content-Length", str(len(body))); self.end_headers()
+        if self.command != "HEAD": self.wfile.write(body)
+    do_GET = do_PUT = do_POST = do_DELETE = do_HEAD = _r
+    def log_message(self, *a): pass
+s = socketserver.TCPServer(("127.0.0.1", 0), H); print(s.server_address[1], flush=True); s.serve_forever()
+PYH
+  HEADSERVER=$!; local i; for i in $(seq 50); do [ -s headserver.port ] && break; sleep 0.1; done; }
+itemep2() { # the credentials as canaries on the success path (status reads a good HEAD: exit 0), and a HEAD whose snapshot is a
+            # registered token (a HEAD problem, exit 5): the token, even its first 8 characters, reaches no output,
+            # --progress's final record included
+  needhooks || return 1
+  local snap cmd rc want; snap=$(printf 'a%.0s' $(seq 64))
+  for want in 0 5; do
+    if [ $want = 0 ]; then printf '{"snapshot":"%s","generation":3,"host":"h","time":1}' "$snap" > head.json
+    else printf '{"snapshot":"FAKETOKEN3X","generation":3,"host":"h","time":1}' > head.json; fi
+    headserver head.json
+    # (a plain endpoint: one with user info never works (the HTTP client refuses to build the request), so its
+    #  canaries are ep1's, on the error paths; here the registered credentials are the canaries, on the success path)
+    printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\nsession_token=FAKETOKEN3X\ns3_endpoint=http://127.0.0.1:%s\n' "$(cat headserver.port)" > ep.creds
+    chmod 600 ep.creds; mkdir -p hc && chmod 700 hc
+    for cmd in "status" "--json status" "--progress status" "--progress --json status"; do
+      HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds SBCLOUD_LOG=trace $SBH $cmd > ep.out 2> ep.err; rc=$?
+      [ $rc = $want ] || { kill $HEADSERVER; tail -n 3 ep.err; fail "$cmd with HEAD case $want exited $rc"; return 1; }
+      no_canary "$cmd (case $want)" || { kill $HEADSERVER; return 1; }
+      ! grep -qa "FAKETOKE" ep.out ep.err || { kill $HEADSERVER; fail "$cmd (case $want) showed the token's prefix"; return 1; }
+    done
+    kill $HEADSERVER; wait $HEADSERVER 2>/dev/null || true
+  done
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2663,9 +2732,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 rh1 rh2 rh3 rh4 rh5 rh6 rh7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 rh1 rh2 rh3 rh4 rh5 rh6 rh7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2})"

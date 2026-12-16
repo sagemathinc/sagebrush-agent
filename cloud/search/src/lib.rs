@@ -40,7 +40,7 @@ pub use matches::{collect, compile, lines, Caps, FileKind, FileMatches, LineMatc
                   Truncation};
 pub use docs::{seam, BlobId, DocClass, DocKey, Extractor, SEAM_CAP};
 pub use plan::{fold, parse_line_mode, plan, plan_pattern, trigrams, PlanError, Query, Trigram};
-pub use seal::{SealError, Sealer};
+pub use seal::{SealContext, SealError, Sealer};
 #[cfg(any(test, feature = "test-sealer"))]
 pub use seal::{CompressingSealer, TestSealer};
 pub use format::{doc_key_hash, Row, RowOp, FOOTER_CAP, MANIFEST_CAP, MAX_PATH, PART_CAP};

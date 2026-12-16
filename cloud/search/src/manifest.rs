@@ -11,7 +11,7 @@
 //! keeping its position, and never change `covers_snapshot`. Nothing here ever deletes an object.
 
 use crate::format::{put_varint, Corrupt, Cursor, MANIFEST_CAP, MAX_PATH};
-use crate::seal::Sealer;
+use crate::seal::{SealContext, Sealer};
 use crate::search::IndexError;
 use crate::store::{Store, StoreError};
 use std::collections::BTreeSet;
@@ -115,7 +115,7 @@ impl Manifest {
 pub fn read_manifest(store: &dyn Store, sealer: &dyn Sealer) -> Result<Option<(Manifest, String)>, IndexError> {
     match store.get_tagged(MANIFEST) {
         Ok((sealed, tag)) => {
-            let plain = sealer.open(&sealed, crate::search::plain_cap(sealed.len(), MANIFEST_CAP))
+            let plain = sealer.open(&SealContext::manifest(), &sealed, crate::search::plain_cap(sealed.len(), MANIFEST_CAP))
                 .map_err(|_| IndexError::BadMac)?;
             Ok(Some((Manifest::decode(&plain)?, tag)))
         }
@@ -161,7 +161,7 @@ pub fn commit(store: &dyn Store, sealer: &dyn Sealer,
             None => (Manifest::default(), None),
         };
         change(&mut m)?;
-        match store.put_if(MANIFEST, &sealer.seal(&m.encode()), tag.as_deref()) {
+        match store.put_if(MANIFEST, &sealer.seal(&SealContext::manifest(), &m.encode()), tag.as_deref()) {
             Ok(_) => return Ok(m),
             Err(StoreError::Conflict) => continue,
             Err(e) => return Err(IndexError::from(e).into()),
@@ -213,7 +213,7 @@ mod tests {
         let store = crate::store::MemStore::new();
         let mut st = vec![0u8, 1, b'x', 1, 1];
         put_varint(&mut st, 4 << 30);
-        store.put_if(MANIFEST, &sealer.seal_stream(&st), None).unwrap();
+        store.put_if(MANIFEST, &sealer.seal_stream(&SealContext::manifest(), &st), None).unwrap();
         assert_eq!(read_manifest(&store, &sealer).err(), Some(IndexError::BadMac));
         let mut dup = m.clone();
         dup.segments.push(dup.segments[0].clone());

@@ -8,8 +8,10 @@
 //! - more than [`MAX_CELLS`] cells is `DerivedCapped`.
 //!
 //! Pure Rust (serde_json), so it builds for wasm. Decoding streams: source strings go straight into the output, and
-//! outputs and every other field are skipped without being built, so memory is bounded by what is kept (the output and
-//! the cell table), never by how many cells or strings the file declares.
+//! outputs and every other field are skipped without being built, so nothing grows with how many cells or strings the
+//! file declares. Peak allocation is at most a small multiple of the input (itself capped): what is kept (the output
+//! and the cell table), plus serde_json's scratch buffer, which holds one escaped string whole before the per-string
+//! output check, or one byte per open bracket while skipping a nested value. `tests/extract_memory.rs` pins it at 3x.
 
 use crate::docs::DocClass;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -228,7 +230,8 @@ impl<'de> Visitor<'de> for LineSeed<'_> {
 /// Decodes an `.ipynb`'s cell sources (code, markdown and raw cells; never outputs).
 ///
 /// It streams: each source string goes straight into the output, checked against [`MAX_NOTEBOOK_OUTPUT`] as it goes,
-/// and the cell table stops at [`MAX_CELLS`]. Nothing is allocated per declared cell or string beyond what is kept.
+/// and the cell table stops at [`MAX_CELLS`]. Peak allocation is at most a small multiple of `raw.len()` (see the
+/// module docs).
 pub fn extract_notebook(raw: &[u8]) -> Result<Extracted, DocClass> {
     if raw.len() > MAX_NOTEBOOK_INPUT {
         return Err(DocClass::DerivedCapped);

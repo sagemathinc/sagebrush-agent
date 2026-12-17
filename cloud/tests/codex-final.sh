@@ -2780,6 +2780,49 @@ itemof5() { # (#1094 SEC) HEAD naming a failed push's snapshot (missing a file t
   [ "$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')" = "$bad" ] || { fail "HEAD moved"; return 1; }
 }
 
+itemof6() { # (#1094 Codex) a commit made on top of a failed push's snapshot keeps its depth: with history S1 -> S2 -> F
+            # (failed push) -> C (a later commit adding a file) and HEAD damaged, repair-head chooses C, not S2 (which
+            # would make the next pull --delete remove C's file)
+  [ "$(id -u)" != 0 ] || { echo "(of6) skipped as root"; return 0; }
+  local good bad g c chosen
+  echo two > A/two && expect 0 $B push A || return 1
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  g=$(gen)
+  echo s > A/secret && chmod 000 A/secret
+  $B push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  printf '{"snapshot":"%s","generation":%s,"host":"h","time":1}' "$bad" $((g + 1)) > bad.head && s3 put HEAD bad.head || return 1
+  echo new > A/cfile
+  $B push A --force > of.out 2> of.err || { tail -n 2 of.err; fail "push --force on top of it failed"; return 1; }
+  c=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  $B --json repair-head > rh.json 2> rh.err
+  chosen=$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("chosen") or {}).get("snapshot", ""))' rh.json)
+  [ "$chosen" = "$c" ] || { fail "repair-head chose ${chosen:0:8}, not the newest commit ${c:0:8} (S2 was ${good:0:8})"; return 1; }
+}
+
+itemof7() { # (#1094 Codex) repair-head --snapshot counts a failed push's snapshot when matching a prefix: a prefix naming
+            # it and a complete one is ambiguous (exit 1, nothing applied), and one naming only it is refused
+  [ "$(id -u)" != 0 ] || { echo "(of7) skipped as root"; return 0; }
+  local good bad g n rc
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  g=$(gen)
+  echo s > A/secret && chmod 000 A/secret
+  $B push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  # (the empty prefix names both of them; their real common prefix too, when they have one)
+  n=0; while [ "${good:$n:1}" = "${bad:$n:1}" ]; do n=$((n + 1)); done
+  for p in "" ${good:0:$n}; do
+    $B repair-head --apply --snapshot "$p" > of.out 2> of.err; rc=$?
+    [ $rc = 1 ] || { fail "repair-head --apply --snapshot '$p' (a prefix of both) exited $rc, wanted 1"; return 1; }
+  done
+  $B repair-head --apply --snapshot "$bad" > of.out 2> of.err; rc=$?
+  [ $rc = 1 ] || { fail "repair-head --apply --snapshot <the failed push's id> exited $rc, wanted 1"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "HEAD moved"; return 1; }
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2787,9 +2830,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7})"

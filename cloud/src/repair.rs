@@ -244,6 +244,10 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     //  with those files missing: it was never committed, and choosing it would delete them for everyone. Such a
     //  snapshot is no candidate, and it doesn't count as anyone's parent: the snapshot it was taken on top of is still
     //  a head)
+    // (depth comes from every snapshot, these included: a commit made on top of one still has its place in history, so
+    //  skipping it must not reset its descendants' depth, #1094 Codex)
+    let all_parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
+    let depth = depths(&all_parents);
     let (snaps, incomplete): (Vec<SnapshotFile>, Vec<SnapshotFile>) = snaps.into_iter().partition(|x| !crate::incomplete(x));
     for x in &incomplete {
         out.say(format!("snapshot {} is from a push that failed (files it couldn't read are missing): not a candidate", short(&x.id.to_hex())));
@@ -251,7 +255,6 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("incomplete_snapshots", incomplete.iter().map(|x| x.id.to_hex().to_string()).collect::<Vec<_>>());
     let bases = registered_bases(&s.op);
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
-    let depth = depths(&parents);
     let with_children: std::collections::BTreeSet<String> = parents.values().flatten().cloned().collect();
     let mut cands: Vec<Cand> = snaps.iter().map(|x| {
         let id = x.id.to_hex().to_string();
@@ -314,11 +317,16 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let mut chosen: Option<Cand> = None;
     let mut ambiguous = vec![];
     if let Some(p) = pick {
+        // (the prefix is matched against every snapshot, a failed push's included: one it also names makes it ambiguous,
+        //  and one that names only such a snapshot is refused, #1094 Codex)
+        let named = cands.iter().filter(|c| c.id.starts_with(p)).count()
+            + incomplete.iter().filter(|x| x.id.to_hex().to_string().starts_with(p)).count();
         let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
-        let c = match matching.as_slice() {
-            [c] => (*c).clone(),
-            [] => bail!("no snapshot {p} in the volume"),
-            _ => bail!("{p} names {} snapshots; give more of the id", matching.len()),
+        let c = match (named, matching.as_slice()) {
+            (1, [c]) => (*c).clone(),
+            (0, _) => bail!("no snapshot {p} in the volume"),
+            (1, []) => bail!("snapshot {p} is from a push that failed (files it couldn't read are missing from it): it can't be HEAD"),
+            (n, _) => bail!("{p} names {n} snapshots; give more of the id"),
         };
         let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, &c, verify)? };
         if v.problem_count > 0 {

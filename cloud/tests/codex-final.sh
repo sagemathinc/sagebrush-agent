@@ -2989,16 +2989,17 @@ itemrt2() { # the locked layout (--lock-age): the forgotten snapshots' files sta
   done
   expect_fail $B pull --to Q --rev "${h[2]:0:12}" || return 1
   [ ! -e Q ] || { fail "a refused pull --rev wrote its destination"; return 1; }
-  # (past the lock age by our clock, but the bucket still refuses: kept, and the run succeeds)
+  # (past the lock age + 48 h (a policy drop's floor) by our clock, but the bucket still refuses: kept, and the run
+  #  succeeds)
   if fakectl lock repo/ 3600; then
-    expect 0 hub aged 8d $SBH --json prune "$SBCLOUD_NAME" --lock-age 7d --apply || { fakectl unlock; return 1; }
+    expect 0 hub aged 10d $SBH --json prune "$SBCLOUD_NAME" --lock-age 7d --apply || { fakectl unlock; return 1; }
     fakectl unlock
     [ "$(python3 -c 'import json;print(len(json.load(open("out.txt"))["snapshot_files_refused"]))')" = 2 ] && [ "$(nsnaps)" = 3 ] \
       || { fail "the refused deletes: $(head -c 400 out.txt)"; return 1; }
   else
     echo "(rt2) not a loopback fake S3: the bucket-refusal part is skipped"
   fi
-  expect 0 hub aged 8d $SBH prune "$SBCLOUD_NAME" --lock-age 7d --apply || return 1
+  expect 0 hub aged 10d $SBH prune "$SBCLOUD_NAME" --lock-age 7d --apply || return 1
   [ "$(nsnaps)" = 1 ] || { fail "$(nsnaps) snapshot files after the lock age"; return 1; }
   s3 get forgotten.json > fl.json && python3 -c 'import json,sys;sys.exit(len(json.load(open("fl.json"))["forgotten"]))' \
     || fail "tombstones of deleted files remain: $(head -c 300 fl.json)"
@@ -3018,11 +3019,14 @@ itemrt3() { # prune frees the packs of forgotten history (marked, then deleted p
     expect 0 aged 3d $SBH forget "$SBCLOUD_NAME" --policy home --prune $d || return 1
   done
   s3 list "" > after.txt; cmp -s before.txt after.txt || { diff before.txt after.txt | head -n 5; fail "a dry run changed the volume"; return 1; }
-  # (inside the grace nothing goes; past it, marked; past it again, deleted)
+  # (a policy drop's file and blobs wait 7 days: nothing goes before; then its packs are marked; past the grace
+  #  again, deleted)
   expect 0 $SBH --json prune "$SBCLOUD_NAME" --apply || return 1
   [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] || { fail "a pack inside the grace was deleted"; return 1; }
-  expect 0 aged 3d $SBH prune "$SBCLOUD_NAME" --apply || return 1
   expect 0 aged 6d $SBH --json prune "$SBCLOUD_NAME" --apply || return 1
+  [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] && [ "$(nsnaps)" = 3 ] || { fail "a policy drop went within 7 days"; return 1; }
+  expect 0 aged 8d $SBH prune "$SBCLOUD_NAME" --apply || return 1
+  expect 0 aged 11d $SBH --json prune "$SBCLOUD_NAME" --apply || return 1
   [ "$(jget out.txt repository_bytes)" -lt 300000 ] || { fail "the forgotten data is still stored: $(jget out.txt repository_bytes) bytes"; return 1; }
   expect 0 $B pull --to P || return 1
   diff -r A P > /dev/null || fail "the pull after the prune isn't byte-identical"
@@ -3071,7 +3075,7 @@ itemrt6() { # a push during a prune: HEAD moved after the plan, exit 3 and nothi
   needhooks || return 1
   head -c 200000 /dev/urandom > A/big && expect 0 $B push A || return 1
   rm A/big && expect 0 $B push A || return 1
-  expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+  expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --immediate --apply || return 1
   local hook point fl
   for point in AFTER_PLAN BEFORE_PACK_DELETES; do
     hook="$PWD/pause-$point"; rm -f "$hook".*
@@ -3235,6 +3239,43 @@ itemrt13() { # a forgotten snapshot whose file the lock still holds stays live f
   cmp -s out.txt c.keep || fail "the lock-held snapshot's data was pruned"
 }
 
+itemrt14() { # the policy's buckets are when the server stored each snapshot, not the time it records: snapshots pushed
+             # on top of HEAD that claim the past days take no day of the stored history, and a scheduled
+             # forget --prune keeps it restorable, on both layouts (a policy drop's file and blobs wait 7 days)
+  needhooks || return 1
+  fakectl age repo/snapshots/none 0 || { echo "(rt14) not a loopback fake S3 (it ages snapshot files): skipped"; return 0; }
+  local lock v g i d claim
+  for lock in 0 7d; do
+    export SBCLOUD_NAME=cf-$STAMP-$ITEM-${lock}
+    rm -rf G && mkdir G || return 1
+    expect 0 $B init || return 1
+    g=()
+    for d in 4 3 2 1; do                                   # (the stored history: one push a day, 4 to 1 days ago)
+      echo "genuine-$d" > G/x && expect 0 $B push G || return 1
+      g+=("$(headsnap)")
+      fakectl age "repo/snapshots/${g[-1]}" $((d * 86400)) || { fail "ageing a snapshot failed"; return 1; }
+    done
+    for d in 3 2 1 0; do                                   # (pushed now, claiming the past days)
+      claim=$(python3 -c 'import datetime,sys;print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' $d)
+      echo "claimed-$d" > G/x && SBCLOUD_TEST_SNAPSHOT_TIME=$claim expect 0 $SBH push G || return 1
+    done
+    expect 0 hub $SBH --json forget "$SBCLOUD_NAME" --keep-daily 4 --prune --apply --lock-age $lock || return 1
+    planrows out.txt > plan || return 1
+    for i in 1 2 3; do
+      grep -q "^kept policy daily ${g[$i]}$" plan || { fail "($lock) the stored history's day $i lost its keep: $(cat plan)"; return 1; }
+    done
+    grep -q "^forget policy ${g[0]}$" plan || { fail "($lock) the oldest day: $(cat plan)"; return 1; }
+    # (the one the policy dropped (its file 4 days old) waits until 7: a person can still take its tombstone out)
+    printf '{"v":1,"forgotten":[]}' > fl.empty && s3 put forgotten.json fl.empty || { fail "writing the list failed"; return 1; }
+    expect 0 $B cat x --rev "${g[0]}" && [ "$(cat out.txt)" = genuine-4 ] || { fail "($lock) the policy drop was lost within 7 days"; return 1; }
+    # (2 days on, another scheduled run: the stored history still restores)
+    expect 0 hub aged 2d $SBH forget "$SBCLOUD_NAME" --keep-daily 4 --prune --apply --lock-age $lock || return 1
+    for i in 1 2 3; do
+      expect 0 $B cat x --rev "${g[$i]}" && [ "$(cat out.txt)" = "genuine-$((4 - i))" ] || { fail "($lock) day $i doesn't restore"; return 1; }
+    done
+  done
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -3242,9 +3283,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14})"

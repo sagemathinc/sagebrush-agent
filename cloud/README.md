@@ -212,11 +212,12 @@ request). What makes it fast:
 ## Tests
 
 `tests/codex-final.sh` holds the rows, one fresh volume each (`ITEMS="rt1 rt2" tests/codex-final.sh` for some). The
-retention rows (`rt1`-`rt13`) need `SBH`, a build with `--features test-index-hooks`: it moves the server's clock as
+retention rows (`rt1`-`rt14`) need `SBH`, a build with `--features test-index-hooks`: it moves the server's clock as
 read (`SBCLOUD_TEST_SERVER_CLOCK_SHIFT`) and pauses a prune at a point (`SBCLOUD_TEST_PAUSE_AFTER_PLAN`,
 `..._BEFORE_INDEX_DELETES`, `..._BEFORE_PACK_DELETES`; every `SBCLOUD_TEST_PAUSE_*` is a hooks-build hook). Against a
 loopback fake S3 that offers `PUT /__ctl__/lock` and `/__ctl__/age`, `rt2` also checks deletes the bucket refuses,
-and `rt13` ages packs.
+`rt13` ages packs, and `rt14` ages snapshot files (and sets a snapshot's recorded time,
+`SBCLOUD_TEST_SNAPSHOT_TIME`).
 
 `tests/e2e.sh` and `tests/faults.sh` run against a real bucket (`SBCLOUD_CREDS`, `SBCLOUD_BUCKET`), each on fresh volumes. It covers:
 - two folders sharing a volume;
@@ -292,8 +293,11 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
 - HEAD, always.
 - `forget`: the policy's choice over HEAD's history only. Presets (gpu3's): `home` = last 8, hourly 24, daily 7,
   weekly 4; `ckpt` = last 3, daily 2; `base` = last 3. A `--keep-*` option replaces that rule of the preset. The
-  buckets are UTC; each rule keeps the newest snapshot of each of its newest buckets, newest by position in history,
-  not by clock. `prune` keeps all of HEAD's history that isn't forgotten; `squash`, none of it but HEAD.
+  buckets are UTC, by when the server stored each snapshot (its file's LastModified, from the listing the plan makes
+  anyway), not the time the snapshot records; each rule keeps the newest snapshot of each of its newest buckets,
+  newest by position in history, not by clock. A snapshot the policy drops is forgotten at once, but its file and
+  blobs stay until the file is older than max(7 days, `--grace`, lock age + 48 h), on every layout, unless
+  `--immediate`. `prune` keeps all of HEAD's history that isn't forgotten; `squash`, none of it but HEAD.
 - The snapshots `bases/` names (registered within 30 days): they only add keeps. Squash keeps them too.
 - The Trash's snapshots (`forget`, `prune`). `squash` drops them and lists the Trash entries lost (by snapshot in
   `--json`, by path in the plain output), and takes them out of the Trash.

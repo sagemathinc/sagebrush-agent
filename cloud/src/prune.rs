@@ -625,7 +625,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let mut next_list = fl.clone();
     next_list.forgotten.retain(|t| t.id != head.snapshot);
     for d in decisions.iter().filter(|d| !d.keep && !d.was_forgotten) {
-        let after = ages.tombstone_after(listed.get(&d.id).copied().flatten(), now).to_string();
+        // (a policy drop rests on HEAD's history: its file and blobs wait the floor, unless --immediate)
+        let m = listed.get(&d.id).copied().flatten();
+        let after = if d.reasons == ["policy"] { ages.policy_after(m, now) } else { ages.tombstone_after(m, now) }.to_string();
         let mac = key.as_deref().map(|k| tombstone_mac(k, &s.c.name, &d.id, &after));
         next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac });
     }
@@ -704,7 +706,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         // (it would be gone at once only with nothing to wait for: the plain layout, --immediate --no-push-in-flight
         //  and a prune; the bucket may still refuse a delete)
         let would = prune && ages.threshold() == 0 && files_wait.is_empty();
-        say_removal(cmd, &ages, now, n_forget + lost.len() > 0, would, out);
+        say_removal(cmd, &ages, now, n_forget + lost.len() > 0, would, files_wait.iter().map(|t| t.after.clone()), out);
         out.put("repository_bytes", repo_bytes(&s.op)?);
         out.say("dry run: nothing was changed (--apply does it)");
         return Ok(0);
@@ -810,7 +812,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     } else {
         pending = true;
     }
-    say_removal(cmd, &ages, clock.now(), n_forget + lost.len() > 0, !pending, out);
+    say_removal(cmd, &ages, clock.now(), n_forget + lost.len() > 0, !pending, files_wait.iter().map(|t| t.after.clone()), out);
     out.put("repository_bytes", repo_bytes(&s.op)?);
     Ok(code)
 }
@@ -867,7 +869,7 @@ fn put_prune_plan(st: &rustic_core::PruneStats, young: usize, out: &mut Out) {
 
 /// What the person is told about removal: "removed now" only when nothing of it is left (a dry run: `done` is
 /// whether it would be).
-fn say_removal(cmd: &str, ages: &Ages, now: jiff::Timestamp, something: bool, done: bool, out: &mut Out) {
+fn say_removal(cmd: &str, ages: &Ages, now: jiff::Timestamp, something: bool, done: bool, waits: impl Iterator<Item = String>, out: &mut Out) {
     if !something {
         return;
     }
@@ -878,6 +880,9 @@ fn say_removal(cmd: &str, ages: &Ages, now: jiff::Timestamp, something: bool, do
     }
     // (unused packs go once older than the threshold, by the first prune after: marked now, deleted past the grace)
     let until = jiff::Timestamp::from_second(now.as_second() + ages.threshold().max(if ages.immediate { 0 } else { ages.grace })).unwrap_or(now);
+    // (a file that waits: its date, then the threshold for its packs)
+    let until = waits.filter_map(|a| a.parse::<jiff::Timestamp>().ok())
+        .filter_map(|a| jiff::Timestamp::from_second(a.as_second() + ages.threshold()).ok()).fold(until, |u, a| u.max(a));
     out.say(format!("{cmd}: removed from history now; the bytes stay in storage, readable only with this volume's \
                      password, until {} (deleted by the first prune after it)", when(until)));
     out.put("removal", serde_json::json!({"state": "hidden", "bytes_until": until.to_string()}));

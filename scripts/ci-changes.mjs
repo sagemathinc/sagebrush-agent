@@ -10,10 +10,10 @@
 // per job (fleet-node22 aside: its tests read files across the tree, so only the top-level docs skip it), a changed
 // path is NOT an input only when it is:
 //   - a top-level doc (*.md, LICENSE-*, .mailmap);
-//   - under backup/, launcher/, python/ or scripts/ and not one of the job's own files (OWN) or Node closure;
+//   - under backup/, launcher/, python/, scripts/ or cloud/ and not one of the job's own files (OWN) or Node closure;
 //   - a module under lib/ or bin/, or a top-level test/<name>.mjs, outside the job's Node closure (the static import
 //     closure of its ENTRIES; a non-literal import() anywhere in it makes every module under lib/ and bin/ an input);
-//   - for fleet-python only, a non-module file under lib/ or bin/.
+//   - for fleet-python and cloud only, a non-module file under lib/ or bin/.
 // So everything else counts for every job: any data under lib/, bin/ or schema/, anything under test/ but its
 // top-level modules (fixtures, test/*.json: the Rust crates embed test/fixtures files), and any path not named here.
 // (Renames are a delete plus an add, and names come NUL-separated, never quoted: git diff --no-renames -z.)
@@ -23,8 +23,8 @@ import { appendFileSync } from "node:fs";
 import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** The gated jobs, by their output names (backup, launcher, seccomp-policy, fleet-node22, fleet-python). */
-export const JOBS = Object.freeze(["backup", "launcher", "seccomp", "fleet", "python"]);
+/** The gated jobs, by their output names (backup, launcher, seccomp-policy, fleet-node22, fleet-python, cloud). */
+export const JOBS = Object.freeze(["backup", "launcher", "seccomp", "fleet", "python", "cloud"]);
 
 /** Paths whose change runs every job: what installs the dependencies, and this gate with its own test. */
 export const ALL_PATHS = Object.freeze(["package.json", "package-lock.json", "npm-shrinkwrap.json", "scripts/ci-changes.mjs", "test/ci-changes.test.mjs"]);
@@ -39,6 +39,8 @@ export const OWN = Object.freeze({
   // (node --test "test/fleet-*.test.mjs" test/tags.test.mjs test/canon.test.mjs: matched by name, so a deleted one counts)
   fleet: [/^test\/fleet-[^/]*\.test\.mjs$/, /^test\/(tags|canon)\.test\.mjs$/],
   python: [/^python\//],
+  // (sb-cloud: its crate, the backup sources it builds in (#[path] modules), and the scripts its step runs)
+  cloud: [/^cloud\//, /^backup\/src\/(config|error|redact|s3)\.rs$/, /^scripts\/fetch-test-s3\.sh$/],
 });
 
 /**
@@ -54,6 +56,7 @@ export const ENTRIES = Object.freeze({
   seccomp: ["scripts/seccomp-policy.mjs"],
   fleet: (paths) => paths.filter((p) => OWN.fleet.some((r) => r.test(p))),
   python: [],
+  cloud: [],
 });
 
 /** Import edges a job doesn't follow: the dispatcher's chat and dev-init branches, off the lease path (its DECLARED). */
@@ -221,14 +224,14 @@ function input(job, p, { files, libWide }) {
   // (fleet-node22's tests read files across the tree: backup's shared cases, the launcher's sources for a census, the
   //  build scripts they run. So for it only the top-level docs above are known not to be inputs)
   if (job === "fleet") return true;
-  if (/^(backup|launcher|python|scripts)\//.test(p)) return false;
+  if (/^(backup|launcher|python|scripts|cloud)\//.test(p)) return false;
   if (/^(lib|bin)\//.test(p) && CODE.test(p)) return libWide;
   if (/^test\/[^/]+$/.test(p) && CODE.test(p)) return false;
-  if (/^(lib|bin)\//.test(p)) return job !== "python";
+  if (/^(lib|bin)\//.test(p)) return job !== "python" && job !== "cloud";
   return true;
 }
 
-/** The decision for a pull request's changed paths: { backup, launcher, seccomp, fleet, python }, each a boolean. */
+/** The decision for a pull request's changed paths: { backup, launcher, seccomp, fleet, python, cloud }, each a boolean. */
 export function affected(paths, { importClosure: closure }) {
   // (a .gitattributes anywhere can change what `git archive` puts in the jobs' trees: export-ignore, filters)
   if (paths.some((p) => p.startsWith(".github/") || ALL_PATHS.includes(p) || /(^|\/)\.gitattributes$/.test(p))) return every(true);

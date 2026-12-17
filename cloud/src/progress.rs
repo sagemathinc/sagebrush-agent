@@ -133,7 +133,13 @@ impl Class {
         // (a file push --skip-larger-than kept at HEAD's version that the backup would read after all, or that is gone
         //  or replaced: the marker starts the error's own text. A path in the message (a file named like a marker) is
         //  never taken for one)
-        let own = message.strip_prefix("Error: ").unwrap_or(message);
+        //  rustic_core renders an error two ways: `display_log` ("Error: <message> (kind: ...)") and `Display`, whose
+        //  header line and "Message:" line come before the message, so the message is the text after a "Message:"
+        //  line when there is one)
+        let own = match message.split_once("\nMessage:\n") {
+            Some((_, rest)) => rest,
+            None => message.strip_prefix("Error: ").unwrap_or(message),
+        };
         if own.starts_with(crate::KEPT_UNREADABLE) {
             return Class::TooLarge;
         }
@@ -409,6 +415,28 @@ mod tests {
         assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_UNREADABLE)), Class::TooLarge);
         assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_VANISHED)), Class::Vanished);
         assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_REPLACED)), Class::NotAFile);
+    }
+
+    #[test]
+    fn a_real_rustic_error_with_a_marker_is_classified_in_both_renderings() {
+        // (the shape the collector actually receives: rustic_core's own rendering of the error that refuses a kept
+        //  file, with its header and context, not a hand-written string)
+        for (m, class) in [
+            (crate::KEPT_UNREADABLE, Class::TooLarge),
+            (crate::KEPT_VANISHED, Class::Vanished),
+            (crate::KEPT_REPLACED, Class::NotAFile),
+        ] {
+            let e = rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, format!("{m} the reason"))
+                .attach_context("path", "/v/d/big");
+            let display = format!("{e}");
+            assert!(!display.starts_with(m) && !display.starts_with(&format!("Error: {m}")), "{display}");
+            assert_eq!(Class::of_message(&display), class, "{display}");
+            assert_eq!(Class::of_message(&e.display_log()), class);
+        }
+        // (a marker inside a path the Display form names is still not taken for one)
+        let e = rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, "Failed to open file at `{path}`.")
+            .attach_context("path", format!("/v/d/{}", crate::KEPT_UNREADABLE));
+        assert_eq!(Class::of_message(&format!("{e}")), Class::Io);
     }
 
     #[test]

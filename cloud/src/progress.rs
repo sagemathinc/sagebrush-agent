@@ -130,22 +130,10 @@ impl Class {
     /// rustic's message keeps from its cause), else a filesystem loop (the walker's own error, no number), else `io`.
     /// The message is only looked at here; it is never kept.
     pub fn of_message(message: &str) -> Class {
-        // (a file push --skip-larger-than kept at HEAD's version that the backup would read after all, or that is gone
-        //  or replaced. The push records these by path when it refuses them (`note_refused`), which `record_error`
-        //  looks up first; this is the fallback for an error seen without that record. The marker starts a line of the
-        //  message: the error's own text, which rustic_core may render after its own lines (`display_log`'s "Error: ",
-        //  `Display`'s header and "Message:" lines, the archiver's "Failed to open ReadSourceOpen at `<path>`" line).
-        //  A marker inside a line, such as in a path, is never taken for one)
-        let marked = |marker: &str| message.lines().any(|l| l.strip_prefix("Error: ").unwrap_or(l).starts_with(marker));
-        if marked(crate::KEPT_UNREADABLE) {
-            return Class::TooLarge;
-        }
-        if marked(crate::KEPT_VANISHED) {
-            return Class::Vanished;
-        }
-        if marked(crate::KEPT_REPLACED) {
-            return Class::NotAFile;
-        }
+        // (a file push --skip-larger-than refuses on purpose (kept at HEAD's version but read after all, gone or
+        //  replaced) is never classed here: the push records it by path when it refuses it (`note_refused`) and
+        //  `record_error` looks that up first. The marker its message carries is for people, never read: rustic_core
+        //  renders a path verbatim in its message, and a file name can hold a newline and a marker)
         // (the last number given: the innermost cause)
         if let Some(n) = message.rmatch_indices("(os error ").find_map(|(i, m)| {
             let rest = &message[i + m.len()..];
@@ -243,6 +231,12 @@ fn relative(roots: &[PathBuf], item: &str) -> String {
 /// the message rustic_core wraps the refusal in.
 pub fn note_refused(path: &str, class: Class) {
     failed().lock().unwrap_or_else(|e| e.into_inner()).refused.insert(path.to_string(), class);
+}
+
+/// The class the push refused `path` with since the backup started, if it did.
+#[cfg(test)]
+pub fn refused(path: &str) -> Option<Class> {
+    failed().lock().unwrap_or_else(|e| e.into_inner()).refused.get(path).copied()
 }
 
 /// rustic_core's report of a file it couldn't read: kept as {path, class}, the message dropped. A file the push
@@ -412,19 +406,8 @@ mod tests {
         assert_eq!(Class::of_message("a (os error 5): caused by: b (os error 13)"), Class::Permission);
     }
 
-    #[test]
-    fn a_file_named_like_a_marker_keeps_its_own_class() {
-        // (the markers count only at the start of the error's own text, never inside a path it names)
-        for m in [crate::KEPT_UNREADABLE, crate::KEPT_VANISHED, crate::KEPT_REPLACED] {
-            let msg = format!("Error: Failed to open file at `/v/d/{m}`. (kind: related to input/output): caused by: Permission denied (os error 13)");
-            assert_eq!(Class::of_message(&msg), Class::Permission, "{msg}");
-        }
-        assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_UNREADABLE)), Class::TooLarge);
-        assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_VANISHED)), Class::Vanished);
-        assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_REPLACED)), Class::NotAFile);
-    }
-
-    /// A refusal as the collector receives it: rustic_core's archiver wraps the error from `open` with its own line.
+    /// A failure as the collector receives it: rustic_core's archiver wraps the error from `open` with its own line,
+    /// which names the path verbatim.
     fn wrapped(message: String, path: &str) -> Box<rustic_core::RusticError> {
         rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, message)
             .attach_context("path", path)
@@ -434,26 +417,32 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapped_rustic_error_with_a_marker_is_classified_in_every_rendering() {
-        for (m, class) in [
-            (crate::KEPT_UNREADABLE, Class::TooLarge),
-            (crate::KEPT_VANISHED, Class::Vanished),
-            (crate::KEPT_REPLACED, Class::NotAFile),
-        ] {
+    fn a_marker_in_a_message_never_sets_the_class() {
+        for m in [crate::KEPT_UNREADABLE, crate::KEPT_VANISHED, crate::KEPT_REPLACED] {
+            // (in a file name, even after a newline, so at a line start of the wrapped message: the errno decides)
+            for name in [format!("/v/d/{m}"), format!("/v/d/x\n{m}y")] {
+                let e = wrapped("Permission denied (os error 13)".into(), &name);
+                let log = e.display_log();
+                if name.contains('\n') {
+                    assert!(log.lines().any(|l| l.starts_with(m)), "{log}");
+                }
+                assert_eq!(Class::of_message(&log), Class::Permission, "{log}");
+                assert_eq!(Class::of_message(&format!("{e}")), Class::Permission, "{e}");
+            }
+            // (the refusal's own message, unrecorded: nothing in it says more than io)
             let e = wrapped(format!("{m} the reason"), "/v/d/big");
-            let log = e.display_log();
-            assert!(log.starts_with("Error: Failed to open ReadSourceOpen at `/v/d/big`\n"), "{log}");
-            assert_eq!(Class::of_message(&log), class, "{log}");
-            assert_eq!(Class::of_message(&format!("{e}")), class, "{e}");
-            let plain = rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, format!("{m} the reason"));
-            assert_eq!(Class::of_message(&plain.display_log()), class);
-            assert_eq!(Class::of_message(&format!("{plain}")), class);
+            assert_eq!(Class::of_message(&e.display_log()), Class::Io);
         }
-        // (a marker inside a path the message names is not at a line start, so it is not taken for one)
-        let p = format!("/v/d/{}", crate::KEPT_UNREADABLE);
-        let e = wrapped("Input/output error (os error 5)".into(), &p);
-        assert_eq!(Class::of_message(&e.display_log()), Class::Io);
-        assert_eq!(Class::of_message(&format!("{e}")), Class::Io);
+    }
+
+    #[test]
+    fn a_file_named_like_a_marker_that_fails_is_reported_with_its_errno() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        collect_start(Path::new("/v"));
+        let name = format!("/v/d/x\n{}y", crate::KEPT_VANISHED);
+        record_error(Some(&name), &wrapped("Permission denied (os error 13)".into(), &name).display_log());
+        let rel = format!("d/x\n{}y", crate::KEPT_VANISHED);
+        assert_eq!(collect_take().entries, vec![Entry { path: Some(rel), class: Class::Permission }]);
     }
 
     #[test]

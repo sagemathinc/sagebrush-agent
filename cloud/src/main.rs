@@ -1480,8 +1480,9 @@ static LAST_SKIPS: std::sync::Mutex<Option<Skips>> = std::sync::Mutex::new(None)
 const SKIP_MARKER: &str = "SBCLOUD_SKIPPED_FILES ";
 /// The files a skipped-files record lists (with the counts of all).
 const SKIP_RECORD_CAP: usize = progress::REPORT_CAP;
-/// In the error a file archived from HEAD's version gets when the backup would read it after all (racy, or --hash):
-/// what makes the hook class it `too-large`.
+/// In the error a file archived from HEAD's version gets when the backup would read it after all (racy, or --hash).
+/// The markers are for people reading the error: the class (`too-large` here) is recorded by path where the push
+/// refuses the file (`progress::note_refused`), never read back from the message.
 pub const KEPT_UNREADABLE: &str = "[sbcloud-skipped-too-large]";
 /// In the error a kept file gets when it is gone with its folder by the time the backup walks it: class `vanished`.
 pub const KEPT_VANISHED: &str = "[sbcloud-skipped-vanished]";
@@ -3189,19 +3190,22 @@ fn mode_changed_at<S: rustic_core::IndexedTree>(_repo: &Repository<S>, _dir: &Pa
 /// `snap`'s tree at volume path `root`. A dry backup's counts miss some changes: a new empty directory, a deleted
 /// directory or symlink. Contents and modes are compared elsewhere.
 fn paths_differ(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<bool> {
+    with_trees!(s, repo => paths_differ_in(repo, dir, snap, root))
+}
+
+/// `paths_differ` with the repository already open.
+fn paths_differ_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, snap: &str, root: &str) -> Result<bool> {
     let kind = |is_dir: bool, is_link: bool| if is_dir { 'd' } else if is_link { 'l' } else { 'f' };
     let mut remote = std::collections::BTreeSet::new();
-    with_trees!(s, repo => {
-        let sn = snapshot(repo, snap)?;
-        if let Ok(node) = repo.node_from_snapshot_and_path(&sn, root) {
-            let mut o = LsOptions::default();
-            o.recursive = true;
-            for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-                let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
-                let _ = remote.insert((p.to_string_lossy().to_string(), kind(n.is_dir(), n.is_symlink())));
-            }
+    let sn = snapshot(repo, snap)?;
+    if let Ok(node) = repo.node_from_snapshot_and_path(&sn, root) {
+        let mut o = LsOptions::default();
+        o.recursive = true;
+        for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
+            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+            let _ = remote.insert((p.to_string_lossy().to_string(), kind(n.is_dir(), n.is_symlink())));
         }
-    });
+    }
     let mut local = std::collections::BTreeSet::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -3713,7 +3717,9 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
 }
 
 /// Whether folder `dir` changed since our backup `ours_id` (a merge just committed): a dry backup with it as the parent
-/// (racy files re-read) finds a change, a deletion or a new mode. A file that can't be backed up now (over push's
+/// (racy files re-read) finds a change, a deletion or a new mode, or the folder's entries differ from the backup's
+/// (a new or deleted directory, empty or holding only directories, which a dry backup's counts miss; restoring the
+/// merge would delete it, #1093: the same comparison `unchanged_since` makes). A file that can't be backed up now (over push's
 /// --skip-larger-than, or unreadable) is a change too: it appeared or changed since our backup, so the folder isn't
 /// overwritten. Any other failure is an error.
 fn changed_since_backup<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, ours_id: &str) -> Result<bool> {
@@ -3722,7 +3728,10 @@ fn changed_since_backup<S: rustic_core::IndexedIds>(s: &Session, repo: &Reposito
         Err(e) if e.downcast_ref::<FileReport>().is_some() => return Ok(true),
         Err(e) => return Err(e),
     };
-    Ok(changes(&check) > 0 || deleted_since_in(repo, ours_id, &check)? || mode_changed_in(repo, dir, ours_id)?)
+    Ok(changes(&check) > 0
+        || deleted_since_in(repo, ours_id, &check)?
+        || mode_changed_in(repo, dir, ours_id)?
+        || paths_differ_in(repo, dir, ours_id, VOL)?)
 }
 
 /// A path argument inside the volume, as names joined by `/`: empty names and `.` dropped, `..` refused (it could
@@ -5591,10 +5600,17 @@ mod report_tests {
     }
 
     #[test]
-    fn a_kept_file_the_backup_would_read_is_classed_too_large() {
+    fn a_kept_file_the_push_refuses_is_recorded_with_its_class() {
+        let _g = progress::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        progress::collect_start(Path::new("/f"));
         let e = refuse_kept("/f/big".into());
-        assert_eq!(Class::of_message(&e.display_log()), Class::TooLarge);
         assert_eq!(e.context_value("path"), Some("/f/big"));
+        let _ = kept_vanished(Path::new("/f/gone"));
+        let _ = kept_replaced(Path::new("/f/dir"));
+        assert_eq!(progress::refused("/f/big"), Some(Class::TooLarge));
+        assert_eq!(progress::refused("/f/gone"), Some(Class::Vanished));
+        assert_eq!(progress::refused("/f/dir"), Some(Class::NotAFile));
+        assert_eq!(progress::refused("/f/other"), None);
     }
 }
 
@@ -5636,10 +5652,14 @@ mod skip_iter_tests {
                 (e.path.to_string_lossy().into_owned(), kind)
             }
             Err(e) => {
-                let kind = match progress::Class::of_message(&e.display_log()) {
-                    progress::Class::Vanished => "vanished",
-                    progress::Class::NotAFile => "replaced",
-                    c => panic!("unexpected class {c:?}"),
+                // (which refusal, by the marker its message carries for people; the class is recorded by path)
+                let log = e.display_log();
+                let kind = if log.contains(KEPT_VANISHED) {
+                    "vanished"
+                } else if log.contains(KEPT_REPLACED) {
+                    "replaced"
+                } else {
+                    panic!("unexpected error {log}")
                 };
                 (e.context_value("path").unwrap().to_string(), kind)
             }
@@ -6009,6 +6029,31 @@ mod repo_tests {
         let _limit = Limit::set(4, true);
         std::fs::write(dir.join("new"), b"12345").unwrap();
         assert!(changed_since_backup(&s, &repo, &dir, &ours).expect("a change, not a refusal that says nothing was committed"));
+    }
+
+    #[test]
+    fn after_a_merge_a_new_or_deleted_directory_counts_as_a_change() {
+        // (#1093: a directory made between our backup and the merge's restore, empty or holding only directories, is
+        //  in no dry-backup count; restoring the merge would delete it)
+        let _serial = serial();
+        let v = Vol::new("merge-dirs");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(dir.join("old/inner")).unwrap();
+        std::fs::write(dir.join("a"), b"1").unwrap();
+        let ours = id(&v.backup(&dir, None).unwrap());
+        let repo = v.repo();
+        let s = v.session(None, None);
+        assert!(!changed_since_backup(&s, &repo, &dir, &ours).unwrap());
+        std::fs::create_dir_all(dir.join("late/nested")).unwrap();
+        assert!(changed_since_backup(&s, &repo, &dir, &ours).unwrap(), "a new nested directory");
+        // (with a concurrent edit of a file too)
+        std::fs::write(dir.join("a"), b"2").unwrap();
+        assert!(changed_since_backup(&s, &repo, &dir, &ours).unwrap(), "a new nested directory and an edit");
+        std::fs::write(dir.join("a"), b"1").unwrap();
+        std::fs::remove_dir_all(dir.join("late")).unwrap();
+        // (a directory deleted since our backup)
+        std::fs::remove_dir(dir.join("old/inner")).unwrap();
+        assert!(changed_since_backup(&s, &repo, &dir, &ours).unwrap(), "a deleted directory");
     }
 
     #[cfg(unix)]

@@ -2729,20 +2729,18 @@ itempr2() { # a file that vanishes between the backup's listing and its read (ho
   [ "$(report_rows pr.json unreadable)" = "v vanished" ] || { fail "unreadable: $(report_rows pr.json unreadable)"; return 1; }
   [ "$(gen)" = "$g" ] && [ "$(nsnaps)" = "$n" ] || fail "the failed push moved HEAD or wrote a snapshot file"
 }
-itempr3() { # a path holding a credential (the access key id, which is registered for redaction): scrubbed from the
-            # --json list, the plain summary and stderr. The key id is never printed, even on a failure
+itempr3() { # a path holding a registered secret (a synthetic marker, registered through the hooks build's
+            # SBCLOUD_TEST_REDACT; nothing is derived from the real credentials): scrubbed from the --json list, the
+            # plain summary and stderr. The marker is never printed, even on a failure
+  needhooks || return 1
   [ "$(id -u)" != 0 ] || { echo "(pr3) skipped as root"; return 0; }
-  local kid; kid=$(python3 -c 'import re,sys
-for l in open(sys.argv[1]):
-    m=re.match(r"\s*access_key_id\s*[:=]\s*(.*?)\s*$", l)
-    if m: print(m.group(1).strip("\"'"'"'"))' "$SBCLOUD_CREDS")
-  case "$kid" in ""|*/*) echo "(pr3) the key id can't be a file name: skipped"; return 0;; esac
-  echo s > "A/k-$kid" && chmod 000 "A/k-$kid"
-  $B --json push A > pr.json 2> pr.err; local rc1=$?
-  $B push A > pr.out 2>> pr.err; local rc2=$?
-  chmod 644 "A/k-$kid"; rm -f "A/k-$kid"
+  local mk=SYNTHMARKERpr3Qx7Zk
+  echo s > "A/k-$mk" && chmod 000 "A/k-$mk"
+  SBCLOUD_TEST_REDACT=$mk $SBH --json push A > pr.json 2> pr.err; local rc1=$?
+  SBCLOUD_TEST_REDACT=$mk $SBH push A > pr.out 2>> pr.err; local rc2=$?
+  chmod 644 "A/k-$mk"; rm -f "A/k-$mk"
   [ $rc1 = 1 ] && [ $rc2 = 1 ] || { fail "the pushes exited $rc1 and $rc2, wanted 1"; return 1; }
-  ! grep -qF "$kid" pr.json pr.out pr.err || { fail "the key id appeared in the output"; return 1; }
+  ! grep -qF "$mk" pr.json pr.out pr.err || { fail "the marker appeared in the output"; return 1; }
   [ "$(report_rows pr.json unreadable)" = "k-[redacted] permission" ] || { fail "the scrubbed entry is missing"; return 1; }
   grep -qF "k-[redacted] (permission)" pr.out || fail "the plain summary lacks the scrubbed entry"
 }

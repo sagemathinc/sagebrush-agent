@@ -229,6 +229,14 @@ fn conf() -> Result<Conf> {
             redact::register(v);
         }
     }
+    // (hooks build only: SBCLOUD_TEST_REDACT=<marker> registers a synthetic secret, so a test can check redaction
+    //  without deriving anything from the real credentials, #1093; compiled out of a release build)
+    #[cfg(feature = "test-index-hooks")]
+    if let Ok(m) = std::env::var("SBCLOUD_TEST_REDACT") {
+        if m.len() >= 8 {
+            redact::register(&m);
+        }
+    }
     let password = match std::env::var("SBCLOUD_PASSWORD") {
         Ok(p) if !p.is_empty() => p,
         _ => match std::env::var("SBCLOUD_PASSWORD_FILE") {

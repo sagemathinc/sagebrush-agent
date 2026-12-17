@@ -221,6 +221,9 @@ struct DeleteArgs {
     #[arg(long, requires = "immediate")] no_push_in_flight: bool,
     /// The bucket's lock age for this volume (0: the plain layout). Until #1044's layout says it, the hub states it
     #[arg(long, value_parser = parse_duration_arg, default_value = "0")] lock_age: i64,
+    /// Plan (and with --apply, act) even when HEAD no longer reaches most of the volume's earlier history, which a
+    /// run otherwise refuses (exit 1, error history-orphaned) for a person to look at first
+    #[arg(long)] allow_orphaned_history: bool,
 }
 
 fn parse_duration_arg(s: &str) -> std::result::Result<i64, String> {
@@ -3577,8 +3580,11 @@ struct TrashEntry {
     host: String,
 }
 
-/// Tests only (tests/codex-final.sh): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s) for
-/// `<path>.go`, so a test can act at exactly this point.
+/// Tests only (tests/codex-final.sh; hooks build): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s)
+/// for `<path>.go`, so a test can act at exactly this point. Compiled out of a release build.
+#[cfg(not(feature = "test-index-hooks"))]
+fn test_pause(_: &str) {}
+#[cfg(feature = "test-index-hooks")]
 fn test_pause(name: &str) {
     let Some(p) = std::env::var_os(name) else { return };
     let p = PathBuf::from(p);
@@ -5221,15 +5227,15 @@ fn main() {
                 if p.is_empty() {
                     return Err(prune::Stop { class: "usage", msg: "forget needs --policy or a --keep-* rule that keeps something (squash keeps only HEAD)".into() }.into());
                 }
-                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages(), max_unused: max_unused.clone() };
+                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages(), max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history };
                 return prune::run(c, retention::Keep::Policy(p), &o, &mut out);
             }
             Cmd::Prune { max_unused, d, .. } => {
-                let o = prune::Opts { apply: d.apply, prune: true, ages: d.ages(), max_unused: max_unused.clone() };
+                let o = prune::Opts { apply: d.apply, prune: true, ages: d.ages(), max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history };
                 return prune::run(c, retention::Keep::History, &o, &mut out);
             }
             Cmd::Squash { prune, d, .. } => {
-                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages(), max_unused: "0%".into() };
+                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages(), max_unused: "0%".into(), allow_orphaned_history: d.allow_orphaned_history };
                 return prune::run(c, retention::Keep::Squash, &o, &mut out);
             }
             _ => {}

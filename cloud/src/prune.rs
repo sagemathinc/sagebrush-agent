@@ -496,6 +496,50 @@ pub(crate) struct Opts {
     pub prune: bool,
     pub ages: Ages,
     pub max_unused: String,
+    /// Plan and act even when HEAD's history lost most of what it was (see [`orphaned_history`]).
+    pub allow_orphaned_history: bool,
+}
+
+// ---------- the hub's key: tombstones a VM can't forge ----------
+
+/// The hub's own secret (`SBCLOUD_HUB_KEY_FILE`, at least 32 bytes), which no VM is given: it MACs the tombstones the
+/// hub writes, so one a VM adds to the list (which it can rewrite) is told apart and drives no early drop. Without
+/// it, every tombstone of an earlier run counts as unsigned.
+fn hub_key() -> Result<Option<Vec<u8>>> {
+    let Some(p) = std::env::var_os("SBCLOUD_HUB_KEY_FILE") else { return Ok(None) };
+    let k = std::fs::read_to_string(&p).map_err(|_| stop("usage", "SBCLOUD_HUB_KEY_FILE can't be read"))?;
+    let k = k.trim();
+    if k.len() < 32 {
+        return Err(stop("usage", "the hub key (SBCLOUD_HUB_KEY_FILE) must be at least 32 bytes"));
+    }
+    redact::register(k);
+    Ok(Some(k.as_bytes().to_vec()))
+}
+
+/// HMAC-SHA256(key, the volume, the id and the date), hex: HKDF's extract step is exactly that HMAC.
+fn tombstone_mac(key: &[u8], volume: &str, id: &str, after: &str) -> String {
+    let msg = format!("sb-cloud tombstone v1\0{volume}\0{id}\0{after}");
+    let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(key), msg.as_bytes());
+    hex::encode(prk)
+}
+
+fn signed(key: Option<&[u8]>, volume: &str, t: &Tombstone) -> bool {
+    let (Some(k), Some(mac)) = (key, t.mac.as_deref()) else { return false };
+    let want = tombstone_mac(k, volume, &t.id, &t.after);
+    want.len() == mac.len() && want.bytes().zip(mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+/// HEAD's history lost most of what it was: the snapshots it doesn't reach (neither forgotten nor failed pushes) are
+/// at least two and more than HEAD's history holds; or more than half of the history the last forget recorded is
+/// no longer reached (HEAD on a parentless snapshot, say). A person decides then, not a scheduled run. (A push that
+/// lost the race for HEAD leaves one orphan, rarely more.)
+fn orphaned_history(history: &[String], snaps: &BTreeMap<String, Snap>, forgotten: &BTreeSet<String>,
+                    recorded: &[retention::ChainEntry]) -> bool {
+    let in_history: BTreeSet<&String> = history.iter().collect();
+    let older = snaps.iter().filter(|(id, x)| !in_history.contains(id) && !forgotten.contains(*id) && !x.failed).count();
+    let recorded_now: Vec<&retention::ChainEntry> = recorded.iter().filter(|c| snaps.contains_key(&c.id) && !forgotten.contains(&c.id)).collect();
+    let lost = recorded_now.iter().filter(|c| !in_history.contains(&c.id)).count();
+    (older >= 2 && older > history.len()) || lost * 2 > recorded_now.len()
 }
 
 fn when(t: jiff::Timestamp) -> String {
@@ -561,10 +605,19 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         failed: x.summary.as_ref().is_some_and(|m| m.error_count > 0),
         modified: listed.get(id).copied().flatten(),
     })).collect();
-    let orphan_grace = if ages.immediate && ages.no_push_in_flight { 0 } else { ages.grace };
+    let key = hub_key()?;
+    let unsigned: BTreeSet<String> = fl.forgotten.iter().filter(|t| !signed(key.as_deref(), &s.c.name, t)).map(|t| t.id.clone()).collect();
+    if orphaned_history(&history, &snaps, &forgotten_ids, &fl.chain) {
+        out.put("history_orphaned", true);
+        if !o.allow_orphaned_history {
+            return Err(stop("history-orphaned", "HEAD no longer reaches most of the volume's earlier history (moved to a parentless \
+                or unrelated snapshot?): nothing was done. A person should look; --allow-orphaned-history plans anyway"));
+        }
+        out.say("warning: HEAD no longer reaches most of the volume's earlier history (--allow-orphaned-history: planning anyway)");
+    }
     let decisions = retention::plan(&PlanIn {
         head: &head.snapshot, history: &history, snaps: &snaps, forgotten: &forgotten_ids, bases: &bases,
-        trash: &trash_ids, keep, now, grace: orphan_grace,
+        trash: &trash_ids, keep, now, unsigned: &unsigned, vm_age: ages.vm_driven(),
     });
     let by_id: BTreeMap<&str, &Decision> = decisions.iter().map(|d| (d.id.as_str(), d)).collect();
 
@@ -572,8 +625,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let mut next_list = fl.clone();
     next_list.forgotten.retain(|t| t.id != head.snapshot);
     for d in decisions.iter().filter(|d| !d.keep && !d.was_forgotten) {
-        let after = ages.tombstone_after(listed.get(&d.id).copied().flatten(), now);
-        next_list.forgotten.push(Tombstone { id: d.id.clone(), after: after.to_string() });
+        let after = ages.tombstone_after(listed.get(&d.id).copied().flatten(), now).to_string();
+        let mac = key.as_deref().map(|k| tombstone_mac(k, &s.c.name, &d.id, &after));
+        next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac });
     }
     next_list.chain = recorded_history(&history, &by_id, &all, &fl.depths());
     // (a squash's prune repacks with max-unused 0, and so does every prune after it until one has no pack too young)
@@ -587,7 +641,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         if by_id.get(t.id.as_str()).is_some_and(|d| d.keep) || !listed.contains_key(&t.id) {
             continue;
         }
-        if ages.snapshot_file_deletable(listed[&t.id], now) {
+        // (a signed tombstone's date counts too; an unsigned one's can't be trusted, and its drop waited already)
+        let after_ok = ages.immediate || unsigned.contains(&t.id) || t.after.parse::<jiff::Timestamp>().is_ok_and(|a| a <= now);
+        if ages.snapshot_file_deletable(listed[&t.id], now) && after_ok {
             files_go.push(t.id.clone());
         } else {
             files_wait.push(t.clone());
@@ -629,12 +685,17 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         out.put("trash_lost", lost.iter().map(|t| serde_json::json!({"snapshot": t.snapshot, "time": t.time})).collect::<Vec<_>>());
     }
     let purge = keep == Keep::Squash || fl.purge;
-    let ignore: Vec<rustic_core::repofile::SnapshotId> = decisions.iter().filter(|d| !d.keep)
-        .filter_map(|d| d.id.parse::<Id>().ok().map(Into::into)).collect();
-    let popts = prune_options(o, &ages, purge, ignore)?;
+    // (prune's live set: a dropped snapshot whose file stays (the lock holds it, or the bucket refused) stays live,
+    //  its blobs kept, until its file goes: within the lock window it can still be restored. Only the hub's
+    //  --immediate, after a lift, drops it at once)
+    let live_dropped = |gone: &BTreeSet<String>| -> Vec<rustic_core::repofile::SnapshotId> {
+        decisions.iter().filter(|d| !d.keep && (ages.immediate || gone.contains(&d.id) || !listed.contains_key(&d.id)))
+            .filter_map(|d| d.id.parse::<Id>().ok().map(Into::into)).collect()
+    };
 
     if !o.apply {
         if prune {
+            let popts = prune_options(o, &ages, purge, live_dropped(&files_go.iter().cloned().collect()))?;
             let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
             let (packs, _) = pack_ages(&s.op)?;
             let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, now)).count();
@@ -698,6 +759,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let mut code = 0;
     if prune {
         lease.renew()?;
+        let popts = prune_options(o, &ages, purge, live_dropped(&deleted.iter().cloned().collect()))?;
         let (packs, sizes) = pack_ages(&s.op)?;
         let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, clock.now())).count();
         let index = list_meta(&s.op, "repo/index/")?;
@@ -763,15 +825,15 @@ fn pack_ages(op: &opendal::Operator) -> Result<(BTreeMap<String, (Option<jiff::T
 
 fn prune_options(o: &Opts, ages: &Ages, purge: bool, ignore: Vec<rustic_core::repofile::SnapshotId>) -> Result<rustic_core::PruneOptions> {
     use std::str::FromStr;
-    let threshold = jiff::Span::new().seconds((ages.threshold() - clock_shift().as_secs()).max(0));
     let max_unused = if purge { rustic_core::LimitOption::Size(Default::default()) } else {
         rustic_core::LimitOption::from_str(&o.max_unused).map_err(|e| stop("usage", format!("--max-unused: {e}")))?
     };
     let mut p = rustic_core::PruneOptions::default()
         .ignore_snaps(ignore)
         .max_unused(max_unused)
-        // (packs younger than the threshold by their index's time are kept whole; the gate keeps them by LastModified)
-        .keep_pack(threshold)
+        // (no age by the index's own time, a writer's clock: the gate keeps what is younger than the threshold by
+        //  LastModified, the server's clock, and a pack marked young is only deleted once old)
+        .keep_pack(jiff::Span::new())
         // (marked packs are deleted by a later run past the grace: a push that started before this one and reuses a
         //  blob only dropped snapshots had keeps it, as the next prune sees and recovers)
         .keep_delete(jiff::Span::new().seconds((ages.grace - clock_shift().as_secs()).max(0)))
@@ -897,6 +959,49 @@ mod tests {
         let history2 = vec![id(5), id(4), id(2)];
         let rec2 = recorded_history(&history2, &by_id, &all, &old);
         assert_eq!(rec2.iter().map(|c| (c.depth, c.gap)).collect::<Vec<_>>(), vec![(4, true), (2, true)]);
+    }
+
+    #[test]
+    fn only_the_hub_key_signs_a_tombstone() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let after = "2026-12-24T00:00:00Z".to_string();
+        let mut t = Tombstone { id: id(1), after: after.clone(), mac: Some(tombstone_mac(key, "vol", &id(1), &after)) };
+        assert!(signed(Some(key), "vol", &t));
+        assert!(!signed(None, "vol", &t), "without the key nothing counts as signed");
+        assert!(!signed(Some(b"another key, also 32 bytes long!"), "vol", &t));
+        assert!(!signed(Some(key), "other-vol", &t), "a MAC is for one volume");
+        t.after = "2026-12-17T00:00:00Z".into();
+        assert!(!signed(Some(key), "vol", &t), "a changed date breaks the MAC");
+        t.after = after;
+        t.id = id(2);
+        assert!(!signed(Some(key), "vol", &t), "moved to another id: not signed");
+        t.mac = None;
+        assert!(!signed(Some(key), "vol", &t));
+    }
+
+    #[test]
+    fn history_lost_to_a_parentless_head_is_reported() {
+        let t = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
+        let snap = |m: &str, failed: bool| Snap { time: t(m), failed, modified: Some(t(m)) };
+        // (HEAD 9 is new and parentless; 1-4 were history before it)
+        let mut snaps: BTreeMap<String, Snap> = (1..=4u32).map(|i| (id(i), snap(&format!("2026-12-1{i}T00:00:00Z"), false))).collect();
+        snaps.insert(id(9), snap("2026-12-16T00:00:00Z", false));
+        let none = BTreeSet::new();
+        assert!(orphaned_history(&[id(9)], &snaps, &none, &[]));
+        // (HEAD moved to the first commit, which has no parent: the same)
+        assert!(orphaned_history(&[id(1)], &snaps, &none, &[]));
+        // (they were forgotten (by the hub) or failed pushes: nothing lost)
+        let all: BTreeSet<String> = (1..=4).map(id).collect();
+        assert!(!orphaned_history(&[id(9)], &snaps, &all, &[]));
+        let failed: BTreeMap<String, Snap> = snaps.iter().map(|(k, v)| (k.clone(), Snap { failed: k != &id(9), ..v.clone() })).collect();
+        assert!(!orphaned_history(&[id(9)], &failed, &none, &[]));
+        // (one orphan, a push that lost the race, against a long history: normal)
+        let history: Vec<String> = [9, 4, 3, 2].map(id).to_vec();
+        assert!(!orphaned_history(&history, &snaps, &none, &[]));
+        // (the recorded history mostly unreached)
+        let rec: Vec<retention::ChainEntry> = [3, 2, 1].iter().map(|&i| retention::ChainEntry { id: id(i), depth: i as u64, gap: true }).collect();
+        let history: Vec<String> = [9, 4, 3].map(id).to_vec();
+        assert!(orphaned_history(&history, &snaps, &none, &rec));
     }
 
     #[test]

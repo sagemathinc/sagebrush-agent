@@ -212,10 +212,11 @@ request). What makes it fast:
 ## Tests
 
 `tests/codex-final.sh` holds the rows, one fresh volume each (`ITEMS="rt1 rt2" tests/codex-final.sh` for some). The
-retention rows (`rt1`-`rt9`) need `SBH`, a build with `--features test-index-hooks`: it moves the server's clock as
+retention rows (`rt1`-`rt13`) need `SBH`, a build with `--features test-index-hooks`: it moves the server's clock as
 read (`SBCLOUD_TEST_SERVER_CLOCK_SHIFT`) and pauses a prune at a point (`SBCLOUD_TEST_PAUSE_AFTER_PLAN`,
-`..._BEFORE_INDEX_DELETES`, `..._BEFORE_PACK_DELETES`). Against a loopback fake S3 that offers `PUT /__ctl__/lock`,
-`rt2` also checks deletes the bucket refuses.
+`..._BEFORE_INDEX_DELETES`, `..._BEFORE_PACK_DELETES`; every `SBCLOUD_TEST_PAUSE_*` is a hooks-build hook). Against a
+loopback fake S3 that offers `PUT /__ctl__/lock` and `/__ctl__/age`, `rt2` also checks deletes the bucket refuses,
+and `rt13` ages packs.
 
 `tests/e2e.sh` and `tests/faults.sh` run against a real bucket (`SBCLOUD_CREDS`, `SBCLOUD_BUCKET`), each on fresh volumes. It covers:
 - two folders sharing a volume;
@@ -296,9 +297,25 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
 - The snapshots `bases/` names (registered within 30 days): they only add keeps. Squash keeps them too.
 - The Trash's snapshots (`forget`, `prune`). `squash` drops them and lists the Trash entries lost (by snapshot in
   `--json`, by path in the plain output), and takes them out of the Trash.
-- Orphans (not in HEAD's history: a push that lost the race for HEAD, or one about to move it) within the grace, by
-  their file's LastModified. Past it, they are forgotten. A failed push's snapshot (its summary counts errors) is never
-  kept. Neither ever fills a policy slot. Snapshots written after the plan's listing aren't in it, and stay.
+- Orphans (not in HEAD's history: a push that lost the race for HEAD, or one about to move it) until their file is
+  older than max(7 days, `--grace`, lock age + 48 h), by LastModified, even with `--immediate`. A failed push's
+  snapshot (its summary counts errors) is never kept. Neither ever fills a policy slot. Snapshots written after the
+  plan's listing aren't in it, and stay.
+
+**VM-writable state never drives an early drop.** HEAD and `forgotten.json` are writable by a VM, so:
+- Orphans wait as above (HEAD decides what is an orphan).
+- The hub signs each tombstone it writes: an HMAC-SHA256 over the volume, the id and the date, with the hub's own key
+  (`SBCLOUD_HUB_KEY_FILE`, at least 32 bytes, given to the hub-side sb-cloud only, never to a VM). A tombstone without
+  a valid MAC is honoured by readers but drops nothing until the snapshot's file is older than the same VM-driven age
+  (`kept: unsigned tombstone`). Without the key, every tombstone of an earlier run counts as unsigned; a run's own
+  decisions act at once either way.
+- A dropped snapshot whose file stays (the lock holds it, or the bucket refused the delete) stays live for prune: its
+  blobs are kept until its file goes, so within the lock window it can still be recovered. Only `--immediate` drops it
+  at once.
+- If HEAD no longer reaches most of the volume's history (at least two snapshots it doesn't reach, neither forgotten
+  nor failed, and more of them than its history holds; or more than half of the history the last forget recorded), a
+  run stops with exit 1 and `error: history-orphaned`, changing nothing, for a person to look at.
+  `--allow-orphaned-history` plans anyway (the waits above still apply).
 
 **The forgotten list** (`vols/<name>/forgotten.json`, moved by CAS like HEAD) holds every forgotten snapshot id with
 the date its file may be deleted after, plus the kept snapshots next to removed history (with their depth). Every
@@ -314,6 +331,7 @@ file exists, so a forgotten secret's blobs are never kept by its lingering file)
 - A pack or index file no kept snapshot needs goes only once older than max(`--grace`, lock age + 48 h) (`--grace`
   defaults to 48 h; the lock age is 0 on the plain layout), by **the server's clock**: LastModified against R2's
   `Date` header. A missing LastModified counts as too new. Index files younger than that (the newest) always stay.
+  The packs' own times in the index (a writer's clock) don't count.
 - Unused packs are marked first and deleted by a later prune past the grace: a push that started before the prune and
   reuses a blob only dropped snapshots had is seen by the next prune, which recovers the pack. With `--immediate`,
   they go at once.
@@ -345,7 +363,7 @@ the plain layout). When #1044 lands, the lock age and the repository's keys come
 `trash_lost` (squash: `snapshot`, `time`), `prune` (the plan's counts and bytes), `prune_result` (packs and index
 files deleted, kept by reason, `head_index_updated`), `snapshot_files_deleted`, `snapshot_files_refused`, `removal`
 (`state`: `removed` or `hidden`, `bytes_until`), and `repository_bytes` after the run (for billing). No paths and no
-raw errors: a failure's `error` is a fixed class (`lease-held`, `lease-lost`, `forgotten-list`, `server-clock`,
+raw errors: a failure's `error` is a fixed class (`history-orphaned`, `lease-held`, `lease-lost`, `forgotten-list`, `server-clock`,
 `stale`, `nothing-pushed`, `prune-failed`, `delete-failed`, `usage`, else `failed`), the message on stderr.
 
 Every repository sb-cloud opens refuses deletes, except the one forget, prune and squash open, whose deletes go

@@ -6,12 +6,15 @@
 //!   forget, prune and squash removed from history, each with the date its file may be deleted after, plus the kept
 //!   part of HEAD's history as forget last recorded it (`chain`), so history stays walkable once the forgotten
 //!   snapshots between kept ones are deleted. Every reader honours it. A list that can't be read is an error, never
-//!   "nothing forgotten". A VM can rewrite it (it can write `vols/`): the worst it can do is make forgotten history
-//!   visible again, or forget more of what its own pushes made, which a push of a parentless snapshot could do anyway.
+//!   "nothing forgotten". It is in `vols/`, which a VM can write: readers honour every entry, but only an entry with
+//!   the hub's MAC (or one this run decided) drives a drop before the VM-driven age (below).
 //! - **The policy** counts only HEAD's history (never an orphan from a failed push or a push that lost the race),
 //!   with hourly, daily, weekly and monthly buckets in UTC.
 //! - **Deleting by age:** an object no kept snapshot needs goes only once older than max(grace, lock age + 48 h), by
 //!   the server's clock; a missing LastModified counts as too new.
+//! - **What a VM can write never drives an early drop.** A VM can move HEAD (by CAS) and rewrite the forgotten list.
+//!   So a snapshot dropped only because HEAD no longer reaches it (an orphan), or only because the list names it
+//!   without the hub's MAC, goes only once its file is older than max(7 days, grace, lock age + 48 h).
 
 use anyhow::{anyhow, bail, Result};
 use jiff::Timestamp;
@@ -22,6 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const FORGOTTEN_FILE: &str = "forgotten.json";
 const FORGOTTEN_VERSION: u32 = 1;
 
+/// The least age, on every layout, of a snapshot dropped only on what a VM can write (an orphan, an unsigned
+/// tombstone).
+pub(crate) const VM_DRIVEN_MIN: i64 = 7 * 86400;
 /// The margin added to the lock age before an unreferenced pack or index file may go: a push that crashed just
 /// before the lock boundary may resume later and reuse what it uploaded.
 pub(crate) const MARGIN: i64 = 48 * 3600;
@@ -58,6 +64,10 @@ pub(crate) struct Tombstone {
     pub id: String,
     /// When its file may be deleted (RFC 3339, UTC): at once on the plain layout, after the lock age on a locked one.
     pub after: String,
+    /// The hub's MAC of the entry (with its own key, which no VM holds): a tombstone without a valid one is
+    /// honoured by readers, but drives no early drop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -223,8 +233,11 @@ pub(crate) struct PlanIn<'a> {
     pub trash: &'a BTreeSet<String>,
     pub keep: Keep,
     pub now: Timestamp,
-    /// Seconds an orphan (not in HEAD's history) is kept for: it may be a push about to move HEAD.
-    pub grace: i64,
+    /// The forgotten list's entries without a valid hub MAC.
+    pub unsigned: &'a BTreeSet<String>,
+    /// Seconds a snapshot dropped only on VM-writable state (an orphan, an unsigned tombstone) must be older than
+    /// (see [`Ages::vm_driven`]).
+    pub vm_age: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,12 +281,17 @@ pub(crate) fn plan(p: &PlanIn) -> Vec<Decision> {
                     Keep::History => keep.push("history"),
                     Keep::Squash => drop.push("squash"),
                 }
-            } else if was_forgotten {
-                drop.push("forgotten earlier");
-            } else if s.modified.is_none_or(|m| p.now.as_second() - m.as_second() < p.grace) {
-                keep.push("grace");
             } else {
-                drop.push("orphan");
+                // (not reached from HEAD, or named by the list without the hub's MAC: both are what a VM can write,
+                //  so they drop it only once its file is older than the VM-driven age)
+                let young = s.modified.is_none_or(|m| p.now.as_second() - m.as_second() <= p.vm_age);
+                match (was_forgotten, p.unsigned.contains(id), young) {
+                    (true, false, _) => drop.push("forgotten earlier"),
+                    (true, true, true) => keep.push("unsigned tombstone"),
+                    (true, true, false) => drop.push("forgotten earlier"),
+                    (false, _, true) => keep.push("grace"),
+                    (false, _, false) => drop.push("orphan"),
+                }
             }
             // (bases/ only adds keeps; the Trash's versions are kept, except by squash, which reports them lost)
             if p.bases.contains(id) {
@@ -325,6 +343,11 @@ impl Ages {
             return true;
         }
         modified.is_some_and(|m| now.as_second() - m.as_second() >= self.lock_age)
+    }
+    /// Seconds a snapshot dropped only on what a VM can write (an orphan, an unsigned tombstone) must be older
+    /// than: max(7 days, grace, lock age + margin), even with --immediate (the hub's lift is for what it decided).
+    pub fn vm_driven(&self) -> i64 {
+        VM_DRIVEN_MIN.max(self.grace).max(self.lock_age + MARGIN)
     }
     /// The date a newly forgotten snapshot's file may be deleted after.
     pub fn tombstone_after(&self, modified: Option<Timestamp>, now: Timestamp) -> Timestamp {
@@ -446,12 +469,13 @@ mod tests {
         for i in 11..=18u32 {
             v.push((id(i), "2026-12-16T20:00:00Z", true, Some("2026-12-16T20:00:00Z")));
         }
-        v.push((id(19), "2026-12-14T21:00:00Z", false, Some("2026-12-14T21:00:00Z"))); // an orphan past the grace
+        v.push((id(19), "2026-12-01T21:00:00Z", false, Some("2026-12-01T21:00:00Z"))); // an orphan past 7 days
+        v.push((id(21), "2026-12-12T21:00:00Z", false, Some("2026-12-12T21:00:00Z"))); // one within 7 days
         v.push((id(20), "2026-12-17T07:00:00Z", false, Some("2026-12-17T07:59:00Z"))); // a push about to move HEAD
         let s = snaps(&v);
         let none = BTreeSet::new();
         let p = PlanIn { head: &id(10), history: &history, snaps: &s, forgotten: &none, bases: &none, trash: &none,
-                         keep: Keep::Policy(Policy { last: 8, ..Default::default() }), now: t("2026-12-17T08:00:00Z"), grace: GRACE_DEFAULT };
+                         keep: Keep::Policy(Policy { last: 8, ..Default::default() }), now: t("2026-12-17T08:00:00Z"), unsigned: &none, vm_age: VM_DRIVEN_MIN };
         let d: BTreeMap<String, Decision> = plan(&p).into_iter().map(|d| (d.id.clone(), d)).collect();
         for i in 3..=10 {
             assert!(d[&id(i)].keep, "history snapshot {i} is one of the 8 newest real ones");
@@ -465,6 +489,7 @@ mod tests {
         }
         assert_eq!(d[&id(19)].reasons, ["orphan"]);
         assert!(d[&id(20)].keep && d[&id(20)].reasons == ["grace"]);
+        assert!(d[&id(21)].keep && d[&id(21)].reasons == ["grace"], "an orphan within 7 days stays (HEAD is VM-writable)");
         // (a failed push stays unkept even when young, a base or in the Trash)
         let bases: BTreeSet<String> = [id(11), id(1)].into();
         let trash: BTreeSet<String> = [id(2), id(12)].into();
@@ -483,7 +508,7 @@ mod tests {
         let trash: BTreeSet<String> = [id(3)].into();
         let forgotten = BTreeSet::new();
         let p = PlanIn { head: &id(4), history: &history, snaps: &s, forgotten: &forgotten, bases: &bases, trash: &trash,
-                         keep: Keep::Squash, now: t("2026-12-17T00:00:00Z"), grace: GRACE_DEFAULT };
+                         keep: Keep::Squash, now: t("2026-12-17T00:00:00Z"), unsigned: &forgotten, vm_age: VM_DRIVEN_MIN };
         let d: BTreeMap<String, Decision> = plan(&p).into_iter().map(|d| (d.id.clone(), d)).collect();
         assert_eq!(d[&id(4)].reasons, ["HEAD"]);
         assert_eq!(d[&id(2)].reasons, ["base"]);
@@ -502,11 +527,17 @@ mod tests {
         let bases: BTreeSet<String> = [id(2)].into();
         let none = BTreeSet::new();
         let p = PlanIn { head: &id(3), history: &history, snaps: &s, forgotten: &forgotten, bases: &bases, trash: &none,
-                         keep: Keep::History, now: t("2026-12-17T00:00:00Z"), grace: 0 };
+                         keep: Keep::History, now: t("2026-12-17T00:00:00Z"), unsigned: &none, vm_age: 0 };
         let d: BTreeMap<String, Decision> = plan(&p).into_iter().map(|d| (d.id.clone(), d)).collect();
         assert_eq!(d[&id(1)].reasons, ["forgotten earlier"]);
         assert!(d[&id(2)].keep && d[&id(2)].was_forgotten);
         assert!(d[&id(3)].keep, "HEAD is kept even when listed");
+        // (an unsigned tombstone (a VM may have written it) drops nothing before the VM-driven age; then it does)
+        let p = PlanIn { unsigned: &forgotten, vm_age: VM_DRIVEN_MIN, ..p };
+        let d: BTreeMap<String, Decision> = plan(&p).into_iter().map(|d| (d.id.clone(), d)).collect();
+        assert!(d[&id(1)].keep && d[&id(1)].reasons == ["unsigned tombstone"]);
+        let p = PlanIn { now: t("2026-12-24T00:00:01Z"), ..p };
+        assert!(plan(&p).iter().any(|d| d.id == id(1) && !d.keep && d.reasons == ["forgotten earlier"]));
     }
 
     #[test]
@@ -557,6 +588,10 @@ mod tests {
         assert!(!locked.snapshot_file_deletable(None, now));
         assert_eq!(locked.tombstone_after(h(24), now), Timestamp::from_second(now.as_second() + 6 * 86400).unwrap());
         assert_eq!(plain.tombstone_after(h(24), now), now);
+        // (what a VM can write drives a drop only past max(7 days, grace, lock age + margin), --immediate or not)
+        assert_eq!(plain.vm_driven(), 7 * 86400);
+        assert_eq!(locked.vm_driven(), 9 * 86400);
+        assert_eq!(now_ok.vm_driven(), 9 * 86400);
         // (bases/: registrations within 30 days)
         assert!(base_in_window(h(29 * 24), now) && !base_in_window(h(31 * 24), now) && !base_in_window(None, now));
     }

@@ -1868,6 +1868,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     //  see `graft`)
     // (the prefix directory's own node too: a chmod, a new mtime or a tag on the folder itself is a change)
     let hsnap = snapshot(&fresh, &head.snapshot)?;
+    refuse_incomplete(s, &hsnap)?;
     let our_node = prefix_node(&fresh, &hsnap, prefix, &ours, dir)?;
     let same = match (theirs, fresh.node_from_snapshot_and_path(&hsnap, &root).ok()) {
         (Some((true, Some(t), _)), Some(h)) => {
@@ -2789,6 +2790,9 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let h = s.head()?;
     let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let mut snap = snapshot(repo, &head.snapshot)?;
+    // (a commit on HEAD's tree (rm, restore, a sub-path push, a merge) would carry a failed push's missing files over
+    //  as deleted, and drop the summary that marks them: refused, #1094)
+    refuse_incomplete(s, &snap)?;
     snap.tree = tree;
     snap.parent = Some(head.snapshot.parse().map_err(|e| anyhow!("HEAD's snapshot id: {e:?}"))?);
     snap.time = jiff::Zoned::now();
@@ -2891,6 +2895,8 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     with_trees!(s, repo => {
     let snap = snapshot(repo, &head.snapshot)?;
+    // (before the Trash is written: a failed push's snapshot as HEAD is a HEAD problem, #1094)
+    refuse_incomplete(s, &snap)?;
     let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}")).map_err(|_| anyhow!("no /{rel} in HEAD"))?;
     let size = node_size(repo, &node)?;
     out.say(format!("plan: move /{rel} ({}) to the Trash", human(size)));
@@ -2946,6 +2952,7 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     if !plan { s.repo()?; }
     with_trees!(s, repo => {
     let hsnap = snapshot(repo, &head.snapshot)?;
+    refuse_incomplete(s, &hsnap)?;
     if repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{rel}")).is_ok() {
         bail!("/{rel} exists in HEAD; move it aside first");
     }
@@ -2997,6 +3004,9 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
         // (HEAD hasn't moved: a plain push)
         return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
     }
+    // (HEAD's snapshot is theirs in the merge: a failed push's would count the files it couldn't read as deleted by
+    //  them, and the merged commit would drop them for everyone. Refused before anything is read or written, #1094)
+    with_trees!(s, r => refuse_incomplete(s, &snapshot(r, &head.snapshot)?))?;
     let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {

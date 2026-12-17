@@ -202,7 +202,8 @@ pub(crate) fn select(history: &[(String, Timestamp)], p: &Policy) -> BTreeMap<St
     kept
 }
 
-/// One snapshot of the volume, as the plan sees it.
+/// One snapshot of the volume, as the plan sees it. The policy's buckets use `modified` (when the server stored
+/// the file), never `time` (what its writer says): the listing that gives it is needed anyway.
 #[derive(Clone, Debug)]
 pub(crate) struct Snap {
     pub time: Timestamp,
@@ -257,7 +258,7 @@ pub(crate) fn plan(p: &PlanIn) -> Vec<Decision> {
         Keep::Policy(pol) => {
             let h: Vec<(String, Timestamp)> = p.history.iter()
                 .filter(|id| p.snaps.get(*id).is_some_and(|s| !s.failed))
-                .map(|id| (id.clone(), p.snaps[id].time)).collect();
+                .map(|id| (id.clone(), p.snaps[id].modified.unwrap_or(p.now))).collect();
             select(&h, &pol)
         }
         _ => BTreeMap::new(),
@@ -348,6 +349,17 @@ impl Ages {
     /// than: max(7 days, grace, lock age + margin), even with --immediate (the hub's lift is for what it decided).
     pub fn vm_driven(&self) -> i64 {
         VM_DRIVEN_MIN.max(self.grace).max(self.lock_age + MARGIN)
+    }
+    /// The date a snapshot the policy drops may be deleted after: like any (see [`Ages::tombstone_after`]), and
+    /// unless --immediate, not before its file is older than the [`Ages::vm_driven`] floor (until then its blobs stay
+    /// live for prune).
+    pub fn policy_after(&self, modified: Option<Timestamp>, now: Timestamp) -> Timestamp {
+        let t = self.tombstone_after(modified, now);
+        if self.immediate {
+            return t;
+        }
+        let m = modified.unwrap_or(now);
+        Timestamp::from_second(m.as_second() + self.vm_driven()).unwrap_or(now).max(t)
     }
     /// The date a newly forgotten snapshot's file may be deleted after.
     pub fn tombstone_after(&self, modified: Option<Timestamp>, now: Timestamp) -> Timestamp {
@@ -498,6 +510,34 @@ mod tests {
         assert!(!d[&id(11)].keep && !d[&id(12)].keep);
         assert_eq!(d[&id(1)].reasons, ["base"]);
         assert_eq!(d[&id(2)].reasons, ["trash"]);
+    }
+
+    #[test]
+    fn the_policy_buckets_by_when_the_server_stored_each_snapshot() {
+        // (history: 3 snapshots pushed just now whose own times claim the past 3 days, on top of 3 stored a day apart)
+        let history: Vec<String> = (1..=6).rev().map(id).collect();
+        let mut v = vec![];
+        for (i, claimed) in [(6, "2026-12-14T12:00:00Z"), (5, "2026-12-15T12:00:00Z"), (4, "2026-12-16T12:00:00Z")] {
+            v.push((id(i), claimed, false, Some("2026-12-17T07:00:00Z")));
+        }
+        for (i, stored) in [(3, "2026-12-16T07:00:00Z"), (2, "2026-12-15T07:00:00Z"), (1, "2026-12-14T07:00:00Z")] {
+            v.push((id(i), stored, false, Some(stored)));
+        }
+        let s = snaps(&v);
+        let none = BTreeSet::new();
+        let p = PlanIn { head: &id(6), history: &history, snaps: &s, forgotten: &none, bases: &none, trash: &none,
+                         keep: Keep::Policy(Policy { daily: 4, ..Default::default() }), now: t("2026-12-17T08:00:00Z"),
+                         unsigned: &none, vm_age: VM_DRIVEN_MIN };
+        let d: BTreeMap<String, Decision> = plan(&p).into_iter().map(|d| (d.id.clone(), d)).collect();
+        for i in 1..=3 {
+            assert!(d[&id(i)].keep, "the stored history's daily keep {i} was pushed out");
+        }
+        assert!(!d[&id(5)].keep && !d[&id(4)].keep, "the claimed times took buckets");
+        // (and a dropped one's file waits the floor unless --immediate)
+        let a = Ages { grace: GRACE_DEFAULT, lock_age: 0, immediate: false, no_push_in_flight: false };
+        let now = t("2026-12-17T08:00:00Z");
+        assert_eq!(a.policy_after(Some(now), now), Timestamp::from_second(now.as_second() + 7 * 86400).unwrap());
+        assert_eq!(Ages { immediate: true, ..a }.policy_after(Some(now), now), now);
     }
 
     #[test]

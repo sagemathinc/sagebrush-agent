@@ -1467,8 +1467,14 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         None => opts.parent_opts.force = true,
     }
     let source = PathList::from_string(source_root(dir)?).map_err(|e| anyhow!("{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
-    let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
+    #[allow(unused_mut)]
+    let mut snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
         .to_snapshot().map_err(|e| anyhow!("{e}"))?;
+    // (hooks build only: SBCLOUD_TEST_SNAPSHOT_TIME=<RFC 3339> is the time the snapshot records, as any writer may set)
+    #[cfg(feature = "test-index-hooks")]
+    if let Some(t) = std::env::var("SBCLOUD_TEST_SNAPSHOT_TIME").ok().and_then(|t| t.parse::<jiff::Timestamp>().ok()) {
+        snap.time = t.to_zoned(jiff::tz::TimeZone::UTC);
+    }
     trace(if plan { "backup: dry run" } else { "backup" });
     // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone: the
     //  backup is strict (#1082). rustic_core then still reads everything else and reports every file it couldn't read

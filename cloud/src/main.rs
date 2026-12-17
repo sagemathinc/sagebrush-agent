@@ -1453,9 +1453,15 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
                     "someone pushed first (while we checked for changes): {} matches HEAD {} as it was, but HEAD has moved \
                      since. Run sync.", dir.display(), short(hsnap)))));
             }
-            if base_of(s.c, &dir).as_deref() != Some(hsnap) {
-                set_base(s.c, &dir, hsnap)?;
+            // (the backup compared the folder with HEAD's snapshot as the local cache holds it: the snapshot itself
+            //  must still be in the volume, or HEAD names one that is gone, a HEAD problem (exit 5), as every command
+            //  reading it reports. Success here would hide it, #1051 Codex)
+            if !repair::snapshot_exists(s, hsnap)? {
+                return Err(HeadProblem(format!("HEAD names snapshot {}, which isn't in the volume", short(hsnap))).into());
             }
+            // (every push registers its folder's base, the unchanged one too: set_base refreshes bases/<client>.json's
+            //  time and writes it again if it is gone, so retention keeps an active folder's base, #1051 Codex)
+            set_base(s.c, &dir, hsnap)?;
             out.say(format!("{} matches HEAD {} (generation {}): nothing to push", dir.display(), short(hsnap), hh.generation));
             out.put("unchanged", true);
             out.put("summary", &snap.summary);

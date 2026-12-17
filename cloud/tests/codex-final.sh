@@ -2445,6 +2445,58 @@ itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
   [ -z "$bad" ] || fail "levels:$bad"
 }
 
+itemnc1() { # (#1050) a push with no change commits nothing: exit 0, unchanged in --json, HEAD's generation and the
+            # snapshot count as they were; a change still commits; --force with no change commits nothing either
+  local g n0; g=$(gen)
+  n0=$($B --json log -n 1000 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["log"]))') || { fail "log failed"; return 1; }
+  $B --json push A > nc.json 2> nc.err || { tail -n 3 nc.err; fail "a push with no change failed"; return 1; }
+  python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("unchanged") is True else 1)' nc.json \
+    || { fail "no unchanged:true in --json: $(head -c 300 nc.json)"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "a push with no change moved HEAD ($g -> $(gen))"; return 1; }
+  expect 0 $B push A --force || return 1
+  [ "$(gen)" = "$g" ] || { fail "push --force with no change moved HEAD"; return 1; }
+  [ "$($B --json log -n 1000 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["log"]))')" = "$n0" ] || { fail "the history grew"; return 1; }
+  echo y >> A/x && expect 0 $B push A || return 1
+  [ "$(gen)" -gt "$g" ] || fail "a push with a change didn't commit"
+}
+
+itemnc2() { # (#1051 Codex) a push with no change that races another client's commit: HEAD moved while it checked, so
+            # it is stale (exit 3, not unchanged), and HEAD is the other client's
+  needhooks || return 1
+  mkdir B && expect 0 $B pull --to B || return 1
+  local g; g=$(gen)
+  # (A's no-change push pauses after its backup found nothing changed; B commits meanwhile)
+  SBCLOUD_TEST_HOOK=push-unchanged:no-such-file SBCLOUD_TEST_HOOK_SLEEP_MS=6000 $SBH --json push A > nc.json 2> nc.err &
+  local ap=$! rc
+  sleep 2; echo b > B/b && expect 0 $B push B || { wait $ap; return 1; }
+  wait $ap; rc=$?
+  [ $rc = 3 ] || { tail -n 3 nc.err; fail "the racing no-change push exited $rc, wanted 3 ($(head -c 200 nc.json))"; return 1; }
+  [ "$(gen)" = $((g + 1)) ] || fail "HEAD isn't B's commit"
+}
+
+itemnc3() { # (#1051 Codex) a push with no change still registers its folder's base (the time refreshed, the record
+            # written again if gone), and one whose HEAD names a snapshot no longer in the volume is a HEAD problem
+            # (exit 5), even with the local cache still holding that snapshot
+  local reg t0 t1 snap rc
+  reg=$(s3 list bases/ | awk '{print $1}' | head -n 1)
+  [ -n "$reg" ] || { fail "no base registered after the setup's push"; return 1; }
+  t0=$(s3 get "$reg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["time"])')
+  sleep 2
+  expect 0 $B push A || return 1
+  t1=$(s3 get "$reg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["time"])')
+  [ "$t1" -gt "$t0" ] || { fail "an unchanged push left the base registration's time at $t0"; return 1; }
+  s3 delete "$reg" || return 1
+  expect 0 $B push A || return 1
+  s3 get "$reg" > /dev/null || { fail "an unchanged push didn't register its base again after it was removed"; return 1; }
+  # (HEAD's snapshot removed from the volume after a log filled the local cache)
+  expect 0 $B log || return 1
+  snap=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  s3 delete "repo/snapshots/$snap" || return 1
+  $B --json push A > nc.json 2> nc.err; rc=$?
+  [ $rc = 5 ] || { tail -n 3 nc.err; fail "an unchanged push with HEAD's snapshot gone exited $rc, wanted 5: $(head -c 200 nc.json)"; return 1; }
+  grep -q '"error": *"head"' nc.json || { fail "no error \"head\": $(head -c 200 nc.json)"; return 1; }
+}
+
 # ---------- repair-head and exit 5 (#1011) ----------
 # (a minimal S3 client for the volume's own objects: get, put, delete and list one key or prefix under the volume,
 #  credentials read from the file, never printed; plain HTTP only for a loopback endpoint)
@@ -2685,9 +2737,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3})"

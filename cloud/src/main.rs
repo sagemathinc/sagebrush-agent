@@ -1359,12 +1359,37 @@ fn refuse_incomplete(s: &Session, snap: &SnapshotFile) -> Result<()> {
     if !incomplete(snap) {
         return Ok(());
     }
+    // (hooks build only: SBCLOUD_TEST_OLD_CLIENT=1 acts as a client from before this check, so the rows can make the
+    //  histories such clients leave behind)
+    #[cfg(feature = "test-index-hooks")]
+    if std::env::var("SBCLOUD_TEST_OLD_CLIENT").is_ok_and(|v| v == "1") {
+        return Ok(());
+    }
     let id = snap.id.to_hex().to_string();
     let what = format!("snapshot {} is from a push that failed (files it couldn't read are missing from it)", short(&id));
     if s.head().ok().and_then(|h| h.head.as_ref()).is_some_and(|h| h.snapshot == id) {
         return Err(HeadProblem(format!("HEAD names {what}")).into());
     }
     bail!("{what}; it was never committed")
+}
+
+/// [`refuse_incomplete`] for HEAD's snapshot, then for a folder's base (a sub-path folder's sentinel aside): a folder
+/// that last matched a failed push's snapshot (pulled from it) may lack the files it couldn't read. A snapshot that
+/// can't be read is left to the command's own handling of it.
+fn refuse_incomplete_ids(s: &Session, head: Option<&str>, base: Option<&str>) -> Result<()> {
+    if let Some(Ok(snap)) = head.map(|h| with_ids!(s, r => snapshot(r, h))) {
+        refuse_incomplete(s, &snap)?;
+    }
+    if let Some(b) = base.filter(|b| *b != NO_BASE && Some(*b) != head) {
+        if let Ok(snap) = with_ids!(s, r => snapshot(r, b)) {
+            if refuse_incomplete(s, &snap).is_err() {
+                bail!("this folder last matched snapshot {}, from a push that failed (files it couldn't read are missing \
+                       from it), so the folder may lack them too. Pull HEAD into a new folder and move your changes there",
+                      short(b));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
@@ -1418,6 +1443,10 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     let h = s.head()?;
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
     let base = base_of(s.c, &dir);
+    // (nothing is pushed on top of a failed push's snapshot, nor from a folder that last matched one (pulled from it):
+    //  such a folder lacks the files that push couldn't read, and a push of it would commit them as deleted. --force
+    //  too. Before anything is read or stored, #1094 Codex and SEC)
+    refuse_incomplete_ids(s, hs.as_deref(), base.as_deref())?;
     if hs.is_some() && base != hs && !force {
         let hh = h.head.as_ref().unwrap();
         return Ok(Err(Stale(format!(
@@ -1840,6 +1869,8 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     let root = format!("{VOL}/{prefix}");
     let h = s.head()?;
     let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    // (before the sub-path's backup stores anything, #1094 Codex)
+    refuse_incomplete_ids(s, Some(&head.snapshot), Some(pb))?;
     let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
     if theirs != mine && !force {
         return Ok(Err(Stale(format!(
@@ -3006,7 +3037,9 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     }
     // (HEAD's snapshot is theirs in the merge: a failed push's would count the files it couldn't read as deleted by
     //  them, and the merged commit would drop them for everyone. Refused before anything is read or written, #1094)
-    with_trees!(s, r => refuse_incomplete(s, &snapshot(r, &head.snapshot)?))?;
+    // (and the base: a folder that last matched a failed push's snapshot lacks its missing files, which the merge would
+    //  take for deleted by us, #1094 Codex)
+    refuse_incomplete_ids(s, Some(&head.snapshot), base.as_deref())?;
     let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {

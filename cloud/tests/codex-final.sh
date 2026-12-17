@@ -2748,8 +2748,12 @@ itemof4() { # (#1094 Codex) a failed push's snapshot reached another way is refu
   $B --json repair-head > rh.json 2> rh.err
   python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); sys.exit(0 if j["head_found"]["state"] == "incomplete" and j["chosen"]["snapshot"] == sys.argv[2] else 1)' rh.json "$good" \
     || { fail "repair-head: $(head -c 300 rh.json)"; return 1; }
-  # (a later commit on top of it: HEAD~1 is the failed push's snapshot)
-  $B push A --force > of.out 2> of.err || { tail -n 2 of.err; fail "push --force on top failed"; return 1; }
+  # (a push on top of it is refused, --force too; a client from before this check could make one: HEAD~1 is then
+  #  the failed push's snapshot)
+  $B push A --force > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] || { fail "push --force on top of a failed push's snapshot exited $rc, wanted 5"; return 1; }
+  needhooks || return 1
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A --force > of.out 2> of.err || { tail -n 2 of.err; fail "an old client's push --force on top failed"; return 1; }
   $B pull --rev HEAD~1 --to R > of.out 2> of.err; rc=$?
   [ $rc = 1 ] && [ ! -e R/x ] || { fail "pull --rev HEAD~1 (the failed push's snapshot) exited $rc, wanted 1, writing nothing"; return 1; }
 }
@@ -2794,7 +2798,8 @@ itemof6() { # (#1094 Codex) a commit made on top of a failed push's snapshot kee
   bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
   printf '{"snapshot":"%s","generation":%s,"host":"h","time":1}' "$bad" $((g + 1)) > bad.head && s3 put HEAD bad.head || return 1
   echo new > A/cfile
-  $B push A --force > of.out 2> of.err || { tail -n 2 of.err; fail "push --force on top of it failed"; return 1; }
+  needhooks || return 1
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A --force > of.out 2> of.err || { tail -n 2 of.err; fail "an old client's push --force on top of it failed"; return 1; }
   c=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
   printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
   $B --json repair-head > rh.json 2> rh.err
@@ -2823,6 +2828,74 @@ itemof7() { # (#1094 Codex) repair-head --snapshot counts a failed push's snapsh
   [ "$(gen)" = "$g" ] || { fail "HEAD moved"; return 1; }
 }
 
+# (of8-of10: HEAD made to name a failed push's snapshot that lacks A/x, as an older repair-head could leave it)
+partial_head() { # -> sets $good, $bad, $g
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])'); g=$(gen)
+  chmod 000 A/x
+  $B push A > of.out 2> of.err && { chmod 644 A/x; fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 644 A/x
+  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  [ -n "$bad" ] || { fail "the failed push left no snapshot (rustic changed?)"; return 1; }
+  # (the good HEAD's fields, with every index file listed: the failed push's trees are in an index file of its own)
+  s3 get HEAD > good.head || return 1
+  s3 list repo/index/ | awk '{print $1}' | sed 's|.*/||' > index.ids
+  python3 -I - good.head index.ids "$bad" $((g + 1)) > bad.head <<'PY' || return 1
+import json, sys
+h = json.load(open(sys.argv[1]))
+h.update(snapshot=sys.argv[3], generation=int(sys.argv[4]), index=[l.strip() for l in open(sys.argv[2]) if l.strip()])
+print(json.dumps(h))
+PY
+  s3 put HEAD bad.head
+}
+
+itemof8() { # (#1094 Codex) a folder that last matched a failed push's snapshot (pulled from it by an older client) lacks
+            # its missing file: once HEAD is repaired, sync with both sides changed, push --keep-both and push --force
+            # are refused (exit 1) and HEAD keeps the file
+  [ "$(id -u)" != 0 ] || { echo "(of8) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc cmd g2
+  partial_head || return 1
+  mkdir B && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to B > of.out 2> of.err || { tail -n 2 of.err; fail "the old client's pull failed"; return 1; }
+  [ ! -e B/x ] || { fail "the failed push's snapshot has x after all"; return 1; }
+  expect 0 $B repair-head --apply || return 1
+  g2=$(gen)
+  echo b > B/b
+  for cmd in "sync B" "push B --keep-both" "push B --force"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 1 ] || { tail -n 2 of.err; fail "$cmd from a folder pulled from the failed push's snapshot exited $rc, wanted 1"; return 1; }
+  done
+  [ "$(gen)" = "$g2" ] || { fail "HEAD moved"; return 1; }
+  mkdir C && expect 0 $B pull --to C && [ -e C/x ] || { fail "HEAD lost x"; return 1; }
+}
+
+itemof9() { # (#1094 Codex and SEC) a checkout pulled from a failed push's snapshot that is still HEAD (by an older client)
+            # can't push a child of it: push and push --force exit 5, HEAD doesn't move
+  [ "$(id -u)" != 0 ] || { echo "(of9) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc cmd
+  partial_head || return 1
+  mkdir C && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to C > of.out 2> of.err || { tail -n 2 of.err; fail "the old client's pull failed"; return 1; }
+  echo c > C/c
+  for cmd in "push C" "push C --force"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 5 ] || { tail -n 2 of.err; fail "$cmd on top of the failed push's snapshot exited $rc, wanted 5"; return 1; }
+  done
+  [ "$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')" = "$bad" ] || { fail "HEAD moved"; return 1; }
+}
+
+itemof10() { # (#1094 Codex) a sub-path push while HEAD names a failed push's snapshot is refused before its backup stores
+             # anything (exit 5, no new snapshot)
+  [ "$(id -u)" != 0 ] || { echo "(of10) skipped as root"; return 0; }
+  local good bad g rc n0
+  expect 0 $B pull d --to S || return 1
+  partial_head || return 1
+  n0=$(s3 list repo/snapshots/ | wc -l)
+  echo s > S/new
+  $B push S > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] || { tail -n 2 of.err; fail "the sub-path push exited $rc, wanted 5"; return 1; }
+  [ "$(s3 list repo/snapshots/ | wc -l)" = "$n0" ] || { fail "the refused sub-path push stored a snapshot"; return 1; }
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2830,9 +2903,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10})"

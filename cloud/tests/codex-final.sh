@@ -2679,8 +2679,13 @@ itemhs1() { # (#1041) SBCLOUD_HOST is the host id in HEAD, the bases/ record and
 }
 
 # ---------- the per-file push report (#1082 PR i) ----------
-# (the number of snapshot files in the volume's repository: a failed push adds none)
-nsnaps() { s3 list repo/snapshots/ | grep -c .; }
+# (the number of snapshot files in the volume's repository: a failed push adds none. A listing that fails prints a
+#  token of its own instead of a count, so two failed listings never compare equal and the row fails)
+nsnaps() {
+  local l
+  l=$(s3 list repo/snapshots/) || { echo "nsnaps: the snapshot listing failed" >&2; echo "listing-failed-$$-$RANDOM$RANDOM"; return 1; }
+  printf '%s\n' "$l" | grep -c .
+}
 # (every object key in JSON file $1 is one of the field names $2..: a path is never a key, the #1081 guard)
 keys_only() { python3 -c 'import json,sys
 ks=set()

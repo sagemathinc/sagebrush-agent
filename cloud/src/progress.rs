@@ -134,6 +134,9 @@ impl Class {
         if message.contains(crate::KEPT_UNREADABLE) {
             return Class::TooLarge;
         }
+        if message.contains(crate::KEPT_VANISHED) {
+            return Class::Vanished;
+        }
         // (the last number given: the innermost cause)
         if let Some(n) = message.rmatch_indices("(os error ").find_map(|(i, m)| {
             let rest = &message[i + m.len()..];

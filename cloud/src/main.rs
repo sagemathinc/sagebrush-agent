@@ -1356,15 +1356,26 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     if let Some(k) = &skips {
         snap.description = Some(k.description());
     }
+    test_hook("after-skip-plan", dir, None);
+    // (a whole folder with nothing in it: the fork's walker doesn't yield the folder itself, so its backup would hold
+    //  no /volume at all, a HEAD no command can read (#1093). Such a backup goes through the wrapper, which gives the
+    //  folder's node (see KeepSkipped::root))
+    let empty = root == VOL && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+    let skips_or_empty = skips.clone().or_else(|| empty.then(Skips::default));
     progress::collect_start(dir);
-    let r = match (&skips, restored) {
+    let r = match (&skips_or_empty, restored) {
         (Some(k), _) => {
             // (no per-file trust from the local index on this path (the fork's archive takes none): files a pull wrote
             //  may be read again. Only pushes with a skipped file take it)
             let paths = source.paths();
             let local = rustic_core::LocalSource::new(opts.ignore_save_opts, &opts.excludes, &opts.ignore_filter_opts, &paths)
                 .map_err(|e| anyhow!("backup: {e}"))?;
-            let src = KeepSkipped { inner: local, skip: std::sync::Arc::new(k.by_source_path(&paths[0])) };
+            // (the volume's root as the source's first entry, for a whole folder: the same node the fork makes for it
+            //  when an entry below needs it, so a folder whose files are all skipped (or that is empty) still has its
+            //  /volume, an empty directory)
+            let root_node = (root == VOL).then(|| rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(&VOL[1..]),
+                rustic_core::repofile::NodeType::Dir, rustic_core::repofile::Metadata { mode: Some(0o755), ..Default::default() }));
+            let src = KeepSkipped { inner: local, root: paths[0].clone(), root_node, skip: std::sync::Arc::new(k.by_source_path(&paths[0])) };
             repo.archive(&opts, &src, snap, &paths)
         }
         (None, Some(f)) => repo.backup_with_restored(&opts, &source, snap, f),
@@ -1392,8 +1403,9 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
 /// Linux (SEEK_DATA), so a large sparse file costs its data plus chunk references; the ceiling only caps that. Elsewhere
 /// there is no default.
 const DEFAULT_SKIP_LIMIT: u64 = 1_000_000_000_000;
-/// The limit this command's backups apply (`push` only; 0 = none).
-static SKIP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The limit this command's backups apply (`push` only; u64::MAX = none, so `--skip-larger-than 0` skips every
+/// nonempty file).
+static SKIP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 /// `push --fail-on-skip`: a file over the limit fails the push instead.
 static FAIL_ON_SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The skips of the last backup that saved a snapshot (or a plan): what `push` reports.
@@ -1405,16 +1417,21 @@ const SKIP_RECORD_CAP: usize = progress::REPORT_CAP;
 /// In the error a file archived from HEAD's version gets when the backup would read it after all (racy, or --hash):
 /// what makes the hook class it `too-large`.
 pub const KEPT_UNREADABLE: &str = "[sbcloud-skipped-too-large]";
+/// In the error a kept file gets when it is gone with its folder by the time the backup walks it: class `vanished`.
+pub const KEPT_VANISHED: &str = "[sbcloud-skipped-vanished]";
 
 fn skip_limit() -> Option<u64> {
-    Some(SKIP_LIMIT.load(std::sync::atomic::Ordering::Relaxed)).filter(|&l| l > 0)
+    Some(SKIP_LIMIT.load(std::sync::atomic::Ordering::Relaxed)).filter(|&l| l < u64::MAX)
 }
 
 /// One skipped file: its path relative to the folder, its size, and HEAD's node at that path (a regular file), whose
 /// version the snapshot keeps; `None`: HEAD has none, and the file is left out (absent, reported).
 #[derive(Clone, Debug)]
 struct Skipped {
+    /// The path relative to the folder, as shown (lossy for a name that isn't UTF-8).
     rel: String,
+    /// The same path, exact: what the backup's source and HEAD's tree are matched by.
+    path: PathBuf,
     size: u64,
     head: Option<rustic_core::repofile::Node>,
 }
@@ -1459,7 +1476,7 @@ impl Skips {
     }
     /// The skipped files by the path the backup's source names them (under `source_root`, the folder as rustic reads it).
     fn by_source_path(&self, source_root: &Path) -> BTreeMap<PathBuf, Option<rustic_core::repofile::Node>> {
-        self.files.iter().map(|f| (source_root.join(&f.rel), f.head.clone())).collect()
+        self.files.iter().map(|f| (source_root.join(&f.path), f.head.clone())).collect()
     }
     /// As a report: each file `too-large` (the first REPORT_CAP), with whether HEAD's version was kept.
     fn report(&self) -> (Vec<serde_json::Value>, u64) {
@@ -1475,7 +1492,12 @@ fn skip_record(snap: &SnapshotFile) -> Result<Option<SkipRecord>> {
     let Some(d) = snap.description.as_deref() else { return Ok(None) };
     let Some(json) = d.strip_prefix(SKIP_MARKER) else { return Ok(None) };
     let r: SkipRecord = serde_json::from_str(json.trim_end()).map_err(|_| anyhow!("snapshot {}'s skipped-files record is malformed", short(&snap.id.to_hex())))?;
-    if r.files.len() > SKIP_RECORD_CAP || (r.files.len() as u64) > r.count || r.kept_count > r.count {
+    // (consistent counts only: the list is the first min(count, cap) files, and its kept and left-out files fit
+    //  within the counts; anything else could hide a stale file)
+    let listed_kept = r.files.iter().filter(|f| f.kept).count() as u64;
+    let listed_out = r.files.len() as u64 - listed_kept;
+    if r.files.len() as u64 != r.count.min(SKIP_RECORD_CAP as u64) || r.kept_count > r.count || listed_kept > r.kept_count
+        || listed_out > r.count - r.kept_count {
         bail!("snapshot {}'s skipped-files record is malformed", short(&snap.id.to_hex()));
     }
     Ok(Some(r))
@@ -1492,38 +1514,40 @@ fn plan_skips<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, roo
     if FAIL_ON_SKIP.load(std::sync::atomic::Ordering::Relaxed) || root != VOL {
         let mut r = progress::Report::default();
         for f in &big.files {
-            r.add(progress::Entry { path: Some(f.0.clone()), class: progress::Class::TooLarge });
+            r.add(progress::Entry { path: Some(f.0.to_string_lossy().into_owned()), class: progress::Class::TooLarge });
         }
         return Err(FileReport { kind: ReportKind::Skipped, dir: dir.to_path_buf(), report: r.sorted() }.into());
     }
     let psnap = parent.map(|p| snapshot(repo, p)).transpose()?;
     let mut files = Vec::with_capacity(big.files.len());
-    for (rel, size) in big.files {
+    for (path, size) in big.files {
         // (a lookup that fails for any reason but "not there" fails the push: treating a transient read error as
         //  "not in HEAD" would leave HEAD's version out of the new snapshot, a silent deletion, #1093)
         let head = match psnap.as_ref() {
-            Some(ps) => head_file_node(repo, ps, &rel)?,
+            Some(ps) => head_file_node(repo, ps, &path)?,
             None => None,
         };
-        files.push(Skipped { rel, size, head });
+        files.push(Skipped { rel: path.to_string_lossy().into_owned(), path, size, head });
     }
     Ok(Some(Skips { limit, files }))
 }
 
 /// HEAD's node for the regular file at volume path `rel`: `Ok(None)` only when it is not there (a component is missing,
 /// or not a directory, or the node is not a file); any error reading a tree is returned, never taken for "not there".
-fn head_file_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &SnapshotFile, rel: &str) -> Result<Option<rustic_core::repofile::Node>> {
+fn head_file_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &SnapshotFile, rel: &Path) -> Result<Option<rustic_core::repofile::Node>> {
     #[cfg(feature = "test-index-hooks")]
     if std::env::var("SBCLOUD_TEST_HOOK_HEAD_LOOKUP_FAIL").is_ok_and(|v| v == "1") {
         bail!("couldn't read HEAD's tree (test hook)");
     }
-    let path = format!("{}/{rel}", &VOL[1..]);
+    // (by OS name, component by component: a name that isn't UTF-8 is matched exactly)
+    let path = Path::new(&VOL[1..]).join(rel);
     let mut subtree = Some(snap.tree);
     let mut node = None;
-    for name in path.split('/').filter(|c| !c.is_empty()) {
+    for c in path.components() {
+        let std::path::Component::Normal(name) = c else { continue };
         let Some(id) = subtree else { return Ok(None) };
         let tree = repo.get_tree(&id).map_err(|e| anyhow!("couldn't read HEAD's tree to keep a skipped file: {e}"))?;
-        let Some(n) = tree.nodes.into_iter().find(|n| n.name() == std::ffi::OsStr::new(name)) else { return Ok(None) };
+        let Some(n) = tree.nodes.into_iter().find(|n| n.name() == name) else { return Ok(None) };
         subtree = n.subtree;
         node = Some(n);
     }
@@ -1535,8 +1559,17 @@ fn head_file_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &Snap
 /// out. A file the backup would read after all (racy, or --hash, which trust no match) fails with KEPT_UNREADABLE, so
 /// the push fails with that file reported `too-large`: never the new bytes, never silently absent.
 /// Only the files the walk before listed are touched: a file that grew past the limit since is backed up whole.
+/// A kept file that is gone by the time the backup walks its folder (removed or renamed after the walk before, #1093)
+/// still gets HEAD's node, put in its place in the walk's order (the walk is depth-first with each folder's entries in
+/// path order, which is `Path`'s order, so the place is known), as long as its folder is still there. If its folder is
+/// gone too, it can't be placed cleanly: the entry is an error (class `vanished`), so the strict backup refuses before it
+/// saves a snapshot, and no orphan is left. Either way the snapshot never drops a file it reports kept.
 struct KeepSkipped {
     inner: rustic_core::LocalSource,
+    /// The folder as the source names it (its entries' paths start with it).
+    root: PathBuf,
+    /// The volume root's node, yielded first (a whole folder only).
+    root_node: Option<rustic_core::repofile::Node>,
     skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
 }
 
@@ -1567,31 +1600,98 @@ fn refuse_kept(path: String) -> Box<rustic_core::RusticError> {
         .attach_context("path", path)
 }
 
-struct SkipIter<I> {
-    inner: I,
-    skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
+fn kept_vanished(path: &Path) -> Box<rustic_core::RusticError> {
+    rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput,
+        format!("{KEPT_VANISHED} a skipped file was removed with its folder during the push; HEAD's version can't be kept"))
+        .attach_context("path", path.to_string_lossy().into_owned())
 }
 
-impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntry<O>>>> Iterator for SkipIter<I> {
-    type Item = rustic_core::RusticResult<rustic_core::ReadSourceEntry<SkipOpen<O>>>;
+type SkipItem<O> = rustic_core::RusticResult<rustic_core::ReadSourceEntry<SkipOpen<O>>>;
+
+struct SkipIter<O, I> {
+    inner: I,
+    skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
+    root: PathBuf,
+    /// The kept files not yet met in the walk, in path order.
+    pending: std::collections::VecDeque<(PathBuf, rustic_core::repofile::Node)>,
+    /// The last path yielded (the folder itself at the start).
+    last: PathBuf,
+    /// Items ready to yield, in order.
+    out: std::collections::VecDeque<SkipItem<O>>,
+    done: bool,
+}
+
+impl<O, I> SkipIter<O, I> {
+    fn new(inner: I, root: PathBuf, root_node: Option<rustic_core::repofile::Node>, skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>) -> Self {
+        let pending = skip.iter().filter_map(|(p, h)| Some((p.clone(), h.clone()?))).collect();
+        let mut out = std::collections::VecDeque::new();
+        if let Some(n) = root_node {
+            out.push_back(Ok(rustic_core::ReadSourceEntry { path: root.clone(), node: n, open: None }));
+        }
+        SkipIter { inner, skip, last: root.clone(), root, pending, out, done: false }
+    }
+    /// Every kept file before `until` (all, at the end) that the walk didn't yield: HEAD's node in its place, or an
+    /// error when its folder is gone.
+    fn place_missing(&mut self, until: Option<&Path>) {
+        while let Some((p, _)) = self.pending.front() {
+            if until.is_some_and(|u| p.as_path() >= u) {
+                break;
+            }
+            let (p, head) = self.pending.pop_front().expect("a front entry");
+            let open = p.parent().is_some_and(|d| d == self.root || self.last.starts_with(d));
+            if open {
+                let refuse = SkipOpen::Refuse(p.to_string_lossy().into_owned());
+                self.last = p.clone();
+                self.out.push_back(Ok(rustic_core::ReadSourceEntry { path: p, node: head, open: Some(refuse) }));
+            } else {
+                self.out.push_back(Err(kept_vanished(&p)));
+            }
+        }
+    }
+}
+
+impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntry<O>>>> Iterator for SkipIter<O, I> {
+    type Item = SkipItem<O>;
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let e = match self.inner.next()? {
-                Err(e) => return Some(Err(e)),
-                Ok(e) => e,
-            };
-            if !e.node.is_file() {
-                return Some(Ok(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) }));
+            if let Some(x) = self.out.pop_front() {
+                return Some(x);
             }
-            match self.skip.get(&e.path) {
-                None => return Some(Ok(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) })),
-                // (HEAD's node: its name is this entry's, its metadata HEAD's, so the comparison matches it)
-                Some(Some(head)) => {
-                    let p = e.path.to_string_lossy().into_owned();
-                    return Some(Ok(rustic_core::ReadSourceEntry { path: e.path, node: head.clone(), open: Some(SkipOpen::Refuse(p)) }));
+            if self.done {
+                return None;
+            }
+            let e = match self.inner.next() {
+                None => {
+                    self.done = true;
+                    self.place_missing(None);
+                    continue;
                 }
-                // (HEAD has no version: left out, and reported)
-                Some(None) => continue,
+                Some(Err(e)) => return Some(Err(e)),
+                Some(Ok(e)) => e,
+            };
+            // (kept files that sort before this entry and weren't met: placed first)
+            self.place_missing(Some(&e.path));
+            // (this entry is a kept path itself: met, whatever it is now)
+            if self.pending.front().is_some_and(|(p, _)| *p == e.path) {
+                self.pending.pop_front();
+            }
+            self.last = e.path.clone();
+            let item = if !e.node.is_file() {
+                Some(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) })
+            } else {
+                match self.skip.get(&e.path) {
+                    None => Some(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) }),
+                    // (HEAD's node: its name is this entry's, its metadata HEAD's, so the comparison matches it)
+                    Some(Some(head)) => {
+                        let p = e.path.to_string_lossy().into_owned();
+                        Some(rustic_core::ReadSourceEntry { path: e.path, node: head.clone(), open: Some(SkipOpen::Refuse(p)) })
+                    }
+                    // (HEAD has no version: left out, and reported)
+                    Some(None) => None,
+                }
+            };
+            if let Some(i) = item {
+                self.out.push_back(Ok(i));
             }
         }
     }
@@ -1599,15 +1699,15 @@ impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntr
 
 impl rustic_core::ReadSource for KeepSkipped {
     type Open = SkipOpen<<rustic_core::LocalSource as rustic_core::ReadSource>::Open>;
-    type Iter = SkipIter<<rustic_core::LocalSource as rustic_core::ReadSource>::Iter>;
+    type Iter = SkipIter<<rustic_core::LocalSource as rustic_core::ReadSource>::Open, <rustic_core::LocalSource as rustic_core::ReadSource>::Iter>;
     fn size(&self) -> rustic_core::RusticResult<Option<u64>> {
         self.inner.size()
     }
     fn entries(&self) -> Self::Iter {
-        SkipIter { inner: self.inner.entries(), skip: self.skip.clone() }
+        SkipIter::new(self.inner.entries(), self.root.clone(), self.root_node.clone(), self.skip.clone())
     }
     fn strict_entries(&self) -> Self::Iter {
-        SkipIter { inner: self.inner.strict_entries(), skip: self.skip.clone() }
+        SkipIter::new(self.inner.strict_entries(), self.root.clone(), self.root_node.clone(), self.skip.clone())
     }
 }
 
@@ -1746,7 +1846,7 @@ fn parse_size(s: &str) -> std::result::Result<u64, String> {
 /// rustic's --exclude-larger-than), as (path relative to `dir`, size), in path order. A metadata-only walk: no file is
 /// opened, no symlink followed. A folder that can't be listed is passed over here: the backup reports it unreadable.
 struct Big {
-    files: Vec<(String, u64)>,
+    files: Vec<(PathBuf, u64)>,
 }
 
 fn larger_than(dir: &Path, max: u64) -> Big {
@@ -1760,7 +1860,7 @@ fn larger_than(dir: &Path, max: u64) -> Big {
             if md.is_dir() {
                 stack.push(p);
             } else if md.is_file() && md.len() > max {
-                files.push((p.to_string_lossy().into_owned(), md.len()));
+                files.push((p, md.len()));
             }
         }
     }
@@ -3801,7 +3901,8 @@ fn changed_since_subtree(repo: &Repo, prefix: &str, pb: Option<&str>, target: &S
 /// verifying reads), `in-trust` (the planner asks whether an existing file is trusted; unless it is, it is stat'ed and
 /// read next), `before-wait` (the proof's racy wait starts), `after-commit` (the restore's pending
 /// rows are committed; the proof is next), `in-backup-trust` (a backup asks the local index whether a file is the one a
-/// pull wrote; the file is read after, unless it matches).
+/// pull wrote; the file is read after, unless it matches), `after-skip-plan` (a push planned its skipped files; the
+/// backup is next). With `SBCLOUD_TEST_HOOK_REMOVE=1` the file (or folder) is removed instead.
 #[cfg(feature = "test-index-hooks")]
 fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
     let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
@@ -3817,7 +3918,11 @@ fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
         // (SBCLOUD_TEST_HOOK_REMOVE=1: remove the file instead: one that vanishes between the backup's listing and its
         //  read, #1082)
         if std::env::var("SBCLOUD_TEST_HOOK_REMOVE").is_ok_and(|v| v == "1") {
-            let _ = std::fs::remove_file(&f);
+            if f.is_dir() {
+                let _ = std::fs::remove_dir_all(&f);
+            } else {
+                let _ = std::fs::remove_file(&f);
+            }
             return;
         }
         // (SBCLOUD_TEST_HOOK_MTIME=<seconds>: change only the file's mtime, to that, instead)
@@ -4787,7 +4892,7 @@ fn main() {
             // (push's size limit: its backups skip the files over it (see `plan_skips`); a keep-both merge commits a
             //  tree its backup's skipped-files record can't follow, so there a skip fails the push)
             if let Cmd::Push { skip_larger_than, fail_on_skip, keep_both, .. } = &cli.cmd {
-                let default = if cfg!(target_os = "linux") { DEFAULT_SKIP_LIMIT } else { 0 };
+                let default = if cfg!(target_os = "linux") { DEFAULT_SKIP_LIMIT } else { u64::MAX };
                 SKIP_LIMIT.store(skip_larger_than.unwrap_or(default), std::sync::atomic::Ordering::Relaxed);
                 FAIL_ON_SKIP.store(*fail_on_skip || *keep_both, std::sync::atomic::Ordering::Relaxed);
             }
@@ -5239,14 +5344,20 @@ mod report_tests {
         std::fs::write(d.join("s/t/big2"), vec![0u8; 500]).unwrap();
         // (a symlink to a big file is not followed)
         std::os::unix::fs::symlink(d.join("big"), d.join("link")).unwrap();
+        // (a name that isn't UTF-8 keeps its exact bytes, so the backup's source matches it)
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"s/odd\xff");
+        std::fs::write(d.join(odd), vec![0u8; 200]).unwrap();
         let r = larger_than(&d, 100);
         let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(r.files, vec![("big".to_string(), 101), ("s/t/big2".to_string(), 500)]);
+        assert!(r.files.iter().any(|(p, n)| p.as_os_str() == odd && *n == 200));
+        let r = Big { files: r.files.into_iter().filter(|(p, _)| p.as_os_str() != odd).collect() };
+        assert_eq!(r.files, vec![(PathBuf::from("big"), 101), (PathBuf::from("s/t/big2"), 500)]);
     }
 
     fn skips(n: usize) -> Skips {
         let node = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new("x"), rustic_core::repofile::NodeType::File, Default::default());
-        Skips { limit: 1000, files: (0..n).map(|i| Skipped { rel: format!("d/f{i:04}"), size: 2000 + i as u64, head: (i % 2 == 0).then(|| node.clone()) }).collect() }
+        Skips { limit: 1000, files: (0..n).map(|i| Skipped { rel: format!("d/f{i:04}"), path: PathBuf::from(format!("d/f{i:04}")), size: 2000 + i as u64, head: (i % 2 == 0).then(|| node.clone()) }).collect() }
     }
 
     fn snap_with(description: Option<String>) -> SnapshotFile {
@@ -5272,7 +5383,12 @@ mod report_tests {
         // (the marker with anything that isn't a valid record: an error, never "nothing skipped")
         for bad in ["", "{", "{}", r#"{"max_file_bytes":1,"count":0,"kept_count":0,"files":[{"path":"a","size":2,"kept":true}]}"#,
                     r#"{"max_file_bytes":1,"count":1,"kept_count":2,"files":[]}"#,
-                    r#"{"max_file_bytes":1,"count":1,"kept_count":1,"files":[],"extra":1}"#] {
+                    r#"{"max_file_bytes":1,"count":1,"kept_count":1,"files":[],"extra":1}"#,
+                    // (contradictory counts: fewer listed than min(count, cap), more kept listed than counted, or more
+                    //  left out listed than counted)
+                    r#"{"max_file_bytes":1,"count":2,"kept_count":1,"files":[{"path":"a","size":2,"kept":true}]}"#,
+                    r#"{"max_file_bytes":1,"count":1,"kept_count":0,"files":[{"path":"a","size":2,"kept":true}]}"#,
+                    r#"{"max_file_bytes":1,"count":1,"kept_count":1,"files":[{"path":"a","size":2,"kept":false}]}"#] {
             assert!(skip_record(&snap_with(Some(format!("{SKIP_MARKER}{bad}")))).is_err(), "{bad:?} must be refused");
         }
     }
@@ -5322,5 +5438,78 @@ mod report_tests {
         let e = refuse_kept("/f/big".into());
         assert_eq!(Class::of_message(&e.display_log()), Class::TooLarge);
         assert_eq!(e.context_value("path"), Some("/f/big"));
+    }
+}
+
+#[cfg(test)]
+mod skip_iter_tests {
+    use super::*;
+    use rustic_core::repofile::{Node, NodeType};
+
+    fn node(name: &str, t: NodeType, size: u64) -> Node {
+        let mut n = Node::new_node(std::ffi::OsStr::new(name), t, Default::default());
+        n.meta.size = size;
+        n
+    }
+
+    fn entry(p: &str, t: NodeType) -> rustic_core::RusticResult<rustic_core::ReadSourceEntry<()>> {
+        let name = Path::new(p).file_name().unwrap().to_str().unwrap();
+        Ok(rustic_core::ReadSourceEntry { path: PathBuf::from(p), node: node(name, t, 1), open: Some(()) })
+    }
+
+    /// (path, "kept" | "read" | "dir" | "root" | "vanished") for each item
+    fn walk(entries: Vec<rustic_core::RusticResult<rustic_core::ReadSourceEntry<()>>>, skip: &[(&str, bool)], root_node: bool) -> Vec<(String, &'static str)> {
+        let skip: BTreeMap<PathBuf, Option<Node>> = skip.iter().map(|(p, kept)| {
+            let name = Path::new(p).file_name().unwrap().to_str().unwrap();
+            (PathBuf::from(p), kept.then(|| node(name, NodeType::File, 999)))
+        }).collect();
+        let rn = root_node.then(|| node("volume", NodeType::Dir, 0));
+        SkipIter::new(entries.into_iter(), PathBuf::from("/r"), rn, std::sync::Arc::new(skip)).map(|i| match i {
+            Ok(e) => {
+                let kind = match &e.open {
+                    Some(SkipOpen::Refuse(_)) => { assert_eq!(e.node.meta.size, 999, "HEAD's node"); "kept" }
+                    Some(SkipOpen::Read(())) => "read",
+                    None if e.path == Path::new("/r") => "root",
+                    None => "dir",
+                };
+                (e.path.to_string_lossy().into_owned(), kind)
+            }
+            Err(e) => {
+                assert_eq!(progress::Class::of_message(&e.display_log()), progress::Class::Vanished);
+                (e.context_value("path").unwrap().to_string(), "vanished")
+            }
+        }).collect()
+    }
+
+    #[test]
+    fn kept_files_the_walk_no_longer_yields_keep_heads_node_in_their_place() {
+        let mut dir = entry("/r/a", NodeType::Dir).unwrap();
+        dir.open = None;
+        let got = walk(vec![Ok(dir), entry("/r/a/x", NodeType::File), entry("/r/b", NodeType::File), entry("/r/c", NodeType::File)],
+            &[("/r/a/big", true), ("/r/b", true), ("/r/gone/f", true), ("/r/new", false), ("/r/z", true)], true);
+        assert_eq!(got, vec![
+            ("/r".into(), "root"),
+            ("/r/a".into(), "dir"),
+            ("/r/a/big".into(), "kept"),   // (removed after the plan: HEAD's node, in path order)
+            ("/r/a/x".into(), "read"),
+            ("/r/b".into(), "kept"),       // (still there: HEAD's node)
+            ("/r/c".into(), "read"),
+            ("/r/gone/f".into(), "vanished"), // (its folder is gone too: an error, the strict backup refuses)
+            ("/r/z".into(), "kept"),       // (after the last entry, at the root)
+        ]);
+    }
+
+    #[test]
+    fn a_kept_path_that_is_now_a_folder_is_left_to_the_walk() {
+        let mut dir = entry("/r/k", NodeType::Dir).unwrap();
+        dir.open = None;
+        let got = walk(vec![Ok(dir), entry("/r/k/f", NodeType::File)], &[("/r/k", true)], false);
+        assert_eq!(got, vec![("/r/k".into(), "dir"), ("/r/k/f".into(), "read")]);
+    }
+
+    #[test]
+    fn an_empty_or_all_skipped_folder_still_yields_the_volume_root() {
+        assert_eq!(walk(vec![], &[], true), vec![("/r".into(), "root")]);
+        assert_eq!(walk(vec![entry("/r/f", NodeType::File)], &[("/r/f", false)], true), vec![("/r".into(), "root")]);
     }
 }

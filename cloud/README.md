@@ -167,7 +167,11 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   - a kept file the backup would read after all (`--hash`, or one HEAD recorded within 2 s of its own push: racy)
     fails the push, reported `too-large` in `unreadable`.
   The limit is checked by a metadata-only walk before the backup; a file that grows past it after that walk is
-  backed up whole. `sync` applies no limit.
+  backed up whole. A kept file removed after that walk still keeps HEAD's version (the push reports it kept; the
+  next push records the removal); if its folder was removed too, the push fails (`vanished`) and writes no snapshot.
+  `--skip-larger-than 0` skips every nonempty file. `sync` applies no limit.
+- **An empty volume is a usable one:** a first push of an empty folder, or of one whose files are all skipped,
+  publishes a snapshot with an empty `/volume`, which `ls` and `pull` read.
 - **Sparse files restore sparse:** a pull punches holes for zero ranges instead of writing them, so a large sparse
   file takes about its data's space. On Linux a filesystem that can't punch holes fails the pull rather than writing
   the zeros dense.

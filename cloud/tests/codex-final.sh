@@ -2835,6 +2835,66 @@ for off in (0, 100<<20, (512<<20)-4096-7): f.seek(off); f.write(os.urandom(4096)
 }
 
 
+itempr9() { # (#1093) a kept file removed after the push planned its skips (hooks build): the snapshot still keeps HEAD's
+            # version (kept:true is true: a pull restores the old bytes and reports it stale); one whose folder is
+            # removed too can't be placed: the push fails (vanished), HEAD and the snapshot files unchanged
+  needhooks || return 1
+  mkdir -p A/d A/e && head -c 300000 /dev/urandom > A/d/big && head -c 300000 /dev/urandom > A/e/big2 \
+    && backdate A/d/big && backdate A/e/big2 && expect 0 $B push A || return 1
+  cp A/d/big big.old && head -c 400000 /dev/urandom > A/d/big
+  SBCLOUD_TEST_HOOK=after-skip-plan:d/big SBCLOUD_TEST_HOOK_REMOVE=1 $SBH --json push A --skip-larger-than 256K > pr.json 2> pr.err \
+    || { tail -n 3 pr.err; fail "the push failed"; return 1; }
+  [ ! -e A/d/big ] || { fail "the hook didn't remove d/big"; return 1; }
+  python3 -c 'import json,sys; k={e["path"]:e["kept"] for e in json.load(open(sys.argv[1]))["skipped"]}; sys.exit(0 if k.get("d/big") is True else 1)' pr.json \
+    || { fail "skipped: $(head -c 300 pr.json)"; return 1; }
+  $B --json pull --to P > pl.json 2> pl.err || { tail -n 3 pl.err; fail "the pull failed"; return 1; }
+  cmp -s P/d/big big.old || { fail "the removed kept file was dropped from the snapshot"; return 1; }
+  report_rows pl.json stale | grep -qx "d/big too-large" || { fail "the pull doesn't report d/big stale"; return 1; }
+  # (its folder removed too)
+  head -c 400000 /dev/urandom > A/e/big2
+  local g n; g=$(gen); n=$(nsnaps)
+  SBCLOUD_TEST_HOOK=after-skip-plan:e SBCLOUD_TEST_HOOK_REMOVE=1 $SBH --json push A --skip-larger-than 256K > pr.json 2> pr.err; local rc=$?
+  [ ! -e A/e ] || { fail "the hook didn't remove e"; return 1; }
+  [ $rc = 1 ] && report_rows pr.json unreadable | grep -qx "e/big2 vanished" || { fail "exit $rc, $(head -c 300 pr.json)"; return 1; }
+  [ "$(gen)" = "$g" ] && [ "$(nsnaps)" = "$n" ] || fail "the refused push moved HEAD or wrote a snapshot file"
+}
+itempr10() { # (#1093) a first push that skips every file (one 10-byte file, --skip-larger-than 4), and one of an empty
+             # folder: HEAD is a usable snapshot with an empty volume (ls and pull work); a later push under a higher
+             # limit commits the file
+  local v
+  for v in skip empty; do
+    export SBCLOUD_NAME=cf-$STAMP-$ITEM-$v
+    rm -rf F G && mkdir F || return 1
+    expect 0 $B init || return 1
+    if [ $v = skip ]; then
+      printf '0123456789' > F/f
+      expect 0 $B --json push F --skip-larger-than 4 || return 1
+      [ "$(report_rows out.txt skipped)" = "f too-large" ] || { fail "($v) skipped: $(head -c 300 out.txt)"; return 1; }
+    else
+      expect 0 $B push F || return 1
+    fi
+    expect 0 $B ls || return 1
+    [ -z "$(cat out.txt)" ] || { fail "($v) ls of the empty volume: $(head -n 3 out.txt)"; return 1; }
+    expect 0 $B pull --to G || return 1
+    [ -d G ] && [ -z "$(ls -A G)" ] || { fail "($v) the pull of the empty volume: $(ls -A G | head -n 3)"; return 1; }
+    printf '0123456789' > F/f
+    expect 0 $B push F --skip-larger-than 1K || return 1
+    rm -rf G && expect 0 $B pull --to G && [ "$(cat G/f)" = 0123456789 ] || { fail "($v) the later push didn't commit f"; return 1; }
+  done
+}
+itempr11() { # backlog of #1093: --skip-larger-than 0 counts every nonempty file as over the limit (with --fail-on-skip,
+             # the push fails); an oversized file whose name isn't UTF-8 is skipped, its bytes never uploaded
+  local g n; g=$(gen); n=$(nsnaps)
+  $B --json push A --skip-larger-than 0 --fail-on-skip > pr.json 2> pr.err; local rc=$?
+  [ $rc = 1 ] && [ "$(jget pr.json skipped_total)" -gt 0 ] || { fail "--skip-larger-than 0 --fail-on-skip: exit $rc"; return 1; }
+  [ "$(gen)" = "$g" ] && [ "$(nsnaps)" = "$n" ] || { fail "the refused push moved HEAD or wrote a snapshot file"; return 1; }
+  python3 -c 'import os,sys; open(os.path.join(sys.argv[1].encode(), b"odd\xff"), "wb").write(b"0123456789"*100)' A || return 1
+  expect 0 $B --json push A --skip-larger-than 100 || return 1
+  [ "$(jget out.txt skipped_total)" = 1 ] || { fail "the odd name wasn't skipped: $(head -c 300 out.txt)"; return 1; }
+  expect 0 $B pull --to P || return 1
+  [ -z "$(ls P | grep '^odd')" ] || fail "the oversized odd-named file was uploaded and restored"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2842,9 +2902,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11})"

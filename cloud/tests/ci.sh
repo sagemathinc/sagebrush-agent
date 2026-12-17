@@ -17,27 +17,26 @@ cargo build --release --locked --target-dir target
 cargo build --release --locked --features test-index-hooks --target-dir target-hooks
 B=$PWD/target/release/sb-cloud H=$PWD/target-hooks/release/sb-cloud
 
-# (the release binary holds none of the test hooks' names: they exist only in a test-index-hooks build)
-# (both binaries must be there and readable: grep's "no match" (1) is told apart from its failure to read (2))
-for f in "$B" "$H"; do [ -f "$f" ] && [ -r "$f" ] && [ -s "$f" ] || die "no readable binary at $f"; done
-for n in SB_TEST_FAIL_PACK SB_TEST_PUT_DELAY_MS SBCLOUD_TEST_MKDIR_RACE SBCLOUD_TEST_HOOK SBCLOUD_TEST_FREE_BYTES; do
-  rc=0; grep -aq "$n" "$B" || rc=$?
-  case $rc in 0) die "the release binary holds the test hook name $n";; 1) ;; *) die "couldn't read the release binary ($rc)";; esac
-  rc=0; grep -aq "$n" "$H" || rc=$?
-  [ $rc = 0 ] || die "the hooks build lacks $n, or couldn't be read ($rc): is this check still checking anything?"
-done
+# (the release binary holds none of the test hooks' names: they exist only in a test-index-hooks build. The check's
+#  own rows run first; a missing, empty or unreadable binary fails it)
+bash tests/hook-names-test.sh || die "hook-names.sh's own rows failed"
+bash tests/hook-names.sh "$B" "$H" src ../backup/src || die "the test hooks' names are wrong in a build"
 
 # (SeaweedFS on loopback: S3 on 18333, its other ports beside it, all below the ephemeral range)
-W=$(mktemp -d); trap 'kill $WP 2>/dev/null; wait $WP 2>/dev/null; rm -rf "$W"' EXIT
+# (the cleanup never stops at a process that already exited: kill and wait may fail, rm still runs, and the exit status
+#  stays the script's)
+W=$(mktemp -d); WP=; trap 'rc=$?; [ -z "$WP" ] || { kill $WP 2>/dev/null; wait $WP 2>/dev/null; } || true; rm -rf "$W"; exit $rc' EXIT
 KEY=ci$$ SECRET=s$(date +%s%N)
 AWS_ACCESS_KEY_ID=$KEY AWS_SECRET_ACCESS_KEY=$SECRET "$WEED" mini -bucket=sbci -dir="$W" -ip=127.0.0.1 -ip.bind=127.0.0.1 \
   -master.port=18330 -volume.port=18331 -filer.port=18332 -s3.port=18333 -admin.port=18334 -admin.ui=false \
   -master.telemetry=false -webdav=false -volume.max=16 -master.volumeSizeLimitMB=64 > "$W/weed.log" 2>&1 & WP=$!
+ready=
 for _ in $(seq 300); do
-  curl -fs -o /dev/null http://127.0.0.1:18332/buckets/sbci/ && curl -s -o /dev/null http://127.0.0.1:18333/ && break
+  curl -fs -o /dev/null http://127.0.0.1:18332/buckets/sbci/ && curl -s -o /dev/null http://127.0.0.1:18333/ && { ready=1; break; }
   kill -0 $WP 2>/dev/null || { tail -n 20 "$W/weed.log"; die "weed exited"; }
   sleep 0.3
 done
+[ -n "$ready" ] || { tail -n 20 "$W/weed.log"; die "weed didn't answer within 90 s"; }
 printf 'access_key_id=%s\nsecret_access_key=%s\ns3_endpoint=http://127.0.0.1:18333\n' "$KEY" "$SECRET" > "$W/creds"
 chmod 600 "$W/creds"
 

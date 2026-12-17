@@ -1517,12 +1517,12 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
             match repo.backup_with_restored(&opts, &source, snap, f) {
                 // (what the walk actually found decides, not a look at the folder before it: a whole folder whose
                 //  walk found nothing has no /volume (its only tree is the root's). That snapshot is this push's own,
-                //  named by nothing: removed, and the backup made again through the wrapper)
+                //  named by nothing; the backup is made again through the wrapper. It is left where it is, never
+                //  deleted here: a VM's credentials can only create, and the repository refuses a delete outside
+                //  forget, prune and squash. Like a push that lost the race for HEAD, it is an orphan, which forget
+                //  drops once it is past the grace)
                 Ok(r) if root == VOL && r.summary.as_ref().is_some_and(|m| m.total_dirs_processed < 2) => {
-                    if !plan {
-                        repo.delete_snapshots(&[r.id]).map_err(|e| anyhow!("backup: the folder was empty, and the \
-                            snapshot made without its /volume couldn't be removed; nothing was committed: {e}"))?;
-                    }
+                    trace(&format!("backup: the walk found nothing; snapshot {} has no /volume and is left for forget", short(&r.id.to_hex().to_string())));
                     wrapped(again, &Skips::default())?
                 }
                 r => r,
@@ -5948,6 +5948,12 @@ mod repo_tests {
     #[derive(Debug, Default)]
     struct Mem(std::sync::RwLock<BTreeMap<(String, String), (Id, bytes::Bytes)>>);
 
+    thread_local! {
+        /// Set: this thread's deletes are refused, as every repository but forget's, prune's and squash's refuses them
+        /// (`prune::Guarded`), and as a VM's create-only credentials do.
+        static MEM_REFUSES_DELETES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     fn key(tpe: FileType, id: &Id) -> (String, String) {
         (tpe.dirname().to_string(), id.to_hex().to_string())
     }
@@ -5988,6 +5994,9 @@ mod repo_tests {
             Ok(())
         }
         fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+            if MEM_REFUSES_DELETES.with(std::cell::Cell::get) {
+                return Err(rustic_core::RusticError::new(rustic_core::ErrorKind::Backend, "Deletes are refused here (test)."));
+            }
             self.0.write().unwrap().remove(&key(tpe, id)).map(|_| ()).ok_or_else(|| missing(id))
         }
     }
@@ -6045,7 +6054,7 @@ mod repo_tests {
         fn session(&self, head: Option<&str>, repo: Option<Repo>) -> Session<'_> {
             let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
                 repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
-                trees: Default::default() };
+                trees: Default::default(), forgotten: Default::default() };
             let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![] });
             let _ = s.head.set(HeadRef { head, etag: None });
             if let Some(r) = repo {
@@ -6177,13 +6186,14 @@ mod repo_tests {
         assert!(restored_by_index(&v.session(None, None), &dir, VOL).is_some());
         before_archive(|d| std::fs::remove_file(d.join("only")).unwrap());
         let _limit = Limit::set(u64::MAX, false);
-        let s2 = v.backup(&dir, Some(&s1)).unwrap();
+        // (with deletes refused, as on a VM and under the guarded backend: the push never needs one)
+        MEM_REFUSES_DELETES.with(|r| r.set(true));
+        let s2 = v.backup(&dir, Some(&s1));
+        MEM_REFUSES_DELETES.with(|r| r.set(false));
+        let s2 = s2.expect("the push succeeds without deleting anything");
         assert_eq!(v.entries(&id(&s2)), vec![]);
-        // (the first try's snapshot, with no /volume, is gone)
-        assert_eq!(v.snapshots(), 2);
-        for sn in v.repo().get_all_snapshots().unwrap() {
-            v.entries(&id(&sn));
-        }
+        // (the first try's snapshot, with no /volume, is left as an orphan for forget: s1, it and s2)
+        assert_eq!(v.snapshots(), 3);
     }
 
     /// A snapshot of a folder holding `a`, with `description`.

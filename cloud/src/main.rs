@@ -86,6 +86,17 @@ enum Cmd {
         #[arg(long)] keep_both: bool,
         /// Read and hash every file, trusting no size/mtime match
         #[arg(long)] hash: bool,
+        /// Don't read files larger than SIZE (apparent size; bytes, or with K, M, G or T; default 1 TB on Linux, where
+        /// files are read hole-aware, else none). The new snapshot keeps HEAD's version of each such file (one HEAD
+        /// lacks is left out), records them in its description, and the push reports them (`--json` `skipped`); a
+        /// pull of it reports them as `stale`. A skipped file is never dropped as a deletion. With --keep-both or a
+        /// sub-path folder, any such file fails the push instead
+        #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+        skip_larger_than: Option<u64>,
+        /// A file over --skip-larger-than's limit fails the push (listed as `too-large`) instead of keeping HEAD's
+        /// version; nothing is uploaded
+        #[arg(long)]
+        fail_on_skip: bool,
     },
     /// Restore HEAD's PATH (default: everything) into --to (default: .)
     Pull {
@@ -1219,6 +1230,8 @@ fn restored_by_index(s: &Session, dir: &Path, root: &str) -> Option<rustic_core:
     let state_dir = state_path(s.c).parent().map(Path::to_path_buf).unwrap_or_default();
     let ix = index::Index::open(&index::path_for(&state_dir, &s.c.name, dir)).ok()?;
     let ix = std::sync::Mutex::new(ix);
+    #[cfg_attr(not(feature = "test-index-hooks"), allow(unused_variables))]
+    let folder = dir.to_path_buf();
     Some(std::sync::Arc::new(move |path: &Path, local: &rustic_core::repofile::Node, parent: &rustic_core::repofile::Node| {
         // (the backup names a file by its directory, as stored (under the folder's root: VOL, or VOL/<prefix> for a
         //  sub-path folder), and the node by its name; the index keys files by their path relative to the folder)
@@ -1229,6 +1242,7 @@ fn restored_by_index(s: &Session, dir: &Path, root: &str) -> Option<rustic_core:
         }
         let Ok(rel_dir) = path.strip_prefix(&root) else { return false };
         let rel = rel_dir.join(local.name());
+        test_hook("in-backup-trust", &folder, Some(&rel));
         let Ok(ix) = ix.lock() else { return false };
         // (a failed lookup, like a missing record, vouches for nothing: the file is read)
         ix.get(&rel).ok().flatten().is_some_and(|r| r.vouches(&index::Rec::of_nodes(local, parent)))
@@ -1316,20 +1330,404 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
         .to_snapshot().map_err(|e| anyhow!("{e}"))?;
     trace(if plan { "backup: dry run" } else { "backup" });
-    let r = match restored {
-        Some(f) => repo.backup_with_restored(&opts, &source, snap, f),
-        None => repo.backup(&opts, &source, snap),
+    // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone: the
+    //  backup is strict (#1082). rustic_core then still reads everything else and reports every file it couldn't read
+    //  through the progress hook (collected, with a fixed class each), but refuses before it saves the snapshot file:
+    //  a failed push leaves no snapshot, so no orphan. The packs and index it uploaded before refusing stay in the
+    //  repository, named by no snapshot; that's safe, and `prune` collects them once past its grace window.
+    //  Strict also makes an extended attribute that can't be read, and a parent tree that can't be read, a failure
+    //  rather than a silent loss)
+    opts.strict = true;
+    // (push --skip-larger-than (and its default ceiling): the files over the limit, found by a metadata-only walk
+    //  first, recorded in the snapshot's description, and kept at HEAD's version (#1082))
+    let mut snap = snap;
+    let skips = match skip_limit() {
+        Some(limit) => plan_skips(repo, dir, root, parent, limit)?,
+        None => None,
+    };
+    if let Some(k) = &skips {
+        snap.description = Some(k.description());
     }
-    .map_err(|e| anyhow!("backup: {e}"))?;
+    progress::collect_start(dir);
+    let r = match (&skips, restored) {
+        (Some(k), _) => {
+            // (no per-file trust from the local index on this path (the fork's archive takes none): files a pull wrote
+            //  may be read again. Only pushes with a skipped file take it)
+            let paths = source.paths();
+            let local = rustic_core::LocalSource::new(opts.ignore_save_opts, &opts.excludes, &opts.ignore_filter_opts, &paths)
+                .map_err(|e| anyhow!("backup: {e}"))?;
+            let src = KeepSkipped { inner: local, skip: std::sync::Arc::new(k.by_source_path(&paths[0])) };
+            repo.archive(&opts, &src, snap, &paths)
+        }
+        (None, Some(f)) => repo.backup_with_restored(&opts, &source, snap, f),
+        (None, None) => repo.backup(&opts, &source, snap),
+    };
+    let failed = progress::collect_take();
     trace("backup: done");
-    // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone:
-    //  refuse, before anything is committed)
+    if failed.total > 0 {
+        return Err(FileReport { kind: ReportKind::Unreadable, dir: dir.to_path_buf(), report: failed }.into());
+    }
+    let r = r.map_err(|e| anyhow!("backup: {e}"))?;
+    *LAST_SKIPS.lock().unwrap_or_else(|e| e.into_inner()) = skips;
+    // (strict refuses any error before it saves; kept as a second check)
     let errors = r.summary.as_ref().map_or(0, |m| m.error_count);
     if errors > 0 {
         bail!("{errors} file(s) or folder(s) in {} could not be read; nothing was committed. Fix their permissions, \
                or move them out of the folder", dir.display());
     }
     Ok(r)
+}
+
+// ---------- push --skip-larger-than: skipped files keep HEAD's version (#1082) ----------
+
+/// The default ceiling for `push`, 1 TB (10^12 bytes, as CoCalc's backups use): the fork reads files hole-aware on
+/// Linux (SEEK_DATA), so a large sparse file costs its data plus chunk references; the ceiling only caps that. Elsewhere
+/// there is no default.
+const DEFAULT_SKIP_LIMIT: u64 = 1_000_000_000_000;
+/// The limit this command's backups apply (`push` only; 0 = none).
+static SKIP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `push --fail-on-skip`: a file over the limit fails the push instead.
+static FAIL_ON_SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The skips of the last backup that saved a snapshot (or a plan): what `push` reports.
+static LAST_SKIPS: std::sync::Mutex<Option<Skips>> = std::sync::Mutex::new(None);
+/// The snapshot description's marker for the skipped-files record (one line: the marker, a space, JSON).
+const SKIP_MARKER: &str = "SBCLOUD_SKIPPED_FILES ";
+/// The files a skipped-files record lists (with the counts of all).
+const SKIP_RECORD_CAP: usize = progress::REPORT_CAP;
+/// In the error a file archived from HEAD's version gets when the backup would read it after all (racy, or --hash):
+/// what makes the hook class it `too-large`.
+pub const KEPT_UNREADABLE: &str = "[sbcloud-skipped-too-large]";
+
+fn skip_limit() -> Option<u64> {
+    Some(SKIP_LIMIT.load(std::sync::atomic::Ordering::Relaxed)).filter(|&l| l > 0)
+}
+
+/// One skipped file: its path relative to the folder, its size, and HEAD's node at that path (a regular file), whose
+/// version the snapshot keeps; `None`: HEAD has none, and the file is left out (absent, reported).
+#[derive(Clone, Debug)]
+struct Skipped {
+    rel: String,
+    size: u64,
+    head: Option<rustic_core::repofile::Node>,
+}
+
+/// A backup's skipped files (all of them: the record and the report cap what they show).
+#[derive(Clone, Debug, Default)]
+struct Skips {
+    limit: u64,
+    files: Vec<Skipped>,
+}
+
+/// The skipped-files record in a snapshot's description: `{max_file_bytes, count, kept_count, files: [{path, size,
+/// kept}]}`, the first SKIP_RECORD_CAP files. Paths are relative to the volume's root; values, never keys.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SkipRecord {
+    max_file_bytes: u64,
+    count: u64,
+    kept_count: u64,
+    files: Vec<SkipRecordFile>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SkipRecordFile {
+    path: String,
+    size: u64,
+    kept: bool,
+}
+
+impl Skips {
+    fn record(&self) -> SkipRecord {
+        SkipRecord {
+            max_file_bytes: self.limit,
+            count: self.files.len() as u64,
+            kept_count: self.files.iter().filter(|f| f.head.is_some()).count() as u64,
+            files: self.files.iter().take(SKIP_RECORD_CAP).map(|f| SkipRecordFile { path: f.rel.clone(), size: f.size, kept: f.head.is_some() }).collect(),
+        }
+    }
+    fn description(&self) -> String {
+        format!("{SKIP_MARKER}{}", serde_json::to_string(&self.record()).unwrap_or_default())
+    }
+    /// The skipped files by the path the backup's source names them (under `source_root`, the folder as rustic reads it).
+    fn by_source_path(&self, source_root: &Path) -> BTreeMap<PathBuf, Option<rustic_core::repofile::Node>> {
+        self.files.iter().map(|f| (source_root.join(&f.rel), f.head.clone())).collect()
+    }
+    /// As a report: each file `too-large` (the first REPORT_CAP), with whether HEAD's version was kept.
+    fn report(&self) -> (Vec<serde_json::Value>, u64) {
+        let list = self.files.iter().take(progress::REPORT_CAP)
+            .map(|f| serde_json::json!({ "path": redact::scrub(&f.rel), "class": progress::Class::TooLarge, "kept": f.head.is_some() })).collect();
+        (list, self.files.len() as u64)
+    }
+}
+
+/// A snapshot's skipped-files record, from its description: `None` when it has none. A description that starts with
+/// the marker but doesn't parse is an error, never "nothing skipped".
+fn skip_record(snap: &SnapshotFile) -> Result<Option<SkipRecord>> {
+    let Some(d) = snap.description.as_deref() else { return Ok(None) };
+    let Some(json) = d.strip_prefix(SKIP_MARKER) else { return Ok(None) };
+    let r: SkipRecord = serde_json::from_str(json.trim_end()).map_err(|_| anyhow!("snapshot {}'s skipped-files record is malformed", short(&snap.id.to_hex())))?;
+    if r.files.len() > SKIP_RECORD_CAP || (r.files.len() as u64) > r.count || r.kept_count > r.count {
+        bail!("snapshot {}'s skipped-files record is malformed", short(&snap.id.to_hex()));
+    }
+    Ok(Some(r))
+}
+
+/// The files a backup of `dir` (stored at `root`) skips under `limit`, each with HEAD's (the parent's) version where it
+/// has a regular file there. `None` if there are none. Refused, nothing uploaded: with --fail-on-skip, or for a sub-path
+/// folder (its subtree is grafted into HEAD; keeping HEAD's versions there isn't done).
+fn plan_skips<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, limit: u64) -> Result<Option<Skips>> {
+    let big = larger_than(dir, limit);
+    if big.files.is_empty() {
+        return Ok(None);
+    }
+    if FAIL_ON_SKIP.load(std::sync::atomic::Ordering::Relaxed) || root != VOL {
+        let mut r = progress::Report::default();
+        for f in &big.files {
+            r.add(progress::Entry { path: Some(f.0.clone()), class: progress::Class::TooLarge });
+        }
+        return Err(FileReport { kind: ReportKind::Skipped, dir: dir.to_path_buf(), report: r.sorted() }.into());
+    }
+    let psnap = parent.map(|p| snapshot(repo, p)).transpose()?;
+    let files = big.files.into_iter().map(|(rel, size)| {
+        let head = psnap.as_ref()
+            .and_then(|ps| repo.node_from_snapshot_and_path(ps, &format!("{VOL}/{rel}")).ok())
+            .filter(|n| n.is_file());
+        Skipped { rel, size, head }
+    }).collect();
+    Ok(Some(Skips { limit, files }))
+}
+
+/// The backup's source with the skipped files taken out: one HEAD has is given HEAD's own node (its metadata), so the
+/// parent comparison matches it and the snapshot keeps HEAD's content without reading the file; one HEAD lacks is left
+/// out. A file the backup would read after all (racy, or --hash, which trust no match) fails with KEPT_UNREADABLE, so
+/// the push fails with that file reported `too-large`: never the new bytes, never silently absent.
+/// Only the files the walk before listed are touched: a file that grew past the limit since is backed up whole.
+struct KeepSkipped {
+    inner: rustic_core::LocalSource,
+    skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
+}
+
+enum SkipOpen<O> {
+    Read(O),
+    Refuse(String),
+}
+
+impl<O: rustic_core::ReadSourceOpen> rustic_core::ReadSourceOpen for SkipOpen<O> {
+    type Reader = O::Reader;
+    fn open(self) -> rustic_core::RusticResult<Self::Reader> {
+        match self {
+            SkipOpen::Read(o) => o.open(),
+            SkipOpen::Refuse(p) => Err(refuse_kept(p)),
+        }
+    }
+    fn open_with_holes(self) -> rustic_core::RusticResult<rustic_core::SourceReader<Self::Reader>> {
+        match self {
+            SkipOpen::Read(o) => o.open_with_holes(),
+            SkipOpen::Refuse(p) => Err(refuse_kept(p)),
+        }
+    }
+}
+
+fn refuse_kept(path: String) -> Box<rustic_core::RusticError> {
+    rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput,
+        format!("{KEPT_UNREADABLE} larger than --skip-larger-than, and HEAD's version can't be kept without reading it"))
+        .attach_context("path", path)
+}
+
+struct SkipIter<I> {
+    inner: I,
+    skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
+}
+
+impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntry<O>>>> Iterator for SkipIter<I> {
+    type Item = rustic_core::RusticResult<rustic_core::ReadSourceEntry<SkipOpen<O>>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let e = match self.inner.next()? {
+                Err(e) => return Some(Err(e)),
+                Ok(e) => e,
+            };
+            if !e.node.is_file() {
+                return Some(Ok(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) }));
+            }
+            match self.skip.get(&e.path) {
+                None => return Some(Ok(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) })),
+                // (HEAD's node: its name is this entry's, its metadata HEAD's, so the comparison matches it)
+                Some(Some(head)) => {
+                    let p = e.path.to_string_lossy().into_owned();
+                    return Some(Ok(rustic_core::ReadSourceEntry { path: e.path, node: head.clone(), open: Some(SkipOpen::Refuse(p)) }));
+                }
+                // (HEAD has no version: left out, and reported)
+                Some(None) => continue,
+            }
+        }
+    }
+}
+
+impl rustic_core::ReadSource for KeepSkipped {
+    type Open = SkipOpen<<rustic_core::LocalSource as rustic_core::ReadSource>::Open>;
+    type Iter = SkipIter<<rustic_core::LocalSource as rustic_core::ReadSource>::Iter>;
+    fn size(&self) -> rustic_core::RusticResult<Option<u64>> {
+        self.inner.size()
+    }
+    fn entries(&self) -> Self::Iter {
+        SkipIter { inner: self.inner.entries(), skip: self.skip.clone() }
+    }
+    fn strict_entries(&self) -> Self::Iter {
+        SkipIter { inner: self.inner.strict_entries(), skip: self.skip.clone() }
+    }
+}
+
+/// `push`'s report of the files its backup skipped: `--json` `skipped` ({path, class: too-large, kept}, the first
+/// REPORT_CAP) and `skipped_total`, or a plain summary. Nothing when there were none.
+fn report_skips(out: &mut Out) {
+    let Some(k) = LAST_SKIPS.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let (list, total) = k.report();
+    out.put("skipped", list);
+    out.put("skipped_total", total);
+    let names: Vec<String> = k.files.iter().take(SUMMARY_CAP)
+        .map(|f| format!("{} ({})", f.rel, if f.head.is_some() { "too-large, HEAD's version kept" } else { "too-large, not in HEAD: left out" })).collect();
+    let more = total.saturating_sub(names.len() as u64);
+    out.say(format!("{total} file(s) larger than {} were not read: {}{}", human(k.limit), names.join(", "),
+        if more > 0 { format!(", and {more} more") } else { String::new() }));
+}
+
+/// `pull`'s report of the files restored at an older version: those the restored snapshot's skipped-files record says
+/// kept HEAD's version, under the pulled path `rel` (volume-relative; "" for all), as `--json` `stale` ({path, class:
+/// too-large}, the first REPORT_CAP) and `stale_total`, or a plain summary. Nothing when there are none.
+fn report_stale(snap: &SnapshotFile, rel: &str, out: &mut Out) -> Result<()> {
+    let Some(r) = skip_record(snap)? else { return Ok(()) };
+    let under = |p: &str| rel.is_empty() || p == rel || p.strip_prefix(rel).is_some_and(|t| t.starts_with('/'));
+    let listed: Vec<&SkipRecordFile> = r.files.iter().filter(|f| f.kept && under(&f.path)).collect();
+    // (the record lists the first files only: a whole pull counts them all; a sub-path pull, those listed, marked
+    //  incomplete when the record was cut)
+    let truncated = (r.files.len() as u64) < r.count;
+    let total = if rel.is_empty() { r.kept_count } else { listed.len() as u64 };
+    if total == 0 {
+        return Ok(());
+    }
+    let list: Vec<serde_json::Value> = listed.iter().take(progress::REPORT_CAP)
+        .map(|f| serde_json::json!({ "path": redact::scrub(&f.path), "class": progress::Class::TooLarge })).collect();
+    out.put("stale", list);
+    out.put("stale_total", total);
+    if truncated && !rel.is_empty() {
+        out.put("stale_incomplete", true);
+    }
+    let names: Vec<String> = listed.iter().take(SUMMARY_CAP).map(|f| format!("{} (too-large)", f.path)).collect();
+    let more = total.saturating_sub(names.len() as u64);
+    out.say(format!("{total} file(s) restored at an older version (larger than the push's --skip-larger-than): {}{}",
+        names.join(", "), if more > 0 { format!(", and {more} more") } else { String::new() }));
+    Ok(())
+}
+
+// ---------- the per-file push report (#1082) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportKind {
+    /// Files a backup couldn't read (`unreadable`).
+    Unreadable,
+    /// Files over `push --skip-larger-than` (`skipped`).
+    Skipped,
+}
+
+/// A push, sync or status refused because some files couldn't be backed up, with each file's path and class. Its
+/// message (stderr, and `--json` `error`) names no file: the paths are the person's data, so they go only to stdout,
+/// as the `--json` list `unreadable` or `skipped` (each `{path, class}`, a path never a key; the first
+/// `progress::REPORT_CAP`), with `unreadable_total` or `skipped_total`; or as a short plain summary.
+#[derive(Debug)]
+struct FileReport {
+    kind: ReportKind,
+    dir: PathBuf,
+    report: progress::Report,
+}
+
+/// The paths the plain summary names; the rest are counted.
+const SUMMARY_CAP: usize = 10;
+
+impl std::fmt::Display for FileReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            ReportKind::Unreadable => write!(f, "{} file(s) or folder(s) in {} could not be read; nothing was committed. Fix their \
+                permissions, or move them out of the folder", self.report.total, self.dir.display()),
+            ReportKind::Skipped => write!(f, "{} file(s) in {} are larger than --skip-larger-than; nothing was committed. Move \
+                them out of the folder, or raise the limit", self.report.total, self.dir.display()),
+        }
+    }
+}
+
+impl std::error::Error for FileReport {}
+
+impl FileReport {
+    fn keys(&self) -> (&'static str, &'static str) {
+        match self.kind {
+            ReportKind::Unreadable => ("unreadable", "unreadable_total"),
+            ReportKind::Skipped => ("skipped", "skipped_total"),
+        }
+    }
+    /// The entries as output: each path scrubbed of the credentials as a value (before it is serialized, so no JSON
+    /// escaping can hide a copy from the scrub of the whole output).
+    fn entries(&self) -> Vec<serde_json::Value> {
+        self.report.entries.iter().map(|e| serde_json::json!({ "path": e.path.as_deref().map(redact::scrub), "class": e.class })).collect()
+    }
+    /// The plain summary: the first SUMMARY_CAP paths with their classes, and how many more.
+    fn summary(&self) -> String {
+        let what = match self.kind { ReportKind::Unreadable => "could not be read", ReportKind::Skipped => "are too large" };
+        let names: Vec<String> = self.report.entries.iter().take(SUMMARY_CAP)
+            .map(|e| format!("{} ({})", e.path.as_deref().unwrap_or("(no path given)"), e.class.as_str())).collect();
+        let more = self.report.total.saturating_sub(names.len() as u64);
+        let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+        redact::scrub(&format!("{} file(s) {what}: {}{tail}", self.report.total, names.join(", ")))
+    }
+    /// Into the output: the list and total (`--json`) or the summary (plain, on stdout).
+    fn put(&self, out: &mut Out) {
+        let (list, total) = self.keys();
+        out.put(list, self.entries());
+        out.put(total, self.report.total);
+        out.say(self.summary());
+    }
+}
+
+/// `--skip-larger-than`'s SIZE: bytes, or a number with K, M, G or T (powers of 1024; a trailing B or iB is allowed).
+fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let t = s.trim();
+    let u = t.to_ascii_uppercase();
+    let u = u.strip_suffix("IB").or_else(|| u.strip_suffix('B')).unwrap_or(&u);
+    let (num, shift) = match u.chars().last() {
+        Some('K') => (&u[..u.len() - 1], 10),
+        Some('M') => (&u[..u.len() - 1], 20),
+        Some('G') => (&u[..u.len() - 1], 30),
+        Some('T') => (&u[..u.len() - 1], 40),
+        _ => (u, 0),
+    };
+    let n: u64 = num.parse().map_err(|_| format!("{t:?} isn't a size: bytes, or a number with K, M, G or T (e.g. 500M)"))?;
+    n.checked_mul(1u64 << shift).ok_or_else(|| format!("{t:?} is too large"))
+}
+
+/// The regular files under `dir` larger than `max` bytes (apparent size, st_size, by lstat: strictly greater, as
+/// rustic's --exclude-larger-than), as (path relative to `dir`, size), in path order. A metadata-only walk: no file is
+/// opened, no symlink followed. A folder that can't be listed is passed over here: the backup reports it unreadable.
+struct Big {
+    files: Vec<(String, u64)>,
+}
+
+fn larger_than(dir: &Path, max: u64) -> Big {
+    let mut files = vec![];
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(dir.join(&rel)) else { continue };
+        for e in rd.filter_map(|e| e.ok()) {
+            let Ok(md) = e.metadata() else { continue };
+            let p = rel.join(e.file_name());
+            if md.is_dir() {
+                stack.push(p);
+            } else if md.is_file() && md.len() > max {
+                files.push((p.to_string_lossy().into_owned(), md.len()));
+            }
+        }
+    }
+    files.sort();
+    Big { files }
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
@@ -1397,6 +1795,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         let dry = backup(s, &dir, hs.as_deref(), true, hash)?;
         out.say(format!("plan: {}", plan_line(&dry)));
         out.put("plan", &dry.summary);
+        report_skips(out);
         return Ok(Ok(()));
     }
     // (resume: a push killed mid-upload leaves packs that no index names yet; the marker says so, and the next push
@@ -1424,6 +1823,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
     }
     set_base(s.c, &dir, &id)?;
+    report_skips(out);
     out.say(format!("pushed: {}", plan_line(&snap)));
     out.put("summary", &snap.summary);
     out.say(format!("pushed {}: HEAD {} -> {} (generation {})", dir.display(), hs.as_deref().map(short).unwrap_or("none"), short(&id), new.generation));
@@ -2238,6 +2638,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     let (counts, bytes, stamp) = restored?;
     out.put("restore_files", counts);
     out.say(format!("plan: {} to restore", human(bytes)));
+    report_stale(&snap, rel, out)?;
     out.put("restore_bytes", bytes);
     if plan {
         return Ok(());
@@ -3361,7 +3762,8 @@ fn changed_since_subtree(repo: &Repo, prefix: &str, pb: Option<&str>, target: &S
 /// recorded from that read without waiting), `before-probe` (the filesystem's clock is about to be read, before the
 /// verifying reads), `in-trust` (the planner asks whether an existing file is trusted; unless it is, it is stat'ed and
 /// read next), `before-wait` (the proof's racy wait starts), `after-commit` (the restore's pending
-/// rows are committed; the proof is next).
+/// rows are committed; the proof is next), `in-backup-trust` (a backup asks the local index whether a file is the one a
+/// pull wrote; the file is read after, unless it matches).
 #[cfg(feature = "test-index-hooks")]
 fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
     let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
@@ -3374,6 +3776,12 @@ fn test_hook(point: &str, dir: &Path, path: Option<&Path>) {
     //  pull goes on: a change made during the proof's wait)
     let delay = std::env::var("SBCLOUD_TEST_HOOK_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok());
     let act = move || {
+        // (SBCLOUD_TEST_HOOK_REMOVE=1: remove the file instead: one that vanishes between the backup's listing and its
+        //  read, #1082)
+        if std::env::var("SBCLOUD_TEST_HOOK_REMOVE").is_ok_and(|v| v == "1") {
+            let _ = std::fs::remove_file(&f);
+            return;
+        }
         // (SBCLOUD_TEST_HOOK_MTIME=<seconds>: change only the file's mtime, to that, instead)
         if let Some(secs) = std::env::var("SBCLOUD_TEST_HOOK_MTIME").ok().and_then(|v| v.parse::<u64>().ok()) {
             if let Ok(h) = std::fs::OpenOptions::new().write(true).open(&f) {
@@ -3517,6 +3925,10 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
     // (owners are never restored, on this path too: a single file pulled alone, or a system without the local index,
     //  was restored with its recorded owner when run as root)
     ropts.no_ownership = true;
+    // (holes restored as holes (#1082, as CoCalc's rustic backups do): a zero range is punched, not written, so a large
+    //  sparse file doesn't restore at its full size. On Linux a filesystem that can't punch a hole fails the restore
+    //  rather than writing the zeros dense; elsewhere the zeros are written where no hole can be made)
+    ropts.sparse = Some(if cfg!(target_os = "linux") { rustic_core::SparseRestore::ByContentRequired } else { rustic_core::SparseRestore::ByContent });
     let root = running_as_root();
     // (`extra_setid`: entries restored outside the listing whose bits are left out too, a sub-path folder's own, #1001)
     let setid = if root { ls.clone().filter(|r| r.as_ref().is_ok_and(|(_, n)| n.meta.mode.is_some_and(|m| m & GO_MODE_SETID != 0))).count() + extra_setid } else { 0 };
@@ -4180,6 +4592,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     ropts.delete = true;
     let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, 0, out)?;
     out.put("restore_files", counts);
+    report_stale(&snap, "", out)?;
     set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), ..Default::default() })?;
     out.put("pulled", id);
     Ok(())
@@ -4332,9 +4745,17 @@ fn main() {
         if let Cmd::RepairHead { apply, verify, snapshot } = &cli.cmd {
             return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), &mut out);
         }
-        let r = (|| -> Result<i32> { Ok(match &cli.cmd {
+        let r = (|| -> Result<i32> {
+            // (push's size limit: its backups skip the files over it (see `plan_skips`); a keep-both merge commits a
+            //  tree its backup's skipped-files record can't follow, so there a skip fails the push)
+            if let Cmd::Push { skip_larger_than, fail_on_skip, keep_both, .. } = &cli.cmd {
+                let default = if cfg!(target_os = "linux") { DEFAULT_SKIP_LIMIT } else { 0 };
+                SKIP_LIMIT.store(skip_larger_than.unwrap_or(default), std::sync::atomic::Ordering::Relaxed);
+                FAIL_ON_SKIP.store(*fail_on_skip || *keep_both, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(match &cli.cmd {
             Cmd::Init => { init(c, &mut out)?; 0 }
-            Cmd::Push { dir, plan, force: _, hash, keep_both: true } => match keep_both(c, dir, *plan, *hash, &mut out)? {
+            Cmd::Push { dir, plan, force: _, hash, keep_both: true, .. } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
@@ -4388,6 +4809,10 @@ fn main() {
             match credential_refusal(&full) {
                 Some(why) => eprintln!("sb-cloud: {why}\nsb-cloud: {full}"),
                 None => eprintln!("sb-cloud: {full}"),
+            }
+            if let Some(r) = e.downcast_ref::<FileReport>() {
+                // (the files: only on stdout, the list or the plain summary; the message above names none)
+                r.put(&mut out);
             }
             if e.downcast_ref::<HeadProblem>().is_some() {
                 out.put("error", "head");
@@ -4638,5 +5063,219 @@ mod path_tests {
         assert_eq!(strip_vol(&Path::new("volume").join("d").join("a")), "/d/a");
         assert_eq!(strip_vol(Path::new("volumes/x")), "/volumes/x");
         assert_eq!(strip_vol(Path::new("volume")), "/");
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use progress::{Class, Entry, Report, REPORT_CAP};
+
+    fn report(kind: ReportKind, paths: &[&str], class: Class) -> FileReport {
+        let mut r = Report::default();
+        for p in paths {
+            r.add(Entry { path: Some(p.to_string()), class });
+        }
+        FileReport { kind, dir: PathBuf::from("/f"), report: r.sorted() }
+    }
+
+    /// The output a failed command writes: main's handling of the error, then `done`.
+    fn output(json: bool, r: FileReport) -> String {
+        let mut out = Out { json, obj: Default::default(), opened: false };
+        let e: anyhow::Error = r.into();
+        out.put("error", redact::scrub(&e.to_string()));
+        e.downcast_ref::<FileReport>().expect("a FileReport").put(&mut out);
+        let mut w = Vec::new();
+        out.done_to(&mut w).unwrap();
+        String::from_utf8(w).unwrap()
+    }
+
+    /// Every object key in `v`, at any depth.
+    fn keys(v: &serde_json::Value, into: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, x) in m {
+                    into.push(k.clone());
+                    keys(x, into);
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| keys(x, into)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_json_report_lists_paths_as_values_never_keys() {
+        let paths = ["a/b", "c d/e.txt", "path_like_a_key", "zq9"];
+        for (kind, list, total, class) in [
+            (ReportKind::Unreadable, "unreadable", "unreadable_total", Class::Permission),
+            (ReportKind::Skipped, "skipped", "skipped_total", Class::TooLarge),
+        ] {
+            let s = output(true, report(kind, &paths, class));
+            let v: serde_json::Value = serde_json::from_str(&s).expect("one JSON object");
+            let mut ks = vec![];
+            keys(&v, &mut ks);
+            ks.sort();
+            ks.dedup();
+            let mut want = vec!["error", list, total, "path", "class"];
+            want.sort();
+            assert_eq!(ks, want, "{s}");
+            assert_eq!(v[total], 4);
+            let got: Vec<(&str, &str)> = v[list].as_array().unwrap().iter()
+                .map(|e| (e["path"].as_str().unwrap(), e["class"].as_str().unwrap())).collect();
+            assert_eq!(got, paths.iter().map(|p| (*p, class.as_str())).collect::<Vec<_>>());
+            // (the message names no file: it goes to stderr and the stored error record)
+            assert!(paths.iter().all(|p| !v["error"].as_str().unwrap().contains(p)), "{s}");
+        }
+    }
+
+    #[test]
+    fn the_json_report_keeps_the_first_entries_and_the_total() {
+        let names: Vec<String> = (0..REPORT_CAP + 7).map(|i| format!("f{i:04}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let s = output(true, report(ReportKind::Unreadable, &refs, Class::Io));
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["unreadable"].as_array().unwrap().len(), REPORT_CAP);
+        assert_eq!(v["unreadable_total"], REPORT_CAP as u64 + 7);
+    }
+
+    #[test]
+    fn the_plain_summary_names_ten_and_counts_the_rest() {
+        let names: Vec<String> = (0..13).map(|i| format!("f{i:02}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let r = report(ReportKind::Unreadable, &refs, Class::Vanished);
+        let s = r.summary();
+        assert!(s.starts_with("13 file(s) could not be read: f00 (vanished), f01 (vanished)"), "{s}");
+        assert!(s.contains("f09 (vanished)") && !s.contains("f10") && s.ends_with(", and 3 more"), "{s}");
+        // (plain output: no JSON, the summary only)
+        assert_eq!(output(false, r), "");
+        let one = report(ReportKind::Skipped, &["big"], Class::TooLarge).summary();
+        assert_eq!(one, "1 file(s) are too large: big (too-large)");
+    }
+
+    #[test]
+    fn a_path_holding_a_credential_is_scrubbed_in_every_form() {
+        crate::redact::register("FAKEKEYREPORT77");
+        // (a raw copy, one next to characters JSON escapes, and one percent-encoded)
+        let paths = ["d/FAKEKEYREPORT77", "q\"\\/FAKEKEYREPORT77", "e/FAKEKEY%52EPORT77"];
+        let s = output(true, report(ReportKind::Unreadable, &paths, Class::Permission));
+        assert!(!s.contains("FAKEKEYREPORT77") && !s.contains("%52EPORT77") && s.contains("[redacted]"), "{s}");
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["unreadable_total"], 3);
+        let sum = report(ReportKind::Unreadable, &paths, Class::Permission).summary();
+        assert!(!sum.contains("FAKEKEYREPORT77") && sum.contains("[redacted]"), "{sum}");
+    }
+
+    #[test]
+    fn sizes_parse_with_binary_suffixes() {
+        assert_eq!(parse_size("0"), Ok(0));
+        assert_eq!(parse_size("1500"), Ok(1500));
+        assert_eq!(parse_size("2K"), Ok(2048));
+        assert_eq!(parse_size("2k"), Ok(2048));
+        assert_eq!(parse_size("3M"), Ok(3 << 20));
+        assert_eq!(parse_size("3MB"), Ok(3 << 20));
+        assert_eq!(parse_size("3MiB"), Ok(3 << 20));
+        assert_eq!(parse_size("1G"), Ok(1 << 30));
+        assert_eq!(parse_size("1T"), Ok(1 << 40));
+        for bad in ["", "M", "1.5G", "-1", "1X", "1 G B", "99999999999T"] {
+            assert!(parse_size(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn larger_than_lists_regular_files_over_the_limit_only() {
+        let d = std::env::temp_dir().join(format!("sbcloud-larger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("s/t")).unwrap();
+        std::fs::write(d.join("small"), vec![0u8; 10]).unwrap();
+        std::fs::write(d.join("edge"), vec![0u8; 100]).unwrap();
+        std::fs::write(d.join("big"), vec![0u8; 101]).unwrap();
+        std::fs::write(d.join("s/t/big2"), vec![0u8; 500]).unwrap();
+        // (a symlink to a big file is not followed)
+        std::os::unix::fs::symlink(d.join("big"), d.join("link")).unwrap();
+        let r = larger_than(&d, 100);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(r.files, vec![("big".to_string(), 101), ("s/t/big2".to_string(), 500)]);
+    }
+
+    fn skips(n: usize) -> Skips {
+        let node = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new("x"), rustic_core::repofile::NodeType::File, Default::default());
+        Skips { limit: 1000, files: (0..n).map(|i| Skipped { rel: format!("d/f{i:04}"), size: 2000 + i as u64, head: (i % 2 == 0).then(|| node.clone()) }).collect() }
+    }
+
+    fn snap_with(description: Option<String>) -> SnapshotFile {
+        let mut s = SnapshotFile::default();
+        s.description = description;
+        s
+    }
+
+    #[test]
+    fn the_skipped_files_record_round_trips_capped_and_a_malformed_one_is_an_error() {
+        let k = skips(SKIP_RECORD_CAP + 3);
+        let d = k.description();
+        assert!(d.starts_with(SKIP_MARKER));
+        let r = skip_record(&snap_with(Some(d))).unwrap().expect("a record");
+        assert_eq!(r.count, SKIP_RECORD_CAP as u64 + 3);
+        assert_eq!(r.kept_count, (SKIP_RECORD_CAP as u64 + 3).div_ceil(2));
+        assert_eq!(r.files.len(), SKIP_RECORD_CAP);
+        assert_eq!(r.files[0], SkipRecordFile { path: "d/f0000".into(), size: 2000, kept: true });
+        assert_eq!(r.files[1].kept, false);
+        // (none, or another description: no record)
+        assert!(skip_record(&snap_with(None)).unwrap().is_none());
+        assert!(skip_record(&snap_with(Some("a note".into()))).unwrap().is_none());
+        // (the marker with anything that isn't a valid record: an error, never "nothing skipped")
+        for bad in ["", "{", "{}", r#"{"max_file_bytes":1,"count":0,"kept_count":0,"files":[{"path":"a","size":2,"kept":true}]}"#,
+                    r#"{"max_file_bytes":1,"count":1,"kept_count":2,"files":[]}"#,
+                    r#"{"max_file_bytes":1,"count":1,"kept_count":1,"files":[],"extra":1}"#] {
+            assert!(skip_record(&snap_with(Some(format!("{SKIP_MARKER}{bad}")))).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    fn stale_out(snap: &SnapshotFile, rel: &str) -> serde_json::Value {
+        let mut out = Out { json: true, obj: Default::default(), opened: false };
+        report_stale(snap, rel, &mut out).unwrap();
+        let mut w = Vec::new();
+        out.done_to(&mut w).unwrap();
+        serde_json::from_slice(&w).unwrap()
+    }
+
+    #[test]
+    fn a_pull_reports_the_kept_files_as_stale_values_never_keys() {
+        let snap = snap_with(Some(skips(5).description()));
+        let v = stale_out(&snap, "");
+        assert_eq!(v["stale_total"], 3);
+        let paths: Vec<&str> = v["stale"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["d/f0000", "d/f0002", "d/f0004"]);
+        assert!(v["stale"].as_array().unwrap().iter().all(|e| e["class"] == "too-large"));
+        let mut ks = vec![];
+        keys(&v, &mut ks);
+        ks.sort();
+        ks.dedup();
+        assert_eq!(ks, ["class", "path", "stale", "stale_total"]);
+        // (a sub-path pull: only the files under it; none: nothing at all)
+        assert_eq!(stale_out(&snap, "d/f0002")["stale_total"], 1);
+        assert_eq!(stale_out(&snap, "d")["stale_total"], 3);
+        assert_eq!(stale_out(&snap, "e"), serde_json::json!({}));
+        assert_eq!(stale_out(&snap, "d/f000"), serde_json::json!({}));
+        assert_eq!(stale_out(&snap_with(None), ""), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_stale_path_holding_a_credential_is_scrubbed() {
+        crate::redact::register("FAKEKEYSTALE55");
+        let mut k = skips(1);
+        k.files[0].rel = "x/FAKEKEYSTALE55".into();
+        let s = stale_out(&snap_with(Some(k.description())), "").to_string();
+        assert!(!s.contains("FAKEKEYSTALE55") && s.contains("[redacted]"), "{s}");
+        let (list, _) = k.report();
+        assert!(!serde_json::Value::Array(list).to_string().contains("FAKEKEYSTALE55"));
+    }
+
+    #[test]
+    fn a_kept_file_the_backup_would_read_is_classed_too_large() {
+        let e = refuse_kept("/f/big".into());
+        assert_eq!(Class::of_message(&e.display_log()), Class::TooLarge);
+        assert_eq!(e.context_value("path"), Some("/f/big"));
     }
 }

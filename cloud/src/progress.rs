@@ -11,13 +11,19 @@
 //! The phases come from the CLI itself (`plan`, `commit`) and from rustic_core's progress bars, named by their prefix:
 //! restoring file contents is `restore`, setting metadata `metadata`, backing up `upload`, `repair-head`'s checks
 //! `verify`, index and snapshot reads `read`. Nothing is written unless `--progress` was given.
+//!
+//! Whether or not `--progress` was given, every bar also collects the files a backup couldn't read (rustic_core's
+//! `RusticProgress::error` hook): their paths and a fixed class each, never the error's own text (#1082). A push or sync
+//! that had any reports them (`--json` `unreadable`) and commits nothing. No progress line ever names a path.
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustic_core::{Progress, ProgressBars, ProgressType, RusticProgress};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -78,6 +84,166 @@ pub fn done(exit_code: i32, ended: Option<(u64, String)>) {
     emit(v);
 }
 
+// ---------- the files a backup couldn't read (#1082) ----------
+
+/// The entries a report keeps (in `--json`); the total counts every one.
+pub const REPORT_CAP: usize = 100;
+
+/// Why a file wasn't in a backup: a fixed set, so no error text (an OS message, a path inside one) ever reaches the
+/// output. Anything not known for sure is `io`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Class {
+    /// EACCES or EPERM: the file or folder can't be read by this user.
+    Permission,
+    /// ENOENT: it was listed, then gone before it was read (removed or renamed during the backup).
+    Vanished,
+    /// Any other failure, or one whose cause isn't known.
+    Io,
+    /// Not something a backup can read as a file or folder: ENOTDIR, EISDIR, ENXIO (a socket or device), ELOOP, or a
+    /// filesystem loop.
+    NotAFile,
+    /// Larger than `push --skip-larger-than`.
+    TooLarge,
+}
+
+impl Class {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Permission => "permission",
+            Class::Vanished => "vanished",
+            Class::Io => "io",
+            Class::NotAFile => "not-a-file",
+            Class::TooLarge => "too-large",
+        }
+    }
+    /// The class of an OS error number.
+    pub fn of_errno(errno: i32) -> Class {
+        match errno {
+            libc::EACCES | libc::EPERM => Class::Permission,
+            libc::ENOENT => Class::Vanished,
+            libc::ENOTDIR | libc::EISDIR | libc::ENXIO | libc::ELOOP => Class::NotAFile,
+            _ => Class::Io,
+        }
+    }
+    /// The class of a failure rustic_core reported: the OS error number it carries (`(os error N)`, std's form, which
+    /// rustic's message keeps from its cause), else a filesystem loop (the walker's own error, no number), else `io`.
+    /// The message is only looked at here; it is never kept.
+    pub fn of_message(message: &str) -> Class {
+        // (a file push --skip-larger-than kept at HEAD's version that the backup would read after all)
+        if message.contains(crate::KEPT_UNREADABLE) {
+            return Class::TooLarge;
+        }
+        // (the last number given: the innermost cause)
+        if let Some(n) = message.rmatch_indices("(os error ").find_map(|(i, m)| {
+            let rest = &message[i + m.len()..];
+            let end = rest.find(')')?;
+            rest[..end].parse::<i32>().ok()
+        }) {
+            return Class::of_errno(n);
+        }
+        if message.contains("File system loop found") {
+            return Class::NotAFile;
+        }
+        Class::Io
+    }
+}
+
+/// One file a report names: its path relative to the folder (`.` for the folder itself; `None` when rustic named no
+/// path) and its class. Both are values: a path is never an object key (the #1081 guard).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Entry {
+    pub path: Option<String>,
+    pub class: Class,
+}
+
+/// The first `REPORT_CAP` entries and the count of all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub entries: Vec<Entry>,
+    pub total: u64,
+}
+
+impl Report {
+    pub fn add(&mut self, e: Entry) {
+        self.total += 1;
+        if self.entries.len() < REPORT_CAP {
+            self.entries.push(e);
+        }
+    }
+    /// The kept entries in path order (workers report in any order).
+    pub fn sorted(mut self) -> Report {
+        self.entries.sort();
+        self
+    }
+}
+
+/// The folder a backup reads (as given and canonical), whose prefix is dropped from the paths it reports; and the
+/// report so far.
+struct Collect {
+    roots: Vec<PathBuf>,
+    report: Report,
+}
+
+static FAILED: OnceLock<Mutex<Collect>> = OnceLock::new();
+
+fn failed() -> &'static Mutex<Collect> {
+    FAILED.get_or_init(|| Mutex::new(Collect { roots: vec![], report: Report::default() }))
+}
+
+/// A backup of `root` starts: an empty report.
+pub fn collect_start(root: &Path) {
+    let mut roots = vec![root.to_path_buf()];
+    if let Ok(c) = std::fs::canonicalize(root) {
+        if c != root {
+            roots.push(c);
+        }
+    }
+    *failed().lock().unwrap_or_else(|e| e.into_inner()) = Collect { roots, report: Report::default() };
+}
+
+/// The report since `collect_start`, emptied.
+pub fn collect_take() -> Report {
+    std::mem::take(&mut failed().lock().unwrap_or_else(|e| e.into_inner()).report).sorted()
+}
+
+/// `item` (a path rustic_core reported) relative to one of `roots`; the path itself when it is under none.
+fn relative(roots: &[PathBuf], item: &str) -> String {
+    let p = Path::new(item);
+    for r in roots {
+        if let Ok(rel) = p.strip_prefix(r) {
+            let s = rel.to_string_lossy();
+            return if s.is_empty() { ".".into() } else { s.into_owned() };
+        }
+    }
+    item.to_string()
+}
+
+/// rustic_core's report of a file it couldn't read: kept as {path, class}, the message dropped.
+fn record_error(item: Option<&str>, message: &str) {
+    let class = Class::of_message(message);
+    let mut c = failed().lock().unwrap_or_else(|e| e.into_inner());
+    let path = item.map(|i| relative(&c.roots, i));
+    c.report.add(Entry { path, class });
+}
+
+/// A bar that shows nothing (no `--progress`) but still collects the files a backup couldn't read.
+#[derive(Clone, Copy, Debug)]
+struct Silent;
+
+impl RusticProgress for Silent {
+    fn is_hidden(&self) -> bool {
+        true
+    }
+    fn set_length(&self, _len: u64) {}
+    fn set_title(&self, _title: &str) {}
+    fn inc(&self, _inc: u64) {}
+    fn finish(&self) {}
+    fn error(&self, item: Option<&str>, _during: &str, message: &str) {
+        record_error(item, message);
+    }
+}
+
 /// The phase a rustic_core progress bar stands for, by its prefix.
 fn phase_of(prefix: &str) -> &'static str {
     match prefix {
@@ -96,7 +262,7 @@ pub struct JsonBars;
 impl ProgressBars for JsonBars {
     fn progress(&self, progress_type: ProgressType, prefix: &str) -> Progress {
         if !on() {
-            return Progress::hidden();
+            return Progress::new(Silent);
         }
         let phase = phase_of(prefix);
         emit(json!({ "phase": phase }));
@@ -154,6 +320,10 @@ impl RusticProgress for JsonProgress {
         s.total = Some(len);
     }
     fn set_title(&self, _title: &str) {}
+    // (collected, never written as a progress line: a path is the person's data)
+    fn error(&self, item: Option<&str>, _during: &str, message: &str) {
+        record_error(item, message);
+    }
     fn inc(&self, inc: u64) {
         let mut s = self.st.lock().unwrap_or_else(|e| e.into_inner());
         s.done += inc;
@@ -191,6 +361,71 @@ impl RusticProgress for JsonProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failures_map_to_fixed_classes_by_errno() {
+        assert_eq!(Class::of_errno(libc::EACCES), Class::Permission);
+        assert_eq!(Class::of_errno(libc::EPERM), Class::Permission);
+        assert_eq!(Class::of_errno(libc::ENOENT), Class::Vanished);
+        for e in [libc::ENOTDIR, libc::EISDIR, libc::ENXIO, libc::ELOOP] {
+            assert_eq!(Class::of_errno(e), Class::NotAFile);
+        }
+        assert_eq!(Class::of_errno(libc::EIO), Class::Io);
+        assert_eq!(Class::of_errno(libc::ENOSPC), Class::Io);
+        // (rustic's messages, as its display_log writes them)
+        let msg = |os: &str| format!("Error: Failed to open file at `/v/a`. (kind: related to input/output): caused by: {os}");
+        assert_eq!(Class::of_message(&msg("Permission denied (os error 13)")), Class::Permission);
+        assert_eq!(Class::of_message(&msg("No such file or directory (os error 2)")), Class::Vanished);
+        assert_eq!(Class::of_message(&msg("Input/output error (os error 5)")), Class::Io);
+        assert_eq!(Class::of_message("Error: Failed to read source path. File system loop found: /a/b points to an ancestor /a"), Class::NotAFile);
+        // (no number: io; a path that looks like a number isn't taken for one)
+        assert_eq!(Class::of_message("Error: something else (os error x)"), Class::Io);
+        assert_eq!(Class::of_message(""), Class::Io);
+        // (the innermost cause wins)
+        assert_eq!(Class::of_message("a (os error 5): caused by: b (os error 13)"), Class::Permission);
+    }
+
+    #[test]
+    fn classes_serialize_as_the_fixed_names() {
+        for (c, n) in [(Class::Permission, "permission"), (Class::Vanished, "vanished"), (Class::Io, "io"), (Class::NotAFile, "not-a-file"), (Class::TooLarge, "too-large")] {
+            assert_eq!(serde_json::to_value(c).unwrap(), json!(n));
+            assert_eq!(c.as_str(), n);
+        }
+    }
+
+    #[test]
+    fn a_report_keeps_the_first_entries_and_counts_all() {
+        let mut r = Report::default();
+        for i in 0..(REPORT_CAP + 50) {
+            r.add(Entry { path: Some(format!("f{i:04}")), class: Class::Io });
+        }
+        assert_eq!(r.total, (REPORT_CAP + 50) as u64);
+        assert_eq!(r.entries.len(), REPORT_CAP);
+        assert_eq!(r.entries[0].path.as_deref(), Some("f0000"));
+    }
+
+    #[test]
+    fn the_hook_keeps_relative_paths_and_classes_but_never_the_message() {
+        collect_start(Path::new("/no/such/root"));
+        let bars = JsonBars;
+        let p = bars.progress(ProgressType::Bytes, "backing up...");
+        p.error(Some("/no/such/root/b/secret.txt"), "archival", "Error: Failed to open file at `/no/such/root/b/secret.txt` MESSAGE-TEXT (os error 13)");
+        p.error(Some("/no/such/root/a"), "scan", "gone (os error 2)");
+        p.error(Some("/no/such/root"), "scan", "x");
+        p.error(None, "scan", "y");
+        let r = collect_take();
+        assert_eq!(r.total, 4);
+        let v = serde_json::to_string(&r.entries).unwrap();
+        assert!(!v.contains("MESSAGE-TEXT") && !v.contains("/no/such"), "{v}");
+        assert_eq!(r.entries, vec![
+            Entry { path: None, class: Class::Io },
+            Entry { path: Some(".".into()), class: Class::Io },
+            Entry { path: Some("a".into()), class: Class::Vanished },
+            Entry { path: Some("b/secret.txt".into()), class: Class::Permission },
+        ]);
+        // (taken: the next backup starts empty)
+        assert_eq!(collect_take().total, 0);
+    }
 
     #[test]
     fn rustic_progress_bars_map_to_phases() {

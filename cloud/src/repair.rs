@@ -137,8 +137,9 @@ struct Cand {
 }
 
 /// Depth along parents for every snapshot (a parent the volume doesn't have counts as depth 0; a loop, which content
-/// addressing rules out, is cut).
-fn depths(parents: &BTreeMap<String, Option<String>>) -> BTreeMap<String, u64> {
+/// addressing rules out, is cut). `known`: the depths forget recorded for kept snapshots next to removed history, so
+/// a walk that reaches one goes on from its depth rather than from 0 (#1082).
+fn depths(parents: &BTreeMap<String, Option<String>>, known: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
     for start in parents.keys() {
         let mut chain = vec![];
@@ -147,6 +148,11 @@ fn depths(parents: &BTreeMap<String, Option<String>>) -> BTreeMap<String, u64> {
         let mut base = 0;
         while let Some(id) = cur {
             if let Some(&d) = out.get(&id) {
+                base = d;
+                break;
+            }
+            if let Some(&d) = known.get(&id).filter(|_| parents.contains_key(&id)) {
+                out.insert(id, d);
                 base = d;
                 break;
             }
@@ -221,6 +227,8 @@ fn why(v: &rustic_core::SnapshotVerification) -> String {
 pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, out: &mut Out) -> Result<i32> {
     writable()?;
     let raw = read_raw_head(&s.op)?;
+    // (a forgotten snapshot is never a candidate: HEAD is never re-pointed at history that was removed, #1082)
+    let forgotten = s.forgotten()?.clone();
     // (everything from the volume: no local cache, and every index file listed, not HEAD's list)
     let repo = s.c.open_uncached()?;
     out.put("verify", verify.name());
@@ -242,9 +250,14 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("unreadable_snapshots", &unreadable);
     let bases = registered_bases(&s.op);
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
-    let depth = depths(&parents);
+    let depth = depths(&parents, &forgotten.depths());
     let with_children: std::collections::BTreeSet<String> = parents.values().flatten().cloned().collect();
-    let mut cands: Vec<Cand> = snaps.iter().map(|x| {
+    let skipped: Vec<String> = snaps.iter().map(|x| x.id.to_hex().to_string()).filter(|id| forgotten.contains(id)).collect();
+    if !skipped.is_empty() {
+        out.say(format!("skipped: {} forgotten snapshot(s) (removed from history)", skipped.len()));
+    }
+    out.put("forgotten_skipped", skipped.len());
+    let mut cands: Vec<Cand> = snaps.iter().filter(|x| !forgotten.contains(&x.id.to_hex().to_string())).map(|x| {
         let id = x.id.to_hex().to_string();
         Cand {
             tree: x.tree, parent: x.parent.map(|p| p.to_hex().to_string()), time: x.time.timestamp().as_second(),
@@ -304,6 +317,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
         let c = match matching.as_slice() {
             [c] => (*c).clone(),
+            [] if forgotten.forgotten.iter().any(|t| t.id.starts_with(p)) => bail!("snapshot {p} was removed from history (forgotten); HEAD can't be set to it"),
             [] => bail!("no snapshot {p} in the volume"),
             _ => bail!("{p} names {} snapshots; give more of the id", matching.len()),
         };
@@ -409,11 +423,21 @@ mod tests {
 
     #[test]
     fn depth_is_the_position_in_history() {
-        let d = depths(&p(&[("a", None), ("b", Some("a")), ("c", Some("b")), ("l", Some("b")), ("x", Some("gone"))]));
+        let none = BTreeMap::new();
+        let d = depths(&p(&[("a", None), ("b", Some("a")), ("c", Some("b")), ("l", Some("b")), ("x", Some("gone"))]), &none);
         assert_eq!((d["a"], d["b"], d["c"], d["l"]), (1, 2, 3, 3));
         assert_eq!(d["x"], 1, "a parent the volume doesn't have counts as depth 0");
-        let d = depths(&p(&[("a", Some("b")), ("b", Some("a"))]));
+        let d = depths(&p(&[("a", Some("b")), ("b", Some("a"))]), &none);
         assert!(d["a"] <= 2 && d["b"] <= 2, "a loop is cut");
+    }
+
+    #[test]
+    fn depth_goes_on_from_what_forget_recorded_across_removed_history() {
+        // (k's parent was forgotten and deleted; forget recorded k at depth 40: its children rank above an orphan of
+        //  depth 3, as before the deletion)
+        let known: BTreeMap<String, u64> = [("k".to_string(), 40)].into();
+        let d = depths(&p(&[("k", Some("deleted")), ("h", Some("k")), ("o1", None), ("o2", Some("o1")), ("o3", Some("o2"))]), &known);
+        assert_eq!((d["k"], d["h"], d["o3"]), (40, 41, 3));
     }
 
     fn cand(id: &str, depth: u64, has_children: bool, registered: bool, time: i64) -> Cand {

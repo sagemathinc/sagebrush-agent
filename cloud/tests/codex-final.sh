@@ -2900,6 +2900,256 @@ itempr11() { # backlog of #1093: --skip-larger-than 0 counts every nonempty file
   [ -z "$(ls P | grep '^odd')" ] || fail "the oversized odd-named file was uploaded and restored"
 }
 
+# ---------- forget, prune and squash (#1082 PR ii) ----------
+# (rows that age objects use the hooks build's SBCLOUD_TEST_SERVER_CLOCK_SHIFT: the server's clock as read, moved on)
+logids() { $B --json log -n 1000 | python3 -c 'import json,sys;print(" ".join(r["snapshot"] for r in json.load(sys.stdin)["log"]))'; }
+pushes() { local i; for i in $(seq "$1"); do echo "v$i-$RANDOM$RANDOM" > A/x; expect 0 $B push A || return 1; done; }
+aged() { local d=$1; shift; SBCLOUD_TEST_SERVER_CLOCK_SHIFT=$d "$@"; }
+# (the plan in --json file $1 as "action reasons id" lines, reasons joined by +)
+planrows() { python3 -c 'import json,sys
+for r in json.load(open(sys.argv[1]))["plan"]: print(r["action"], "+".join(r["reasons"]), r["snapshot"])' "$1"; }
+# (the fake S3's bucket lock rule, on a loopback endpoint only: "lock PREFIX SECS" refuses deletes under the volume's
+#  PREFIX of objects younger than SECS, "unlock" lifts it; elsewhere it fails and the caller skips that part)
+fakectl() { python3 -I - "$@" <<'PYC'
+import http.client, os, re, sys, urllib.parse
+ep = [m.group(1).strip("\"'") for m in (re.match(r"\s*s3_endpoint\s*[:=]\s*(.*?)\s*$", l) for l in open(os.environ["SBCLOUD_CREDS"])) if m][0]
+u = urllib.parse.urlparse(ep)
+if u.scheme != "http" or u.hostname != "127.0.0.1": sys.exit(9)
+q = "" if sys.argv[1] == "unlock" else "?" + urllib.parse.urlencode({"prefix": "vols/%s/%s" % (os.environ["SBCLOUD_NAME"], sys.argv[2]), "secs": sys.argv[3]})
+c = http.client.HTTPConnection(u.netloc, timeout=10); c.request("PUT", "/__ctl__/" + sys.argv[1] + q, body=b"")
+sys.exit(0 if c.getresponse().status == 200 else 1)
+PYC
+}
+# (JSON file $1's keys are all forget/prune/squash summary fields: a path is never a key)
+RETENTION_KEYS="layout server_time applied head snapshot generation host time index plan action reasons counts snapshots
+  kept forget forgotten_earlier bases_expired snapshot_files delete wait after trash_lost removal state bytes_until
+  repository_bytes prune used_bytes unused_bytes repack_packs repack_bytes repack_unused_bytes unused_packs
+  partly_used_packs kept_packs unreferenced_packs unreferenced_bytes marked_delete_packs marked_delete_bytes
+  marked_kept_packs recovered_packs index_files index_files_rewritten packs_within_grace snapshot_files_deleted
+  snapshot_files_refused prune_result packs_deleted pack_bytes_deleted index_files_deleted packs_kept pack_bytes_kept
+  index_files_kept head_index_updated grace newest named refused head-moved error"
+
+itemrt1() { # forget --policy counts only HEAD's history: 8 newer orphans (pushes that lost the race for HEAD) never
+            # fill a keep-last slot, are kept within the grace and forgotten past it; readers hide forgotten ids at once
+  needhooks || return 1
+  pushes 11 || return 1                                  # (12 in HEAD's history)
+  s3 get HEAD > head.keep || { fail "reading HEAD failed"; return 1; }
+  pushes 8 || return 1
+  s3 put HEAD head.keep || { fail "putting HEAD back failed"; return 1; }   # (the 8 newer ones are orphans now)
+  expect 0 $B pull --to A --delete || return 1          # (the folder's registered base: HEAD again, not an orphan)
+  local hist; hist=($(logids)) || return 1
+  [ ${#hist[@]} = 12 ] || { fail "history has ${#hist[@]} snapshots, wanted 12"; return 1; }
+  expect 0 $SBH --json forget "$SBCLOUD_NAME" --keep-last 8 --apply || return 1
+  planrows out.txt > plan1 || return 1
+  [ "$(grep -c '^kept grace ' plan1)" = 8 ] || { fail "the 8 orphans aren't kept within the grace: $(grep -v history plan1 | head -n 3)"; return 1; }
+  local i
+  for i in 0 1 2 3 4 5 6 7; do grep -q "^kept .*policy last.* ${hist[$i]}$\|^kept HEAD ${hist[$i]}$" plan1 || { fail "history snapshot $i isn't kept by the policy"; return 1; }; done
+  for i in 8 9 10 11; do grep -q "^forget policy ${hist[$i]}$" plan1 || { fail "history snapshot $i isn't forgotten"; return 1; }; done
+  # (past the grace: the orphans go, the 8 newest of history stay)
+  expect 0 aged 3d $SBH --json forget "$SBCLOUD_NAME" --keep-last 8 --apply || return 1
+  planrows out.txt > plan2 || return 1
+  [ "$(grep -c '^forget orphan ' plan2)" = 8 ] && [ "$(grep -c '^kept ' plan2)" = 8 ] || { fail "past the grace: $(sort plan2 | cut -c1-30 | uniq -c)"; return 1; }
+  # (readers: log lists the 8 and says history was removed; HEAD~8, and --rev of a forgotten one, are refused)
+  [ "$(logids | wc -w)" = 8 ] || { fail "log lists $(logids | wc -w) snapshots"; return 1; }
+  expect 0 $B log || return 1; grep -q "history before this point was removed" out.txt || { fail "log doesn't say history was removed"; return 1; }
+  expect 0 $B --json log x || return 1; [ "$(python3 -c 'import json,sys;print(len(json.load(open("out.txt"))["versions"]))')" -le 8 ] || { fail "log x lists forgotten versions"; return 1; }
+  expect 0 $B cat x --rev HEAD~7 || return 1
+  expect_fail $B cat x --rev HEAD~8 || return 1; grep -q "removed" err.txt || { fail "HEAD~8: $(cat err.txt)"; return 1; }
+  for c in "cat x" "ls" "pull x --to Q"; do
+    expect_fail $B $c --rev "${hist[9]}" || return 1
+  done
+  [ ! -e Q ] || fail "a refused pull --rev wrote its destination"
+}
+
+itemrt2() { # the locked layout (--lock-age): a forgotten snapshot's file stays until the lock age, yet pull/cat/ls --rev
+            # refuse it and repair-head never picks it, though it outranks every other; deletes the bucket refuses (403)
+            # are kept, then done once allowed, and their tombstones dropped
+  needhooks || return 1
+  pushes 1 || return 1
+  local s1 s2 o3; s2=$(headsnap) && s1=$(logids | cut -d' ' -f2) || { fail "status failed"; return 1; }
+  s3 get HEAD > head.s2 || { fail "reading HEAD failed"; return 1; }
+  pushes 1 || return 1; o3=$(headsnap)
+  s3 put HEAD head.s2 || { fail "putting HEAD back failed"; return 1; }   # (o3: an orphan deeper than HEAD)
+  expect 0 $B pull --to A --delete || return 1          # (the folder's registered base: HEAD again, not the orphan)
+  expect 0 aged 3d $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --lock-age 7d --apply || return 1
+  planrows out.txt > plan || return 1
+  grep -q "^forget orphan $o3$" plan && grep -q "^forget policy $s1$" plan || { fail "the plan: $(cat plan)"; return 1; }
+  [ "$(jget out.txt layout)" = locked ] || { fail "the layout isn't reported locked"; return 1; }
+  [ "$(nsnaps)" = 3 ] || { fail "a snapshot file inside the lock age was deleted"; return 1; }
+  [ "$(logids)" = "$s2" ] || { fail "log lists $(logids)"; return 1; }
+  local c
+  for c in "cat x" "ls" "pull --to Q"; do
+    expect_fail $B $c --rev "$o3" || return 1; grep -q "removed from history" err.txt || { fail "$c --rev: $(cat err.txt)"; return 1; }
+  done
+  expect_fail $B pull --to Q --rev "${s1:0:12}" || return 1
+  [ ! -e Q ] || { fail "a refused pull --rev wrote its destination"; return 1; }
+  # (repair-head: depth would choose o3; it is forgotten, so s2)
+  sethead 'garbage' || { fail "writing HEAD failed"; return 1; }
+  expect 0 $B --json repair-head || return 1
+  [ "$(jget out.txt chosen.snapshot)" = "$s2" ] && [ "$(jget out.txt forgotten_skipped)" = 2 ] || { fail "repair-head chose $(jget out.txt chosen.snapshot)"; return 1; }
+  expect_fail $B repair-head --apply --snapshot "$o3" || return 1
+  expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s2" ] || { fail "the repair didn't set HEAD to $s2"; return 1; }
+  # (past the lock age by our clock, but the bucket still refuses: kept, and the run succeeds)
+  if fakectl lock repo/ 3600; then
+    expect 0 aged 8d $SBH --json prune "$SBCLOUD_NAME" --lock-age 7d --apply || { fakectl unlock; return 1; }
+    fakectl unlock
+    [ "$(python3 -c 'import json;print(len(json.load(open("out.txt"))["snapshot_files_refused"]))')" = 2 ] && [ "$(nsnaps)" = 3 ] \
+      || { fail "the refused deletes: $(head -c 400 out.txt)"; return 1; }
+  else
+    echo "(rt2) not a loopback fake S3: the bucket-refusal part is skipped"
+  fi
+  expect 0 aged 8d $SBH prune "$SBCLOUD_NAME" --lock-age 7d --apply || return 1
+  [ "$(nsnaps)" = 1 ] || { fail "$(nsnaps) snapshot files after the lock age"; return 1; }
+  s3 get forgotten.json > fl.json && python3 -c 'import json,sys;sys.exit(len(json.load(open("fl.json"))["forgotten"]))' \
+    || fail "tombstones of deleted files remain: $(head -c 300 fl.json)"
+}
+
+itemrt3() { # prune frees the packs of forgotten history (marked, then deleted past the grace by the server's clock), a
+            # dry run changes nothing, and pull still restores HEAD byte-identically
+  needhooks || return 1
+  head -c 300000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  rm A/big && echo y > A/y && expect 0 $B push A || return 1
+  expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+  s3 list "" > before.txt || { fail "listing failed"; return 1; }
+  local d
+  for d in "" "--immediate" "--immediate --no-push-in-flight"; do
+    expect 0 aged 3d $SBH prune "$SBCLOUD_NAME" $d || return 1
+    expect 0 aged 3d $SBH squash "$SBCLOUD_NAME" --prune $d || return 1
+    expect 0 aged 3d $SBH forget "$SBCLOUD_NAME" --policy home --prune $d || return 1
+  done
+  s3 list "" > after.txt; cmp -s before.txt after.txt || { diff before.txt after.txt | head -n 5; fail "a dry run changed the volume"; return 1; }
+  # (inside the grace nothing goes; past it, marked; past it again, deleted)
+  expect 0 $SBH --json prune "$SBCLOUD_NAME" --apply || return 1
+  [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] || { fail "a pack inside the grace was deleted"; return 1; }
+  expect 0 aged 3d $SBH prune "$SBCLOUD_NAME" --apply || return 1
+  expect 0 aged 6d $SBH --json prune "$SBCLOUD_NAME" --apply || return 1
+  [ "$(jget out.txt repository_bytes)" -lt 300000 ] || { fail "the forgotten data is still stored: $(jget out.txt repository_bytes) bytes"; return 1; }
+  expect 0 $B pull --to P || return 1
+  diff -r A P > /dev/null || fail "the pull after the prune isn't byte-identical"
+}
+
+itemrt4() { # squash on the plain layout with --immediate --no-push-in-flight: removed now, in one run; the Trash entries
+            # it drops are listed (by snapshot in --json: no paths, no path as a key); pull restores HEAD
+  head -c 300000 /dev/urandom > A/zq-private-name && expect 0 $B push A || return 1
+  expect 0 $B rm zq-private-name && expect 0 $B sync A || return 1
+  echo z2 > A/z && expect 0 $B push A || return 1
+  expect 0 $B --json squash "$SBCLOUD_NAME" --prune --immediate --no-push-in-flight || return 1
+  [ "$(python3 -c 'import json;print(len(json.load(open("out.txt"))["trash_lost"]))')" = 1 ] || { fail "the dry run doesn't list the Trash entry lost"; return 1; }
+  ! grep -q zq-private-name out.txt || { fail "the --json plan holds a path"; return 1; }
+  keys_only out.txt $RETENTION_KEYS > /dev/null || { fail "a key that isn't a field: $(keys_only out.txt $RETENTION_KEYS)"; return 1; }
+  expect 0 $B squash "$SBCLOUD_NAME" --prune --immediate --no-push-in-flight || return 1
+  grep -q "Trash entry lost: /zq-private-name" out.txt || { fail "the plain plan doesn't name the lost Trash entry"; return 1; }
+  expect 0 $B --json squash "$SBCLOUD_NAME" --prune --immediate --no-push-in-flight --apply || return 1
+  [ "$(jget out.txt removal.state)" = removed ] || { fail "not removed now: $(jget out.txt removal)"; return 1; }
+  [ "$(jget out.txt repository_bytes)" -lt 300000 ] || { fail "the squashed data is still stored"; return 1; }
+  keys_only out.txt $RETENTION_KEYS > /dev/null || { fail "a key that isn't a field: $(keys_only out.txt $RETENTION_KEYS)"; return 1; }
+  expect 0 $B restore || return 1; grep -q "the Trash is empty" out.txt || { fail "the lost entry is still in the Trash"; return 1; }
+  [ "$(logids | wc -w)" = 1 ] || { fail "log lists more than HEAD"; return 1; }
+  expect 0 $B pull --to P || return 1
+  diff -r A P > /dev/null || fail "the pull after the squash isn't byte-identical"
+}
+
+itemrt5() { # squash without --immediate: "removed from history now; the bytes stay ... until DATE"; the next prunes
+            # repack with max-unused 0 until done (a kept pack can't still hold the dropped blobs), then pull
+  needhooks || return 1
+  head -c 200000 /dev/urandom > A/s && head -c 200000 /dev/urandom > A/t && expect 0 $B push A || return 1
+  rm A/s && expect 0 $B push A || return 1
+  expect 0 $SBH squash "$SBCLOUD_NAME" --apply || return 1
+  grep -q "removed from history now; the bytes stay in storage, readable only with this volume's password, until 20" out.txt \
+    || { fail "the squash doesn't say when: $(tail -n 2 out.txt)"; return 1; }
+  s3 get forgotten.json | grep -q '"purge":true' || { fail "the squash left no purge for the next prune"; return 1; }
+  expect 0 aged 3d $SBH prune "$SBCLOUD_NAME" --apply || return 1
+  expect 0 aged 6d $SBH --json prune "$SBCLOUD_NAME" --apply || return 1
+  [ "$(jget out.txt repository_bytes)" -lt 300000 ] || { fail "s is still stored: $(jget out.txt repository_bytes) bytes"; return 1; }
+  ! s3 get forgotten.json | grep -q '"purge":true' || { fail "the purge wasn't cleared once done"; return 1; }
+  expect 0 $B pull --to P || return 1
+  diff -r A P > /dev/null || fail "the pull isn't byte-identical"
+}
+
+itemrt6() { # a push during a prune: HEAD moved after the plan, exit 3 and nothing written; moved before the packs'
+            # deletes, exit 3 with every pack kept; a safe result either way (HEAD verifies, pull byte-identical)
+  needhooks || return 1
+  head -c 200000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  rm A/big && expect 0 $B push A || return 1
+  expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+  local hook point fl
+  for point in AFTER_PLAN BEFORE_PACK_DELETES; do
+    hook="$PWD/pause-$point"; rm -f "$hook".*
+    s3 get forgotten.json > fl.before 2>/dev/null
+    env "SBCLOUD_TEST_PAUSE_$point=$hook" SBCLOUD_TEST_SERVER_CLOCK_SHIFT=3d $SBH --json prune "$SBCLOUD_NAME" --immediate --apply > pr.json 2> pr.err & local pid=$!
+    for _ in $(seq 600); do [ -e "$hook.ready" ] && break; sleep 0.1; done
+    [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; fail "the prune never reached $point"; return 1; }
+    echo "$point" > A/during && expect 0 $B push A || { touch "$hook.go"; wait $pid; return 1; }
+    touch "$hook.go"; wait $pid; local rc=$?
+    [ $rc = 3 ] && [ "$(jget pr.json error)" = stale ] || { tail -n 3 pr.err; fail "($point) the prune exited $rc"; return 1; }
+    if [ $point = AFTER_PLAN ]; then
+      s3 get forgotten.json > fl.after 2>/dev/null; cmp -s fl.before fl.after || { fail "a prune stopped after the plan wrote the forgotten list"; return 1; }
+    else
+      [ "$(jget pr.json prune_result.packs_deleted)" = 0 ] || { fail "a pack was deleted after HEAD moved"; return 1; }
+    fi
+    expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "($point) HEAD doesn't verify: $(tail -n 2 out.txt)"; return 1; }
+    rm -rf P && expect 0 $B pull --to P || return 1
+    diff -r A P > /dev/null || { fail "($point) the pull isn't byte-identical"; return 1; }
+  done
+  # (the next prune finishes the job)
+  expect 0 aged 3d $SBH --json prune "$SBCLOUD_NAME" --immediate --apply || return 1
+  [ "$(jget out.txt repository_bytes)" -lt 200000 ] || { fail "the forgotten data is still stored"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || fail "HEAD doesn't verify after the prune"
+}
+
+itemrt7() { # one prune per volume: a second --apply finds the lease held (exit 1, error lease-held, nothing done) while
+            # a dry run still plans; an expired lease is taken over, and the run that lost it stops before deleting more
+  needhooks || return 1
+  expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+  local hook="$PWD/pause-lease"; rm -f "$hook".*
+  SBCLOUD_TEST_PAUSE_AFTER_PLAN=$hook $SBH prune "$SBCLOUD_NAME" --apply > p1.out 2> p1.err & local pid=$!
+  for _ in $(seq 600); do [ -e "$hook.ready" ] && break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; fail "the first prune never paused"; return 1; }
+  expect 1 $SBH --json prune "$SBCLOUD_NAME" --apply || { touch "$hook.go"; wait $pid; return 1; }
+  [ "$(jget out.txt error)" = lease-held ] || { touch "$hook.go"; wait $pid; fail "the second prune's error: $(cat out.txt)"; return 1; }
+  expect 0 $SBH prune "$SBCLOUD_NAME" || { touch "$hook.go"; wait $pid; return 1; }
+  expect 0 aged 7h $SBH prune "$SBCLOUD_NAME" --apply || { touch "$hook.go"; wait $pid; return 1; }
+  touch "$hook.go"; wait $pid; local rc=$?
+  [ $rc = 1 ] && grep -q "taken over" p1.err || { fail "the prune whose lease was taken over exited $rc: $(tail -n 2 p1.err)"; return 1; }
+  s3 get prune.lock > /dev/null 2>&1; [ $? = 3 ] || { fail "the lease was left behind"; return 1; }
+  expect 0 $B pull --to P || return 1
+}
+
+itemrt8() { # refusals: forget with no rule (exit 2), NAME other than SBCLOUD_NAME, --no-push-in-flight without
+            # --immediate (exit 2); a malformed forgotten list stops readers and forget, never read as "nothing forgotten"
+  expect 2 $B forget "$SBCLOUD_NAME" || return 1
+  expect 2 $B forget "$SBCLOUD_NAME" --keep-last 0 || return 1
+  expect 2 $B forget other-volume --keep-last 1 || return 1
+  expect 2 $B prune "$SBCLOUD_NAME" --no-push-in-flight || return 1
+  pushes 2 || return 1
+  printf 'not json' > fl.bad && s3 put forgotten.json fl.bad || { fail "writing the list failed"; return 1; }
+  expect_fail $B log || return 1; grep -q "forgotten list" err.txt || { fail "log: $(cat err.txt)"; return 1; }
+  expect_fail $B cat x --rev HEAD~1 || return 1
+  expect_fail $B repair-head || return 1
+  expect 1 $B --json forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+  [ "$(jget out.txt error)" = forgotten-list ] || { fail "forget's error: $(cat out.txt)"; return 1; }
+  [ "$(logids 2>/dev/null | wc -w)" = 0 ] && [ "$(nsnaps)" = 3 ] || fail "forget on a malformed list deleted a snapshot"
+}
+
+itemrt9() { # gpu3's resume row: a push killed after some packs landed (no index names them), a prune past the grace
+            # deletes those packs, then the rerun resumes (its index rebuilt from the packs that remain) and HEAD
+            # restores byte-identically
+  needhooks || return 1
+  head -c 150000000 /dev/urandom > A/big || return 1
+  local n0; n0=$(s3 list repo/data/ | grep -c .)
+  SB_TEST_PUT_DELAY_MS=3000 $SBH push A > kill.out 2>&1 & local pid=$!
+  for _ in $(seq 300); do [ "$(s3 list repo/data/ 2>/dev/null | grep -c .)" -gt "$n0" ] && break; sleep 0.1; done
+  kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null
+  if [ "$(logids | wc -w)" != 1 ]; then echo "(rt9) the push finished before the kill: resume not exercised"; return 0; fi
+  local before; before=$(( $(s3 list repo/data/ | grep -c .) - n0 ))
+  expect 0 aged 3d $SBH --json prune "$SBCLOUD_NAME" --immediate --apply || return 1
+  [ "$(jget out.txt prune_result.packs_deleted)" -gt 0 ] || { fail "the prune deleted none of the $before packs: $(jget out.txt prune)"; return 1; }
+  expect 0 $B push A || return 1
+  rm -rf P && expect 0 $B pull --to P || return 1
+  cmp -s A/big P/big || { fail "the resumed push doesn't restore byte-identically"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || fail "HEAD doesn't verify after the resume"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2907,9 +3157,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9})"

@@ -51,6 +51,9 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
 | `repair-head [--apply] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply`, move HEAD to it by CAS (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
+| `forget NAME [--policy home\|ckpt\|base] [--keep-last N] [--keep-hourly H] [--keep-daily D] [--keep-weekly W] [--keep-monthly M] [--prune] [--apply]` | (the hub's) forget snapshots by a retention policy over HEAD's history; with `--prune`, then prune (see "Retention" below) |
+| `prune NAME [--max-unused P] [--apply]` | (the hub's) delete the data no kept snapshot needs |
+| `squash NAME [--prune] [--apply]` | (the hub's) keep only HEAD (and what `bases/` names); the Trash's entries go with the rest, and are listed |
 
 `--progress` (any command) writes progress as JSON lines on stderr, one object per line, while stdout (and `--json`'s
 single object) is unchanged:
@@ -69,7 +72,8 @@ VM's, in place of the machine's hostname, which is what is recorded when it is u
 letters, digits, `.`, `_` and `-`, not starting with `.`. Any other value, empty included, is refused with exit 2 before
 anything is read or written. The snapshots' own host stays `sbcloud`.
 
-Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed, 5 a HEAD problem (HEAD
+Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first; for forget, prune and squash: HEAD moved
+while they ran), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have;
 `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
 
@@ -207,6 +211,12 @@ request). What makes it fast:
 
 ## Tests
 
+`tests/codex-final.sh` holds the rows, one fresh volume each (`ITEMS="rt1 rt2" tests/codex-final.sh` for some). The
+retention rows (`rt1`-`rt9`) need `SBH`, a build with `--features test-index-hooks`: it moves the server's clock as
+read (`SBCLOUD_TEST_SERVER_CLOCK_SHIFT`) and pauses a prune at a point (`SBCLOUD_TEST_PAUSE_AFTER_PLAN`,
+`..._BEFORE_INDEX_DELETES`, `..._BEFORE_PACK_DELETES`). Against a loopback fake S3 that offers `PUT /__ctl__/lock`,
+`rt2` also checks deletes the bucket refuses.
+
 `tests/e2e.sh` and `tests/faults.sh` run against a real bucket (`SBCLOUD_CREDS`, `SBCLOUD_BUCKET`), each on fresh volumes. It covers:
 - two folders sharing a volume;
 - a stale push (exit 3) and a both-changed sync (exit 4);
@@ -226,9 +236,9 @@ overwrite the other. (`SBCLOUD_TEST_CASEFOLD=1` simulates a case-folding filesys
 
 A three-way merge needs the folder's base snapshot. Each folder therefore registers its base on every push or pull:
 `vols/<name>/bases/<client>.json` = `{base, host, time}`, where `<client>` is a random id per folder (no local paths).
-`sb-cloud bases` lists the registry. Retention (slice 3) must keep every base registered by a folder seen within its
-window. A folder whose base was dropped anyway falls back to a two-way merge, where every difference is a conflict
-and both versions are kept, so nothing is lost silently.
+`sb-cloud bases` lists the registry. Retention keeps every base registered within 30 days (by the record's
+LastModified, the server's clock; every push refreshes it). A folder whose base was dropped anyway falls back to a
+two-way merge, where every difference is a conflict and both versions are kept, so nothing is lost silently.
 
 ## Repairing HEAD
 
@@ -269,6 +279,82 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   base in `bases/`.
 
 The hub's flow on exit 5 is `repair-head` (logged), then `repair-head --apply`.
+
+## Retention: forget, prune and squash
+
+These are the hub's commands (#1082): a VM never runs them. Each names its volume (`NAME`, which must match
+`SBCLOUD_NAME` when that is set), is a **dry run unless `--apply`**, and prints the exact plan: every snapshot with
+why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `kept: trash`, `kept: grace`,
+`kept: history`, `forget: policy`, `forget: orphan`, `forget: failed push`, `forget: squash`).
+
+**What is kept.**
+- HEAD, always.
+- `forget`: the policy's choice over HEAD's history only. Presets (gpu3's): `home` = last 8, hourly 24, daily 7,
+  weekly 4; `ckpt` = last 3, daily 2; `base` = last 3. A `--keep-*` option replaces that rule of the preset. The
+  buckets are UTC; each rule keeps the newest snapshot of each of its newest buckets, newest by position in history,
+  not by clock. `prune` keeps all of HEAD's history that isn't forgotten; `squash`, none of it but HEAD.
+- The snapshots `bases/` names (registered within 30 days): they only add keeps. Squash keeps them too.
+- The Trash's snapshots (`forget`, `prune`). `squash` drops them and lists the Trash entries lost (by snapshot in
+  `--json`, by path in the plain output), and takes them out of the Trash.
+- Orphans (not in HEAD's history: a push that lost the race for HEAD, or one about to move it) within the grace, by
+  their file's LastModified. Past it, they are forgotten. A failed push's snapshot (its summary counts errors) is never
+  kept. Neither ever fills a policy slot. Snapshots written after the plan's listing aren't in it, and stay.
+
+**The forgotten list** (`vols/<name>/forgotten.json`, moved by CAS like HEAD) holds every forgotten snapshot id with
+the date its file may be deleted after, plus the kept snapshots next to removed history (with their depth). Every
+reader honours it at once: `log` and `log PATH` stop at removed history ("history before this point was removed") or
+go on at the next kept version; `HEAD~N` counts along that visible history; `pull`, `ls` and `cat --rev`, `diff`'s revisions
+and `restore` from the Trash refuse a forgotten snapshot, and one whose file is gone; `repair-head` never picks one, and
+ranks by the recorded depths. A list that can't be read is an error for every command that needs it, never "nothing
+forgotten". A forgotten snapshot's file is deleted at once on the plain layout or with `--immediate`, else once past
+the lock age; then its id leaves the list.
+
+**Prune** (rustic's, given the plan's kept set as the live set: every other snapshot counts as dropped even while its
+file exists, so a forgotten secret's blobs are never kept by its lingering file):
+- A pack or index file no kept snapshot needs goes only once older than max(`--grace`, lock age + 48 h) (`--grace`
+  defaults to 48 h; the lock age is 0 on the plain layout), by **the server's clock**: LastModified against R2's
+  `Date` header. A missing LastModified counts as too new. Index files younger than that (the newest) always stay.
+- Unused packs are marked first and deleted by a later prune past the grace: a push that started before the prune and
+  reuses a blob only dropped snapshots had is seen by the next prune, which recovers the pack. With `--immediate`,
+  they go at once.
+- The order always leaves a readable repository: the forgotten list first, then snapshot files, then new index files
+  and repacked packs (create-only), then superseded index files, then HEAD's index list set (by CAS, snapshot and
+  generation unchanged) to the index files that remain, then packs no remaining index names.
+- HEAD's ETag is re-read after planning and before the deletes; if it moved, the run stops with exit 3 (packs are
+  kept for the next run). A delete the bucket refuses (403/409: its lock) is kept for the next run, not an error.
+- One prune per volume: `--apply` takes a lease, `vols/<name>/prune.lock` (create-only; one expired after 6 h is
+  taken over by CAS on its ETag), and a run that loses it stops before deleting more. A second `--apply` meanwhile
+  exits 1 with `error: lease-held`. A dry run takes none.
+- `--max-unused P` (default 5%): the unused space tolerated in kept packs. After a squash it is 0 for every prune
+  until one finishes with no pack too young (`purge` in the forgotten list), so no kept pack still holds a dropped
+  blob.
+
+**What the person is told:** "removed now" only when nothing of it remains, else "removed from history now; the
+bytes stay in storage, readable only with this volume's password, until DATE (deleted by the first prune after it)".
+
+**`--immediate`** is for the hub after it lifted the volume's lock rule (a fresh-2FA "delete now"): no wait for the
+lock age; the grace for pushes in flight still applies. **`--no-push-in-flight`** (only with `--immediate`) drops the
+grace too: only for the hub, when the VM is stopped and no VM credential is live.
+
+**The locked layout** (#1044) isn't in this base yet: `--lock-age DURATION` states the bucket's lock age (default 0,
+the plain layout). When #1044 lands, the lock age and the repository's keys come from its layout (`repo_op()`,
+`Conf.locked`), and the flag goes.
+
+**`--json`** (through the same redaction as all output): `layout`, `server_time`, `applied`, `head`, `plan`
+(`snapshot`, `time`, `action`, `reasons`), `counts`, `snapshot_files` (`delete`, `wait` with `after`),
+`trash_lost` (squash: `snapshot`, `time`), `prune` (the plan's counts and bytes), `prune_result` (packs and index
+files deleted, kept by reason, `head_index_updated`), `snapshot_files_deleted`, `snapshot_files_refused`, `removal`
+(`state`: `removed` or `hidden`, `bytes_until`), and `repository_bytes` after the run (for billing). No paths and no
+raw errors: a failure's `error` is a fixed class (`lease-held`, `lease-lost`, `forgotten-list`, `server-clock`,
+`stale`, `nothing-pushed`, `prune-failed`, `delete-failed`, `usage`, else `failed`), the message on stderr.
+
+Every repository sb-cloud opens refuses deletes, except the one forget, prune and squash open, whose deletes go
+through the plan.
+
+Not covered here: a push that reuses a blob only dropped snapshots had and commits after the last HEAD re-check of a
+`--immediate` prune (between the check and the deletes) can lose that blob; the hub avoids it with
+`--no-push-in-flight`, or by not using `--immediate`. Search segments (when the search index is linked in) aren't
+handled yet.
 
 ## Interrupted pushes resume
 

@@ -30,6 +30,8 @@ use clap::{Parser, Subcommand};
 
 mod repair;
 use repair::HeadProblem;
+mod retention;
+mod prune;
 use rustic_core::{
     repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination, LsOptions,
     PathList, Repository, RepositoryOptions, RestoreOptions, SnapshotOptions,
@@ -151,6 +153,84 @@ enum Cmd {
         /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the newest that verifies
         #[arg(long)] snapshot: Option<String>,
     },
+    /// (The hub's.) Forget snapshots by a retention policy: a dry run unless --apply, printing every snapshot with why
+    /// it is kept or forgotten
+    ///
+    /// The policy counts only HEAD's history (orphans from failed or lost pushes never fill a slot), with hourly,
+    /// daily, weekly and monthly buckets in UTC. Always kept: HEAD, the policy's choice, the snapshots `bases/` names
+    /// (registered within 30 days), the Trash's, and orphans within the grace (a push may be about to move HEAD).
+    /// Never kept: failed pushes, and orphans past the grace. Forgotten snapshots go on the volume's forgotten list,
+    /// which every reader honours at once; their files are deleted at once on the plain layout or with --immediate,
+    /// else once past the lock age. --prune then removes the data no kept snapshot needs.
+    Forget {
+        /// The volume (as SBCLOUD_NAME; named here so a deleting command always says which volume it deletes from)
+        name: String,
+        /// A preset: home (last 8, hourly 24, daily 7, weekly 4), ckpt (last 3, daily 2), base (last 3); a --keep-*
+        /// option given too replaces that one rule
+        #[arg(long, value_parser = ["home", "ckpt", "base"])] policy: Option<String>,
+        #[arg(long)] keep_last: Option<u32>,
+        #[arg(long)] keep_hourly: Option<u32>,
+        #[arg(long)] keep_daily: Option<u32>,
+        #[arg(long)] keep_weekly: Option<u32>,
+        #[arg(long)] keep_monthly: Option<u32>,
+        /// Then prune: remove the data no kept snapshot needs
+        #[arg(long)] prune: bool,
+        /// With --prune: the unused space tolerated in packs that are kept rather than repacked (as rustic's: 5%,
+        /// a size, or unlimited)
+        #[arg(long, default_value = "5%")] max_unused: String,
+        #[command(flatten)] d: DeleteArgs,
+    },
+    /// (The hub's.) Remove the data no kept snapshot needs: a dry run unless --apply
+    ///
+    /// The kept snapshots are HEAD's history less the forgotten list, plus `bases/`, the Trash and orphans within the
+    /// grace; every other snapshot counts as dropped even while its file still exists. A pack or index file goes only
+    /// once older than max(--grace, lock age + 48 h) by the server's clock (none with a missing LastModified), the
+    /// newest index files never; a delete the bucket refuses (403/409) is kept for the next run. Unused packs are
+    /// marked, then deleted by a later run past the grace (with --immediate, at once). Exit 3: HEAD moved meanwhile.
+    Prune {
+        name: String,
+        /// The unused space tolerated in packs that are kept rather than repacked (as rustic's: 5%, a size, unlimited)
+        #[arg(long, default_value = "5%")] max_unused: String,
+        #[command(flatten)] d: DeleteArgs,
+    },
+    /// (The hub's.) Keep only HEAD (and what bases/ names): every other version is forgotten, and the Trash's entries
+    /// with it (listed). A dry run unless --apply
+    ///
+    /// The result says when the bytes are gone: "removed now", or "removed from history now; the bytes stay in
+    /// storage, readable only with this volume's password, until DATE". With --prune, every pack holding a dropped
+    /// blob is repacked (max-unused 0); without, the next prune does it.
+    Squash {
+        name: String,
+        /// Then prune (max-unused 0)
+        #[arg(long)] prune: bool,
+        #[command(flatten)] d: DeleteArgs,
+    },
+}
+
+/// The options every deleting command takes.
+#[derive(clap::Args, Clone, Debug)]
+struct DeleteArgs {
+    /// Do it (without it, only print the plan)
+    #[arg(long)] apply: bool,
+    /// Objects no kept snapshot references (a push may be in flight) are kept at least this long (s, m, h, d, w)
+    #[arg(long, value_parser = parse_duration_arg, default_value = "48h")] grace: i64,
+    /// For the hub, after it lifted the volume's lock rule: no wait for the lock age (the grace still applies)
+    #[arg(long)] immediate: bool,
+    /// For the hub only, with --immediate, when the VM is stopped and no VM credential is live: no grace for pushes
+    /// in flight either
+    #[arg(long, requires = "immediate")] no_push_in_flight: bool,
+    /// The bucket's lock age for this volume (0: the plain layout). Until #1044's layout says it, the hub states it
+    #[arg(long, value_parser = parse_duration_arg, default_value = "0")] lock_age: i64,
+}
+
+fn parse_duration_arg(s: &str) -> std::result::Result<i64, String> {
+    retention::parse_duration(s)
+}
+
+impl DeleteArgs {
+    fn ages(&self) -> retention::Ages {
+        retention::Ages { grace: self.grace, lock_age: self.lock_age, immediate: self.immediate, no_push_in_flight: self.no_push_in_flight }
+    }
 }
 
 // ---------- configuration and credentials (never printed) ----------
@@ -305,8 +385,16 @@ impl Conf {
         Path::new(&home).join(".cache").join("sb-cloud").join(format!("{}-{}.masterkey", self.bucket, self.name))
     }
     fn open(&self) -> Result<Repository<rustic_core::OpenStatus>> {
+        self.open_via(|| self.repo())
+    }
+    /// The repository for forget, prune and squash: read from the volume alone (no local cache), through a backend
+    /// whose deletes and writes are the plan's gate's (set once the plan is made).
+    fn open_gated(&self, gate: std::sync::Arc<prune::GateSlot>) -> Result<Repository<rustic_core::OpenStatus>> {
+        self.open_via(|| self.repo_with_backend(RepositoryOptions::default().no_cache(true), Some(gate.clone())))
+    }
+    fn open_via(&self, mk: impl Fn() -> Result<Repository<()>>) -> Result<Repository<rustic_core::OpenStatus>> {
         trace("repo: backends");
-        let r = self.repo()?;
+        let r = mk()?;
         if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() {
             if let Some(key) = std::fs::read(self.key_cache()).ok()
                 .and_then(|b| serde_json::from_slice::<rustic_core::repofile::MasterKey>(&b).ok()) {
@@ -315,7 +403,7 @@ impl Conf {
                     Ok(o) => { trace("repo: opened"); return Ok(o); }
                     Err(_) => { let _ = std::fs::remove_file(self.key_cache()); }
                 }
-                return self.open_with_password(self.repo()?);
+                return self.open_with_password(mk()?);
             }
         }
         self.open_with_password(r)
@@ -407,6 +495,11 @@ impl Conf {
         self.open_with_password(self.repo_with(RepositoryOptions::default().no_cache(true))?)
     }
     fn repo_with(&self, options: RepositoryOptions) -> Result<Repository<()>> {
+        self.repo_with_backend(options, None)
+    }
+    /// The repository on R2. Every backend refuses deletes unless it holds a gate: only forget, prune and squash
+    /// build one that may delete.
+    fn repo_with_backend(&self, options: RepositoryOptions, gate: Option<std::sync::Arc<prune::GateSlot>>) -> Result<Repository<()>> {
         let d = config::Destination {
             endpoint: self.endpoint(),
             bucket: self.bucket.clone(),
@@ -419,7 +512,7 @@ impl Conf {
         };
         redact::register(&d.secret_access_key);
         let be = s3::S3Backend::new(&d, s3::UploadPlan::default()).map_err(|e| anyhow!("S3 backend: {e}"))?;
-        let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
+        let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(prune::Guarded::new(be, gate)), None);
         Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
@@ -599,6 +692,8 @@ struct Session<'a> {
     repo: std::sync::OnceLock<Repo>,
     ids: std::sync::OnceLock<IdsRepo>,
     trees: std::sync::OnceLock<TreesRepo>,
+    /// The forgotten list (#1082), read when a command first walks history or names a past version.
+    forgotten: std::sync::OnceLock<retention::Forgotten>,
 }
 
 impl<'a> Session<'a> {
@@ -614,7 +709,8 @@ impl<'a> Session<'a> {
             std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
-                     head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default() })
+                     head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default(),
+                     forgotten: Default::default() })
     }
     /// The repository at `want` or above: one already open (the highest), else the one opening in parallel if it is
     /// high enough, else opened now at `want`. Each is checked against HEAD's index ids (see `current`).
@@ -677,6 +773,22 @@ impl<'a> Session<'a> {
             progress::saw_head(hd.generation, &hd.snapshot);
         }
         Ok(self.head.get_or_init(|| h))
+    }
+    /// The forgotten list: the snapshots removed from history, which no reader shows or reads (#1082). None yet is
+    /// an empty list; one that can't be read is an error, never "nothing forgotten".
+    fn forgotten(&self) -> Result<&retention::Forgotten> {
+        if let Some(f) = self.forgotten.get() {
+            return Ok(f);
+        }
+        let (f, _) = prune::read_forgotten(&self.op)?;
+        Ok(self.forgotten.get_or_init(|| f))
+    }
+    /// Refuse a forgotten snapshot.
+    fn not_forgotten(&self, id: &str) -> Result<()> {
+        if self.forgotten()?.contains(id) {
+            bail!("snapshot {} was removed from history (forgotten); it can't be read", short(id));
+        }
+        Ok(())
     }
     /// The repository with the full index (file contents can be read).
     fn repo(&self) -> Result<&Repo> {
@@ -3277,6 +3389,25 @@ fn local_changes_at(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<V
     })
 }
 
+/// The next older snapshot of HEAD's visible history after `cur`, and whether history between the two was removed:
+/// parents are followed while they exist and aren't forgotten; at a forgotten or missing parent, the walk goes on at
+/// the next kept snapshot forget recorded, or stops ("history before this point was removed").
+fn history_step<S: rustic_core::Open>(s: &Session, repo: &Repository<S>, cur: &SnapshotFile) -> Result<(Option<SnapshotFile>, bool)> {
+    let f = s.forgotten()?;
+    let ids = f.ids();
+    let mut found: BTreeMap<String, SnapshotFile> = BTreeMap::new();
+    let parent = cur.parent.map(|p| p.to_hex().to_string());
+    let (next, gap) = retention::next_in_history(&cur.id.to_hex(), parent.as_deref(), &ids, &f.chain, &mut |id| {
+        match snapshot(repo, id) {
+            Ok(sn) => { found.insert(id.to_string(), sn); Ok(true) }
+            Err(e) => if repair::snapshot_exists(s, id)? { Err(e) } else { Ok(false) },
+        }
+    })?;
+    Ok((next.map(|n| found.remove(&n).expect("read by the walk")), gap))
+}
+
+const HISTORY_REMOVED: &str = "(history before this point was removed)";
+
 /// A file's history: walking HEAD's parents, the versions where PATH's content (or existence) changed.
 fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
@@ -3293,10 +3424,12 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     let mut walked = 0;
     loop {
         let here = content(&cur);
-        let parent = match cur.parent { Some(p) => Some(snapshot(repo, &p.to_hex().to_string())?), None => None };
+        // (the next older visible version: across removed history, the change is against the next kept version)
+        let (parent, gap) = history_step(s, repo, &cur)?;
         let before = parent.as_ref().and_then(|p| content(p));
         if here.as_ref().map(|x| &x.0) != before.as_ref().map(|x| &x.0) || (parent.is_none() && here.is_some()) {
             let what = match (&before, &here) {
+                (None, Some((_, sz))) if gap => format!("present ({})", human(*sz)),
                 (None, Some((_, sz))) => format!("added ({})", human(*sz)),
                 (Some(_), None) => "deleted".to_string(),
                 (Some(_), Some((_, sz))) => format!("changed ({})", human(*sz)),
@@ -3304,9 +3437,12 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
             };
             let id = cur.id.to_hex().to_string();
             out.say(format!("{}  {}  {what}", short(&id), cur.time.strftime("%Y-%m-%d %H:%M:%S")));
-            rows.push(serde_json::json!({"snapshot": id, "time": cur.time.to_string(), "change": what}));
+            let mut row = serde_json::json!({"snapshot": id, "time": cur.time.to_string(), "change": what});
+            if gap { row["history_removed_before"] = true.into(); }
+            rows.push(row);
             if rows.len() >= n { break; }
         }
+        if gap { out.say(format!("  {HISTORY_REMOVED}")); }
         walked += 1;
         match parent {
             Some(p) if walked < 10_000 => cur = p,
@@ -3322,23 +3458,30 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
 fn log(s: &Session, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     with_trees!(s, repo => {
-    let mut cur = Some(h.snapshot.clone());
+    let mut cur = Some(snapshot(repo, &h.snapshot)?);
     let mut rows = vec![];
-    while let Some(id) = cur.clone() {
+    while let Some(sn) = cur.take() {
         if rows.len() >= n {
             break;
         }
-        let s = snapshot(repo, &id)?;
-        let kind = ["rm", "restore", "keep-both", "merge"].into_iter().find(|t| s.tags.contains(t)).unwrap_or("push");
-        let what = match &s.summary {
+        let id = sn.id.to_hex().to_string();
+        let kind = ["rm", "restore", "keep-both", "merge"].into_iter().find(|t| sn.tags.contains(t)).unwrap_or("push");
+        let what = match &sn.summary {
             Some(m) => format!("{} files  +{}", m.total_files_processed, human(m.data_added)),
             None => "(tree edit: no data read or uploaded)".into(),
         };
-        out.say(format!("{}  {}  {:<9} {}{}", short(&id), s.time.strftime("%Y-%m-%d %H:%M:%S"), kind, what,
+        out.say(format!("{}  {}  {:<9} {}{}", short(&id), sn.time.strftime("%Y-%m-%d %H:%M:%S"), kind, what,
             if rows.is_empty() { "  [HEAD]" } else { "" }));
-        rows.push(serde_json::json!({"snapshot": id.clone(), "time": s.time.to_string(), "kind": kind,
-            "files": s.summary.as_ref().map(|m| m.total_files_processed), "added": s.summary.as_ref().map(|m| m.data_added)}));
-        cur = s.parent.map(|p| p.to_hex().to_string());
+        let mut row = serde_json::json!({"snapshot": id.clone(), "time": sn.time.to_string(), "kind": kind,
+            "files": sn.summary.as_ref().map(|m| m.total_files_processed), "added": sn.summary.as_ref().map(|m| m.data_added)});
+        // (the walk stops cleanly at removed history, or goes on at the next kept version)
+        let (next, gap) = history_step(s, repo, &sn)?;
+        if gap {
+            row["history_removed_before"] = true.into();
+            out.say(format!("  {HISTORY_REMOVED}"));
+        }
+        rows.push(row);
+        cur = next;
     }
     out.put("log", rows);
     Ok(())
@@ -3559,6 +3702,7 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     if rel.is_empty() { bail!("restore needs a path below the volume's root"); }
     let i = trash.iter().rposition(|t| norm_rel(&t.path).is_ok_and(|p| p == rel)).ok_or_else(|| anyhow!("/{rel} is not in the Trash"))?;
     let entry = trash[i].clone();
+    s.not_forgotten(&entry.snapshot)?;
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (planning reads trees only; putting the path back needs the full index: `edit_tree_paths` checks the restored
     //  files' blobs and lengths)
@@ -4894,23 +5038,39 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     if let Some(d) = rev.strip_prefix("base:") {
         let d = std::fs::canonicalize(if d.is_empty() { "." } else { d })?;
         if let Some((_, pb)) = sparse_of(s.c, &d)? {
+            s.not_forgotten(&pb)?;
             return Ok(pb);
         }
-        return base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()));
+        let b = base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()))?;
+        s.not_forgotten(&b)?;
+        return Ok(b);
     }
     let (head_part, back) = match rev.split_once('~') {
         Some((h, n)) => (h, n.parse::<usize>().map_err(|_| anyhow!("bad revision {rev}"))?),
         None => (rev, 0),
     };
-    let mut id = if head_part == "HEAD" {
+    let id = if head_part == "HEAD" {
         s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?.snapshot
     } else {
-        repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string()
+        let id = repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string();
+        // (on the volume, not only in a local cache: a removed snapshot's file may linger in one)
+        s.not_forgotten(&id)?;
+        if !repair::snapshot_exists(s, &id)? {
+            bail!("snapshot {} isn't in the volume (removed from history?)", short(&id));
+        }
+        id
     };
-    for _ in 0..back {
-        id = snapshot(repo, &id)?.parent.ok_or_else(|| anyhow!("{rev}: history is shorter"))?.to_hex().to_string();
+    s.not_forgotten(&id)?;
+    if back == 0 {
+        return Ok(id);
     }
-    Ok(id)
+    // (~N: along HEAD's visible history, as `log` lists it)
+    let mut cur = snapshot(repo, &id)?;
+    for _ in 0..back {
+        let (next, gap) = history_step(s, repo, &cur)?;
+        cur = next.ok_or_else(|| if gap { anyhow!("{rev}: history is shorter {HISTORY_REMOVED}") } else { anyhow!("{rev}: history is shorter") })?;
+    }
+    Ok(cur.id.to_hex().to_string())
     })
 }
 
@@ -5019,10 +5179,26 @@ fn main() {
     }
     let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
+    let deleting = matches!(cli.cmd, Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. });
     let code = (|| -> Result<i32> {
-        let c = conf()?;
+        let mut c = conf()?;
+        // (a deleting command names its volume: it must be the one the environment names, if any)
+        if let Cmd::Forget { name, .. } | Cmd::Prune { name, .. } | Cmd::Squash { name, .. } = &cli.cmd {
+            let usage = |msg: &str| -> anyhow::Error { prune::Stop { class: "usage", msg: msg.into() }.into() };
+            if c.vid.is_some() {
+                return Err(usage("this is a browser volume (SBCLOUD_VID): forget, prune and squash work on named volumes"));
+            }
+            if name.is_empty() || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+                return Err(usage("NAME must be letters, digits, - or _"));
+            }
+            if std::env::var("SBCLOUD_NAME").is_ok_and(|e| &e != name) {
+                return Err(usage("NAME and SBCLOUD_NAME name different volumes; nothing was done"));
+            }
+            c.name = name.clone();
+        }
         let level = match &cli.cmd {
             Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases | Cmd::RepairHead { .. } => None,
+            Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. } => None,
             // (putting a path back checks its files' blobs against the index, so it needs Full; listing the Trash
             //  or planning only reads trees)
             Cmd::Restore { path: Some(_), plan: false } => Some(Level::Full),
@@ -5034,6 +5210,29 @@ fn main() {
         let c = &s;
         if let Cmd::RepairHead { apply, verify, snapshot } = &cli.cmd {
             return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), &mut out);
+        }
+        match &cli.cmd {
+            Cmd::Forget { policy, keep_last, keep_hourly, keep_daily, keep_weekly, keep_monthly, prune, max_unused, d, .. } => {
+                let mut p = policy.as_deref().and_then(retention::Policy::preset).unwrap_or_default();
+                for (v, slot) in [(keep_last, &mut p.last), (keep_hourly, &mut p.hourly), (keep_daily, &mut p.daily),
+                                  (keep_weekly, &mut p.weekly), (keep_monthly, &mut p.monthly)] {
+                    if let Some(v) = v { *slot = *v; }
+                }
+                if p.is_empty() {
+                    return Err(prune::Stop { class: "usage", msg: "forget needs --policy or a --keep-* rule that keeps something (squash keeps only HEAD)".into() }.into());
+                }
+                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages(), max_unused: max_unused.clone() };
+                return prune::run(c, retention::Keep::Policy(p), &o, &mut out);
+            }
+            Cmd::Prune { max_unused, d, .. } => {
+                let o = prune::Opts { apply: d.apply, prune: true, ages: d.ages(), max_unused: max_unused.clone() };
+                return prune::run(c, retention::Keep::History, &o, &mut out);
+            }
+            Cmd::Squash { prune, d, .. } => {
+                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages(), max_unused: "0%".into() };
+                return prune::run(c, retention::Keep::Squash, &o, &mut out);
+            }
+            _ => {}
         }
         let r = (|| -> Result<i32> {
             // (push's size limit: its backups skip the files over it (see `plan_skips`); a keep-both merge commits a
@@ -5073,7 +5272,7 @@ fn main() {
                 Ok(()) => 0,
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
-            Cmd::RepairHead { .. } => unreachable!("handled above"),
+            Cmd::RepairHead { .. } | Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. } => unreachable!("handled above"),
         }) })();
         // (a command that failed or stopped (exit 3, 4) on a HEAD naming a snapshot the volume doesn't have: that is a
         //  HEAD problem, exit 5. `status` alone reads no snapshot, so it checks every time: it is how HEAD is looked at)
@@ -5108,6 +5307,11 @@ fn main() {
                 out.put("error", "head");
                 out.put("head_problem", redact::scrub(&e.to_string()));
                 5
+            } else if deleting {
+                // (forget, prune and squash: --json says what stopped them as a fixed class, never a raw error; the
+                //  message is on stderr)
+                out.put("error", e.downcast_ref::<prune::Stop>().map(|s| s.class).unwrap_or("failed"));
+                if e.downcast_ref::<prune::Stop>().is_some_and(|s| s.class == "usage") { 2 } else { 1 }
             } else {
                 out.put("error", redact::scrub(&e.to_string()));
                 if let Some(why) = credential_refusal(&full) {

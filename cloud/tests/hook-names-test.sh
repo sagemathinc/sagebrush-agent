@@ -33,8 +33,11 @@ row 1 rel missing
 row 1 empty good
 # (this script itself, with a TMPDIR it can't use: it must fail before writing anything)
 if [ -z "${HNT_NESTED:-}" ]; then
-  rc=0; HNT_NESTED=1 TMPDIR="$T/no/such/dir" bash "$0" > "$T/nested.out" 2>&1 || rc=$?
-  [ $rc != 0 ] && ! grep -q "hook-names-test: ok" "$T/nested.out" \
+  # (the script by its own name: this runs after the cd above, where "$0" as given may not resolve; and the exit must be
+  #  the guard's 1 with its message, not any failure, #1043 Codex)
+  rc=0; HNT_NESTED=1 TMPDIR="$T/no/such/dir" bash "./${0##*/}" > "$T/nested.out" 2>&1 || rc=$?
+  [ $rc = 1 ] && grep -q "hook-names-test: can't make a temporary directory" "$T/nested.out" \
+    && ! grep -q "hook-names-test: ok" "$T/nested.out" \
     || { echo "hook-names-test: with an unusable TMPDIR it exited $rc: $(head -c 200 "$T/nested.out")"; bad=1; }
 fi
 [ $bad = 0 ] && echo "hook-names-test: ok"

@@ -1664,18 +1664,21 @@ impl<O: rustic_core::ReadSourceOpen> rustic_core::ReadSourceOpen for SkipOpen<O>
 }
 
 fn refuse_kept(path: String) -> Box<rustic_core::RusticError> {
+    progress::note_refused(&path, progress::Class::TooLarge);
     rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput,
         format!("{KEPT_UNREADABLE} larger than --skip-larger-than, and HEAD's version can't be kept without reading it"))
         .attach_context("path", path)
 }
 
 fn kept_vanished(path: &Path) -> Box<rustic_core::RusticError> {
+    progress::note_refused(&path.to_string_lossy(), progress::Class::Vanished);
     rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput,
         format!("{KEPT_VANISHED} a skipped file was removed with its folder during the push; HEAD's version can't be kept"))
         .attach_context("path", path.to_string_lossy().into_owned())
 }
 
 fn kept_replaced(path: &Path) -> Box<rustic_core::RusticError> {
+    progress::note_refused(&path.to_string_lossy(), progress::Class::NotAFile);
     rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput,
         format!("{KEPT_REPLACED} a skipped file was replaced by a folder or a link during the push; HEAD's version can't be kept"))
         .attach_context("path", path.to_string_lossy().into_owned())

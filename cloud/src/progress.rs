@@ -131,22 +131,19 @@ impl Class {
     /// The message is only looked at here; it is never kept.
     pub fn of_message(message: &str) -> Class {
         // (a file push --skip-larger-than kept at HEAD's version that the backup would read after all, or that is gone
-        //  or replaced: the marker starts the error's own text. A path in the message (a file named like a marker) is
-        //  never taken for one)
-        //  rustic_core renders an error two ways: `display_log` ("Error: <message> (kind: ...)") and `Display`, whose
-        //  header line and "Message:" line come before the message, so the message is the text after a "Message:"
-        //  line when there is one)
-        let own = match message.split_once("\nMessage:\n") {
-            Some((_, rest)) => rest,
-            None => message.strip_prefix("Error: ").unwrap_or(message),
-        };
-        if own.starts_with(crate::KEPT_UNREADABLE) {
+        //  or replaced. The push records these by path when it refuses them (`note_refused`), which `record_error`
+        //  looks up first; this is the fallback for an error seen without that record. The marker starts a line of the
+        //  message: the error's own text, which rustic_core may render after its own lines (`display_log`'s "Error: ",
+        //  `Display`'s header and "Message:" lines, the archiver's "Failed to open ReadSourceOpen at `<path>`" line).
+        //  A marker inside a line, such as in a path, is never taken for one)
+        let marked = |marker: &str| message.lines().any(|l| l.strip_prefix("Error: ").unwrap_or(l).starts_with(marker));
+        if marked(crate::KEPT_UNREADABLE) {
             return Class::TooLarge;
         }
-        if own.starts_with(crate::KEPT_VANISHED) {
+        if marked(crate::KEPT_VANISHED) {
             return Class::Vanished;
         }
-        if own.starts_with(crate::KEPT_REPLACED) {
+        if marked(crate::KEPT_REPLACED) {
             return Class::NotAFile;
         }
         // (the last number given: the innermost cause)
@@ -198,6 +195,9 @@ impl Report {
 struct Collect {
     roots: Vec<PathBuf>,
     report: Report,
+    /// The files the push refused on purpose since the backup started, with their class, by the path their error
+    /// names (the `path` rustic_core reports them under).
+    refused: std::collections::HashMap<String, Class>,
 }
 
 static FAILED: OnceLock<Mutex<Collect>> = OnceLock::new();
@@ -208,7 +208,7 @@ static FAILED: OnceLock<Mutex<Collect>> = OnceLock::new();
 pub static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
 fn failed() -> &'static Mutex<Collect> {
-    FAILED.get_or_init(|| Mutex::new(Collect { roots: vec![], report: Report::default() }))
+    FAILED.get_or_init(|| Mutex::new(Collect { roots: vec![], report: Report::default(), refused: Default::default() }))
 }
 
 /// A backup of `root` starts: an empty report.
@@ -219,7 +219,7 @@ pub fn collect_start(root: &Path) {
             roots.push(c);
         }
     }
-    *failed().lock().unwrap_or_else(|e| e.into_inner()) = Collect { roots, report: Report::default() };
+    *failed().lock().unwrap_or_else(|e| e.into_inner()) = Collect { roots, report: Report::default(), refused: Default::default() };
 }
 
 /// The report since `collect_start`, emptied.
@@ -239,10 +239,17 @@ fn relative(roots: &[PathBuf], item: &str) -> String {
     item.to_string()
 }
 
-/// rustic_core's report of a file it couldn't read: kept as {path, class}, the message dropped.
+/// The push refuses the file at `path` on purpose, as `class`: the class it is reported with, whatever the shape of
+/// the message rustic_core wraps the refusal in.
+pub fn note_refused(path: &str, class: Class) {
+    failed().lock().unwrap_or_else(|e| e.into_inner()).refused.insert(path.to_string(), class);
+}
+
+/// rustic_core's report of a file it couldn't read: kept as {path, class}, the message dropped. A file the push
+/// refused on purpose keeps the class it was refused with.
 fn record_error(item: Option<&str>, message: &str) {
-    let class = Class::of_message(message);
     let mut c = failed().lock().unwrap_or_else(|e| e.into_inner());
+    let class = item.and_then(|i| c.refused.get(i).copied()).unwrap_or_else(|| Class::of_message(message));
     let path = item.map(|i| relative(&c.roots, i));
     c.report.add(Entry { path, class });
 }
@@ -417,26 +424,53 @@ mod tests {
         assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_REPLACED)), Class::NotAFile);
     }
 
+    /// A refusal as the collector receives it: rustic_core's archiver wraps the error from `open` with its own line.
+    fn wrapped(message: String, path: &str) -> Box<rustic_core::RusticError> {
+        rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, message)
+            .attach_context("path", path)
+            .overwrite_kind(rustic_core::ErrorKind::InputOutput)
+            .prepend_guidance_line("Failed to open ReadSourceOpen at `{path}`")
+            .attach_context("path", path)
+    }
+
     #[test]
-    fn a_real_rustic_error_with_a_marker_is_classified_in_both_renderings() {
-        // (the shape the collector actually receives: rustic_core's own rendering of the error that refuses a kept
-        //  file, with its header and context, not a hand-written string)
+    fn a_wrapped_rustic_error_with_a_marker_is_classified_in_every_rendering() {
         for (m, class) in [
             (crate::KEPT_UNREADABLE, Class::TooLarge),
             (crate::KEPT_VANISHED, Class::Vanished),
             (crate::KEPT_REPLACED, Class::NotAFile),
         ] {
-            let e = rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, format!("{m} the reason"))
-                .attach_context("path", "/v/d/big");
-            let display = format!("{e}");
-            assert!(!display.starts_with(m) && !display.starts_with(&format!("Error: {m}")), "{display}");
-            assert_eq!(Class::of_message(&display), class, "{display}");
-            assert_eq!(Class::of_message(&e.display_log()), class);
+            let e = wrapped(format!("{m} the reason"), "/v/d/big");
+            let log = e.display_log();
+            assert!(log.starts_with("Error: Failed to open ReadSourceOpen at `/v/d/big`\n"), "{log}");
+            assert_eq!(Class::of_message(&log), class, "{log}");
+            assert_eq!(Class::of_message(&format!("{e}")), class, "{e}");
+            let plain = rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, format!("{m} the reason"));
+            assert_eq!(Class::of_message(&plain.display_log()), class);
+            assert_eq!(Class::of_message(&format!("{plain}")), class);
         }
-        // (a marker inside a path the Display form names is still not taken for one)
-        let e = rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, "Failed to open file at `{path}`.")
-            .attach_context("path", format!("/v/d/{}", crate::KEPT_UNREADABLE));
+        // (a marker inside a path the message names is not at a line start, so it is not taken for one)
+        let p = format!("/v/d/{}", crate::KEPT_UNREADABLE);
+        let e = wrapped("Input/output error (os error 5)".into(), &p);
+        assert_eq!(Class::of_message(&e.display_log()), Class::Io);
         assert_eq!(Class::of_message(&format!("{e}")), Class::Io);
+    }
+
+    #[test]
+    fn a_refused_file_keeps_its_class_whatever_the_message() {
+        let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        collect_start(Path::new("/v"));
+        note_refused("/v/d/big", Class::TooLarge);
+        note_refused("/v/d/gone", Class::Vanished);
+        record_error(Some("/v/d/big"), "Error: something rustic said (kind: related to input/output operations)");
+        record_error(Some("/v/d/gone"), "Error: Permission denied (os error 13)");
+        record_error(Some("/v/d/other"), "Error: Permission denied (os error 13)");
+        let e = |p: &str, class| Entry { path: Some(p.into()), class };
+        assert_eq!(collect_take().entries, vec![e("d/big", Class::TooLarge), e("d/gone", Class::Vanished), e("d/other", Class::Permission)]);
+        // (a new backup forgets the old refusals)
+        collect_start(Path::new("/v"));
+        record_error(Some("/v/d/big"), "Error: Input/output error (os error 5)");
+        assert_eq!(collect_take().entries, vec![e("d/big", Class::Io)]);
     }
 
     #[test]

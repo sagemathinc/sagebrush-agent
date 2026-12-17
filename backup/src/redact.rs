@@ -122,7 +122,10 @@ mod tests {
         let r = std::thread::spawn(|| try_scrub("x FAKETRYSCRUB7Q")).join().unwrap();
         assert_eq!(r, None, "try_scrub waited or ignored the lock");
         drop(held);
-        assert_eq!(try_scrub("x FAKETRYSCRUB7Q").as_deref(), Some("x [redacted]"));
+        // (other tests take the shared registry too, in parallel threads: once it is free, try_scrub answers, so retry
+        //  until no one else holds it rather than expect it free on the first try)
+        let r = (0..100_000).find_map(|_| try_scrub("x FAKETRYSCRUB7Q").or_else(|| { std::thread::yield_now(); None }));
+        assert_eq!(r.as_deref(), Some("x [redacted]"));
     }
 
     #[test]

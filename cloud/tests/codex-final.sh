@@ -2778,7 +2778,14 @@ itemep4() { # a panic's message (here one naming a registered credential, from a
   SBCLOUD_TEST_PANIC=1 HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds $SBH status > ep.out 2> ep.err; local rc=$?
   [ $rc = 101 ] || { tail -n 3 ep.err; fail "the test panic exited $rc, wanted 101"; return 1; }
   no_canary "a panic" || return 1
-  grep -q "internal error" ep.err || fail "no panic message: $(head -c 200 ep.err)"
+  # (the message itself is kept, scrubbed: not replaced by a bare line)
+  grep -q "internal error: .*test panic naming \[redacted\]" ep.err || { fail "the panic's scrubbed message is missing: $(head -c 200 ep.err)"; return 1; }
+  # (stderr closed for reading: the hook's failed write must not abort the process (SIGABRT, 134), #1057 Codex)
+  rc=$(SBCLOUD_TEST_PANIC=1 HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds python3 -I -c '
+import os, subprocess, sys
+r, w = os.pipe(); os.close(r)
+print(subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=w).returncode)' $SBH status)
+  [ "$rc" = 101 ] || { fail "a panic with stderr's reader gone returned $rc, wanted 101 (negative: a signal)"; return 1; }
 }
 
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)

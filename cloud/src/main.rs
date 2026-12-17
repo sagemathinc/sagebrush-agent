@@ -216,6 +216,16 @@ fn credential_refusal(text: &str) -> Option<&'static str> {
 /// `v` with every registered secret scrubbed from its strings and object keys, in place (#1055): the redaction runs
 /// on the values, before serializing, so the JSON stays valid whatever a secret looks like, and numbers, booleans and
 /// the structure are never changed.
+/// A key the CLI names itself (`exit_code`, `head`, `generation`): lowercase ASCII letters, digits and `_`, starting
+/// with a letter, at most 40 bytes. Every field name the CLI prints has this shape; data that ends up as a key (a
+/// path, a host id) seldom does. Such a key is printed whatever the secrets are, so keeping it reveals nothing, and a
+/// secret that happens to equal a field name can no longer rename the field or merge two fields into one (#1056).
+fn protocol_key(k: &str) -> bool {
+    k.len() <= 40
+        && k.starts_with(|c: char| c.is_ascii_lowercase())
+        && k.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
 pub(crate) fn scrub_value(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::String(s) => {
@@ -226,10 +236,25 @@ pub(crate) fn scrub_value(v: &mut serde_json::Value) {
         }
         serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_value),
         serde_json::Value::Object(m) => {
+            // (a key the CLI names itself is kept as it is: see `protocol_key`. Any other key is data and is scrubbed,
+            //  and one that then collides with another key gets " #2", " #3", .. so no value is lost)
             let old = std::mem::take(m);
+            let mut data = Vec::new();
             for (k, mut x) in old {
                 scrub_value(&mut x);
-                m.insert(redact::scrub(&k), x);
+                if protocol_key(&k) {
+                    m.insert(k, x);
+                } else {
+                    data.push((redact::scrub(&k), x));
+                }
+            }
+            for (k, x) in data {
+                let (mut key, mut n) = (k.clone(), 2);
+                while m.contains_key(&key) {
+                    key = format!("{k} #{n}");
+                    n += 1;
+                }
+                m.insert(key, x);
             }
         }
         _ => {}
@@ -578,11 +603,25 @@ fn is_id(s: &str) -> bool {
 
 /// HEAD, parsed and checked: its snapshot and every index id must be repository ids, so nothing else in a malformed
 /// HEAD is ever echoed into a message, a JSON field or a progress record, not even as a short prefix (#1055, #1024).
+/// What is wrong with a JSON document, without the value serde rejected: serde's own message quotes it (`invalid type:
+/// integer `123`, expected a string`), and a damaged HEAD's contents are no one's to print (#1056).
+fn json_shape_error(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let what = match e.classify() {
+        Category::Io => "unreadable",
+        Category::Syntax => "not JSON",
+        Category::Data => "JSON of the wrong shape",
+        Category::Eof => "truncated JSON",
+    };
+    format!("{what} at line {} column {}", e.line(), e.column())
+}
+
 fn parse_head(b: &[u8]) -> Result<Head> {
     let head = if !browser_layout() {
-        serde_json::from_slice::<Head>(b).context("HEAD is not valid JSON")?
+        serde_json::from_slice::<Head>(b).map_err(|e| anyhow!("HEAD is not valid: {}", json_shape_error(&e)))?
     } else {
-        let h: BrowserHead = serde_json::from_slice(b).context("HEAD is not a browser volume's HEAD")?;
+        let h: BrowserHead = serde_json::from_slice(b)
+            .map_err(|e| anyhow!("HEAD is not a browser volume's HEAD: {}", json_shape_error(&e)))?;
         if h.v != 1 {
             bail!("HEAD has format version {}; this CLI reads version 1", h.v);
         }
@@ -1249,6 +1288,49 @@ mod out_tests {
             if json {
                 assert!(serde_json::from_str::<serde_json::Value>(text.trim()).is_ok(), "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn a_secret_equal_to_a_field_name_neither_renames_nor_merges_fields() {
+        // (as with an endpoint ending `?field=exit_code`: protocol-shaped markers, so other tests' output is untouched)
+        redact::register("zz_field_7q");
+        redact::register("zz_other_7q");
+        redact::register("ZZDATA7QA");
+        redact::register("ZZDATA7QB");
+        let mut v = serde_json::json!({
+            "zz_field_7q": 1, "zz_other_7q": 2, "ZZDATA7QA": 3, "ZZDATA7QB": 4,
+            "nested": { "zz_field_7q": "x ZZDATA7QA" },
+        });
+        scrub_value(&mut v);
+        let text = v.to_string();
+        assert!(!text.contains("ZZDATA7Q"), "{text}");
+        let m = v.as_object().unwrap();
+        assert_eq!(m["zz_field_7q"], 1, "{text}");
+        assert_eq!(m["zz_other_7q"], 2, "{text}");
+        assert_eq!(m["nested"]["zz_field_7q"], "x [redacted]", "{text}");
+        // (the two data keys both scrub to `[redacted]`: neither value is lost)
+        let mut data: Vec<i64> = m.iter().filter(|(k, _)| k.starts_with("[redacted]")).map(|(_, x)| x.as_i64().unwrap()).collect();
+        data.sort();
+        assert_eq!(data, [3, 4], "{text}");
+        assert_eq!(m.len(), 5, "{text}");
+    }
+
+    #[test]
+    fn a_damaged_head_is_described_without_its_values() {
+        let id = "a".repeat(64);
+        for bad in [
+            format!(r#"{{"snapshot":123456789,"generation":1,"host":"h","time":1,"index":[]}}"#),
+            format!(r#"{{"snapshot":"{id}","generation":1,"host":"h","time":1,"index":"notAnArray7Q"}}"#),
+            format!(r#"{{"snapshot":"{id}","generation":"sevenQ7Q","host":"h","time":1,"index":[]}}"#),
+            format!(r#"{{"snapshot":"{id}","generation":1,"host":"h","time":1,"index":["{id}","{}"]}}"#, "g".repeat(64)),
+            "notjson7Q".to_string(),
+        ] {
+            let e = format!("{:#}", parse_head(bad.as_bytes()).unwrap_err());
+            for leak in ["123456789", "notAnArray7Q", "sevenQ7Q", &"g".repeat(64), "notjson7Q"] {
+                assert!(!e.contains(leak), "{bad} -> {e}");
+            }
+            assert!(e.starts_with("HEAD"), "{e}");
         }
     }
 

@@ -240,6 +240,15 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.say(format!("snapshot {} can't be read: {}", short(u["snapshot"].as_str().unwrap_or("")), u["error"].as_str().unwrap_or("")));
     }
     out.put("unreadable_snapshots", &unreadable);
+    // (a push that couldn't read some files fails without moving HEAD, but rustic has already stored its snapshot,
+    //  with those files missing: it was never committed, and choosing it would delete them for everyone. Such a
+    //  snapshot is no candidate, and it doesn't count as anyone's parent: the snapshot it was taken on top of is still
+    //  a head)
+    let (snaps, incomplete): (Vec<SnapshotFile>, Vec<SnapshotFile>) = snaps.into_iter().partition(|x| !crate::incomplete(x));
+    for x in &incomplete {
+        out.say(format!("snapshot {} is from a push that failed (files it couldn't read are missing): not a candidate", short(&x.id.to_hex())));
+    }
+    out.put("incomplete_snapshots", incomplete.iter().map(|x| x.id.to_hex().to_string()).collect::<Vec<_>>());
     let bases = registered_bases(&s.op);
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
     let depth = depths(&parents);

@@ -2678,6 +2678,54 @@ itemhs1() { # (#1041) SBCLOUD_HOST is the host id in HEAD, the bases/ record and
   grep -q "x\.conflict-vm-kb-" out.txt || fail "the conflict copy isn't named with SBCLOUD_HOST: $(grep conflict out.txt | head -n 1)"
 }
 
+itemof1() { # a push that fails on an unreadable file leaves no snapshot repair-head may choose: with HEAD damaged
+            # afterwards, repair-head proposes the last COMMITTED snapshot, never the failed push's partial one
+  [ "$(id -u)" != 0 ] || { echo "(of1) skipped as root"; return 0; }
+  local good n0 n1 chosen
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  n0=$(s3 list repo/snapshots/ | wc -l)
+  echo s > A/secret && chmod 000 A/secret && echo more > A/more
+  $B push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  n1=$(s3 list repo/snapshots/ | wc -l)
+  echo "(of1) snapshots before/after the failed push: $n0/$n1"
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  $B --json repair-head > rh.json 2> rh.err
+  chosen=$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("chosen") or {}).get("snapshot", ""))' rh.json)
+  [ "$chosen" = "$good" ] || { fail "repair-head chose $chosen, not the last committed $good (failed push's snapshot?)"; return 1; }
+}
+
+itemof2() { # a fresh volume whose first push failed on an unreadable file: once the file is fixed, the next push
+            # commits (no HEAD problem: the failed push committed nothing)
+  [ "$(id -u)" != 0 ] || { echo "(of2) skipped as root"; return 0; }
+  export SBCLOUD_NAME=$SBCLOUD_NAME-fresh
+  mkdir F && echo a > F/a && echo s > F/secret && chmod 000 F/secret
+  expect 0 $B init || return 1
+  $B push F > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 F/secret
+  $B push F > of.out 2> of.err; local rc=$?
+  [ $rc = 0 ] || { tail -n 2 of.err; fail "the push after the fix exited $rc"; return 1; }
+  $B status > /dev/null 2>&1 || { fail "status after the fix failed"; return 1; }
+}
+
+itemof3() { # a failed push's snapshot can't be pulled by id, and `latest` (rustic's newest by time, which would be it)
+            # isn't a revision: both refused, nothing written
+  [ "$(id -u)" != 0 ] || { echo "(of3) skipped as root"; return 0; }
+  local good bad rc
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  echo s > A/secret && chmod 000 A/secret
+  $B push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  [ -n "$bad" ] || { fail "the failed push left no snapshot (rustic changed?): update of1-of3"; return 1; }
+  for rev in "$bad" "${bad:0:12}" latest; do
+    $B pull --rev "$rev" --to P > of.out 2> of.err; rc=$?
+    [ $rc = 1 ] || { fail "pull --rev ${rev:0:8} exited $rc, wanted 1"; return 1; }
+    [ ! -e P/x ] || { fail "pull --rev ${rev:0:8} wrote files"; return 1; }
+  done
+  grep -q "never committed\|bad revision" of.err || { fail "no reason given: $(head -c 200 of.err)"; return 1; }
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2685,9 +2733,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3})"

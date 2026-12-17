@@ -589,7 +589,8 @@ impl<'a> Session<'a> {
         let op = c.op()?;
         let op2 = op.clone();
         let dir = if c.vid.is_some() { "" } else { "repo/" };
-        let job = std::thread::spawn(move || read_head(&op2, dir));
+        let c3 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
+        let job = std::thread::spawn(move || read_head(&op2, dir, || committed_snapshots(&c3)));
         let repo_job = level.map(|level| {
             let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
             std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
@@ -668,18 +669,30 @@ impl<'a> Session<'a> {
     }
 }
 
-/// HEAD, or a [`HeadProblem`] (exit 5): one that doesn't parse, or none while the volume has snapshots (a fresh
-/// volume has none until its first push).
-fn read_head(op: &opendal::Operator, repo_dir: &str) -> Result<HeadRef> {
+/// HEAD, or a [`HeadProblem`] (exit 5): one that doesn't parse, or none while the volume has committed snapshots (a
+/// fresh volume has none until its first push succeeds: a first push that failed leaves only an incomplete snapshot,
+/// and the next push is a first push again). `committed` opens the repository to tell, only when HEAD is missing and
+/// snapshots/ isn't empty.
+fn read_head(op: &opendal::Operator, repo_dir: &str, committed: impl FnOnce() -> Result<bool>) -> Result<HeadRef> {
     trace("HEAD: read start");
     let r = read_head_inner(op);
     trace("HEAD: read done");
     match r? {
-        HeadRef { head: None, .. } if repair::has_snapshots(op, repo_dir)? => {
+        HeadRef { head: None, .. } if repair::has_snapshots(op, repo_dir)? && committed()? => {
             Err(HeadProblem("HEAD is missing, but the volume has snapshots".into()).into())
         }
         r => Ok(r),
     }
+}
+
+/// Whether the volume holds a snapshot that isn't [`incomplete`]: one a push committed, or meant to. A snapshot that
+/// can't be read counts as one (the safe answer: HEAD is then a problem, and repair-head reports what it finds).
+fn committed_snapshots(c: &Conf) -> Result<bool> {
+    let repo = c.open()?;
+    Ok(match repo.get_all_snapshots() {
+        Ok(v) => v.iter().any(|x| !incomplete(x)),
+        Err(_) => true,
+    })
 }
 
 fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
@@ -1330,6 +1343,13 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
                or move them out of the folder", dir.display());
     }
     Ok(r)
+}
+
+/// A snapshot from a push that failed: some files couldn't be read, so they are missing from it, and the push refused
+/// to commit it (see `backup_at_in`). rustic stores the snapshot before the CLI sees the error, so such snapshots exist
+/// beside the committed ones; nothing may take one for a version of the folder.
+pub(crate) fn incomplete(s: &SnapshotFile) -> bool {
+    s.summary.as_ref().is_some_and(|m| m.error_count > 0)
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
@@ -4202,7 +4222,17 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     let mut id = if head_part == "HEAD" {
         s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?.snapshot
     } else {
-        repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string()
+        // (a snapshot id or a prefix of one, in hex: rustic's other forms, `latest` among them, would pick by time
+        //  among every snapshot stored, a failed push's included)
+        if head_part.is_empty() || !head_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("bad revision {rev}: use HEAD, HEAD~N, base:DIR or a snapshot id");
+        }
+        let snap = repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?;
+        if incomplete(&snap) {
+            bail!("snapshot {} is from a push that failed (files it couldn't read are missing from it); it was never \
+                   committed", short(&snap.id.to_hex()));
+        }
+        snap.id.to_hex().to_string()
     };
     for _ in 0..back {
         id = snapshot(repo, &id)?.parent.ok_or_else(|| anyhow!("{rev}: history is shorter"))?.to_hex().to_string();

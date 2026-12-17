@@ -1489,13 +1489,37 @@ fn plan_skips<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, roo
         return Err(FileReport { kind: ReportKind::Skipped, dir: dir.to_path_buf(), report: r.sorted() }.into());
     }
     let psnap = parent.map(|p| snapshot(repo, p)).transpose()?;
-    let files = big.files.into_iter().map(|(rel, size)| {
-        let head = psnap.as_ref()
-            .and_then(|ps| repo.node_from_snapshot_and_path(ps, &format!("{VOL}/{rel}")).ok())
-            .filter(|n| n.is_file());
-        Skipped { rel, size, head }
-    }).collect();
+    let mut files = Vec::with_capacity(big.files.len());
+    for (rel, size) in big.files {
+        // (a lookup that fails for any reason but "not there" fails the push: treating a transient read error as
+        //  "not in HEAD" would leave HEAD's version out of the new snapshot, a silent deletion, #1093)
+        let head = match psnap.as_ref() {
+            Some(ps) => head_file_node(repo, ps, &rel)?,
+            None => None,
+        };
+        files.push(Skipped { rel, size, head });
+    }
     Ok(Some(Skips { limit, files }))
+}
+
+/// HEAD's node for the regular file at volume path `rel`: `Ok(None)` only when it is not there (a component is missing,
+/// or not a directory, or the node is not a file); any error reading a tree is returned, never taken for "not there".
+fn head_file_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &SnapshotFile, rel: &str) -> Result<Option<rustic_core::repofile::Node>> {
+    #[cfg(feature = "test-index-hooks")]
+    if std::env::var("SBCLOUD_TEST_HOOK_HEAD_LOOKUP_FAIL").is_ok_and(|v| v == "1") {
+        bail!("couldn't read HEAD's tree (test hook)");
+    }
+    let path = format!("{}/{rel}", &VOL[1..]);
+    let mut subtree = Some(snap.tree);
+    let mut node = None;
+    for name in path.split('/').filter(|c| !c.is_empty()) {
+        let Some(id) = subtree else { return Ok(None) };
+        let tree = repo.get_tree(&id).map_err(|e| anyhow!("couldn't read HEAD's tree to keep a skipped file: {e}"))?;
+        let Some(n) = tree.nodes.into_iter().find(|n| n.name() == std::ffi::OsStr::new(name)) else { return Ok(None) };
+        subtree = n.subtree;
+        node = Some(n);
+    }
+    Ok(node.filter(|n| n.is_file()))
 }
 
 /// The backup's source with the skipped files taken out: one HEAD has is given HEAD's own node (its metadata), so the
@@ -1581,13 +1605,19 @@ impl rustic_core::ReadSource for KeepSkipped {
 
 /// `push`'s report of the files its backup skipped: `--json` `skipped` ({path, class: too-large, kept}, the first
 /// REPORT_CAP) and `skipped_total`, or a plain summary. Nothing when there were none.
+/// A path for a plain-text summary: control characters escaped (a path, or one from a snapshot description any writer
+/// can set, must not move the cursor or forge lines on a terminal). `--json` output is escaped by JSON itself.
+fn plain_path(p: &str) -> String {
+    p.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+}
+
 fn report_skips(out: &mut Out) {
     let Some(k) = LAST_SKIPS.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let (list, total) = k.report();
     out.put("skipped", list);
     out.put("skipped_total", total);
     let names: Vec<String> = k.files.iter().take(SUMMARY_CAP)
-        .map(|f| format!("{} ({})", f.rel, if f.head.is_some() { "too-large, HEAD's version kept" } else { "too-large, not in HEAD: left out" })).collect();
+        .map(|f| format!("{} ({})", plain_path(&f.rel), if f.head.is_some() { "too-large, HEAD's version kept" } else { "too-large, not in HEAD: left out" })).collect();
     let more = total.saturating_sub(names.len() as u64);
     out.say(format!("{total} file(s) larger than {} were not read: {}{}", human(k.limit), names.join(", "),
         if more > 0 { format!(", and {more} more") } else { String::new() }));
@@ -1614,7 +1644,7 @@ fn report_stale(snap: &SnapshotFile, rel: &str, out: &mut Out) -> Result<()> {
     if truncated && !rel.is_empty() {
         out.put("stale_incomplete", true);
     }
-    let names: Vec<String> = listed.iter().take(SUMMARY_CAP).map(|f| format!("{} (too-large)", f.path)).collect();
+    let names: Vec<String> = listed.iter().take(SUMMARY_CAP).map(|f| format!("{} (too-large)", plain_path(&f.path))).collect();
     let more = total.saturating_sub(names.len() as u64);
     out.say(format!("{total} file(s) restored at an older version (larger than the push's --skip-larger-than): {}{}",
         names.join(", "), if more > 0 { format!(", and {more} more") } else { String::new() }));
@@ -1674,7 +1704,7 @@ impl FileReport {
     fn summary(&self) -> String {
         let what = match self.kind { ReportKind::Unreadable => "could not be read", ReportKind::Skipped => "are too large" };
         let names: Vec<String> = self.report.entries.iter().take(SUMMARY_CAP)
-            .map(|e| format!("{} ({})", e.path.as_deref().unwrap_or("(no path given)"), e.class.as_str())).collect();
+            .map(|e| format!("{} ({})", e.path.as_deref().map(plain_path).unwrap_or_else(|| "(no path given)".into()), e.class.as_str())).collect();
         let more = self.report.total.saturating_sub(names.len() as u64);
         let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
         redact::scrub(&format!("{} file(s) {what}: {}{tail}", self.report.total, names.join(", ")))
@@ -4842,6 +4872,13 @@ fn main() {
 
 #[cfg(test)]
 mod path_tests {
+    #[test]
+    fn plain_paths_escape_control_characters() {
+        assert_eq!(super::plain_path("a/b c.txt"), "a/b c.txt");
+        assert_eq!(super::plain_path("x\ny\r\u{1b}[2J"), "x\\ny\\r\\u{1b}[2J");
+        assert_eq!(super::plain_path("caf\u{e9}"), "caf\u{e9}");
+    }
+
     use super::*;
 
     #[test]

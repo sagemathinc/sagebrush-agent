@@ -2708,12 +2708,25 @@ itemep1() { # an endpoint's user info, query and fragment reach no output: every
 # (a loopback S3 for the success path: HEAD is $1 (a JSON file); a stat of a snapshot answers 200; anything else is
 #  404 NoSuchKey with the request line echoed back, as a careless server might; hooks build only; prints its port)
 headserver() { python3 - "$1" > headserver.port 2>/dev/null <<'PYH' &
-import http.server, sys, socketserver
+import http.server, os, sys, socketserver, urllib.parse
 head = open(sys.argv[1], "rb").read()
+# (HS_BASES: a directory whose *.json files are served as the volume's bases/ registry, listing included)
+bdir = os.environ.get("HS_BASES")
+bases = {n: open(os.path.join(bdir, n), "rb").read() for n in sorted(os.listdir(bdir))} if bdir else {}
 class H(http.server.BaseHTTPRequestHandler):
     def _r(self):
         p = self.path.split("?")[0]
-        if p.endswith("/HEAD"):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        pre = q.get("prefix", [""])[0]
+        if "list-type" in q and pre.endswith("bases/"):
+            items = "".join('<Contents><Key>%s%s</Key><Size>%d</Size><ETag>"e1"</ETag><LastModified>2026-12-01T00:00:00.000Z</LastModified></Contents>'
+                            % (pre, n, len(b)) for n, b in bases.items())
+            body = ('<?xml version="1.0"?><ListBucketResult><Prefix>%s</Prefix><KeyCount>%d</KeyCount><IsTruncated>false</IsTruncated>%s</ListBucketResult>'
+                    % (pre, len(bases), items)).encode()
+            code, ctype = 200, "application/xml"
+        elif "/bases/" in p and p.rsplit("/", 1)[1] in bases:
+            code, body, ctype = 200, bases[p.rsplit("/", 1)[1]], "application/json"
+        elif p.endswith("/HEAD"):
             code, body, ctype = 200, head, "application/json"
         elif "/snapshots/" in p and self.command == "HEAD":
             code, body, ctype = 200, b"", "application/octet-stream"
@@ -2810,6 +2823,37 @@ PY
   done
 }
 
+itemep6() { # (#1056 Codex and SEC) the bases/ registry is written by every client, a VM included: `bases` prints only
+            # its typed fields, so a foreign key equal to a registered token (top level or nested) never reaches the
+            # output, and the token in a value or in a registry object's name is masked, in text and --json
+  needhooks || return 1
+  local snap cmd rc; snap=$(printf 'd%.0s' $(seq 64))
+  printf '{"snapshot":"%s","generation":2,"host":"h","time":1}' "$snap" > head.json
+  mkdir -p bdir
+  # (zz_leak_secret_7q: a registered secret shaped like a field name, the shape #1056's first fix exempted)
+  printf '{"base":"%s","host":"via-FAKETOKEN3X","time":5,"FAKETOKEN3X":1,"zz_leak_secret_7q":3,"nested":{"FAKETOKEN3X":2,"zz_leak_secret_7q":4}}' "$snap" > bdir/c1.json
+  printf '{"base":"%s","host":"h2","time":6}' "$snap" > bdir/FAKETOKEN3X.json
+  HS_BASES=$PWD/bdir headserver head.json
+  printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=zz_leak_secret_7q\nsession_token=FAKETOKEN3X\ns3_endpoint=http://127.0.0.1:%s\n' "$(cat headserver.port)" > ep.creds
+  chmod 600 ep.creds; mkdir -p hc && chmod 700 hc
+  for cmd in "bases" "--json bases"; do
+    HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds $SBH $cmd > ep.out 2> ep.err; rc=$?
+    [ $rc = 0 ] || { kill $HEADSERVER; tail -n 3 ep.err; fail "$cmd exited $rc"; return 1; }
+    no_canary "$cmd" || { kill $HEADSERVER; return 1; }
+    ! grep -qa "zz_leak_secret_7q" ep.out ep.err || { kill $HEADSERVER; fail "$cmd printed the field-shaped secret: $(grep -ao '.\{30\}zz_leak_secret_7q.\{10\}' ep.out ep.err | head -n 1)"; return 1; }
+  done
+  kill $HEADSERVER; wait $HEADSERVER 2>/dev/null || true
+  python3 -I - ep.out <<'PY' || { fail "--json bases isn't the typed rows: $(head -c 400 ep.out)"; return 1; }
+import json, sys
+rows = json.load(open(sys.argv[1]))["bases"]
+assert len(rows) == 2, rows
+for r in rows:
+    assert set(r) <= {"client", "base", "host", "time", "prefix"}, r
+assert sorted(r["host"] for r in rows) == ["h2", "via-[redacted]"], rows
+assert sorted(r["client"] for r in rows) == ["[redacted]", "c1"], rows
+PY
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2817,9 +2861,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3 ep5}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3 ep5 ep6}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3 ep5})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3 ep5 ep6})"

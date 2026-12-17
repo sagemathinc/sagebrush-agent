@@ -216,14 +216,38 @@ fn credential_refusal(text: &str) -> Option<&'static str> {
 /// `v` with every registered secret scrubbed from its strings and object keys, in place (#1055): the redaction runs
 /// on the values, before serializing, so the JSON stays valid whatever a secret looks like, and numbers, booleans and
 /// the structure are never changed.
-/// A key the CLI names itself (`exit_code`, `head`, `generation`): lowercase ASCII letters, digits and `_`, starting
-/// with a letter, at most 40 bytes. Every field name the CLI prints has this shape; data that ends up as a key (a
-/// path, a host id) seldom does. Such a key is printed whatever the secrets are, so keeping it reveals nothing, and a
-/// secret that happens to equal a field name can no longer rename the field or merge two fields into one (#1056).
+/// The field names the CLI writes in its `--json` output: the keys it names in `out.put`, in `json!` objects and in
+/// the structs it serializes (HEAD, the Trash, the folder state, rustic's snapshot summary). Such a name is printed
+/// whatever the secrets are, so keeping it reveals nothing, and a secret that happens to equal one can't rename a
+/// field or merge two into one (#1056). Every other key, data from the bucket or the disk included, is scrubbed: a key
+/// is exempt by being on this list, never by its shape (#1056 Codex: `bases` passes a VM-written object through).
+/// A test keeps the list complete for the `out.put` names.
+const CLI_FIELDS: &[&str] = &[
+    "added", "ambiguous", "applied", "backup_duration", "backup_end", "backup_start", "base", "bases", "bytes",
+    "bytes_per_second", "change", "changes", "chosen", "client", "command", "conflicts", "content",
+    "credentials_refused", "data_added", "data_added_files", "data_added_files_packed", "data_added_packed",
+    "data_added_trees", "data_added_trees_packed", "data_blobs", "deleted", "depth", "dir", "dirs_changed",
+    "dirs_new", "dirs_unmodified", "end", "error", "error_count", "exit_code", "extent_reused_bytes",
+    "extent_reused_files", "files", "files_changed", "files_new", "files_rehashed", "files_unmodified", "from",
+    "generation", "has_children", "head", "head_found", "head_problem", "head_subtree_changed", "host", "incomplete",
+    "index", "index_dropped", "index_unusable", "kind", "local_changes", "log", "mode", "modify", "mtime", "name",
+    "pack_bytes", "packs", "parent", "path", "phase", "plan", "prefix", "problem_count", "problems",
+    "proven_unchanged", "pulled", "reason", "registered", "rejected", "replaces_non_directory", "restore",
+    "restore_bytes", "restore_files", "restored", "restored_before", "setid_cleared", "size", "snapshot", "state",
+    "state_version", "summary", "time", "to", "too_big", "total_bytes_processed", "total_dirs_processed",
+    "total_dirsize_processed", "total_duration", "total_files_processed", "trash", "tree_blobs", "trees", "type",
+    "unchanged", "unreadable_snapshots", "value", "verified", "verify", "verify_all", "versions", "vs_base",
+    "vs_head", "would_set", "xattrs",
+];
+
 fn protocol_key(k: &str) -> bool {
-    k.len() <= 40
-        && k.starts_with(|c: char| c.is_ascii_lowercase())
-        && k.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    // (tests use two made-up field names of their own, so they needn't register a real field name as a secret in the
+    //  registry every test shares)
+    #[cfg(test)]
+    if ["zz_field_7q", "zz_other_7q"].contains(&k) {
+        return true;
+    }
+    CLI_FIELDS.binary_search(&k).is_ok()
 }
 
 pub(crate) fn scrub_value(v: &mut serde_json::Value) {
@@ -236,7 +260,7 @@ pub(crate) fn scrub_value(v: &mut serde_json::Value) {
         }
         serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_value),
         serde_json::Value::Object(m) => {
-            // (a key the CLI names itself is kept as it is: see `protocol_key`. Any other key is data and is scrubbed,
+            // (a key on CLI_FIELDS is kept as it is: see `protocol_key`. Any other key is data and is scrubbed,
             //  and one that then collides with another key gets " #2", " #3", .. so no value is lost)
             let old = std::mem::take(m);
             let mut data = Vec::new();
@@ -1166,8 +1190,14 @@ fn human(n: u64) -> String {
     unreachable!()
 }
 
+/// An id's first 8 characters, for messages. Never panics: some ids it is given are data a client wrote (a base in
+/// bases/), and 8 bytes may fall inside a character.
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    let mut n = id.len().min(8);
+    while !id.is_char_boundary(n) {
+        n -= 1;
+    }
+    &id[..n]
 }
 
 struct Out {
@@ -1296,22 +1326,25 @@ mod out_tests {
         redact::register("zz_other_7q");
         redact::register("ZZDATA7QA");
         redact::register("ZZDATA7QB");
+        // (a data key shaped like a field name but not on the list: a VM-written object's key, #1056 Codex)
+        redact::register("zz_datakey_7q");
         let mut v = serde_json::json!({
-            "zz_field_7q": 1, "zz_other_7q": 2, "ZZDATA7QA": 3, "ZZDATA7QB": 4,
-            "nested": { "zz_field_7q": "x ZZDATA7QA" },
+            "zz_field_7q": 1, "zz_other_7q": 2, "ZZDATA7QA": 3, "ZZDATA7QB": 4, "zz_datakey_7q": 5,
+            "nested": { "zz_field_7q": "x ZZDATA7QA", "zz_datakey_7q": 6 },
         });
         scrub_value(&mut v);
         let text = v.to_string();
-        assert!(!text.contains("ZZDATA7Q"), "{text}");
+        assert!(!text.contains("ZZDATA7Q") && !text.contains("zz_datakey_7q"), "{text}");
         let m = v.as_object().unwrap();
         assert_eq!(m["zz_field_7q"], 1, "{text}");
         assert_eq!(m["zz_other_7q"], 2, "{text}");
         assert_eq!(m["nested"]["zz_field_7q"], "x [redacted]", "{text}");
-        // (the two data keys both scrub to `[redacted]`: neither value is lost)
+        assert_eq!(m["nested"]["[redacted]"], 6, "{text}");
+        // (the three data keys all scrub to `[redacted]`: no value is lost)
         let mut data: Vec<i64> = m.iter().filter(|(k, _)| k.starts_with("[redacted]")).map(|(_, x)| x.as_i64().unwrap()).collect();
         data.sort();
-        assert_eq!(data, [3, 4], "{text}");
-        assert_eq!(m.len(), 5, "{text}");
+        assert_eq!(data, [3, 4, 5], "{text}");
+        assert_eq!(m.len(), 6, "{text}");
     }
 
     #[test]
@@ -1330,6 +1363,66 @@ mod out_tests {
             }
             assert!(e.starts_with("HEAD"), "{e}");
         }
+    }
+
+    #[test]
+    fn the_field_list_is_sorted_and_names_every_out_put_key() {
+        assert!(CLI_FIELDS.windows(2).all(|w| w[0] < w[1]), "CLI_FIELDS must stay sorted (binary search) and unique");
+        let mut missing = Vec::new();
+        for (file, text) in [("main.rs", include_str!("main.rs")), ("repair.rs", include_str!("repair.rs"))] {
+            for part in text.split(".put(\"").skip(1) {
+                let key: String = part.chars().take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_').collect();
+                if !key.is_empty() && part[key.len()..].starts_with('"') && !protocol_key(&key) {
+                    missing.push(format!("{file}: {key}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "add to CLI_FIELDS: {missing:?}");
+    }
+
+    #[test]
+    fn json_read_from_outside_never_reaches_output_untyped() {
+        // (a serde_json::Value parsed from the bucket or a file carries keys someone else wrote: each site takes typed
+        //  fields from it, and is listed here with why. A new site must do the same, #1056 Codex and SEC)
+        const ALLOWED: &[(&str, &str, &str)] = &[
+            ("main.rs", "if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {", "bases: only BaseRow's typed fields are taken"),
+            ("main.rs", "let v: BTreeMap<String, serde_json::Value> =", "the local folder state, never printed"),
+            ("repair.rs", "generation: serde_json::from_slice::<serde_json::Value>(&b).ok()", "a broken HEAD: only its generation, as a number"),
+            ("repair.rs", "if let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()", "registered bases: only the base, as a string"),
+        ];
+        let pats = ["from_slice::<serde_json::Value>", "from_str::<serde_json::Value>", "from_reader::<serde_json::Value>", "<String, serde_json::Value> ="];
+        let mut bad = Vec::new();
+        for (file, text) in [("main.rs", include_str!("main.rs")), ("repair.rs", include_str!("repair.rs")), ("progress.rs", include_str!("progress.rs"))] {
+            // (outside the test modules: `#[cfg(test)]` then `mod x {`, to the `}` that closes it in column 0)
+            let (mut in_tests, mut prev_cfg) = (false, false);
+            let code = text.lines().filter(|l| {
+                if in_tests {
+                    in_tests = *l != "}";
+                    return false;
+                }
+                let starts = prev_cfg && l.starts_with("mod ") && l.ends_with('{');
+                prev_cfg = l.trim() == "#[cfg(test)]";
+                in_tests = starts;
+                !starts
+            }).collect::<Vec<_>>();
+            for line in code.into_iter().map(str::trim) {
+                if line.starts_with("//") || !pats.iter().any(|p| line.contains(p)) {
+                    continue;
+                }
+                if !ALLOWED.iter().any(|(f, l, _)| *f == file && *l == line) {
+                    bad.push(format!("{file}: {line}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "untyped JSON from outside (take typed fields, or allow it here with a reason):\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn short_never_splits_a_character() {
+        assert_eq!(short("0123456789"), "01234567");
+        assert_eq!(short("abcdefgé"), "abcdefg");
+        assert_eq!(short("ééééé"), "éééé");
+        assert_eq!(short(""), "");
     }
 
     fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {
@@ -4452,26 +4545,47 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
     })
 }
 
+/// One registered base as `bases` prints it: only these fields, whatever else a `bases/<client>.json` holds. The
+/// registry is written by every client (a VM included), so its objects are data: nothing in them reaches the output
+/// except these typed values (#1056 Codex and SEC).
+#[derive(Serialize, Deserialize)]
+struct BaseRow {
+    client: String,
+    base: Option<String>,
+    host: Option<String>,
+    time: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
+}
+
 fn bases(s: &Session, out: &mut Out) -> Result<()> {
-    let rows: Vec<serde_json::Value> = rt().block_on(async {
+    let rows: Vec<BaseRow> = rt().block_on(async {
         let mut rows = vec![];
         let list = s.op.list("bases/").await.map_err(|e| anyhow!("{e}"))?;
         for e in list {
             if !e.path().ends_with(".json") { continue; }
             if let Ok(b) = s.op.read(e.path()).await {
-                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {
-                    v["client"] = serde_json::Value::String(e.name().trim_end_matches(".json").to_string());
-                    rows.push(v);
+                // (each field taken by name and type; a field of another type counts as absent)
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {
+                    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+                    rows.push(BaseRow {
+                        client: e.name().trim_end_matches(".json").to_string(),
+                        base: text("base"),
+                        host: text("host"),
+                        time: v.get("time").and_then(|x| x.as_u64()),
+                        prefix: text("prefix"),
+                    });
                 }
             }
         }
         Ok::<_, anyhow::Error>(rows)
     })?;
     for r in &rows {
-        out.say(format!("{}  base {}  {}  t={}", &r["client"].as_str().unwrap_or("?")[..8.min(r["client"].as_str().unwrap_or("?").len())],
-            short(r["base"].as_str().unwrap_or("?")), r["host"].as_str().unwrap_or("?"), r["time"]));
+        out.say(format!("{}  base {}  {}  t={}", short(&r.client),
+            short(r.base.as_deref().unwrap_or("?")), r.host.as_deref().unwrap_or("?"),
+            r.time.map(|t| t.to_string()).unwrap_or_else(|| "?".into())));
     }
-    out.put("bases", rows);
+    out.put("bases", &rows);
     Ok(())
 }
 

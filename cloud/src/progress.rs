@@ -130,12 +130,18 @@ impl Class {
     /// rustic's message keeps from its cause), else a filesystem loop (the walker's own error, no number), else `io`.
     /// The message is only looked at here; it is never kept.
     pub fn of_message(message: &str) -> Class {
-        // (a file push --skip-larger-than kept at HEAD's version that the backup would read after all)
-        if message.contains(crate::KEPT_UNREADABLE) {
+        // (a file push --skip-larger-than kept at HEAD's version that the backup would read after all, or that is gone
+        //  or replaced: the marker starts the error's own text. A path in the message (a file named like a marker) is
+        //  never taken for one)
+        let own = message.strip_prefix("Error: ").unwrap_or(message);
+        if own.starts_with(crate::KEPT_UNREADABLE) {
             return Class::TooLarge;
         }
-        if message.contains(crate::KEPT_VANISHED) {
+        if own.starts_with(crate::KEPT_VANISHED) {
             return Class::Vanished;
+        }
+        if own.starts_with(crate::KEPT_REPLACED) {
+            return Class::NotAFile;
         }
         // (the last number given: the innermost cause)
         if let Some(n) = message.rmatch_indices("(os error ").find_map(|(i, m)| {
@@ -189,6 +195,11 @@ struct Collect {
 }
 
 static FAILED: OnceLock<Mutex<Collect>> = OnceLock::new();
+
+/// Unit tests that run a backup, or use the collected report, hold this: the report (and push's size limit) are
+/// per process.
+#[cfg(test)]
+pub static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
 fn failed() -> &'static Mutex<Collect> {
     FAILED.get_or_init(|| Mutex::new(Collect { roots: vec![], report: Report::default() }))
@@ -389,6 +400,18 @@ mod tests {
     }
 
     #[test]
+    fn a_file_named_like_a_marker_keeps_its_own_class() {
+        // (the markers count only at the start of the error's own text, never inside a path it names)
+        for m in [crate::KEPT_UNREADABLE, crate::KEPT_VANISHED, crate::KEPT_REPLACED] {
+            let msg = format!("Error: Failed to open file at `/v/d/{m}`. (kind: related to input/output): caused by: Permission denied (os error 13)");
+            assert_eq!(Class::of_message(&msg), Class::Permission, "{msg}");
+        }
+        assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_UNREADABLE)), Class::TooLarge);
+        assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_VANISHED)), Class::Vanished);
+        assert_eq!(Class::of_message(&format!("Error: {} x (kind: related to input/output)", crate::KEPT_REPLACED)), Class::NotAFile);
+    }
+
+    #[test]
     fn classes_serialize_as_the_fixed_names() {
         for (c, n) in [(Class::Permission, "permission"), (Class::Vanished, "vanished"), (Class::Io, "io"), (Class::NotAFile, "not-a-file"), (Class::TooLarge, "too-large")] {
             assert_eq!(serde_json::to_value(c).unwrap(), json!(n));
@@ -409,6 +432,7 @@ mod tests {
 
     #[test]
     fn the_hook_keeps_relative_paths_and_classes_but_never_the_message() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         collect_start(Path::new("/no/such/root"));
         let bars = JsonBars;
         let p = bars.progress(ProgressType::Bytes, "backing up...");

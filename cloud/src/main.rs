@@ -301,7 +301,7 @@ impl Conf {
     /// The derived master key, cached (0600) after the first open with the password, so later opens skip the key
     /// listing, the key file read and scrypt (about 0.5 s).  A stale cache (another password) falls back to the password.
     fn key_cache(&self) -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        let home = home_dir();
         Path::new(&home).join(".cache").join("sb-cloud").join(format!("{}-{}.masterkey", self.bucket, self.name))
     }
     fn open(&self) -> Result<Repository<rustic_core::OpenStatus>> {
@@ -767,8 +767,25 @@ fn private_dir(d: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The home directory this user's local state lives under ($HOME). Unit tests use a private one of their own, so they
+/// never read or write the real state.
+#[cfg(not(test))]
+fn home_dir() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| ".".into())
+}
+#[cfg(test)]
+fn home_dir() -> String {
+    static TEST_HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEST_HOME.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("sbcloud-unit-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("a test home");
+        d.to_string_lossy().into_owned()
+    }).clone()
+}
+
 fn state_path(c: &Conf) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let home = home_dir();
     Path::new(&home).join(".sb-cloud").join(format!("{}.json", c.name))
 }
 
@@ -1334,7 +1351,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         }
         None => opts.parent_opts.force = true,
     }
-    let source = PathList::from_string(&dir.to_string_lossy()).map_err(|e| anyhow!("{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
+    let source = PathList::from_string(source_root(dir)?).map_err(|e| anyhow!("{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
     let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
         .to_snapshot().map_err(|e| anyhow!("{e}"))?;
     trace(if plan { "backup: dry run" } else { "backup" });
@@ -1357,45 +1374,94 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         snap.description = Some(k.description());
     }
     test_hook("after-skip-plan", dir, None);
-    // (a whole folder with nothing in it: the fork's walker doesn't yield the folder itself, so its backup would hold
-    //  no /volume at all, a HEAD no command can read (#1093). Such a backup goes through the wrapper, which gives the
-    //  folder's node (see KeepSkipped::root))
-    let empty = root == VOL && std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
-    let skips_or_empty = skips.clone().or_else(|| empty.then(Skips::default));
+    unit_hook("before-archive", dir);
+    // (the backup through the wrapper (see KeepSkipped): the skipped files kept or left out, and, for a whole folder,
+    //  the volume's root yielded first. The fork's walker doesn't yield the folder itself, so a walk that finds nothing
+    //  (an empty folder, one whose files are all skipped, or one emptied while the backup starts) would otherwise hold
+    //  no /volume at all, a HEAD no command can read (#1093). No per-file trust from the local index on this path (the
+    //  fork's archive takes none): files a pull wrote may be read again)
+    let paths = source.paths();
+    let wrapped = |snap: SnapshotFile, keep: &Skips| -> Result<rustic_core::RusticResult<SnapshotFile>> {
+        let local = rustic_core::LocalSource::new(opts.ignore_save_opts, &opts.excludes, &opts.ignore_filter_opts, &paths)
+            .map_err(|e| anyhow!("backup: {e}"))?;
+        // (the same node the fork makes for the volume's root when an entry below needs it)
+        let root_node = (root == VOL).then(|| rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(&VOL[1..]),
+            rustic_core::repofile::NodeType::Dir, rustic_core::repofile::Metadata { mode: Some(0o755), ..Default::default() }));
+        let src = KeepSkipped { inner: local, root: paths[0].clone(), root_node, skip: std::sync::Arc::new(keep.by_source_path(&paths[0])) };
+        Ok(repo.archive(&opts, &src, snap, &paths))
+    };
     progress::collect_start(dir);
-    let r = match (&skips_or_empty, restored) {
-        (Some(k), _) => {
-            // (no per-file trust from the local index on this path (the fork's archive takes none): files a pull wrote
-            //  may be read again. Only pushes with a skipped file take it)
-            let paths = source.paths();
-            let local = rustic_core::LocalSource::new(opts.ignore_save_opts, &opts.excludes, &opts.ignore_filter_opts, &paths)
-                .map_err(|e| anyhow!("backup: {e}"))?;
-            // (the volume's root as the source's first entry, for a whole folder: the same node the fork makes for it
-            //  when an entry below needs it, so a folder whose files are all skipped (or that is empty) still has its
-            //  /volume, an empty directory)
-            let root_node = (root == VOL).then(|| rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(&VOL[1..]),
-                rustic_core::repofile::NodeType::Dir, rustic_core::repofile::Metadata { mode: Some(0o755), ..Default::default() }));
-            let src = KeepSkipped { inner: local, root: paths[0].clone(), root_node, skip: std::sync::Arc::new(k.by_source_path(&paths[0])) };
-            repo.archive(&opts, &src, snap, &paths)
-        }
-        (None, Some(f)) => repo.backup_with_restored(&opts, &source, snap, f),
+    let r = match (&skips, restored) {
+        (Some(k), _) => wrapped(snap, k)?,
+        // (a whole folder without the local index's trust: the wrapper, so the volume's root is always there. It is
+        //  the same backup otherwise)
+        (None, None) if root == VOL => wrapped(snap, &Skips::default())?,
         (None, None) => repo.backup(&opts, &source, snap),
+        (None, Some(f)) => {
+            let again = snap.clone();
+            match repo.backup_with_restored(&opts, &source, snap, f) {
+                // (what the walk actually found decides, not a look at the folder before it: a whole folder whose
+                //  walk found nothing has no /volume (its only tree is the root's). That snapshot is this push's own,
+                //  named by nothing: removed, and the backup made again through the wrapper)
+                Ok(r) if root == VOL && r.summary.as_ref().is_some_and(|m| m.total_dirs_processed < 2) => {
+                    if !plan {
+                        repo.delete_snapshots(&[r.id]).map_err(|e| anyhow!("backup: the folder was empty, and the \
+                            snapshot made without its /volume couldn't be removed; nothing was committed: {e}"))?;
+                    }
+                    wrapped(again, &Skips::default())?
+                }
+                r => r,
+            }
+        }
     };
     let failed = progress::collect_take();
     trace("backup: done");
     if failed.total > 0 {
-        return Err(FileReport { kind: ReportKind::Unreadable, dir: dir.to_path_buf(), report: failed }.into());
+        return Err(FileReport { kind: ReportKind::Unreadable, report: failed }.into());
     }
     let r = r.map_err(|e| anyhow!("backup: {e}"))?;
     *LAST_SKIPS.lock().unwrap_or_else(|e| e.into_inner()) = skips;
     // (strict refuses any error before it saves; kept as a second check)
     let errors = r.summary.as_ref().map_or(0, |m| m.error_count);
     if errors > 0 {
-        bail!("{errors} file(s) or folder(s) in {} could not be read; nothing was committed. Fix their permissions, \
-               or move them out of the folder", dir.display());
+        bail!("{errors} file(s) or folder(s) could not be read; nothing was committed. Fix their permissions, or move them \
+               out of the folder");
     }
     Ok(r)
 }
+
+/// The folder a backup reads, as the source's path: refused unless it is a directory (a file given as the folder would
+/// be backed up as the volume's only entry, with no /volume), and unless its path is valid UTF-8. The fork takes the
+/// source as a string: a path that isn't UTF-8 would be read lossily, as another folder (one whose name has U+FFFD
+/// where this one's has the byte), while the size limit's walk reads this one (#1093). The messages name no path.
+fn source_root(dir: &Path) -> Result<&str> {
+    if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+        bail!("the folder to back up isn't a folder (a file, or gone); nothing was committed");
+    }
+    dir.to_str().ok_or_else(|| anyhow!("the folder's path isn't valid UTF-8, which isn't supported; nothing was committed. \
+        Rename it (or the folder holding it)"))
+}
+
+/// A destination folder's path for a restore, as the fork takes it (a string): refused unless it is valid UTF-8, which
+/// a lossy conversion would turn into another folder's path (#1093). Before anything is changed.
+fn dest_root(dir: &Path) -> Result<&str> {
+    dir.to_str().ok_or_else(|| anyhow!("the destination's path isn't valid UTF-8, which isn't supported; nothing was \
+        changed. Rename it (or the folder holding it)"))
+}
+
+// (unit tests only: a callback at a named point (`before-archive`: a backup's walk is next), on the calling thread)
+#[cfg(test)]
+type UnitHook = Box<dyn Fn(&str, &Path)>;
+#[cfg(test)]
+thread_local! {
+    static UNIT_HOOK: std::cell::RefCell<Option<UnitHook>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn unit_hook(point: &str, dir: &Path) {
+    UNIT_HOOK.with(|h| if let Some(f) = h.borrow().as_ref() { f(point, dir) });
+}
+#[cfg(not(test))]
+fn unit_hook(_: &str, _: &Path) {}
 
 // ---------- push --skip-larger-than: skipped files keep HEAD's version (#1082) ----------
 
@@ -1419,6 +1485,9 @@ const SKIP_RECORD_CAP: usize = progress::REPORT_CAP;
 pub const KEPT_UNREADABLE: &str = "[sbcloud-skipped-too-large]";
 /// In the error a kept file gets when it is gone with its folder by the time the backup walks it: class `vanished`.
 pub const KEPT_VANISHED: &str = "[sbcloud-skipped-vanished]";
+/// In the error a kept file gets when the backup finds a folder, a link or anything else but a regular file at its path:
+/// class `not-a-file`.
+pub const KEPT_REPLACED: &str = "[sbcloud-skipped-replaced]";
 
 fn skip_limit() -> Option<u64> {
     Some(SKIP_LIMIT.load(std::sync::atomic::Ordering::Relaxed)).filter(|&l| l < u64::MAX)
@@ -1516,7 +1585,7 @@ fn plan_skips<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, roo
         for f in &big.files {
             r.add(progress::Entry { path: Some(f.0.to_string_lossy().into_owned()), class: progress::Class::TooLarge });
         }
-        return Err(FileReport { kind: ReportKind::Skipped, dir: dir.to_path_buf(), report: r.sorted() }.into());
+        return Err(FileReport { kind: ReportKind::Skipped, report: r.sorted() }.into());
     }
     let psnap = parent.map(|p| snapshot(repo, p)).transpose()?;
     let mut files = Vec::with_capacity(big.files.len());
@@ -1606,16 +1675,24 @@ fn kept_vanished(path: &Path) -> Box<rustic_core::RusticError> {
         .attach_context("path", path.to_string_lossy().into_owned())
 }
 
+fn kept_replaced(path: &Path) -> Box<rustic_core::RusticError> {
+    rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput,
+        format!("{KEPT_REPLACED} a skipped file was replaced by a folder or a link during the push; HEAD's version can't be kept"))
+        .attach_context("path", path.to_string_lossy().into_owned())
+}
+
 type SkipItem<O> = rustic_core::RusticResult<rustic_core::ReadSourceEntry<SkipOpen<O>>>;
 
 struct SkipIter<O, I> {
     inner: I,
     skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
-    root: PathBuf,
     /// The kept files not yet met in the walk, in path order.
     pending: std::collections::VecDeque<(PathBuf, rustic_core::repofile::Node)>,
-    /// The last path yielded (the folder itself at the start).
-    last: PathBuf,
+    /// The deepest folder the walk has open: the last entry yielded when that is a folder, else the folder holding it
+    /// (the folder itself at the start). A kept file can be put in its place only inside it or one of its parents.
+    open: PathBuf,
+    /// A kept path that is a folder now: it and everything below it are left out (the push fails anyway).
+    dropping: Option<PathBuf>,
     /// Items ready to yield, in order.
     out: std::collections::VecDeque<SkipItem<O>>,
     done: bool,
@@ -1628,23 +1705,24 @@ impl<O, I> SkipIter<O, I> {
         if let Some(n) = root_node {
             out.push_back(Ok(rustic_core::ReadSourceEntry { path: root.clone(), node: n, open: None }));
         }
-        SkipIter { inner, skip, last: root.clone(), root, pending, out, done: false }
+        SkipIter { inner, skip, pending, open: root, dropping: None, out, done: false }
     }
-    /// Every kept file before `until` (all, at the end) that the walk didn't yield: HEAD's node in its place, or an
-    /// error when its folder is gone.
+    /// Every kept file before `until` (all, at the end) that the walk didn't yield: HEAD's node in its place when its
+    /// folder is open in the walk, else an error (its folder is gone, or no longer a folder: a path that only starts
+    /// with it, such as a link of the same name, isn't one).
     fn place_missing(&mut self, until: Option<&Path>) {
         while let Some((p, _)) = self.pending.front() {
             if until.is_some_and(|u| p.as_path() >= u) {
                 break;
             }
             let (p, head) = self.pending.pop_front().expect("a front entry");
-            let open = p.parent().is_some_and(|d| d == self.root || self.last.starts_with(d));
-            if open {
-                let refuse = SkipOpen::Refuse(p.to_string_lossy().into_owned());
-                self.last = p.clone();
-                self.out.push_back(Ok(rustic_core::ReadSourceEntry { path: p, node: head, open: Some(refuse) }));
-            } else {
-                self.out.push_back(Err(kept_vanished(&p)));
+            match p.parent().filter(|d| self.open.starts_with(d)) {
+                Some(d) => {
+                    let refuse = SkipOpen::Refuse(p.to_string_lossy().into_owned());
+                    self.open = d.to_path_buf();
+                    self.out.push_back(Ok(rustic_core::ReadSourceEntry { path: p, node: head, open: Some(refuse) }));
+                }
+                None => self.out.push_back(Err(kept_vanished(&p))),
             }
         }
     }
@@ -1669,26 +1747,39 @@ impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntr
                 Some(Err(e)) => return Some(Err(e)),
                 Some(Ok(e)) => e,
             };
+            if let Some(d) = &self.dropping {
+                if e.path.starts_with(d) {
+                    continue;
+                }
+                self.dropping = None;
+            }
             // (kept files that sort before this entry and weren't met: placed first)
             self.place_missing(Some(&e.path));
-            // (this entry is a kept path itself: met, whatever it is now)
+            // (this entry is a kept path itself: met)
             if self.pending.front().is_some_and(|(p, _)| *p == e.path) {
                 self.pending.pop_front();
             }
-            self.last = e.path.clone();
-            let item = if !e.node.is_file() {
-                Some(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) })
-            } else {
-                match self.skip.get(&e.path) {
-                    None => Some(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) }),
-                    // (HEAD's node: its name is this entry's, its metadata HEAD's, so the comparison matches it)
-                    Some(Some(head)) => {
-                        let p = e.path.to_string_lossy().into_owned();
-                        Some(rustic_core::ReadSourceEntry { path: e.path, node: head.clone(), open: Some(SkipOpen::Refuse(p)) })
-                    }
-                    // (HEAD has no version: left out, and reported)
-                    Some(None) => None,
+            let kept = matches!(self.skip.get(&e.path), Some(Some(_)));
+            // (a kept file that is now a folder, a link or anything else but a regular file: HEAD's version can't
+            //  stand in for it, and the new entry must not be committed as if HEAD's were kept. An error, so the strict
+            //  backup refuses before it saves; a folder's entries are left out with it)
+            if kept && !e.node.is_file() {
+                if e.node.is_dir() {
+                    self.dropping = Some(e.path.clone());
                 }
+                self.out.push_back(Err(kept_replaced(&e.path)));
+                continue;
+            }
+            self.open = if e.node.is_dir() { e.path.clone() } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() };
+            let item = match self.skip.get(&e.path).filter(|_| e.node.is_file()) {
+                None => Some(rustic_core::ReadSourceEntry { path: e.path, node: e.node, open: e.open.map(SkipOpen::Read) }),
+                // (HEAD's node: its name is this entry's, its metadata HEAD's, so the comparison matches it)
+                Some(Some(head)) => {
+                    let p = e.path.to_string_lossy().into_owned();
+                    Some(rustic_core::ReadSourceEntry { path: e.path, node: head.clone(), open: Some(SkipOpen::Refuse(p)) })
+                }
+                // (HEAD has no version: left out, and reported)
+                Some(None) => None,
             };
             if let Some(i) = item {
                 self.out.push_back(Ok(i));
@@ -1739,23 +1830,25 @@ fn report_stale(snap: &SnapshotFile, rel: &str, out: &mut Out) -> Result<()> {
     let under = |p: &str| rel.is_empty() || p == rel || p.strip_prefix(rel).is_some_and(|t| t.starts_with('/'));
     let listed: Vec<&SkipRecordFile> = r.files.iter().filter(|f| f.kept && under(&f.path)).collect();
     // (the record lists the first files only: a whole pull counts them all; a sub-path pull, those listed, marked
-    //  incomplete when the record was cut)
-    let truncated = (r.files.len() as u64) < r.count;
+    //  incomplete when the record leaves out kept files, which may be under the path, even when none listed is)
+    let unlisted_kept = r.kept_count.saturating_sub(r.files.iter().filter(|f| f.kept).count() as u64);
+    let incomplete = !rel.is_empty() && unlisted_kept > 0;
     let total = if rel.is_empty() { r.kept_count } else { listed.len() as u64 };
-    if total == 0 {
-        return Ok(());
+    if total > 0 {
+        let list: Vec<serde_json::Value> = listed.iter().take(progress::REPORT_CAP)
+            .map(|f| serde_json::json!({ "path": redact::scrub(&f.path), "class": progress::Class::TooLarge })).collect();
+        out.put("stale", list);
+        out.put("stale_total", total);
+        let names: Vec<String> = listed.iter().take(SUMMARY_CAP).map(|f| format!("{} (too-large)", plain_path(&f.path))).collect();
+        let more = total.saturating_sub(names.len() as u64);
+        out.say(format!("{total} file(s) restored at an older version (larger than the push's --skip-larger-than): {}{}",
+            names.join(", "), if more > 0 { format!(", and {more} more") } else { String::new() }));
     }
-    let list: Vec<serde_json::Value> = listed.iter().take(progress::REPORT_CAP)
-        .map(|f| serde_json::json!({ "path": redact::scrub(&f.path), "class": progress::Class::TooLarge })).collect();
-    out.put("stale", list);
-    out.put("stale_total", total);
-    if truncated && !rel.is_empty() {
+    if incomplete {
         out.put("stale_incomplete", true);
+        out.say(format!("(the snapshot's record of skipped files lists only the first {}: {unlisted_kept} more kept at an \
+            older version may be under this path)", r.files.len()));
     }
-    let names: Vec<String> = listed.iter().take(SUMMARY_CAP).map(|f| format!("{} (too-large)", plain_path(&f.path))).collect();
-    let more = total.saturating_sub(names.len() as u64);
-    out.say(format!("{total} file(s) restored at an older version (larger than the push's --skip-larger-than): {}{}",
-        names.join(", "), if more > 0 { format!(", and {more} more") } else { String::new() }));
     Ok(())
 }
 
@@ -1776,7 +1869,6 @@ enum ReportKind {
 #[derive(Debug)]
 struct FileReport {
     kind: ReportKind,
-    dir: PathBuf,
     report: progress::Report,
 }
 
@@ -1786,10 +1878,11 @@ const SUMMARY_CAP: usize = 10;
 impl std::fmt::Display for FileReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.kind {
-            ReportKind::Unreadable => write!(f, "{} file(s) or folder(s) in {} could not be read; nothing was committed. Fix their \
-                permissions, or move them out of the folder", self.report.total, self.dir.display()),
-            ReportKind::Skipped => write!(f, "{} file(s) in {} are larger than --skip-larger-than; nothing was committed. Move \
-                them out of the folder, or raise the limit", self.report.total, self.dir.display()),
+            // (no path, not even the folder's: the message goes to stderr and to stored error records)
+            ReportKind::Unreadable => write!(f, "{} file(s) or folder(s) could not be read; nothing was committed. Fix their \
+                permissions, or move them out of the folder", self.report.total),
+            ReportKind::Skipped => write!(f, "{} file(s) are larger than --skip-larger-than; nothing was committed. Move \
+                them out of the folder, or raise the limit", self.report.total),
         }
     }
 }
@@ -1948,9 +2041,20 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {
+        // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size
+        //  limit with --fail-on-skip; the next push then needs no index repair)
+        source_root(&dir)?;
         if let Some(d) = marker.parent() { let _ = private_dir(d); }
         let _ = std::fs::write(&marker, b"");
-        backup(s, &dir, hs.as_deref(), false, hash)?
+        match backup(s, &dir, hs.as_deref(), false, hash) {
+            Ok(snap) => snap,
+            Err(e) => {
+                if e.downcast_ref::<FileReport>().is_some_and(|r| r.kind == ReportKind::Skipped) {
+                    let _ = std::fs::remove_file(&marker);
+                }
+                return Err(e);
+            }
+        }
     };
     let _ = std::fs::remove_file(&marker);
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
@@ -2674,6 +2778,10 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     let repo = s.repo()?;
     let snap = snapshot(repo, &version)?;
+    // (the snapshot's skipped-files record, read now: a malformed one refuses the pull before anything is changed, not
+    //  after the restore (#1093). The stale report below reads it again)
+    skip_record(&snap)?;
+    dest_root(&target)?;
     let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
         .map_err(|e| anyhow!("no /{rel} in {}: {e}", rev.unwrap_or("HEAD")))?;
     if !node.is_dir() {
@@ -2735,7 +2843,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
             writable_from = Some(now);
         }
     }
-    let dest = LocalDestination::new(&target.to_string_lossy(), true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
+    let dest = LocalDestination::new(dest_root(&target)?, true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = delete;
     // (a file with the same size and mtime can still hold other bytes. By default every existing file is read; with
@@ -3574,8 +3682,18 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     //  changes. Compare it with our backup first (racy files re-read); if anything changed, leave the folder as it
     //  is, with our backup as its base: the next sync merges the rest from there)
     let ours_id = ours.id.to_hex().to_string();
-    let check = backup_in(s, &fresh2, &dir, Some(&ours_id), true, false)?;
-    if changes(&check) > 0 || deleted_since_in(&fresh2, &ours_id, &check)? || mode_changed_in(&fresh2, &dir, &ours_id)? {
+    // (HEAD has the merge from here on: a failure says so, and leaves our backup as the folder's base, never "nothing
+    //  was committed" with the folder still on its old base, #1093)
+    let changed = match changed_since_backup(s, &fresh2, &dir, &ours_id) {
+        Ok(c) => c,
+        Err(e) => {
+            set_base(s.c, &dir, &ours_id)?;
+            return Err(e.context(format!("HEAD has the merge ({}, generation {}), but {} couldn't be compared with it, so \
+                nothing in it was overwritten; its base is now your backup. Run `sb-cloud sync {}` to merge the rest",
+                short(&new.snapshot), new.generation, dir.display(), dir.display())));
+        }
+    };
+    if changed {
         set_base(s.c, &dir, &ours_id)?;
         return Ok(Err(MergeStop::Stale(format!(
             "HEAD has the merge ({}, generation {}), but {} changed while it was merged, so nothing in it was overwritten. \
@@ -3583,11 +3701,25 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
     let mut o2 = Out { json: true, obj: Default::default(), opened: false };
-    let fresh3 = s.c.indexed()?;
-    pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2)?;
+    s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2)).with_context(|| format!(
+        "HEAD has the merge ({}, generation {}), but restoring it into {} failed; run `sb-cloud sync {}`",
+        short(&new.snapshot), new.generation, dir.display(), dir.display()))?;
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
     out.say(format!("merged into HEAD {}; {} now matches it ({} conflict(s))", short(&new.snapshot), dir.display(), n));
     Ok(Ok(()))
+}
+
+/// Whether folder `dir` changed since our backup `ours_id` (a merge just committed): a dry backup with it as the parent
+/// (racy files re-read) finds a change, a deletion or a new mode. A file that can't be backed up now (over push's
+/// --skip-larger-than, or unreadable) is a change too: it appeared or changed since our backup, so the folder isn't
+/// overwritten. Any other failure is an error.
+fn changed_since_backup<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, ours_id: &str) -> Result<bool> {
+    let check = match backup_in(s, repo, dir, Some(ours_id), true, false) {
+        Ok(c) => c,
+        Err(e) if e.downcast_ref::<FileReport>().is_some() => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    Ok(changes(&check) > 0 || deleted_since_in(repo, ours_id, &check)? || mode_changed_in(repo, dir, ours_id)?)
 }
 
 /// A path argument inside the volume, as names joined by `/`: empty names and `.` dropped, `..` refused (it could
@@ -4724,13 +4856,16 @@ fn restore_counts(plan: &rustic_core::RestorePlan) -> serde_json::Value {
 /// Restore snapshot `id` completely into `dir` (deleting what isn't in it) and record it as the folder's base.
 fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) -> Result<()> {
     let snap = snapshot(repo, id)?;
+    // (a malformed skipped-files record refuses before anything is changed, #1093)
+    skip_record(&snap)?;
+    dest_root(dir)?;
     let node = repo.node_from_snapshot_and_path(&snap, VOL).map_err(|e| anyhow!("{e}"))?;
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
     std::fs::create_dir_all(dir)?;
     check_case_collisions(repo, &node, dir, true)?;
-    let dest = LocalDestination::new(&dir.to_string_lossy(), true, false).map_err(|e| anyhow!("{e}"))?;
+    let dest = LocalDestination::new(dest_root(dir)?, true, false).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
     let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, 0, out)?;
@@ -5226,7 +5361,7 @@ mod report_tests {
         for p in paths {
             r.add(Entry { path: Some(p.to_string()), class });
         }
-        FileReport { kind, dir: PathBuf::from("/f"), report: r.sorted() }
+        FileReport { kind, report: r.sorted() }
     }
 
     /// The output a failed command writes: main's handling of the error, then `done`.
@@ -5423,6 +5558,25 @@ mod report_tests {
     }
 
     #[test]
+    fn a_sub_path_pull_says_incomplete_when_the_record_leaves_out_kept_files() {
+        // (103 skipped, the even ones kept: d/f0100 and d/f0102 are kept but not in the record's first 100)
+        let snap = snap_with(Some(skips(SKIP_RECORD_CAP + 3).description()));
+        for rel in ["d/f0100", "d", "e"] {
+            assert_eq!(stale_out(&snap, rel)["stale_incomplete"], true, "{rel}");
+        }
+        assert_eq!(stale_out(&snap, "d/f0100").get("stale_total"), None);
+        assert_eq!(stale_out(&snap, "d")["stale_total"], 50);
+        // (a whole pull counts them all; nothing incomplete)
+        let whole = stale_out(&snap, "");
+        assert_eq!(whole["stale_total"], 52);
+        assert_eq!(whole.get("stale_incomplete"), None);
+        // (a record that lists every kept file: never incomplete, even when it leaves out files that weren't kept)
+        let mut k = skips(SKIP_RECORD_CAP + 2);
+        k.files[SKIP_RECORD_CAP].head = None;
+        assert_eq!(stale_out(&snap_with(Some(k.description())), "d/f0100"), serde_json::json!({}));
+    }
+
+    #[test]
     fn a_stale_path_holding_a_credential_is_scrubbed() {
         crate::redact::register("FAKEKEYSTALE55");
         let mut k = skips(1);
@@ -5452,12 +5606,16 @@ mod skip_iter_tests {
         n
     }
 
+    fn link() -> NodeType {
+        NodeType::from_link(Path::new("elsewhere"))
+    }
+
     fn entry(p: &str, t: NodeType) -> rustic_core::RusticResult<rustic_core::ReadSourceEntry<()>> {
         let name = Path::new(p).file_name().unwrap().to_str().unwrap();
         Ok(rustic_core::ReadSourceEntry { path: PathBuf::from(p), node: node(name, t, 1), open: Some(()) })
     }
 
-    /// (path, "kept" | "read" | "dir" | "root" | "vanished") for each item
+    /// (path, "kept" | "read" | "dir" | "root" | "vanished" | "replaced") for each item
     fn walk(entries: Vec<rustic_core::RusticResult<rustic_core::ReadSourceEntry<()>>>, skip: &[(&str, bool)], root_node: bool) -> Vec<(String, &'static str)> {
         let skip: BTreeMap<PathBuf, Option<Node>> = skip.iter().map(|(p, kept)| {
             let name = Path::new(p).file_name().unwrap().to_str().unwrap();
@@ -5475,8 +5633,12 @@ mod skip_iter_tests {
                 (e.path.to_string_lossy().into_owned(), kind)
             }
             Err(e) => {
-                assert_eq!(progress::Class::of_message(&e.display_log()), progress::Class::Vanished);
-                (e.context_value("path").unwrap().to_string(), "vanished")
+                let kind = match progress::Class::of_message(&e.display_log()) {
+                    progress::Class::Vanished => "vanished",
+                    progress::Class::NotAFile => "replaced",
+                    c => panic!("unexpected class {c:?}"),
+                };
+                (e.context_value("path").unwrap().to_string(), kind)
             }
         }).collect()
     }
@@ -5500,16 +5662,404 @@ mod skip_iter_tests {
     }
 
     #[test]
-    fn a_kept_path_that_is_now_a_folder_is_left_to_the_walk() {
+    fn a_kept_path_that_is_now_a_folder_or_a_link_is_an_error_never_committed_as_kept() {
+        // (a folder at a kept file's path: an error in its place, with everything below it left out; the strict
+        //  backup refuses, so the folder is never committed while HEAD's file is reported kept)
         let mut dir = entry("/r/k", NodeType::Dir).unwrap();
         dir.open = None;
-        let got = walk(vec![Ok(dir), entry("/r/k/f", NodeType::File)], &[("/r/k", true)], false);
-        assert_eq!(got, vec![("/r/k".into(), "dir"), ("/r/k/f".into(), "read")]);
+        let got = walk(vec![Ok(dir), entry("/r/k/f", NodeType::File), entry("/r/m", NodeType::File)], &[("/r/k", true)], false);
+        assert_eq!(got, vec![("/r/k".into(), "replaced"), ("/r/m".into(), "read")]);
+        // (a link, or anything else but a regular file, at a kept file's path: the same)
+        let got = walk(vec![entry("/r/k", link()), entry("/r/m", NodeType::File)], &[("/r/k", true)], false);
+        assert_eq!(got, vec![("/r/k".into(), "replaced"), ("/r/m".into(), "read")]);
+        // (a file HEAD lacks (left out) that is a link now: just the new link, which the report doesn't call kept)
+        let got = walk(vec![entry("/r/k", link())], &[("/r/k", false)], false);
+        assert_eq!(got, vec![("/r/k".into(), "read")]);
+    }
+
+    #[test]
+    fn a_kept_file_whose_folder_became_a_link_is_an_error_never_a_second_entry() {
+        // (the walk yields the link `d`; `d/big` starts with `/r/d` but `d` is no open folder: placing HEAD's node
+        //  there would make a second entry named `d`, a folder, beside the link)
+        let got = walk(vec![entry("/r/d", link()), entry("/r/e", NodeType::File)], &[("/r/d/big", true)], true);
+        assert_eq!(got, vec![("/r".into(), "root"), ("/r/d".into(), "read"), ("/r/d/big".into(), "vanished"), ("/r/e".into(), "read")]);
+        // (the same at the end of the walk, and with a file of that name)
+        let got = walk(vec![entry("/r/d", link())], &[("/r/d/big", true)], false);
+        assert_eq!(got, vec![("/r/d".into(), "read"), ("/r/d/big".into(), "vanished")]);
+        let got = walk(vec![entry("/r/d", NodeType::File)], &[("/r/d/big", true)], false);
+        assert_eq!(got, vec![("/r/d".into(), "read"), ("/r/d/big".into(), "vanished")]);
+        // (a folder still open deeper down: the kept file goes into its own folder, an ancestor of the open one)
+        let mut a = entry("/r/a", NodeType::Dir).unwrap();
+        a.open = None;
+        let mut b = entry("/r/a/b", NodeType::Dir).unwrap();
+        b.open = None;
+        let got = walk(vec![Ok(a), Ok(b), entry("/r/a/b/x", NodeType::File), entry("/r/z", NodeType::File)], &[("/r/a/c", true)], false);
+        assert_eq!(got, vec![("/r/a".into(), "dir"), ("/r/a/b".into(), "dir"), ("/r/a/b/x".into(), "read"), ("/r/a/c".into(), "kept"), ("/r/z".into(), "read")]);
     }
 
     #[test]
     fn an_empty_or_all_skipped_folder_still_yields_the_volume_root() {
         assert_eq!(walk(vec![], &[], true), vec![("/r".into(), "root")]);
         assert_eq!(walk(vec![entry("/r/f", NodeType::File)], &[("/r/f", false)], true), vec![("/r".into(), "root")]);
+    }
+}
+
+/// Backups, pulls and the merge check against a repository in memory (no network, no credentials): the races are
+/// played at the `before-archive` point, between a backup's planning and its walk.
+#[cfg(test)]
+mod repo_tests {
+    use super::*;
+    use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticResult, WriteBackend};
+
+    /// A repository's files in memory.
+    #[derive(Debug, Default)]
+    struct Mem(std::sync::RwLock<BTreeMap<(String, String), (Id, bytes::Bytes)>>);
+
+    fn key(tpe: FileType, id: &Id) -> (String, String) {
+        (tpe.dirname().to_string(), id.to_hex().to_string())
+    }
+
+    fn missing(id: &Id) -> Box<rustic_core::RusticError> {
+        rustic_core::RusticError::new(rustic_core::ErrorKind::Backend, "no such file {id}").attach_context("id", id.to_string())
+    }
+
+    impl ReadBackend for Mem {
+        fn location(&self) -> String {
+            "memory".into()
+        }
+        fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+            Ok(self.0.read().unwrap().iter().filter(|((t, _), _)| t == tpe.dirname()).map(|(_, (id, b))| (*id, b.len() as u32)).collect())
+        }
+        fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<bytes::Bytes> {
+            self.0.read().unwrap().get(&key(tpe, id)).map(|(_, b)| b.clone()).ok_or_else(|| missing(id))
+        }
+        fn read_partial(&self, tpe: FileType, id: &Id, _cacheable: bool, offset: u32, length: u32) -> RusticResult<bytes::Bytes> {
+            let b = self.read_full(tpe, id)?;
+            Ok(b.slice(offset as usize..(offset + length) as usize))
+        }
+        fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+            format!("{}/{}", tpe.dirname(), id.to_hex().as_str())
+        }
+    }
+
+    impl WriteBackend for Mem {
+        fn create(&self) -> RusticResult<()> {
+            Ok(())
+        }
+        fn write_bytes(&self, tpe: FileType, id: &Id, _cacheable: bool, content: BytesList) -> RusticResult<()> {
+            let mut v = Vec::new();
+            for b in content.slice() {
+                v.extend_from_slice(b);
+            }
+            self.0.write().unwrap().insert(key(tpe, id), (*id, v.into()));
+            Ok(())
+        }
+        fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+            self.0.write().unwrap().remove(&key(tpe, id)).map(|_| ()).ok_or_else(|| missing(id))
+        }
+    }
+
+    /// A volume in memory: its repository and a folder state of its own.
+    struct Vol {
+        be: std::sync::Arc<Mem>,
+        key: rustic_core::repofile::MasterKey,
+        c: Conf,
+        tmp: PathBuf,
+    }
+
+    /// push's size limit for one test, cleared again when it ends.
+    struct Limit;
+    impl Limit {
+        fn set(limit: u64, fail: bool) -> Limit {
+            SKIP_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+            FAIL_ON_SKIP.store(fail, std::sync::atomic::Ordering::Relaxed);
+            Limit
+        }
+    }
+    impl Drop for Limit {
+        fn drop(&mut self) {
+            SKIP_LIMIT.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+            FAIL_ON_SKIP.store(false, std::sync::atomic::Ordering::Relaxed);
+            UNIT_HOOK.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        progress::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    impl Vol {
+        fn new(name: &str) -> Vol {
+            let be = std::sync::Arc::new(Mem::default());
+            let key = rustic_core::repofile::MasterKey::new();
+            let backends = rustic_core::RepositoryBackends::new(be.clone(), None);
+            Repository::new_with_progress(&RepositoryOptions::default().no_cache(true), &backends, progress::JsonBars).unwrap()
+                .init(&Credentials::Masterkey(key.clone()), &rustic_core::KeyOptions::default(), &rustic_core::ConfigOptions::default()).unwrap();
+            let creds = [("access_key_id", "unit-access-id"), ("secret_access_key", "unit-secret-key"), ("s3_endpoint", "http://127.0.0.1:9")]
+                .into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let c = Conf { name: format!("unit-{name}"), vid: None, bucket: "unit".into(), creds, password: String::new() };
+            let tmp = std::env::temp_dir().join(format!("sbcloud-unit-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            Vol { be, key, c, tmp }
+        }
+        /// The repository, opened now (so it reads every snapshot and tree written so far).
+        fn repo(&self) -> Repo {
+            let backends = rustic_core::RepositoryBackends::new(self.be.clone(), None);
+            Repository::new_with_progress(&RepositoryOptions::default().no_cache(true), &backends, progress::JsonBars).unwrap()
+                .open(&Credentials::Masterkey(self.key.clone())).unwrap().to_indexed().unwrap()
+        }
+        fn session(&self, head: Option<&str>, repo: Option<Repo>) -> Session<'_> {
+            let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
+                repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
+                trees: Default::default() };
+            let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![] });
+            let _ = s.head.set(HeadRef { head, etag: None });
+            if let Some(r) = repo {
+                let _ = s.repo.set(r);
+            }
+            s
+        }
+        fn snapshots(&self) -> usize {
+            self.be.list_with_size(FileType::Snapshot).unwrap().len()
+        }
+        /// A backup of `dir` (a whole folder) with `parent`.
+        fn backup(&self, dir: &Path, parent: Option<&str>) -> Result<SnapshotFile> {
+            let repo = self.repo();
+            let s = self.session(parent, None);
+            backup_at_in(&s, &repo, dir, VOL, parent, false, false)
+        }
+        /// The snapshot's entries below /volume, as (path, "file" | "dir" | "link"), in order.
+        fn entries(&self, id: &str) -> Vec<(String, &'static str)> {
+            let repo = self.repo();
+            let snap = snapshot(&repo, id).unwrap();
+            let node = repo.node_from_snapshot_and_path(&snap, VOL).expect("the snapshot has /volume");
+            assert!(node.is_dir());
+            let mut o = LsOptions::default();
+            o.recursive = true;
+            repo.ls(&node, &o).unwrap().map(|i| {
+                let (p, n) = i.unwrap();
+                (p.to_string_lossy().into_owned(), if n.is_dir() { "dir" } else if n.is_symlink() { "link" } else { "file" })
+            }).collect()
+        }
+    }
+
+    impl Drop for Vol {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    /// At the backup's `before-archive` point (on this thread): `f(folder)`.
+    fn before_archive(f: impl Fn(&Path) + 'static) {
+        UNIT_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(move |point, dir| if point == "before-archive" { f(dir) })));
+    }
+
+    fn id(s: &SnapshotFile) -> String {
+        s.id.to_hex().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_file_replaced_by_a_link_or_a_folder_fails_the_push_with_nothing_saved() {
+        let _serial = serial();
+        for folder in [false, true] {
+            let v = Vol::new(&format!("replaced-{folder}"));
+            let dir = v.tmp.join("f");
+            std::fs::create_dir_all(dir.join("d")).unwrap();
+            std::fs::write(dir.join("d/big"), b"12345").unwrap();
+            std::fs::write(dir.join("d/small"), b"1").unwrap();
+            let s1 = id(&v.backup(&dir, None).unwrap());
+            // (it grows past the limit: planned as kept at HEAD's version; then replaced before the walk)
+            std::fs::write(dir.join("d/big"), b"1234567890").unwrap();
+            let _limit = Limit::set(4, false);
+            before_archive(move |d| {
+                let big = d.join("d/big");
+                std::fs::remove_file(&big).unwrap();
+                if folder {
+                    std::fs::create_dir(&big).unwrap();
+                    std::fs::write(big.join("inside"), b"x").unwrap();
+                } else {
+                    std::os::unix::fs::symlink("small", &big).unwrap();
+                }
+            });
+            let n = v.snapshots();
+            let e = v.backup(&dir, Some(&s1)).expect_err("a replaced kept file must fail the push");
+            let r = e.downcast_ref::<FileReport>().expect("a per-file report");
+            assert_eq!(r.report.entries, vec![progress::Entry { path: Some("d/big".into()), class: progress::Class::NotAFile }]);
+            assert_eq!(v.snapshots(), n, "nothing saved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_files_folder_replaced_by_a_link_fails_the_push_with_nothing_saved() {
+        let _serial = serial();
+        let v = Vol::new("parent-link");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::create_dir_all(dir.join("e")).unwrap();
+        std::fs::write(dir.join("d/big"), b"12345").unwrap();
+        let s1 = id(&v.backup(&dir, None).unwrap());
+        std::fs::write(dir.join("d/big"), b"1234567890").unwrap();
+        let _limit = Limit::set(4, false);
+        before_archive(|d| {
+            std::fs::remove_dir_all(d.join("d")).unwrap();
+            std::os::unix::fs::symlink("e", d.join("d")).unwrap();
+        });
+        let n = v.snapshots();
+        let e = v.backup(&dir, Some(&s1)).expect_err("a kept file whose folder became a link must fail the push");
+        let r = e.downcast_ref::<FileReport>().expect("a per-file report");
+        assert_eq!(r.report.entries, vec![progress::Entry { path: Some("d/big".into()), class: progress::Class::Vanished }]);
+        assert_eq!(v.snapshots(), n, "nothing saved (no snapshot with two entries named d)");
+    }
+
+    #[test]
+    fn a_first_push_whose_last_file_vanishes_before_the_walk_is_a_readable_empty_volume() {
+        let _serial = serial();
+        let v = Vol::new("vanish-first");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("only"), b"x").unwrap();
+        before_archive(|d| std::fs::remove_file(d.join("only")).unwrap());
+        let _limit = Limit::set(u64::MAX, false);
+        let s1 = v.backup(&dir, None).unwrap();
+        assert_eq!(v.entries(&id(&s1)), vec![]);
+        assert_eq!(v.snapshots(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trusted_push_whose_last_file_vanishes_before_the_walk_is_a_readable_empty_volume() {
+        let _serial = serial();
+        let v = Vol::new("vanish-trusted");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("only"), b"x").unwrap();
+        let s1 = id(&v.backup(&dir, None).unwrap());
+        // (the folder matches HEAD and has a local index: the backup takes the per-file trust path)
+        set_base(&v.c, &dir, &s1).unwrap();
+        let state_dir = state_path(&v.c).parent().unwrap().to_path_buf();
+        index::Index::create(&index::path_for(&state_dir, &v.c.name, &dir)).unwrap();
+        assert!(restored_by_index(&v.session(None, None), &dir, VOL).is_some());
+        before_archive(|d| std::fs::remove_file(d.join("only")).unwrap());
+        let _limit = Limit::set(u64::MAX, false);
+        let s2 = v.backup(&dir, Some(&s1)).unwrap();
+        assert_eq!(v.entries(&id(&s2)), vec![]);
+        // (the first try's snapshot, with no /volume, is gone)
+        assert_eq!(v.snapshots(), 2);
+        for sn in v.repo().get_all_snapshots().unwrap() {
+            v.entries(&id(&sn));
+        }
+    }
+
+    /// A snapshot of a folder holding `a`, with `description`.
+    fn snapshot_described(v: &Vol, description: &str) -> String {
+        let src = v.tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a"), b"from the snapshot").unwrap();
+        let repo = v.repo();
+        let mut opts = BackupOptions::default();
+        opts.as_path = Some(PathBuf::from(VOL));
+        let mut snap = SnapshotOptions::default().to_snapshot().unwrap();
+        snap.description = Some(description.into());
+        let paths = PathList::from_string(src.to_str().unwrap()).unwrap().sanitize().unwrap();
+        id(&repo.backup(&opts, &paths, snap).unwrap())
+    }
+
+    #[test]
+    fn a_malformed_skipped_files_record_refuses_a_pull_before_anything_changes() {
+        let _serial = serial();
+        let v = Vol::new("malformed");
+        let sid = snapshot_described(&v, "SBCLOUD_SKIPPED_FILES {");
+        for whole in [true, false] {
+            let dest = v.tmp.join(format!("dest-{whole}"));
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(dest.join("local"), b"mine").unwrap();
+            let s = v.session(Some(&sid), Some(v.repo()));
+            let mut out = Out { json: true, obj: Default::default(), opened: false };
+            let r = if whole {
+                pull(&s, None, Some(&dest), true, false, None, &mut out)
+            } else {
+                pull_snapshot(&s, &v.repo(), &sid, &dest, &mut out)
+            };
+            let e = r.expect_err("a malformed record must refuse the pull");
+            assert!(e.to_string().contains("malformed"), "{e}");
+            assert_eq!(std::fs::read(dest.join("local")).unwrap(), b"mine", "the local file is untouched");
+            assert!(!dest.join("a").exists(), "nothing restored");
+            assert!(base_of(&v.c, &std::fs::canonicalize(&dest).unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn after_a_merge_a_file_over_the_size_limit_counts_as_a_change_not_a_failure() {
+        let _serial = serial();
+        let v = Vol::new("merge-check");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"1").unwrap();
+        let ours = id(&v.backup(&dir, None).unwrap());
+        let repo = v.repo();
+        let s = v.session(None, None);
+        assert!(!changed_since_backup(&s, &repo, &dir, &ours).unwrap());
+        // (push --keep-both --skip-larger-than 4: a five-byte file appears after the merge was committed)
+        let _limit = Limit::set(4, true);
+        std::fs::write(dir.join("new"), b"12345").unwrap();
+        assert!(changed_since_backup(&s, &repo, &dir, &ours).expect("a change, not a refusal that says nothing was committed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_path_is_not_utf8_is_refused_never_read_as_another() {
+        use std::os::unix::ffi::OsStrExt;
+        let _serial = serial();
+        let v = Vol::new("non-utf8");
+        // (`x\xff`, and the folder its lossy form names, `x\u{fffd}`)
+        let ours = v.tmp.join(std::ffi::OsStr::from_bytes(b"x\xff"));
+        let other = v.tmp.join("x\u{fffd}");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(ours.join("wanted"), b"1").unwrap();
+        std::fs::write(other.join("wrong"), b"12345").unwrap();
+        let _limit = Limit::set(4, true);
+        let e = v.backup(&ours, None).expect_err("an unsupported folder name must be refused");
+        assert!(e.to_string().contains("UTF-8") && !e.to_string().contains(&*v.tmp.to_string_lossy()), "{e}");
+        assert_eq!(v.snapshots(), 0);
+        // (a pull into it is refused too, before anything changes)
+        let sid = snapshot_described(&v, "a note");
+        let s = v.session(Some(&sid), Some(v.repo()));
+        let mut out = Out { json: true, obj: Default::default(), opened: false };
+        assert!(pull(&s, None, Some(&ours), true, false, None, &mut out).is_err());
+        assert!(!ours.join("a").exists() && !other.join("a").exists() && ours.join("wanted").exists());
+    }
+
+    #[test]
+    fn a_file_given_as_the_folder_is_refused() {
+        let _serial = serial();
+        let v = Vol::new("file-root");
+        let f = v.tmp.join("file");
+        std::fs::write(&f, b"12345").unwrap();
+        let _limit = Limit::set(4, true);
+        let e = v.backup(&f, None).expect_err("a file isn't a folder");
+        assert!(e.to_string().contains("isn't a folder"), "{e}");
+        assert_eq!(v.snapshots(), 0);
+    }
+
+    #[test]
+    fn a_push_refused_before_upload_leaves_no_marker_and_names_no_folder() {
+        let _serial = serial();
+        let v = Vol::new("marker");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("big"), b"12345").unwrap();
+        let _limit = Limit::set(4, true);
+        let s = v.session(None, Some(v.repo()));
+        let mut out = Out { json: true, obj: Default::default(), opened: false };
+        let e = push(&s, &dir, false, false, false, &mut out).err().expect("--fail-on-skip refuses");
+        let r = e.downcast_ref::<FileReport>().expect("a per-file report");
+        assert_eq!(r.kind, ReportKind::Skipped);
+        assert!(!e.to_string().contains(&*v.tmp.to_string_lossy()), "the message names no folder: {e}");
+        assert!(!v.c.key_cache().with_extension("pushing").exists(), "no interrupted-upload marker");
+        assert_eq!(v.snapshots(), 0);
     }
 }

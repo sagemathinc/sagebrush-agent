@@ -150,7 +150,7 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   - The plain output prints a summary on stdout: `2 file(s) could not be read: d/e/u (permission), v (vanished)`, up to
     10 named.
   - The paths go to stdout only, through the credentials' scrub; the error message (stderr, `--json` `error`) names
-    none, so a caller that keeps stderr or the error keeps no paths.
+    none, not even the folder's, so a caller that keeps stderr or the error keeps no paths.
 - **Large files (`push --skip-larger-than SIZE`):** SIZE is bytes or a number with K, M, G or T (powers of 1024).
   Without it, `push` uses a 1 TB (10^12 bytes) ceiling on Linux, where files are read hole-aware (a sparse file costs
   its data, not its size), and none elsewhere. A regular file whose apparent size is strictly greater is not read:
@@ -161,23 +161,31 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   - the snapshot's description records them (`SBCLOUD_SKIPPED_FILES {"max_file_bytes", "count", "kept_count",
     "files": [{"path", "size", "kept"}]}`, the first 100), and a pull of that snapshot reports each kept one:
     `"stale": [{"path", "class": "too-large"}], "stale_total"` (plain: "N file(s) restored at an older version").
-    A malformed record is an error, never "nothing skipped";
+    A malformed record is an error, never "nothing skipped", and refuses a pull before it changes anything;
   - `--fail-on-skip` fails the push instead (exit 1, `skipped` listed, nothing uploaded); so does any skip with
     `--keep-both` or in a sub-path folder;
   - a kept file the backup would read after all (`--hash`, or one HEAD recorded within 2 s of its own push: racy)
     fails the push, reported `too-large` in `unreadable`.
   The limit is checked by a metadata-only walk before the backup; a file that grows past it after that walk is
   backed up whole. A kept file removed after that walk still keeps HEAD's version (the push reports it kept; the
-  next push records the removal); if its folder was removed too, the push fails (`vanished`) and writes no snapshot.
-  `--skip-larger-than 0` skips every nonempty file. `sync` applies no limit.
-- **An empty volume is a usable one:** a first push of an empty folder, or of one whose files are all skipped,
-  publishes a snapshot with an empty `/volume`, which `ls` and `pull` read.
+  next push records the removal); if its folder was removed too, or is no longer a folder (a link, say), the push
+  fails (`vanished`) and writes no snapshot. A kept file replaced by a folder, a link or anything else but a regular
+  file fails the push (`not-a-file`), so the replacement is never committed as if HEAD's version were kept.
+  A sub-path pull whose snapshot's record left out kept files (more than 100 skipped) adds `"stale_incomplete": true`,
+  since some of them may be under that path. `--skip-larger-than 0` skips every nonempty file. `sync` applies no limit.
+- **The folder must be a folder with a UTF-8 path:** a push (or sync or status) of a file given as DIR is refused, and
+  so is a push from, or a pull into, a folder whose path isn't valid UTF-8 (the backup would read, or the restore
+  write, the folder its lossy form names). Neither refusal changes anything.
+- **An empty volume is a usable one:** a push of an empty folder, or of one whose files are all skipped or all
+  removed while the push starts, publishes a snapshot with an empty `/volume`, which `ls` and `pull` read. Emptiness
+  is decided by what the backup's walk found, never by a look at the folder before it.
 - **Sparse files restore sparse:** a pull punches holes for zero ranges instead of writing them, so a large sparse
   file takes about its data's space. On Linux a filesystem that can't punch holes fails the pull rather than writing
   the zeros dense.
 - **A merge never overwrites what changed during it:** after committing a merge, `sync` and `--keep-both` compare the
   folder with the backup they merged. If anything changed meanwhile, the folder is left as it is (its base becomes
-  that backup) and the command says to run `sync` again.
+  that backup) and the command says to run `sync` again. A file over `--skip-larger-than` that appeared meanwhile is
+  such a change; any failure of that comparison says HEAD has the merge, and also makes that backup the base.
 - The plan line and `--json` (`files_rehashed`) say how many files were re-hashed.
 
 

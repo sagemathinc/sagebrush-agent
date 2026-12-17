@@ -3,7 +3,9 @@
 # the expected exit, or this exits 1 naming it (#1043 Codex).
 set -uo pipefail
 cd "$(dirname "$0")"
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+# (no directory, no run: with an empty T the fixtures would be written at /src, /rel and so on, #1043 Codex)
+T=$(mktemp -d) && [ -n "$T" ] && [ -d "$T" ] || { echo "hook-names-test: can't make a temporary directory" >&2; exit 1; }
+trap 'rm -rf "$T"' EXIT
 mkdir "$T/src"
 # (the sources' names, as the real ones spell them: the five required ones and the three longer SBCLOUD_TEST_HOOK_*)
 printf '"SB_TEST_FAIL_PACK" "SB_TEST_PUT_DELAY_MS" "SBCLOUD_TEST_MKDIR_RACE" "SBCLOUD_TEST_HOOK" "SBCLOUD_TEST_FREE_BYTES"
@@ -29,5 +31,11 @@ row 1 relhook good
 row 1 rel empty
 row 1 rel missing
 row 1 empty good
+# (this script itself, with a TMPDIR it can't use: it must fail before writing anything)
+if [ -z "${HNT_NESTED:-}" ]; then
+  rc=0; HNT_NESTED=1 TMPDIR="$T/no/such/dir" bash "$0" > "$T/nested.out" 2>&1 || rc=$?
+  [ $rc != 0 ] && ! grep -q "hook-names-test: ok" "$T/nested.out" \
+    || { echo "hook-names-test: with an unusable TMPDIR it exited $rc: $(head -c 200 "$T/nested.out")"; bad=1; }
+fi
 [ $bad = 0 ] && echo "hook-names-test: ok"
 exit $bad

@@ -281,6 +281,10 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let mut tried: BTreeMap<String, rustic_core::SnapshotVerification> = BTreeMap::new();
     if let Some(h) = &head_snapshot {
         match cands.iter().find(|c| c.id == h.snapshot) {
+            None if incomplete.iter().any(|x| x.id.to_hex().to_string() == h.snapshot) => {
+                out.say(format!("HEAD: generation {}, names snapshot {}, from a push that failed (files it couldn't read are missing)", h.generation, short(&h.snapshot)));
+                out.put("head_found", serde_json::json!({"state": "incomplete", "snapshot": h.snapshot, "generation": h.generation}));
+            }
             None => {
                 out.say(format!("HEAD: generation {}, names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)));
                 out.put("head_found", serde_json::json!({"state": "absent-snapshot", "snapshot": h.snapshot, "generation": h.generation}));

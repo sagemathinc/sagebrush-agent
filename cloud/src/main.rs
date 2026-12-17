@@ -1352,6 +1352,21 @@ pub(crate) fn incomplete(s: &SnapshotFile) -> bool {
     s.summary.as_ref().is_some_and(|m| m.error_count > 0)
 }
 
+/// Refuses `snap` when it is [`incomplete`]: restoring it, or building on it, would drop the files its push couldn't
+/// read (a pull with --delete deletes them). When it is HEAD's own snapshot (an older repair-head could commit one),
+/// that is a HEAD problem (exit 5): repair-head chooses the newest complete snapshot instead.
+fn refuse_incomplete(s: &Session, snap: &SnapshotFile) -> Result<()> {
+    if !incomplete(snap) {
+        return Ok(());
+    }
+    let id = snap.id.to_hex().to_string();
+    let what = format!("snapshot {} is from a push that failed (files it couldn't read are missing from it)", short(&id));
+    if s.head().ok().and_then(|h| h.head.as_ref()).is_some_and(|h| h.snapshot == id) {
+        return Err(HeadProblem(format!("HEAD names {what}")).into());
+    }
+    bail!("{what}; it was never committed")
+}
+
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
 fn snapshot<S: rustic_core::Open>(repo: &Repository<S>, id: &str) -> Result<SnapshotFile> {
     repo.get_snapshots(&[id]).map_err(|e| anyhow!("{e}"))?.pop().ok_or_else(|| anyhow!("snapshot {id} not found"))
@@ -2935,6 +2950,7 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
         bail!("/{rel} exists in HEAD; move it aside first");
     }
     let from = snapshot(repo, &entry.snapshot)?;
+    refuse_incomplete(s, &from)?;
     let node = repo.node_from_snapshot_and_path(&from, &format!("{VOL}/{rel}")).map_err(|e| anyhow!("{e}"))?;
     out.say(format!("plan: put /{rel} ({}) back from snapshot {}", human(node_size(repo, &node)?), short(&entry.snapshot)));
     if plan { return Ok(Ok(())); }
@@ -3530,6 +3546,8 @@ fn running_as_root() -> bool {
 #[allow(clippy::too_many_arguments)]
 /// `sub`: for a sub-path pull, the path pulled and what the folder last matched of it (see `changed_since_base`).
 fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, extra_setid: usize, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+    // (every pull and sync restores through here: never a failed push's snapshot, whichever way it was reached)
+    refuse_incomplete(s, target)?;
     progress::phase("plan");
     // (#910: as root, no file is restored setuid or setgid: anyone who can write the volume (any of the account's
     //  devices, or a browser tab) could otherwise place a binary that root then restores with those bits. Cleared in the
@@ -4210,10 +4228,14 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     with_trees!(s, repo => {
     if let Some(d) = rev.strip_prefix("base:") {
         let d = std::fs::canonicalize(if d.is_empty() { "." } else { d })?;
-        if let Some((_, pb)) = sparse_of(s.c, &d)? {
-            return Ok(pb);
+        let id = match sparse_of(s.c, &d)? {
+            Some((_, pb)) => pb,
+            None => base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()))?,
+        };
+        if id != NO_BASE {
+            refuse_incomplete(s, &snapshot(repo, &id)?)?;
         }
-        return base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()));
+        return Ok(id);
     }
     let (head_part, back) = match rev.split_once('~') {
         Some((h, n)) => (h, n.parse::<usize>().map_err(|_| anyhow!("bad revision {rev}"))?),
@@ -4227,16 +4249,14 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
         if head_part.is_empty() || !head_part.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("bad revision {rev}: use HEAD, HEAD~N, base:DIR or a snapshot id");
         }
-        let snap = repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?;
-        if incomplete(&snap) {
-            bail!("snapshot {} is from a push that failed (files it couldn't read are missing from it); it was never \
-                   committed", short(&snap.id.to_hex()));
-        }
-        snap.id.to_hex().to_string()
+        repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string()
     };
     for _ in 0..back {
         id = snapshot(repo, &id)?.parent.ok_or_else(|| anyhow!("{rev}: history is shorter"))?.to_hex().to_string();
     }
+    // (the snapshot the revision ends at, however it was reached (HEAD, ~N, an id, base:), must be a complete one,
+    //  #1094 Codex)
+    refuse_incomplete(s, &snapshot(repo, &id)?)?;
     Ok(id)
     })
 }

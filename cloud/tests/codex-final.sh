@@ -2770,6 +2770,46 @@ itemep3() { # a stale push whose HEAD (from another writer) holds a registered v
   kill $HEADSERVER; wait $HEADSERVER 2>/dev/null || true
 }
 
+itemep5() { # credentials equal to the progress record's own field names (exit_code, generation, snapshot): the final
+            # record keeps its fields and values (#1056 Codex); and a HEAD whose fields have the wrong JSON type is a HEAD
+            # problem (exit 5, error "head") whose diagnostic doesn't quote the rejected value
+  needhooks || return 1
+  local snap rc bad n
+  snap=$(printf 'c%.0s' $(seq 64))
+  printf '{"snapshot":"%s","generation":3,"host":"h","time":1}' "$snap" > head.json
+  headserver head.json
+  printf 'access_key_id=snapshot\nsecret_access_key=generation\nsession_token=exit_code\ns3_endpoint=http://127.0.0.1:%s\n' "$(cat headserver.port)" > ep.creds
+  chmod 600 ep.creds; mkdir -p hc && chmod 700 hc
+  HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds $SBH --progress --json status > ep.out 2> ep.err; rc=$?
+  kill $HEADSERVER; wait $HEADSERVER 2>/dev/null || true
+  [ $rc = 0 ] || { tail -n 3 ep.err; fail "status with field-named credentials exited $rc"; return 1; }
+  python3 -I - "$snap" ep.err <<'PY' || { fail "the final progress record lost a field: $(grep '"done"' ep.err)"; return 1; }
+import json, sys
+done = [json.loads(l) for l in open(sys.argv[2]) if l.startswith("{")]
+done = [d for d in done if d.get("phase") == "done"]
+assert len(done) == 1, done
+d = done[0]
+assert d.get("exit_code") == 0 and d.get("head") == {"generation": 3, "snapshot": sys.argv[1]}, d
+assert not any(k.startswith("[redacted]") for k in d), d
+PY
+  printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\nsession_token=FAKETOKEN3X\n' > ep.creds.base
+  n=0
+  for bad in '{"snapshot":123456789,"generation":3,"host":"h","time":1}' \
+             '{"snapshot":"'$snap'","generation":3,"host":"h","time":1,"index":"notAnArray"}' \
+             '{"snapshot":"'$snap'","generation":"sevenQ","host":"h","time":1}' \
+             '{"snapshot":"'$snap'","generation":3,"host":"h","time":1,"index":["'$snap'","'$(printf 'g%.0s' $(seq 64))'"]}'; do
+    n=$((n + 1))
+    printf '%s' "$bad" > head.json
+    headserver head.json
+    { cat ep.creds.base; printf 's3_endpoint=http://127.0.0.1:%s\n' "$(cat headserver.port)"; } > ep.creds
+    HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds $SBH --progress --json status > ep.out 2> ep.err; rc=$?
+    kill $HEADSERVER; wait $HEADSERVER 2>/dev/null || true
+    [ $rc = 5 ] || { tail -n 3 ep.err; fail "damaged HEAD $n exited $rc, wanted 5"; return 1; }
+    grep -q '"error": *"head"' ep.out || { fail "damaged HEAD $n: no error \"head\" in $(head -c 300 ep.out)"; return 1; }
+    ! grep -qaE '123456789|notAnArray|sevenQ|gggggggg' ep.out ep.err || { fail "damaged HEAD $n: the rejected value is in the output: $(grep -haE '123456789|notAnArray|sevenQ|gggggggg' ep.out ep.err | head -n 2)"; return 1; }
+  done
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -2777,9 +2817,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3 ep5}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 ep1 ep2 ep3 ep5})"

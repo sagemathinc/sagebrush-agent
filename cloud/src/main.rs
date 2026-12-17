@@ -7,6 +7,11 @@
 //! (required). SBCLOUD_VID (instead of SBCLOUD_NAME): a volume the browser wrote, at v/<vid>/, read-only (#900).
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
+/// `eprintln!`, with every registered secret scrubbed from the line: the only way this CLI writes to stderr (#1055).
+macro_rules! eprintln_scrubbed {
+    ($($t:tt)*) => { eprintln!("{}", crate::redact::scrub(&format!($($t)*))) };
+}
+
 mod index;
 mod progress;
 mod keyring;
@@ -186,7 +191,7 @@ fn warn_if_shared(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
-            eprintln!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display());
+            eprintln_scrubbed!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display());
         }
     }
     #[cfg(not(unix))]
@@ -208,6 +213,140 @@ fn credential_refusal(text: &str) -> Option<&'static str> {
     }
 }
 
+/// `v` with every registered secret scrubbed from its strings and object keys, in place (#1055): the redaction runs
+/// on the values, before serializing, so the JSON stays valid whatever a secret looks like, and numbers, booleans and
+/// the structure are never changed.
+/// The field names the CLI writes in its `--json` output: the keys it names in `out.put`, in `json!` objects and in
+/// the structs it serializes (HEAD, the Trash, the folder state, rustic's snapshot summary). Such a name is printed
+/// whatever the secrets are, so keeping it reveals nothing, and a secret that happens to equal one can't rename a
+/// field or merge two into one (#1056). Every other key, data from the bucket or the disk included, is scrubbed: a key
+/// is exempt by being on this list, never by its shape (#1056 Codex: `bases` passes a VM-written object through).
+/// A test keeps the list complete for the `out.put` names.
+const CLI_FIELDS: &[&str] = &[
+    "added", "ambiguous", "applied", "backup_duration", "backup_end", "backup_start", "base", "bases", "bytes",
+    "bytes_per_second", "change", "changes", "chosen", "client", "command", "conflicts", "content",
+    "credentials_refused", "data_added", "data_added_files", "data_added_files_packed", "data_added_packed",
+    "data_added_trees", "data_added_trees_packed", "data_blobs", "deleted", "depth", "dir", "dirs_changed",
+    "dirs_new", "dirs_unmodified", "end", "error", "error_count", "exit_code", "extent_reused_bytes",
+    "extent_reused_files", "files", "files_changed", "files_new", "files_rehashed", "files_unmodified", "from",
+    "generation", "has_children", "head", "head_found", "head_problem", "head_subtree_changed", "host", "incomplete",
+    "index", "index_dropped", "index_unusable", "kind", "local_changes", "log", "mode", "modify", "mtime", "name",
+    "pack_bytes", "packs", "parent", "path", "phase", "plan", "prefix", "problem_count", "problems",
+    "proven_unchanged", "pulled", "reason", "registered", "rejected", "replaces_non_directory", "restore",
+    "restore_bytes", "restore_files", "restored", "restored_before", "setid_cleared", "size", "snapshot", "state",
+    "state_version", "summary", "time", "to", "too_big", "total_bytes_processed", "total_dirs_processed",
+    "total_dirsize_processed", "total_duration", "total_files_processed", "trash", "tree_blobs", "trees", "type",
+    "unchanged", "unreadable_snapshots", "value", "verified", "verify", "verify_all", "versions", "vs_base",
+    "vs_head", "would_set", "xattrs",
+];
+
+fn protocol_key(k: &str) -> bool {
+    // (tests use two made-up field names of their own, so they needn't register a real field name as a secret in the
+    //  registry every test shares)
+    #[cfg(test)]
+    if ["zz_field_7q", "zz_other_7q"].contains(&k) {
+        return true;
+    }
+    CLI_FIELDS.binary_search(&k).is_ok()
+}
+
+pub(crate) fn scrub_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            let t = redact::scrub(s);
+            if t != *s {
+                *s = t;
+            }
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(scrub_value),
+        serde_json::Value::Object(m) => {
+            // (a key on CLI_FIELDS is kept as it is: see `protocol_key`. Any other key is data and is scrubbed,
+            //  and one that then collides with another key gets " #2", " #3", .. so no value is lost)
+            let old = std::mem::take(m);
+            let mut data = Vec::new();
+            for (k, mut x) in old {
+                scrub_value(&mut x);
+                if protocol_key(&k) {
+                    m.insert(k, x);
+                } else {
+                    data.push((redact::scrub(&k), x));
+                }
+            }
+            for (k, x) in data {
+                let (mut key, mut n) = (k.clone(), 2);
+                while m.contains_key(&key) {
+                    key = format!("{k} #{n}");
+                    n += 1;
+                }
+                m.insert(key, x);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The parts of an S3 endpoint that may carry a secret: a URL's user info (whole, and its user and password), its query
+/// (whole, each `key=value`, each value, and whatever a value holds that is itself a URL, recursively) and its
+/// fragment, each also without leading and trailing slashes (a library may print them trimmed). They are registered
+/// for redaction before anything can print the endpoint, so every sink masks them (#1055). This works on the text
+/// alone: an endpoint that isn't a valid URL is masked as well, and is never parsed, so no parse error can print it.
+/// The scheme is only recognised at the start, so a URL nested in the query isn't taken for the endpoint's own.
+/// Parts shorter than 6 characters, or all digits, aren't registered: masking every copy of a short string or a
+/// number would garble the output, `--json` included, and they are too short to be a secret worth the cost.
+fn endpoint_secret_parts(e: &str) -> Vec<String> {
+    fn walk(e: &str, out: &mut Vec<String>, depth: u32) {
+        // (a scheme only at the start: letters, then letters, digits, '+', '-' or '.', then "://")
+        let rest = match e.find("://") {
+            Some(i) if i > 0 && e[..i].bytes().enumerate().all(|(k, b)| b.is_ascii_alphabetic() || (k > 0 && (b.is_ascii_digit() || b"+-.".contains(&b)))) => &e[i + 3..],
+            _ => e,
+        };
+        let (before_frag, frag) = rest.split_once('#').map_or((rest, None), |(a, b)| (a, Some(b)));
+        let (before_query, query) = before_frag.split_once('?').map_or((before_frag, None), |(a, b)| (a, Some(b)));
+        // (the authority ends at the first '/'; the user info is everything before its last '@')
+        let authority = before_query.split('/').next().unwrap_or("");
+        // (and everything after the host, whole, when it holds a query, a fragment or a further '@': one part that
+        //  covers whatever a library prints after the host, however it splits the rest)
+        let after_host = &rest[authority.len()..];
+        if after_host.contains(['?', '#', '@']) {
+            out.push(after_host.to_string());
+        }
+        if let Some(at) = authority.rfind('@') {
+            let ui = &authority[..at];
+            out.push(ui.to_string());
+            out.extend(ui.split(':').map(str::to_string));
+        }
+        if let Some(q) = query {
+            out.push(q.to_string());
+            for kv in q.split('&') {
+                out.push(kv.to_string());
+                if let Some((_, v)) = kv.split_once('=') {
+                    out.push(v.to_string());
+                    if depth < 3 {
+                        walk(v, out, depth + 1);
+                    }
+                }
+            }
+        }
+        if let Some(f) = frag {
+            out.push(f.to_string());
+            if depth < 3 {
+                walk(f, out, depth + 1);
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    walk(e, &mut parts, 0);
+    let mut out: Vec<String> = Vec::new();
+    for p in parts {
+        for v in [p.as_str(), p.trim_matches('/'), p.trim_end_matches('/'), p.trim_start_matches('/')] {
+            if v.len() >= 6 && !v.bytes().all(|b| b.is_ascii_digit()) && !out.iter().any(|x| x == v) {
+                out.push(v.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn conf() -> Result<Conf> {
     let path = std::env::var("SBCLOUD_CREDS").map_err(|_| anyhow!("set SBCLOUD_CREDS (an S3 credential file of key=value lines)"))?;
     warn_if_shared(Path::new(&path));
@@ -216,6 +355,12 @@ fn conf() -> Result<Conf> {
     for k in ["secret_access_key", "session_token", "access_key_id"] {
         if let Some(v) = creds.get(k) {
             redact::register(v);
+        }
+    }
+    // (an endpoint's user info, query and fragment may carry a secret: redacted from every output too, #1055)
+    if let Some(e) = creds.get("s3_endpoint") {
+        for part in endpoint_secret_parts(e) {
+            redact::register(&part);
         }
     }
     let password = match std::env::var("SBCLOUD_PASSWORD") {
@@ -473,18 +618,44 @@ fn writable() -> Result<()> {
     Ok(())
 }
 
+/// Whether `s` is a repository id: 64 hex digits.
+fn is_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// HEAD, parsed and checked: its snapshot and every index id must be repository ids, so nothing else in a malformed
+/// HEAD is ever echoed into a message, a JSON field or a progress record, not even as a short prefix (#1055, #1024).
+/// What is wrong with a JSON document, without the value serde rejected: serde's own message quotes it (`invalid type:
+/// integer `123`, expected a string`), and a damaged HEAD's contents are no one's to print (#1056).
+fn json_shape_error(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let what = match e.classify() {
+        Category::Io => "unreadable",
+        Category::Syntax => "not JSON",
+        Category::Data => "JSON of the wrong shape",
+        Category::Eof => "truncated JSON",
+    };
+    format!("{what} at line {} column {}", e.line(), e.column())
+}
+
 fn parse_head(b: &[u8]) -> Result<Head> {
-    if !browser_layout() {
-        return serde_json::from_slice(b).context("HEAD is not valid JSON");
-    }
-    let h: BrowserHead = serde_json::from_slice(b).context("HEAD is not a browser volume's HEAD")?;
-    if h.v != 1 {
-        bail!("HEAD has format version {}; this CLI reads version 1", h.v);
-    }
-    if h.snapshot.len() != 64 || !h.snapshot.bytes().all(|c| c.is_ascii_hexdigit()) {
+    let head = if !browser_layout() {
+        serde_json::from_slice::<Head>(b).map_err(|e| anyhow!("HEAD is not valid: {}", json_shape_error(&e)))?
+    } else {
+        let h: BrowserHead = serde_json::from_slice(b)
+            .map_err(|e| anyhow!("HEAD is not a browser volume's HEAD: {}", json_shape_error(&e)))?;
+        if h.v != 1 {
+            bail!("HEAD has format version {}; this CLI reads version 1", h.v);
+        }
+        Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index }
+    };
+    if !is_id(&head.snapshot) {
         bail!("HEAD's snapshot isn't a snapshot id");
     }
-    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index })
+    if !head.index.iter().all(|i| is_id(i)) {
+        bail!("HEAD names an index file that isn't an id");
+    }
+    Ok(head)
 }
 
 struct HeadRef {
@@ -498,7 +669,7 @@ fn trace(what: &str) {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     let t0 = T0.get_or_init(std::time::Instant::now);
     if std::env::var_os("SBCLOUD_TRACE").is_some() {
-        eprintln!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), redact::scrub(what));
+        eprintln_scrubbed!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), redact::scrub(what));
     }
 }
 
@@ -1019,8 +1190,14 @@ fn human(n: u64) -> String {
     unreachable!()
 }
 
+/// An id's first 8 characters, for messages. Never panics: some ids it is given are data a client wrote (a base in
+/// bases/), and 8 bytes may fall inside a character.
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    let mut n = id.len().min(8);
+    while !id.is_char_boundary(n) {
+        n -= 1;
+    }
+    &id[..n]
 }
 
 struct Out {
@@ -1069,9 +1246,12 @@ impl Out {
                 if n > 0 {
                     w.write_all(b",")?;
                 }
-                serde_json::to_writer(&mut *w, &json(&item))?;
+                // (each entry scrubbed like every other output: a name or field can hold a registered value, #1055)
+                let mut v = json(&item);
+                scrub_value(&mut v);
+                serde_json::to_writer(&mut *w, &v)?;
             } else {
-                writeln!(w, "{}", line(&item))?;
+                writeln!(w, "{}", redact::scrub(&line(&item)))?;
             }
             n += 1;
         }
@@ -1100,15 +1280,18 @@ impl Out {
     }
     fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         if self.json {
+            // (every key and string value through the redaction before serializing, #1009 #1055: the JSON stays valid,
+            //  and numbers are never touched)
+            let mut obj = serde_json::Value::Object(self.obj);
+            scrub_value(&mut obj);
             if self.opened {
                 let mut rest = String::new();
-                for (k, v) in &self.obj {
+                for (k, v) in obj.as_object().into_iter().flatten() {
                     rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
                 }
-                // (every value through the credentials' redaction, #1009)
-                writeln!(w, "{}}}", redact::scrub(&rest))?;
+                writeln!(w, "{rest}}}")?;
             } else {
-                writeln!(w, "{}", redact::scrub(&serde_json::Value::Object(self.obj).to_string()))?;
+                writeln!(w, "{obj}")?;
             }
         }
         Ok(())
@@ -1118,6 +1301,129 @@ impl Out {
 #[cfg(test)]
 mod out_tests {
     use super::*;
+
+    #[test]
+    fn streamed_entries_are_scrubbed_in_text_and_json() {
+        redact::register("FAKESTREAM7Q");
+        for json in [false, true] {
+            let mut out = Out { json, obj: Default::default(), opened: false };
+            let mut w = Vec::new();
+            let items = ["a/FAKESTREAM7Q.txt", "b"].into_iter().map(|s| Ok(s.to_string()));
+            out.stream_to(&mut w, "entries", items, |s| s.clone(), |s| serde_json::json!({ "path": s, "FAKESTREAM7Q": 1 })).unwrap();
+            out.done_to(&mut w).unwrap();
+            let text = String::from_utf8(w).unwrap();
+            assert!(!text.contains("FAKESTREAM7Q"), "json={json}: {text}");
+            if json {
+                assert!(serde_json::from_str::<serde_json::Value>(text.trim()).is_ok(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_equal_to_a_field_name_neither_renames_nor_merges_fields() {
+        // (as with an endpoint ending `?field=exit_code`: protocol-shaped markers, so other tests' output is untouched)
+        redact::register("zz_field_7q");
+        redact::register("zz_other_7q");
+        redact::register("ZZDATA7QA");
+        redact::register("ZZDATA7QB");
+        // (a data key shaped like a field name but not on the list: a VM-written object's key, #1056 Codex)
+        redact::register("zz_datakey_7q");
+        let mut v = serde_json::json!({
+            "zz_field_7q": 1, "zz_other_7q": 2, "ZZDATA7QA": 3, "ZZDATA7QB": 4, "zz_datakey_7q": 5,
+            "nested": { "zz_field_7q": "x ZZDATA7QA", "zz_datakey_7q": 6 },
+        });
+        scrub_value(&mut v);
+        let text = v.to_string();
+        assert!(!text.contains("ZZDATA7Q") && !text.contains("zz_datakey_7q"), "{text}");
+        let m = v.as_object().unwrap();
+        assert_eq!(m["zz_field_7q"], 1, "{text}");
+        assert_eq!(m["zz_other_7q"], 2, "{text}");
+        assert_eq!(m["nested"]["zz_field_7q"], "x [redacted]", "{text}");
+        assert_eq!(m["nested"]["[redacted]"], 6, "{text}");
+        // (the three data keys all scrub to `[redacted]`: no value is lost)
+        let mut data: Vec<i64> = m.iter().filter(|(k, _)| k.starts_with("[redacted]")).map(|(_, x)| x.as_i64().unwrap()).collect();
+        data.sort();
+        assert_eq!(data, [3, 4, 5], "{text}");
+        assert_eq!(m.len(), 6, "{text}");
+    }
+
+    #[test]
+    fn a_damaged_head_is_described_without_its_values() {
+        let id = "a".repeat(64);
+        for bad in [
+            format!(r#"{{"snapshot":123456789,"generation":1,"host":"h","time":1,"index":[]}}"#),
+            format!(r#"{{"snapshot":"{id}","generation":1,"host":"h","time":1,"index":"notAnArray7Q"}}"#),
+            format!(r#"{{"snapshot":"{id}","generation":"sevenQ7Q","host":"h","time":1,"index":[]}}"#),
+            format!(r#"{{"snapshot":"{id}","generation":1,"host":"h","time":1,"index":["{id}","{}"]}}"#, "g".repeat(64)),
+            "notjson7Q".to_string(),
+        ] {
+            let e = format!("{:#}", parse_head(bad.as_bytes()).unwrap_err());
+            for leak in ["123456789", "notAnArray7Q", "sevenQ7Q", &"g".repeat(64), "notjson7Q"] {
+                assert!(!e.contains(leak), "{bad} -> {e}");
+            }
+            assert!(e.starts_with("HEAD"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_field_list_is_sorted_and_names_every_out_put_key() {
+        assert!(CLI_FIELDS.windows(2).all(|w| w[0] < w[1]), "CLI_FIELDS must stay sorted (binary search) and unique");
+        let mut missing = Vec::new();
+        for (file, text) in [("main.rs", include_str!("main.rs")), ("repair.rs", include_str!("repair.rs"))] {
+            for part in text.split(".put(\"").skip(1) {
+                let key: String = part.chars().take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_').collect();
+                if !key.is_empty() && part[key.len()..].starts_with('"') && !protocol_key(&key) {
+                    missing.push(format!("{file}: {key}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "add to CLI_FIELDS: {missing:?}");
+    }
+
+    #[test]
+    fn json_read_from_outside_never_reaches_output_untyped() {
+        // (a serde_json::Value parsed from the bucket or a file carries keys someone else wrote: each site takes typed
+        //  fields from it, and is listed here with why. A new site must do the same, #1056 Codex and SEC)
+        const ALLOWED: &[(&str, &str, &str)] = &[
+            ("main.rs", "if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {", "bases: only BaseRow's typed fields are taken"),
+            ("main.rs", "let v: BTreeMap<String, serde_json::Value> =", "the local folder state, never printed"),
+            ("repair.rs", "generation: serde_json::from_slice::<serde_json::Value>(&b).ok()", "a broken HEAD: only its generation, as a number"),
+            ("repair.rs", "if let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()", "registered bases: only the base, as a string"),
+        ];
+        let pats = ["from_slice::<serde_json::Value>", "from_str::<serde_json::Value>", "from_reader::<serde_json::Value>", "<String, serde_json::Value> ="];
+        let mut bad = Vec::new();
+        for (file, text) in [("main.rs", include_str!("main.rs")), ("repair.rs", include_str!("repair.rs")), ("progress.rs", include_str!("progress.rs"))] {
+            // (outside the test modules: `#[cfg(test)]` then `mod x {`, to the `}` that closes it in column 0)
+            let (mut in_tests, mut prev_cfg) = (false, false);
+            let code = text.lines().filter(|l| {
+                if in_tests {
+                    in_tests = *l != "}";
+                    return false;
+                }
+                let starts = prev_cfg && l.starts_with("mod ") && l.ends_with('{');
+                prev_cfg = l.trim() == "#[cfg(test)]";
+                in_tests = starts;
+                !starts
+            }).collect::<Vec<_>>();
+            for line in code.into_iter().map(str::trim) {
+                if line.starts_with("//") || !pats.iter().any(|p| line.contains(p)) {
+                    continue;
+                }
+                if !ALLOWED.iter().any(|(f, l, _)| *f == file && *l == line) {
+                    bad.push(format!("{file}: {line}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "untyped JSON from outside (take typed fields, or allow it here with a reason):\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn short_never_splits_a_character() {
+        assert_eq!(short("0123456789"), "01234567");
+        assert_eq!(short("abcdefgé"), "abcdefg");
+        assert_eq!(short("ééééé"), "éééé");
+        assert_eq!(short(""), "");
+    }
 
     fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {
         (0..5u32).map(move |i| match fail_after {
@@ -1954,7 +2260,7 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     };
     let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
     if let Some((false, _, _)) = theirs {
-        eprintln!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
+        eprintln_scrubbed!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
                    sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display());
         out.put("error", "not-a-directory");
         out.put("prefix", prefix);
@@ -4239,26 +4545,47 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
     })
 }
 
+/// One registered base as `bases` prints it: only these fields, whatever else a `bases/<client>.json` holds. The
+/// registry is written by every client (a VM included), so its objects are data: nothing in them reaches the output
+/// except these typed values (#1056 Codex and SEC).
+#[derive(Serialize, Deserialize)]
+struct BaseRow {
+    client: String,
+    base: Option<String>,
+    host: Option<String>,
+    time: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
+}
+
 fn bases(s: &Session, out: &mut Out) -> Result<()> {
-    let rows: Vec<serde_json::Value> = rt().block_on(async {
+    let rows: Vec<BaseRow> = rt().block_on(async {
         let mut rows = vec![];
         let list = s.op.list("bases/").await.map_err(|e| anyhow!("{e}"))?;
         for e in list {
             if !e.path().ends_with(".json") { continue; }
             if let Ok(b) = s.op.read(e.path()).await {
-                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {
-                    v["client"] = serde_json::Value::String(e.name().trim_end_matches(".json").to_string());
-                    rows.push(v);
+                // (each field taken by name and type; a field of another type counts as absent)
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {
+                    let text = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+                    rows.push(BaseRow {
+                        client: e.name().trim_end_matches(".json").to_string(),
+                        base: text("base"),
+                        host: text("host"),
+                        time: v.get("time").and_then(|x| x.as_u64()),
+                        prefix: text("prefix"),
+                    });
                 }
             }
         }
         Ok::<_, anyhow::Error>(rows)
     })?;
     for r in &rows {
-        out.say(format!("{}  base {}  {}  t={}", &r["client"].as_str().unwrap_or("?")[..8.min(r["client"].as_str().unwrap_or("?").len())],
-            short(r["base"].as_str().unwrap_or("?")), r["host"].as_str().unwrap_or("?"), r["time"]));
+        out.say(format!("{}  base {}  {}  t={}", short(&r.client),
+            short(r.base.as_deref().unwrap_or("?")), r.host.as_deref().unwrap_or("?"),
+            r.time.map(|t| t.to_string()).unwrap_or_else(|| "?".into())));
     }
-    out.put("bases", rows);
+    out.put("bases", &rows);
     Ok(())
 }
 
@@ -4274,7 +4601,7 @@ impl log::Log for ScrubLogger {
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
             let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
-            eprintln!("{line}");
+            eprintln_scrubbed!("{line}");
         }
     }
     fn flush(&self) {}
@@ -4296,16 +4623,16 @@ fn main() {
     let fast = match fast_pull_on(cli.fast_pull, cli.no_fast_pull, std::env::var("SBCLOUD_FAST_PULL").ok().as_deref()) {
         Ok(f) => f,
         Err(why) => {
-            eprintln!("sb-cloud: {why}");
+            eprintln_scrubbed!("sb-cloud: {why}");
             std::process::exit(2);
         }
     };
     if cli.fast_sync && !cfg!(unix) {
-        eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
+        eprintln_scrubbed!("sb-cloud: --fast-sync needs unix (its local index)");
         std::process::exit(2);
     }
     if let Err(why) = host_from_env() {
-        eprintln!("sb-cloud: {why}");
+        eprintln_scrubbed!("sb-cloud: {why}");
         std::process::exit(2);
     }
     FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
@@ -4336,16 +4663,16 @@ fn main() {
             Cmd::Init => { init(c, &mut out)?; 0 }
             Cmd::Push { dir, plan, force: _, hash, keep_both: true } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, *plan, *force, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Pull { path, to, delete, plan, rev } => { pull(c, path.as_deref(), to.as_deref(), *delete, *plan, rev.as_deref(), &mut out)?; 0 }
             Cmd::Sync { dir, plan, hash } => match sync(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
+                Err(Both(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
             },
             Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
             Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
@@ -4354,13 +4681,13 @@ fn main() {
             Cmd::Cat { path, range, rev } => { cat(c, path, range.as_deref(), rev.as_deref())?; 0 }
             Cmd::Rm { path, plan } => match rm(c, path, *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Bases => { bases(c, &mut out)?; 0 }
             Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
             Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { eprintln_scrubbed!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::RepairHead { .. } => unreachable!("handled above"),
         }) })();
@@ -4386,8 +4713,8 @@ fn main() {
             // (every message through the redaction of the credentials, #1008)
             let full = redact::scrub(&format!("{e:#}"));
             match credential_refusal(&full) {
-                Some(why) => eprintln!("sb-cloud: {why}\nsb-cloud: {full}"),
-                None => eprintln!("sb-cloud: {full}"),
+                Some(why) => eprintln_scrubbed!("sb-cloud: {why}\nsb-cloud: {full}"),
+                None => eprintln_scrubbed!("sb-cloud: {full}"),
             }
             if e.downcast_ref::<HeadProblem>().is_some() {
                 out.put("error", "head");
@@ -4408,7 +4735,7 @@ fn main() {
     progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     if !is_cat {
         if let Err(e) = out.done() {
-            eprintln!("sb-cloud: writing the output failed: {e}");
+            eprintln_scrubbed!("sb-cloud: writing the output failed: {e}");
             if code == 0 { code = 1; }
         }
     }
@@ -4418,6 +4745,61 @@ fn main() {
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn scrubbing_a_json_value_keeps_it_valid_and_leaves_numbers_alone() {
+        redact::register("FAKEJSONSECRET1");
+        let mut v = serde_json::json!({ "a": "x FAKEJSONSECRET1 y", "FAKEJSONSECRET1": 7, "n": 123456, "l": ["FAKEJSONSECRET1", 1] });
+        scrub_value(&mut v);
+        let text = v.to_string();
+        assert!(!text.contains("FAKEJSONSECRET1"), "{text}");
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok(), "{text}");
+        assert_eq!(v["n"], 123456);
+        assert_eq!(v["l"][1], 1);
+    }
+
+    /// Every place cloud/ (and the backup modules it compiles in) writes to stdout or stderr directly. Each entry is
+    /// one line, as written, and the reason it doesn't bypass the redaction (#1055). Any other raw print fails this.
+    const RAW_PRINTS_ALLOWED: &[(&str, &str, &str)] = &[
+        ("main.rs", "($($t:tt)*) => { eprintln!(\"{}\", crate::redact::scrub(&format!($($t)*))) };", "eprintln_scrubbed!: scrubs the whole line"),
+        ("main.rs", "println!(\"{}\", redact::scrub(line.as_ref()));", "Out::say: scrubs the line"),
+        ("main.rs", "let stdout = std::io::stdout();", "Out::stream and Out::done: every line and value written through them is scrubbed"),
+        ("main.rs", "std::io::stdout().write_all(&bytes)?;", "cat: the file's own bytes, which the person asked for; never a message"),
+        ("progress.rs", "let _ = std::io::stderr().lock().write_all(render(&v).as_bytes());", "progress::emit: render scrubs the record"),
+    ];
+
+    #[test]
+    fn no_print_bypasses_the_redaction() {
+        let sources = [
+            ("main.rs", include_str!("main.rs")),
+            ("repair.rs", include_str!("repair.rs")),
+            ("progress.rs", include_str!("progress.rs")),
+            ("index.rs", include_str!("index.rs")),
+            ("keyring.rs", include_str!("keyring.rs")),
+            ("config.rs", include_str!("../../backup/src/config.rs")),
+            ("error.rs", include_str!("../../backup/src/error.rs")),
+            ("redact.rs", include_str!("../../backup/src/redact.rs")),
+            ("s3.rs", include_str!("../../backup/src/s3.rs")),
+        ];
+        let raw = ["println!(", "print!(", "eprintln!(", "eprint!(", "dbg!(", "stdout()", "stderr()"];
+        let mut bad = Vec::new();
+        for (file, text) in sources {
+            for (n, line) in text.lines().enumerate() {
+                let t = line.trim();
+                if t.starts_with("//") || !raw.iter().any(|r| t.contains(r)) {
+                    continue;
+                }
+                // (this test's own table and pattern list)
+                if file == "main.rs" && (t.starts_with("(\"main.rs\"") || t.starts_with("(\"progress.rs\"") || t.starts_with("let raw = [")) {
+                    continue;
+                }
+                if !RAW_PRINTS_ALLOWED.iter().any(|(f, l, _)| *f == file && *l == t) {
+                    bad.push(format!("{file}:{}: {t}", n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "raw prints that bypass the redaction (scrub them, or allow them here with a reason):\n{}", bad.join("\n"));
+    }
 
     #[test]
     fn sbcloud_host_is_checked_and_never_falls_back_when_invalid() {
@@ -4433,6 +4815,69 @@ mod path_tests {
         unsafe { std::env::remove_var("SBCLOUD_HOST") };
         assert_eq!(host_from_env(), Ok(None));
         assert!(!host().is_empty());
+    }
+
+    #[test]
+    fn an_endpoint_s_user_info_query_and_fragment_are_found_valid_url_or_not() {
+        let p = endpoint_secret_parts("https://FAKEUSER7Q:FAKEPASS9Z@r2.example:443/x?tok=FAKEQTOK5W&b=1#FAKEFRAG3M");
+        for want in ["FAKEUSER7Q:FAKEPASS9Z", "FAKEUSER7Q", "FAKEPASS9Z", "tok=FAKEQTOK5W&b=1", "tok=FAKEQTOK5W", "FAKEQTOK5W", "FAKEFRAG3M"] {
+            assert!(p.iter().any(|x| x == want), "{want} missing from {p:?}");
+        }
+        assert!(!p.iter().any(|x| x.contains("r2.example")), "the host isn't a secret: {p:?}");
+        // (no scheme; not a valid URL at all; two '@'; a plain endpoint)
+        assert!(endpoint_secret_parts("FAKEUSER7Q:FAKEPASS9Z@host").contains(&"FAKEPASS9Z".to_string()));
+        assert!(endpoint_secret_parts("ht!tp://a b@@c d?FAKEQTOK5W").iter().any(|x| x.contains("FAKEQTOK5W")));
+        assert!(endpoint_secret_parts("https://xuser@yhost:zpass@host/").contains(&"xuser@yhost:zpass".to_string()));
+        // (a query or fragment ending in '/', registered with and without it)
+        let p = endpoint_secret_parts("https://r2.example/?X-Tok=FAKESLASH7Q/#FAKEFRAG8Z/");
+        for want in ["X-Tok=FAKESLASH7Q/", "X-Tok=FAKESLASH7Q", "FAKESLASH7Q", "FAKEFRAG8Z"] {
+            assert!(p.iter().any(|x| x == want), "{want} missing from {p:?}");
+        }
+        // (no scheme, a URL nested in the query: its user info and query are found, the nested scheme isn't taken for
+        //  the endpoint's own)
+        let p = endpoint_secret_parts("r2.example/?next=https://FAKENESTU1:FAKENESTP2@other/x?t=FAKENESTQ3");
+        for want in ["FAKENESTU1", "FAKENESTP2", "FAKENESTQ3", "FAKENESTU1:FAKENESTP2"] {
+            assert!(p.iter().any(|x| x == want), "{want} missing from {p:?}");
+        }
+        // (a table: each endpoint, and a secret it holds that must be among its parts)
+        for (e, secret) in [
+            ("https://r2.example/?k=FAKETAB01/", "FAKETAB01"),
+            ("https://r2.example/x#FAKETAB02/", "FAKETAB02"),
+            ("r2.example?k=FAKETAB03", "FAKETAB03"),
+            ("r2.example#FAKETAB04", "FAKETAB04"),
+            ("r2.example/p?a=b#FAKETAB05", "FAKETAB05"),
+            ("https://FAKETAB06@FAKETAB07@r2.example/", "FAKETAB06@FAKETAB07"),
+            ("https://u:FAKETAB08@x@r2.example/", "FAKETAB08@x"),
+            ("r2.example/?u=http://FAKETAB09:pw0000@h/?q=FAKETAB10", "FAKETAB10"),
+            ("r2.example/?u=http://FAKETAB09:pw0000@h/?q=FAKETAB10", "FAKETAB09"),
+            ("ht!tp:/broken?FAKETAB11", "FAKETAB11"),
+        ] {
+            let parts = endpoint_secret_parts(e);
+            assert!(parts.iter().any(|p| p.contains(secret)), "{e}: no part holds {secret}: {parts:?}");
+        }
+        // (the whole text after the host is one part when it holds a query, a fragment or an '@')
+        assert!(endpoint_secret_parts("https://r2.example/x?t=FAKETAB12#f").contains(&"/x?t=FAKETAB12#f".to_string()));
+        assert!(endpoint_secret_parts("https://r2.example/plain/path").is_empty());
+        // (short and numeric parts aren't registered: they would garble the output)
+        let p = endpoint_secret_parts("https://ab:cd@host/?x=1&port=443&n=123456789");
+        assert!(!p.iter().any(|x| x == "1" || x == "443" || x == "ab" || x == "123456789"), "{p:?}");
+        assert!(endpoint_secret_parts("https://r2.example.com").is_empty());
+        assert!(endpoint_secret_parts("r2.example.com:443").is_empty());
+    }
+
+    #[test]
+    fn an_error_naming_the_endpoint_prints_none_of_its_secret_parts() {
+        let e = "https://FAKEUSR8Q:FAKEPWD8Z@127.0.0.1:9/?sig=FAKESIG8W";
+        for part in endpoint_secret_parts(e) {
+            redact::register(&part);
+        }
+        // (as an error chain would quote it: raw, and percent-encoded the way a URL library may re-encode it)
+        let msg = format!("HEAD: connect error for {e} (url: https://FAKEUSR8Q:FAKEPWD8Z%40x@127.0.0.1:9/?sig%3DFAKESIG8W)");
+        let out = redact::scrub(&msg);
+        for canary in ["FAKEUSR8Q", "FAKEPWD8Z", "FAKESIG8W"] {
+            assert!(!out.contains(canary), "{canary} in {out}");
+        }
+        assert!(out.contains("127.0.0.1:9"), "the host stays: {out}");
     }
 
     #[test]

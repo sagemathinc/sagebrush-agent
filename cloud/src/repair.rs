@@ -376,7 +376,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !cas_head(&s.op, &new, etag.as_deref())? {
         out.put("applied", false);
         out.put("error", "stale");
-        eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
+        eprintln_scrubbed!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
         return Ok(3);
     }
     s.c.save_index_cache(&new.index);

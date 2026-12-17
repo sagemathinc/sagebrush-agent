@@ -31,6 +31,9 @@
 # the binary's sha256, the host (cores, memory, kernel) and the settings. A table goes to stdout at the end.
 # No credential, bucket name or local path is written to OUT.jsonl. Volumes are named measure-<time>-<n>; nothing is
 # deleted from the bucket (the volumes stay, for a later look and for retention).
+# Exit: 0 when every step ran and recorded its row with exit 0; 4 when every row is recorded but a step's command
+# failed (its row says how); 1 when the run itself failed (a copy, a change, or a row that couldn't be recorded:
+# its results are incomplete); 2 for a setting or an output file it can't use.
 set -uo pipefail
 SB=${SB:?set SB to the sb-cloud binary}
 : "${SBCLOUD_CREDS:?set SBCLOUD_CREDS}" "${SBCLOUD_BUCKET:?set SBCLOUD_BUCKET}"
@@ -41,6 +44,8 @@ STEPS=${STEPS:-push0 push_same sync_same push_small push_ckpt pull_cold pull_sam
 case $SHAPE in uniform|gpu-home) ;; *) echo "measure: SHAPE is uniform or gpu-home"; exit 2;; esac
 STAMP=$(date +%Y%m%d-%H%M%S)-$$
 OUT=${1:-measure-$STAMP.jsonl}
+# (the output file must be writable before anything runs: a run whose rows can't be kept measures nothing)
+: >> "$OUT" 2>/dev/null || { echo "measure: can't write the output file (does its directory exist?)"; exit 2; }
 export SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-measure-pass}
 # (the run's own new directory inside WORK: the trap removes only it, so WORK may be any existing directory)
 RUN_DIR=$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/measure.XXXXXX") || { echo "measure: can't make the run's directory in WORK (or TMPDIR)"; exit 2; }
@@ -176,6 +181,7 @@ except (OSError, ValueError):
     pass
 print(json.dumps(row))
 PY
+  [ $? = 0 ] || { echo "measure: recording $name on $vol failed: its row is missing" >&2; echo "$name $vol" >> "$WORK/lost"; }
   [ $rc = 0 ] || echo "measure: $name on $vol exited $rc: $(tail -n 2 "$d/err" | grep -v '^{' | tail -n 1)" >&2
 }
 
@@ -183,27 +189,41 @@ PY
 each() {
   local name=$1 n=$CONCURRENT; shift
   case $name in pull_*) n=$(( PULLS < CONCURRENT ? PULLS : CONCURRENT ));; esac
+  EXPECTED=$((EXPECTED + n))
   local k pids=()
   for k in $(seq "$n"); do
     ( "$@" "$k" ) & pids+=($!)
   done
   wait "${pids[@]}"
 }
+EXPECTED=0
 vol() { echo "measure-$STAMP-$1"; }
 has() { [[ " $STEPS " == *" $1 "* ]]; }
 
 echo "measure: generating the tree (shape $SHAPE, seed $SEED) ..."
 mkdir -p "$WORK/tree"
 gen_out=$(gen "$WORK/tree") || { echo "measure: generating the tree failed"; exit 1; }
-host_json "$gen_out" > "$OUT"
+host_json "$gen_out" > "$OUT" || { echo "measure: writing the output file failed"; exit 1; }
 # (by default every volume pushes the one tree: folder state and the local index are kept per volume, so they don't
 #  interfere; COPIES=1 gives each its own copy)
+# (a copy is checked against the tree, file count and bytes: a short copy would be measured as a different tree)
+tree_stats() { python3 -I -c 'import os, sys
+n = b = 0
+for r, _, fs in os.walk(sys.argv[1]):
+    for f in fs:
+        n += 1; b += os.lstat(os.path.join(r, f)).st_size
+print(n, b)' "$1"; }
 for k in $(seq "$CONCURRENT"); do
-  if [ "$k" = 1 ] || [ -z "$COPIES" ]; then ln -sfn tree "$WORK/src$k"; else cp -a "$WORK/tree" "$WORK/src$k"; fi
+  if [ "$k" = 1 ] || [ -z "$COPIES" ]; then
+    ln -sfn tree "$WORK/src$k" || { echo "measure: linking the tree for volume $k failed"; exit 1; }
+  else
+    cp -a "$WORK/tree" "$WORK/src$k" || { echo "measure: copying the tree for volume $k failed; stopping"; exit 1; }
+    [ "$(tree_stats "$WORK/src$k")" = "$(tree_stats "$WORK/tree")" ] || { echo "measure: the copy for volume $k differs from the tree; stopping"; exit 1; }
+  fi
 done
 src() { readlink -f "$WORK/src$1"; }
 # (the distinct trees: a change is made once to each, before every volume pushes it)
-trees() { for k in $(seq "$CONCURRENT"); do src "$k"; done | sort -u; }
+trees() { local k t; for k in $(seq "$CONCURRENT"); do t=$(src "$k") && [ -n "$t" ] || return 1; echo "$t"; done | sort -u; }
 
 do_push0() { HOME=$(home_of "$(vol "$1")") SBCLOUD_NAME=$(vol "$1") "$SB" init > /dev/null 2>&1; step push0 "$(vol "$1")" push "$(src "$1")"; }
 do_push_same() { step push_same "$(vol "$1")" push "$(src "$1")"; }
@@ -214,9 +234,13 @@ mutate_small() {
 import os, random, sys
 root = sys.argv[1]; rng = random.Random(42)
 files = sorted(os.path.join(r, f) for r, _, fs in os.walk(root) for f in fs)
-for p in rng.sample(files, min(100, len(files))):
+# (two disjoint sets: a file removed is never one of the changed ones; with fewer than 110 files, a tenth is removed)
+pick = rng.sample(files, min(110, len(files)))
+n_rm = min(10, len(pick) // 11)
+changed, removed = pick[:len(pick) - n_rm][:100], pick[len(pick) - n_rm:]
+for p in changed:
     with open(p, "ab") as f: f.write(os.urandom(64))
-for p in rng.sample(files, min(10, len(files))):
+for p in removed:
     os.remove(p)
 for i in range(10):
     with open(os.path.join(root, "new%02d.txt" % i), "wb") as f: f.write(os.urandom(4096))
@@ -235,8 +259,11 @@ with open(p, "wb") as f:
 PY
 }
 # (each tree read as a whole line, so a path with spaces stays one path; a failed change fails the run, never measured)
-before_push_small() { local t; while IFS= read -r t; do mutate_small "$t" || return 1; done < <(trees); }
-before_push_ckpt() { local t; while IFS= read -r t; do add_ckpt "$t" || return 1; done < <(trees); }
+# (the list of trees is read first and must be complete: a failed listing must not leave the change undone and then
+#  measure an unchanged tree as the changed one)
+each_tree() { local list t n=0; list=$(trees) || return 1; while IFS= read -r t; do [ -n "$t" ] || continue; "$1" "$t" || return 1; n=$((n + 1)); done <<< "$list"; [ $n -gt 0 ]; }
+before_push_small() { each_tree mutate_small; }
+before_push_ckpt() { each_tree add_ckpt; }
 do_push_small() { step push_small "$(vol "$1")" push "$(src "$1")"; }
 do_push_ckpt() { step push_ckpt "$(vol "$1")" push "$(src "$1")"; }
 do_pull_cold() { rm -rf -- "$WORK/pull$1"; step pull_cold "$(vol "$1")" pull --to "$WORK/pull$1"; }
@@ -270,4 +297,11 @@ for step in dict.fromkeys(r["step"] for r in rows):
     print("%-13s %9.1f %9.1f %11.1f %10.0f %13s %s" % (step, statistics.median(secs), max(secs), mb, rss, reqs,
           ",".join(str(r["exit_code"]) for r in rs)))
 PY
-echo "measure: rows in $OUT"
+# (every step's row must be there: one missing makes the results incomplete, whatever the table shows)
+got=$(($(wc -l < "$OUT") - 1))
+if [ -s "$WORK/lost" ] || [ "$got" != "$EXPECTED" ]; then
+  echo "measure: $got rows recorded of $EXPECTED: the results are incomplete"
+  exit 1
+fi
+echo "measure: $got rows in the output file"
+python3 -I -c 'import json, sys; sys.exit(4 if any(json.loads(l).get("exit_code") for l in list(open(sys.argv[1]))[1:]) else 0)' "$OUT"

@@ -2779,7 +2779,8 @@ itemep4() { # a panic's message (here one naming a registered credential, from a
   [ $rc = 101 ] || { tail -n 3 ep.err; fail "the test panic exited $rc, wanted 101"; return 1; }
   no_canary "a panic" || return 1
   # (the message itself is kept, scrubbed: not replaced by a bare line)
-  grep -q "internal error: .*test panic naming \[redacted\]" ep.err || { fail "the panic's scrubbed message is missing: $(head -c 200 ep.err)"; return 1; }
+  # (Rust puts the panic's location on the first line and its message on the next)
+  grep -q "internal error" ep.err && grep -q "test panic naming \[redacted\]" ep.err || { fail "the panic's scrubbed message is missing: $(head -c 200 ep.err)"; return 1; }
   # (stderr closed for reading: the hook's failed write must not abort the process (SIGABRT, 134), #1057 Codex)
   rc=$(SBCLOUD_TEST_PANIC=1 HOME=$PWD/hc SBCLOUD_CREDS=$PWD/ep.creds python3 -I -c '
 import os, subprocess, sys

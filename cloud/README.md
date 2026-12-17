@@ -172,6 +172,40 @@ request). What makes it fast:
 - a CAS race between two pushes, where exactly one wins;
 - racy files.
 
+## Measuring (`tests/measure.sh`)
+
+For the GPU `/home` pilot's measurements: `tests/measure.sh` generates a `/home`-like tree and times each step against
+a bucket. The tree has `FILES` files, 150k by default; most are small and lognormal around 4 KiB, a few are large, and
+they come to `MB` in total. The contents are seeded and pseudo-random, so neither compression nor dedup flatters them,
+and the same settings give the same tree.
+
+With `SHAPE=gpu-home`, the tree is instead `CKPTS` checkpoints of `CKPT_MB` each (3 × 8 GB by default) plus `FILES`
+small files coming to `SMALL_MB` (a venv: mostly `.py`, `.pyc` and `.so`). `COMPRESSIBLE=1` makes the small files
+text-like, compressing about 2× (zlib; real code often compresses more). All volumes push the one tree, with a `HOME` of their own each;
+`COPIES=1` gives each volume a copy instead. `PULLS=n` limits the pulls to the first n volumes, to save disk.
+
+The steps, on `CONCURRENT` independent volumes at once:
+- **`push0`:** the first push;
+- **`push_same`:** a push with no change;
+- **`sync_same`:** `--fast-sync sync` with no change;
+- **`push_small`:** 100 files edited, 10 added and 10 removed;
+- **`push_ckpt`:** one new checkpoint of `CKPT_MB` added, as after a training save;
+- **`pull_cold`:** a pull into an empty folder, as on a VM's start;
+- **`pull_same`:** a pull with no change;
+- **`repair_index` and `repair_full`:** `repair-head` dry runs, at both verify levels.
+
+Each step is one JSON line: its wall time, the peak RSS, the exit code, and the `--progress` final line's bytes and
+HEAD. Bucket request counts per class are added once the CLI reports them (#1053). The first line describes the host and the settings, and a table is printed at the end. The output holds no
+credential, bucket name or local path.
+
+    SBCLOUD_CREDS=... SBCLOUD_BUCKET=... SB=target/release/sb-cloud FILES=150000 MB=30000 CONCURRENT=4 \
+      tests/measure.sh out.jsonl
+
+It needs about (1 + `PULLS`) × the tree's size of free space, plus `CKPT_MB` for `push_ckpt`. The run makes its own new directory inside `WORK` (default
+`TMPDIR`) and removes only that one at the end. Volumes are named `measure-<time>-<n>`, and nothing is deleted from the
+bucket. **Never point it at a bucket that holds real volumes:** use a test bucket, or credentials scoped to a test
+prefix.
+
 ## Case-folding filesystems
 
 Before a pull restores a directory, it probes whether the target filesystem folds case, as macOS and Windows do. It

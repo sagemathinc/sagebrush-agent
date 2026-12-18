@@ -67,9 +67,9 @@ pub struct UploadPlan {
     /// The packs' bytes in flight at most (IN_FLIGHT_BYTES by default; a request may set 64 MiB to 1 GiB).
     pub max_bytes: u64,
     pub deadline: Option<Instant>,
-    /// Every write is create-only and nothing is ever removed: for storage where a written object can't be replaced
-    /// or deleted (a locked bucket), and where every name is a content hash (the repository's packs, index files,
-    /// snapshots and keys). See [`write_new`].
+    /// Every write is create-only and nothing is ever removed: no client overwrites or deletes a repository object,
+    /// and a retry after a lost answer is safe. The same-size rule holds only where a name is a content hash (the
+    /// repository's packs, index files, snapshots and keys), never for the config. See [`write_new`].
     pub create_only: bool,
 }
 
@@ -315,6 +315,16 @@ impl S3Backend {
 }
 
 /// An earlier pack's upload failed (or the deadline passed): what's written after it never is.
+/// The error code of a removal refused by create-only storage (see [`create_only_refusal`]): a caller that removes
+/// only as a nicety can tell this refusal from a removal that failed.
+pub const CREATE_ONLY_REFUSED: &str = "SB-CREATE-ONLY";
+
+/// A removal refused by create-only storage, without a request: nothing written is ever removed.
+pub fn create_only_refusal(path: &str) -> Box<RusticError> {
+    upload_err("Deleting", path, "refused: this repository's objects are never removed (create-only)".into())
+        .attach_error_code(CREATE_ONLY_REFUSED)
+}
+
 fn upload_err(what: &'static str, path: &str, why: String) -> Box<RusticError> {
     RusticError::new(ErrorKind::Backend, "{what} `{path}` wasn't done: {why}.")
         .attach_context("what", what)
@@ -457,9 +467,9 @@ impl WriteBackend for S3Backend {
 
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
         let path = Self::path(tpe, id);
-        // (create-only storage: nothing written is ever removed, so no removal is attempted against a lock)
+        // (create-only storage: nothing written is ever removed, so no removal is attempted)
         if self.create_only {
-            return Err(upload_err("Deleting", &path, "refused: this repository's objects are never removed (create-only)".into()));
+            return Err(create_only_refusal(&path));
         }
         self.uploads.drain().map_err(|why| upload_err("Deleting", &path, why))?;
         self.uploads
@@ -541,6 +551,7 @@ mod tests {
         let be = S3Backend::new(&d, UploadPlan { create_only: true, ..UploadPlan::default() }).unwrap();
         let e = be.remove(FileType::Pack, &Id::default(), false).unwrap_err();
         assert!(e.to_string().contains("never removed"), "{e}");
+        assert!(e.is_code(CREATE_ONLY_REFUSED), "{e}");
     }
     use std::sync::atomic::AtomicUsize;
 

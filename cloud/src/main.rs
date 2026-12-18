@@ -418,8 +418,8 @@ impl Conf {
             plain_http: self.plain_http(),
         };
         redact::register(&d.secret_access_key);
-        // (create-only: every object of the repository is written once and never replaced or removed, so a locked
-        //  bucket refuses nothing the CLI does, and a retried PUT after a lost answer is taken as done, #1044)
+        // (create-only: every object of the repository is written once and never replaced or removed by this client,
+        //  and a retried PUT after a lost answer is taken as done, #1044)
         let plan = s3::UploadPlan { create_only: true, ..s3::UploadPlan::default() };
         let be = s3::S3Backend::new(&d, plan).map_err(|e| anyhow!("S3 backend: {e}"))?;
         let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
@@ -1409,9 +1409,13 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
                 Ok(r) if root == VOL && r.summary.as_ref().is_some_and(|m| m.total_dirs_processed < 2) => {
                     // (removed where storage allows; on create-only storage (the CLI's, #1044) the removal is refused
                     //  and the snapshot is left: named by nothing, no HEAD or base, never a repair-head candidate (no
-                    //  /volume), and prune collects it past its grace)
+                    //  /volume), and prune collects it past its grace. Any other failure fails the push, as before)
                     if !plan {
-                        let _ = repo.delete_snapshots(&[r.id]);
+                        match repo.delete_snapshots(&[r.id]) {
+                            Err(e) if !e.is_code(s3::CREATE_ONLY_REFUSED) => bail!("backup: the folder was empty, and \
+                                the snapshot made without its /volume couldn't be removed; nothing was committed: {e}"),
+                            _ => {}
+                        }
                     }
                     wrapped(again, &Skips::default())?
                 }
@@ -5784,8 +5788,11 @@ mod repo_tests {
             Ok(())
         }
         fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
-            // (as create-only storage, the CLI's (#1044): every removal refused)
+            // (as create-only storage, the CLI's (#1044): every removal refused, with its code)
             if CREATE_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(s3::create_only_refusal(&id.to_hex()));
+            }
+            if FAIL_REMOVE.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(missing(id));
             }
             self.0.write().unwrap().remove(&key(tpe, id)).map(|_| ()).ok_or_else(|| missing(id))
@@ -5794,6 +5801,8 @@ mod repo_tests {
 
     /// Mem refuses removals while set (tests holding serial() only).
     static CREATE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Mem fails every removal (not as create-only storage) while set (tests holding serial() only).
+    static FAIL_REMOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// A volume in memory: its repository and a folder state of its own.
     struct Vol {
@@ -5994,8 +6003,22 @@ mod repo_tests {
     #[cfg(unix)]
     #[test]
     fn an_empty_walk_on_create_only_storage_commits_and_leaves_the_first_try() {
+        empty_walk_with(&CREATE_ONLY, "vanish-create-only").expect("the push commits");
+    }
+
+    /// (#1172 review) any other failed removal still fails the push: nothing is committed.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_walk_whose_removal_fails_otherwise_fails_the_push() {
+        assert!(empty_walk_with(&FAIL_REMOVE, "vanish-remove-fails").is_err());
+    }
+
+    /// A trusted push whose only file vanishes before the walk, with `flag` set while it runs: the push's result; with
+    /// it committed, the empty volume and the first try's snapshot left (3 snapshots).
+    #[cfg(unix)]
+    fn empty_walk_with(flag: &'static std::sync::atomic::AtomicBool, name: &str) -> Result<SnapshotFile> {
         let _serial = serial();
-        let v = Vol::new("vanish-create-only");
+        let v = Vol::new(name);
         let dir = v.tmp.join("f");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("only"), b"x").unwrap();
@@ -6005,17 +6028,18 @@ mod repo_tests {
         index::Index::create(&index::path_for(&state_dir, &v.c.name, &dir)).unwrap();
         before_archive(|d| std::fs::remove_file(d.join("only")).unwrap());
         let _limit = Limit::set(u64::MAX, false);
-        struct Reset;
+        struct Reset(&'static std::sync::atomic::AtomicBool);
         impl Drop for Reset {
             fn drop(&mut self) {
-                CREATE_ONLY.store(false, std::sync::atomic::Ordering::SeqCst);
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        let _reset = Reset;
-        CREATE_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
-        let s2 = v.backup(&dir, Some(&s1)).unwrap();
+        let _reset = Reset(flag);
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let s2 = v.backup(&dir, Some(&s1))?;
         assert_eq!(v.entries(&id(&s2)), vec![]);
         assert_eq!(v.snapshots(), 3, "the first try's snapshot is left");
+        Ok(s2)
     }
 
     /// A snapshot of a folder holding `a`, with `description`.

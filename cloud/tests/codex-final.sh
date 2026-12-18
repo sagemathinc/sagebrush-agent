@@ -2901,16 +2901,36 @@ itempr11() { # backlog of #1093: --skip-larger-than 0 counts every nonempty file
 }
 
 itemic1() { # concurrent first inits on a new volume: two processes, each init, ls, then a push of its own folder,
-            # started together, IC_N times (default 6): the volume always opens afterwards, with exactly one key file
-  local i rc nk v n=${IC_N:-6}
+            # started together, IC_N times (default 6). Every step's exit code is kept: both inits succeed, both ls open the
+            # volume (listing, or "nothing pushed yet" before any push),
+            # a push succeeds and the other succeeds or is stale (3); then a client with no state of its own (a new
+            # HOME) reads the volume and lists what was pushed; and the volume has exactly one key file
+  local i w rc nk v n=${IC_N:-6}
   for i in $(seq $n); do
     v=$SBCLOUD_NAME-ic$i
-    mkdir -p P$i Q$i && echo p$i > P$i/p && echo q$i > Q$i/q
-    ( export SBCLOUD_NAME=$v; $B init >/dev/null 2>&1; $B ls >/dev/null 2>&1; $B push P$i >/dev/null 2>&1 ) & local p1=$!
-    ( export SBCLOUD_NAME=$v; $B init >/dev/null 2>&1; $B ls >/dev/null 2>&1; $B push Q$i >/dev/null 2>&1 ) & local p2=$!
-    wait $p1; wait $p2
-    SBCLOUD_NAME=$v $B status > ic.out 2> ic.err; rc=$?
-    [ $rc = 0 ] || { grep -v '^ ' ic.err | sed 's#https\?://[^ ]*#<url>#g' | tail -n 1; fail "run $i of $n: status on the new volume exited $rc"; return 1; }
+    mkdir -p P$i/P Q$i/Q && echo p$i > P$i/P/p && echo q$i > Q$i/Q/q
+    for w in P Q; do
+      ( export SBCLOUD_NAME=$v; cd $w$i || exit 1
+        $B init >/dev/null 2>&1; a=$?
+        $B ls >/dev/null 2>ls.err; b=$?; [ $b = 1 ] && grep -q 'nothing pushed yet' ls.err && b=0; rm -f ls.err
+        $B push $w >/dev/null 2>&1; c=$?
+        echo "$a $b $c" > ../rc-$w$i ) &
+    done
+    wait
+    for w in P Q; do
+      [ -s rc-$w$i ] || { fail "run $i of $n: worker $w left no exit codes"; return 1; }
+      read a b c < rc-$w$i
+      [ "$a" = 0 ] && [ "$b" = 0 ] || { fail "run $i of $n: worker $w: init exited $a, ls $b"; return 1; }
+      case $c in 0|3) ;; *) fail "run $i of $n: worker $w: push exited $c"; return 1;; esac
+    done
+    read a b c < rc-P$i; read a b d < rc-Q$i
+    [ "$c" = 0 ] || [ "$d" = 0 ] || { fail "run $i of $n: neither push succeeded ($c, $d)"; return 1; }
+    mkdir -p R$i/home && chmod 700 R$i/home || return 1
+    ( cd R$i && HOME=$PWD/home SBCLOUD_NAME=$v $B ls > ../ic.out 2>/dev/null ); rc=$?
+    [ $rc = 0 ] || { fail "run $i of $n: a new client's ls exited $rc"; return 1; }
+    # (the volume holds the last successful push's folder: p or q, from a push that succeeded, and nothing else)
+    { { [ "$c" = 0 ] && grep -qx 'p' ic.out; } || { [ "$d" = 0 ] && grep -qx 'q' ic.out; }; } && ! grep -qvx '[pq]' ic.out \
+      || { fail "run $i of $n: a new client doesn't list what was pushed: $(head -c 200 ic.out)"; return 1; }
     nk=$(SBCLOUD_NAME=$v s3 list repo/keys/ | wc -l)
     [ "$nk" = 1 ] || { fail "run $i of $n: $nk key files"; return 1; }
   done

@@ -244,23 +244,36 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
     let depth = depths(&parents);
     let with_children: std::collections::BTreeSet<String> = parents.values().flatten().cloned().collect();
-    // (a snapshot whose root holds no /volume is never a candidate: a push that found its folder empty makes one, then
-    //  the volume's real snapshot; on create-only storage the first is left, named by nothing (#1044 with #1093). One
-    //  whose root tree can't be read stays a candidate: verifying it says why. An index that can't be read skips none,
-    //  as before this check)
-    let no_volume: std::collections::BTreeSet<String> = match s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))) {
-        Ok(ix) => snaps.iter().filter(|x| ix.get_tree(&x.tree).is_ok_and(|t|
-            !t.nodes.iter().any(|n| n.is_dir() && *n.name() == *std::ffi::OsStr::new(&crate::VOL[1..]))))
-            .map(|x| x.id.to_hex().to_string()).collect(),
-        Err(e) => {
-            out.say(format!("the index can't be read ({e}): no snapshot is skipped for holding no /volume"));
-            Default::default()
+    // (a snapshot is chosen only once its root is read and shown to hold /volume: a push that found its folder empty
+    //  makes a first snapshot without one, then the volume's real snapshot; on create-only storage the first is left,
+    //  named by nothing (#1044 with #1093). One shown to hold none is skipped; one whose root can't be read (or every
+    //  one, when the index can't be read) is unconfirmed: never chosen, so the check fails closed, #1172 Codex)
+    let mut no_volume = std::collections::BTreeSet::new();
+    let mut unconfirmed = std::collections::BTreeSet::new();
+    match s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))) {
+        Ok(ix) => {
+            for x in &snaps {
+                let id = x.id.to_hex().to_string();
+                match ix.get_tree(&x.tree) {
+                    Ok(t) if t.nodes.iter().any(|n| n.is_dir() && *n.name() == *std::ffi::OsStr::new(&crate::VOL[1..])) => {}
+                    Ok(_) => { no_volume.insert(id); }
+                    Err(_) => { unconfirmed.insert(id); }
+                }
+            }
         }
-    };
+        Err(e) => {
+            out.say(format!("the index can't be read ({e}): no snapshot can be shown to hold /volume, so none is chosen"));
+            unconfirmed.extend(snaps.iter().map(|x| x.id.to_hex().to_string()));
+        }
+    }
     for id in &no_volume {
         out.say(format!("skipped {}: it holds no /volume (a push's first try at an empty folder)", short(id)));
     }
+    for id in &unconfirmed {
+        out.say(format!("unconfirmed {}: its root can't be read to show it holds /volume; never chosen", short(id)));
+    }
     out.put("skipped_no_volume", &no_volume);
+    out.put("unconfirmed_volume", &unconfirmed);
     let mut cands: Vec<Cand> = snaps.iter().filter(|x| !no_volume.contains(&x.id.to_hex().to_string())).map(|x| {
         let id = x.id.to_hex().to_string();
         Cand {
@@ -324,6 +337,9 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             [] => bail!("no snapshot {p} in the volume"),
             _ => bail!("{p} names {} snapshots; give more of the id", matching.len()),
         };
+        if unconfirmed.contains(&c.id) {
+            bail!("snapshot {} can't be shown to hold /volume (its root can't be read): HEAD is left as it is", short(&c.id));
+        }
         let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, &c, verify)? };
         if v.problem_count > 0 {
             out.put("rejected", vec![cand_json(&c, Some(&v))]);
@@ -334,6 +350,15 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     } else {
         for c in &cands {
             let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, c, verify)? };
+            if unconfirmed.contains(&c.id) {
+                // (verified for the report, never chosen: it can't be shown to hold /volume)
+                let mut j = cand_json(c, Some(&v));
+                j["unconfirmed_volume"] = serde_json::json!(true);
+                let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(&v) };
+                out.say(format!("rejected {} (depth {}, from {}): {reason}", short(&c.id), c.depth, c.host));
+                rejected.push(j);
+                continue;
+            }
             if v.problem_count == 0 {
                 tried.insert(c.id.clone(), v);
                 chosen = Some(c.clone());
@@ -345,7 +370,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         // (a leaf nobody registered may be a push that lost the race for HEAD: another such leaf of the same depth
         //  that also verifies makes the choice a guess)
         if let Some(c) = chosen.as_ref().filter(|c| !c.has_children && !c.registered) {
-            for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered) {
+            for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered && !unconfirmed.contains(&o.id)) {
                 let v = verified(&repo, o, verify)?;
                 if v.problem_count == 0 {
                     ambiguous.push(cand_json(o, Some(&v)));

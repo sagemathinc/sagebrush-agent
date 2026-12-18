@@ -87,8 +87,17 @@ impl Default for UploadPlan {
 async fn write_new(op: &opendal::Operator, path: &str, bytes: Vec<bytes::Bytes>, n: u64, hashed: bool) -> std::result::Result<u64, String> {
     match op.write_with(path, bytes).if_not_exists(true).await {
         Ok(_) => Ok(n),
-        Err(e) if hashed => already_written(op, path, n, &e.kind().to_string()).await,
-        Err(e) => Err(format!("writing `{path}` failed in the S3 backend: {}", e.kind())),
+        Err(e) => after_failed_create(op, path, n, hashed, &e.kind().to_string()).await,
+    }
+}
+
+/// The decision after a create-only write failed (`why`): for a content-named file, an object of exactly `n` bytes
+/// at `path` is the write's own (see [`already_written`]); for any other (the config) the failure stands.
+async fn after_failed_create(op: &opendal::Operator, path: &str, n: u64, hashed: bool, why: &str) -> std::result::Result<u64, String> {
+    if hashed {
+        already_written(op, path, n, why).await
+    } else {
+        Err(format!("writing `{path}` failed in the S3 backend: {why}"))
     }
 }
 
@@ -512,10 +521,7 @@ mod test_hooks {
     /// request: the same rule decides.
     pub async fn again(op: &opendal::Operator, p: &str, bytes: Vec<bytes::Bytes>, n: u64, hashed: bool) -> std::result::Result<u64, String> {
         if std::env::var_os("SB_TEST_LOCKED_409").is_some() {
-            if !hashed {
-                return Err(format!("writing `{p}` failed in the S3 backend: 409 ObjectLockedByBucketPolicy"));
-            }
-            return super::already_written(op, p, n, "409 ObjectLockedByBucketPolicy").await;
+            return super::after_failed_create(op, p, n, hashed, "409 ObjectLockedByBucketPolicy").await;
         }
         if std::env::var_os("SB_TEST_PUT_TWICE").is_none() {
             return Ok(n);

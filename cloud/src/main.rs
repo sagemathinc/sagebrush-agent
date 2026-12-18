@@ -1250,6 +1250,29 @@ fn backup_at(s: &Session, dir: &Path, root: &str, parent: Option<&str>, plan: bo
     with_ids!(s, r => backup_at_in(s, r, dir, root, parent, plan, hash))
 }
 
+/// How many packs the repository's index files name (not counting those marked for deletion, which no backup reuses)
+/// that aren't in storage at the size the index gives: gone, or the wrong size (#1172 Codex).
+fn unusable_index_packs<S: rustic_core::Open>(s: &Session, repo: &Repository<S>) -> Result<usize> {
+    let dir = format!("{}data/", if s.c.vid.is_some() { "" } else { "repo/" });
+    let listed: BTreeMap<String, u64> = rt().block_on(async {
+        s.op.list_with(&dir).recursive(true).await.map_err(|e| anyhow!("listing packs: {}", e.kind()))
+    })?
+    .into_iter()
+    .filter(|e| !e.path().ends_with('/'))
+    .filter_map(|e| e.path().rsplit('/').next().map(|n| (n.to_string(), e.metadata().content_length())))
+    .collect();
+    let mut bad = 0;
+    for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| anyhow!("reading the index: {e}"))? {
+        let (_, ix) = f.map_err(|e| anyhow!("reading the index: {e}"))?;
+        for p in &ix.packs {
+            if listed.get(&p.id.to_hex().to_string()) != Some(&u64::from(p.pack_size())) {
+                bad += 1;
+            }
+        }
+    }
+    Ok(bad)
+}
+
 /// The per-file answer for a backup of folder `dir` (see `backup_in`): `None` without a usable local index (no
 /// fast pull recorded here, or it can't be opened), and then nothing is trusted this way.
 #[cfg(unix)]
@@ -2052,6 +2075,15 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         let open = s.c.open()?;
         // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
         open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
+        // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
+        //  below would deduplicate against them: a snapshot that can't be restored. Any such entry refuses the push,
+        //  nothing committed and every index file kept, #1172 Codex)
+        let bad = unusable_index_packs(s, &open)?;
+        if bad > 0 {
+            bail!("push: the volume's index names {bad} pack(s) that are missing or have another size; a push now could \
+                   reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
+                   needs an index repair that can rewrite index files");
+        }
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {

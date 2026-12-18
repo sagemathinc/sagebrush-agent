@@ -1,14 +1,14 @@
-# Builds sb-cloud (cloud/) at a given commit of main on GitHub-hosted runners: macOS arm64, Linux arm64 and Windows
-# x64. It runs the CLI's unit tests on each, and uploads each binary with its SHA256SUMS as a workflow artifact (kept
-# 7 days). Manual only (workflow_dispatch), read-only, no secrets; no GitHub Release and no publishing: a public
-# release of sb-cloud binaries follows the release recipe, separately.
+# Builds sb-cloud (cloud/) at a given commit of main on GitHub-hosted runners: macOS arm64 and Linux arm64 (Windows
+# x64 once the CLI builds there). It runs the CLI's unit tests on each, and uploads each binary with its SHA256SUMS as
+# a workflow artifact (kept 7 days). Manual only (workflow_dispatch), read-only, no secrets; no GitHub Release and no
+# publishing: a public release of sb-cloud binaries follows the release recipe, separately.
 name: cloud-release
 
 on:
   workflow_dispatch:
     inputs:
       commit:
-        description: "The full commit SHA (40 hex) to build; it must be on main"
+        description: "The full commit SHA (40 hex, either case) to build; it must be on main"
         required: true
         type: string
 
@@ -31,9 +31,6 @@ jobs:
           - os: ubuntu-24.04-arm
             name: linux-arm64
             exe: sb-cloud
-          - os: windows-latest
-            name: windows-x64
-            exe: sb-cloud.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -43,7 +40,7 @@ jobs:
         env:
           COMMIT: ${{ inputs.commit }}
         run: |
-          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be a full 40-hex SHA"; exit 1; }
+          [[ "$COMMIT" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "commit must be a full 40-hex SHA"; exit 1; }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.commit }}
@@ -76,7 +73,8 @@ jobs:
           EXE: ${{ matrix.exe }}
         run: |
           mkdir out
-          dst="sb-cloud-${COMMIT:0:12}-$NAME${EXE#sb-cloud}"
+          commit=$(printf '%s' "$COMMIT" | tr '[:upper:]' '[:lower:]')
+          dst="sb-cloud-${commit:0:12}-$NAME${EXE#sb-cloud}"
           cp "cloud/target/release/$EXE" "out/$dst"
           cd out
           if command -v sha256sum > /dev/null; then sha256sum "$dst"; else shasum -a 256 "$dst"; fi > "SHA256SUMS-$NAME"

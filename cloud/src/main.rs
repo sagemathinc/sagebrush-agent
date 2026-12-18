@@ -407,6 +407,11 @@ impl Conf {
         self.open_with_password(self.repo_with(RepositoryOptions::default().no_cache(true))?)
     }
     fn repo_with(&self, options: RepositoryOptions) -> Result<Repository<()>> {
+        self.repo_with_wrap(options, |be| std::sync::Arc::new(be))
+    }
+    /// [`Conf::repo_with`], its backend wrapped (init's [`InitOnce`]).
+    fn repo_with_wrap(&self, options: RepositoryOptions,
+                      wrap: impl FnOnce(s3::S3Backend) -> std::sync::Arc<dyn rustic_core::WriteBackend>) -> Result<Repository<()>> {
         let d = config::Destination {
             endpoint: self.endpoint(),
             bucket: self.bucket.clone(),
@@ -419,7 +424,7 @@ impl Conf {
         };
         redact::register(&d.secret_access_key);
         let be = s3::S3Backend::new(&d, s3::UploadPlan::default()).map_err(|e| anyhow!("S3 backend: {e}"))?;
-        let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
+        let backends = rustic_core::RepositoryBackends::new(wrap(be), None);
         Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
@@ -1988,13 +1993,228 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 // ---------- commands ----------
 
+/// The backend `init` writes a new repository through. rustic's init writes its key file, then `config`; here the key
+/// is held until `config` has been written create-only (`create_config`: If-None-Match). An init that finds a config
+/// already there (another init's, one that finished while this one was stalled, even after taking over its marker)
+/// fails before its key is written: a volume's config is never replaced, and no second key is ever written beside it.
+pub(crate) struct InitOnce<B> {
+    inner: B,
+    /// Writes `config` only if there is none: Ok(true) written, Ok(false) one was there already.
+    create_config: Box<dyn Fn(Vec<bytes::Bytes>) -> Result<bool> + Send + Sync>,
+    held: std::sync::Mutex<Vec<(rustic_core::Id, bool, rustic_core::BytesList)>>,
+}
+
+impl<B> InitOnce<B> {
+    pub(crate) fn new(inner: B, create_config: Box<dyn Fn(Vec<bytes::Bytes>) -> Result<bool> + Send + Sync>) -> Self {
+        InitOnce { inner, create_config, held: Default::default() }
+    }
+}
+
+impl<B: rustic_core::ReadBackend> rustic_core::ReadBackend for InitOnce<B> {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn list_with_size(&self, tpe: rustic_core::FileType) -> rustic_core::RusticResult<Vec<(rustic_core::Id, u32)>> {
+        self.inner.list_with_size(tpe)
+    }
+    fn list(&self, tpe: rustic_core::FileType) -> rustic_core::RusticResult<Vec<rustic_core::Id>> {
+        self.inner.list(tpe)
+    }
+    fn read_full(&self, tpe: rustic_core::FileType, id: &rustic_core::Id) -> rustic_core::RusticResult<bytes::Bytes> {
+        self.inner.read_full(tpe, id)
+    }
+    fn read_partial(&self, tpe: rustic_core::FileType, id: &rustic_core::Id, cacheable: bool, offset: u32, length: u32)
+        -> rustic_core::RusticResult<bytes::Bytes> {
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+    fn warmup_path(&self, tpe: rustic_core::FileType, id: &rustic_core::Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+    fn needs_warm_up(&self) -> bool {
+        self.inner.needs_warm_up()
+    }
+    fn warm_up(&self, tpe: rustic_core::FileType, id: &rustic_core::Id) -> rustic_core::RusticResult<()> {
+        self.inner.warm_up(tpe, id)
+    }
+}
+
+impl<B: rustic_core::WriteBackend> rustic_core::WriteBackend for InitOnce<B> {
+    fn create(&self) -> rustic_core::RusticResult<()> {
+        self.inner.create()
+    }
+    fn write_bytes(&self, tpe: rustic_core::FileType, id: &rustic_core::Id, cacheable: bool, content: rustic_core::BytesList)
+        -> rustic_core::RusticResult<()> {
+        match tpe {
+            rustic_core::FileType::Key => {
+                self.held.lock().unwrap_or_else(|e| e.into_inner()).push((*id, cacheable, content));
+                Ok(())
+            }
+            rustic_core::FileType::Config => {
+                let made = (self.create_config)(content.into_vec()).map_err(|e| {
+                    rustic_core::RusticError::new(rustic_core::ErrorKind::Backend, "Writing the config failed: {why}.")
+                        .attach_context("why", e.to_string())
+                })?;
+                if !made {
+                    self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    return Err(rustic_core::RusticError::new(rustic_core::ErrorKind::Backend,
+                        "The volume's config is already there: another init wrote it first."));
+                }
+                let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(|e| e.into_inner()));
+                for (id, cacheable, content) in held {
+                    self.inner.write_bytes(rustic_core::FileType::Key, &id, cacheable, content)?;
+                }
+                Ok(())
+            }
+            _ => self.inner.write_bytes(tpe, id, cacheable, content),
+        }
+    }
+    fn remove(&self, tpe: rustic_core::FileType, id: &rustic_core::Id, cacheable: bool) -> rustic_core::RusticResult<()> {
+        self.inner.remove(tpe, id, cacheable)
+    }
+}
+
+/// The marker a new volume's init takes (create-only) before it writes anything, so concurrent inits on a new volume
+/// can't race: one init writes the repository, another waits for it and writes nothing.
+const INIT_MARKER: &str = "init.lock";
+/// A marker this old with no `config` is from an init that died: taken over (by CAS on its ETag).
+const INIT_STALE_SECS: u64 = 600;
+/// How long an init that lost the marker waits for the winner's `config`.
+const INIT_WAIT_SECS: u64 = 120;
+
+/// Hooks build only: SBCLOUD_TEST_INIT_CLOCK_SHIFT=SECS ages the init marker by that much (a store's object can't be
+/// backdated), and SBCLOUD_TEST_INIT_WAIT_SECS shortens the wait for another init.
+#[cfg(feature = "test-index-hooks")]
+fn init_test_shift() -> i64 {
+    std::env::var("SBCLOUD_TEST_INIT_CLOCK_SHIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn init_test_shift() -> i64 {
+    0
+}
+fn init_wait_secs() -> u64 {
+    #[cfg(feature = "test-index-hooks")]
+    if let Some(v) = std::env::var("SBCLOUD_TEST_INIT_WAIT_SECS").ok().and_then(|v| v.parse().ok()) {
+        return v;
+    }
+    INIT_WAIT_SECS
+}
+
+fn object_exists(op: &opendal::Operator, key: &str) -> Result<bool> {
+    rt().block_on(async {
+        match op.stat(key).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("{key}: {e}")),
+        }
+    })
+}
+
+/// Take the init marker: Ok(true) when this init holds it (created now, or taken over from a dead init), Ok(false)
+/// when another init holds it and is still within INIT_STALE_SECS.
+fn take_init_marker(op: &opendal::Operator) -> Result<bool> {
+    let body = serde_json::to_vec(&serde_json::json!({"host": host(), "time": now()}))?;
+    rt().block_on(async {
+        match op.write_with(INIT_MARKER, body.clone()).if_not_exists(true).await {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => {}
+            Err(e) => return Err(anyhow!("init marker: {e}")),
+        }
+        let meta = op.stat(INIT_MARKER).await.map_err(|e| anyhow!("init marker: {e}"))?;
+        let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("init marker has no etag"))?;
+        // (its age by when the store wrote it, never by a time its writer put in it: a writer's clock, or a time a
+        //  VM chose, could keep it fresh for ever. With no store time it counts as fresh: never two inits at once)
+        let Some(stored) = meta.last_modified().map(|t| t.into_inner().as_second()) else { return Ok(false) };
+        if jiff::Timestamp::now().as_second() + init_test_shift() - stored < INIT_STALE_SECS as i64 {
+            return Ok(false);
+        }
+        match op.write_with(INIT_MARKER, body).if_match(&etag).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
+            Err(e) => Err(anyhow!("init marker: {e}")),
+        }
+    })
+}
+
+/// The repository's key files (a listing that fails refuses: never taken for "none").
+fn init_keys(s: &Session) -> Result<usize> {
+    let keys = rt().block_on(async { s.op.list(&format!("{}keys/", repair::repo_dir(s.c))).await });
+    match keys {
+        Ok(l) => Ok(l.iter().filter(|e| !e.path().ends_with('/')).count()),
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(0),
+        Err(e) => bail!("init: can't check volume {:?}'s keys ({}); try again", s.c.name, e.kind()),
+    }
+}
+
+/// Waits for a volume's key once its config is there: InitOnce writes the key just after the config, so one missing for
+/// long is an init that stopped between the two, which left nothing else.
+fn init_wait_key(s: &Session) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    while init_keys(s)? == 0 {
+        if t0.elapsed().as_secs() >= 10 {
+            bail!("init: volume {:?} has a config but no key file, so it can't be opened. Nothing was written; keep it \
+                   as it is and use another volume name", s.c.name);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Ok(())
+}
+
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
-    let repo = s.c.repo()?;
-    match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
-        Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
-        Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
-        Err(e) => bail!("init: {e}"),
+    let config = format!("{}config", repair::repo_dir(s.c));
+    let mut there = object_exists(&s.op, &config)?;
+    if !there && !take_init_marker(&s.op)? {
+        // (another init holds the marker: wait for its config, writing nothing)
+        let t0 = std::time::Instant::now();
+        while !there && t0.elapsed().as_secs() < init_wait_secs() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            there = object_exists(&s.op, &config)?;
+        }
+        if !there {
+            bail!("init: another init of volume {:?} is in progress and hasn't finished; try again later", s.c.name);
+        }
+    }
+    // (looked for again once the marker is held: another init may have finished meanwhile, #1159 Codex)
+    if !there {
+        there = object_exists(&s.op, &config)?;
+    }
+    if there {
+        init_wait_key(s)?;
+        out.say(format!("volume {:?}: repository already there", s.c.name));
+    } else {
+        // (key files with no config: refused, and nothing is suggested that would remove them: they may be what a
+        //  repair needs, #1159 Codex)
+        if init_keys(s)? > 0 {
+            bail!("init: volume {:?} has a key file but no config, so it can't be initialised or opened as it is. Nothing \
+                   was written; keep it as it is (it may be recoverable) and use another volume name", s.c.name);
+        }
+        let op = s.op.clone();
+        let key = config.clone();
+        // (set when the config's create-only write finds one there: the only failure read as "another init won".
+        //  rustic's error text doesn't say which write failed, so it is never matched)
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost_w = lost.clone();
+        let create_config: Box<dyn Fn(Vec<bytes::Bytes>) -> Result<bool> + Send + Sync> = Box::new(move |buf| {
+            rt().block_on(async {
+                match op.write_with(&key, buf).if_not_exists(true).await {
+                    Ok(_) => Ok(true),
+                    Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => {
+                        lost_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(false)
+                    }
+                    Err(e) => Err(anyhow!("config: {}", e.kind())),
+                }
+            })
+        });
+        let repo = s.c.repo_with_wrap(RepositoryOptions::default(), move |be| std::sync::Arc::new(InitOnce::new(be, create_config)))?;
+        match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
+            Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
+            Err(_) if lost.load(std::sync::atomic::Ordering::SeqCst) => {
+                init_wait_key(s)?;
+                out.say(format!("volume {:?}: repository already there (another init wrote it first)", s.c.name))
+            }
+            Err(e) => bail!("init: {e}"),
+        }
     }
     let h = s.head()?;
     out.say(match &h.head {
@@ -5780,6 +6000,51 @@ mod repo_tests {
         fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
             self.0.write().unwrap().remove(&key(tpe, id)).map(|_| ()).ok_or_else(|| missing(id))
         }
+    }
+
+    /// (#1159 Codex) two inits of one new repository, the second late (stalled before its first write, as one that lost
+    /// its marker to a takeover): the second fails, writing neither its key nor its config; one key, the first config,
+    /// and the repository opens with the password.
+    #[test]
+    fn a_late_init_never_replaces_the_config_or_adds_a_key() {
+        let be = std::sync::Arc::new(Mem::default());
+        let creates = |be: std::sync::Arc<Mem>| -> Box<dyn Fn(Vec<bytes::Bytes>) -> Result<bool> + Send + Sync> {
+            Box::new(move |buf: Vec<bytes::Bytes>| {
+                let mut m = be.0.write().unwrap();
+                let k = key(FileType::Config, &Id::default());
+                if m.contains_key(&k) {
+                    return Ok(false);
+                }
+                let mut v = Vec::new();
+                for b in &buf {
+                    v.extend_from_slice(b);
+                }
+                m.insert(k, (Id::default(), v.into()));
+                Ok(true)
+            })
+        };
+        let init = |be: &std::sync::Arc<Mem>| {
+            let inner: std::sync::Arc<dyn rustic_core::WriteBackend> = be.clone();
+            let wrapped: std::sync::Arc<dyn rustic_core::WriteBackend> = std::sync::Arc::new(InitOnce::new(inner, creates(be.clone())));
+            Repository::new(&RepositoryOptions::default().no_cache(true), &rustic_core::RepositoryBackends::new(wrapped, None)).unwrap()
+                .init(&Credentials::password("unit-pw"), &rustic_core::KeyOptions::default(), &rustic_core::ConfigOptions::default())
+        };
+        assert!(init(&be).is_ok(), "the first init");
+        let config = be.read_full(FileType::Config, &Id::default()).unwrap();
+        // The late init checked for the config before the first init wrote it, then stalled; it now writes its key and
+        // config, through the same wrapper as any init.
+        let late: std::sync::Arc<dyn rustic_core::WriteBackend> = be.clone();
+        let late = InitOnce::new(late, creates(be.clone()));
+        let late_key = Id::random();
+        late.write_bytes(FileType::Key, &late_key, false, bytes::Bytes::from_static(b"late key").into()).expect("a key is held");
+        assert_eq!(be.list(FileType::Key).unwrap().len(), 1, "a held key was written before the config");
+        let err = late.write_bytes(FileType::Config, &Id::default(), false, bytes::Bytes::from_static(b"late config").into());
+        assert!(err.is_err_and(|e| e.to_string().contains("already there")), "a late config must fail");
+        assert_eq!(be.list(FileType::Key).unwrap().len(), 1, "a second key was written");
+        assert_eq!(be.read_full(FileType::Config, &Id::default()).unwrap(), config, "the config was replaced");
+        let plain: std::sync::Arc<dyn rustic_core::WriteBackend> = be.clone();
+        Repository::new(&RepositoryOptions::default().no_cache(true), &rustic_core::RepositoryBackends::new(plain, None)).unwrap()
+            .open(&Credentials::password("unit-pw")).expect("the repository opens");
     }
 
     /// A volume in memory: its repository and a folder state of its own.

@@ -314,7 +314,6 @@ impl S3Backend {
     }
 }
 
-/// An earlier pack's upload failed (or the deadline passed): what's written after it never is.
 /// The error code of a removal refused by create-only storage (see [`create_only_refusal`]): a caller that removes
 /// only as a nicety can tell this refusal from a removal that failed.
 pub const CREATE_ONLY_REFUSED: &str = "SB-CREATE-ONLY";
@@ -325,6 +324,7 @@ pub fn create_only_refusal(path: &str) -> Box<RusticError> {
         .attach_error_code(CREATE_ONLY_REFUSED)
 }
 
+/// An earlier pack's upload failed (or the deadline passed): what's written after it never is.
 fn upload_err(what: &'static str, path: &str, why: String) -> Box<RusticError> {
     RusticError::new(ErrorKind::Backend, "{what} `{path}` wasn't done: {why}.")
         .attach_context("what", what)

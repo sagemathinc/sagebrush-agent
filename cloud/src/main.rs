@@ -1988,16 +1988,31 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 // ---------- commands ----------
 
-/// The marker a new volume's init takes (create-only) before it writes anything. rustic's init writes a key file (a
-/// random name) and then `config` (one name, which a later write replaces): two inits at once on a new volume would
-/// each write a key wrapping its own master key, the last `config` would win, and the volume would no longer open
-/// whenever the other key is found first ("aead::Error"), with the losing writer's data unreadable. With the marker,
-/// one init writes the repository; another waits for its `config` and writes nothing.
+/// The marker a new volume's init takes (create-only) before it writes anything, so concurrent inits on a new volume
+/// can't race: one init writes the repository, another waits for it and writes nothing.
 const INIT_MARKER: &str = "init.lock";
 /// A marker this old with no `config` is from an init that died: taken over (by CAS on its ETag).
 const INIT_STALE_SECS: u64 = 600;
 /// How long an init that lost the marker waits for the winner's `config`.
 const INIT_WAIT_SECS: u64 = 120;
+
+/// Hooks build only: SBCLOUD_TEST_INIT_CLOCK_SHIFT=SECS ages the init marker by that much (a store's object can't be
+/// backdated), and SBCLOUD_TEST_INIT_WAIT_SECS shortens the wait for another init.
+#[cfg(feature = "test-index-hooks")]
+fn init_test_shift() -> i64 {
+    std::env::var("SBCLOUD_TEST_INIT_CLOCK_SHIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn init_test_shift() -> i64 {
+    0
+}
+fn init_wait_secs() -> u64 {
+    #[cfg(feature = "test-index-hooks")]
+    if let Some(v) = std::env::var("SBCLOUD_TEST_INIT_WAIT_SECS").ok().and_then(|v| v.parse().ok()) {
+        return v;
+    }
+    INIT_WAIT_SECS
+}
 
 fn object_exists(op: &opendal::Operator, key: &str) -> Result<bool> {
     rt().block_on(async {
@@ -2021,11 +2036,10 @@ fn take_init_marker(op: &opendal::Operator) -> Result<bool> {
         }
         let meta = op.stat(INIT_MARKER).await.map_err(|e| anyhow!("init marker: {e}"))?;
         let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("init marker has no etag"))?;
-        let held = op.read_with(INIT_MARKER).if_match(&etag).await.ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok())
-            .and_then(|v| v.get("time").and_then(|t| t.as_u64()))
-            .unwrap_or(0);
-        if now().saturating_sub(held) < INIT_STALE_SECS {
+        // (its age by when the store wrote it, never by a time its writer put in it: a writer's clock, or a time a
+        //  VM chose, could keep it fresh for ever. With no store time it counts as fresh: never two inits at once)
+        let Some(stored) = meta.last_modified().map(|t| t.into_inner().as_second()) else { return Ok(false) };
+        if jiff::Timestamp::now().as_second() + init_test_shift() - stored < INIT_STALE_SECS as i64 {
             return Ok(false);
         }
         match op.write_with(INIT_MARKER, body).if_match(&etag).await {
@@ -2043,7 +2057,7 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
     if !there && !take_init_marker(&s.op)? {
         // (another init holds the marker: wait for its config, writing nothing)
         let t0 = std::time::Instant::now();
-        while !there && t0.elapsed().as_secs() < INIT_WAIT_SECS {
+        while !there && t0.elapsed().as_secs() < init_wait_secs() {
             std::thread::sleep(std::time::Duration::from_millis(500));
             there = object_exists(&s.op, &config)?;
         }
@@ -2052,10 +2066,16 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
         }
     }
     if !there {
-        // (this init holds the marker. Key files without a config are an earlier init's that died after writing its
-        //  key: another key would make the volume open with whichever is found first, so nothing more is written)
+        // (this init holds the marker. Key files without a config are an earlier init's that stopped part way:
+        //  refused, nothing more is written)
+        // (a listing that fails is no answer: refused, never taken for "no key")
         let keys = rt().block_on(async { s.op.list(&format!("{}keys/", repair::repo_dir(s.c))).await });
-        if keys.is_ok_and(|l| l.iter().any(|e| !e.path().ends_with('/'))) {
+        let keys = match keys {
+            Ok(l) => l,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => vec![],
+            Err(e) => bail!("init: can't check volume {:?}'s keys ({}); try again", s.c.name, e.kind()),
+        };
+        if keys.iter().any(|e| !e.path().ends_with('/')) {
             bail!("init: volume {:?} has a key file but no config: an earlier init stopped part way. Use another volume \
                    name, or remove its keys/ (it holds no data yet)", s.c.name);
         }

@@ -5522,7 +5522,8 @@ mod report_tests {
         }
     }
 
-    #[cfg(unix)]
+    // (not on macOS: APFS refuses a file name that isn't UTF-8, so the test's setup can't create one)
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn larger_than_lists_regular_files_over_the_limit_only() {
         let d = std::env::temp_dir().join(format!("sbcloud-larger-{}", std::process::id()));
@@ -6155,7 +6156,8 @@ mod repo_tests {
         assert!(changed_since_backup(&s, &repo, &dir, &ours).unwrap(), "a deleted directory");
     }
 
-    #[cfg(unix)]
+    // (not on macOS: APFS refuses a file name that isn't UTF-8, so the test's setup can't create one)
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_folder_whose_path_is_not_utf8_is_refused_never_read_as_another() {
         use std::os::unix::ffi::OsStrExt;

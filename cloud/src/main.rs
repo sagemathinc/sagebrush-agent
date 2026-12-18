@@ -1988,13 +1988,87 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 // ---------- commands ----------
 
+/// The marker a new volume's init takes (create-only) before it writes anything. rustic's init writes a key file (a
+/// random name) and then `config` (one name, which a later write replaces): two inits at once on a new volume would
+/// each write a key wrapping its own master key, the last `config` would win, and the volume would no longer open
+/// whenever the other key is found first ("aead::Error"), with the losing writer's data unreadable. With the marker,
+/// one init writes the repository; another waits for its `config` and writes nothing.
+const INIT_MARKER: &str = "init.lock";
+/// A marker this old with no `config` is from an init that died: taken over (by CAS on its ETag).
+const INIT_STALE_SECS: u64 = 600;
+/// How long an init that lost the marker waits for the winner's `config`.
+const INIT_WAIT_SECS: u64 = 120;
+
+fn object_exists(op: &opendal::Operator, key: &str) -> Result<bool> {
+    rt().block_on(async {
+        match op.stat(key).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("{key}: {e}")),
+        }
+    })
+}
+
+/// Take the init marker: Ok(true) when this init holds it (created now, or taken over from a dead init), Ok(false)
+/// when another init holds it and is still within INIT_STALE_SECS.
+fn take_init_marker(op: &opendal::Operator) -> Result<bool> {
+    let body = serde_json::to_vec(&serde_json::json!({"host": host(), "time": now()}))?;
+    rt().block_on(async {
+        match op.write_with(INIT_MARKER, body.clone()).if_not_exists(true).await {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => {}
+            Err(e) => return Err(anyhow!("init marker: {e}")),
+        }
+        let meta = op.stat(INIT_MARKER).await.map_err(|e| anyhow!("init marker: {e}"))?;
+        let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("init marker has no etag"))?;
+        let held = op.read_with(INIT_MARKER).if_match(&etag).await.ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok())
+            .and_then(|v| v.get("time").and_then(|t| t.as_u64()))
+            .unwrap_or(0);
+        if now().saturating_sub(held) < INIT_STALE_SECS {
+            return Ok(false);
+        }
+        match op.write_with(INIT_MARKER, body).if_match(&etag).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
+            Err(e) => Err(anyhow!("init marker: {e}")),
+        }
+    })
+}
+
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
+    let config = format!("{}config", repair::repo_dir(s.c));
+    let mut there = object_exists(&s.op, &config)?;
+    if !there && !take_init_marker(&s.op)? {
+        // (another init holds the marker: wait for its config, writing nothing)
+        let t0 = std::time::Instant::now();
+        while !there && t0.elapsed().as_secs() < INIT_WAIT_SECS {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            there = object_exists(&s.op, &config)?;
+        }
+        if !there {
+            bail!("init: another init of volume {:?} is in progress and hasn't finished; try again later", s.c.name);
+        }
+    }
+    if !there {
+        // (this init holds the marker. Key files without a config are an earlier init's that died after writing its
+        //  key: another key would make the volume open with whichever is found first, so nothing more is written)
+        let keys = rt().block_on(async { s.op.list(&format!("{}keys/", repair::repo_dir(s.c))).await });
+        if keys.is_ok_and(|l| l.iter().any(|e| !e.path().ends_with('/'))) {
+            bail!("init: volume {:?} has a key file but no config: an earlier init stopped part way. Use another volume \
+                   name, or remove its keys/ (it holds no data yet)", s.c.name);
+        }
+    }
     let repo = s.c.repo()?;
-    match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
-        Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
-        Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
-        Err(e) => bail!("init: {e}"),
+    if there {
+        out.say(format!("volume {:?}: repository already there", s.c.name));
+    } else {
+        match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
+            Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
+            Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
+            Err(e) => bail!("init: {e}"),
+        }
     }
     let h = s.head()?;
     out.say(match &h.head {

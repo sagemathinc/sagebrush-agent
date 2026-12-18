@@ -418,7 +418,10 @@ impl Conf {
             plain_http: self.plain_http(),
         };
         redact::register(&d.secret_access_key);
-        let be = s3::S3Backend::new(&d, s3::UploadPlan::default()).map_err(|e| anyhow!("S3 backend: {e}"))?;
+        // (create-only: every object of the repository is written once and never replaced or removed by this client,
+        //  and a retried PUT after a lost answer is taken as done, #1044)
+        let plan = s3::UploadPlan { create_only: true, ..s3::UploadPlan::default() };
+        let be = s3::S3Backend::new(&d, plan).map_err(|e| anyhow!("S3 backend: {e}"))?;
         let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
         Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
@@ -1247,6 +1250,30 @@ fn backup_at(s: &Session, dir: &Path, root: &str, parent: Option<&str>, plan: bo
     with_ids!(s, r => backup_at_in(s, r, dir, root, parent, plan, hash))
 }
 
+/// How many packs the repository's index files name (not counting those marked for deletion, which no backup reuses)
+/// that aren't in storage at the size the index gives: gone, or the wrong size (#1172 Codex). The size is the listing's
+/// content_length, as the store reports it: the check relies on a listing that gives each object's real length.
+fn unusable_index_packs<S: rustic_core::Open>(s: &Session, repo: &Repository<S>) -> Result<usize> {
+    let dir = format!("{}data/", if s.c.vid.is_some() { "" } else { "repo/" });
+    let listed: BTreeMap<String, u64> = rt().block_on(async {
+        s.op.list_with(&dir).recursive(true).await.map_err(|e| anyhow!("listing packs: {}", e.kind()))
+    })?
+    .into_iter()
+    .filter(|e| !e.path().ends_with('/'))
+    .filter_map(|e| e.path().rsplit('/').next().map(|n| (n.to_string(), e.metadata().content_length())))
+    .collect();
+    let mut bad = 0;
+    for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| anyhow!("reading the index: {e}"))? {
+        let (_, ix) = f.map_err(|e| anyhow!("reading the index: {e}"))?;
+        for p in &ix.packs {
+            if listed.get(&p.id.to_hex().to_string()) != Some(&u64::from(p.pack_size())) {
+                bad += 1;
+            }
+        }
+    }
+    Ok(bad)
+}
+
 /// The per-file answer for a backup of folder `dir` (see `backup_in`): `None` without a usable local index (no
 /// fast pull recorded here, or it can't be opened), and then nothing is trusted this way.
 #[cfg(unix)]
@@ -1404,9 +1431,15 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
                 //  walk found nothing has no /volume (its only tree is the root's). That snapshot is this push's own,
                 //  named by nothing: removed, and the backup made again through the wrapper)
                 Ok(r) if root == VOL && r.summary.as_ref().is_some_and(|m| m.total_dirs_processed < 2) => {
+                    // (removed where storage allows; on create-only storage (the CLI's, #1044) the removal is refused
+                    //  and the snapshot is left: named by nothing, no HEAD or base, never a repair-head candidate (no
+                    //  /volume), and prune collects it past its grace. Any other failure fails the push, as before)
                     if !plan {
-                        repo.delete_snapshots(&[r.id]).map_err(|e| anyhow!("backup: the folder was empty, and the \
-                            snapshot made without its /volume couldn't be removed; nothing was committed: {e}"))?;
+                        match repo.delete_snapshots(&[r.id]) {
+                            Err(e) if !e.is_code(s3::CREATE_ONLY_REFUSED) => bail!("backup: the folder was empty, and \
+                                the snapshot made without its /volume couldn't be removed; nothing was committed: {e}"),
+                            _ => {}
+                        }
                     }
                     wrapped(again, &Skips::default())?
                 }
@@ -2041,7 +2074,17 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         // (repair_index writes index entries for packs on R2 that no index names: the adopted blobs must be in a
         //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
         let open = s.c.open()?;
-        open.repair_index(&rustic_core::RepairIndexOptions::default(), false).map_err(|e| anyhow!("repair index: {e}"))?;
+        // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
+        open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
+        // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
+        //  below would deduplicate against them: a snapshot that can't be restored. Any such entry refuses the push,
+        //  nothing committed and every index file kept, #1172 Codex)
+        let bad = unusable_index_packs(s, &open)?;
+        if bad > 0 {
+            bail!("push: the volume's index names {bad} pack(s) that are missing or have another size; a push now could \
+                   reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
+                   needs an index repair that can rewrite index files");
+        }
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {
@@ -5778,9 +5821,21 @@ mod repo_tests {
             Ok(())
         }
         fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+            // (as create-only storage, the CLI's (#1044): every removal refused, with its code)
+            if CREATE_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(s3::create_only_refusal(&id.to_hex()));
+            }
+            if FAIL_REMOVE.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(missing(id));
+            }
             self.0.write().unwrap().remove(&key(tpe, id)).map(|_| ()).ok_or_else(|| missing(id))
         }
     }
+
+    /// Mem refuses removals while set (tests holding serial() only).
+    static CREATE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Mem fails every removal (not as create-only storage) while set (tests holding serial() only).
+    static FAIL_REMOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// A volume in memory: its repository and a folder state of its own.
     struct Vol {
@@ -5974,6 +6029,50 @@ mod repo_tests {
         for sn in v.repo().get_all_snapshots().unwrap() {
             v.entries(&id(&sn));
         }
+    }
+
+    /// (#1044 with #1093) the same empty walk on storage that refuses removals: the push still commits a readable empty
+    /// volume, and the first try's snapshot, with no /volume, is left behind.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_walk_on_create_only_storage_commits_and_leaves_the_first_try() {
+        empty_walk_with(&CREATE_ONLY, "vanish-create-only").expect("the push commits");
+    }
+
+    /// (#1172 review) any other failed removal still fails the push: nothing is committed.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_walk_whose_removal_fails_otherwise_fails_the_push() {
+        assert!(empty_walk_with(&FAIL_REMOVE, "vanish-remove-fails").is_err());
+    }
+
+    /// A trusted push whose only file vanishes before the walk, with `flag` set while it runs: the push's result; with
+    /// it committed, the empty volume and the first try's snapshot left (3 snapshots).
+    #[cfg(unix)]
+    fn empty_walk_with(flag: &'static std::sync::atomic::AtomicBool, name: &str) -> Result<SnapshotFile> {
+        let _serial = serial();
+        let v = Vol::new(name);
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("only"), b"x").unwrap();
+        let s1 = id(&v.backup(&dir, None).unwrap());
+        set_base(&v.c, &dir, &s1).unwrap();
+        let state_dir = state_path(&v.c).parent().unwrap().to_path_buf();
+        index::Index::create(&index::path_for(&state_dir, &v.c.name, &dir)).unwrap();
+        before_archive(|d| std::fs::remove_file(d.join("only")).unwrap());
+        let _limit = Limit::set(u64::MAX, false);
+        struct Reset(&'static std::sync::atomic::AtomicBool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset(flag);
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let s2 = v.backup(&dir, Some(&s1))?;
+        assert_eq!(v.entries(&id(&s2)), vec![]);
+        assert_eq!(v.snapshots(), 3, "the first try's snapshot is left");
+        Ok(s2)
     }
 
     /// A snapshot of a folder holding `a`, with `description`.

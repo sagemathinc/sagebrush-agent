@@ -1,0 +1,89 @@
+# Builds sb-cloud (cloud/) at a given commit of main on GitHub-hosted runners: macOS arm64, Linux arm64 and Windows
+# x64. It runs the CLI's unit tests on each, and uploads each binary with its SHA256SUMS as a workflow artifact (kept
+# 7 days). Manual only (workflow_dispatch), read-only, no secrets; no GitHub Release and no publishing: a public
+# release of sb-cloud binaries follows the release recipe, separately.
+name: cloud-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "The full commit SHA (40 hex) to build; it must be on main"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-release-${{ inputs.commit }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: darwin-arm64
+            exe: sb-cloud
+          - os: ubuntu-24.04-arm
+            name: linux-arm64
+            exe: sb-cloud
+          - os: windows-latest
+            name: windows-x64
+            exe: sb-cloud.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      # (the input only through the environment, never pasted into a script)
+      - name: The commit input is a full SHA
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be a full 40-hex SHA"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The commit is on main
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$COMMIT" origin/main || { echo "$COMMIT is not on main"; exit 1; }
+      # (the runner image's rustup, pinned to the toolchain the cloud CI job uses; never a downloaded installer)
+      - name: Rust 1.99.0
+        shell: bash
+        run: |
+          command -v rustup > /dev/null || { echo "this runner image has no rustup"; exit 1; }
+          rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
+      - name: Unit tests
+        shell: bash
+        run: cargo test --locked --manifest-path cloud/Cargo.toml --bin sb-cloud
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked --manifest-path cloud/Cargo.toml --bin sb-cloud
+      - name: Binary and SHA256SUMS
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+          NAME: ${{ matrix.name }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          mkdir out
+          dst="sb-cloud-${COMMIT:0:12}-$NAME${EXE#sb-cloud}"
+          cp "cloud/target/release/$EXE" "out/$dst"
+          cd out
+          if command -v sha256sum > /dev/null; then sha256sum "$dst"; else shasum -a 256 "$dst"; fi > "SHA256SUMS-$NAME"
+          cat "SHA256SUMS-$NAME"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sb-cloud-${{ matrix.name }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error

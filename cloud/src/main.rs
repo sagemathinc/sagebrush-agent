@@ -854,6 +854,80 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
     })
 }
 
+/// At most this many retries of a push's HEAD CAS lost to an index-only rewrite of HEAD (a prune setting HEAD's index
+/// list, sagebrush-agent #1183, SA 12592).
+const HEAD_INDEX_RETRIES: u32 = 3;
+
+/// A push lost its HEAD CAS: Some((index list, etag)) to retry with when HEAD, re-read now with a conditional read
+/// (not the session's cached HEAD), is the same commit the push started from (same snapshot, generation, host and
+/// time: only its index list, so its ETag, changed) and the new snapshot still verifies against the repository as it
+/// is now, read without the local cache: its snapshot file there, every index file this push wrote still there, its
+/// trees read, its blobs in the index and their packs present (repair-head's index verify). The index list retried
+/// with is the repository's index files listed now (never the list the push started with, nor HEAD's alone, which
+/// may predate this push's index): an index a prune removed isn't listed, so it never returns. The etag is the fresh
+/// HEAD's, so the write stays conditional. None: a genuine conflict (another save moved HEAD, HEAD unreadable or
+/// missing, the snapshot no longer complete) or the retries spent; the push then fails stale as before, nothing
+/// overwritten.
+fn index_only_rewrite(s: &Session, started: &HeadRef, new: &Head, tree: rustic_core::TreeId, tries: &mut u32)
+    -> Result<Option<(Vec<String>, String)>> {
+    let Some(base) = &started.head else { return Ok(None) };
+    let dir = if s.c.vid.is_some() { "" } else { "repo/" };
+    let cur = match read_head(&s.op, dir) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    let (Some(now), Some(etag)) = (cur.head, cur.etag) else { return Ok(None) };
+    // (prune's rewrite keeps everything but the index list: any other difference is another writer's)
+    if now.snapshot != base.snapshot || now.generation != base.generation || now.host != base.host
+        || now.time != base.time {
+        return Ok(None);
+    }
+    *tries += 1;
+    if *tries > HEAD_INDEX_RETRIES {
+        eprintln!("sb-cloud: HEAD's index list kept being rewritten ({HEAD_INDEX_RETRIES} retries): not saved this time");
+        return Ok(None);
+    }
+    eprintln!("sb-cloud: HEAD was rewritten while this pushed (index-only HEAD rewrite: same snapshot and generation); \
+               checking the new snapshot again, retry {} of {HEAD_INDEX_RETRIES}", *tries);
+    if !repair::snapshot_exists(s, &new.snapshot)? {
+        return Ok(None);
+    }
+    let repo = s.c.open_uncached()?;
+    let mut index = repo.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+    index.sort();
+    if new.index.iter().filter(|i| !base.index.contains(i)).any(|i| index.binary_search(i).is_err()) {
+        return Ok(None);
+    }
+    let v = repo.verify_snapshot(tree, false).map_err(|e| anyhow!("verifying {}: {e}", short(&new.snapshot)))?;
+    if v.problem_count != 0 {
+        return Ok(None);
+    }
+    // (listed again after the verify: an index removed meanwhile makes it uncertain, so no retry)
+    let mut again = repo.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+    again.sort();
+    if again != index {
+        return Ok(None);
+    }
+    Ok(Some((index, etag)))
+}
+
+/// Tests only (hooks build): `SBCLOUD_TEST_REWRITE_HEAD=every` rewrites HEAD before every retry of a push's HEAD CAS
+/// with the same commit and its index list rotated by one (other bytes, so a new ETag), as a prune rewriting HEAD's
+/// index list each time would.
+#[cfg(not(feature = "test-index-hooks"))]
+fn test_rewrite_head(_: &opendal::Operator, _: u32) {}
+#[cfg(feature = "test-index-hooks")]
+fn test_rewrite_head(op: &opendal::Operator, tries: u32) {
+    if tries == 0 || std::env::var("SBCLOUD_TEST_REWRITE_HEAD").map_or(true, |v| v != "every") {
+        return;
+    }
+    if let Ok(HeadRef { head: Some(mut h), etag: Some(e) }) = read_head_inner(op) {
+        let n = h.index.len().min(1);
+        h.index.rotate_left(n);
+        let _ = cas_head(op, &h, Some(&e));
+    }
+}
+
 /// Ok(false): someone moved HEAD first (412).
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
     progress::phase("commit");
@@ -2195,10 +2269,25 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     // (tests: the snapshot and its packs and index are stored, HEAD not yet moved; a prune may run here)
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
     let index = repo_index_ids(s)?;
-    let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
-    if !cas_head(&s.op, &new, h.etag.as_deref())? {
-        return Ok(Err(Stale(format!(
-            "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
+    let mut new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
+    let stale = || Ok(Err(Stale(format!(
+        "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
+    let mut etag = h.etag.clone();
+    let mut tries = 0;
+    loop {
+        test_rewrite_head(&s.op, tries);
+        if cas_head(&s.op, &new, etag.as_deref())? {
+            break;
+        }
+        // (a prune that rewrote only HEAD's index list, same snapshot and generation, isn't a competing save)
+        match index_only_rewrite(s, h, &new, snap.tree, &mut tries)? {
+            Some((index, e)) => {
+                s.c.save_index_cache(&index);
+                new.index = index;
+                etag = Some(e);
+            }
+            None => return stale(),
+        }
     }
     set_base(s.c, &dir, &id)?;
     report_skips(out);

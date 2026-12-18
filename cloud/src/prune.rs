@@ -253,6 +253,8 @@ impl Gate {
             let mut now: Vec<String> = list_meta(&self.op, "repo/index/")?.into_iter()
                 .filter_map(|(k, _, _)| k.rsplit('/').next().map(str::to_string)).collect();
             now.sort();
+            // (tests: the surviving index files listed, HEAD's list not yet published)
+            test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD_INDEX");
             let mut was = head.index.clone();
             was.sort();
             if now != was {

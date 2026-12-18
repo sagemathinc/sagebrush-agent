@@ -1407,9 +1407,11 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
                 //  walk found nothing has no /volume (its only tree is the root's). That snapshot is this push's own,
                 //  named by nothing: removed, and the backup made again through the wrapper)
                 Ok(r) if root == VOL && r.summary.as_ref().is_some_and(|m| m.total_dirs_processed < 2) => {
+                    // (removed where storage allows; on create-only storage (the CLI's, #1044) the removal is refused
+                    //  and the snapshot is left: named by nothing, no HEAD or base, never a repair-head candidate (no
+                    //  /volume), and prune collects it past its grace)
                     if !plan {
-                        repo.delete_snapshots(&[r.id]).map_err(|e| anyhow!("backup: the folder was empty, and the \
-                            snapshot made without its /volume couldn't be removed; nothing was committed: {e}"))?;
+                        let _ = repo.delete_snapshots(&[r.id]);
                     }
                     wrapped(again, &Skips::default())?
                 }
@@ -5782,9 +5784,16 @@ mod repo_tests {
             Ok(())
         }
         fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+            // (as create-only storage, the CLI's (#1044): every removal refused)
+            if CREATE_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(missing(id));
+            }
             self.0.write().unwrap().remove(&key(tpe, id)).map(|_| ()).ok_or_else(|| missing(id))
         }
     }
+
+    /// Mem refuses removals while set (tests holding serial() only).
+    static CREATE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// A volume in memory: its repository and a folder state of its own.
     struct Vol {
@@ -5978,6 +5987,35 @@ mod repo_tests {
         for sn in v.repo().get_all_snapshots().unwrap() {
             v.entries(&id(&sn));
         }
+    }
+
+    /// (#1044 with #1093) the same empty walk on storage that refuses removals: the push still commits a readable empty
+    /// volume, and the first try's snapshot, with no /volume, is left behind.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_walk_on_create_only_storage_commits_and_leaves_the_first_try() {
+        let _serial = serial();
+        let v = Vol::new("vanish-create-only");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("only"), b"x").unwrap();
+        let s1 = id(&v.backup(&dir, None).unwrap());
+        set_base(&v.c, &dir, &s1).unwrap();
+        let state_dir = state_path(&v.c).parent().unwrap().to_path_buf();
+        index::Index::create(&index::path_for(&state_dir, &v.c.name, &dir)).unwrap();
+        before_archive(|d| std::fs::remove_file(d.join("only")).unwrap());
+        let _limit = Limit::set(u64::MAX, false);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CREATE_ONLY.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset;
+        CREATE_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+        let s2 = v.backup(&dir, Some(&s1)).unwrap();
+        assert_eq!(v.entries(&id(&s2)), vec![]);
+        assert_eq!(v.snapshots(), 3, "the first try's snapshot is left");
     }
 
     /// A snapshot of a folder holding `a`, with `description`.

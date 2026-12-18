@@ -244,7 +244,24 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
     let depth = depths(&parents);
     let with_children: std::collections::BTreeSet<String> = parents.values().flatten().cloned().collect();
-    let mut cands: Vec<Cand> = snaps.iter().map(|x| {
+    // (a snapshot whose root holds no /volume is never a candidate: a push that found its folder empty makes one, then
+    //  the volume's real snapshot; on create-only storage the first is left, named by nothing (#1044 with #1093). One
+    //  whose root tree can't be read stays a candidate: verifying it says why. An index that can't be read skips none,
+    //  as before this check)
+    let no_volume: std::collections::BTreeSet<String> = match s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))) {
+        Ok(ix) => snaps.iter().filter(|x| ix.get_tree(&x.tree).is_ok_and(|t|
+            !t.nodes.iter().any(|n| n.is_dir() && *n.name() == *std::ffi::OsStr::new(&crate::VOL[1..]))))
+            .map(|x| x.id.to_hex().to_string()).collect(),
+        Err(e) => {
+            out.say(format!("the index can't be read ({e}): no snapshot is skipped for holding no /volume"));
+            Default::default()
+        }
+    };
+    for id in &no_volume {
+        out.say(format!("skipped {}: it holds no /volume (a push's first try at an empty folder)", short(id)));
+    }
+    out.put("skipped_no_volume", &no_volume);
+    let mut cands: Vec<Cand> = snaps.iter().filter(|x| !no_volume.contains(&x.id.to_hex().to_string())).map(|x| {
         let id = x.id.to_hex().to_string();
         Cand {
             tree: x.tree, parent: x.parent.map(|p| p.to_hex().to_string()), time: x.time.timestamp().as_second(),

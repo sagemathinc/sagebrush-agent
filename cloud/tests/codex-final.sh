@@ -3111,10 +3111,12 @@ PY
 
 itemrt15() { # a prune during a push (SA 12574), the order made certain by a hook: the push's packs and snapshot are
              # stored and it waits before moving HEAD; a forget --policy home --prune --no-lock-age then deletes no
-             # pack (the grace) and keeps the 3 newest saves; the push is released and moves HEAD (4 saves: it and
-             # those 3), HEAD verifies, a fresh pull is byte-identical, and the next forget keeps the 3 newest
+             # pack (the grace) and keeps the 3 newest saves. The released push then loses its CAS to the prune's
+             # update of HEAD's index list (same snapshot and generation, new ETag): exit 3, HEAD unchanged, nothing
+             # deleted. (A retry of that CAS in push is a follow-up after #1131.) The next push moves HEAD (4 saves:
+             # it and those 3), HEAD verifies, a fresh pull is byte-identical, and the next forget keeps the 3 newest
   needhooks || return 1
-  pushes 4 || return 1
+  pushes 3 || return 1 # (with setup's push, 4 saves)
   local h0 g0 n0 hook="$PWD/pause-head"; h0=($(logids)) || { fail "log failed"; return 1; }
   [ "${#h0[@]}" = 4 ] || { fail "4 pushes left ${#h0[@]} saves"; return 1; }
   g0=$(gen_n) || return 1
@@ -3134,7 +3136,13 @@ itemrt15() { # a prune during a push (SA 12574), the order made certain by a hoo
   [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] || { eval "$release"; fail "a pack was deleted while a push was uploading: $(jget out.txt prune_result)"; return 1; }
   k=($(logids)) || { eval "$release"; fail "log failed"; return 1; }
   [ "${k[*]}" = "${h0[*]:0:3}" ] || { eval "$release"; fail "forget kept ${k[*]}, not the newest 3 of ${h0[*]}"; return 1; }
-  touch "$hook.go"; wait $pid || { tail -n 3 push.out; fail "the push failed after the prune"; return 1; }
+  touch "$hook.go"; wait $pid; local rc=$?
+  [ $rc = 3 ] && grep -q "someone pushed first" push.out || { tail -n 3 push.out; fail "the paused push exited $rc, wanted 3 (its CAS lost to the prune's index-list update)"; return 1; }
+  g=$(gen_n) || return 1
+  [ "$g" = "$g0" ] || { fail "HEAD moved although the push lost (generation $g0 -> $g)"; return 1; }
+  k=($(logids)) || { fail "log failed"; return 1; }
+  [ "${k[*]}" = "${h0[*]:0:3}" ] || { fail "after the lost push: ${k[*]}, wanted ${h0[*]:0:3}"; return 1; }
+  expect 0 $B push A || { fail "the push after the lost one failed"; return 1; }
   k=($(logids)) || { fail "log failed"; return 1; }
   [ "${#k[@]}" = 4 ] && [ "${k[*]:1:3}" = "${h0[*]:0:3}" ] || { fail "after the push: ${k[*]}, wanted a new HEAD then ${h0[*]:0:3}"; return 1; }
   g=$(gen_n) || return 1

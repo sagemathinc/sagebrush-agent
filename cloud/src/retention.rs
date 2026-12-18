@@ -151,7 +151,7 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
-    /// gpu3's presets (#1082): `home` for a /home saved every 15 minutes, `ckpt` for checkpoints, `base` for a base
+    /// The default presets (#1082): `home` for a /home saved every 15 minutes, `ckpt` for checkpoints, `base` for a base
     /// image (its `bases/` registrations are kept as for every policy).
     ///
     /// `home` keeps the last 3 complete saves, HEAD among them, and nothing by hour, day, week or month (William, Dec

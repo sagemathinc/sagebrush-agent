@@ -290,14 +290,15 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
 
 **What is kept.**
 - HEAD, always.
-- `forget`: the policy's choice over HEAD's history only. Presets (gpu3's): `home` = the last 3 complete saves,
+- `forget`: the policy's choice over HEAD's history only. Presets (the defaults): `home` = the last 3 complete saves,
   HEAD among them, nothing by hour, day, week or month; `ckpt` = last 3, daily 2; `base` = last 3. A `--keep-*`
   option replaces that rule of the preset. `home` keeps the last 3 complete saves, so an interrupted save always
   leaves a restorable one. Not a backup: it doesn't protect against deleted files, a compromised VM, a leaked
   credential or losing the bucket (William, Dec 18 2026: the cloud drive is a drive, not a backup). A failed push
   never takes one of the 3; an incomplete HEAD is kept without counting. `forget --show-policy <preset> --json`
   prints a preset as the hub checks it: `{"v": 1, "policy", "last", "hourly", "daily", "weekly", "monthly",
-  "grace_hours", "no_lock_age"}`; nothing is opened. `--no-lock-age` (for a bucket without a lock rule) is
+  "grace_hours", "cli_flags"}` (the default grace, and flags this binary accepts, such as `--no-lock-age`); nothing
+  is opened. `--no-lock-age` (for a bucket without a lock rule) is
   `--lock-age 0` said explicitly; the grace (48 h) still protects a push uploading while prune runs. The
   buckets are UTC; each rule keeps the newest snapshot of each of its newest buckets, newest by position in history,
   not by clock. `prune` keeps all of HEAD's history that isn't forgotten; `squash`, none of it but HEAD.

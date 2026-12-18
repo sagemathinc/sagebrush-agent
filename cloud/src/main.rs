@@ -171,8 +171,9 @@ enum Cmd {
         /// or losing the bucket), ckpt (last 3, daily 2), base (last 3); a --keep-* option given too replaces that one
         /// rule
         #[arg(long, value_parser = ["home", "ckpt", "base"])] policy: Option<String>,
-        /// Print a preset's rules (with --json, as {"policy", "last", "hourly", "daily", "weekly", "monthly"}) and
-        /// exit: nothing is opened, read or deleted (the hub checks the home policy before it runs forget)
+        /// Print a preset's rules (with --json, as {"v", "policy", "last", "hourly", "daily", "weekly", "monthly",
+        /// "grace_hours", "cli_flags"}: the default grace, and the flags this binary accepts that a caller may check)
+        /// and exit: nothing is opened, read or deleted (the hub checks the home policy before it runs forget)
         #[arg(long, value_parser = ["home", "ckpt", "base"], conflicts_with_all = ["policy", "keep_last", "keep_hourly",
               "keep_daily", "keep_weekly", "keep_monthly", "prune"])] show_policy: Option<String>,
         #[arg(long)] keep_last: Option<u32>,
@@ -5213,9 +5214,10 @@ fn main() {
                 out.put(k, v);
             }
             out.put("grace_hours", grace_hours);
-            out.put("no_lock_age", true);
+            // (what this binary accepts, so a caller can check the flags it passes; not part of the preset)
+            out.put("cli_flags", ["--no-lock-age"]);
             out.say(format!("{name}: last {}, hourly {}, daily {}, weekly {}, monthly {}; unreferenced objects kept \
-                             {grace_hours} h; --no-lock-age supported", p.last, p.hourly, p.daily, p.weekly, p.monthly));
+                             {grace_hours} h by default", p.last, p.hourly, p.daily, p.weekly, p.monthly));
             return Ok(0);
         }
         let mut c = conf()?;

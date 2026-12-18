@@ -3098,13 +3098,13 @@ itemrt6() { # a push during a prune: HEAD moved after the plan, exit 3 and nothi
 }
 
 itemrt14() { # the home preset as the hub checks it: forget --show-policy home --json needs no volume or credentials
-             # and reports exactly v1, last 3 and no time tiers, the 48 h grace and --no-lock-age
+             # and reports exactly v1, last 3 and no time tiers, the 48 h default grace and that --no-lock-age is accepted
   env -u SBCLOUD_NAME -u SBCLOUD_CREDS $B --json forget --show-policy home > sp.json 2> sp.err || { fail "show-policy: $(cat sp.err)"; return 1; }
   python3 - sp.json <<'PY' || { fail "show-policy said $(cat sp.json)"; return 1; }
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d == {"v": 1, "policy": "home", "last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0,
-             "grace_hours": 48, "no_lock_age": True}, d
+             "grace_hours": 48, "cli_flags": ["--no-lock-age"]}, d
 PY
   expect 2 $B forget --show-policy home --prune || return 1
 }

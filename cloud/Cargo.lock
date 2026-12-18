@@ -2742,6 +2742,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "bytes",
+ "bytesize",
  "clap",
  "hex",
  "hkdf",

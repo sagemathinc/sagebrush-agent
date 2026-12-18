@@ -2021,10 +2021,24 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 // ---------- commands ----------
 
+/// The largest pack a new volume writes, data and tree alike. Each pack is one PUT, and a proxy in front of the storage
+/// may cap a request's body (a Cloudflare Worker: 100 MB on its Free and Pro plans). A pack ends within one chunk (8 MiB
+/// at most) of its target, so 64 MiB keeps every PUT under about 72 MiB. Without a limit, rustic's packs grow with the
+/// square root of the repository's size and pass 95 MiB at about 4 TB. Set once, in the config a new repository is
+/// created with; an existing repository's config is never rewritten.
+const PACK_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// The config options every new volume is created with (see [`PACK_SIZE_LIMIT`]).
+fn new_volume_config() -> ConfigOptions {
+    ConfigOptions::default()
+        .set_datapack_size_limit(bytesize::ByteSize::b(PACK_SIZE_LIMIT))
+        .set_treepack_size_limit(bytesize::ByteSize::b(PACK_SIZE_LIMIT))
+}
+
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
     let repo = s.c.repo()?;
-    match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
+    match repo.init(&s.c.creds(), &KeyOptions::default(), &new_volume_config()) {
         Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
         Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
         Err(e) => bail!("init: {e}"),
@@ -5836,6 +5850,18 @@ mod repo_tests {
     static CREATE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// Mem fails every removal (not as create-only storage) while set (tests holding serial() only).
     static FAIL_REMOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A new volume's config caps both pack kinds at PACK_SIZE_LIMIT (the packer's target is the smaller of its
+    /// size-grown target and this limit).
+    #[test]
+    fn a_new_volume_caps_its_packs() {
+        let be: std::sync::Arc<dyn rustic_core::WriteBackend> = std::sync::Arc::new(Mem::default());
+        let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &rustic_core::RepositoryBackends::new(be, None)).unwrap()
+            .init(&Credentials::password("unit-pw"), &KeyOptions::default(), &new_volume_config()).unwrap();
+        let c = repo.config();
+        assert_eq!(c.datapack_size_limit, Some(PACK_SIZE_LIMIT as u32));
+        assert_eq!(c.treepack_size_limit, Some(PACK_SIZE_LIMIT as u32));
+    }
 
     /// A volume in memory: its repository and a folder state of its own.
     struct Vol {

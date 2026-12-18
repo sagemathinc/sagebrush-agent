@@ -458,16 +458,26 @@ impl Conf {
             trace("repo: index loaded at Full");
             return Ok(AnyRepo::Full(r));
         }
+        let from_ids = |ids: &[String]| match level {
+            Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees).map_err(|e| anyhow!("{e}")),
+            _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids).map_err(|e| anyhow!("{e}")),
+        };
         if let Some(ids) = ids.filter(|i| !i.is_empty()) {
-            let r = match level {
-                Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees),
-                _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids),
-            };
-            if let Ok(r) = r {
+            if let Ok(r) = from_ids(ids) {
+                loaded_index_add(ids);
                 trace(&format!("repo: index loaded at {level:?} (from HEAD's ids, no listing)"));
                 return Ok(r);
             }
         }
+        // (listed, then loaded from exactly what was listed, so the files loaded are known (#1184); a file gone
+        //  between the two (a prune) falls back to a plain listed load, whose files aren't known)
+        let listed = self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+        if let Ok(r) = from_ids(&listed) {
+            loaded_index_add(&listed);
+            trace(&format!("repo: index loaded at {level:?} (listed)"));
+            return Ok(r);
+        }
+        loaded_index_unknown();
         let r = match level {
             Level::Trees => AnyRepo::Trees(self.open()?.to_indexed_trees().map_err(|e| anyhow!("{e}"))?),
             _ => AnyRepo::Ids(self.open()?.to_indexed_ids().map_err(|e| anyhow!("{e}"))?),
@@ -480,10 +490,18 @@ impl Conf {
     fn indexed_from(&self, ids: Option<&[String]>) -> Result<Repository<rustic_core::IndexedFullStatus>> {
         if let Some(ids) = ids.filter(|i| !i.is_empty()) {
             if let Ok(i) = self.open()?.to_indexed_from_ids(ids) {
+                loaded_index_add(ids);
                 trace("repo: index loaded (from HEAD's ids, no listing)");
                 return Ok(i);
             }
         }
+        let listed = self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+        if let Ok(i) = self.open()?.to_indexed_from_ids(&listed) {
+            loaded_index_add(&listed);
+            trace("repo: index loaded (listed)");
+            return Ok(i);
+        }
+        loaded_index_unknown();
         let i = self.open()?.to_indexed().map_err(|e| anyhow!("{e}"))?;
         trace("repo: index loaded (listed)");
         Ok(i)
@@ -857,6 +875,24 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
 /// How many more times a HEAD whose compare-and-swap was lost only to an index-only rewrite is tried (#1183).
 const INDEX_ONLY_RETRIES: u32 = 3;
 
+/// Every index file any repository this process opened loaded: what a push may have deduplicated against (#1184).
+/// None: some load listed index/ without recording what it read, so the set isn't known.
+static LOADED_INDEX: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(Some(std::collections::BTreeSet::new()));
+
+fn loaded_index_add(ids: &[String]) {
+    if let Some(set) = LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.extend(ids.iter().cloned());
+    }
+}
+
+fn loaded_index_unknown() {
+    *LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn loaded_index() -> Option<std::collections::BTreeSet<String>> {
+    LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Publishes `new`, a child of `base` (the HEAD the command started from, as read with its ETag), by compare-and-swap.
 ///
 /// A lost compare-and-swap is retried only when it was lost to an index-only rewrite (a prune setting HEAD's index list
@@ -899,6 +935,17 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         let fresh = repo_index_ids(s)?;
         if let Some(gone) = mine.iter().find(|i| !fresh.contains(i)) {
             out.say(format!("an index file this push wrote ({}) is gone: HEAD isn't retried", short(gone)));
+            return Ok(None);
+        }
+        // (retried only when the prune removed nothing this command could have used: every index file any of its
+        //  repositories loaded (what its backup deduplicated against) is still there. An index file still there
+        //  keeps every pack it names from the prune's deletes, #1184)
+        let Some(loaded) = loaded_index() else {
+            out.say("the index files this push loaded aren't known: HEAD isn't retried");
+            return Ok(None);
+        };
+        if let Some(gone) = loaded.iter().find(|i| !fresh.contains(i)) {
+            out.say(format!("an index file this push loaded ({}) is gone: HEAD isn't retried", short(gone)));
             return Ok(None);
         }
         out.say(format!("index-only HEAD rewrite (same snapshot {}, generation {}): publishing again with the index \
@@ -1501,6 +1548,10 @@ fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir:
 /// parent's tree at that path is the comparison. A sub-path folder keeps no local index, so nothing is trusted by
 /// record there: every file that looks changed is read.
 fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+    // (tests: the index this backup deduplicates against is loaded, nothing is uploaded yet; a prune may run here)
+    if !plan {
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_BACKUP");
+    }
     // (a clock probe this CLI made and a crash left behind is never backed up as one of the person's files, nor counted
     //  as a change (#884): removed first, by its recorded name only, on every backup path, dry or resumed)
     #[cfg(unix)]
@@ -2245,6 +2296,9 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
         let open = s.c.open()?;
         open.repair_index(&rustic_core::RepairIndexOptions::default(), false).map_err(|e| anyhow!("repair index: {e}"))?;
+        // (loaded by listing: the files this push may deduplicate against aren't recorded, so a lost HEAD is never
+        //  retried, #1184)
+        loaded_index_unknown();
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {

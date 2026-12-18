@@ -164,10 +164,17 @@ enum Cmd {
     /// else once past the lock age. --prune then removes the data no kept snapshot needs.
     Forget {
         /// The volume (as SBCLOUD_NAME; named here so a deleting command always says which volume it deletes from)
+        #[arg(required_unless_present = "show_policy", default_value = "")]
         name: String,
-        /// A preset: home (last 8, hourly 24, daily 7, weekly 4), ckpt (last 3, daily 2), base (last 3); a --keep-*
-        /// option given too replaces that one rule
+        /// A preset: home (the last 3 complete saves, HEAD among them: an interrupted save always leaves a
+        /// restorable one; not a backup: no protection against deleted files, a compromised VM, a leaked credential
+        /// or losing the bucket), ckpt (last 3, daily 2), base (last 3); a --keep-* option given too replaces that one
+        /// rule
         #[arg(long, value_parser = ["home", "ckpt", "base"])] policy: Option<String>,
+        /// Print a preset's rules (with --json, as {"policy", "last", "hourly", "daily", "weekly", "monthly"}) and
+        /// exit: nothing is opened, read or deleted (the hub checks the home policy before it runs forget)
+        #[arg(long, value_parser = ["home", "ckpt", "base"], conflicts_with_all = ["policy", "keep_last", "keep_hourly",
+              "keep_daily", "keep_weekly", "keep_monthly", "prune"])] show_policy: Option<String>,
         #[arg(long)] keep_last: Option<u32>,
         #[arg(long)] keep_hourly: Option<u32>,
         #[arg(long)] keep_daily: Option<u32>,
@@ -207,13 +214,16 @@ enum Cmd {
     },
 }
 
+/// The unreferenced-object grace by default (`--grace`): what `forget --show-policy` reports.
+const DEFAULT_GRACE: &str = "48h";
+
 /// The options every deleting command takes.
 #[derive(clap::Args, Clone, Debug)]
 struct DeleteArgs {
     /// Do it (without it, only print the plan)
     #[arg(long)] apply: bool,
     /// Objects no kept snapshot references (a push may be in flight) are kept at least this long (s, m, h, d, w)
-    #[arg(long, value_parser = parse_duration_arg, default_value = "48h")] grace: i64,
+    #[arg(long, value_parser = parse_duration_arg, default_value = DEFAULT_GRACE)] grace: i64,
     /// For the hub, after it lifted the volume's lock rule: no wait for the lock age (the grace still applies)
     #[arg(long)] immediate: bool,
     /// For the hub only, with --immediate, when the VM is stopped and no VM credential is live: no grace for pushes
@@ -221,6 +231,9 @@ struct DeleteArgs {
     #[arg(long, requires = "immediate")] no_push_in_flight: bool,
     /// The bucket's lock age for this volume (0: the plain layout). Until #1044's layout says it, the hub states it
     #[arg(long, value_parser = parse_duration_arg, default_value = "0")] lock_age: i64,
+    /// For the hub: the bucket has no lock rule, so no wait for a lock age (the same as --lock-age 0, said
+    /// explicitly). The grace still applies: it protects a push uploading while this runs
+    #[arg(long, conflicts_with = "lock_age")] no_lock_age: bool,
     /// Plan (and with --apply, act) even when HEAD no longer reaches most of the volume's earlier history, which a
     /// run otherwise refuses (exit 1, error history-orphaned) for a person to look at first
     #[arg(long)] allow_orphaned_history: bool,
@@ -232,7 +245,8 @@ fn parse_duration_arg(s: &str) -> std::result::Result<i64, String> {
 
 impl DeleteArgs {
     fn ages(&self) -> retention::Ages {
-        retention::Ages { grace: self.grace, lock_age: self.lock_age, immediate: self.immediate, no_push_in_flight: self.no_push_in_flight }
+        let lock_age = if self.no_lock_age { 0 } else { self.lock_age };
+        retention::Ages { grace: self.grace, lock_age, immediate: self.immediate, no_push_in_flight: self.no_push_in_flight }
     }
 }
 
@@ -5187,6 +5201,23 @@ fn main() {
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
     let deleting = matches!(cli.cmd, Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. });
     let code = (|| -> Result<i32> {
+        // (no configuration, credentials or repository: only the preset's rules)
+        if let Cmd::Forget { show_policy: Some(name), .. } = &cli.cmd {
+            let p = retention::Policy::preset(name).expect("a value_parser preset");
+            let grace_hours = retention::parse_duration(DEFAULT_GRACE).map_err(|e| anyhow!(e))? / 3600;
+            // (v1: exactly these keys; a reader refuses any other set)
+            out.put("v", 1);
+            out.put("policy", name);
+            for (k, v) in [("last", p.last), ("hourly", p.hourly), ("daily", p.daily), ("weekly", p.weekly),
+                           ("monthly", p.monthly)] {
+                out.put(k, v);
+            }
+            out.put("grace_hours", grace_hours);
+            out.put("no_lock_age", true);
+            out.say(format!("{name}: last {}, hourly {}, daily {}, weekly {}, monthly {}; unreferenced objects kept \
+                             {grace_hours} h; --no-lock-age supported", p.last, p.hourly, p.daily, p.weekly, p.monthly));
+            return Ok(0);
+        }
         let mut c = conf()?;
         // (a deleting command names its volume: it must be the one the environment names, if any)
         if let Cmd::Forget { name, .. } | Cmd::Prune { name, .. } | Cmd::Squash { name, .. } = &cli.cmd {
@@ -6329,5 +6360,35 @@ mod repo_tests {
         assert!(!e.to_string().contains(&*v.tmp.to_string_lossy()), "the message names no folder: {e}");
         assert!(!v.c.key_cache().with_extension("pushing").exists(), "no interrupted-upload marker");
         assert_eq!(v.snapshots(), 0);
+    }
+}
+
+#[cfg(test)]
+mod forget_flag_tests {
+    use super::*;
+
+    #[test]
+    fn show_policy_needs_no_volume_and_excludes_running_forget() {
+        let c = Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--json"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Forget { show_policy: Some(ref p), .. } if p == "home"));
+        assert!(c.json);
+        // (a forget that would delete still names its volume)
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "--policy", "home"]).is_err());
+        // (it never combines with rules or a prune)
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--prune"]).is_err());
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--keep-last", "9"]).is_err());
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "yearly"]).is_err());
+    }
+
+    #[test]
+    fn no_lock_age_keeps_the_grace_and_excludes_a_lock_age() {
+        let c = Cli::try_parse_from(["sb-cloud", "forget", "v1", "--policy", "home", "--no-lock-age", "--prune"]).unwrap();
+        let Cmd::Forget { d, .. } = c.cmd else { panic!("forget") };
+        let a = d.ages();
+        assert_eq!(a.lock_age, 0);
+        assert_eq!(a.grace, retention::parse_duration(DEFAULT_GRACE).unwrap());
+        assert_eq!(a.grace, 48 * 3600);
+        assert!(a.threshold() >= 48 * 3600, "the grace still protects a push in flight");
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "v1", "--policy", "home", "--no-lock-age", "--lock-age", "7d"]).is_err());
     }
 }

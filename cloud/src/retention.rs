@@ -153,9 +153,14 @@ pub(crate) struct Policy {
 impl Policy {
     /// gpu3's presets (#1082): `home` for a /home saved every 15 minutes, `ckpt` for checkpoints, `base` for a base
     /// image (its `bases/` registrations are kept as for every policy).
+    ///
+    /// `home` keeps the last 3 complete saves, HEAD among them, and nothing by hour, day, week or month (William, Dec
+    /// 18 2026: the cloud drive is a drive, not a backup): an interrupted save always leaves a restorable one. Not a
+    /// backup: it doesn't protect against deleted files, a compromised VM, a leaked credential or losing the bucket.
+    /// (A failed push never takes one of the 3; HEAD is always kept, and counts only if it is complete.)
     pub fn preset(name: &str) -> Option<Policy> {
         Some(match name {
-            "home" => Policy { last: 8, hourly: 24, daily: 7, weekly: 4, monthly: 0 },
+            "home" => Policy { last: 3, ..Default::default() },
             "ckpt" => Policy { last: 3, daily: 2, ..Default::default() },
             "base" => Policy { last: 3, ..Default::default() },
             _ => return None,
@@ -434,7 +439,9 @@ mod tests {
         let start = t("2026-12-14T00:00:00Z").as_second();
         let n = 3 * 24 * 4;
         let h: Vec<(String, Timestamp)> = (0..n).rev().map(|i| (id(i as u32 + 1), Timestamp::from_second(start + i * 900).unwrap())).collect();
-        let k = select(&h, &Policy::preset("home").unwrap());
+        // (the tiered policy home had before Dec 18 2026: the rules still work for --keep-*)
+        let tiered = Policy { last: 8, hourly: 24, daily: 7, weekly: 4, monthly: 0 };
+        let k = select(&h, &tiered);
         let ids: BTreeSet<&String> = k.keys().collect();
         // (last 8, plus the newest of the 24 newest hours (the first 8 cover 2 hours), plus 3 days)
         for (i, (sid, _)) in h.iter().enumerate().take(8) {
@@ -498,6 +505,49 @@ mod tests {
         assert!(!d[&id(11)].keep && !d[&id(12)].keep);
         assert_eq!(d[&id(1)].reasons, ["base"]);
         assert_eq!(d[&id(2)].reasons, ["trash"]);
+    }
+
+    /// The plan of `history` (newest first, HEAD first) under the home preset, with `failed` marking pushes that failed.
+    fn home_plan(n: u32, failed: &[u32], head: u32) -> BTreeMap<String, Decision> {
+        let history: Vec<String> = (1..=n).rev().map(id).collect();
+        let s = snaps(&(1..=n).map(|i| (id(i), "2026-12-16T00:00:00Z", failed.contains(&i), Some("2026-12-16T00:00:00Z")))
+            .collect::<Vec<_>>());
+        let none = BTreeSet::new();
+        let p = PlanIn { head: &id(head), history: &history, snaps: &s, forgotten: &none, bases: &none, trash: &none,
+                         keep: Keep::Policy(Policy::preset("home").unwrap()), now: t("2026-12-17T00:00:00Z"),
+                         unsigned: &none, vm_age: VM_DRIVEN_MIN };
+        plan(&p).into_iter().map(|d| (d.id.clone(), d)).collect()
+    }
+
+    fn kept(d: &BTreeMap<String, Decision>) -> BTreeSet<String> {
+        d.values().filter(|d| d.keep).map(|d| d.id.clone()).collect()
+    }
+
+    #[test]
+    fn home_keeps_the_last_3_complete_saves_head_counted() {
+        assert_eq!(Policy::preset("home"), Some(Policy { last: 3, ..Default::default() }));
+        // (6 saves, HEAD the newest: HEAD and the 2 before it; nothing by hour, day or week)
+        let d = home_plan(6, &[], 6);
+        assert_eq!(kept(&d), [id(6), id(5), id(4)].into());
+        assert!(d[&id(6)].reasons.contains(&"HEAD"));
+        for i in 1..=3 {
+            assert_eq!(d[&id(i)].reasons, ["policy"], "{i}");
+        }
+        // (3 or fewer complete saves: nothing is forgotten)
+        assert_eq!(kept(&home_plan(3, &[], 3)).len(), 3);
+        assert_eq!(kept(&home_plan(2, &[], 2)).len(), 2);
+    }
+
+    #[test]
+    fn a_failed_save_never_takes_one_of_the_3() {
+        // (a failed push in HEAD's history: the 3 complete ones past it are kept)
+        let d = home_plan(6, &[5], 6);
+        assert_eq!(kept(&d), [id(6), id(4), id(3)].into());
+        assert_eq!(d[&id(5)].reasons, ["failed push"]);
+        // (an incomplete HEAD, as an old client could commit: kept, not counted, so 3 complete saves remain behind it)
+        let d = home_plan(6, &[6], 6);
+        assert_eq!(kept(&d), [id(6), id(5), id(4), id(3)].into());
+        assert_eq!(d[&id(6)].reasons, ["HEAD"]);
     }
 
     #[test]

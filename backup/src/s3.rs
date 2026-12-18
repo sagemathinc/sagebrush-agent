@@ -80,15 +80,21 @@ impl Default for UploadPlan {
 }
 
 /// A write that never replaces an object: `If-None-Match: *`. If it fails, for whatever reason (the key is taken: 412,
-/// or 409 under a bucket lock; or the request was stored but its answer lost), and an object is already there with
-/// exactly these bytes' length, that object is this write's own earlier attempt (every name here is a content hash, and
-/// a PUT is stored whole or not at all): the write succeeded. Anything else (no object, or one of another size) fails
-/// with the first error.
-async fn write_new(op: &opendal::Operator, path: &str, bytes: Vec<bytes::Bytes>, n: u64) -> std::result::Result<u64, String> {
+/// or 409 under a bucket lock; or the request was stored but its answer lost), and `hashed` (its name is a content
+/// hash) and an object is already there with exactly these bytes' length, that object is this write's own earlier
+/// attempt (a PUT is stored whole or not at all): the write succeeded. Anything else (a name that isn't a content
+/// hash, no object, or one of another size) fails with the first error.
+async fn write_new(op: &opendal::Operator, path: &str, bytes: Vec<bytes::Bytes>, n: u64, hashed: bool) -> std::result::Result<u64, String> {
     match op.write_with(path, bytes).if_not_exists(true).await {
         Ok(_) => Ok(n),
-        Err(e) => already_written(op, path, n, &e.kind().to_string()).await,
+        Err(e) if hashed => already_written(op, path, n, &e.kind().to_string()).await,
+        Err(e) => Err(format!("writing `{path}` failed in the S3 backend: {}", e.kind())),
     }
+}
+
+/// Whether a file's name is a content hash (see [`write_new`]): every kind but the config, whose name is fixed.
+fn content_named(tpe: FileType) -> bool {
+    tpe != FileType::Config
 }
 
 /// After a create-only write failed (`why`): an object at `path` of exactly `n` bytes is the write's own (done); any
@@ -410,9 +416,9 @@ impl WriteBackend for S3Backend {
                         test_hooks::before_create(&op, &p).await;
                     }
                     if create_only {
-                        let r = write_new(&op, &p, bytes.clone(), n).await;
+                        let r = write_new(&op, &p, bytes.clone(), n, true).await;
                         #[cfg(feature = "test-upload-hooks")]
-                        let r = match r { Ok(_) => test_hooks::again(&op, &p, bytes, n).await, e => e };
+                        let r = match r { Ok(_) => test_hooks::again(&op, &p, bytes, n, true).await, e => e };
                         return r;
                     }
                     op.write(&p, bytes).await.map(|_| n).map_err(|e| format!("writing `{p}` failed in the S3 backend: {}", e.kind()))
@@ -425,9 +431,18 @@ impl WriteBackend for S3Backend {
         if self.create_only {
             let bytes = content.into_vec();
             let n: u64 = bytes.iter().map(|b| b.len() as u64).sum();
+            let (op, hashed, p) = (self.put.clone(), content_named(tpe), path.clone());
+            #[cfg(feature = "test-upload-hooks")]
+            let again = bytes.clone();
+            let write = async move {
+                let r = write_new(&op, &p, bytes, n, hashed).await;
+                #[cfg(feature = "test-upload-hooks")]
+                let r = match r { Ok(_) => test_hooks::again(&op, &p, again, n, hashed).await, e => e };
+                r
+            };
             _ = self
                 .uploads
-                .now("a write", write_new(&self.put, &path, bytes, n))
+                .now("a write", write)
                 .map_err(|why| upload_err("Writing", &path, why))?
                 .map_err(|why| upload_err("Writing", &path, why))?;
             return Ok(());
@@ -480,24 +495,36 @@ mod test_hooks {
         }
     }
 
-    /// SB_TEST_PUT_TWICE=1: each create-only pack write is made a second time, as a retry after a lost answer would
-    /// be: the second finds the key taken (412, or 409 under a lock) and must take the object, of its size, as its own.
+    /// SB_TEST_PUT_TWICE=1: each create-only write is made a second time, as a retry after a lost answer would be: the
+    /// second finds the key taken (412, or 409 under a lock) and must take the object, of its size, as its own when its
+    /// name is a content hash (`hashed`), and fail when it isn't (the config).
     /// SB_TEST_LOCKED_409=1: the second attempt is answered as a bucket lock answers it (409, not 412), without a
-    /// request: the same check must take the object as the write's own.
-    pub async fn again(op: &opendal::Operator, p: &str, bytes: Vec<bytes::Bytes>, n: u64) -> std::result::Result<u64, String> {
+    /// request: the same rule decides.
+    pub async fn again(op: &opendal::Operator, p: &str, bytes: Vec<bytes::Bytes>, n: u64, hashed: bool) -> std::result::Result<u64, String> {
         if std::env::var_os("SB_TEST_LOCKED_409").is_some() {
+            if !hashed {
+                return Err(format!("writing `{p}` failed in the S3 backend: 409 ObjectLockedByBucketPolicy"));
+            }
             return super::already_written(op, p, n, "409 ObjectLockedByBucketPolicy").await;
         }
         if std::env::var_os("SB_TEST_PUT_TWICE").is_none() {
             return Ok(n);
         }
-        super::write_new(op, p, bytes, n).await
+        super::write_new(op, p, bytes, n, hashed).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_content_named_files_take_a_same_size_object_as_their_own() {
+        for tpe in [FileType::Pack, FileType::Index, FileType::Snapshot, FileType::Key] {
+            assert!(content_named(tpe), "{tpe:?}");
+        }
+        assert!(!content_named(FileType::Config));
+    }
 
     #[test]
     fn a_create_only_backend_never_removes() {

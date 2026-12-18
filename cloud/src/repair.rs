@@ -370,6 +370,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         // (a leaf nobody registered may be a push that lost the race for HEAD: another such leaf of the same depth
         //  that also verifies makes the choice a guess)
         if let Some(c) = chosen.as_ref().filter(|c| !c.has_children && !c.registered) {
+            // (an unconfirmed leaf is left out on purpose: it can never be chosen, so it can't make the choice a guess)
             for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered && !unconfirmed.contains(&o.id)) {
                 let v = verified(&repo, o, verify)?;
                 if v.problem_count == 0 {

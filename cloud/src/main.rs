@@ -1251,7 +1251,8 @@ fn backup_at(s: &Session, dir: &Path, root: &str, parent: Option<&str>, plan: bo
 }
 
 /// How many packs the repository's index files name (not counting those marked for deletion, which no backup reuses)
-/// that aren't in storage at the size the index gives: gone, or the wrong size (#1172 Codex).
+/// that aren't in storage at the size the index gives: gone, or the wrong size (#1172 Codex). The size is the listing's
+/// content_length, as the store reports it: the check relies on a listing that gives each object's real length.
 fn unusable_index_packs<S: rustic_core::Open>(s: &Session, repo: &Repository<S>) -> Result<usize> {
     let dir = format!("{}data/", if s.c.vid.is_some() { "" } else { "repo/" });
     let listed: BTreeMap<String, u64> = rt().block_on(async {

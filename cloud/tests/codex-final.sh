@@ -3098,35 +3098,53 @@ itemrt6() { # a push during a prune: HEAD moved after the plan, exit 3 and nothi
 }
 
 itemrt14() { # the home preset as the hub checks it: forget --show-policy home --json needs no volume or credentials
-             # and reports exactly v1, last 3 and no time tiers, the 48 h default grace and that --no-lock-age is accepted
+             # and reports exactly v2, last 3 and no time tiers, the 48 h default grace and that --no-lock-age is accepted
   env -u SBCLOUD_NAME -u SBCLOUD_CREDS $B --json forget --show-policy home > sp.json 2> sp.err || { fail "show-policy: $(cat sp.err)"; return 1; }
   python3 - sp.json <<'PY' || { fail "show-policy said $(cat sp.json)"; return 1; }
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d == {"v": 1, "policy": "home", "last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0,
+assert d == {"v": 2, "policy": "home", "last": 3, "hourly": 0, "daily": 0, "weekly": 0, "monthly": 0,
              "grace_hours": 48, "cli_flags": ["--no-lock-age"]}, d
 PY
   expect 2 $B forget --show-policy home --prune || return 1
 }
 
-itemrt15() { # a prune during a push's upload (SA 12574): the push's packs are on R2 but HEAD hasn't moved; a forget
-             # --policy home --prune --no-lock-age then keeps every one of them (the grace), the push finishes, HEAD
-             # is the new snapshot and a fresh pull is byte-identical
+itemrt15() { # a prune during a push (SA 12574), the order made certain by a hook: the push's packs and snapshot are
+             # stored and it waits before moving HEAD; a forget --policy home --prune --no-lock-age then deletes no
+             # pack (the grace) and keeps the 3 newest saves; the push is released and moves HEAD (4 saves: it and
+             # those 3), HEAD verifies, a fresh pull is byte-identical, and the next forget keeps the 3 newest
   needhooks || return 1
   pushes 4 || return 1
-  local before n0; before=$(logids | wc -w); n0=$(s3 list repo/data/ | grep -c .)
-  head -c 120000000 /dev/urandom > A/big || return 1
-  SB_TEST_PUT_DELAY_MS=4000 $SBH push A > push.out 2>&1 & local pid=$!
-  for _ in $(seq 600); do [ "$(s3 list repo/data/ 2>/dev/null | grep -c .)" -gt "$n0" ] && break; sleep 0.1; done
-  [ "$(s3 list repo/data/ | grep -c .)" -gt "$n0" ] || { kill $pid 2>/dev/null; fail "no pack landed before the prune"; return 1; }
-  [ "$(logids | wc -w)" = "$before" ] || { wait $pid; echo "(rt15) the push finished before the prune: race not exercised"; return 0; }
-  expect 0 $SBH --json forget "$SBCLOUD_NAME" --policy home --prune --no-lock-age --apply || { wait $pid; return 1; }
-  [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] || { wait $pid; fail "a pack was deleted while a push was uploading: $(jget out.txt prune)"; return 1; }
-  wait $pid || { tail -n 3 push.out; fail "the push failed after the prune"; return 1; }
-  [ "$(logids | wc -w)" -le 3 ] || fail "home kept more than 3 saves: $(logids | wc -w)"
+  local h0 g0 n0 hook="$PWD/pause-head"; h0=($(logids)) || { fail "log failed"; return 1; }
+  [ "${#h0[@]}" = 4 ] || { fail "4 pushes left ${#h0[@]} saves"; return 1; }
+  g0=$(gen_n) || return 1
+  n0=$(s3 list repo/data/ | grep -c .)
+  head -c 20000000 /dev/urandom > A/big || return 1
+  rm -f "$hook".*
+  SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  local release='touch "$hook.go"; wait $pid'
+  for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; tail -n 3 push.out; fail "the push never reached the pause before HEAD"; return 1; }
+  local g n k
+  g=$(gen_n) || { eval "$release"; return 1; }
+  [ "$g" = "$g0" ] || { eval "$release"; fail "HEAD moved before the pause (generation $g0 -> $g)"; return 1; }
+  n=$(s3 list repo/data/ | grep -c .)
+  [ "$n" -gt "$n0" ] || { eval "$release"; fail "no new pack landed before the pause ($n0 -> $n)"; return 1; }
+  expect 0 $SBH --json forget "$SBCLOUD_NAME" --policy home --prune --no-lock-age --apply || { eval "$release"; return 1; }
+  [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] || { eval "$release"; fail "a pack was deleted while a push was uploading: $(jget out.txt prune_result)"; return 1; }
+  k=($(logids)) || { eval "$release"; fail "log failed"; return 1; }
+  [ "${k[*]}" = "${h0[*]:0:3}" ] || { eval "$release"; fail "forget kept ${k[*]}, not the newest 3 of ${h0[*]}"; return 1; }
+  touch "$hook.go"; wait $pid || { tail -n 3 push.out; fail "the push failed after the prune"; return 1; }
+  k=($(logids)) || { fail "log failed"; return 1; }
+  [ "${#k[@]}" = 4 ] && [ "${k[*]:1:3}" = "${h0[*]:0:3}" ] || { fail "after the push: ${k[*]}, wanted a new HEAD then ${h0[*]:0:3}"; return 1; }
+  g=$(gen_n) || return 1
+  [ "$g" = $((g0 + 1)) ] || { fail "HEAD's generation is $g, wanted $((g0 + 1))"; return 1; }
   expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify: $(tail -n 2 out.txt)"; return 1; }
   rm -rf P && expect 0 $B pull --to P || return 1
-  diff -r A P > /dev/null || fail "the pull after the race isn't byte-identical"
+  diff -r A P > /dev/null || { fail "the pull after the race isn't byte-identical"; return 1; }
+  expect 0 $B --json forget "$SBCLOUD_NAME" --policy home --apply || return 1
+  local k2; k2=($(logids)) || { fail "log failed"; return 1; }
+  [ "${k2[*]}" = "${k[*]:0:3}" ] || { fail "the second forget kept ${k2[*]}, not the newest 3 of ${k[*]}"; return 1; }
 }
 
 itemrt16() { # the negative of rt15: the same orphaned packs (a push killed after they landed) past the grace, with no
@@ -3134,10 +3152,14 @@ itemrt16() { # the negative of rt15: the same orphaned packs (a push killed afte
   needhooks || return 1
   pushes 2 || return 1
   head -c 150000000 /dev/urandom > A/big || return 1
-  local n0; n0=$(s3 list repo/data/ | grep -c .)
-  SB_TEST_PUT_DELAY_MS=3000 $SBH push A > kill.out 2>&1 & local pid=$!
+  local n0 g0; n0=$(s3 list repo/data/ | grep -c .); g0=$(gen_n) || return 1
+  $SBH push A > kill.out 2>&1 & local pid=$!
   for _ in $(seq 300); do [ "$(s3 list repo/data/ 2>/dev/null | grep -c .)" -gt "$n0" ] && break; sleep 0.1; done
-  kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null
+  # (the interruption must happen: a new pack landed and the push is still running when it is killed)
+  [ "$(s3 list repo/data/ | grep -c .)" -gt "$n0" ] || { kill -9 $pid 2>/dev/null; wait $pid 2>/dev/null; fail "no pack landed before the kill"; return 1; }
+  kill -9 $pid 2>/dev/null || { wait $pid; fail "the push finished before it was killed: not interrupted"; return 1; }
+  local rc; wait $pid 2>/dev/null; rc=$?; [ $rc = 137 ] || { fail "the push wasn't killed (exit $rc)"; return 1; }
+  [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved: the killed push published"; return 1; }
   rm A/big
   # (within the grace: kept)
   expect 0 $SBH --json prune "$SBCLOUD_NAME" --no-lock-age --apply || return 1
@@ -3150,8 +3172,9 @@ itemrt16() { # the negative of rt15: the same orphaned packs (a push killed afte
   diff -r A P > /dev/null || fail "HEAD doesn't restore after the prune"
 }
 
-itemrt17() { # home keeps the last 3 complete saves, HEAD counted: 6 saves leave HEAD and the 2 before it; a newer
-             # failed save (an old client's, made HEAD) is kept without taking a place, so 3 complete ones remain
+itemrt17() { # home keeps the last 3 complete saves, HEAD counted: 6 saves leave HEAD and the 2 before it, and a
+             # second forget takes none. (Only healthy pushes here: a failed save not taking a place is the unit test
+             # a_failed_save_never_takes_one_of_the_3; a legacy HEAD with read errors isn't promised to restore)
   pushes 6 || return 1
   local h; h=($(logids)) || return 1
   expect 0 $B --json forget "$SBCLOUD_NAME" --policy home --apply || return 1

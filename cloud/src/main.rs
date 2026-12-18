@@ -2192,6 +2192,8 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     };
     let _ = std::fs::remove_file(&marker);
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
+    // (tests: the snapshot and its packs and index are stored, HEAD not yet moved; a prune may run here)
+    test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
     let index = repo_index_ids(s)?;
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
     if !cas_head(&s.op, &new, h.etag.as_deref())? {
@@ -5206,8 +5208,9 @@ fn main() {
         if let Cmd::Forget { show_policy: Some(name), .. } = &cli.cmd {
             let p = retention::Policy::preset(name).expect("a value_parser preset");
             let grace_hours = retention::parse_duration(DEFAULT_GRACE).map_err(|e| anyhow!(e))? / 3600;
-            // (v1: exactly these keys; a reader refuses any other set)
-            out.put("v", 1);
+            // (v2: exactly these keys; a reader refuses any other set or version. v1, at ba7dae8 only, had
+            //  "no_lock_age": true where v2 has "cli_flags")
+            out.put("v", 2);
             out.put("policy", name);
             for (k, v) in [("last", p.last), ("hourly", p.hourly), ("daily", p.daily), ("weekly", p.weekly),
                            ("monthly", p.monthly)] {

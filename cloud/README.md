@@ -214,7 +214,8 @@ request). What makes it fast:
 `tests/codex-final.sh` holds the rows, one fresh volume each (`ITEMS="rt1 rt2" tests/codex-final.sh` for some). The
 retention rows (`rt1`-`rt13`) need `SBH`, a build with `--features test-index-hooks`: it moves the server's clock as
 read (`SBCLOUD_TEST_SERVER_CLOCK_SHIFT`) and pauses a prune at a point (`SBCLOUD_TEST_PAUSE_AFTER_PLAN`,
-`..._BEFORE_INDEX_DELETES`, `..._BEFORE_PACK_DELETES`; every `SBCLOUD_TEST_PAUSE_*` is a hooks-build hook). Against a
+`..._BEFORE_INDEX_DELETES`, `..._BEFORE_PACK_DELETES`) or a push just before it moves HEAD
+(`SBCLOUD_TEST_PAUSE_BEFORE_HEAD`); every `SBCLOUD_TEST_PAUSE_*` is a hooks-build hook). Against a
 loopback fake S3 that offers `PUT /__ctl__/lock` and `/__ctl__/age`, `rt2` also checks deletes the bucket refuses,
 and `rt13` ages packs.
 
@@ -295,8 +296,10 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
   option replaces that rule of the preset. `home` keeps the last 3 complete saves, so an interrupted save always
   leaves a restorable one. Not a backup: it doesn't protect against deleted files, a compromised VM, a leaked
   credential or losing the bucket (William, Dec 18 2026: the cloud drive is a drive, not a backup). A failed push
-  never takes one of the 3; an incomplete HEAD is kept without counting. `forget --show-policy <preset> --json`
-  prints a preset as the hub checks it: `{"v": 1, "policy", "last", "hourly", "daily", "weekly", "monthly",
+  never takes one of the 3; an incomplete HEAD is kept without counting. The restore guarantee assumes HEAD came from
+  a strict writer (push refuses a read error before it moves HEAD); a legacy HEAD with read errors is kept but isn't
+  promised to restore. `forget --show-policy <preset> --json`
+  prints a preset as the hub checks it: `{"v": 2, "policy", "last", "hourly", "daily", "weekly", "monthly",
   "grace_hours", "cli_flags"}` (the default grace, and flags this binary accepts, such as `--no-lock-age`); nothing
   is opened. `--no-lock-age` (for a bucket without a lock rule) is
   `--lock-age 0` said explicitly; the grace (48 h) still protects a push uploading while prune runs. The

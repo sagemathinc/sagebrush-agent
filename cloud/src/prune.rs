@@ -710,7 +710,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             left_unused = unused_left(&plan.stats);
         }
         // (it would be gone at once only with nothing to wait for: the plain layout, --immediate --no-push-in-flight
-        //  and a prune that leaves no unused bytes in a kept pack; the bucket may still refuse a delete)
+        //  and a prune that leaves no unused bytes in a kept pack; the bucket may still refuse a delete. The plan
+        //  also counts unused bytes of earlier-marked packs the run would delete, so a dry run may say "hidden"
+        //  where the run says "removed": never the other way round)
         let would = prune && ages.threshold() == 0 && files_wait.is_empty() && !left_unused;
         say_removal(cmd, &ages, now, n_forget + lost.len() > 0, would, out);
         out.put("repository_bytes", repo_bytes(&s.op)?);
@@ -783,7 +785,6 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let _ = slot.set(gate);
         let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
         put_prune_plan(&plan.stats, young, out);
-        let left_unused = unused_left(&plan.stats);
         let r = repo.prune(&popts, plan);
         let g = slot.get().unwrap();
         if r.is_ok() {
@@ -791,6 +792,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
                 out.put("head", &h);
             }
         }
+        // (whether unused bytes stay in kept packs, by a fresh plan after the run: the plan before it counts the
+        //  unused bytes of earlier-marked packs this run deleted; only asked when nothing else is pending)
+        let left_unused = r.is_ok() && popts.instant_delete
+            && repo.prune_plan(&popts).map(|p| unused_left(&p.stats)).unwrap_or(true);
         let st = g.st.lock().unwrap();
         out.put("prune_result", serde_json::json!({
             "packs_deleted": st.packs_deleted, "pack_bytes_deleted": st.pack_bytes_deleted, "index_files_deleted": st.index_deleted,
@@ -907,7 +912,8 @@ fn say_removal(cmd: &str, ages: &Ages, now: jiff::Timestamp, something: bool, do
     // (unused packs go once older than the threshold, by the first prune after: marked now, deleted past the grace)
     let until = jiff::Timestamp::from_second(now.as_second() + ages.threshold().max(if ages.immediate { 0 } else { ages.grace })).unwrap_or(now);
     out.say(format!("{cmd}: removed from history now; the bytes stay in storage, readable only with this volume's \
-                     password, until {} (deleted by the first prune after it)", when(until)));
+                     password, at least until {} (then a prune deletes them, once it repacks them or the unused-space tolerance \
+                     allows)", when(until)));
     out.put("removal", serde_json::json!({"state": "hidden", "bytes_until": until.to_string()}));
 }
 

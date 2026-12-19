@@ -359,7 +359,9 @@ file exists, so a forgotten secret's blobs are never kept by its lingering file)
   blob.
 
 **What the person is told:** "removed now" only when nothing of it remains, else "removed from history now; the
-bytes stay in storage, readable only with this volume's password, until DATE (deleted by the first prune after it)".
+bytes stay in storage, readable only with this volume's password, at least until DATE (then a prune deletes them,
+once it repacks them or the unused-space tolerance allows)". A dry run may say "hidden" where the run then says
+"removed" (it can't know which earlier-marked packs the run deletes), never the other way round.
 
 **`--immediate`** is for the hub after it lifted the volume's lock rule (a fresh-2FA "delete now"): no wait for the
 lock age, and no grace. It requires **`--no-push-in-flight`** (refused without it, a dry run included): only for the

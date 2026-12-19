@@ -279,15 +279,40 @@ fn covering_index(s: &Session, snaps: &[SnapshotFile]) -> Result<(Vec<String>, V
         }
     }
     let repo = s.c.open_uncached()?;
-    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let (mut kept, mut left_out) = (vec![], vec![]);
+    let mut files = vec![];
     for id in repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))? {
         let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
         let ix = repo.get_file::<rustic_core::repofile::IndexFile>(&rustic_core::repofile::IndexId::from(iid))
             .map_err(|e| damaged(format!("index file {} can't be read ({e}); nothing was written", short(&id))))?;
-        let intact = ix.packs.iter().all(|p| stored.get(&p.id.to_hex().to_string()) == Some(&u64::from(p.pack_size())));
-        let holds: Vec<String> = ix.packs.iter().flat_map(|p| p.blobs.iter().map(|b| b.id.to_hex().to_string()))
-            .filter(|b| needed.contains(b)).collect();
+        let packs = ix.packs.iter().map(|p| IndexedPack {
+            id: p.id.to_hex().to_string(),
+            size: u64::from(p.pack_size()),
+            blobs: p.blobs.iter().map(|b| b.id.to_hex().to_string()).collect(),
+        }).collect();
+        files.push((id, packs));
+    }
+    select_covering(&needed, files, &stored)
+}
+
+/// One pack an index file names: its id, the size it gives, and the blobs it holds there.
+#[derive(Clone, Debug)]
+struct IndexedPack {
+    id: String,
+    size: u64,
+    blobs: Vec<String>,
+}
+
+/// The choice [`covering_index`] makes, from what it read: of `files` (each index file's id and packs), those that hold
+/// a `needed` blob and whose packs are all `stored` at the size they give; every other file is left out. A needed blob
+/// none of the chosen holds refuses ("index-damaged"): that includes one held only by a file naming a missing pack,
+/// which is never published. (the chosen, sorted; the left out)
+fn select_covering(needed: &std::collections::HashSet<String>, files: Vec<(String, Vec<IndexedPack>)>,
+                   stored: &BTreeMap<String, u64>) -> Result<(Vec<String>, Vec<String>)> {
+    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (mut kept, mut left_out) = (vec![], vec![]);
+    for (id, packs) in files {
+        let intact = packs.iter().all(|p| stored.get(&p.id) == Some(&p.size));
+        let holds: Vec<String> = packs.iter().flat_map(|p| p.blobs.iter().cloned()).filter(|b| needed.contains(b)).collect();
         if intact && !holds.is_empty() {
             covered.extend(holds);
             kept.push(id);
@@ -296,8 +321,8 @@ fn covering_index(s: &Session, snaps: &[SnapshotFile]) -> Result<(Vec<String>, V
         }
     }
     if let Some(b) = needed.iter().find(|b| !covered.contains(*b)) {
-        return Err(damaged(format!("blob {} that a snapshot needs is in no index file whose packs are all stored; nothing \
-            was written. A person should look (`sb-cloud repair-head` lists what fails)", short(b))));
+        return Err(prune::stop_err("index-damaged", format!("blob {} that a snapshot needs is in no index file whose packs \
+            are all stored; nothing was written. A person should look (`sb-cloud repair-head` lists what fails)", short(b))));
     }
     kept.sort();
     Ok((kept, left_out))
@@ -417,7 +442,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if let Some(h) = &head_snapshot {
         // (what the verdict below was verified against: HEAD's own list, or (a HEAD with none) the listing, which no
         //  consumer may take for a listed verify)
-        let src = if h.index.is_empty() { "listing" } else { "list" };
+        let src = if h.index_missing { "listing" } else { "list" };
         out.put("index_source", src);
         match cands.iter().find(|c| c.id == h.snapshot) {
             None => {
@@ -432,7 +457,8 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             }
             Some(c) => {
                 // (a HEAD with a list is verified against exactly that list: no other index file can stand in)
-                if !h.index.is_empty() {
+                // (an empty list too: exactly nothing is visible, and the snapshot can't verify against it)
+                if !h.index_missing {
                     prune::set_index_allow(Some(h.index.iter().cloned().collect()));
                 }
                 let v = verified(&repo, c, verify);
@@ -449,8 +475,9 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                     out.put("index_dropped", &dropped);
                     if !index.is_empty() {
                         reverify(&repo, c, &index)?;
+                        out.put("index_source", "list");
                         out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing", "index_source": src}));
-                        let new = Head { snapshot: h.snapshot.clone(), generation: h.generation + 1, host: host(), time: now(), index };
+                        let new = Head { snapshot: h.snapshot.clone(), generation: h.generation + 1, host: host(), time: now(), index, index_missing: false };
                         if !apply {
                             out.say(format!("HEAD: generation {}, snapshot {}, verifies, but names no index list: --apply writes it \
                                              (the same snapshot, generation {})", h.generation, short(&h.snapshot), new.generation));
@@ -481,10 +508,13 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                 //  Any other republish (it doesn't verify, or --snapshot chose another) would name a listing's
                 //  files for a snapshot nobody reviewed against them: refused, a person decides)
                 if h.index.is_empty() && (v.problem_count > 0 || pick.is_some()) {
+                    let state = if v.problem_count == 0 { "ok" } else { "fails-verification" };
+                    out.put("head_found", serde_json::json!({"state": state, "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
                     out.put("applied", false);
-                    return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older \
-                        client) and doesn't verify, or --snapshot names another: only migrating it as it is (the same \
-                        snapshot, verified) is done automatically. Nothing was written"));
+                    return Err(prune::stop_err("head-without-index-list", "HEAD has no usable index list (none, from an \
+                        older client, or an empty one) and doesn't verify against it, or --snapshot names another: only \
+                        migrating a HEAD as it is (the same snapshot, verified) is done automatically. Nothing was \
+                        written; a person decides"));
                 }
                 if v.problem_count == 0 && pick.is_none() {
                     out.say(format!("HEAD: generation {}, snapshot {}, verifies ({} verify): nothing to repair", h.generation, short(&h.snapshot), verify.name()));
@@ -575,14 +605,14 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.say(format!("left out of the list: {} index file(s) no snapshot needs, or naming packs that are gone or another size", dropped.len()));
     }
     out.put("index_dropped", &dropped);
-    if apply {
-        reverify(&repo, &c, &index)?;
-    }
-    let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index };
+    let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index, index_missing: false };
     let v = &tried[&c.id];
     out.say(format!("chosen: {} (depth {}, from {}, t={}): verifies ({} verify: {} trees, {} packs, {})",
         short(&c.id), c.depth, c.host, c.time, verify.name(), v.trees, v.packs, human(v.pack_bytes)));
     out.put("chosen", cand_json(&c, Some(v)));
+    // (the verdict now is the chosen candidate's, judged against the listing: never a listed verify. --apply verifies
+    //  it again against exactly the list it publishes, and says "list" then)
+    out.put("index_source", "listing");
     if !ambiguous.is_empty() {
         // (every candidate named in full, the chosen one first, so the operator can pass one to --snapshot as it is)
         let mut all = vec![c.id.clone()];
@@ -601,6 +631,9 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.put("applied", false);
         return Ok(0);
     }
+    // (verified again, in full, against exactly the list about to be published: the verdict is now a listed one)
+    reverify(&repo, &c, &new.index)?;
+    out.put("index_source", "list");
     // (the id HEAD will name is the snapshot file's own: a HEAD naming anything else would be a new HEAD problem)
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
@@ -640,6 +673,33 @@ fn race_head(_: &opendal::Operator) {}
 
 #[cfg(test)]
 mod tests {
+    fn pack(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {
+        IndexedPack { id: id.into(), size, blobs: blobs.iter().map(|b| b.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_mixed_index_file_is_never_published_and_refuses_when_it_alone_held_a_needed_blob() {
+        // (index file "mixed": a needed blob b1 in pack p1, stored; an unneeded blob b2 in pack p2, gone)
+        let needed: std::collections::HashSet<String> = ["b1".to_string()].into_iter().collect();
+        let stored: BTreeMap<String, u64> = [("p1".to_string(), 100), ("p3".to_string(), 300)].into_iter().collect();
+        let mixed = ("mixed".to_string(), vec![pack("p1", 100, &["b1"]), pack("p2", 200, &["b2"])]);
+        // (alone: b1 is in no intact file, so the list can't be written)
+        let e = select_covering(&needed, vec![mixed.clone()], &stored).unwrap_err();
+        assert_eq!(e.downcast_ref::<prune::Stop>().map(|s| s.class), Some("index-damaged"));
+        // (with an intact file holding b1 too: published without the mixed file, which is reported left out)
+        let other = ("intact".to_string(), vec![pack("p3", 300, &["b1"])]);
+        let (kept, left) = select_covering(&needed, vec![mixed, other], &stored).unwrap();
+        assert_eq!(kept, vec!["intact".to_string()]);
+        assert_eq!(left, vec!["mixed".to_string()]);
+        // (a pack of another size counts as missing; a file holding nothing needed is left out)
+        let wrong = ("wrong".to_string(), vec![pack("p1", 99, &["b1"])]);
+        assert!(select_covering(&needed, vec![wrong], &stored).is_err());
+        let unneeded = ("unneeded".to_string(), vec![pack("p3", 300, &["b9"])]);
+        let ok_file = ("ok".to_string(), vec![pack("p1", 100, &["b1"])]);
+        let (kept, left) = select_covering(&needed, vec![unneeded, ok_file], &stored).unwrap();
+        assert_eq!((kept, left), (vec!["ok".to_string()], vec!["unneeded".to_string()]));
+    }
+
     use super::*;
 
     fn p(pairs: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {

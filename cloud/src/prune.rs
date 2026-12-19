@@ -359,7 +359,7 @@ impl Gate {
             let mut was = head.index.clone();
             was.sort();
             if now != was {
-                let new = Head { index: now, ..head.clone() };
+                let new = Head { index: now, index_missing: false, ..head.clone() };
                 if cas_head(&self.op, &new, Some(&self.head_etag))? {
                     st.head_index = true;
                     rewritten = Some(new);
@@ -766,7 +766,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let head_etag = etag.ok_or_else(|| anyhow!("HEAD has no ETag"))?;
     // (a prune never starts from a listing: a HEAD with no index list (an older client's) is refused until
     //  repair-head --apply writes it, so the listing pushes fall back to never races a deleter)
-    if head.index.is_empty() {
+    if crate::legacy_head(&head) {
         return Err(stop("head-without-index-list", "HEAD names no index list (written by an older client): run \
             `sb-cloud repair-head --apply` first, which writes it; nothing was done"));
     }

@@ -568,8 +568,10 @@ impl Conf {
             Err(e) => return Err(e),
         };
         let mut ids = match head {
-            Some(h) if !h.index.is_empty() => h.index,
-            Some(_) => return self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}")),
+            // (the field missing (an older client's HEAD): reads list; writers refused it already. An empty list is
+            //  authoritative: no index file, never a listing)
+            Some(h) if h.index_missing => return self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}")),
+            Some(h) => h.index,
             None => vec![],
         };
         for w in prune::written_index() {
@@ -662,6 +664,10 @@ struct Head {
     /// written, even empty, so a HEAD with no list is only ever an older client's (a reader accepts it absent).
     #[serde(default)]
     index: Vec<String>,
+    /// The index field was missing when HEAD was read (an older client's HEAD), told apart from an empty list, which
+    /// is authoritative (no index file: never a listing). Never written; set by `parse_head`.
+    #[serde(skip)]
+    index_missing: bool,
 }
 
 /// A browser volume's HEAD (cloud-drive-interfaces.md section 3): `{v: 1, snapshot, generation, device, time_ms,
@@ -697,7 +703,12 @@ fn writable() -> Result<()> {
 
 fn parse_head(b: &[u8]) -> Result<Head> {
     if !browser_layout() {
-        return serde_json::from_slice(b).context("HEAD is not valid JSON");
+        // (missing and empty are told apart here, on the raw JSON: parsing alone would make both an empty list)
+        let v: serde_json::Value = serde_json::from_slice(b).context("HEAD is not valid JSON")?;
+        let missing = v.get("index").is_none();
+        let mut h: Head = serde_json::from_value(v).context("HEAD is not valid JSON")?;
+        h.index_missing = missing;
+        return Ok(h);
     }
     let h: BrowserHead = serde_json::from_slice(b).context("HEAD is not a browser volume's HEAD")?;
     if h.v != 1 {
@@ -706,7 +717,7 @@ fn parse_head(b: &[u8]) -> Result<Head> {
     if h.snapshot.len() != 64 || !h.snapshot.bytes().all(|c| c.is_ascii_hexdigit()) {
         bail!("HEAD's snapshot isn't a snapshot id");
     }
-    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index })
+    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index, index_missing: false })
 }
 
 struct HeadRef {
@@ -997,6 +1008,10 @@ fn loaded_for_checks() -> Option<std::collections::BTreeSet<String>> {
 /// Before every attempt (the first included, a first HEAD too), [`publish_refusal`]: a push older than the prune
 /// grace allows, or one whose packs aren't all stored, never publishes (Published::Refused).
 fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Result<Published> {
+    // (a HEAD names a snapshot, whose root tree at least is in an index file: an empty list is never published)
+    if new.index.is_empty() {
+        return Ok(Published::Refused("this command would publish an empty index list for its snapshot, which can't be right".into()));
+    }
     let mut etag = base.etag.clone();
     // (the index files this command wrote, as written, not as listed afterwards: a prune may have replaced one of them
     //  before any listing here, and its replacement would look like ours, #1184 Codex)
@@ -2648,7 +2663,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     // (tests: the snapshot and its packs and index are stored, HEAD not yet moved; a prune may run here)
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
-    let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
+    let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index, index_missing: false };
     let new = match publish_head(s, new, h, out)? {
         Published::Head(new) => new,
         Published::Lost => return Ok(Err(Stale(format!(
@@ -4013,6 +4028,14 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
     Ok(())
 }
 
+/// Whether HEAD `h` has no usable index list: the field missing (an older client's; `index_missing`, told apart from
+/// an empty list when read), or an empty list. Every HEAD names a snapshot, whose root tree at least is in an index
+/// file, so an empty list is damage or a write around the rules. Either way, writers, forget, prune and squash refuse
+/// it (reads list for the first, see nothing for the second), and only the migration or repair-head rebuild it.
+pub(crate) fn legacy_head(h: &Head) -> bool {
+    h.index_missing || h.index.is_empty()
+}
+
 /// The index list a new HEAD names: `head`'s (the HEAD it is a child of; none for a first HEAD), plus the index files
 /// this command wrote that are still listed (its own data, and an add-only repair's). Never a listing, which may still
 /// show files a prune has retired and is about to delete, or another writer's unpublished ones.
@@ -4051,7 +4074,7 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     snap.summary = None;
     let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
-    let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index };
+    let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index, index_missing: false };
     let new = match publish_head(s, new, h, out)? {
         Published::Head(new) => new,
         Published::Lost => return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
@@ -5731,7 +5754,7 @@ fn main() {
         if writes {
             // (the session reads HEAD once: a HEAD problem found here is the command's error, exit 5)
             if let HeadRef { head: Some(h), .. } = c.head()? {
-                if h.index.is_empty() {
+                if legacy_head(h) {
                     // (a HEAD naming a snapshot the volume doesn't have is the deeper problem: exit 5, as ever)
                     if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
                         return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume",
@@ -6597,7 +6620,7 @@ mod repo_tests {
             let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
                 repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
                 trees: Default::default(), forgotten: Default::default() };
-            let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![] });
+            let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![], index_missing: false });
             let _ = s.head.set(HeadRef { head, etag: None });
             if let Some(r) = repo {
                 let _ = s.repo.set(r);
@@ -6927,6 +6950,18 @@ mod forget_flag_tests {
         assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--prune"]).is_err());
         assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--keep-last", "9"]).is_err());
         assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "yearly"]).is_err());
+    }
+
+    #[test]
+    fn a_missing_index_field_and_an_empty_list_parse_apart_and_both_are_refused() {
+        let missing = parse_head(br#"{"snapshot":"a","generation":1,"host":"h","time":0}"#).unwrap();
+        let empty = parse_head(br#"{"snapshot":"a","generation":1,"host":"h","time":0,"index":[]}"#).unwrap();
+        let listed = parse_head(br#"{"snapshot":"a","generation":1,"host":"h","time":0,"index":["x"]}"#).unwrap();
+        assert!(missing.index_missing && missing.index.is_empty());
+        assert!(!empty.index_missing && empty.index.is_empty());
+        assert!(legacy_head(&missing) && legacy_head(&empty) && !legacy_head(&listed));
+        // (HEAD always writes the field, so what this CLI writes reads back as a list, never as missing)
+        assert!(!parse_head(&serde_json::to_vec(&empty).unwrap()).unwrap().index_missing);
     }
 
     #[test]

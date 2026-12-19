@@ -4068,14 +4068,20 @@ itembh1() { # a folder whose base HEAD's list doesn't name: pull, pull --delete,
   for c in "pull --to A" "pull --to A --delete" "sync A" "push A --keep-both"; do
     $B --json $c > bh.json 2> bh.err; rc=$?
     [ $rc = 1 ] && [ "$(jget bh.json error)" = base-not-in-head ] || { fail "$c: exit $rc, error $(jget bh.json error)"; return 1; }
-    grep -q -- "push .* --force" bh.err && grep -q -- "pull --to" bh.err || { fail "$c: the way out isn't named"; return 1; }
+    python3 -c 'import sys;m=open(sys.argv[1]).read();l=m.find("pull --to");f=m.find("--force");sys.exit(0 if -1<l<f and "DISCARDING" in m else 1)' bh.err \
+      || { fail "$c: the ways out aren't named, the lossless one first: $(tail -c 400 bh.err)"; return 1; }
     diff -r A.snap A > /dev/null || { fail "$c changed the folder: $(diff -r A.snap A | head -3)"; return 1; }
     cmp -s head.keep <(s3 get HEAD) || { fail "$c wrote HEAD"; return 1; }
   done
   cmp -s st0.txt <(stored) || { fail "a refused command wrote or deleted a stored file: $(diff st0.txt <(stored) | head -3)"; return 1; }
   echo "(bh1) pull, pull --delete, sync, push --keep-both: exit 1, base-not-in-head; folder, HEAD and $(wc -l < st0.txt) stored files unchanged"
+  # (what --force costs, on record: HEAD's files that differ from the folder's or that it lacks)
+  rm -rf H0 && expect 0 $B pull --to H0 || return 1
+  local lost; lost=$(cd H0 && find . -type f | sed 's#^\./##' | sort | while read -r f; do cmp -s "$f" "../A/$f" || echo "$f"; done | tr '\n' ' ')
+  [ "$lost" = "gone x " ] || { fail "HEAD's files the folder lacks or differs in: '$lost', wanted 'gone x '"; return 1; }
   expect 0 $B push A --force || return 1
   rm -rf G && expect 0 $B pull --to G && diff -r A.snap G > /dev/null || { fail "the forced push doesn't pull back byte for byte"; return 1; }
+  echo "(bh1) push --force discarded HEAD's versions of: $lost(the remote-only file gone, and x, whose local edit replaced HEAD's)"
 }
 
 itembh2() { # the other way out base-not-in-head names: the folder moved aside, pulled again into an empty folder (no

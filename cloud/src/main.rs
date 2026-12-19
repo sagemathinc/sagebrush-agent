@@ -2561,10 +2561,12 @@ fn base_outside_head(s: &Session, base: &str) -> bool {
 /// deleted. Exit 1, error "base-not-in-head", nothing written.
 fn base_not_in_head(dir: &Path, base: &str, head: &str) -> anyhow::Error {
     prune::stop_err("base-not-in-head", format!("{d} last matched {b}, which HEAD's index list doesn't name (HEAD {h} \
-        was moved back past it): without that base a local edit can't be told from a stale copy, so nothing was \
-        restored, merged or deleted, and nothing written. Next: `sb-cloud push {d} --force` publishes this folder as it \
-        is (HEAD {h} stays in history); or move {d} aside, `sb-cloud pull --to {d}` (an empty folder), copy back what \
-        you want to keep and `sb-cloud sync {d}`", d = dir.display(), b = short(base), h = short(head)))
+        was moved back past it, which usually means someone else changed the volume): without that base a local edit \
+        can't be told from a stale copy, so nothing was restored, merged or deleted, and nothing written. Next, losing \
+        nothing: move {d} aside, `sb-cloud pull --to {d}` (an empty folder), copy back what you want to keep and \
+        `sb-cloud sync {d}`. Only if this folder is known to be the copy to keep: `sb-cloud push {d} --force` publishes \
+        it as it is, DISCARDING HEAD's changes that aren't in it (those stay only in older snapshots, until retention \
+        removes them)", d = dir.display(), b = short(base), h = short(head)))
 }
 
 fn snapshot<S: rustic_core::Open>(repo: &Repository<S>, id: &str) -> Result<SnapshotFile> {
@@ -6807,7 +6809,9 @@ mod repo_tests {
         let e = base_not_in_head(&dir, &s2, &s1);
         let stop = e.downcast_ref::<prune::Stop>().expect("a classed stop");
         assert_eq!(stop.class, "base-not-in-head");
-        assert!(e.to_string().contains("--force") && e.to_string().contains("pull --to"), "the way out is named: {e}");
+        let m = e.to_string();
+        let (lossless, force) = (m.find("pull --to").expect("the lossless way out is named"), m.find("--force").expect("--force is named"));
+        assert!(lossless < force && m.contains("DISCARDING"), "the lossless way out first, --force's cost said: {m}");
     }
 
     #[test]

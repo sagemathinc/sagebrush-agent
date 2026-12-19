@@ -2610,6 +2610,12 @@ b=bytearray(open(sys.argv[1],"rb").read()); b[len(b)//3]^=1; open(sys.argv[1],"w
   sethead 'garbage' || return 1
   $B --json repair-head --verify=index > rh.json 2>rh.err || { tail -n 3 rh.err; fail "the index dry run failed"; return 1; }
   [ "$(jget rh.json chosen.snapshot)" = "$s2" ] || { fail "the index verify chose $(jget rh.json chosen.snapshot), not $s2 (its packs are all present)"; return 1; }
+  # (--apply at the index level chooses the corrupt snapshot too, but its verify before the compare-and-swap is always
+  #  full, against exactly the list it would publish: refused, nothing published, HEAD as it was)
+  cp head.new bad.head
+  $B --json repair-head --apply --verify=index > ix.json 2> /dev/null; local rc=$?
+  [ $rc = 1 ] && [ "$(jget ix.json error)" = index-damaged ] && [ "$(jget ix.json applied)" = False ] || { fail "an --apply whose verify before its write fails: exit $rc, error $(jget ix.json error)"; return 1; }
+  cmp -s bad.head <(s3 get HEAD) || { fail "the refused --apply wrote HEAD"; return 1; }
   expect 0 $B --json repair-head --apply || return 1
   [ "$(jget out.txt chosen.snapshot)" = "$s1" ] && [ "$(headsnap)" = "$s1" ] || fail "the full verify didn't reject the corrupt snapshot: HEAD is $(headsnap)"
 }
@@ -3791,6 +3797,9 @@ itemfp1() { # two first pushes to a fresh volume (no HEAD, no snapshots), both h
   touch "$h2.go"; wait $p2; rc=$?
   [ $rc = 3 ] || { fail "the second push exited $rc, wanted 3: $(tail -n 2 f2.out)"; return 1; }
   ! grep -q "publishing again" f2.out || { fail "the second push retried"; return 1; }
+  # (the losing push's own index files stay, named by no HEAD: no writer loads them (only HEAD's list) and no prune
+  #  deletes them (only what a replaced HEAD named); listed here for the record)
+  echo "(fp1) index files no HEAD names (the losing push's): $(comm -13 <(SBCLOUD_NAME=$v s3 get HEAD | python3 -c 'import json,sys;print("\n".join(sorted(json.load(sys.stdin)["index"])))') <(SBCLOUD_NAME=$v s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort) | tr '\n' ' ')"
   SBCLOUD_NAME=$v $B --json repair-head > rh.json 2> /dev/null
   [ "$(jget rh.json head_found.state)" = ok ] || { fail "HEAD fails full verification: $(head -c 300 rh.json)"; return 1; }
   rm -rf FPV && ( export HOME="$PWD/c3/home"; mkdir -p "$HOME" && chmod 700 "$HOME" && SBCLOUD_NAME=$v exec $B pull --to FPV ) > /dev/null 2>&1 && diff -r F1 FPV > /dev/null \
@@ -3966,6 +3975,7 @@ itemlg7() { # a HEAD naming a snapshot with an empty index list, and no index fi
   [ "$(jget rh.json head_found.state)" != ok ] && [ "$(jget rh.json head_found.index_source)" = list ] \
     || { fail "verify of a HEAD with an empty list said $(jget rh.json head_found.state) ($(jget rh.json head_found.index_source))"; return 1; }
   cmp -s empty.head <(s3 get HEAD) || { fail "repair-head wrote HEAD"; return 1; }
+  echo "(lg7) verify: $(jget rh.json head_found.state); HEAD sha256 before $(sha256sum < empty.head | cut -c1-16), after $(s3 get HEAD | sha256sum | cut -c1-16)"
 }
 
 itemlg8() { # a HEAD with no index field (an older client's) and no index file at all: refused just the same (exit 1,
@@ -3976,6 +3986,57 @@ itemlg8() { # a HEAD with no index field (an older client's) and no index file a
   $B --json push A > lg.json 2> lg.err; rc=$?
   [ $rc = 1 ] && [ "$(jget lg.json error)" = head-without-index-list ] || { fail "push: exit $rc, error $(jget lg.json error)"; return 1; }
   cmp -s legacy.head <(s3 get HEAD) || { fail "the push wrote HEAD"; return 1; }
+}
+
+itemrh8() { # a damaged HEAD's dry run is a reviewable plan: the chosen snapshot verified against exactly the covering set
+            # --apply would publish (index_source "covering", with its hash); --apply bound to that plan publishes the
+            # same snapshot and set, and HEAD's list is that set
+  sethead garbage || return 1
+  $B --json repair-head > dry.json 2> /dev/null || { fail "the dry run failed"; return 1; }
+  [ "$(jget dry.json index_source)" = covering ] && [ -n "$(jget dry.json covering_id)" ] || { fail "the dry run's source is $(jget dry.json index_source)"; return 1; }
+  $B --json repair-head --apply --expect-head "$(jget dry.json head_validator)" --expect-covering-id "$(jget dry.json covering_id)" > ap.json 2> ap.err \
+    || { fail "the bound --apply failed: $(tail -n 2 ap.err)"; return 1; }
+  [ "$(jget ap.json applied)" = True ] && [ "$(jget ap.json chosen.snapshot)" = "$(jget dry.json chosen.snapshot)" ] && [ "$(jget ap.json covering_id)" = "$(jget dry.json covering_id)" ] \
+    || { fail "the apply didn't publish the plan's snapshot and set"; return 1; }
+  python3 -c 'import json,sys
+d=json.load(open(sys.argv[1])); h=json.loads(sys.stdin.read())
+sys.exit(0 if sorted(h["index"])==sorted(d["covering_index"]) else 1)' dry.json < <(s3 get HEAD) || { fail "HEAD's list isn't the plan's covering set"; return 1; }
+  verified A
+}
+
+itemrk11() { # --apply bound to a plan refuses when the covering set changed since the dry run (a snapshot's file went,
+             # and with it the index file only it needed): exit 3, error "plan_changed", nothing written
+  local i s1 rc
+  echo u1 > A/u1 && expect 0 $B push A || return 1; s1=$(headsnap) || return 1
+  rm A/u1 && echo u2 > A/u2 && expect 0 $B push A || return 1
+  rm A/u2 && echo u3 > A/u3 && expect 0 $B push A || return 1
+  sethead garbage && cp head.new bad.head || return 1
+  $B --json repair-head > dry.json 2> /dev/null || { fail "the dry run failed"; return 1; }
+  s3 delete "repo/snapshots/$s1" || return 1
+  $B --json repair-head --apply --expect-head "$(jget dry.json head_validator)" --expect-covering-id "$(jget dry.json covering_id)" > ap.json 2> /dev/null; rc=$?
+  [ $rc = 3 ] && [ "$(jget ap.json error)" = plan_changed ] || { fail "the apply after the set changed: exit $rc, error $(jget ap.json error); wanted 3 plan_changed"; return 1; }
+  cmp -s bad.head <(s3 get HEAD) || { fail "HEAD was written"; return 1; }
+}
+
+itemid1() { # an index file naming a pack no longer stored is never published, so a blob a snapshot needs that only such
+            # a file holds makes the list unbuildable: the dry run and --apply both stop with error "index-damaged"
+            # (exit 1), nothing written, HEAD as it was. (Made here: push 1's index file names its data pack, which push 2
+            #  reuses, and its tree pack, which only push 1's snapshot needed; that snapshot is removed and its tree pack
+            #  deleted, so push 2 still verifies while its data blob is held only by a file naming a missing pack)
+  local s1 rc p tp
+  head -c 100000 /dev/urandom > A/ida && packs > p0.txt && expect 0 $B push A || return 1
+  s1=$(headsnap) && packs > p1.txt || return 1
+  echo b > A/idb && expect 0 $B push A || return 1
+  # (push 1's packs: the data pack the larger, the tree pack the smaller)
+  tp=$(comm -13 p0.txt p1.txt | sort -k2 -n | head -1 | cut -d' ' -f1)
+  [ "$(comm -13 p0.txt p1.txt | wc -l)" = 2 ] && [ -n "$tp" ] || { fail "push 1 didn't write a data and a tree pack: $(comm -13 p0.txt p1.txt | wc -l)"; return 1; }
+  s3 delete "repo/snapshots/$s1" && s3 delete "$tp" && sethead garbage && cp head.new bad.head || return 1
+  $B --json repair-head > dry.json 2> /dev/null; rc=$?
+  [ $rc = 1 ] && [ "$(jget dry.json error)" = index-damaged ] || { fail "the dry run: exit $rc, error $(jget dry.json error)"; return 1; }
+  $B --json repair-head --apply > ap.json 2> /dev/null; rc=$?
+  [ $rc = 1 ] && [ "$(jget ap.json error)" = index-damaged ] && [ "$(jget ap.json applied)" = False ] || { fail "--apply: exit $rc, error $(jget ap.json error)"; return 1; }
+  cmp -s bad.head <(s3 get HEAD) || { fail "HEAD was written"; return 1; }
+  echo "(id1) dry run and --apply: $(jget dry.json error), $(jget ap.json error); HEAD unchanged"
 }
 
 itemrt16() { # the negative of rt15: the same orphaned packs (a push killed after they landed) past the grace, with no
@@ -4308,9 +4369,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fp1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fp1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fp1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fp1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

@@ -159,6 +159,9 @@ enum Cmd {
         /// Move HEAD only from this version of it: a dry run's head_validator, opaque and passed back exactly (its quotes
         /// included), or "absent"; else exit 3, nothing written
         #[arg(long, requires = "apply")] expect_head: Option<String>,
+        /// Move HEAD only to the index list the reviewed dry run reported: its covering_id. If the set rebuilt before
+        /// the write differs, exit 3 (plan_changed), nothing written
+        #[arg(long, requires = "apply")] expect_covering_id: Option<String>,
     },
     /// (The hub's.) Forget snapshots by a retention policy: a dry run unless --apply, printing every snapshot with why
     /// it is kept or forgotten
@@ -5766,8 +5769,8 @@ fn main() {
                 }
             }
         }
-        if let Cmd::RepairHead { apply, verify, snapshot, expect_head } = &cli.cmd {
-            return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), expect_head.as_deref(), &mut out);
+        if let Cmd::RepairHead { apply, verify, snapshot, expect_head, expect_covering_id } = &cli.cmd {
+            return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), expect_head.as_deref(), expect_covering_id.as_deref(), &mut out);
         }
         match &cli.cmd {
             Cmd::Forget { policy, keep_last, keep_hourly, keep_daily, keep_weekly, keep_monthly, prune, max_unused, d, .. } => {

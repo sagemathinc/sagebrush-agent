@@ -49,7 +49,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `diff [FROM] [TO]` | files changed between two versions (`HEAD`, `HEAD~N`, `base:DIR`, a snapshot id); default `base:.` to `HEAD`, i.e. what the others changed since this folder last synced; renames shown as `R from -> to` |
 | `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
-| `repair-head [--apply [--expect-head V]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS (see below) |
+| `repair-head [--apply [--expect-head V] [--expect-covering-id C]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 | `forget NAME [--policy home\|ckpt\|base] [--keep-last N] [--keep-hourly H] [--keep-daily D] [--keep-weekly W] [--keep-monthly M] [--prune] [--apply]` | (the hub's) forget snapshots by a retention policy over HEAD's history; with `--prune`, then prune (see "Retention" below) |
 | `prune NAME [--max-unused P] [--apply]` | (the hub's) delete the data no kept snapshot needs |
@@ -275,7 +275,12 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   run needs no lease.
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
   generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
-  lists every index file.
+  lists the covering set: the index files, all of whose packs are stored, that hold what the volume's snapshots
+  need (all but those this repair rejected). A needed blob no such file holds stops it with `error` `index-damaged`
+  (exit 1), dry run and `--apply` alike, nothing written. (An index file that can't be read stops it earlier: no
+  snapshot can be shown to hold `/volume`, so none is chosen, exit 1.) Before its write,
+  `--apply` verifies the chosen snapshot in full against exactly that list, whatever `--verify` says (a dry run
+  verifies at the level asked); a failure is `index-damaged`, nothing written. `repair-head` never deletes anything.
 - **Binding `--apply` to what was reviewed:** the dry run and `--apply` report `head_validator`, HEAD's exact stored
   version (a broken HEAD has one too), or `absent` when there is none. It is opaque: pass it back exactly as given,
   its quotes included (as one argument, never through a shell). `--apply --expect-head V` moves HEAD only from
@@ -283,7 +288,9 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   the write itself is conditional on exactly that version, with no retry. A refused lease exits 1 with `error`
   `lease-held` (another holder: try later), `lease-refused` (this credential may not take it) or `lease-lost`. With `--snapshot ID` too, nothing is chosen
   again: HEAD goes to the reviewed snapshot from the reviewed HEAD, or not at all. Without `--expect-head`, `--apply`
-  works as before and warns that a hub should pass it.
+  works as before and warns that a hub should pass it. `--expect-covering-id C` binds the list as well: C is the dry
+  run's `covering_id`, and if the set rebuilt before the write differs, it exits 3 with `error` `plan_changed`,
+  nothing written.
 - **`--json`:**
   - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot` or `fails-verification`);
   - `head_validator`;
@@ -291,13 +298,16 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   - `rejected` (each with its `problems`);
   - `chosen`;
   - `ambiguous`;
+  - `index_source` (`covering` once a list was built), `covering_id` (sha256 of the sorted ids, one per line),
+    `covering_count` and `covering_index`;
   - `would_set` (a dry run) or `head` (applied);
-  - `applied`.
+  - `applied` (with `--apply`, on every exit: false unless HEAD was written).
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
   base in `bases/`.
 
 The hub's flow on exit 5 is `repair-head --json` (logged and reviewed), then
-`repair-head --apply --expect-head <its head_validator> --snapshot <its chosen snapshot>`.
+`repair-head --apply --expect-head <its head_validator> --expect-covering-id <its covering_id> --snapshot <its chosen
+snapshot>`.
 
 ## Retention: forget, prune and squash
 

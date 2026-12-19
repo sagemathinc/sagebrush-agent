@@ -205,11 +205,12 @@ fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify
     repo.verify_snapshot(c.tree, verify == Verify::Full).map_err(|e| anyhow!("verifying {}: {e}", short(&c.id)))
 }
 
-/// The snapshot verified in full against exactly `index` (the list about to be published): a list that misses what it
-/// needs is never written ("index-damaged").
-fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[String]) -> Result<()> {
+/// The snapshot verified against exactly `index` (the list about to be published), at `level`: the one function the dry
+/// run, each ambiguous candidate and --apply's verify before its compare-and-swap all call. --apply always passes
+/// Full. A list that misses what it needs is never written ("index-damaged").
+fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[String], level: Verify) -> Result<()> {
     prune::set_index_allow(Some(index.iter().cloned().collect()));
-    let v = verified(repo, c, Verify::Full);
+    let v = verified(repo, c, level);
     prune::set_index_allow(None);
     let v = v?;
     if v.problem_count > 0 {
@@ -217,6 +218,35 @@ fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[Strin
             published ({}); nothing was written", short(&c.id), why(&v))));
     }
     Ok(())
+}
+
+/// The covering set a verdict was reached against, reported so an --apply can be bound to the dry run it follows:
+/// covering_id (sha256 of the sorted ids, one per line), covering_count and the ids.
+fn put_covering(out: &mut Out, index: &[String]) -> String {
+    use sha2::Digest;
+    let mut ids = index.to_vec();
+    ids.sort();
+    let hash = hex::encode(sha2::Sha256::digest(ids.join("\n").as_bytes()));
+    out.put("index_source", "covering");
+    out.put("covering_id", &hash);
+    out.put("covering_count", ids.len());
+    out.put("covering_index", &ids);
+    hash
+}
+
+/// An --apply bound to a reviewed plan (--expect-covering-id): the covering set rebuilt now must be the plan's,
+/// else exit 3 (plan_changed), nothing written. Some(3): refused.
+fn plan_changed(out: &mut Out, apply: bool, expect_cover: Option<&str>, hash: &str) -> Option<i32> {
+    match (apply, expect_cover) {
+        (true, Some(want)) if want != hash => {
+            out.put("applied", false);
+            out.put("error", "plan_changed");
+            eprintln!("sb-cloud: the index list this repair would publish isn't the one the reviewed plan had \
+                       (--expect-covering-id); nothing was written. Review a new dry run");
+            Some(3)
+        }
+        _ => None,
+    }
 }
 
 fn cand_json(c: &Cand, v: Option<&rustic_core::SnapshotVerification>) -> serde_json::Value {
@@ -328,8 +358,13 @@ fn select_covering(needed: &std::collections::HashSet<String>, files: Vec<(Strin
     Ok((kept, left_out))
 }
 
-pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, expect: Option<&str>, out: &mut Out) -> Result<i32> {
+pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, expect: Option<&str>,
+                          expect_cover: Option<&str>, out: &mut Out) -> Result<i32> {
     writable()?;
+    // (--apply reports "applied" on every exit, a refusal's included: false until HEAD is written)
+    if apply {
+        out.put("applied", false);
+    }
     // (--apply: the volume's lease first, before HEAD is read, so no forget, prune or squash runs until HEAD is written;
     //  a credential that can't take it (a VM's) is refused, nothing done)
     let lease = if apply { Some(prune::RepairLease::take(s.c, &s.op)?) } else { None };
@@ -474,8 +509,11 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                     }
                     out.put("index_dropped", &dropped);
                     if !index.is_empty() {
-                        reverify(&repo, c, &index)?;
-                        out.put("index_source", "list");
+                        reverify(&repo, c, &index, if apply { Verify::Full } else { verify })?;
+                        let hash = put_covering(out, &index);
+                        if let Some(code) = plan_changed(out, apply, expect_cover, &hash) {
+                            return Ok(code);
+                        }
                         out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing", "index_source": src}));
                         let new = Head { snapshot: h.snapshot.clone(), generation: h.generation + 1, host: host(), time: now(), index, index_missing: false };
                         if !apply {
@@ -610,9 +648,18 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.say(format!("chosen: {} (depth {}, from {}, t={}): verifies ({} verify: {} trees, {} packs, {})",
         short(&c.id), c.depth, c.host, c.time, verify.name(), v.trees, v.packs, human(v.pack_bytes)));
     out.put("chosen", cand_json(&c, Some(v)));
-    // (the verdict now is the chosen candidate's, judged against the listing: never a listed verify. --apply verifies
-    //  it again against exactly the list it publishes, and says "list" then)
-    out.put("index_source", "listing");
+    // (the verdict a plan is reviewed on, dry run or not: the chosen candidate verified in full against exactly the
+    //  validated covering set (and each ambiguous one too), the set --apply would publish; reported with its hash, so
+    //  an --apply can be checked against the dry run it follows)
+    reverify(&repo, &c, &new.index, if apply { Verify::Full } else { verify })?;
+    for a in &ambiguous {
+        if let Some(id) = a["snapshot"].as_str() {
+            if let Some(ac) = cands.iter().find(|x| x.id == id) {
+                reverify(&repo, ac, &new.index, if apply { Verify::Full } else { verify })?;
+            }
+        }
+    }
+    let hash = put_covering(out, &new.index);
     if !ambiguous.is_empty() {
         // (every candidate named in full, the chosen one first, so the operator can pass one to --snapshot as it is)
         let mut all = vec![c.id.clone()];
@@ -625,15 +672,15 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         bail!("the newest snapshot is ambiguous: {named} all verify at depth {}, and none is known to have been HEAD; \
                choose one with `sb-cloud repair-head --apply --snapshot <id>`", c.depth);
     }
+    if let Some(code) = plan_changed(out, apply, expect_cover, &hash) {
+        return Ok(code);
+    }
     if !apply {
         out.say(format!("dry run: --apply would set HEAD to {} (generation {})", short(&c.id), generation));
         out.put("would_set", &new);
         out.put("applied", false);
         return Ok(0);
     }
-    // (verified again, in full, against exactly the list about to be published: the verdict is now a listed one)
-    reverify(&repo, &c, &new.index)?;
-    out.put("index_source", "list");
     // (the id HEAD will name is the snapshot file's own: a HEAD naming anything else would be a new HEAD problem)
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));

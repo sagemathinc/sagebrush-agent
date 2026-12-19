@@ -205,6 +205,20 @@ fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify
     repo.verify_snapshot(c.tree, verify == Verify::Full).map_err(|e| anyhow!("verifying {}: {e}", short(&c.id)))
 }
 
+/// The snapshot verified in full against exactly `index` (the list about to be published): a list that misses what it
+/// needs is never written ("index-damaged").
+fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[String]) -> Result<()> {
+    prune::set_index_allow(Some(index.iter().cloned().collect()));
+    let v = verified(repo, c, Verify::Full);
+    prune::set_index_allow(None);
+    let v = v?;
+    if v.problem_count > 0 {
+        return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify against the list that would be \
+            published ({}); nothing was written", short(&c.id), why(&v))));
+    }
+    Ok(())
+}
+
 fn cand_json(c: &Cand, v: Option<&rustic_core::SnapshotVerification>) -> serde_json::Value {
     let mut j = serde_json::json!({
         "snapshot": c.id, "parent": c.parent, "depth": c.depth, "time": c.time, "host": c.host,
@@ -226,6 +240,67 @@ fn cand_json(c: &Cand, v: Option<&rustic_core::SnapshotVerification>) -> serde_j
 fn why(v: &rustic_core::SnapshotVerification) -> String {
     let first = v.problems.first().map(String::as_str).unwrap_or("?");
     if v.problem_count > 1 { format!("{first} (and {} more)", v.problem_count - 1) } else { first.to_string() }
+}
+
+/// The index list a HEAD written from a listing names (repair-head's republish, and the migration of a HEAD with no
+/// list: the only writes whose list comes from a listing): exactly the index files holding the blobs every readable
+/// snapshot in the volume needs (HEAD's history, bases, the Trash, the forgotten not yet pruned), each with every pack
+/// it names stored at the size it gives. One naming a pack that's gone or another size is never published; a blob some
+/// snapshot needs that no intact index file holds is damage, refused ("index-damaged"), as is an index file that can't
+/// be read. (the list, and the listed index files left out)
+fn covering_index(s: &Session, snaps: &[SnapshotFile]) -> Result<(Vec<String>, Vec<String>)> {
+    let damaged = |m: String| prune::stop_err("index-damaged", m);
+    let dir = format!("{}data/", repo_dir(s.c));
+    let stored: BTreeMap<String, u64> = rt().block_on(async {
+        s.op.list_with(&dir).recursive(true).await.map_err(|e| anyhow!("listing packs: {}", e.kind()))
+    })?
+    .into_iter()
+    .filter(|e| !e.path().ends_with('/'))
+    .filter_map(|e| e.path().rsplit('/').next().map(|n| (n.to_string(), e.metadata().content_length())))
+    .collect();
+    // (what the snapshots need: every tree and data blob, walked from each root once)
+    prune::set_index_allow(None);
+    let trees_repo = s.c.open_uncached()?.to_indexed_ids().map_err(|e| anyhow!("loading the index: {e}"))?;
+    let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut todo: Vec<rustic_core::TreeId> = snaps.iter().map(|sn| sn.tree).collect();
+    while let Some(t) = todo.pop() {
+        if !needed.insert(t.to_hex().to_string()) {
+            continue;
+        }
+        let tree = trees_repo.get_tree(&t)
+            .map_err(|e| damaged(format!("a snapshot's tree {} can't be read ({e}); nothing was written", short(&t.to_hex()))))?;
+        for n in tree.nodes {
+            if let Some(st) = n.subtree {
+                todo.push(st);
+            }
+            for d in n.content.into_iter().flatten() {
+                needed.insert(d.to_hex().to_string());
+            }
+        }
+    }
+    let repo = s.c.open_uncached()?;
+    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (mut kept, mut left_out) = (vec![], vec![]);
+    for id in repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))? {
+        let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
+        let ix = repo.get_file::<rustic_core::repofile::IndexFile>(&rustic_core::repofile::IndexId::from(iid))
+            .map_err(|e| damaged(format!("index file {} can't be read ({e}); nothing was written", short(&id))))?;
+        let intact = ix.packs.iter().all(|p| stored.get(&p.id.to_hex().to_string()) == Some(&u64::from(p.pack_size())));
+        let holds: Vec<String> = ix.packs.iter().flat_map(|p| p.blobs.iter().map(|b| b.id.to_hex().to_string()))
+            .filter(|b| needed.contains(b)).collect();
+        if intact && !holds.is_empty() {
+            covered.extend(holds);
+            kept.push(id);
+        } else {
+            left_out.push(id);
+        }
+    }
+    if let Some(b) = needed.iter().find(|b| !covered.contains(*b)) {
+        return Err(damaged(format!("blob {} that a snapshot needs is in no index file whose packs are all stored; nothing \
+            was written. A person should look (`sb-cloud repair-head` lists what fails)", short(b))));
+    }
+    kept.sort();
+    Ok((kept, left_out))
 }
 
 pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, expect: Option<&str>, out: &mut Out) -> Result<i32> {
@@ -340,20 +415,41 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     };
     let mut tried: BTreeMap<String, rustic_core::SnapshotVerification> = BTreeMap::new();
     if let Some(h) = &head_snapshot {
+        // (what the verdict below was verified against: HEAD's own list, or (a HEAD with none) the listing, which no
+        //  consumer may take for a listed verify)
+        let src = if h.index.is_empty() { "listing" } else { "list" };
+        out.put("index_source", src);
         match cands.iter().find(|c| c.id == h.snapshot) {
             None => {
                 out.say(format!("HEAD: generation {}, names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)));
-                out.put("head_found", serde_json::json!({"state": "absent-snapshot", "snapshot": h.snapshot, "generation": h.generation}));
+                out.put("head_found", serde_json::json!({"state": "absent-snapshot", "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
+                if h.index.is_empty() && apply {
+                    out.put("applied", false);
+                    return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older \
+                        client) and a snapshot the volume doesn't have: it can't be migrated as it is, and no other \
+                        snapshot is published over it automatically. Nothing was written; a person decides"));
+                }
             }
             Some(c) => {
-                let v = verified(&repo, c, verify)?;
+                // (a HEAD with a list is verified against exactly that list: no other index file can stand in)
+                if !h.index.is_empty() {
+                    prune::set_index_allow(Some(h.index.iter().cloned().collect()));
+                }
+                let v = verified(&repo, c, verify);
+                prune::set_index_allow(None);
+                let v = v?;
                 // (a HEAD that verifies but names no index list (written by an older client) while the volume has
                 //  index files: its list is written once, the same snapshot at the next generation, so pushes and
                 //  prunes work from HEAD's list from then on; a prune refuses a volume until then)
                 if v.problem_count == 0 && pick.is_none() && h.index.is_empty() {
-                    let index = repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))?;
+                    let (index, dropped) = covering_index(s, &snaps)?;
+                    if !dropped.is_empty() {
+                        out.say(format!("left out of the list: {} index file(s) no snapshot needs, or naming packs that are gone or another size", dropped.len()));
+                    }
+                    out.put("index_dropped", &dropped);
                     if !index.is_empty() {
-                        out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing"}));
+                        reverify(&repo, c, &index)?;
+                        out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing", "index_source": src}));
                         let new = Head { snapshot: h.snapshot.clone(), generation: h.generation + 1, host: host(), time: now(), index };
                         if !apply {
                             out.say(format!("HEAD: generation {}, snapshot {}, verifies, but names no index list: --apply writes it \
@@ -392,16 +488,16 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                 }
                 if v.problem_count == 0 && pick.is_none() {
                     out.say(format!("HEAD: generation {}, snapshot {}, verifies ({} verify): nothing to repair", h.generation, short(&h.snapshot), verify.name()));
-                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation}));
+                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
                     out.put("applied", false);
                     return Ok(0);
                 }
                 if v.problem_count == 0 {
                     out.say(format!("HEAD: generation {}, snapshot {}, verifies ({} verify)", h.generation, short(&h.snapshot), verify.name()));
-                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation}));
+                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
                 } else {
                     out.say(format!("HEAD: generation {}, snapshot {}, fails verification: {}", h.generation, short(&h.snapshot), why(&v)));
-                    out.put("head_found", serde_json::json!({"state": "fails-verification", "snapshot": h.snapshot, "generation": h.generation, "problems": v.problems}));
+                    out.put("head_found", serde_json::json!({"state": "fails-verification", "snapshot": h.snapshot, "generation": h.generation, "problems": v.problems, "index_source": src}));
                 }
                 tried.insert(c.id.clone(), v);
             }
@@ -470,7 +566,18 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     };
     let generation = old_generation.unwrap_or(0).max(max_depth).checked_add(1)
         .ok_or_else(|| anyhow!("HEAD's generation can't go higher"))?;
-    let index = repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))?;
+    // (the list covers every snapshot the volume holds but those this repair rejected (reported above): HEAD goes back
+    //  past them, and what only they need may be gone; everything else stays covered)
+    let rejected_ids: std::collections::BTreeSet<String> = rejected.iter().filter_map(|j| j["snapshot"].as_str().map(str::to_string)).collect();
+    let cover: Vec<SnapshotFile> = snaps.iter().filter(|x| !rejected_ids.contains(&x.id.to_hex().to_string())).cloned().collect();
+    let (index, dropped) = covering_index(s, &cover)?;
+    if !dropped.is_empty() {
+        out.say(format!("left out of the list: {} index file(s) no snapshot needs, or naming packs that are gone or another size", dropped.len()));
+    }
+    out.put("index_dropped", &dropped);
+    if apply {
+        reverify(&repo, &c, &index)?;
+    }
     let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index };
     let v = &tried[&c.id];
     out.say(format!("chosen: {} (depth {}, from {}, t={}): verifies ({} verify: {} trees, {} packs, {})",

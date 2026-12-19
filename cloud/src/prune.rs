@@ -97,7 +97,13 @@ impl ReadBackend for Guarded {
         self.inner.location()
     }
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
-        self.inner.list_with_size(tpe)
+        let all = self.inner.list_with_size(tpe)?;
+        // (while an allow-list is set, the index files are exactly those: a verification against HEAD's list (or a
+        //  list about to be published) never sees another index file, so none can hide a missing dependency)
+        if tpe != FileType::Index {
+            return Ok(all);
+        }
+        Ok(filter_index_ids(all, INDEX_ALLOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref()))
     }
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<bytes::Bytes> {
         self.inner.read_full(tpe, id)
@@ -153,6 +159,22 @@ static WRITTEN_INDEX: std::sync::Mutex<std::collections::BTreeSet<String>> = std
 /// The index files this process wrote (see [`WRITTEN_INDEX`]).
 pub(crate) fn written_index() -> std::collections::BTreeSet<String> {
     WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The index files a repository's listing shows, when set (see `Guarded::list_with_size`).
+static INDEX_ALLOW: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
+
+/// The index files a listing shows: only those in `allow` when it is set.
+fn filter_index_ids(all: Vec<(Id, u32)>, allow: Option<&BTreeSet<String>>) -> Vec<(Id, u32)> {
+    match allow {
+        Some(a) => all.into_iter().filter(|(id, _)| a.contains(&id.to_hex().to_string())).collect(),
+        None => all,
+    }
+}
+
+/// Index listings show only `allow` (None: all) until set again.
+pub(crate) fn set_index_allow(allow: Option<BTreeSet<String>>) {
+    *INDEX_ALLOW.lock().unwrap_or_else(|e| e.into_inner()) = allow;
 }
 
 /// Every pack this process wrote, with its size: a publish requires each still stored at that size (#1184).
@@ -1151,6 +1173,19 @@ fn repo_bytes(op: &opendal::Operator) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_verification_never_sees_an_unlisted_index_file() {
+        // (with an allow-list (HEAD's list, or the list about to be published), an index file outside it is invisible,
+        //  however present: it can't stand in for one the list misses)
+        let id = |n: u8| Id::new([n; 32]);
+        let all = vec![(id(1), 10), (id(2), 20), (id(3), 30)];
+        let allow: BTreeSet<String> = [id(1), id(3)].iter().map(|i| i.to_hex().to_string()).collect();
+        let shown: Vec<Id> = filter_index_ids(all.clone(), Some(&allow)).into_iter().map(|(i, _)| i).collect();
+        assert_eq!(shown, vec![id(1), id(3)]);
+        assert_eq!(filter_index_ids(all.clone(), None).len(), 3);
+        assert!(filter_index_ids(all, Some(&BTreeSet::new())).is_empty());
+    }
+
 
     #[test]
     fn max_unused_percentages_must_be_below_100() {

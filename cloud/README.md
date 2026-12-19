@@ -314,6 +314,11 @@ pruned while a writer on such a build can push to it: either every credential th
 on this ordering's build (its version recorded), or write access is withheld for the whole prune, cleanup included.
 "No one is pushing right now" is not enough.
 
+**Index files no HEAD names are never deleted here.** A prune retires only index files the HEAD it replaces named,
+and deletes their packs after them. An index file no HEAD names, such as one a push wrote and hasn't published yet, is
+left alone with its packs. So what a crashed or refused push stored stays, using space, until a later reclaim step
+(#1211) removes what is past the age bound.
+
 **A base registered during a forget.** A forget reads `bases/` and the Trash again right before deleting snapshot
 files, and keeps (and un-forgets) a snapshot registered meanwhile. A pull or sync registers its base, then reads the
 forgotten list, then checks that the snapshot's file exists; if any of that fails, or the snapshot is forgotten or

@@ -559,7 +559,15 @@ impl Conf {
     /// (a merge reopens the repository after its own backup). No HEAD (a new volume): only its own. A HEAD with no
     /// list (one written before lists existed): the listing.
     fn head_index_ids(&self) -> Result<Vec<String>> {
-        let mut ids = match read_head(&self.op()?, repair::repo_dir_of(self))?.head {
+        let head = match read_head(&self.op()?, repair::repo_dir_of(self)) {
+            Ok(h) => h.head,
+            // (a HEAD problem is the command's to report (exit 5, when it reads HEAD, before any write): the load lists)
+            Err(e) if e.downcast_ref::<repair::HeadProblem>().is_some() => {
+                return self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"));
+            }
+            Err(e) => return Err(e),
+        };
+        let mut ids = match head {
             Some(h) if !h.index.is_empty() => h.index,
             Some(_) => return self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}")),
             None => vec![],
@@ -650,8 +658,9 @@ struct Head {
     generation: u64,
     host: String,
     time: u64,
-    /// The repository's index files at this commit: a reader loads exactly these, without listing index/.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The repository's index files at this commit: a reader loads exactly these, without listing index/. Always
+    /// written, even empty, so a HEAD with no list is only ever an older client's (a reader accepts it absent).
+    #[serde(default)]
     index: Vec<String>,
 }
 
@@ -2593,12 +2602,6 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
         //  below would deduplicate against them: a snapshot that can't be restored. Any such entry refuses the push,
         //  nothing committed and every index file kept, #1172 Codex)
-        let bad = unusable_index_packs(s, &open)?;
-        if bad > 0 {
-            bail!("push: the volume's index names {bad} pack(s) that are missing or have another size; a push now could \
-                   reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
-                   needs an index repair that can rewrite index files");
-        }
         // (loaded by listing: the files this push may deduplicate against aren't recorded, so a lost HEAD is never
         //  retried, #1184)
         loaded_index_unknown();
@@ -2608,6 +2611,19 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         let own: Vec<String> = prune::written_index().into_iter().filter(|w| !ids.contains(w)).collect();
         ids.extend(own);
         let ids = s.c.without_old_orphans(ids)?;
+        // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
+        //  below would deduplicate against them: a snapshot that can't be restored. Any such entry, in the index files
+        //  this push loads (only those: another push's orphan is none of its business), refuses the push, nothing
+        //  committed and every index file kept, #1172 Codex)
+        prune::set_index_allow(Some(ids.iter().cloned().collect()));
+        let bad = unusable_index_packs(s, &open);
+        prune::set_index_allow(None);
+        let bad = bad?;
+        if bad > 0 {
+            bail!("push: the volume's index names {bad} pack(s) that are missing or have another size; a push now could \
+                   reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
+                   needs an index repair that can rewrite index files");
+        }
         let fresh = open.to_indexed_from_ids(&ids).map_err(|e| anyhow!("{e}"))?;
         resume_loaded_set(ids.into_iter().collect());
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
@@ -5713,8 +5729,14 @@ fn main() {
         let writes = matches!(&cli.cmd, Cmd::Push { plan: false, .. } | Cmd::Sync { plan: false, .. } | Cmd::Rm { plan: false, .. }
             | Cmd::Restore { path: Some(_), plan: false });
         if writes {
-            if let Ok(HeadRef { head: Some(h), .. }) = c.head() {
+            // (the session reads HEAD once: a HEAD problem found here is the command's error, exit 5)
+            if let HeadRef { head: Some(h), .. } = c.head()? {
                 if h.index.is_empty() {
+                    // (a HEAD naming a snapshot the volume doesn't have is the deeper problem: exit 5, as ever)
+                    if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
+                        return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume",
+                            h.generation, short(&h.snapshot))).into());
+                    }
                     return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older client): \
                         nothing was written. The volume's owner or the hub migrates it with `sb-cloud repair-head --apply`, \
                         while no writer runs"));

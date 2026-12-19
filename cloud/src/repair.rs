@@ -345,11 +345,19 @@ fn covering_index(s: &Session, scan: &IndexScan, intact: &[String], snaps: &[Sna
 }
 
 /// [`verified`] reading only `allow`'s index files (the intact set, for candidates).
+/// A candidate's verdict: read through the intact index files (`allow`) first, so an index file naming a gone pack
+/// can't make a good snapshot fail; if that fails, through every listed file, so a snapshot whose blob only a
+/// not-intact file indexes (its own pack stored) isn't rolled back past. Rejected only if both fail (the listing's
+/// problems reported). The list that would be published is verified again before anything is written (reverify).
 fn verified_in(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, allow: &[String]) -> Result<rustic_core::SnapshotVerification> {
     prune::set_index_allow(Some(allow.iter().cloned().collect()));
     let v = verified(repo, c, verify);
     prune::set_index_allow(None);
-    v
+    let v = v?;
+    if v.problem_count == 0 {
+        return Ok(v);
+    }
+    verified(repo, c, verify)
 }
 
 /// One pack an index file names: its id, the size it gives, and the blobs it holds there.
@@ -460,11 +468,14 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("index_not_intact", &not_intact);
     let mut no_volume = std::collections::BTreeSet::new();
     let mut unconfirmed = std::collections::BTreeSet::new();
+    // (read through the intact index files, then, for a root they don't hold, through every listed one)
+    let all_ix = s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))).ok();
     match s.c.open_uncached().and_then(|r| r.to_indexed_ids_from_ids(&intact).map_err(|e| anyhow!("{e}"))) {
         Ok(ix) => {
             for x in &snaps {
                 let id = x.id.to_hex().to_string();
-                match ix.get_tree(&x.tree) {
+                let root = ix.get_tree(&x.tree).or_else(|e| all_ix.as_ref().map_or(Err(e), |a| a.get_tree(&x.tree)));
+                match root {
                     Ok(t) if t.nodes.iter().any(|n| n.is_dir() && *n.name() == *std::ffi::OsStr::new(&crate::VOL[1..])) => {}
                     Ok(_) => { no_volume.insert(id); }
                     Err(_) => { unconfirmed.insert(id); }
@@ -529,9 +540,15 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             Some(c) => {
                 // (a HEAD with a list is verified against exactly that list: no other index file can stand in)
                 // (an empty list too: exactly nothing is visible, and the snapshot can't verify against it)
-                prune::set_index_allow(Some(if h.index_missing { intact.iter().cloned().collect() } else { h.index.iter().cloned().collect() }));
-                let v = verified(&repo, c, verify);
-                prune::set_index_allow(None);
+                // (a HEAD with no list: as a candidate is, intact files first, then the listing)
+                let v = if h.index_missing {
+                    verified_in(&repo, c, verify, &intact)
+                } else {
+                    prune::set_index_allow(Some(h.index.iter().cloned().collect()));
+                    let v = verified(&repo, c, verify);
+                    prune::set_index_allow(None);
+                    v
+                };
                 let v = v?;
                 // (a HEAD that verifies but names no index list (written by an older client) while the volume has
                 //  index files: its list is written once, the same snapshot at the next generation, so pushes and

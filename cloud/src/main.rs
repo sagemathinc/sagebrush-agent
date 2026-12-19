@@ -1041,6 +1041,8 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
     // (read once: the index files they come from don't change; each is checked as stored before every attempt)
     let reused = reused_packs(s, base)?;
     let named: std::collections::BTreeSet<String> = base.head.as_ref().map(|h| h.index.iter().cloned().collect()).unwrap_or_default();
+    // (the list the new one is built on: the base HEAD's, then on a retry the reread HEAD's)
+    let mut list_base = named.clone();
     for attempt in 0..=INDEX_ONLY_RETRIES {
         index_only_rewrite_hook(&s.op, attempt);
         if let Some(why) = publish_refusal(s, &reused, &named)? {
@@ -1050,7 +1052,7 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         // (every index file the new list adds beyond the base HEAD's: one this command may name (its backup's own, or
         //  one it loaded), every pack it names stored at its size, checked before every attempt. Existence and size
         //  only: an old pack a loaded file names is no reason to refuse here, the age bound above is the orphans' own)
-        if let Some(why) = added_index_refusal(s, &new.index, &named)? {
+        if let Some(why) = added_index_refusal(s, &new.index, &list_base)? {
             out.put("head_retries", attempt);
             return Ok(Published::Refused(why));
         }
@@ -1095,6 +1097,8 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         out.say(format!("index-only HEAD rewrite (same snapshot {}, generation {}): publishing again with the index \
             files there now (retry {} of {INDEX_ONLY_RETRIES})", short(&b.snapshot), b.generation, attempt + 1));
         new.index = fresh;
+        // (the retry's list is built on the HEAD it reread: what it adds is counted from that one's list)
+        list_base = c.index.iter().cloned().collect();
         etag = cur.etag;
     }
     unreachable!("the loop returns on its last attempt")

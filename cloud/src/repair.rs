@@ -345,11 +345,12 @@ fn covering_index(s: &Session, scan: &IndexScan, intact: &[String], snaps: &[Sna
 }
 
 /// [`verified`] reading only `allow`'s index files (the intact set, for candidates).
-/// A candidate's verdict: read through the intact index files first, so an index file naming a gone pack can't make
-/// a good snapshot fail; if that fails, through every listed file, so one whose blob only a not-intact file indexes
-/// isn't rolled back past. If both fail, it is rejected only on proven missing data (see [`classify`]); otherwise
-/// the index is damaged and the repair stops, nothing written. The list that would be published is verified again
-/// before anything is written (reverify).
+/// A candidate's verdict, from the intact index files only (all their packs stored at their size), so an index file
+/// naming a gone pack can't make a good snapshot fail and the order files are loaded in decides nothing. If it fails,
+/// it is rejected only on proven missing data (see [`classify`], per blob from every index file's entries and the
+/// packs' stats); otherwise the index is damaged and the repair stops, nothing written. The listing is read only to
+/// report the problems (it names the packs). The list that would be published is verified again before anything is
+/// written (reverify).
 fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, intact: &[String], scan: &IndexScan)
          -> Result<rustic_core::SnapshotVerification> {
     prune::set_index_allow(Some(intact.iter().cloned().collect()));
@@ -359,17 +360,20 @@ fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, i
     if vi.problem_count == 0 {
         return Ok(vi);
     }
-    let vl = verified(repo, c, verify)?;
-    if vl.problem_count == 0 {
-        return Ok(vl);
-    }
-    crate::trace(&format!("repair: {} fails both reads; through the intact files: {:?}", short(&c.id), vi.problems));
+    crate::trace(&format!("repair: {} fails through the intact files: {:?}", short(&c.id), vi.problems));
     if let Some(why) = classify(&vi, scan) {
         return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify, but not for missing data: {why}. \
             Nothing was written and no older snapshot is chosen over it; a person should look", short(&c.id))));
     }
-    // (missing data, judged through the intact files; reported as the listing read found it, which names the packs)
-    Ok(vl)
+    // (missing data: rejected; its problems reported as the listing's read found them, which names the packs, or as
+    //  the intact read did when the listing's read can't be had)
+    let mut v = match verified(repo, c, verify) {
+        Ok(vl) if vl.problem_count > 0 => vl,
+        _ => vi.clone(),
+    };
+    // (the verdict is the intact read's: never "verified" from the listing)
+    v.problem_count = v.problem_count.max(1);
+    Ok(v)
 }
 
 /// Whether the problems of a verify through the intact index files (where every pack is stored at its size) fall
@@ -511,14 +515,13 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("index_not_intact", &not_intact);
     let mut no_volume = std::collections::BTreeSet::new();
     let mut unconfirmed = std::collections::BTreeSet::new();
-    // (read through the intact index files, then, for a root they don't hold, through every listed one)
-    let all_ix = s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))).ok();
+    // (read through the intact index files only: a root they don't hold is unconfirmed, and that candidate's own
+    //  verdict (judge) then says whether it is missing data or a damaged index)
     match s.c.open_uncached().and_then(|r| r.to_indexed_ids_from_ids(&intact).map_err(|e| anyhow!("{e}"))) {
         Ok(ix) => {
             for x in &snaps {
                 let id = x.id.to_hex().to_string();
-                let root = ix.get_tree(&x.tree).or_else(|e| all_ix.as_ref().map_or(Err(e), |a| a.get_tree(&x.tree)));
-                match root {
+                match ix.get_tree(&x.tree) {
                     Ok(t) if t.nodes.iter().any(|n| n.is_dir() && *n.name() == *std::ffi::OsStr::new(&crate::VOL[1..])) => {}
                     Ok(_) => { no_volume.insert(id); }
                     Err(_) => { unconfirmed.insert(id); }
@@ -678,10 +681,16 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             _ => judge(&repo, c, verify, &intact, &scan)?,
         };
         if unconfirmed.contains(&c.id) {
-            // (verified for the report, never chosen: it can't be shown to hold /volume)
+            // (its root couldn't be read to show it holds /volume. If it verifies through the intact files anyway, that
+            //  is no proof of missing data: the repair stops, nothing written. If it doesn't, judge proved missing data)
+            if v.problem_count == 0 {
+                out.put("applied", false);
+                return Err(prune::stop_err("index-damaged", format!("snapshot {} verifies, but its root couldn't be read to \
+                    show it holds /volume: no older snapshot is chosen over it; nothing was written, a person should look", short(&c.id))));
+            }
             let mut j = cand_json(c, Some(&v));
             j["unconfirmed_volume"] = serde_json::json!(true);
-            j["reason"] = serde_json::json!(if v.problem_count == 0 { "unconfirmed-volume" } else { "missing-data" });
+            j["reason"] = serde_json::json!("missing-data");
             let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(&v) };
             out.say(format!("rejected {} (depth {}, from {}): {reason}", short(&c.id), c.depth, c.host));
             rejected.push(j);
@@ -827,6 +836,47 @@ fn race_head(_: &opendal::Operator) {}
 
 #[cfg(test)]
 mod tests {
+    fn ipk(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {
+        IndexedPack { id: id.into(), size, blobs: blobs.iter().map(|b| b.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_rejection_needs_missing_data_in_whatever_order_the_index_files_come() {
+        let b = "b".repeat(64);
+        let mut vi = rustic_core::SnapshotVerification::default();
+        vi.problems = vec![format!("file /volume/f blob {} is not in the index", &b[..8])];
+        vi.problem_count = 1;
+        // (a mixed file: b's pack stored, another pack gone; an orphan maps b to a gone pack)
+        let mixed = ("m".to_string(), vec![ipk("p1", 10, &[&b]), ipk("p2", 20, &[])]);
+        let orphan = ("o".to_string(), vec![ipk("p3", 30, &[&b])]);
+        let stored: BTreeMap<String, u64> = [("p1".to_string(), 10)].into_iter().collect();
+        for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
+            let scan = IndexScan { files, stored: stored.clone() };
+            assert!(classify(&vi, &scan).is_some(), "b is stored: index damage, never a rejection");
+        }
+        // (b only in gone packs, or in a pack of another size: missing data, in either order)
+        let resized: BTreeMap<String, u64> = [("p1".to_string(), 11)].into_iter().collect();
+        for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
+            let scan = IndexScan { files: files.clone(), stored: resized.clone() };
+            assert!(classify(&vi, &scan).is_none(), "no stored copy: missing data");
+            let scan = IndexScan { files, stored: BTreeMap::new() };
+            assert!(classify(&vi, &scan).is_none());
+        }
+        // (a root tree likewise: an unreadable root with a stored copy is index damage)
+        let mut root = rustic_core::SnapshotVerification::default();
+        root.problems = vec![format!("tree {} (/) is not in the index", &b[..8])];
+        root.problem_count = 1;
+        for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
+            let scan = IndexScan { files, stored: stored.clone() };
+            assert!(classify(&root, &scan).is_some());
+        }
+        // (more problems than listed: nothing proven)
+        let mut many = vi.clone();
+        many.problem_count = 60;
+        let scan = IndexScan { files: vec![orphan], stored: BTreeMap::new() };
+        assert!(classify(&many, &scan).is_some());
+    }
+
     fn pack(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {
         IndexedPack { id: id.into(), size, blobs: blobs.iter().map(|b| b.to_string()).collect() }
     }

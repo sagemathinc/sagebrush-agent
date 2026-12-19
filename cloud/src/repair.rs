@@ -345,19 +345,62 @@ fn covering_index(s: &Session, scan: &IndexScan, intact: &[String], snaps: &[Sna
 }
 
 /// [`verified`] reading only `allow`'s index files (the intact set, for candidates).
-/// A candidate's verdict: read through the intact index files (`allow`) first, so an index file naming a gone pack
-/// can't make a good snapshot fail; if that fails, through every listed file, so a snapshot whose blob only a
-/// not-intact file indexes (its own pack stored) isn't rolled back past. Rejected only if both fail (the listing's
-/// problems reported). The list that would be published is verified again before anything is written (reverify).
-fn verified_in(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, allow: &[String]) -> Result<rustic_core::SnapshotVerification> {
-    prune::set_index_allow(Some(allow.iter().cloned().collect()));
-    let v = verified(repo, c, verify);
+/// A candidate's verdict: read through the intact index files first, so an index file naming a gone pack can't make
+/// a good snapshot fail; if that fails, through every listed file, so one whose blob only a not-intact file indexes
+/// isn't rolled back past. If both fail, it is rejected only on proven missing data (see [`classify`]); otherwise
+/// the index is damaged and the repair stops, nothing written. The list that would be published is verified again
+/// before anything is written (reverify).
+fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, intact: &[String], scan: &IndexScan)
+         -> Result<rustic_core::SnapshotVerification> {
+    prune::set_index_allow(Some(intact.iter().cloned().collect()));
+    let vi = verified(repo, c, verify);
     prune::set_index_allow(None);
-    let v = v?;
-    if v.problem_count == 0 {
-        return Ok(v);
+    let vi = vi?;
+    if vi.problem_count == 0 {
+        return Ok(vi);
     }
-    verified(repo, c, verify)
+    let vl = verified(repo, c, verify)?;
+    if vl.problem_count == 0 {
+        return Ok(vl);
+    }
+    crate::trace(&format!("repair: {} fails both reads; through the intact files: {:?}", short(&c.id), vi.problems));
+    if let Some(why) = classify(&vi, scan) {
+        return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify, but not for missing data: {why}. \
+            Nothing was written and no older snapshot is chosen over it; a person should look", short(&c.id))));
+    }
+    // (missing data, judged through the intact files; reported as the listing read found it, which names the packs)
+    Ok(vl)
+}
+
+/// Whether the problems of a verify through the intact index files (where every pack is stored at its size) fall
+/// short of proven missing data. None: every problem is missing data (a blob or tree with no entry whose pack is stored
+/// at its size; one whose only such copy can't be read or doesn't check). Some(why): a blob or tree not indexed there
+/// has such an entry in another index file, or one that can't be read has a second stored copy, or there are more
+/// problems than are listed (then nothing is proven).
+fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Option<String> {
+    if vi.problem_count as usize > vi.problems.len() {
+        return Some(format!("{} problems, more than are listed, so missing data can't be shown for each", vi.problem_count));
+    }
+    // (stored copies: how many entries, in any index file, put the id in a pack stored at its size. The problems name
+    //  ids shortened (8 hex digits): matched as a prefix, so a collision can only count a copy too many, which makes
+    //  the verdict index-damaged, never a rejection)
+    let copies = |id: &str| -> usize {
+        scan.files.iter().flat_map(|(_, packs)| packs.iter())
+            .filter(|p| scan.stored.get(&p.id) == Some(&p.size) && p.blobs.iter().any(|b| b.starts_with(id)))
+            .count()
+    };
+    let hex = |word: &str| word.len() >= 8 && word.len() <= 64 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    for p in &vi.problems {
+        let words: Vec<&str> = p.split_whitespace().collect();
+        // ("tree <id> (path) ..." or "file <path> blob <id> ...")
+        let id = words.windows(2).find(|w| (w[0] == "tree" || w[0] == "blob") && hex(w[1])).map(|w| w[1]);
+        let Some(id) = id else { continue };
+        let need = if p.ends_with("is not in the index") { 1 } else { 2 };
+        if copies(id) >= need {
+            return Some(format!("{} {} has an entry whose pack is stored at its size ({p})", if p.starts_with("tree") { "tree" } else { "blob" }, short(id)));
+        }
+    }
+    None
 }
 
 /// One pack an index file names: its id, the size it gives, and the blobs it holds there.
@@ -542,7 +585,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                 // (an empty list too: exactly nothing is visible, and the snapshot can't verify against it)
                 // (a HEAD with no list: as a candidate is, intact files first, then the listing)
                 let v = if h.index_missing {
-                    verified_in(&repo, c, verify, &intact)
+                    judge(&repo, c, verify, &intact, &scan)
                 } else {
                     prune::set_index_allow(Some(h.index.iter().cloned().collect()));
                     let v = verified(&repo, c, verify);
@@ -630,11 +673,15 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let mut chosen: Option<Cand> = None;
     let mut ambiguous = vec![];
     for c in &cands {
-        let v = match tried.remove(&c.id) { Some(v) => v, None => verified_in(&repo, c, verify, &intact)? };
+        let v = match tried.remove(&c.id) {
+            Some(v) if v.problem_count == 0 => v,
+            _ => judge(&repo, c, verify, &intact, &scan)?,
+        };
         if unconfirmed.contains(&c.id) {
             // (verified for the report, never chosen: it can't be shown to hold /volume)
             let mut j = cand_json(c, Some(&v));
             j["unconfirmed_volume"] = serde_json::json!(true);
+            j["reason"] = serde_json::json!(if v.problem_count == 0 { "unconfirmed-volume" } else { "missing-data" });
             let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(&v) };
             out.say(format!("rejected {} (depth {}, from {}): {reason}", short(&c.id), c.depth, c.host));
             rejected.push(j);
@@ -646,7 +693,9 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             break;
         }
         out.say(format!("rejected {} (depth {}, from {}): {}", short(&c.id), c.depth, c.host, why(&v)));
-        rejected.push(cand_json(c, Some(&v)));
+        let mut j = cand_json(c, Some(&v));
+        j["reason"] = serde_json::json!("missing-data");
+        rejected.push(j);
     }
     if let Some(p) = pick {
         let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
@@ -663,7 +712,10 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             out.put("rejected", &rejected);
             bail!("snapshot {} fails verification ({} verify): {}", short(&c.id), verify.name(), j["problems"]);
         }
-        let v = match tried.remove(&c.id) { Some(v) => v, None => verified_in(&repo, &c, verify, &intact)? };
+        let v = match tried.remove(&c.id) {
+            Some(v) if v.problem_count == 0 => v,
+            _ => judge(&repo, &c, verify, &intact, &scan)?,
+        };
         if v.problem_count > 0 {
             out.put("rejected", vec![cand_json(&c, Some(&v))]);
             bail!("snapshot {} fails verification ({} verify): {}", short(&c.id), verify.name(), why(&v));
@@ -675,7 +727,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         //  that also verifies makes the choice a guess)
         // (an unconfirmed leaf is left out on purpose: it can never be chosen, so it can't make the choice a guess)
         for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered && !unconfirmed.contains(&o.id)) {
-            let v = verified_in(&repo, o, verify, &intact)?;
+            let v = judge(&repo, o, verify, &intact, &scan)?;
             if v.problem_count == 0 {
                 ambiguous.push(cand_json(o, Some(&v)));
             }

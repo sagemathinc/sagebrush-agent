@@ -733,7 +733,7 @@ struct HeadRef {
 }
 
 /// SBCLOUD_TRACE=1: timestamps for each phase on stderr (where the time goes).
-fn trace(what: &str) {
+pub(crate) fn trace(what: &str) {
     use std::sync::OnceLock;
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     let t0 = T0.get_or_init(std::time::Instant::now);

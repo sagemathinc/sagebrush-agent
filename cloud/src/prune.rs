@@ -635,14 +635,20 @@ fn when(t: jiff::Timestamp) -> String {
 }
 
 pub(crate) fn run(s: &Session, keep: Keep, o: &Opts, out: &mut Out) -> Result<i32> {
+    // (options are checked before anything is read, taken or changed)
+    max_unused_limit(&o.max_unused)?;
     writable()?;
     let clock = server_clock(s.c)?;
     let lease = if o.apply { Some(Lease::take(&s.op, &clock)?) } else { None };
-    let r = run_leased(s, keep, o, &clock, lease.as_ref(), out);
+    // (the lease is released on every path out, a panic included, then the panic goes on)
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_leased(s, keep, o, &clock, lease.as_ref(), out)));
     if let Some(l) = lease {
         l.release();
     }
-    r
+    match r {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mut Out) -> Result<i32> {
@@ -782,16 +788,20 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     };
 
     if !o.apply {
+        let mut left_unused = false;
         if prune {
             let popts = prune_options(o, &ages, purge, live_dropped(&files_go.iter().cloned().collect()))?;
             let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
             let (packs, _) = pack_ages(&s.op)?;
             let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, now)).count();
             put_prune_plan(&plan.stats, young, out);
+            left_unused = unused_left(&plan.stats);
         }
         // (it would be gone at once only with nothing to wait for: the plain layout, --immediate --no-push-in-flight
-        //  and a prune; the bucket may still refuse a delete)
-        let would = prune && ages.threshold() == 0 && files_wait.is_empty();
+        //  and a prune that leaves no unused bytes in a kept pack; the bucket may still refuse a delete. The plan
+        //  also counts unused bytes of earlier-marked packs the run would delete, so a dry run may say "hidden"
+        //  where the run says "removed": never the other way round)
+        let would = prune && ages.threshold() == 0 && files_wait.is_empty() && !left_unused;
         say_removal(cmd, &ages, now, n_forget + lost.len() > 0, would, out);
         out.put("repository_bytes", repo_bytes(&s.op)?);
         out.say("dry run: nothing was changed (--apply does it)");
@@ -870,6 +880,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
                 out.put("head", &h);
             }
         }
+        // (whether unused bytes stay in kept packs, by a fresh plan after the run: the plan before it counts the
+        //  unused bytes of earlier-marked packs this run deleted; only asked when nothing else is pending)
+        let left_unused = r.is_ok() && popts.instant_delete
+            && repo.prune_plan(&popts).map(|p| unused_left(&p.stats)).unwrap_or(true);
         let st = g.st.lock().unwrap();
         out.put("prune_result", serde_json::json!({
             "packs_deleted": st.packs_deleted, "pack_bytes_deleted": st.pack_bytes_deleted, "index_files_deleted": st.index_deleted,
@@ -884,7 +898,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             reasons(&st.packs_kept), st.index_deleted, st.index_kept.values().sum::<u64>(), reasons(&st.index_kept)));
         r.map_err(|e| stop("prune-failed", format!("the prune stopped ({e}); the repository is readable, run again")))?;
         // (unused packs are marked, and deleted only by a later run, unless --immediate)
-        pending |= !st.packs_kept.is_empty() || !popts.instant_delete;
+        pending |= !st.packs_kept.is_empty() || !popts.instant_delete || left_unused;
         if st.head_moved {
             drop(st);
             code = head_moved(out, "the snapshot files and the index were handled; packs were kept for the next run");
@@ -911,10 +925,22 @@ fn pack_ages(op: &opendal::Operator) -> Result<(BTreeMap<String, (Option<jiff::T
     Ok((l.into_iter().map(|(k, m, n)| (k, (m, n))).collect(), sizes))
 }
 
-fn prune_options(o: &Opts, ages: &Ages, purge: bool, ignore: Vec<rustic_core::repofile::SnapshotId>) -> Result<rustic_core::PruneOptions> {
+/// `--max-unused`, checked before anything is changed: a percentage must be below 100 (rustic divides by 100 - p;
+/// "unlimited" is the way to allow any amount).
+pub(crate) fn max_unused_limit(v: &str) -> Result<rustic_core::LimitOption> {
     use std::str::FromStr;
+    let l = rustic_core::LimitOption::from_str(v).map_err(|e| stop("usage", format!("--max-unused: {e}")))?;
+    if let rustic_core::LimitOption::Percentage(p) = l {
+        if p >= 100 {
+            return Err(stop("usage", format!("--max-unused {p}%: a percentage must be below 100% (use --max-unused unlimited to allow any amount)")));
+        }
+    }
+    Ok(l)
+}
+
+fn prune_options(o: &Opts, ages: &Ages, purge: bool, ignore: Vec<rustic_core::repofile::SnapshotId>) -> Result<rustic_core::PruneOptions> {
     let max_unused = if purge { rustic_core::LimitOption::Size(Default::default()) } else {
-        rustic_core::LimitOption::from_str(&o.max_unused).map_err(|e| stop("usage", format!("--max-unused: {e}")))?
+        max_unused_limit(&o.max_unused)?
     };
     let mut p = rustic_core::PruneOptions::default()
         .ignore_snaps(ignore)
@@ -930,6 +956,13 @@ fn prune_options(o: &Opts, ages: &Ages, purge: bool, ignore: Vec<rustic_core::re
         p = p.max_repack(rustic_core::LimitOption::Unlimited);
     }
     Ok(p)
+}
+
+/// Whether the plan leaves unused bytes in packs it keeps (a pack shared with live data that isn't repacked, e.g.
+/// with a high --max-unused): what was dropped is then still in storage, so it isn't "removed".
+fn unused_left(st: &rustic_core::PruneStats) -> bool {
+    let sz = st.size_sum();
+    sz.unused > sz.remove + sz.repackrm
 }
 
 fn put_prune_plan(st: &rustic_core::PruneStats, young: usize, out: &mut Out) {
@@ -967,7 +1000,8 @@ fn say_removal(cmd: &str, ages: &Ages, now: jiff::Timestamp, something: bool, do
     // (unused packs go once older than the threshold, by the first prune after: marked now, deleted past the grace)
     let until = jiff::Timestamp::from_second(now.as_second() + ages.threshold().max(if ages.immediate { 0 } else { ages.grace })).unwrap_or(now);
     out.say(format!("{cmd}: removed from history now; the bytes stay in storage, readable only with this volume's \
-                     password, until {} (deleted by the first prune after it)", when(until)));
+                     password, at least until {} (then a prune deletes them, once it repacks them or the unused-space tolerance \
+                     allows)", when(until)));
     out.put("removal", serde_json::json!({"state": "hidden", "bytes_until": until.to_string()}));
 }
 
@@ -1015,6 +1049,16 @@ fn repo_bytes(op: &opendal::Operator) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn max_unused_percentages_must_be_below_100() {
+        for ok in ["0%", "5%", "99%", "unlimited", "10MiB"] {
+            assert!(max_unused_limit(ok).is_ok(), "{ok}");
+        }
+        for bad in ["100%", "150%", "x"] {
+            assert!(max_unused_limit(bad).is_err(), "{bad}");
+        }
+    }
     use super::*;
 
     fn id(n: u32) -> String {

@@ -55,12 +55,27 @@ pub(crate) type GateSlot = OnceLock<Gate>;
 #[derive(Clone)]
 pub(crate) struct Guarded {
     inner: Arc<s3::S3Backend>,
+    /// The storage server, whose clock is read before this process's first write (see [`write_start`]).
+    clock: ClockSrc,
     gate: Option<Arc<GateSlot>>,
 }
 
 impl Guarded {
-    pub fn new(inner: s3::S3Backend, gate: Option<Arc<GateSlot>>) -> Self {
-        Guarded { inner: Arc::new(inner), gate }
+    pub fn new(inner: s3::S3Backend, gate: Option<Arc<GateSlot>>, clock: ClockSrc) -> Self {
+        Guarded { inner: Arc::new(inner), gate, clock }
+    }
+    /// The storage server's clock, read once per process before its first write (under the lock, so every write
+    /// starts after the reading, #1184).
+    fn started(&self) -> RusticResult<()> {
+        let mut start = WRITE_START.lock().unwrap_or_else(|e| e.into_inner());
+        if start.is_none() {
+            let t = server_date(&self.clock).map_err(|why| {
+                RusticError::new(rustic_core::ErrorKind::Backend, "The storage server's clock couldn't be read, so nothing was written: {why}.")
+                    .attach_context("why", why)
+            })?;
+            *start = Some(t);
+        }
+        Ok(())
     }
     fn gate(&self) -> RusticResult<&Gate> {
         match self.gate.as_ref().map(|g| g.get()) {
@@ -98,13 +113,27 @@ impl WriteBackend for Guarded {
         if self.gate.is_some() && matches!(tpe, FileType::Pack | FileType::Index) {
             return self.gate()?.create_only(tpe, id, content);
         }
+        if tpe != FileType::Config {
+            self.started()?;
+        }
         // (tests: a push's packs and index files are stored, its snapshot not yet; a prune may run here)
         if tpe == FileType::Snapshot {
             crate::test_pause("SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT");
         }
+        // (tests: a push's first packs are stored, no index file names them yet)
+        if tpe == FileType::Index && WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            crate::test_pause("SBCLOUD_TEST_PAUSE_BEFORE_INDEX");
+        }
+        let size = content.size() as u64;
         self.inner.write_bytes(tpe, id, cacheable, content)?;
-        if tpe == FileType::Index {
-            WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_hex().to_string());
+        match tpe {
+            FileType::Index => {
+                WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_hex().to_string());
+            }
+            FileType::Pack => {
+                WRITTEN_PACKS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_hex().to_string(), size);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -119,6 +148,22 @@ static WRITTEN_INDEX: std::sync::Mutex<std::collections::BTreeSet<String>> = std
 /// The index files this process wrote (see [`WRITTEN_INDEX`]).
 pub(crate) fn written_index() -> std::collections::BTreeSet<String> {
     WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Every pack this process wrote, with its size: a publish requires each still stored at that size (#1184).
+static WRITTEN_PACKS: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The packs this process wrote (see [`WRITTEN_PACKS`]).
+pub(crate) fn written_packs() -> std::collections::BTreeMap<String, u64> {
+    WRITTEN_PACKS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The storage server's clock before this process's first write to the repository (None: it wrote nothing).
+static WRITE_START: Mutex<Option<jiff::Timestamp>> = Mutex::new(None);
+
+/// See [`WRITE_START`].
+pub(crate) fn write_start() -> Option<jiff::Timestamp> {
+    *WRITE_START.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The repository's key for a file, under the volume's prefix.
@@ -317,24 +362,51 @@ impl Clock {
     }
 }
 
-fn server_clock(c: &Conf) -> Result<Clock> {
-    let client = s3::http_client(c.plain_http()).map_err(|e| anyhow!("HTTP client: {e}"))?;
-    let url = format!("{}/{}", c.endpoint().trim_end_matches('/'), c.bucket);
-    let mono = std::time::Instant::now();
+/// Where the storage server's clock is read: its endpoint and bucket.
+#[derive(Clone, Debug)]
+pub(crate) struct ClockSrc {
+    endpoint: String,
+    bucket: String,
+    plain: bool,
+}
+
+impl ClockSrc {
+    pub fn of(c: &Conf) -> Self {
+        ClockSrc { endpoint: c.endpoint(), bucket: c.bucket.clone(), plain: c.plain_http() }
+    }
+}
+
+/// The storage server's time now, read afresh (never this host's clock, which may be wrong, or stopped while the
+/// machine slept). Err: why it couldn't be read.
+pub(crate) fn server_date(src: &ClockSrc) -> std::result::Result<jiff::Timestamp, String> {
+    let client = s3::http_client(src.plain).map_err(|e| format!("HTTP client: {e}"))?;
+    let url = format!("{}/{}", src.endpoint.trim_end_matches('/'), src.bucket);
     // (an unsigned HEAD of the bucket: whatever its status, the response carries the server's Date)
     let date = rt().block_on(async { client.head(&url).send().await.ok()?.headers().get("date")?.to_str().ok().map(str::to_string) })
-        .ok_or_else(|| stop("server-clock", "the storage server's clock couldn't be read (no Date header); nothing was deleted"))?;
-    let at = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(&date)
-        .map_err(|_| stop("server-clock", "the storage server's Date header doesn't parse; nothing was deleted"))?;
-    Ok(Clock { at: at + clock_shift(), mono })
+        .ok_or("no Date header")?;
+    let at = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(&date).map_err(|_| "the Date header doesn't parse")?;
+    Ok(at + clock_shift())
+}
+
+fn server_clock(c: &Conf) -> Result<Clock> {
+    let mono = std::time::Instant::now();
+    let at = server_date(&ClockSrc::of(c))
+        .map_err(|why| stop("server-clock", &format!("the storage server's clock couldn't be read ({why}); nothing was deleted")))?;
+    Ok(Clock { at, mono })
 }
 
 /// Tests only (hooks build): SBCLOUD_TEST_SERVER_CLOCK_SHIFT=DURATION moves the server's clock forward, so rows can
 /// age objects past the grace or the lock age (and the wait between marking a pack and deleting it, which rustic
 /// measures from the mark's own time, is shortened by as much).
+/// SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE=PATH: the shift is read from that file at each reading instead, so a row can
+/// move a running command's clock on (time passing while it was stopped).
 #[cfg(feature = "test-index-hooks")]
 fn clock_shift() -> jiff::SignedDuration {
-    let s = std::env::var("SBCLOUD_TEST_SERVER_CLOCK_SHIFT").ok().and_then(|v| retention::parse_duration(&v).ok()).unwrap_or(0);
+    let v = match std::env::var("SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE") {
+        Ok(f) => std::fs::read_to_string(f).ok().map(|s| s.trim().to_string()),
+        Err(_) => std::env::var("SBCLOUD_TEST_SERVER_CLOCK_SHIFT").ok(),
+    };
+    let s = v.and_then(|v| retention::parse_duration(&v).ok()).unwrap_or(0);
     jiff::SignedDuration::from_secs(s)
 }
 #[cfg(not(feature = "test-index-hooks"))]

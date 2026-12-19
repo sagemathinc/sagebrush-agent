@@ -3222,6 +3222,27 @@ itemrt20() { # (#1184) a lost HEAD is retried only when the prune removed nothin
   expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
 }
 
+# (volume $1: one base index file of over 10,000 blobs, which prune leaves as it is, from folder BIG)
+bigvol() {
+  mkdir -p BIG/many && python3 -c 'import os,sys
+for i in range(10500): open(os.path.join(sys.argv[1], "f%05d" % i), "w").write("unique %d %s\n" % (i, os.urandom(8).hex()))' BIG/many || return 1
+  ( export SBCLOUD_NAME=$1; set -e
+    $B init > /dev/null 2>&1
+    $B push BIG > /dev/null 2>&1
+    [ "$(s3 list repo/index/ | grep -c .)" = 1 ]
+  ) || { fail "the base volume (one index file of over 10,000 blobs) couldn't be made"; return 1; }
+}
+# (wait for the pause $1 of the push $2, then for a pack not in the listing $3 to be stored; prints it)
+pausedpack() {
+  local n
+  for _ in $(seq 1200); do [ -e "$1.ready" ] && break; kill -0 $2 2>/dev/null || break; sleep 0.1; done
+  [ -e "$1.ready" ] || { fail "the push never reached the pause"; return 1; }
+  for _ in $(seq 300); do
+    n=$(comm -13 <(echo "$3") <(packs) | head -1 | cut -d' ' -f1); [ -n "$n" ] && { echo "$n"; return 0; }; sleep 0.2
+  done
+  fail "no new pack was stored by the pause"; return 1
+}
+
 itemrt21() { # (#1184 Codex) a prune that replaces the index file a push wrote, before the push lists anything: the push
              # must not take the replacement for its own and retry. A volume whose only base index holds over 10,000
              # blobs (so prune leaves it as it is); a push of new content pauses after its packs and index file are
@@ -3230,13 +3251,7 @@ itemrt21() { # (#1184 Codex) a prune that replaces the index file a push wrote, 
              # no retry, HEAD unmoved and readable
   needhooks || return 1
   local v=$SBCLOUD_NAME-big hook="$PWD/pause-snap" rc g0
-  mkdir -p BIG/many && python3 -c 'import os,sys
-for i in range(10500): open(os.path.join(sys.argv[1], "f%05d" % i), "w").write("unique %d %s\n" % (i, os.urandom(8).hex()))' BIG/many || return 1
-  ( export SBCLOUD_NAME=$v; set -e
-    $B init > /dev/null 2>&1
-    $B push BIG > /dev/null 2>&1
-    [ "$(s3 list repo/index/ | grep -c .)" = 1 ]
-  ) || { fail "the base volume (one index file of over 10,000 blobs) couldn't be made"; return 1; }
+  bigvol "$v" || return 1
   g0=$(SBCLOUD_NAME=$v gen_n) || return 1
   head -c 400000 /dev/urandom > BIG/new; rm -f "$hook".*
   SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hook" $SBH push BIG > push.out 2>&1 & local pid=$!
@@ -3249,6 +3264,59 @@ for i in range(10500): open(os.path.join(sys.argv[1], "f%05d" % i), "w").write("
   [ $rc = 3 ] && ! grep -q "publishing again" push.out || { fail "the push exited $rc, wanted 3 with no retry (its index file was replaced)"; return 1; }
   [ "$(SBCLOUD_NAME=$v gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
   rm -rf R && SBCLOUD_NAME=$v $B pull --to R > /dev/null 2>&1 && [ "$(ls R/many | wc -l)" = 10500 ] || { fail "HEAD doesn't pull after the refused push"; return 1; }
+}
+
+itemrt22() { # (#1184) a push older than the prune grace doesn't publish: a push paused after its first packs, while
+             # the storage server's clock moves on 3 days (a stopped machine); released, it must exit 3, saying why,
+             # with HEAD unmoved and verifying
+  needhooks || return 1
+  local g0 rc hook="$PWD/pause-ix" shift="$PWD/shift" before; g0=$(gen_n) || return 1
+  before=$(packs) || return 1
+  echo 0s > "$shift"; head -c 300000 /dev/urandom > A/late; rm -f "$hook".*
+  SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  pausedpack "$hook" $pid "$before" > /dev/null || { kill $pid 2>/dev/null; wait $pid; return 1; }
+  echo 3d > "$shift"
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] && grep -q "older than the prune grace" push.out || { fail "the push exited $rc, wanted 3: older than the prune grace"; return 1; }
+  [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+}
+
+itemrt23() { # (#1184) a push publishes only with every pack it wrote still stored at its size: one of them removed
+             # while the push was paused (the clock unmoved) refuses the publish, exit 3, HEAD unmoved and verifying
+  needhooks || return 1
+  local g0 rc hook="$PWD/pause-ix" before gone; g0=$(gen_n) || return 1
+  before=$(packs) || return 1
+  head -c 300000 /dev/urandom > A/late2; rm -f "$hook".*
+  SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  gone=$(pausedpack "$hook" $pid "$before") || { kill $pid 2>/dev/null; wait $pid; return 1; }
+  s3 delete "$gone" || { touch "$hook.go"; wait $pid; fail "the pack couldn't be removed"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] && grep -q "aren't stored as written" push.out || { fail "the push exited $rc, wanted 3: a pack it wrote is gone"; return 1; }
+  [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+}
+
+itemrt24() { # (#1184) the age bound with a prune: on a volume whose base index prune leaves as it is, a push paused
+             # after its first packs while the storage server's clock moves on 3 days, and a prune (--immediate)
+             # runs that leaves HEAD as it is; released, the push must exit 3, with HEAD unmoved, verifying and pulling
+  needhooks || return 1
+  local v=$SBCLOUD_NAME-big hook="$PWD/pause-ix" shift="$PWD/shift" before rc g0
+  bigvol "$v" || return 1
+  g0=$(SBCLOUD_NAME=$v gen_n) || return 1
+  before=$(SBCLOUD_NAME=$v packs) || return 1
+  echo 0s > "$shift"; head -c 300000 /dev/urandom > BIG/new; rm -f "$hook".*
+  SBCLOUD_NAME=$v SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH push BIG > push.out 2>&1 & local pid=$!
+  SBCLOUD_NAME=$v pausedpack "$hook" $pid "$before" > /dev/null || { kill $pid 2>/dev/null; wait $pid; return 1; }
+  echo 3d > "$shift"
+  SBCLOUD_NAME=$v aged 3d $SBH --json prune "$v" --immediate --apply > pr.json 2> /dev/null || { touch "$hook.go"; wait $pid; fail "the prune failed"; return 1; }
+  [ "$(jget pr.json prune_result.packs_deleted)" -ge 1 ] && [ "$(jget pr.json prune_result.head_index_updated)" = False ] \
+    || { touch "$hook.go"; wait $pid; fail "the prune didn't run as this row needs (packs deleted $(jget pr.json prune_result.packs_deleted), HEAD's index list updated $(jget pr.json prune_result.head_index_updated)): the case isn't exercised"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] || { fail "the push exited $rc, wanted 3"; return 1; }
+  [ "$(SBCLOUD_NAME=$v gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  SBCLOUD_NAME=$v expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+  rm -rf R && SBCLOUD_NAME=$v $B pull --to R > /dev/null 2>&1 && [ "$(ls R/many | wc -l)" = 10500 ] || { fail "HEAD doesn't pull"; return 1; }
 }
 
 itemrt16() { # the negative of rt15: the same orphaned packs (a push killed after they landed) past the grace, with no
@@ -3434,9 +3502,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24})"

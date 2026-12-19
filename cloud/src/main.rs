@@ -942,9 +942,10 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
     let mine: Vec<String> = prune::written_index().into_iter().collect();
     // (read once: the index files they come from don't change; each is checked as stored before every attempt)
     let reused = reused_packs(s, base)?;
+    let named: std::collections::BTreeSet<String> = base.head.as_ref().map(|h| h.index.iter().cloned().collect()).unwrap_or_default();
     for attempt in 0..=INDEX_ONLY_RETRIES {
         index_only_rewrite_hook(&s.op, attempt);
-        if let Some(why) = publish_refusal(s, &reused)? {
+        if let Some(why) = publish_refusal(s, &reused, &named)? {
             out.put("head_retries", attempt);
             return Ok(Published::Refused(why));
         }
@@ -1072,19 +1073,23 @@ fn stat_packs(s: &Session, packs: &[(String, u64)], what: &'static str) -> Resul
 }
 
 /// Why this command may not publish now (None: it may), checked right before each compare-and-swap (#1184):
-/// - an index file it wrote (recorded as written) or loaded is no longer listed;
+/// - an index file it wrote (recorded as written), or one it loaded that `named` (the index list of the HEAD it began
+///   from) doesn't hold, is no longer listed;
 /// - a pack it reuses ([`reused_packs`]) isn't stored at its size;
 /// - it is older than the prune grace less [`PUBLISH_AGE_MARGIN`]: the storage server's clock now, read afresh, against
 ///   the earlier of its reading before this command's first write and the oldest LastModified of the packs it reuses.
 ///   Both are the server's clock, the one prune ages objects by; this host's is never used. A command that wrote
 ///   nothing has no reading, and doesn't publish;
 /// - a pack it wrote isn't stored at the size it wrote.
-fn publish_refusal(s: &Session, reused: &[(String, u64)]) -> Result<Option<String>> {
+fn publish_refusal(s: &Session, reused: &[(String, u64)], named: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
     let listed: std::collections::BTreeSet<String> = repo_index_ids(s)?.into_iter().collect();
     if let Some(gone) = prune::written_index().iter().find(|i| !listed.contains(*i)) {
         return Ok(Some(format!("an index file this command wrote ({}) is gone", short(gone))));
     }
-    if let Some(gone) = loaded_for_checks().and_then(|l| l.into_iter().find(|i| !listed.contains(i))) {
+    // (only those HEAD's list didn't name when it began: one HEAD names is removed only by a prune that moves HEAD,
+    //  which this command's compare-and-swap then loses, and the retry's own checks decide. One HEAD doesn't name (a
+    //  crashed or refused push's) can be removed, with its packs, while HEAD stays as it is)
+    if let Some(gone) = loaded_for_checks().and_then(|l| l.into_iter().find(|i| !named.contains(i) && !listed.contains(i))) {
         return Ok(Some(format!("an index file this command loaded ({}) is gone", short(&gone))));
     }
     let (gone, oldest) = stat_packs(s, reused, "the packs this command reuses")?;

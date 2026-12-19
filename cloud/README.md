@@ -448,10 +448,12 @@ once it repacks them or the unused-space tolerance allows)". A dry run may say "
 **`--immediate`** is for the hub after it lifted the volume's lock rule (a fresh-2FA "delete now"): no wait for the
 lock age, and no grace. It requires **`--no-push-in-flight`** (refused without it, a dry run included): only for the
 hub, when the VM is stopped and no VM credential is live, so no push can be in flight. It is an **exclusive offline
-run**: its safety rests on the caller withholding and enforcing write access to the volume (no live write
-credential), never on a statement. HEAD is read again right before the pack deletes, and if it moved since the
-prune's compare-and-swap every pack is kept and it exits 3; that catches some violations, not all (a push stalled
-between its last check and its compare-and-swap isn't seen). A `--grace` shorter than the 48 h default is refused
+run**, unsafe with any concurrent writer: its safety rests on the caller draining existing writes and withholding
+every other writer (VM, browser, hub) for the whole cleanup, enforced and verified per volume (no live write
+credential), never on a statement. HEAD is read again before each pack delete and compared with the HEAD this prune
+left (its own after its compare-and-swap, or the one it found if it didn't rewrite it); if it moved or can't be read,
+every pack left is kept and it exits 3. That is a tripwire that catches some violations, not all: it can't exclude a
+publish that lands after it, nor see a push stalled between its last check and its compare-and-swap. A `--grace` shorter than the 48 h default is refused
 unless `--no-push-in-flight` is given too, since a push's publish bound assumes the default.
 The hub never passes `--immediate` for Sagebrush host folders.
 

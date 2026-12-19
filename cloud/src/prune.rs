@@ -339,8 +339,25 @@ impl Gate {
         self.index_packs.iter().any(|(ix, packs)| !st.deleted_index.contains(ix) && packs.contains(hex))
     }
 
+    /// Whether HEAD, read now, is `expect` (snapshot, generation and index list). A read or parse error is "no".
+    fn head_is(&self, expect: &Head) -> bool {
+        rt().block_on(self.op.read("HEAD")).ok()
+            .and_then(|b| crate::parse_head(&b.to_vec()).ok())
+            .is_some_and(|h| {
+                let (mut a, mut b) = (h.index.clone(), expect.index.clone());
+                a.sort();
+                b.sort();
+                h.snapshot == expect.snapshot && h.generation == expect.generation && a == b && !h.index_missing
+            })
+    }
+
     /// Ok(false): the bucket refused (its lock), kept for the next run.
     fn delete(&self, key: &str) -> RusticResult<bool> {
+        // (tests, hooks build only: SBCLOUD_TEST_REFUSE_DELETE=index (or data) makes the bucket refuse those deletes)
+        #[cfg(feature = "test-index-hooks")]
+        if std::env::var("SBCLOUD_TEST_REFUSE_DELETE").is_ok_and(|k| key.contains(&format!("/{k}/"))) {
+            return Ok(false);
+        }
         match rt().block_on(self.op.delete(key)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(true),
@@ -418,19 +435,10 @@ impl Gate {
         // (a grace shorter than the default (--no-push-in-flight only) is outside the age bound that makes a push
         //  publishing after this prune's CAS harmless: HEAD is read once more, and if it isn't the one this prune
         //  left, every pack is kept, exit 3)
-        if !st.head_moved && !pending.is_empty() && self.ages.threshold() < crate::retention::GRACE_DEFAULT {
-            let expect = rewritten.clone().unwrap_or_else(|| head.clone());
-            let same = rt().block_on(self.op.read("HEAD")).ok()
-                .and_then(|b| crate::parse_head(&b.to_vec()).ok())
-                .is_some_and(|h| {
-                    let (mut a, mut b) = (h.index.clone(), expect.index.clone());
-                    a.sort();
-                    b.sort();
-                    h.snapshot == expect.snapshot && h.generation == expect.generation && a == b && !h.index_missing
-                });
-            if !same {
-                st.head_moved = true;
-            }
+        let reduced = self.ages.threshold() < crate::retention::GRACE_DEFAULT;
+        let expect = rewritten.clone().unwrap_or_else(|| head.clone());
+        if !st.head_moved && !pending.is_empty() && reduced && !self.head_is(&expect) {
+            st.head_moved = true;
         }
         if !st.head_moved && !pending.is_empty() {
             match self.unknown_index(&st) {
@@ -446,7 +454,13 @@ impl Gate {
         }
         // (tests: index/ listed again and HEAD read again, the packs not yet deleted)
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_RELIST");
+        let mut first = true;
         for (hex, key) in pending {
+            // (the reduced wait: HEAD read again before every pack delete, a tripwire for a writer that shouldn't be
+            //  there; once it moved, every pack left is kept, exit 3)
+            if !st.head_moved && reduced && !first && !self.head_is(&expect) {
+                st.head_moved = true;
+            }
             if st.head_moved {
                 self.keep(&mut st, "pack", &key, "head-moved");
             } else if keep_all {
@@ -458,6 +472,11 @@ impl Gate {
             } else if self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
                 st.packs_deleted += 1;
                 st.pack_bytes_deleted += self.sizes.get(&key).copied().unwrap_or(0);
+                if first {
+                    first = false;
+                    // (tests: one pack deleted, the others not yet)
+                    test_pause("SBCLOUD_TEST_PAUSE_AFTER_FIRST_PACK_DELETE");
+                }
             } else {
                 self.keep(&mut st, "pack", &key, "refused");
             }

@@ -31,8 +31,8 @@ pub(crate) const VM_DRIVEN_MIN: i64 = 7 * 86400;
 /// The margin added to the lock age before an unreferenced pack or index file may go: a push that crashed just
 /// before the lock boundary may resume later and reuse what it uploaded.
 pub(crate) const MARGIN: i64 = 48 * 3600;
-/// The default grace for objects no kept snapshot references (a push may be in flight): `--grace`'s default.
-#[cfg(test)]
+/// The default grace for objects no kept snapshot references (a push may be in flight): `--grace`'s default, and
+/// the shortest grace a run may use unless no writer can be mid-push (--no-push-in-flight).
 pub(crate) const GRACE_DEFAULT: i64 = 48 * 3600;
 /// A `bases/` registration older than this (by its LastModified, the server's clock) keeps nothing: every push
 /// refreshes its folder's registration (#1051), so this only drops folders gone quiet, and bounds what a hostile VM

@@ -467,16 +467,26 @@ impl Conf {
             trace("repo: index loaded at Full");
             return Ok(AnyRepo::Full(r));
         }
+        let from_ids = |ids: &[String]| match level {
+            Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees).map_err(|e| anyhow!("{e}")),
+            _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids).map_err(|e| anyhow!("{e}")),
+        };
         if let Some(ids) = ids.filter(|i| !i.is_empty()) {
-            let r = match level {
-                Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees),
-                _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids),
-            };
-            if let Ok(r) = r {
+            if let Ok(r) = from_ids(ids) {
+                loaded_index_add(ids);
                 trace(&format!("repo: index loaded at {level:?} (from HEAD's ids, no listing)"));
                 return Ok(r);
             }
         }
+        // (listed, then loaded from exactly what was listed, so the files loaded are known (#1184); a file gone
+        //  between the two (a prune) falls back to a plain listed load, whose files aren't known)
+        let listed = self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+        if let Ok(r) = from_ids(&listed) {
+            loaded_index_add(&listed);
+            trace(&format!("repo: index loaded at {level:?} (listed)"));
+            return Ok(r);
+        }
+        loaded_index_unknown();
         let r = match level {
             Level::Trees => AnyRepo::Trees(self.open()?.to_indexed_trees().map_err(|e| anyhow!("{e}"))?),
             _ => AnyRepo::Ids(self.open()?.to_indexed_ids().map_err(|e| anyhow!("{e}"))?),
@@ -489,10 +499,18 @@ impl Conf {
     fn indexed_from(&self, ids: Option<&[String]>) -> Result<Repository<rustic_core::IndexedFullStatus>> {
         if let Some(ids) = ids.filter(|i| !i.is_empty()) {
             if let Ok(i) = self.open()?.to_indexed_from_ids(ids) {
+                loaded_index_add(ids);
                 trace("repo: index loaded (from HEAD's ids, no listing)");
                 return Ok(i);
             }
         }
+        let listed = self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+        if let Ok(i) = self.open()?.to_indexed_from_ids(&listed) {
+            loaded_index_add(&listed);
+            trace("repo: index loaded (listed)");
+            return Ok(i);
+        }
+        loaded_index_unknown();
         let i = self.open()?.to_indexed().map_err(|e| anyhow!("{e}"))?;
         trace("repo: index loaded (listed)");
         Ok(i)
@@ -542,7 +560,7 @@ impl Conf {
         //  and a retried PUT after a lost answer is taken as done, #1044; deletes only through the prune's gate)
         let plan = s3::UploadPlan { create_only: true, ..s3::UploadPlan::default() };
         let be = s3::S3Backend::new(&d, plan).map_err(|e| anyhow!("S3 backend: {e}"))?;
-        let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(prune::Guarded::new(be, gate)), None);
+        let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(prune::Guarded::new(be, gate, prune::ClockSrc::of(self))), None);
         Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
@@ -865,6 +883,177 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
         Err(anyhow!("HEAD kept changing while read"))
     })
 }
+
+/// How many more times a HEAD whose compare-and-swap was lost only to an index-only rewrite is tried (#1183).
+const INDEX_ONLY_RETRIES: u32 = 3;
+
+/// Every index file any repository this process opened loaded: what a push may have deduplicated against (#1184).
+/// None: some load listed index/ without recording what it read, so the set isn't known.
+static LOADED_INDEX: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(Some(std::collections::BTreeSet::new()));
+
+fn loaded_index_add(ids: &[String]) {
+    if let Some(set) = LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.extend(ids.iter().cloned());
+    }
+}
+
+fn loaded_index_unknown() {
+    *LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn loaded_index() -> Option<std::collections::BTreeSet<String>> {
+    LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Publishes `new`, a child of `base` (the HEAD the command started from, as read with its ETag), by compare-and-swap.
+///
+/// A lost compare-and-swap is retried only when it was lost to an index-only rewrite (a prune setting HEAD's index list
+/// to the index files that remain, #1183), at most [`INDEX_ONLY_RETRIES`] times, each said with its reason. Before each
+/// retry, HEAD is read again (a conditional read, never the session's copy) and must name the same snapshot and
+/// generation, with the same host and time, as `base`; both that snapshot and `new`'s must exist; and `new`'s index
+/// list is rebuilt from a fresh listing of the repository's index files, which must still hold every index file this
+/// command wrote (recorded as written, so one a prune replaced is never mistaken for ours) and every one it loaded.
+/// So an index file the prune removed is never named again, and one the prune's list left out (written after it
+/// listed) is. Then the
+/// compare-and-swap is made against the ETag just read. Anything else (HEAD at another snapshot, generation or
+/// metadata, gone, first written by someone else, or an index file of this command's gone) is a real conflict or can't
+/// be shown safe: Published::Lost, and nothing is overwritten.
+///
+/// Before every attempt (the first included, a first HEAD too), [`publish_refusal`]: a push older than the prune
+/// grace allows, or one whose packs aren't all stored, never publishes (Published::Refused).
+fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Result<Published> {
+    let mut etag = base.etag.clone();
+    // (the index files this command wrote, as written, not as listed afterwards: a prune may have replaced one of them
+    //  before any listing here, and its replacement would look like ours, #1184 Codex)
+    let mine: Vec<String> = prune::written_index().into_iter().collect();
+    for attempt in 0..=INDEX_ONLY_RETRIES {
+        index_only_rewrite_hook(&s.op, attempt);
+        if let Some(why) = publish_refusal(s)? {
+            out.put("head_retries", attempt);
+            return Ok(Published::Refused(why));
+        }
+        if cas_head(&s.op, &new, etag.as_deref())? {
+            out.put("head_retries", attempt);
+            return Ok(Published::Head(new));
+        }
+        out.put("head_retries", attempt);
+        // (a first HEAD has no base to compare with: whoever wrote one first is a real conflict)
+        let Some(b) = &base.head else { return Ok(Published::Lost) };
+        if attempt == INDEX_ONLY_RETRIES {
+            out.say(format!("HEAD was rewritten on every one of {} tries; giving up", INDEX_ONLY_RETRIES + 1));
+            return Ok(Published::Lost);
+        }
+        let cur = read_head(&s.op, repair::repo_dir_of(s.c))?;
+        let Some(c) = cur.head.as_ref() else { return Ok(Published::Lost) };
+        if c.snapshot != b.snapshot || c.generation != b.generation || c.host != b.host || c.time != b.time {
+            return Ok(Published::Lost);
+        }
+        if !repair::snapshot_exists(s, &b.snapshot)? || !repair::snapshot_exists(s, &new.snapshot)? {
+            return Ok(Published::Lost);
+        }
+        let fresh = repo_index_ids(s)?;
+        if let Some(gone) = mine.iter().find(|i| !fresh.contains(i)) {
+            out.say(format!("an index file this push wrote ({}) is gone: HEAD isn't retried", short(gone)));
+            return Ok(Published::Lost);
+        }
+        // (retried only when the prune removed nothing this command could have used: every index file any of its
+        //  repositories loaded (what its backup deduplicated against) is still there. An index file still there
+        //  keeps every pack it names from the prune's deletes, #1184)
+        let Some(loaded) = loaded_index() else {
+            out.say("the index files this push loaded aren't known: HEAD isn't retried");
+            return Ok(Published::Lost);
+        };
+        if let Some(gone) = loaded.iter().find(|i| !fresh.contains(i)) {
+            out.say(format!("an index file this push loaded ({}) is gone: HEAD isn't retried", short(gone)));
+            return Ok(Published::Lost);
+        }
+        out.say(format!("index-only HEAD rewrite (same snapshot {}, generation {}): publishing again with the index \
+            files there now (retry {} of {INDEX_ONLY_RETRIES})", short(&b.snapshot), b.generation, attempt + 1));
+        new.index = fresh;
+        etag = cur.etag;
+    }
+    unreachable!("the loop returns on its last attempt")
+}
+
+/// What became of a publish (see [`publish_head`]).
+enum Published {
+    /// `new`, as published.
+    Head(Head),
+    /// Someone else moved HEAD, or a retry can't be shown safe.
+    Lost,
+    /// This command may not publish at all (see [`publish_refusal`]): why.
+    Refused(String),
+}
+
+/// How much younger than the prune grace a push must be when it publishes: more than the longest gap between this
+/// check and the compare-and-swap (a store call, with its retries, is bounded well under an hour) plus any difference
+/// between the storage server's clocks.
+const PUBLISH_AGE_MARGIN: i64 = 6 * 3600;
+
+/// Why this command may not publish now (None: it may), checked right before each compare-and-swap (#1184):
+/// - it is older than the prune grace less [`PUBLISH_AGE_MARGIN`]: the storage server's clock now, read afresh, against
+///   its reading before this command's first write. Both are the server's clock, the one prune ages objects by; this
+///   host's is never used. A command that wrote nothing has no reading, and doesn't publish;
+/// - a pack it wrote isn't stored at the size it wrote (each is checked).
+fn publish_refusal(s: &Session) -> Result<Option<String>> {
+    let Some(start) = prune::write_start() else {
+        return Ok(Some("this command's start on the storage server's clock isn't known".into()));
+    };
+    let now = prune::server_date(&prune::ClockSrc::of(s.c)).map_err(|why| anyhow!("the storage server's clock couldn't be read before publishing ({why}); HEAD wasn't moved"))?;
+    let (age, bound) = (now.as_second() - start.as_second(), retention::GRACE_DEFAULT - PUBLISH_AGE_MARGIN);
+    if age >= bound {
+        return Ok(Some(format!("this command began {} h ago by the storage server's clock: older than the prune grace \
+            allows for publishing ({} h)", age / 3600, bound / 3600)));
+    }
+    let packs = prune::written_packs();
+    let dir = format!("{}data/", repair::repo_dir_of(s.c));
+    let missing: Vec<String> = rt().block_on(async {
+        let mut bad = Vec::new();
+        let all: Vec<(String, u64)> = packs.into_iter().collect();
+        for chunk in all.chunks(32) {
+            let mut set = tokio::task::JoinSet::new();
+            for (id, size) in chunk.iter().cloned() {
+                let (op, key) = (s.op.clone(), format!("{dir}{}/{id}", &id[..2]));
+                set.spawn(async move {
+                    match op.stat(&key).await {
+                        Ok(m) if m.content_length() == size => Ok(None),
+                        Ok(_) => Ok(Some(id)),
+                        Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(Some(id)),
+                        Err(e) => Err(anyhow!("checking the packs this command wrote: {}", e.kind())),
+                    }
+                });
+            }
+            while let Some(r) = set.join_next().await {
+                if let Some(id) = r.map_err(|e| anyhow!("checking the packs this command wrote: {e}"))?? {
+                    bad.push(id);
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(bad)
+    })?;
+    if let Some(id) = missing.first() {
+        return Ok(Some(format!("{} of the packs this command wrote (one is {}) aren't stored as written", missing.len(), short(id))));
+    }
+    Ok(None)
+}
+
+/// Tests only: SBCLOUD_TEST_INDEX_ONLY_REWRITE=once (before the first publish attempt) or =always (before every one)
+/// rewrites HEAD as a prune that listed the index files before this push wrote its own would: the same snapshot,
+/// generation, host and time, its index list reversed (another body, so another ETag) and so without this push's.
+#[cfg(feature = "test-index-hooks")]
+fn index_only_rewrite_hook(op: &opendal::Operator, attempt: u32) {
+    match std::env::var("SBCLOUD_TEST_INDEX_ONLY_REWRITE").as_deref() {
+        Ok("always") => {}
+        Ok("once") if attempt == 0 => {}
+        _ => return,
+    }
+    if let Ok(HeadRef { head: Some(mut h), etag }) = read_head_inner(op) {
+        h.index.reverse();
+        let _ = cas_head(op, &h, etag.as_deref());
+    }
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn index_only_rewrite_hook(_: &opendal::Operator, _: u32) {}
 
 /// Ok(false): someone moved HEAD first (412).
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
@@ -1464,6 +1653,10 @@ fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir:
 /// parent's tree at that path is the comparison. A sub-path folder keeps no local index, so nothing is trusted by
 /// record there: every file that looks changed is read.
 fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+    // (tests: the index this backup deduplicates against is loaded, nothing is uploaded yet; a prune may run here)
+    if !plan {
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_BACKUP");
+    }
     // (a clock probe this CLI made and a crash left behind is never backed up as one of the person's files, nor counted
     //  as a change (#884): removed first, by its recorded name only, on every backup path, dry or resumed)
     #[cfg(unix)]
@@ -2218,6 +2411,9 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
                    reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
                    needs an index repair that can rewrite index files");
         }
+        // (loaded by listing: the files this push may deduplicate against aren't recorded, so a lost HEAD is never
+        //  retried, #1184)
+        loaded_index_unknown();
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {
@@ -2242,10 +2438,13 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
     let index = repo_index_ids(s)?;
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
-    if !cas_head(&s.op, &new, h.etag.as_deref())? {
-        return Ok(Err(Stale(format!(
-            "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
-    }
+    let new = match publish_head(s, new, h, out)? {
+        Published::Head(new) => new,
+        Published::Lost => return Ok(Err(Stale(format!(
+            "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id))))),
+        Published::Refused(why) => return Ok(Err(Stale(format!(
+            "{why}: snapshot {} is stored but is not HEAD. Push again.", short(&id))))),
+    };
     set_base(s.c, &dir, &id)?;
     report_skips(out);
     out.say(format!("pushed: {}", plan_line(&snap)));
@@ -3627,9 +3826,11 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
     let index = repo_index_ids(s)?;
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index };
-    if !cas_head(&s.op, &new, h.etag.as_deref())? {
-        return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id)))));
-    }
+    let new = match publish_head(s, new, h, out)? {
+        Published::Head(new) => new,
+        Published::Lost => return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
+        Published::Refused(why) => return Ok(Err(Stale(format!("{why}: snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
+    };
     out.say(format!("HEAD {} -> {} (generation {})", short(&head.snapshot), short(&id), new.generation));
     out.put("head", &new);
     Ok(Ok(new))
@@ -6475,6 +6676,13 @@ mod forget_flag_tests {
         assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--prune"]).is_err());
         assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--keep-last", "9"]).is_err());
         assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "yearly"]).is_err());
+    }
+
+    #[test]
+    fn the_publish_bound_is_the_default_grace_less_its_margin() {
+        // (the push's bound and prune's default grace are one value: --grace's default parses to it)
+        assert_eq!(retention::parse_duration(DEFAULT_GRACE).unwrap(), retention::GRACE_DEFAULT);
+        assert!(PUBLISH_AGE_MARGIN >= 3600 && PUBLISH_AGE_MARGIN < retention::GRACE_DEFAULT / 2);
     }
 
     #[test]

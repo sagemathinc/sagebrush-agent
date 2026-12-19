@@ -2758,17 +2758,17 @@ itempr4() { # no --json object of a failed push uses a path as a key (the #1081 
   chmod 755 A/path; chmod 644 A/error/class A/unreadable_total
   [ $rc = 1 ] || { fail "the push exited $rc, wanted 1"; return 1; }
   [ "$(jget pr.json unreadable_total)" = 3 ] || { fail "unreadable_total: $(jget pr.json unreadable_total)"; return 1; }
-  keys_only pr.json error unreadable unreadable_total path class > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
+  keys_only pr.json error unreadable unreadable_total path class head_retries > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
   $B --json push A --skip-larger-than 2 --fail-on-skip > ps.json 2> ps.err; rc=$?
   [ $rc = 1 ] || { fail "the --fail-on-skip push exited $rc, wanted 1"; return 1; }
-  keys_only ps.json error skipped skipped_total path class > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
+  keys_only ps.json error skipped skipped_total path class head_retries > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
   # (a push that keeps HEAD's versions, and a pull that reports them stale)
   rm -rf A/error A/path A/unreadable_total
   head -c 3000 /dev/urandom > A/old && backdate A/old && expect 0 $B push A || return 1
   head -c 4000 /dev/urandom > A/old
   expect 0 $B --json push A --skip-larger-than 1K || return 1
   cp out.txt ps.json; [ "$(jget ps.json skipped_total)" -gt 0 ] || { fail "no skipped files reported"; return 1; }
-  keys_only ps.json head summary skipped skipped_total path class kept generation host index snapshot time \
+  keys_only ps.json head summary skipped skipped_total path class kept generation host index snapshot time head_retries \
     $(python3 -c 'import json,sys; print(" ".join((json.load(open(sys.argv[1])).get("summary") or {}).keys()))' ps.json) > bad.txt \
     || { fail "push: keys that aren't field names: $(cat bad.txt)"; return 1; }
   expect 0 $B --json pull --to P || return 1
@@ -3155,10 +3155,11 @@ PY
 
 itemrt15() { # a prune during a push (SA 12574), the order made certain by a hook: the push's packs and snapshot are
              # stored and it waits before moving HEAD; a forget --policy home --prune --no-lock-age then deletes no
-             # pack (the grace) and keeps the 3 newest saves. The released push then loses its CAS to the prune's
-             # update of HEAD's index list (same snapshot and generation, new ETag): exit 3, HEAD unchanged, nothing
-             # deleted. (A retry of that CAS in push is a follow-up after #1131.) The next push moves HEAD (4 saves:
-             # it and those 3), HEAD verifies, a fresh pull is byte-identical, and the next forget keeps the 3 newest
+             # pack (the grace), keeps the 3 newest saves and updates HEAD's index list (same snapshot and generation,
+             # new ETag). The released push loses its compare-and-swap to that index-only rewrite, reads HEAD again,
+             # finds the same snapshot and generation, and publishes with the index files there now (#1183, SA 12592):
+             # exit 0, 4 saves (it and those 3), generation +1, HEAD verifies, a pull by a client with no cache of its
+             # own is byte-identical, and the next forget keeps the 3 newest
   needhooks || return 1
   pushes 3 || return 1 # (with setup's push, 4 saves)
   local h0 g0 n0 hook="$PWD/pause-head"; h0=($(logids)) || { fail "log failed"; return 1; }
@@ -3170,33 +3171,197 @@ itemrt15() { # a prune during a push (SA 12574), the order made certain by a hoo
   SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hook" $SBH push A > push.out 2>&1 & local pid=$!
   local release='touch "$hook.go"; wait $pid'
   for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
-  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; tail -n 3 push.out; fail "the push never reached the pause before HEAD"; return 1; }
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the push never reached the pause before HEAD"; return 1; }
   local g n k
   g=$(gen_n) || { eval "$release"; return 1; }
   [ "$g" = "$g0" ] || { eval "$release"; fail "HEAD moved before the pause (generation $g0 -> $g)"; return 1; }
   n=$(s3 list repo/data/ | grep -c .)
   [ "$n" -gt "$n0" ] || { eval "$release"; fail "no new pack landed before the pause ($n0 -> $n)"; return 1; }
   expect 0 $SBH --json forget "$SBCLOUD_NAME" --policy home --prune --no-lock-age --apply || { eval "$release"; return 1; }
-  [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] || { eval "$release"; fail "a pack was deleted while a push was uploading: $(jget out.txt prune_result)"; return 1; }
+  [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] || { eval "$release"; fail "a pack was deleted while a push was uploading"; return 1; }
+  [ "$(jget out.txt prune_result.head_index_updated)" = True ] || { eval "$release"; fail "the prune didn't update HEAD's index list: the race isn't the one this row is about"; return 1; }
   k=($(logids)) || { eval "$release"; fail "log failed"; return 1; }
   [ "${k[*]}" = "${h0[*]:0:3}" ] || { eval "$release"; fail "forget kept ${k[*]}, not the newest 3 of ${h0[*]}"; return 1; }
   touch "$hook.go"; wait $pid; local rc=$?
-  [ $rc = 3 ] && grep -q "someone pushed first" push.out || { tail -n 3 push.out; fail "the paused push exited $rc, wanted 3 (its CAS lost to the prune's index-list update)"; return 1; }
-  g=$(gen_n) || return 1
-  [ "$g" = "$g0" ] || { fail "HEAD moved although the push lost (generation $g0 -> $g)"; return 1; }
-  k=($(logids)) || { fail "log failed"; return 1; }
-  [ "${k[*]}" = "${h0[*]:0:3}" ] || { fail "after the lost push: ${k[*]}, wanted ${h0[*]:0:3}"; return 1; }
-  expect 0 $B push A || { fail "the push after the lost one failed"; return 1; }
+  [ $rc = 0 ] && grep -q "index-only HEAD rewrite" push.out || { fail "the paused push exited $rc, wanted 0 after an index-only retry"; return 1; }
   k=($(logids)) || { fail "log failed"; return 1; }
   [ "${#k[@]}" = 4 ] && [ "${k[*]:1:3}" = "${h0[*]:0:3}" ] || { fail "after the push: ${k[*]}, wanted a new HEAD then ${h0[*]:0:3}"; return 1; }
   g=$(gen_n) || return 1
   [ "$g" = $((g0 + 1)) ] || { fail "HEAD's generation is $g, wanted $((g0 + 1))"; return 1; }
-  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify: $(tail -n 2 out.txt)"; return 1; }
-  rm -rf P && expect 0 $B pull --to P || return 1
-  diff -r A P > /dev/null || { fail "the pull after the race isn't byte-identical"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+  freshpull A || return 1
   expect 0 $B --json forget "$SBCLOUD_NAME" --policy home --apply || return 1
   local k2; k2=($(logids)) || { fail "log failed"; return 1; }
   [ "${k2[*]}" = "${k[*]:0:3}" ] || { fail "the second forget kept ${k2[*]}, not the newest 3 of ${k[*]}"; return 1; }
+}
+
+# (a client with no state or cache of its own pulls the volume; it must be byte-identical to folder $1)
+freshpull() { local hm="$PWD/fresh-$RANDOM/home"; mkdir -p "$hm" && chmod 700 "$hm" || return 1
+  rm -rf FP && HOME="$hm" $B pull --to FP > /dev/null 2>&1 || { fail "a pull by a new client failed"; return 1; }
+  diff -r "$1" FP > /dev/null || { fail "a pull by a new client isn't byte-identical"; return 1; }; }
+
+itemrt18() { # (#1183, SA 12592) a real competing save during the pause is never overwritten: another client pushes (HEAD
+             # moves to its snapshot, generation +1) while a push waits before HEAD; the released push exits 3 and HEAD
+             # stays the other client's
+  needhooks || return 1
+  local hook="$PWD/pause-head" g0 hm="$PWD/other/home" w
+  g0=$(gen_n) || return 1
+  mkdir -p "$hm" && chmod 700 "$hm" || return 1
+  HOME="$hm" $B pull --to Q > /dev/null 2>&1 || { fail "the other client's pull failed"; return 1; }
+  echo mine > A/mine; rm -f "$hook".*
+  SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the push never reached the pause before HEAD"; return 1; }
+  echo theirs > Q/theirs
+  HOME="$hm" $B push Q > /dev/null 2>&1 || { touch "$hook.go"; wait $pid; fail "the other client's push failed"; return 1; }
+  w=$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')
+  touch "$hook.go"; wait $pid; local rc=$?
+  [ $rc = 3 ] && ! grep -q "index-only HEAD rewrite" push.out || { fail "the paused push exited $rc after a real competing save, wanted 3 with no retry"; return 1; }
+  [ "$(gen_n)" = $((g0 + 1)) ] || { fail "HEAD's generation isn't the other client's"; return 1; }
+  [ "$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')" = "$w" ] || { fail "the other client's HEAD was overwritten"; return 1; }
+}
+
+itemrt19() { # (#1183, SA 12592) the other order, and the bound: a prune that listed the index files before this push wrote
+             # its own rewrites HEAD's index list without them (simulated: SBCLOUD_TEST_INDEX_ONLY_REWRITE=once); the
+             # push retries with the index files there now, its own among them, and a new client's pull is
+             # byte-identical. With a rewrite before every attempt (=always), the push gives up after the bounded
+             # retries: exit 3, HEAD unmoved
+  needhooks || return 1
+  pushes 2 || return 1
+  local g0 rc; g0=$(gen_n) || return 1
+  echo once > A/once
+  SBCLOUD_TEST_INDEX_ONLY_REWRITE=once $SBH push A > push.out 2>&1; rc=$?
+  [ $rc = 0 ] && [ "$(grep -c 'index-only HEAD rewrite' push.out)" = 1 ] || { fail "with one index-only rewrite the push exited $rc, wanted 0 after one retry"; return 1; }
+  [ "$(gen_n)" = $((g0 + 1)) ] || { fail "the generation didn't move by one"; return 1; }
+  freshpull A || return 1
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+  echo always > A/always
+  SBCLOUD_TEST_INDEX_ONLY_REWRITE=always $SBH push A > push.out 2>&1; rc=$?
+  [ $rc = 3 ] && [ "$(grep -c 'index-only HEAD rewrite' push.out)" = 3 ] && grep -q "giving up" push.out \
+    || { fail "with a rewrite before every attempt the push exited $rc, wanted 3 after 3 retries"; return 1; }
+  [ "$(gen_n)" = $((g0 + 1)) ] || { fail "HEAD moved although the push gave up"; return 1; }
+}
+
+itemrt20() { # (#1184) a lost HEAD is retried only when the prune removed nothing the push could have used: a save is
+             # forgotten, then a push of the same content (deduplicated against the forgotten save's pack) waits
+             # after loading its index and before its backup; a prune deletes that pack and the index file that named
+             # it; the released push loses its compare-and-swap and must exit 3, not retry: HEAD unmoved and verifying
+  needhooks || return 1
+  head -c 300000 /dev/urandom > old.bin && cp old.bin A/old && expect 0 $B push A || return 1
+  rm A/old && expect 0 $B push A || return 1
+  expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+  local g0 s0 rc hook="$PWD/pause-backup"; g0=$(gen_n) || return 1
+  s0=$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')
+  cp old.bin A/old; rm -f "$hook".*
+  SBCLOUD_TEST_PAUSE_BEFORE_BACKUP="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the push never reached the pause before its backup"; return 1; }
+  aged 3d $SBH --json prune "$SBCLOUD_NAME" --immediate --no-push-in-flight --apply > pr.json 2> /dev/null || { touch "$hook.go"; wait $pid; fail "the prune failed"; return 1; }
+  [ "$(jget pr.json prune_result.packs_deleted)" -gt 0 ] && [ "$(jget pr.json prune_result.head_index_updated)" = True ] \
+    || { touch "$hook.go"; wait $pid; fail "the prune deleted no pack or didn't update HEAD's index list: the case isn't exercised"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] && ! grep -q "publishing again" push.out || { fail "the push exited $rc, wanted 3 with no retry (it used a pack the prune deleted)"; return 1; }
+  [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  [ "$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')" = "$s0" ] || { fail "HEAD names another snapshot"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+}
+
+# (volume $1: one base index file of over 10,000 blobs, which prune leaves as it is, from folder BIG)
+bigvol() {
+  mkdir -p BIG/many && python3 -c 'import os,sys
+for i in range(10500): open(os.path.join(sys.argv[1], "f%05d" % i), "w").write("unique %d %s\n" % (i, os.urandom(8).hex()))' BIG/many || return 1
+  ( export SBCLOUD_NAME=$1; set -e
+    $B init > /dev/null 2>&1
+    $B push BIG > /dev/null 2>&1
+    [ "$(s3 list repo/index/ | grep -c .)" = 1 ]
+  ) || { fail "the base volume (one index file of over 10,000 blobs) couldn't be made"; return 1; }
+}
+# (wait for the pause $1 of the push $2, then for a pack not in the listing $3 to be stored; prints it)
+pausedpack() {
+  local n
+  for _ in $(seq 1200); do [ -e "$1.ready" ] && break; kill -0 $2 2>/dev/null || break; sleep 0.1; done
+  [ -e "$1.ready" ] || { fail "the push never reached the pause"; return 1; }
+  for _ in $(seq 300); do
+    n=$(comm -13 <(echo "$3") <(packs) | head -1 | cut -d' ' -f1); [ -n "$n" ] && { echo "$n"; return 0; }; sleep 0.2
+  done
+  fail "no new pack was stored by the pause"; return 1
+}
+
+itemrt21() { # (#1184 Codex) a prune that replaces the index file a push wrote, before the push lists anything: the push
+             # must not take the replacement for its own and retry. A volume whose only base index holds over 10,000
+             # blobs (so prune leaves it as it is); a push of new content pauses after its packs and index file are
+             # stored, before its snapshot; a prune (the clock 3 days on) rebuilds that small index file into one that
+             # marks the push's packs for deletion, and updates HEAD's index list; the released push must exit 3 with
+             # no retry, HEAD unmoved and readable
+  needhooks || return 1
+  local v=$SBCLOUD_NAME-big hook="$PWD/pause-snap" rc g0
+  bigvol "$v" || return 1
+  g0=$(SBCLOUD_NAME=$v gen_n) || return 1
+  head -c 400000 /dev/urandom > BIG/new; rm -f "$hook".*
+  SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hook" $SBH push BIG > push.out 2>&1 & local pid=$!
+  for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the push never reached the pause before its snapshot"; return 1; }
+  SBCLOUD_NAME=$v aged 3d $SBH --json prune "$v" --no-lock-age --apply > pr.json 2> /dev/null || { touch "$hook.go"; wait $pid; fail "the prune failed"; return 1; }
+  [ "$(jget pr.json prune_result.head_index_updated)" = True ] && [ "$(jget pr.json prune_result.index_files_deleted)" -ge 1 ] \
+    || { touch "$hook.go"; wait $pid; fail "the prune didn't replace an index file and update HEAD's list: the case isn't exercised"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] && ! grep -q "publishing again" push.out || { fail "the push exited $rc, wanted 3 with no retry (its index file was replaced)"; return 1; }
+  [ "$(SBCLOUD_NAME=$v gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  rm -rf R && SBCLOUD_NAME=$v $B pull --to R > /dev/null 2>&1 && [ "$(ls R/many | wc -l)" = 10500 ] || { fail "HEAD doesn't pull after the refused push"; return 1; }
+}
+
+itemrt22() { # (#1184) a push older than the prune grace doesn't publish: a push paused after its first packs, while
+             # the storage server's clock moves on 3 days (a stopped machine); released, it must exit 3, saying why,
+             # with HEAD unmoved and verifying
+  needhooks || return 1
+  local g0 rc hook="$PWD/pause-ix" shift="$PWD/shift" before; g0=$(gen_n) || return 1
+  before=$(packs) || return 1
+  echo 0s > "$shift"; head -c 300000 /dev/urandom > A/late; rm -f "$hook".*
+  SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  pausedpack "$hook" $pid "$before" > /dev/null || { kill $pid 2>/dev/null; wait $pid; return 1; }
+  echo 3d > "$shift"
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] && grep -q "older than the prune grace" push.out || { fail "the push exited $rc, wanted 3: older than the prune grace"; return 1; }
+  [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+}
+
+itemrt23() { # (#1184) a push publishes only with every pack it wrote still stored at its size: one of them removed
+             # while the push was paused (the clock unmoved) refuses the publish, exit 3, HEAD unmoved and verifying
+  needhooks || return 1
+  local g0 rc hook="$PWD/pause-ix" before gone; g0=$(gen_n) || return 1
+  before=$(packs) || return 1
+  head -c 300000 /dev/urandom > A/late2; rm -f "$hook".*
+  SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  gone=$(pausedpack "$hook" $pid "$before") || { kill $pid 2>/dev/null; wait $pid; return 1; }
+  s3 delete "$gone" || { touch "$hook.go"; wait $pid; fail "the pack couldn't be removed"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] && grep -q "aren't stored as written" push.out || { fail "the push exited $rc, wanted 3: a pack it wrote is gone"; return 1; }
+  [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+}
+
+itemrt24() { # (#1184) the age bound with a prune: on a volume whose base index prune leaves as it is, a push paused
+             # after its first packs while the storage server's clock moves on 3 days, and a prune (--immediate
+             # --no-push-in-flight, misused here: the push must still refuse)
+             # runs that leaves HEAD as it is; released, the push must exit 3, with HEAD unmoved, verifying and pulling
+  needhooks || return 1
+  local v=$SBCLOUD_NAME-big hook="$PWD/pause-ix" shift="$PWD/shift" before rc g0
+  bigvol "$v" || return 1
+  g0=$(SBCLOUD_NAME=$v gen_n) || return 1
+  before=$(SBCLOUD_NAME=$v packs) || return 1
+  echo 0s > "$shift"; head -c 300000 /dev/urandom > BIG/new; rm -f "$hook".*
+  SBCLOUD_NAME=$v SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH push BIG > push.out 2>&1 & local pid=$!
+  SBCLOUD_NAME=$v pausedpack "$hook" $pid "$before" > /dev/null || { kill $pid 2>/dev/null; wait $pid; return 1; }
+  echo 3d > "$shift"
+  SBCLOUD_NAME=$v aged 3d $SBH --json prune "$v" --immediate --no-push-in-flight --apply > pr.json 2> /dev/null || { touch "$hook.go"; wait $pid; fail "the prune failed"; return 1; }
+  [ "$(jget pr.json prune_result.packs_deleted)" -ge 1 ] && [ "$(jget pr.json prune_result.head_index_updated)" = False ] \
+    || { touch "$hook.go"; wait $pid; fail "the prune didn't run as this row needs (packs deleted $(jget pr.json prune_result.packs_deleted), HEAD's index list updated $(jget pr.json prune_result.head_index_updated)): the case isn't exercised"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] || { fail "the push exited $rc, wanted 3"; return 1; }
+  [ "$(SBCLOUD_NAME=$v gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  SBCLOUD_NAME=$v expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+  rm -rf R && SBCLOUD_NAME=$v $B pull --to R > /dev/null 2>&1 && [ "$(ls R/many | wc -l)" = 10500 ] || { fail "HEAD doesn't pull"; return 1; }
 }
 
 itemrt16() { # the negative of rt15: the same orphaned packs (a push killed after they landed) past the grace, with no
@@ -3418,11 +3583,17 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
   local g k n; g=$(gen)
   for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
   packs > pb.txt || { fail "listing packs failed"; return 1; }
-  SB_TEST_FAIL_PACK=2 $SBH push A > out.txt 2> err.txt && { fail "a push whose second pack failed succeeded"; return 1; }
-  packs > p0.txt || { fail "listing packs failed"; return 1; }
-  # (what the failed push stored before it stopped: the resume must adopt it, not upload it again)
-  local landed; landed=$(comm -13 pb.txt p0.txt | awk '{s+=$2} END {print s+0}')
-  [ "$landed" -gt 0 ] || { fail "the failed push stored no pack: nothing to adopt"; return 1; }
+  # (uploads run concurrently: a failure injected at pack N can cancel the packs still in flight before it, so a
+  #  push failed early may store nothing. The failure moves later until one stored something to adopt)
+  local landed=0 f
+  for f in 2 3 4 5; do
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
+    packs > p0.txt || { fail "listing packs failed"; return 1; }
+    # (what the failed pushes stored before they stopped: the resume must adopt it, not upload it again)
+    landed=$(comm -13 pb.txt p0.txt | awk '{s+=$2} END {print s+0}')
+    [ "$landed" -gt 0 ] && break
+  done
+  [ "$landed" -gt 0 ] || { fail "the failed pushes stored no pack: nothing to adopt"; return 1; }
   s3 list repo/index/ | sort > i0.txt || { fail "listing index files failed"; return 1; }
   [ -s i0.txt ] || { fail "no index file before the resume"; return 1; }
   : > i0.sha; while read -r k n; do s3 get "$k" | sha256sum | sed "s#-#$k#" >> i0.sha || return 1; done < i0.txt
@@ -3523,9 +3694,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rtm1 rtm2 rtm3 co1 co2 co3 co4 co5 co6 co7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rtm1 rtm2 rtm3 co1 co2 co3 co4 co5 co6 co7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

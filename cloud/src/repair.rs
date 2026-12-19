@@ -51,6 +51,10 @@ impl Verify {
 }
 
 /// The repository's directory under the operator's root (the volume's prefix).
+pub(crate) fn repo_dir_of(c: &Conf) -> &'static str {
+    repo_dir(c)
+}
+
 fn repo_dir(c: &Conf) -> &'static str {
     if c.vid.is_some() { "" } else { "repo/" }
 }

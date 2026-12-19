@@ -3051,13 +3051,55 @@ itemrt4() { # squash on the plain layout with --immediate --no-push-in-flight: r
   diff -r A P > /dev/null || fail "the pull after the squash isn't byte-identical"
 }
 
+itemrtm1() { # --max-unused must be below 100%: refused before anything changes (no snapshot dropped, no lease left),
+             # and a valid run afterwards isn't blocked by a lease
+  head -c 200000 /dev/urandom > A/a && expect 0 $B push A || return 1
+  echo b > A/b && expect 0 $B push A || return 1
+  s3 list "" > before.txt || { fail "listing failed"; return 1; }
+  local m ids; ids=$(logids)
+  for m in 100% 150%; do
+    expect 2 $B forget "$SBCLOUD_NAME" --keep-last 1 --prune --max-unused $m --apply || return 1
+    grep -q "below 100%" err.txt || { fail "--max-unused $m: $(cat err.txt)"; return 1; }
+    expect 2 $B prune "$SBCLOUD_NAME" --max-unused $m --apply || return 1
+  done
+  s3 list "" > after.txt; cmp -s before.txt after.txt || { diff before.txt after.txt | head -n 5; fail "a refused --max-unused changed the volume"; return 1; }
+  s3 get prune.lock > /dev/null 2>&1; [ $? = 3 ] || { fail "the lease was left behind"; return 1; }
+  [ "$(logids)" = "$ids" ] || { fail "a refused run changed the history"; return 1; }
+  expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --prune --max-unused unlimited --apply || return 1
+  s3 get prune.lock > /dev/null 2>&1; [ $? = 3 ] || { fail "the lease was left behind after a run"; return 1; }
+}
+
+itemrtm2() { # a dropped snapshot whose data shares a pack with HEAD, not repacked (--max-unused unlimited): even with
+             # --immediate --no-push-in-flight the bytes stay in that pack, so the run says "hidden", not "removed"
+  head -c 100000 /dev/urandom > A/keep && head -c 100000 /dev/urandom > A/drop && expect 0 $B push A || return 1
+  rm A/drop && expect 0 $B push A || return 1
+  expect 0 $B --json forget "$SBCLOUD_NAME" --keep-last 1 --prune --max-unused unlimited --immediate --no-push-in-flight || return 1
+  [ "$(jget out.txt removal.state)" = hidden ] || { fail "dry run: $(jget out.txt removal)"; return 1; }
+  expect 0 $B --json forget "$SBCLOUD_NAME" --keep-last 1 --prune --max-unused unlimited --immediate --no-push-in-flight --apply || return 1
+  [ "$(jget out.txt removal.state)" = hidden ] || { fail "said removed while the shared pack holds the bytes: $(jget out.txt removal)"; return 1; }
+  expect 0 $B pull --to P || return 1
+  diff -r A P > /dev/null || fail "the pull isn't byte-identical"
+}
+
+itemrtm3() { # packs marked by an earlier prune and deleted by an immediate squash: "removed" (nothing unused is left),
+             # not "hidden" from counting the marked packs' unused bytes
+  needhooks || return 1
+  local i
+  for i in 1 2 3; do head -c 100000 /dev/urandom > A/v && expect 0 $B push A || return 1; done
+  expect 0 aged 3d $SBH forget "$SBCLOUD_NAME" --keep-last 2 --prune --apply || return 1
+  expect 0 aged 3d $SBH --json squash "$SBCLOUD_NAME" --prune --immediate --no-push-in-flight --apply || return 1
+  [ "$(jget out.txt removal.state)" = removed ] || { fail "said hidden though nothing unused is left: $(jget out.txt removal)"; return 1; }
+  expect 0 $B pull --to P || return 1
+  diff -r A P > /dev/null || fail "the pull isn't byte-identical"
+}
+
 itemrt5() { # squash without --immediate: "removed from history now; the bytes stay ... until DATE"; the next prunes
             # repack with max-unused 0 until done (a kept pack can't still hold the dropped blobs), then pull
   needhooks || return 1
   head -c 200000 /dev/urandom > A/s && head -c 200000 /dev/urandom > A/t && expect 0 $B push A || return 1
   rm A/s && expect 0 $B push A || return 1
   expect 0 $SBH squash "$SBCLOUD_NAME" --apply || return 1
-  grep -q "removed from history now; the bytes stay in storage, readable only with this volume's password, until 20" out.txt \
+  grep -q "removed from history now; the bytes stay in storage, readable only with this volume's password, at least until 20" out.txt \
     || { fail "the squash doesn't say when: $(tail -n 2 out.txt)"; return 1; }
   s3 get forgotten.json | grep -q '"purge":true' || { fail "the squash left no purge for the next prune"; return 1; }
   expect 0 aged 3d $SBH prune "$SBCLOUD_NAME" --apply || return 1
@@ -3822,9 +3864,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 co1 co2 co3 co4 co5 co6 co7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 co1 co2 co3 co4 co5 co6 co7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

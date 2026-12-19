@@ -333,8 +333,8 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
   (`kept: unsigned tombstone`). Without the key, every tombstone of an earlier run counts as unsigned; a run's own
   decisions act at once either way.
 - A dropped snapshot whose file stays (the lock holds it, or the bucket refused the delete) stays live for prune: its
-  blobs are kept until its file goes, so within the lock window it can still be recovered. Only `--immediate` drops it
-  at once.
+  blobs are kept until its file goes, so within the lock window it can still be recovered. Only `--immediate` (with
+  `--no-push-in-flight`) drops it at once.
 - If HEAD no longer reaches most of the volume's history (at least two snapshots it doesn't reach, neither forgotten
   nor failed, and more of them than its history holds; or more than half of the history the last forget recorded), a
   run stops with exit 1 and `error: history-orphaned`, changing nothing, for a person to look at.
@@ -371,11 +371,19 @@ file exists, so a forgotten secret's blobs are never kept by its lingering file)
   blob.
 
 **What the person is told:** "removed now" only when nothing of it remains, else "removed from history now; the
-bytes stay in storage, readable only with this volume's password, until DATE (deleted by the first prune after it)".
+bytes stay in storage, readable only with this volume's password, at least until DATE (then a prune deletes them,
+once it repacks them or the unused-space tolerance allows)". A dry run may say "hidden" where the run then says
+"removed" (it can't know which earlier-marked packs the run deletes), never the other way round.
 
 **`--immediate`** is for the hub after it lifted the volume's lock rule (a fresh-2FA "delete now"): no wait for the
-lock age; the grace for pushes in flight still applies. **`--no-push-in-flight`** (only with `--immediate`) drops the
-grace too: only for the hub, when the VM is stopped and no VM credential is live.
+lock age, and no grace. It requires **`--no-push-in-flight`** (refused without it, a dry run included): only for the
+hub, when the VM is stopped and no VM credential is live, so no push can be in flight. A `--grace` shorter than the
+48 h default is refused unless `--no-push-in-flight` is given too, since a push's publish bound assumes the default.
+The hub never passes `--immediate` for Sagebrush host folders.
+
+**`--max-unused`** (default 5%) is checked before anything is changed: a percentage must be below 100%
+(`--max-unused unlimited` allows any amount). "Removed now" also needs the prune to leave no unused bytes in a pack it
+keeps (a pack shared with live data that isn't repacked); otherwise the run says "hidden".
 
 **The locked layout** (#1044) isn't in this base yet: `--lock-age DURATION` states the bucket's lock age (default 0,
 the plain layout). When #1044 lands, the lock age and the repository's keys come from its layout (`repo_op()`,
@@ -393,8 +401,8 @@ Every repository sb-cloud opens refuses deletes, except the one forget, prune an
 through the plan.
 
 Not covered here: a push that reuses a blob only dropped snapshots had and commits after the last HEAD re-check of a
-`--immediate` prune (between the check and the deletes) can lose that blob; the hub avoids it with
-`--no-push-in-flight`, or by not using `--immediate`. Search segments (when the search index is linked in) aren't
+`--immediate` prune (between the check and the deletes) could lose that blob, which is why `--immediate` requires
+`--no-push-in-flight`. Search segments (when the search index is linked in) aren't
 handled yet.
 
 ## Interrupted pushes resume

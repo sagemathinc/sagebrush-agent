@@ -577,7 +577,8 @@ impl Conf {
             Some(h) => h.index,
             None => vec![],
         };
-        for w in prune::written_index() {
+        // (never a rejected add-only repair file: see REJECTED_INDEX)
+        for w in usable_written() {
             if !ids.contains(&w) {
                 ids.push(w);
             }
@@ -704,7 +705,7 @@ fn writable() -> Result<()> {
     Ok(())
 }
 
-fn parse_head(b: &[u8]) -> Result<Head> {
+pub(crate) fn parse_head(b: &[u8]) -> Result<Head> {
     if !browser_layout() {
         // (missing and empty are told apart here, on the raw JSON: parsing alone would make both an empty list)
         let v: serde_json::Value = serde_json::from_slice(b).context("HEAD is not valid JSON")?;
@@ -966,6 +967,21 @@ const INDEX_ONLY_RETRIES: u32 = 3;
 /// None: some load listed index/ without recording what it read, so the set isn't known.
 static LOADED_INDEX: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(Some(std::collections::BTreeSet::new()));
 
+/// The index files this command wrote that it must never load or publish: an add-only repair's files that
+/// `without_old_orphans` left out of a resumed push's load (their packs too old to reuse, or gone). A pack such a file
+/// names may be one a prune is deleting right now; only the backup's own files and those the load used are named.
+static REJECTED_INDEX: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn reject_index(ids: impl IntoIterator<Item = String>) {
+    REJECTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).extend(ids);
+}
+
+/// The index files this command wrote that it may load and publish: every one but the rejected (see [`REJECTED_INDEX`]).
+fn usable_written() -> std::collections::BTreeSet<String> {
+    let rejected = REJECTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    prune::written_index().into_iter().filter(|w| !rejected.contains(w)).collect()
+}
+
 fn loaded_index_add(ids: &[String]) {
     if let Some(set) = LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.extend(ids.iter().cloned());
@@ -1025,6 +1041,13 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
     for attempt in 0..=INDEX_ONLY_RETRIES {
         index_only_rewrite_hook(&s.op, attempt);
         if let Some(why) = publish_refusal(s, &reused, &named)? {
+            out.put("head_retries", attempt);
+            return Ok(Published::Refused(why));
+        }
+        // (every index file the new list adds beyond the base HEAD's: one this command may name (its backup's own, or
+        //  one it loaded), every pack it names stored at its size, checked before every attempt. Existence and size
+        //  only: an old pack a loaded file names is no reason to refuse here, the age bound above is the orphans' own)
+        if let Some(why) = added_index_refusal(s, &new.index, &named)? {
             out.put("head_retries", attempt);
             return Ok(Published::Refused(why));
         }
@@ -1177,6 +1200,50 @@ fn stat_packs_in(op: &opendal::Operator, dir: &str, packs: &[(String, u64)], wha
 ///   Both are the server's clock, the one prune ages objects by; this host's is never used. A command that wrote
 ///   nothing has no reading, and doesn't publish;
 /// - a pack it wrote isn't stored at the size it wrote.
+/// The refusal of a HEAD whose list adds (beyond the base HEAD's, `named`) an index file this command may not name, or
+/// one naming a pack that isn't stored at the size it gives. None: every added file is this command's own or loaded,
+/// and all their packs are there.
+fn added_index_refusal(s: &Session, new: &[String], named: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
+    let added: Vec<&String> = new.iter().filter(|i| !named.contains(*i)).collect();
+    if added.is_empty() {
+        return Ok(None);
+    }
+    // (an addition is only ever one of this command's own: its backup's, or an add-only repair's that its load used.
+    //  Loaded ids are never added by union: a HEAD-named one is in the base list already, and the retry checks those
+    //  against the HEAD it reread)
+    let usable = usable_written();
+    if let Some(bad) = added.iter().find(|i| !usable.contains(**i)) {
+        return Ok(Some(format!("the new HEAD would name index file {}, which isn't one this command wrote and may name", short(bad))));
+    }
+    let mut packs: BTreeMap<String, u64> = BTreeMap::new();
+    for id in added {
+        let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(id)))?;
+        let ix: rustic_core::repofile::IndexFile = with_trees!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
+            .map_err(|e| anyhow!("reading index file {} (the new HEAD names it): {e}", short(id)))?;
+        for p in &ix.packs {
+            packs.insert(p.id.to_hex().to_string(), u64::from(p.pack_size()));
+        }
+    }
+    let packs: Vec<(String, u64)> = packs.into_iter().collect();
+    let (missing, _) = stat_packs(s, &packs, "the packs the new HEAD's added index files name")?;
+    if let Some(p) = missing.first() {
+        return Ok(Some(format!("{} pack(s) that an index file the new HEAD adds names (one is {}) aren't stored at their \
+            size", missing.len(), short(p))));
+    }
+    Ok(None)
+}
+
+/// Why a publish is safe against a prune running meanwhile (the argument; see the README):
+/// - HEAD's new list adds only index files this command's backup wrote (packs it wrote, checked as stored) or that it
+///   loaded (HEAD-named, or an orphan whose packs were all younger than ORPHAN_REUSE_MAX_AGE when loaded); never a
+///   rejected add-only repair file (REJECTED_INDEX);
+/// - this check, before every attempt, refuses a command older than GRACE_DEFAULT - PUBLISH_AGE_MARGIN counted from
+///   the earlier of its start and its oldest reused orphan pack, on the storage server's clock;
+/// - a prune deletes only packs older than its grace (GRACE_DEFAULT unless --no-push-in-flight) on the same clock, and
+///   none any index file listed right before its deletes names (prune.rs, Gate::finish);
+/// - a HEAD-named file a prune retires is retired only by its CAS, which this command's CAS (If-Match on the HEAD it
+///   began from) then loses; a retry needs every loaded file still in HEAD's list.
+/// Outside the argument: a process stalled longer than PUBLISH_AGE_MARGIN between this check and its CAS.
 fn publish_refusal(s: &Session, reused: &[(String, u64)], named: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
     let listed: std::collections::BTreeSet<String> = repo_index_ids(s)?.into_iter().collect();
     if let Some(gone) = prune::written_index().iter().find(|i| !listed.contains(*i)) {
@@ -2540,28 +2607,39 @@ fn larger_than(dir: &Path, max: u64) -> Big {
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
-/// Whether snapshot `base` is stored but its root tree isn't in `repo`'s index (loaded from HEAD's list): a base HEAD
-/// was moved back past, by a repair that rejected it or by hand. False when the snapshot itself can't be read (the
-/// caller's own read reports that).
-fn outside_index<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &str) -> bool {
-    match snapshot(repo, base) {
-        Ok(sn) => repo.get_tree(&sn.tree).is_err(),
-        Err(_) => false,
+/// Whether a snapshot's root tree is outside `repo`'s index (loaded from HEAD's list): Ok(true) for the fork's
+/// "not found in index", Ok(false) when it reads; any other error (a pack that can't be read, the network)
+/// propagates, never taken for either answer.
+fn root_outside_index<S: rustic_core::IndexedTree>(repo: &Repository<S>, sn: &SnapshotFile) -> Result<bool> {
+    match repo.get_tree(&sn.tree) {
+        Ok(_) => Ok(false),
+        Err(e) if e.to_string().contains("not found in index") => Ok(true),
+        Err(e) => Err(anyhow!("reading the base's root tree: {e}")),
     }
 }
 
-/// [`outside_index`] in this command's repository.
-fn base_outside_head(s: &Session, base: &str) -> bool {
-    let check = || -> Result<bool> { Ok(with_ids!(s, r => outside_index(r, base))) };
-    check().unwrap_or(false)
+/// Whether the folder's base `base` can't be used: its snapshot file is gone (NotFound), or its root isn't in the
+/// index this command loaded from HEAD's list (HEAD was moved back past it, by a repair that rejected it or by
+/// hand). Any other read error propagates: a base is never taken for usable, or for gone, on an error.
+fn base_unusable<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, base: &str) -> Result<bool> {
+    if !repair::snapshot_exists(s, base)? {
+        return Ok(true);
+    }
+    root_outside_index(repo, &snapshot(repo, base)?)
 }
 
-/// The refusal of a pull, sync or merge into `dir`, whose base `base` HEAD's list doesn't name: without a base, local
-/// edits can't be told from stale copies, nor HEAD's deletions from local additions, so nothing is restored, merged or
-/// deleted. Exit 1, error "base-not-in-head", nothing written.
+/// [`base_unusable`] in this command's repository; an error opening it propagates too.
+fn base_outside_head(s: &Session, base: &str) -> Result<bool> {
+    with_ids!(s, r => base_unusable(s, r, base))
+}
+
+/// The refusal of a pull, sync or merge into `dir`, whose base `base` can't be used (gone, or outside HEAD's list):
+/// without a base, local edits can't be told from stale copies, nor HEAD's deletions from local additions, so nothing
+/// is restored, merged or deleted. Exit 1, error "base-not-in-head", nothing written.
 fn base_not_in_head(dir: &Path, base: &str, head: &str) -> anyhow::Error {
-    prune::stop_err("base-not-in-head", format!("{d} last matched {b}, which HEAD's index list doesn't name (HEAD {h} \
-        was moved back past it, which usually means someone else changed the volume): without that base a local edit \
+    prune::stop_err("base-not-in-head", format!("{d} last matched {b}, which can't be read through HEAD's index list \
+        (HEAD {h} was moved back past it, which usually means someone else changed the volume, or that snapshot is \
+        gone): without that base a local edit \
         can't be told from a stale copy, so nothing was restored, merged or deleted, and nothing written. Next, losing \
         nothing: move {d} aside, `sb-cloud pull --to {d}` (an empty folder), copy back what you want to keep and \
         `sb-cloud sync {d}`. Only if this folder is known to be the copy to keep: `sb-cloud push {d} --force` publishes \
@@ -2654,10 +2732,12 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         loaded_index_unknown();
         // (HEAD's list, plus the repair's own index file when the packs it adopted are young enough to reuse; never
         //  a listing, so neither a retired index file nor another push's orphan is loaded)
-        let mut ids = s.c.head_index_ids()?;
-        let own: Vec<String> = prune::written_index().into_iter().filter(|w| !ids.contains(w)).collect();
-        ids.extend(own);
+        // (head_index_ids adds the repair's own files: so far this command wrote nothing else)
+        let ids = s.c.head_index_ids()?;
         let ids = s.c.without_old_orphans(ids)?;
+        // (the repair's files left out of the load are never loaded again, nor published: their packs may be ones a
+        //  paused prune is about to delete, and HEAD would name what is gone)
+        reject_index(prune::written_index().into_iter().filter(|w| !ids.contains(w)));
         // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
         //  below would deduplicate against them: a snapshot that can't be restored. Any such entry, in the index files
         //  this push loads (only those: another push's orphan is none of its business), refuses the push, nothing
@@ -3440,8 +3520,10 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
             } else {
                 f.prefix_base.clone().filter(|_| f.prefix.as_deref() == Some(rel))
             }).filter(|b| !b.is_empty() && b != NO_BASE);
-            if let Some(b) = base.filter(|b| has_files && outside_index(repo, b)) {
-                return Err(base_not_in_head(&canon, &b, &h.snapshot));
+            if let Some(b) = base.filter(|_| has_files) {
+                if base_unusable(s, repo, &b)? {
+                    return Err(base_not_in_head(&canon, &b, &h.snapshot));
+                }
             }
         }
     }
@@ -3629,8 +3711,10 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
     let empty = std::fs::read_dir(&dir)?.next().is_none();
     // (a base HEAD's list doesn't name: neither "no local changes" nor a merge can be decided against it, refused
     //  before anything is read or written)
-    if let Some(b) = base.as_deref().filter(|b| !empty && base_outside_head(s, b)) {
-        return Err(base_not_in_head(&dir, b, &head.snapshot));
+    if let Some(b) = base.as_deref().filter(|_| !empty) {
+        if base_outside_head(s, b)? {
+            return Err(base_not_in_head(&dir, b, &head.snapshot));
+        }
     }
     let clean = match &base {
         Some(b) => unchanged_since(s, &dir, b, hash, out)?,
@@ -4093,12 +4177,17 @@ pub(crate) fn legacy_head(h: &Head) -> bool {
 /// this command wrote that are still listed (its own data, and an add-only repair's). Never a listing, which may still
 /// show files a prune has retired and is about to delete, or another writer's unpublished ones.
 fn publish_index_list(head: Option<&Head>, listed: &[String]) -> Vec<String> {
-    // (a first HEAD (none before, no snapshots): only this command's own; a parent with no list never gets here, a
-    //  writer refuses it first)
-    let mut v = head.map(|h| h.index.clone()).unwrap_or_default();
-    for w in prune::written_index() {
-        if listed.contains(&w) && !v.contains(&w) {
-            v.push(w);
+    publish_list(head.map(|h| h.index.as_slice()).unwrap_or(&[]), &usable_written(), listed)
+}
+
+/// HEAD's new list: the base HEAD's, plus each of `usable` (the backup's own index files, and the repair's ones the
+/// load used; never a rejected one) still listed. A first HEAD (none before, no snapshots): only this command's own; a
+/// parent with no list never gets here, a writer refuses it first.
+fn publish_list(base: &[String], usable: &std::collections::BTreeSet<String>, listed: &[String]) -> Vec<String> {
+    let mut v = base.to_vec();
+    for w in usable {
+        if listed.contains(w) && !v.contains(w) {
+            v.push(w.clone());
         }
     }
     v
@@ -4333,8 +4422,10 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     }
     // (a base whose root isn't in the index loaded from HEAD's list can't be merged against: HEAD was moved back past
     //  it, by a repair or by hand, and only what HEAD names is read. Refused before anything is written)
-    if let Some(b) = base.as_deref().filter(|b| base_outside_head(s, b)) {
-        return Err(base_not_in_head(&dir, b, &head.snapshot));
+    if let Some(b) = base.as_deref() {
+        if base_outside_head(s, b)? {
+            return Err(base_not_in_head(&dir, b, &head.snapshot));
+        }
     }
     let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
     out.say(format!("ours: {}", plan_line(&ours)));
@@ -6785,7 +6876,7 @@ mod repo_tests {
     }
 
     #[test]
-    fn a_base_whose_index_file_head_does_not_list_is_outside_and_refused_with_its_class() {
+    fn a_base_whose_root_head_does_not_list_is_outside_and_refused_with_its_class() {
         let _serial = serial();
         let v = Vol::new("base-outside");
         let dir = v.tmp.join("f");
@@ -6802,10 +6893,10 @@ mod repo_tests {
         let backends = rustic_core::RepositoryBackends::new(v.be.clone(), None);
         let at_s1 = Repository::new_with_progress(&RepositoryOptions::default().no_cache(true), &backends, progress::JsonBars).unwrap()
             .open(&Credentials::Masterkey(v.key.clone())).unwrap().to_indexed_from_ids(&head_list).unwrap();
-        assert!(!outside_index(&at_s1, &s1), "HEAD's own snapshot is inside its list");
-        assert!(outside_index(&at_s1, &s2), "a base pushed after the list was taken is outside it");
-        assert!(!outside_index(&v.repo(), &s2), "with every index file loaded it is inside");
-        assert!(!outside_index(&at_s1, "0000000000000000000000000000000000000000000000000000000000000000"), "an unknown id is left to the caller");
+        let sn = |r: &Repo, id: &str| snapshot(r, id).unwrap();
+        assert!(!root_outside_index(&at_s1, &sn(&at_s1, &s1)).unwrap(), "HEAD's own snapshot is inside its list");
+        assert!(root_outside_index(&at_s1, &sn(&at_s1, &s2)).unwrap(), "a base pushed after the list was taken is outside it (the fork's error text pinned)");
+        assert!(!root_outside_index(&v.repo(), &sn(&v.repo(), &s2)).unwrap(), "with every index file loaded it is inside");
         let e = base_not_in_head(&dir, &s2, &s1);
         let stop = e.downcast_ref::<prune::Stop>().expect("a classed stop");
         assert_eq!(stop.class, "base-not-in-head");
@@ -7062,6 +7153,37 @@ mod forget_flag_tests {
         // (the push's bound and prune's default grace are one value: --grace's default parses to it)
         assert_eq!(retention::parse_duration(DEFAULT_GRACE).unwrap(), retention::GRACE_DEFAULT);
         assert!(PUBLISH_AGE_MARGIN >= 3600 && PUBLISH_AGE_MARGIN < retention::GRACE_DEFAULT / 2);
+    }
+
+    #[test]
+    fn a_pack_a_writer_may_newly_name_is_never_one_a_default_prune_may_delete() {
+        // (a writer newly names a pack only through an index file it loaded under ORPHAN_REUSE_MAX_AGE, and publishes
+        //  only within GRACE_DEFAULT - PUBLISH_AGE_MARGIN of the oldest such pack (publish_refusal); a prune deletes
+        //  only packs older than its grace, on the same server clock. So at the publish the pack is younger than any
+        //  prune may delete, by a margin)
+        assert!(ORPHAN_REUSE_MAX_AGE + PUBLISH_AGE_MARGIN < retention::GRACE_DEFAULT);
+        let ages = retention::Ages { grace: retention::GRACE_DEFAULT, lock_age: 0, immediate: false, no_push_in_flight: false };
+        let now = jiff::Timestamp::from_second(2_000_000_000).unwrap();
+        for age in [ORPHAN_REUSE_MAX_AGE, retention::GRACE_DEFAULT - PUBLISH_AGE_MARGIN, retention::GRACE_DEFAULT] {
+            let m = jiff::Timestamp::from_second(now.as_second() - age).unwrap();
+            assert!(!ages.may_delete(Some(m), now), "a pack {age} s old may not be deleted by a default prune");
+        }
+        let m = jiff::Timestamp::from_second(now.as_second() - retention::GRACE_DEFAULT - 1).unwrap();
+        assert!(ages.may_delete(Some(m), now), "past the grace it may");
+    }
+
+    #[test]
+    fn the_new_head_list_never_names_a_written_file_left_out_of_the_load() {
+        let base = vec!["h1".to_string(), "h2".to_string()];
+        let listed: Vec<String> = ["h1", "h2", "own", "repair-loaded", "repair-rejected"].iter().map(|x| x.to_string()).collect();
+        // (usable: the backup's own file and the repair file the load used; the rejected one isn't in it)
+        let usable: std::collections::BTreeSet<String> = ["own", "repair-loaded", "gone"].iter().map(|x| x.to_string()).collect();
+        let v = publish_list(&base, &usable, &listed);
+        assert_eq!(v, vec!["h1", "h2", "own", "repair-loaded"]);
+        assert!(!v.contains(&"repair-rejected".to_string()) && !v.contains(&"gone".to_string()));
+        // (and the rejected set is what usable_written leaves out)
+        reject_index(["repair-rejected-x".to_string()]);
+        assert!(!usable_written().contains("repair-rejected-x"));
     }
 
     #[test]

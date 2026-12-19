@@ -277,8 +277,12 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
   lists the covering set: the index files, all of whose packs are stored, that hold what the volume's snapshots
   need (all but those this repair rejected). A needed blob no such file holds stops it with `error` `index-damaged`
-  (exit 1), dry run and `--apply` alike, nothing written. (An index file that can't be read stops it earlier: no
-  snapshot can be shown to hold `/volume`, so none is chosen, exit 1.) Before its write,
+  (exit 1), dry run and `--apply` alike, nothing written. (An index file that can't be read stops it too, `index-damaged`, before any candidate is judged: it might hold what
+  a snapshot needs.) Candidates and the `/volume` check are read
+  through the intact index files only (all their packs stored at their size), so a file naming a gone pack can't make a
+  good snapshot fail (`index_not_intact` lists the others). With `--snapshot`, the snapshots newer than it that fail
+  verification are left out of the list exactly as in the dry run. A HEAD with no list naming a snapshot the volume
+  doesn't have is refused (`head-without-index-list`) by the dry run and `--apply` alike. Before its write,
   `--apply` verifies the chosen snapshot in full against exactly that list, whatever `--verify` says (a dry run
   verifies at the level asked); a failure is `index-damaged`, nothing written. `repair-head` never deletes anything.
 - **Binding `--apply` to what was reviewed:** the dry run and `--apply` report `head_validator`, HEAD's exact stored
@@ -303,8 +307,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   - `would_set` (a dry run) or `head` (applied);
   - `applied` (with `--apply`, on every exit: false unless HEAD was written).
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
-  base in `bases/`. A base HEAD's list no longer names (one this repair rejected, or HEAD put back by hand) can't be
-  used: without it a local edit can't be told from a stale copy, nor HEAD's deletion from a local addition. So
+  base in `bases/`. A base that can't be read through HEAD's list (one this repair rejected, HEAD put back by hand,
+  or its snapshot file gone) can't be used: without it a local edit can't be told from a stale copy, nor HEAD's deletion from a local addition. So
   `pull` (into a folder with files), `sync` and `push --keep-both` exit 1 with `error` `base-not-in-head` before
   anything is restored, merged, deleted or written. HEAD moved back past a folder's base usually means someone else
   changed the volume. The ways out, also in the message:
@@ -327,6 +331,22 @@ These are the hub's commands (#1082): a VM never runs them.
 to them by compare-and-swap, and deletes the old ones only if that compare-and-swap won; if HEAD moved meanwhile, it
 deletes no index file in that run. A push publishes only while every index file it loaded is still listed and still in
 HEAD's list, so no order of a prune and a push leaves a HEAD naming a removed index file.
+
+**Packs go last, and only those nothing names.** Right before its pack deletes, a prune lists `index/` again and reads
+HEAD again. An index file written since it planned (a push's, or an add-only repair's) is read, and every pack it names
+is kept (`named-after-plan`); if the listing or such a file can't be read, every pack is kept (`index-unread`). With
+the reduced wait (`--immediate --no-push-in-flight`), a HEAD that moved since the prune's compare-and-swap keeps every
+pack and exits 3.
+
+**What a push may name.** A push's new HEAD list is the base HEAD's list, plus its backup's own index files, plus an
+add-only repair's file only if the push loaded it (its packs all younger than the reuse bound, 36 h). A repair file
+left out of the load is never loaded again by that command, nor published. Before every compare-and-swap, every index
+file the new list adds has each pack it names checked as stored at its size; one that isn't refuses (exit 3, nothing
+published). Why a prune running meanwhile can't delete what a push publishes: a pack a push newly names is younger than
+36 h at its load and the push publishes within 42 h (the publish bound) of it, while a prune deletes only packs older
+than its grace (48 h), on the same storage-server clock; HEAD-named files are retired only by a prune's
+compare-and-swap, which the push's own then loses. A writer stalled more than 6 h between its last check and its
+compare-and-swap is outside this argument.
 
 **Older CLIs need exclusion.** An sb-cloud built before this ordering (one that loads or publishes index files from a
 listing) can name a retired index file again between a prune's compare-and-swap and its deletes. So a volume is never

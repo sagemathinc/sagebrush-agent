@@ -272,13 +272,15 @@ fn why(v: &rustic_core::SnapshotVerification) -> String {
     if v.problem_count > 1 { format!("{first} (and {} more)", v.problem_count - 1) } else { first.to_string() }
 }
 
-/// The index list a HEAD written from a listing names (repair-head's republish, and the migration of a HEAD with no
-/// list: the only writes whose list comes from a listing): exactly the index files holding the blobs every readable
-/// snapshot in the volume needs (HEAD's history, bases, the Trash, the forgotten not yet pruned), each with every pack
-/// it names stored at the size it gives. One naming a pack that's gone or another size is never published; a blob some
-/// snapshot needs that no intact index file holds is damage, refused ("index-damaged"), as is an index file that can't
-/// be read. (the list, and the listed index files left out)
-fn covering_index(s: &Session, snaps: &[SnapshotFile]) -> Result<(Vec<String>, Vec<String>)> {
+/// What the volume's index files say, read once per repair: each index file's packs (id, the size it gives, its
+/// blobs) and every stored pack's size. An index file that can't be read stops the repair ("index-damaged"): it
+/// might be the only one holding something a snapshot needs.
+struct IndexScan {
+    files: Vec<(String, Vec<IndexedPack>)>,
+    stored: BTreeMap<String, u64>,
+}
+
+fn scan_index(s: &Session) -> Result<IndexScan> {
     let damaged = |m: String| prune::stop_err("index-damaged", m);
     let dir = format!("{}data/", repo_dir(s.c));
     let stored: BTreeMap<String, u64> = rt().block_on(async {
@@ -288,9 +290,40 @@ fn covering_index(s: &Session, snaps: &[SnapshotFile]) -> Result<(Vec<String>, V
     .filter(|e| !e.path().ends_with('/'))
     .filter_map(|e| e.path().rsplit('/').next().map(|n| (n.to_string(), e.metadata().content_length())))
     .collect();
-    // (what the snapshots need: every tree and data blob, walked from each root once)
     prune::set_index_allow(None);
-    let trees_repo = s.c.open_uncached()?.to_indexed_ids().map_err(|e| anyhow!("loading the index: {e}"))?;
+    let repo = s.c.open_uncached()?;
+    let mut files = vec![];
+    for id in repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))? {
+        let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
+        let ix = repo.get_file::<rustic_core::repofile::IndexFile>(&rustic_core::repofile::IndexId::from(iid))
+            .map_err(|e| damaged(format!("index file {} can't be read ({e}); nothing was written", short(&id))))?;
+        let packs = ix.packs.iter().map(|p| IndexedPack {
+            id: p.id.to_hex().to_string(),
+            size: u64::from(p.pack_size()),
+            blobs: p.blobs.iter().map(|b| b.id.to_hex().to_string()).collect(),
+        }).collect();
+        files.push((id, packs));
+    }
+    Ok(IndexScan { files, stored })
+}
+
+/// The intact index files: those all of whose packs are stored at the size they give (the test [`select_covering`]
+/// applies). Candidates and the /volume check are read through these only, so an index file naming a pack that is
+/// gone can't stand in for an intact one holding the same blob and make a good snapshot fail (sorted).
+fn intact_ids(scan: &IndexScan) -> Vec<String> {
+    let mut v: Vec<String> = scan.files.iter()
+        .filter(|(_, packs)| packs.iter().all(|p| scan.stored.get(&p.id) == Some(&p.size)))
+        .map(|(id, _)| id.clone()).collect();
+    v.sort();
+    v
+}
+
+/// The covering set for `snaps`: every tree and data blob they need, walked through the intact index files, then
+/// [`select_covering`] over what [`scan_index`] read. (the chosen, sorted; the left out)
+fn covering_index(s: &Session, scan: &IndexScan, intact: &[String], snaps: &[SnapshotFile]) -> Result<(Vec<String>, Vec<String>)> {
+    let damaged = |m: String| prune::stop_err("index-damaged", m);
+    prune::set_index_allow(None);
+    let trees_repo = s.c.open_uncached()?.to_indexed_ids_from_ids(intact).map_err(|e| anyhow!("loading the index: {e}"))?;
     let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut todo: Vec<rustic_core::TreeId> = snaps.iter().map(|sn| sn.tree).collect();
     while let Some(t) = todo.pop() {
@@ -308,20 +341,15 @@ fn covering_index(s: &Session, snaps: &[SnapshotFile]) -> Result<(Vec<String>, V
             }
         }
     }
-    let repo = s.c.open_uncached()?;
-    let mut files = vec![];
-    for id in repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))? {
-        let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
-        let ix = repo.get_file::<rustic_core::repofile::IndexFile>(&rustic_core::repofile::IndexId::from(iid))
-            .map_err(|e| damaged(format!("index file {} can't be read ({e}); nothing was written", short(&id))))?;
-        let packs = ix.packs.iter().map(|p| IndexedPack {
-            id: p.id.to_hex().to_string(),
-            size: u64::from(p.pack_size()),
-            blobs: p.blobs.iter().map(|b| b.id.to_hex().to_string()).collect(),
-        }).collect();
-        files.push((id, packs));
-    }
-    select_covering(&needed, files, &stored)
+    select_covering(&needed, scan.files.clone(), &scan.stored)
+}
+
+/// [`verified`] reading only `allow`'s index files (the intact set, for candidates).
+fn verified_in(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, allow: &[String]) -> Result<rustic_core::SnapshotVerification> {
+    prune::set_index_allow(Some(allow.iter().cloned().collect()));
+    let v = verified(repo, c, verify);
+    prune::set_index_allow(None);
+    v
 }
 
 /// One pack an index file names: its id, the size it gives, and the blobs it holds there.
@@ -422,9 +450,17 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     //  makes a first snapshot without one, then the volume's real snapshot; on create-only storage the first is left,
     //  named by nothing (#1044 with #1093). One shown to hold none is skipped; one whose root can't be read (or every
     //  one, when the index can't be read) is unconfirmed: never chosen, so the check fails closed, #1172 Codex)
+    // (the index files read once: candidates and the /volume check see only the intact ones)
+    let scan = scan_index(s)?;
+    let intact = intact_ids(&scan);
+    let not_intact: Vec<&String> = scan.files.iter().map(|(id, _)| id).filter(|id| intact.binary_search(id).is_err()).collect();
+    if !not_intact.is_empty() {
+        out.say(format!("not read for candidates: {} index file(s) naming packs that are gone or another size", not_intact.len()));
+    }
+    out.put("index_not_intact", &not_intact);
     let mut no_volume = std::collections::BTreeSet::new();
     let mut unconfirmed = std::collections::BTreeSet::new();
-    match s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))) {
+    match s.c.open_uncached().and_then(|r| r.to_indexed_ids_from_ids(&intact).map_err(|e| anyhow!("{e}"))) {
         Ok(ix) => {
             for x in &snaps {
                 let id = x.id.to_hex().to_string();
@@ -483,7 +519,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             None => {
                 out.say(format!("HEAD: generation {}, names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)));
                 out.put("head_found", serde_json::json!({"state": "absent-snapshot", "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
-                if h.index.is_empty() && apply {
+                if h.index.is_empty() {
                     out.put("applied", false);
                     return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older \
                         client) and a snapshot the volume doesn't have: it can't be migrated as it is, and no other \
@@ -493,9 +529,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             Some(c) => {
                 // (a HEAD with a list is verified against exactly that list: no other index file can stand in)
                 // (an empty list too: exactly nothing is visible, and the snapshot can't verify against it)
-                if !h.index_missing {
-                    prune::set_index_allow(Some(h.index.iter().cloned().collect()));
-                }
+                prune::set_index_allow(Some(if h.index_missing { intact.iter().cloned().collect() } else { h.index.iter().cloned().collect() }));
                 let v = verified(&repo, c, verify);
                 prune::set_index_allow(None);
                 let v = v?;
@@ -503,7 +537,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                 //  index files: its list is written once, the same snapshot at the next generation, so pushes and
                 //  prunes work from HEAD's list from then on; a prune refuses a volume until then)
                 if v.problem_count == 0 && pick.is_none() && h.index.is_empty() {
-                    let (index, dropped) = covering_index(s, &snaps)?;
+                    let (index, dropped) = covering_index(s, &scan, &intact, &snaps)?;
                     if !dropped.is_empty() {
                         out.say(format!("left out of the list: {} index file(s) no snapshot needs, or naming packs that are gone or another size", dropped.len()));
                     }
@@ -572,10 +606,31 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         }
     }
 
-    // (the choice: the named snapshot, or the first candidate that verifies)
+    // (the choice: the first candidate that verifies, newest first; the candidates before it that fail are rejected.
+    //  With --snapshot the same walk decides what is rejected (so the list is the one the dry run reported), and the
+    //  named snapshot is chosen)
     let mut rejected = vec![];
     let mut chosen: Option<Cand> = None;
     let mut ambiguous = vec![];
+    for c in &cands {
+        let v = match tried.remove(&c.id) { Some(v) => v, None => verified_in(&repo, c, verify, &intact)? };
+        if unconfirmed.contains(&c.id) {
+            // (verified for the report, never chosen: it can't be shown to hold /volume)
+            let mut j = cand_json(c, Some(&v));
+            j["unconfirmed_volume"] = serde_json::json!(true);
+            let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(&v) };
+            out.say(format!("rejected {} (depth {}, from {}): {reason}", short(&c.id), c.depth, c.host));
+            rejected.push(j);
+            continue;
+        }
+        if v.problem_count == 0 {
+            tried.insert(c.id.clone(), v);
+            chosen = Some(c.clone());
+            break;
+        }
+        out.say(format!("rejected {} (depth {}, from {}): {}", short(&c.id), c.depth, c.host, why(&v)));
+        rejected.push(cand_json(c, Some(&v)));
+    }
     if let Some(p) = pick {
         let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
         let c = match matching.as_slice() {
@@ -587,42 +642,25 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         if unconfirmed.contains(&c.id) {
             bail!("snapshot {} can't be shown to hold /volume (its root can't be read): HEAD is left as it is", short(&c.id));
         }
-        let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, &c, verify)? };
+        if let Some(j) = rejected.iter().find(|j| j["snapshot"].as_str() == Some(c.id.as_str())) {
+            out.put("rejected", &rejected);
+            bail!("snapshot {} fails verification ({} verify): {}", short(&c.id), verify.name(), j["problems"]);
+        }
+        let v = match tried.remove(&c.id) { Some(v) => v, None => verified_in(&repo, &c, verify, &intact)? };
         if v.problem_count > 0 {
             out.put("rejected", vec![cand_json(&c, Some(&v))]);
             bail!("snapshot {} fails verification ({} verify): {}", short(&c.id), verify.name(), why(&v));
         }
         tried.insert(c.id.clone(), v);
         chosen = Some(c);
-    } else {
-        for c in &cands {
-            let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, c, verify)? };
-            if unconfirmed.contains(&c.id) {
-                // (verified for the report, never chosen: it can't be shown to hold /volume)
-                let mut j = cand_json(c, Some(&v));
-                j["unconfirmed_volume"] = serde_json::json!(true);
-                let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(&v) };
-                out.say(format!("rejected {} (depth {}, from {}): {reason}", short(&c.id), c.depth, c.host));
-                rejected.push(j);
-                continue;
-            }
-            if v.problem_count == 0 {
-                tried.insert(c.id.clone(), v);
-                chosen = Some(c.clone());
-                break;
-            }
-            out.say(format!("rejected {} (depth {}, from {}): {}", short(&c.id), c.depth, c.host, why(&v)));
-            rejected.push(cand_json(c, Some(&v)));
-        }
+    } else if let Some(c) = chosen.as_ref().filter(|c| !c.has_children && !c.registered) {
         // (a leaf nobody registered may be a push that lost the race for HEAD: another such leaf of the same depth
         //  that also verifies makes the choice a guess)
-        if let Some(c) = chosen.as_ref().filter(|c| !c.has_children && !c.registered) {
-            // (an unconfirmed leaf is left out on purpose: it can never be chosen, so it can't make the choice a guess)
-            for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered && !unconfirmed.contains(&o.id)) {
-                let v = verified(&repo, o, verify)?;
-                if v.problem_count == 0 {
-                    ambiguous.push(cand_json(o, Some(&v)));
-                }
+        // (an unconfirmed leaf is left out on purpose: it can never be chosen, so it can't make the choice a guess)
+        for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered && !unconfirmed.contains(&o.id)) {
+            let v = verified_in(&repo, o, verify, &intact)?;
+            if v.problem_count == 0 {
+                ambiguous.push(cand_json(o, Some(&v)));
             }
         }
     }
@@ -638,7 +676,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     //  past them, and what only they need may be gone; everything else stays covered)
     let rejected_ids: std::collections::BTreeSet<String> = rejected.iter().filter_map(|j| j["snapshot"].as_str().map(str::to_string)).collect();
     let cover: Vec<SnapshotFile> = snaps.iter().filter(|x| !rejected_ids.contains(&x.id.to_hex().to_string())).cloned().collect();
-    let (index, dropped) = covering_index(s, &cover)?;
+    let (index, dropped) = covering_index(s, &scan, &intact, &cover)?;
     if !dropped.is_empty() {
         out.say(format!("left out of the list: {} index file(s) no snapshot needs, or naming packs that are gone or another size", dropped.len()));
     }

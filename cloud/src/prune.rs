@@ -318,6 +318,22 @@ impl Gate {
         }
     }
 
+    /// The index files index/ lists now, or HEAD's list names now, that this prune didn't know when it planned (one
+    /// it read then, or wrote itself): written since, by a push or an add-only repair. None: index/ or HEAD couldn't
+    /// be read, so nothing is known and nothing is deleted on a guess.
+    fn unknown_index(&self, st: &GateState) -> Option<BTreeSet<String>> {
+        let known = |id: &str| self.index_packs.contains_key(id) || st.written_index.contains(id) || st.deleted_index.contains(id);
+        let listed = list_meta(&self.op, "repo/index/").ok()?;
+        let mut out: BTreeSet<String> = listed.iter().filter_map(|(k, _, _)| k.rsplit('/').next())
+            .filter(|id| !known(id)).map(str::to_string).collect();
+        let head = rt().block_on(self.op.read("HEAD")).ok()?.to_vec();
+        let ids: Vec<String> = serde_json::from_slice::<serde_json::Value>(&head).ok()
+            .and_then(|v| v.get("index").and_then(|i| serde_json::from_value(i.clone()).ok()))
+            .unwrap_or_default();
+        out.extend(ids.into_iter().filter(|id| !known(id)));
+        Some(out)
+    }
+
     /// A remaining index file (one that was there before the prune and wasn't deleted) names the pack.
     fn named(&self, st: &GateState, hex: &str) -> bool {
         self.index_packs.iter().any(|(ix, packs)| !st.deleted_index.contains(ix) && packs.contains(hex))
@@ -336,7 +352,7 @@ impl Gate {
 
     /// After rustic's prune: HEAD re-read (moved: every pack is kept, exit 3); HEAD's index list set to the index
     /// files that remain (by CAS on HEAD as planned: snapshot and generation unchanged); then the packs deleted.
-    fn finish(&self, head: &Head) -> Result<Option<Head>> {
+    fn finish(&self, head: &Head, read_packs: &dyn Fn(&str) -> Result<BTreeSet<String>>) -> Result<Option<Head>> {
         let mut st = self.st.lock().unwrap();
         let pending = std::mem::take(&mut st.pending);
         // (only index files the replaced HEAD named are retired: one it didn't name (a push's, written and not yet
@@ -391,9 +407,52 @@ impl Gate {
             }
         }
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_INDEX_DELETES");
+        // (right before the pack deletes: index/ listed again and HEAD read again. An index file this prune didn't
+        //  know when it planned (written since: a push's, or an add-only repair's adopting packs that just lost their
+        //  index file) may name a pack about to go, and this prune can't read it; then every pack is kept, for the
+        //  next run. A file it knew keeps the packs it names, as before)
+        // (each such file is read, and the packs it names are kept; one that can't be read, or a listing that fails,
+        //  keeps every pack)
+        let mut named_after: BTreeSet<String> = BTreeSet::new();
+        let mut keep_all = false;
+        // (a grace shorter than the default (--no-push-in-flight only) is outside the age bound that makes a push
+        //  publishing after this prune's CAS harmless: HEAD is read once more, and if it isn't the one this prune
+        //  left, every pack is kept, exit 3)
+        if !st.head_moved && !pending.is_empty() && self.ages.threshold() < crate::retention::GRACE_DEFAULT {
+            let expect = rewritten.clone().unwrap_or_else(|| head.clone());
+            let same = rt().block_on(self.op.read("HEAD")).ok()
+                .and_then(|b| crate::parse_head(&b.to_vec()).ok())
+                .is_some_and(|h| {
+                    let (mut a, mut b) = (h.index.clone(), expect.index.clone());
+                    a.sort();
+                    b.sort();
+                    h.snapshot == expect.snapshot && h.generation == expect.generation && a == b && !h.index_missing
+                });
+            if !same {
+                st.head_moved = true;
+            }
+        }
+        if !st.head_moved && !pending.is_empty() {
+            match self.unknown_index(&st) {
+                None => keep_all = true,
+                // (and this prune's own new index files: the packs they name stay, whatever rustic planned)
+                Some(ids) => for id in ids.into_iter().chain(st.written_index.iter().cloned()) {
+                    match read_packs(&id) {
+                        Ok(p) => named_after.extend(p),
+                        Err(_) => keep_all = true,
+                    }
+                },
+            }
+        }
+        // (tests: index/ listed again and HEAD read again, the packs not yet deleted)
+        test_pause("SBCLOUD_TEST_PAUSE_AFTER_RELIST");
         for (hex, key) in pending {
             if st.head_moved {
                 self.keep(&mut st, "pack", &key, "head-moved");
+            } else if keep_all {
+                self.keep(&mut st, "pack", &key, "index-unread");
+            } else if named_after.contains(&hex) {
+                self.keep(&mut st, "pack", &key, "named-after-plan");
             } else if self.named(&st, &hex) {
                 self.keep(&mut st, "pack", &key, "named");
             } else if self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
@@ -1000,7 +1059,14 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let r = repo.prune(&popts, plan);
         let g = slot.get().unwrap();
         if r.is_ok() {
-            if let Some(h) = g.finish(&head)? {
+            // (an index file written since the plan: the packs it names, read through this prune's repository)
+            let read_packs = |id: &str| -> Result<BTreeSet<String>> {
+                let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {id}: {e:?}"))?;
+                let ix: rustic_core::repofile::IndexFile = repo.get_file(&rustic_core::repofile::IndexId::from(iid))
+                    .map_err(|e| anyhow!("reading index file {id}: {e}"))?;
+                Ok(ix.packs.iter().map(|p| p.id.to_hex().to_string()).collect())
+            };
+            if let Some(h) = g.finish(&head, &read_packs)? {
                 out.put("head", &h);
             }
         }

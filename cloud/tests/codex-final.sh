@@ -2758,17 +2758,17 @@ itempr4() { # no --json object of a failed push uses a path as a key (the #1081 
   chmod 755 A/path; chmod 644 A/error/class A/unreadable_total
   [ $rc = 1 ] || { fail "the push exited $rc, wanted 1"; return 1; }
   [ "$(jget pr.json unreadable_total)" = 3 ] || { fail "unreadable_total: $(jget pr.json unreadable_total)"; return 1; }
-  keys_only pr.json error unreadable unreadable_total path class > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
+  keys_only pr.json error unreadable unreadable_total path class head_retries > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
   $B --json push A --skip-larger-than 2 --fail-on-skip > ps.json 2> ps.err; rc=$?
   [ $rc = 1 ] || { fail "the --fail-on-skip push exited $rc, wanted 1"; return 1; }
-  keys_only ps.json error skipped skipped_total path class > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
+  keys_only ps.json error skipped skipped_total path class head_retries > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
   # (a push that keeps HEAD's versions, and a pull that reports them stale)
   rm -rf A/error A/path A/unreadable_total
   head -c 3000 /dev/urandom > A/old && backdate A/old && expect 0 $B push A || return 1
   head -c 4000 /dev/urandom > A/old
   expect 0 $B --json push A --skip-larger-than 1K || return 1
   cp out.txt ps.json; [ "$(jget ps.json skipped_total)" -gt 0 ] || { fail "no skipped files reported"; return 1; }
-  keys_only ps.json head summary skipped skipped_total path class kept generation host index snapshot time \
+  keys_only ps.json head summary skipped skipped_total path class kept generation host index snapshot time head_retries \
     $(python3 -c 'import json,sys; print(" ".join((json.load(open(sys.argv[1])).get("summary") or {}).keys()))' ps.json) > bad.txt \
     || { fail "push: keys that aren't field names: $(cat bad.txt)"; return 1; }
   expect 0 $B --json pull --to P || return 1
@@ -3541,11 +3541,17 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
   local g k n; g=$(gen)
   for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
   packs > pb.txt || { fail "listing packs failed"; return 1; }
-  SB_TEST_FAIL_PACK=2 $SBH push A > out.txt 2> err.txt && { fail "a push whose second pack failed succeeded"; return 1; }
-  packs > p0.txt || { fail "listing packs failed"; return 1; }
-  # (what the failed push stored before it stopped: the resume must adopt it, not upload it again)
-  local landed; landed=$(comm -13 pb.txt p0.txt | awk '{s+=$2} END {print s+0}')
-  [ "$landed" -gt 0 ] || { fail "the failed push stored no pack: nothing to adopt"; return 1; }
+  # (uploads run concurrently: a failure injected at pack N can cancel the packs still in flight before it, so a
+  #  push failed early may store nothing. The failure moves later until one stored something to adopt)
+  local landed=0 f
+  for f in 2 3 4 5; do
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
+    packs > p0.txt || { fail "listing packs failed"; return 1; }
+    # (what the failed pushes stored before they stopped: the resume must adopt it, not upload it again)
+    landed=$(comm -13 pb.txt p0.txt | awk '{s+=$2} END {print s+0}')
+    [ "$landed" -gt 0 ] && break
+  done
+  [ "$landed" -gt 0 ] || { fail "the failed pushes stored no pack: nothing to adopt"; return 1; }
   s3 list repo/index/ | sort > i0.txt || { fail "listing index files failed"; return 1; }
   [ -s i0.txt ] || { fail "no index file before the resume"; return 1; }
   : > i0.sha; while read -r k n; do s3 get "$k" | sha256sum | sed "s#-#$k#" >> i0.sha || return 1; done < i0.txt

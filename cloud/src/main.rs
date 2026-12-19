@@ -900,17 +900,17 @@ fn loaded_index() -> Option<std::collections::BTreeSet<String>> {
 /// retry, HEAD is read again (a conditional read, never the session's copy) and must name the same snapshot and
 /// generation, with the same host and time, as `base`; both that snapshot and `new`'s must exist; and `new`'s index
 /// list is rebuilt from a fresh listing of the repository's index files, which must still hold every index file this
-/// command's listing found that `base` didn't name (the new snapshot's own among them). So an index file the prune
-/// removed is never named again, and one the prune's list left out (written after it listed) is. Then the
+/// command wrote (recorded as written, so one a prune replaced is never mistaken for ours) and every one it loaded.
+/// So an index file the prune removed is never named again, and one the prune's list left out (written after it
+/// listed) is. Then the
 /// compare-and-swap is made against the ETag just read. Anything else (HEAD at another snapshot, generation or
 /// metadata, gone, first written by someone else, or an index file of this command's gone) is a real conflict or can't
 /// be shown safe: Ok(None), and nothing is overwritten. Ok(Some(head)): `new` as published.
 fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Result<Option<Head>> {
     let mut etag = base.etag.clone();
-    let mine: Vec<String> = match &base.head {
-        Some(b) => new.index.iter().filter(|i| !b.index.contains(i)).cloned().collect(),
-        None => vec![],
-    };
+    // (the index files this command wrote, as written, not as listed afterwards: a prune may have replaced one of them
+    //  before any listing here, and its replacement would look like ours, #1184 Codex)
+    let mine: Vec<String> = prune::written_index().into_iter().collect();
     for attempt in 0..=INDEX_ONLY_RETRIES {
         index_only_rewrite_hook(&s.op, attempt);
         if cas_head(&s.op, &new, etag.as_deref())? {

@@ -98,11 +98,27 @@ impl WriteBackend for Guarded {
         if self.gate.is_some() && matches!(tpe, FileType::Pack | FileType::Index) {
             return self.gate()?.create_only(tpe, id, content);
         }
-        self.inner.write_bytes(tpe, id, cacheable, content)
+        // (tests: a push's packs and index files are stored, its snapshot not yet; a prune may run here)
+        if tpe == FileType::Snapshot {
+            crate::test_pause("SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT");
+        }
+        self.inner.write_bytes(tpe, id, cacheable, content)?;
+        if tpe == FileType::Index {
+            WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_hex().to_string());
+        }
+        Ok(())
     }
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
         self.gate()?.remove(tpe, id)
     }
+}
+
+/// Every index file this process wrote: a push's own, which its HEAD retry requires to be still there (#1184).
+static WRITTEN_INDEX: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The index files this process wrote (see [`WRITTEN_INDEX`]).
+pub(crate) fn written_index() -> std::collections::BTreeSet<String> {
+    WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The repository's key for a file, under the volume's prefix.

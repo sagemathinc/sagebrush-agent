@@ -4392,7 +4392,7 @@ itemco6() { # (#1172 Codex) a resumed push whose index names a pack that is gone
       packs > q0.txt; $B push A > /dev/null 2>&1; packs > q1.txt
       k=$(comm -13 q0.txt q1.txt | sort -k2 -n | tail -n 1 | cut -d' ' -f1)
       [ -n "$k" ]
-      if [ $mode = remove ]; then s3 delete "$k"; else s3 get "$k" | head -c 128 > short.bin; s3 put "$k" short.bin; fi
+      if [ $mode = remove ]; then s3 delete "$k"; else s3 get "$k" > full.bin && head -c 128 full.bin > short.bin && s3 put "$k" short.bin; fi
       echo g > A/g$mode
       SB_TEST_FAIL_PACK=1 $SBH push A > /dev/null 2>&1 && exit 1
       g=$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["generation"])')

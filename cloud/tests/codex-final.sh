@@ -3322,6 +3322,52 @@ itemrt24() { # (#1184) the age bound with a prune: on a volume whose base index 
   rm -rf R && SBCLOUD_NAME=$v $B pull --to R > /dev/null 2>&1 && [ "$(ls R/many | wc -l)" = 10500 ] || { fail "HEAD doesn't pull"; return 1; }
 }
 
+itemrp1() { # a push counts its age from the oldest pack it reuses: an interrupted push leaves packs, then a resumed
+            # push adopts them (an add-only index repair) with the storage server's clock 3 days on; the packs it
+            # reuses are older than the prune grace allows, so it must refuse: exit 3, HEAD unmoved and verifying
+  needhooks || return 1
+  local g0 rc landed=0 f; g0=$(gen_n) || return 1
+  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
+  packs > pb.txt || return 1
+  for f in 2 3 4 5; do
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
+    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}'); [ "$landed" -gt 0 ] && break
+  done
+  [ "$landed" -gt 0 ] || { fail "the interrupted pushes stored no pack: nothing to reuse"; return 1; }
+  aged 3d $SBH push A > push.out 2>&1; rc=$?
+  [ $rc = 3 ] && grep -q "older than the prune grace" push.out || { fail "the resumed push exited $rc, wanted 3: the packs it reuses are too old"; return 1; }
+  [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+}
+
+itemrp2() { # a push that reuses what a crashed push left: on a volume whose base index prune leaves as it is, a push is
+            # killed after its packs and index file are stored, before its snapshot (named by no HEAD); pushed again,
+            # the same content is deduplicated against them, and the push pauses before its snapshot while a prune
+            # (the clock 3 days on) deletes those index files and their packs, leaving HEAD as it is; released, the
+            # push must refuse: exit 3, HEAD unmoved, verifying and pulling
+  needhooks || return 1
+  local v=$SBCLOUD_NAME-big hook="$PWD/pause-snap" rc g0
+  bigvol "$v" || return 1
+  g0=$(SBCLOUD_NAME=$v gen_n) || return 1
+  head -c 400000 /dev/urandom > BIG/late; rm -f "$hook".*
+  SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hook" $SBH push BIG > push1.out 2>&1 & local pid=$!
+  for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the first push never reached the pause"; return 1; }
+  kill -9 $pid; wait $pid 2>/dev/null; rm -f "$hook".*
+  [ "$(SBCLOUD_NAME=$v s3 list repo/index/ | grep -c .)" -ge 2 ] || { fail "the killed push left no index file"; return 1; }
+  SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hook" $SBH push BIG > push.out 2>&1 & pid=$!
+  for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the second push never reached the pause"; return 1; }
+  SBCLOUD_NAME=$v aged 3d $SBH --json prune "$v" --immediate --no-push-in-flight --apply > pr.json 2> /dev/null || { touch "$hook.go"; wait $pid; fail "the prune failed"; return 1; }
+  [ "$(jget pr.json prune_result.packs_deleted)" -ge 1 ] && [ "$(jget pr.json prune_result.head_index_updated)" = False ] \
+    || { touch "$hook.go"; wait $pid; fail "the prune didn't run as this row needs: $(python3 -c 'import json,sys;print(json.dumps(json.load(open(sys.argv[1])).get("prune_result")))' pr.json)"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 3 ] || { fail "the second push exited $rc, wanted 3: what it reused is gone"; return 1; }
+  [ "$(SBCLOUD_NAME=$v gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
+  SBCLOUD_NAME=$v expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+  rm -rf R && SBCLOUD_NAME=$v $B pull --to R > /dev/null 2>&1 && [ "$(ls R/many | wc -l)" = 10500 ] || { fail "HEAD doesn't pull"; return 1; }
+}
+
 itemrt16() { # the negative of rt15: the same orphaned packs (a push killed after they landed) past the grace, with no
              # push in flight, go with --no-lock-age (no lock wait, the grace alone); HEAD still verifies and restores
   needhooks || return 1
@@ -3652,9 +3698,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 co1 co2 co3 co4 co5 co6 co7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 co1 co2 co3 co4 co5 co6 co7}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 co1 co2 co3 co4 co5 co6 co7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 co1 co2 co3 co4 co5 co6 co7})"

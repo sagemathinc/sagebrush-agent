@@ -905,6 +905,20 @@ fn loaded_index() -> Option<std::collections::BTreeSet<String>> {
     LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// A resumed push's loads, for the publish checks only (a lost HEAD is still never retried after one): every index file
+/// listed just before or just after its index was loaded.
+static RESUME_LOADED: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(None);
+
+fn resume_loaded_set(ids: std::collections::BTreeSet<String>) {
+    *RESUME_LOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(ids);
+}
+
+/// The index files this command may have deduplicated against, for the publish checks: what its loads recorded, else
+/// a resumed push's bracketing listings. None: neither is known.
+fn loaded_for_checks() -> Option<std::collections::BTreeSet<String>> {
+    loaded_index().or_else(|| RESUME_LOADED.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
 /// Publishes `new`, a child of `base` (the HEAD the command started from, as read with its ETag), by compare-and-swap.
 ///
 /// A lost compare-and-swap is retried only when it was lost to an index-only rewrite (a prune setting HEAD's index list
@@ -926,9 +940,11 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
     // (the index files this command wrote, as written, not as listed afterwards: a prune may have replaced one of them
     //  before any listing here, and its replacement would look like ours, #1184 Codex)
     let mine: Vec<String> = prune::written_index().into_iter().collect();
+    // (read once: the index files they come from don't change; each is checked as stored before every attempt)
+    let reused = reused_packs(s, base)?;
     for attempt in 0..=INDEX_ONLY_RETRIES {
         index_only_rewrite_hook(&s.op, attempt);
-        if let Some(why) = publish_refusal(s)? {
+        if let Some(why) = publish_refusal(s, &reused)? {
             out.put("head_retries", attempt);
             return Ok(Published::Refused(why));
         }
@@ -990,47 +1006,103 @@ enum Published {
 /// between the storage server's clocks.
 const PUBLISH_AGE_MARGIN: i64 = 6 * 3600;
 
-/// Why this command may not publish now (None: it may), checked right before each compare-and-swap (#1184):
-/// - it is older than the prune grace less [`PUBLISH_AGE_MARGIN`]: the storage server's clock now, read afresh, against
-///   its reading before this command's first write. Both are the server's clock, the one prune ages objects by; this
-///   host's is never used. A command that wrote nothing has no reading, and doesn't publish;
-/// - a pack it wrote isn't stored at the size it wrote (each is checked).
-fn publish_refusal(s: &Session) -> Result<Option<String>> {
-    let Some(start) = prune::write_start() else {
-        return Ok(Some("this command's start on the storage server's clock isn't known".into()));
+/// The packs this command reuses that HEAD's index files didn't name when it started, with their sizes: those named
+/// by an index file it wrote (an add-only repair's, which adopts an interrupted push's packs) or loaded (one a crashed
+/// or refused push left) that `base`'s list doesn't name, other than the packs it wrote itself. A prune that never
+/// moves HEAD may delete them once they are older than its grace, so they bound this command's age as its own start
+/// does, and each must still be stored when it publishes. A load known neither way counts every index file listed now
+/// as loaded.
+fn reused_packs(s: &Session, base: &HeadRef) -> Result<Vec<(String, u64)>> {
+    let named: std::collections::BTreeSet<String> = base.head.as_ref().map(|h| h.index.iter().cloned().collect()).unwrap_or_default();
+    let loaded: std::collections::BTreeSet<String> = match loaded_for_checks() {
+        Some(l) => l,
+        None => repo_index_ids(s)?.into_iter().collect(),
     };
-    let now = prune::server_date(&prune::ClockSrc::of(s.c)).map_err(|why| anyhow!("the storage server's clock couldn't be read before publishing ({why}); HEAD wasn't moved"))?;
-    let (age, bound) = (now.as_second() - start.as_second(), retention::GRACE_DEFAULT - PUBLISH_AGE_MARGIN);
-    if age >= bound {
-        return Ok(Some(format!("this command began {} h ago by the storage server's clock: older than the prune grace \
-            allows for publishing ({} h)", age / 3600, bound / 3600)));
+    let own = prune::written_packs();
+    // (one gone already isn't read here: the check before each attempt refuses the publish for it, exit 3)
+    let listed: std::collections::BTreeSet<String> = repo_index_ids(s)?.into_iter().collect();
+    let ids: std::collections::BTreeSet<String> = prune::written_index().into_iter().chain(loaded)
+        .filter(|i| !named.contains(i) && listed.contains(i)).collect();
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for id in ids {
+        let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
+        let ix: rustic_core::repofile::IndexFile = with_trees!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
+            .map_err(|e| anyhow!("reading index file {} (this command reuses what it names): {e}", short(&id)))?;
+        for p in &ix.packs {
+            let pid = p.id.to_hex().to_string();
+            if !own.contains_key(&pid) {
+                out.insert(pid, u64::from(p.pack_size()));
+            }
+        }
     }
-    let packs = prune::written_packs();
+    Ok(out.into_iter().collect())
+}
+
+/// Each of `packs` stored at its size? (the ones that aren't, and the oldest LastModified among those that are)
+fn stat_packs(s: &Session, packs: &[(String, u64)], what: &'static str) -> Result<(Vec<String>, Option<jiff::Timestamp>)> {
     let dir = format!("{}data/", repair::repo_dir_of(s.c));
-    let missing: Vec<String> = rt().block_on(async {
-        let mut bad = Vec::new();
-        let all: Vec<(String, u64)> = packs.into_iter().collect();
-        for chunk in all.chunks(32) {
+    rt().block_on(async {
+        let (mut bad, mut oldest) = (Vec::new(), None::<jiff::Timestamp>);
+        for chunk in packs.chunks(32) {
             let mut set = tokio::task::JoinSet::new();
             for (id, size) in chunk.iter().cloned() {
                 let (op, key) = (s.op.clone(), format!("{dir}{}/{id}", &id[..2]));
                 set.spawn(async move {
                     match op.stat(&key).await {
-                        Ok(m) if m.content_length() == size => Ok(None),
-                        Ok(_) => Ok(Some(id)),
-                        Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(Some(id)),
-                        Err(e) => Err(anyhow!("checking the packs this command wrote: {}", e.kind())),
+                        Ok(m) if m.content_length() == size => Ok((None, m.last_modified().map(|t| t.into_inner()))),
+                        Ok(_) => Ok((Some(id), None)),
+                        Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok((Some(id), None)),
+                        Err(e) => Err(anyhow!("checking {what}: {}", e.kind())),
                     }
                 });
             }
             while let Some(r) = set.join_next().await {
-                if let Some(id) = r.map_err(|e| anyhow!("checking the packs this command wrote: {e}"))?? {
+                let (gone, modified) = r.map_err(|e| anyhow!("checking {what}: {e}"))??;
+                if let Some(id) = gone {
                     bad.push(id);
+                }
+                // (a pack with no LastModified: prune never deletes it, so it bounds nothing)
+                if let Some(m) = modified {
+                    oldest = Some(oldest.map_or(m, |o| o.min(m)));
                 }
             }
         }
-        Ok::<_, anyhow::Error>(bad)
-    })?;
+        Ok::<_, anyhow::Error>((bad, oldest))
+    })
+}
+
+/// Why this command may not publish now (None: it may), checked right before each compare-and-swap (#1184):
+/// - an index file it wrote (recorded as written) or loaded is no longer listed;
+/// - a pack it reuses ([`reused_packs`]) isn't stored at its size;
+/// - it is older than the prune grace less [`PUBLISH_AGE_MARGIN`]: the storage server's clock now, read afresh, against
+///   the earlier of its reading before this command's first write and the oldest LastModified of the packs it reuses.
+///   Both are the server's clock, the one prune ages objects by; this host's is never used. A command that wrote
+///   nothing has no reading, and doesn't publish;
+/// - a pack it wrote isn't stored at the size it wrote.
+fn publish_refusal(s: &Session, reused: &[(String, u64)]) -> Result<Option<String>> {
+    let listed: std::collections::BTreeSet<String> = repo_index_ids(s)?.into_iter().collect();
+    if let Some(gone) = prune::written_index().iter().find(|i| !listed.contains(*i)) {
+        return Ok(Some(format!("an index file this command wrote ({}) is gone", short(gone))));
+    }
+    if let Some(gone) = loaded_for_checks().and_then(|l| l.into_iter().find(|i| !listed.contains(i))) {
+        return Ok(Some(format!("an index file this command loaded ({}) is gone", short(&gone))));
+    }
+    let (gone, oldest) = stat_packs(s, reused, "the packs this command reuses")?;
+    if let Some(id) = gone.first() {
+        return Ok(Some(format!("{} of the packs this command reuses (one is {}) aren't stored", gone.len(), short(id))));
+    }
+    let Some(own_start) = prune::write_start() else {
+        return Ok(Some("this command's start on the storage server's clock isn't known".into()));
+    };
+    let start = oldest.map_or(own_start, |o| o.min(own_start));
+    let now = prune::server_date(&prune::ClockSrc::of(s.c)).map_err(|why| anyhow!("the storage server's clock couldn't be read before publishing ({why}); HEAD wasn't moved"))?;
+    let (age, bound) = (now.as_second() - start.as_second(), retention::GRACE_DEFAULT - PUBLISH_AGE_MARGIN);
+    if age >= bound {
+        return Ok(Some(format!("this command, counting the packs it reuses, began {} h ago by the storage server's \
+            clock: older than the prune grace allows for publishing ({} h)", age / 3600, bound / 3600)));
+    }
+    let own: Vec<(String, u64)> = prune::written_packs().into_iter().collect();
+    let (missing, _) = stat_packs(s, &own, "the packs this command wrote")?;
     if let Some(id) = missing.first() {
         return Ok(Some(format!("{} of the packs this command wrote (one is {}) aren't stored as written", missing.len(), short(id))));
     }
@@ -2414,7 +2486,11 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         // (loaded by listing: the files this push may deduplicate against aren't recorded, so a lost HEAD is never
         //  retried, #1184)
         loaded_index_unknown();
+        // (for the publish checks, though: what this load may have read is bracketed by a listing before and after
+        //  it. A file created and removed between the two would be younger than any prune deletes)
+        let before = repo_index_ids(s)?;
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
+        resume_loaded_set(before.into_iter().chain(repo_index_ids(s)?).collect());
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {
         // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size

@@ -347,6 +347,49 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             }
             Some(c) => {
                 let v = verified(&repo, c, verify)?;
+                // (a HEAD that verifies but names no index list (written by an older client) while the volume has
+                //  index files: its list is written once, the same snapshot at the next generation, so pushes and
+                //  prunes work from HEAD's list from then on; a prune refuses a volume until then)
+                if v.problem_count == 0 && pick.is_none() && h.index.is_empty() {
+                    let index = repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))?;
+                    if !index.is_empty() {
+                        out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing"}));
+                        let new = Head { snapshot: h.snapshot.clone(), generation: h.generation + 1, host: host(), time: now(), index };
+                        if !apply {
+                            out.say(format!("HEAD: generation {}, snapshot {}, verifies, but names no index list: --apply writes it \
+                                             (the same snapshot, generation {})", h.generation, short(&h.snapshot), new.generation));
+                            out.put("would_set", &new);
+                            out.put("applied", false);
+                            return Ok(0);
+                        }
+                        if let Some(l) = &lease {
+                            l.renew()?;
+                        }
+                        race_head(&s.op);
+                        // (on exactly the list-less HEAD read above: a writer that moved it meanwhile makes this exit 3,
+                        //  with no retry from the listing)
+                        if !cas_head(&s.op, &new, etag.as_deref())? {
+                            out.put("applied", false);
+                            out.put("error", if expect.is_some() { "head_changed" } else { "stale" });
+                            eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
+                            return Ok(3);
+                        }
+                        s.c.save_index_cache(&new.index);
+                        out.say(format!("HEAD's index list written ({} index files; snapshot {}, generation {})", new.index.len(), short(&new.snapshot), new.generation));
+                        out.put("applied", true);
+                        out.put("head", &new);
+                        return Ok(0);
+                    }
+                }
+                // (a HEAD with no index list is migrated only as itself: the same snapshot, verified, with the list.
+                //  Any other republish (it doesn't verify, or --snapshot chose another) would name a listing's
+                //  files for a snapshot nobody reviewed against them: refused, a person decides)
+                if h.index.is_empty() && (v.problem_count > 0 || pick.is_some()) {
+                    out.put("applied", false);
+                    return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older \
+                        client) and doesn't verify, or --snapshot names another: only migrating it as it is (the same \
+                        snapshot, verified) is done automatically. Nothing was written"));
+                }
                 if v.problem_count == 0 && pick.is_none() {
                     out.say(format!("HEAD: generation {}, snapshot {}, verifies ({} verify): nothing to repair", h.generation, short(&h.snapshot), verify.name()));
                     out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation}));

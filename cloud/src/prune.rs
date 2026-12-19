@@ -42,6 +42,11 @@ impl std::fmt::Display for Stop {
 
 impl std::error::Error for Stop {}
 
+/// [`stop`] for the rest of the CLI: an error with a fixed class for --json.
+pub(crate) fn stop_err(class: &'static str, msg: impl Into<String>) -> anyhow::Error {
+    stop(class, msg)
+}
+
 fn stop(class: &'static str, msg: impl Into<String>) -> anyhow::Error {
     Stop { class, msg: msg.into() }.into()
 }
@@ -204,6 +209,8 @@ struct GateState {
     pending: Vec<(String, String)>,
     /// Index files allowed to go, deleted by `finish` only once HEAD's index list no longer names them (its CAS won).
     pending_index: Vec<(String, String)>,
+    /// The index files this prune wrote: HEAD's new list is the replaced HEAD's, plus these, less the retired.
+    written_index: BTreeSet<String>,
     /// HEAD's index list was rewritten.
     head_index: bool,
     deleted_index: BTreeSet<String>,
@@ -219,6 +226,9 @@ impl Gate {
     fn create_only(&self, tpe: FileType, id: &Id, content: BytesList) -> RusticResult<()> {
         let key = repo_key(tpe, &id.to_hex()).expect("a pack or index");
         let buf: Vec<bytes::Bytes> = content.into_vec();
+        if tpe == FileType::Index {
+            self.st.lock().unwrap().written_index.insert(id.to_hex().to_string());
+        }
         // (content-addressed: an object already there under this id holds these bytes)
         rt().block_on(async {
             match self.op.write_with(&key, buf).if_not_exists(true).await {
@@ -307,14 +317,22 @@ impl Gate {
     fn finish(&self, head: &Head) -> Result<Option<Head>> {
         let mut st = self.st.lock().unwrap();
         let pending = std::mem::take(&mut st.pending);
-        let pending_index = std::mem::take(&mut st.pending_index);
+        // (only index files the replaced HEAD named are retired: one it didn't name (a push's, written and not yet
+        //  published, or a crashed one's) is never deleted here, and the packs it names stay named)
+        let (pending_index, orphans): (Vec<(String, String)>, Vec<(String, String)>) =
+            std::mem::take(&mut st.pending_index).into_iter().partition(|(h, _)| head.index.contains(h));
+        for (hex, key) in orphans {
+            st.deleted_index.remove(&hex);
+            self.keep(&mut st, "index", &key, "not-in-head");
+        }
         let going: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
         let mut rewritten = None;
         test_pause("SBCLOUD_TEST_PAUSE_BEFORE_PACK_DELETES");
         if !st.head_moved && !head.index.is_empty() {
-            // (HEAD's new list: the index files there now, less those this prune removes)
-            let mut now: Vec<String> = list_meta(&self.op, "repo/index/")?.into_iter()
-                .filter_map(|(k, _, _)| k.rsplit('/').next().map(str::to_string)).filter(|h| !going.contains(h)).collect();
+            // (HEAD's new list: the replaced HEAD's, plus the index files this prune wrote, less those it retires;
+            //  never a listing, so no other writer's unpublished index file is adopted)
+            let mut now: Vec<String> = head.index.iter().cloned().chain(st.written_index.iter().cloned())
+                .filter(|h| !going.contains(h)).collect::<BTreeSet<String>>().into_iter().collect();
             now.sort();
             let mut was = head.index.clone();
             was.sort();
@@ -724,6 +742,12 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let HeadRef { head, etag } = read_head(&s.op, "repo/")?;
     let head = head.ok_or_else(|| stop("nothing-pushed", "nothing pushed yet: nothing to forget or prune"))?;
     let head_etag = etag.ok_or_else(|| anyhow!("HEAD has no ETag"))?;
+    // (a prune never starts from a listing: a HEAD with no index list (an older client's) is refused until
+    //  repair-head --apply writes it, so the listing pushes fall back to never races a deleter)
+    if head.index.is_empty() {
+        return Err(stop("head-without-index-list", "HEAD names no index list (written by an older client): run \
+            `sb-cloud repair-head --apply` first, which writes it; nothing was done"));
+    }
     out.put("head", &head);
     let (fl, fl_etag) = read_forgotten(&s.op)?;
     let slot: Arc<GateSlot> = Arc::new(OnceLock::new());

@@ -3997,22 +3997,19 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
     Ok(())
 }
 
-/// The index list a new HEAD names: `head`'s (the HEAD it is a child of), plus the index files this command wrote that
-/// are still listed (its own data, and an add-only repair's). Never a relisting, which may still show files a prune has
-/// retired and is about to delete. A HEAD with no list (one written before lists existed), or none: the listing.
+/// The index list a new HEAD names: `head`'s (the HEAD it is a child of; none for a first HEAD), plus the index files
+/// this command wrote that are still listed (its own data, and an add-only repair's). Never a listing, which may still
+/// show files a prune has retired and is about to delete, or another writer's unpublished ones.
 fn publish_index_list(head: Option<&Head>, listed: &[String]) -> Vec<String> {
-    match head {
-        Some(h) if !h.index.is_empty() => {
-            let mut v = h.index.clone();
-            for w in prune::written_index() {
-                if listed.contains(&w) && !v.contains(&w) {
-                    v.push(w);
-                }
-            }
-            v
+    // (a first HEAD (none before, no snapshots): only this command's own; a parent with no list never gets here, a
+    //  writer refuses it first)
+    let mut v = head.map(|h| h.index.clone()).unwrap_or_default();
+    for w in prune::written_index() {
+        if listed.contains(&w) && !v.contains(&w) {
+            v.push(w);
         }
-        _ => listed.to_vec(),
     }
+    v
 }
 
 /// The index files now (one listing, on writes only).
@@ -5710,6 +5707,20 @@ fn main() {
         };
         let s = Session::new(&c, level)?;
         let c = &s;
+        // (a writer never starts from a HEAD with no index list (an older client's): what it would name can't be
+        //  told from a listing. Refused before anything is written; reads list instead; `repair-head --apply`
+        //  migrates the volume)
+        let writes = matches!(&cli.cmd, Cmd::Push { plan: false, .. } | Cmd::Sync { plan: false, .. } | Cmd::Rm { plan: false, .. }
+            | Cmd::Restore { path: Some(_), plan: false });
+        if writes {
+            if let Ok(HeadRef { head: Some(h), .. }) = c.head() {
+                if h.index.is_empty() {
+                    return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older client): \
+                        nothing was written. The volume's owner or the hub migrates it with `sb-cloud repair-head --apply`, \
+                        while no writer runs"));
+                }
+            }
+        }
         if let Cmd::RepairHead { apply, verify, snapshot, expect_head } = &cli.cmd {
             return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), expect_head.as_deref(), &mut out);
         }

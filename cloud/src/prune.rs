@@ -1,0 +1,1060 @@
+//! `forget`, `prune` and `squash` (#1082 PR ii): the hub's retention and removal commands. Each is a dry run unless
+//! `--apply`, and prints the exact plan with a reason for every snapshot. The rules are in `retention.rs`; this file
+//! reads the volume, applies the plan in an order that always leaves a readable repository, and is the only code that
+//! deletes:
+//!
+//! 1. Take the volume's prune lease (`prune.lock`, create-only; an expired one is taken over by CAS on its ETag).
+//! 2. Read HEAD (with its ETag), the forgotten list, every snapshot (with LastModified), `bases/` and the Trash, and
+//!    the server's clock (R2's `Date` header): every age is measured on it, never on this host's clock.
+//! 3. Plan. A dry run stops here.
+//! 4. Re-read HEAD (exit 3 if it moved), then write the forgotten list (tombstones first, so a crash leaves a
+//!    consistent view), and for squash take the lost entries out of the Trash.
+//! 5. Delete the forgotten snapshots' files that may go (at once on the plain layout or with --immediate, else past
+//!    the lock age), then drop their tombstones.
+//! 6. Prune (rustic's, with the plan's kept set as the live set: every other snapshot counts as dropped even while
+//!    its file exists). It writes new index files and repacked packs create-only, then deletes superseded index files,
+//!    then (after HEAD's ETag is re-checked and HEAD's index list is set, by CAS, to the index files that remain) packs
+//!    no remaining index names, each through [`Gate`]: by age on the server's clock (an index file younger than the
+//!    threshold is one of the newest, always kept), and a refused delete (403/409) kept for the next run.
+//!
+//! The locked layout (#1044) isn't in this base: `--lock-age` states the bucket's lock age instead of
+//! `Conf.locked`/`repo_op()`. When #1044 lands, the lock age comes from the volume's layout, the repository's keys
+//! from `repo_op()`, and `--lock-age` goes.
+
+use super::*;
+use crate::retention::{self, Ages, Decision, Forgotten, Keep, PlanIn, Snap, Tombstone};
+use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// A command that stopped on purpose: `class` is what --json says (never a raw error), `code` the exit code.
+#[derive(Debug)]
+pub(crate) struct Stop {
+    pub class: &'static str,
+    pub msg: String,
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for Stop {}
+
+fn stop(class: &'static str, msg: impl Into<String>) -> anyhow::Error {
+    Stop { class, msg: msg.into() }.into()
+}
+
+// ---------- the repository's backend: deletes only through a plan's gate ----------
+
+pub(crate) type GateSlot = OnceLock<Gate>;
+
+/// Every repository sb-cloud opens goes through this. Without a gate (every command but forget, prune and squash) a
+/// delete is refused. With one, a delete is the gate's decision, and packs and index files are written create-only.
+#[derive(Clone)]
+pub(crate) struct Guarded {
+    inner: Arc<s3::S3Backend>,
+    gate: Option<Arc<GateSlot>>,
+}
+
+impl Guarded {
+    pub fn new(inner: s3::S3Backend, gate: Option<Arc<GateSlot>>) -> Self {
+        Guarded { inner: Arc::new(inner), gate }
+    }
+    fn gate(&self) -> RusticResult<&Gate> {
+        match self.gate.as_ref().map(|g| g.get()) {
+            Some(Some(g)) => Ok(g),
+            Some(None) => Err(RusticError::new(rustic_core::ErrorKind::Backend, "Nothing is deleted or written before the plan is made.")),
+            None => Err(RusticError::new(rustic_core::ErrorKind::Backend,
+                "Deletes are refused here: only forget, prune and squash open a repository that may delete.")),
+        }
+    }
+}
+
+impl ReadBackend for Guarded {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        self.inner.list_with_size(tpe)
+    }
+    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<bytes::Bytes> {
+        self.inner.read_full(tpe, id)
+    }
+    fn read_partial(&self, tpe: FileType, id: &Id, cacheable: bool, offset: u32, length: u32) -> RusticResult<bytes::Bytes> {
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+}
+
+impl WriteBackend for Guarded {
+    fn create(&self) -> RusticResult<()> {
+        self.inner.create()
+    }
+    fn write_bytes(&self, tpe: FileType, id: &Id, cacheable: bool, content: BytesList) -> RusticResult<()> {
+        if self.gate.is_some() && matches!(tpe, FileType::Pack | FileType::Index) {
+            return self.gate()?.create_only(tpe, id, content);
+        }
+        self.inner.write_bytes(tpe, id, cacheable, content)
+    }
+    fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+        self.gate()?.remove(tpe, id)
+    }
+}
+
+/// The repository's key for a file, under the volume's prefix.
+fn repo_key(tpe: FileType, hex: &str) -> Option<String> {
+    Some(match tpe {
+        FileType::Pack => format!("repo/data/{}/{hex}", &hex[..2]),
+        FileType::Index => format!("repo/index/{hex}"),
+        FileType::Snapshot => format!("repo/snapshots/{hex}"),
+        _ => return None,
+    })
+}
+
+/// A delete refused by the bucket (its lock: 403, or 409): kept, for the next run.
+fn refused(e: &opendal::Error) -> bool {
+    let t = e.to_string();
+    e.kind() == opendal::ErrorKind::PermissionDenied || t.contains("status: 409") || t.contains("ObjectLocked")
+}
+
+/// What prune may delete, decided per object as rustic asks.
+pub(crate) struct Gate {
+    op: opendal::Operator,
+    head_etag: String,
+    clock: Clock,
+    ages: Ages,
+    /// Packs' and index files' LastModified, listed before planning (anything newer is too new).
+    modified: BTreeMap<String, Option<jiff::Timestamp>>,
+    sizes: BTreeMap<String, u64>,
+    /// Each index file before the prune, and the packs it names.
+    index_packs: BTreeMap<String, BTreeSet<String>>,
+    st: Mutex<GateState>,
+}
+
+#[derive(Default, Debug)]
+struct GateState {
+    index_checked: bool,
+    head_moved: bool,
+    /// Packs allowed to go, deleted by `finish`.
+    pending: Vec<(String, String)>,
+    /// HEAD's index list was rewritten.
+    head_index: bool,
+    deleted_index: BTreeSet<String>,
+    packs_deleted: u64,
+    pack_bytes_deleted: u64,
+    index_deleted: u64,
+    packs_kept: BTreeMap<&'static str, u64>,
+    pack_bytes_kept: u64,
+    index_kept: BTreeMap<&'static str, u64>,
+}
+
+impl Gate {
+    fn create_only(&self, tpe: FileType, id: &Id, content: BytesList) -> RusticResult<()> {
+        let key = repo_key(tpe, &id.to_hex()).expect("a pack or index");
+        let buf: Vec<bytes::Bytes> = content.into_vec();
+        // (content-addressed: an object already there under this id holds these bytes)
+        rt().block_on(async {
+            match self.op.write_with(&key, buf).if_not_exists(true).await {
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(()),
+                Err(e) => Err(RusticError::new(rustic_core::ErrorKind::Backend, "Writing a {what} failed: {kind}.")
+                    .attach_context("what", if tpe == FileType::Pack { "pack" } else { "index file" })
+                    .attach_context("kind", e.kind().to_string())),
+            }
+        })
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
+        let hex = id.to_hex().to_string();
+        let (kind, key) = match tpe {
+            FileType::Pack => ("pack", repo_key(tpe, &hex).unwrap()),
+            FileType::Index => ("index", repo_key(tpe, &hex).unwrap()),
+            _ => return Err(RusticError::new(rustic_core::ErrorKind::Backend, "Prune deletes packs and index files only.")),
+        };
+        let mut st = self.st.lock().unwrap();
+        if st.head_moved {
+            self.keep(&mut st, kind, &key, "head-moved");
+            return Ok(());
+        }
+        // (HEAD re-read before the first index file is deleted: a push that moved it meanwhile may use what was
+        //  planned as dropped)
+        if kind == "index" && !st.index_checked {
+            st.index_checked = true;
+            test_pause("SBCLOUD_TEST_PAUSE_BEFORE_INDEX_DELETES");
+            if !head_unmoved(&self.op, &self.head_etag) {
+                st.head_moved = true;
+                self.keep(&mut st, kind, &key, "head-moved");
+                return Ok(());
+            }
+        }
+        if kind == "pack" && self.named(&st, &hex) {
+            self.keep(&mut st, kind, &key, "named");
+            return Ok(());
+        }
+        // (an index file younger than the threshold is one of the newest: always kept)
+        if !self.ages.may_delete(self.modified.get(&key).copied().flatten(), self.clock.now()) {
+            self.keep(&mut st, kind, &key, if kind == "pack" { "grace" } else { "newest" });
+            return Ok(());
+        }
+        if kind == "pack" {
+            // (packs go last, in `finish`: after HEAD names the index files that remain, so a reader that loads
+            //  HEAD's list (and a stale local copy of an index file prune deleted) never looks for a deleted pack)
+            st.pending.push((hex, key));
+            return Ok(());
+        }
+        match self.delete(&key) {
+            Ok(true) => {
+                st.index_deleted += 1;
+                st.deleted_index.insert(hex);
+            }
+            Ok(false) => self.keep(&mut st, kind, &key, "refused"),
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    fn keep(&self, st: &mut GateState, kind: &str, key: &str, why: &'static str) {
+        if kind == "pack" {
+            *st.packs_kept.entry(why).or_default() += 1;
+            st.pack_bytes_kept += self.sizes.get(key).copied().unwrap_or(0);
+        } else {
+            *st.index_kept.entry(why).or_default() += 1;
+        }
+    }
+
+    /// A remaining index file (one that was there before the prune and wasn't deleted) names the pack.
+    fn named(&self, st: &GateState, hex: &str) -> bool {
+        self.index_packs.iter().any(|(ix, packs)| !st.deleted_index.contains(ix) && packs.contains(hex))
+    }
+
+    /// Ok(false): the bucket refused (its lock), kept for the next run.
+    fn delete(&self, key: &str) -> RusticResult<bool> {
+        match rt().block_on(self.op.delete(key)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(true),
+            Err(e) if refused(&e) => Ok(false),
+            Err(e) => Err(RusticError::new(rustic_core::ErrorKind::Backend, "Deleting a file of the repository failed: {kind}.")
+                .attach_context("kind", e.kind().to_string())),
+        }
+    }
+
+    /// After rustic's prune: HEAD re-read (moved: every pack is kept, exit 3); HEAD's index list set to the index
+    /// files that remain (by CAS on HEAD as planned: snapshot and generation unchanged); then the packs deleted.
+    fn finish(&self, head: &Head) -> Result<Option<Head>> {
+        let mut st = self.st.lock().unwrap();
+        let pending = std::mem::take(&mut st.pending);
+        let mut rewritten = None;
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_PACK_DELETES");
+        if !st.head_moved && !head.index.is_empty() {
+            let mut now: Vec<String> = list_meta(&self.op, "repo/index/")?.into_iter()
+                .filter_map(|(k, _, _)| k.rsplit('/').next().map(str::to_string)).collect();
+            now.sort();
+            let mut was = head.index.clone();
+            was.sort();
+            if now != was {
+                let new = Head { index: now, ..head.clone() };
+                if cas_head(&self.op, &new, Some(&self.head_etag))? {
+                    st.head_index = true;
+                    rewritten = Some(new);
+                } else {
+                    st.head_moved = true;
+                }
+            } else if !head_unmoved(&self.op, &self.head_etag) {
+                st.head_moved = true;
+            }
+        } else if !st.head_moved && !head_unmoved(&self.op, &self.head_etag) {
+            st.head_moved = true;
+        }
+        for (hex, key) in pending {
+            if st.head_moved {
+                self.keep(&mut st, "pack", &key, "head-moved");
+            } else if self.named(&st, &hex) {
+                self.keep(&mut st, "pack", &key, "named");
+            } else if self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
+                st.packs_deleted += 1;
+                st.pack_bytes_deleted += self.sizes.get(&key).copied().unwrap_or(0);
+            } else {
+                self.keep(&mut st, "pack", &key, "refused");
+            }
+        }
+        Ok(rewritten)
+    }
+}
+
+// ---------- the server's clock ----------
+
+/// R2's time: the `Date` header of a response, advanced by this host's monotonic clock since.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clock {
+    at: jiff::Timestamp,
+    mono: std::time::Instant,
+}
+
+impl Clock {
+    pub fn now(&self) -> jiff::Timestamp {
+        let secs = self.mono.elapsed().as_secs() as i64;
+        jiff::Timestamp::from_second(self.at.as_second() + secs).unwrap_or(self.at)
+    }
+}
+
+fn server_clock(c: &Conf) -> Result<Clock> {
+    let client = s3::http_client(c.plain_http()).map_err(|e| anyhow!("HTTP client: {e}"))?;
+    let url = format!("{}/{}", c.endpoint().trim_end_matches('/'), c.bucket);
+    let mono = std::time::Instant::now();
+    // (an unsigned HEAD of the bucket: whatever its status, the response carries the server's Date)
+    let date = rt().block_on(async { client.head(&url).send().await.ok()?.headers().get("date")?.to_str().ok().map(str::to_string) })
+        .ok_or_else(|| stop("server-clock", "the storage server's clock couldn't be read (no Date header); nothing was deleted"))?;
+    let at = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(&date)
+        .map_err(|_| stop("server-clock", "the storage server's Date header doesn't parse; nothing was deleted"))?;
+    Ok(Clock { at: at + clock_shift(), mono })
+}
+
+/// Tests only (hooks build): SBCLOUD_TEST_SERVER_CLOCK_SHIFT=DURATION moves the server's clock forward, so rows can
+/// age objects past the grace or the lock age (and the wait between marking a pack and deleting it, which rustic
+/// measures from the mark's own time, is shortened by as much).
+#[cfg(feature = "test-index-hooks")]
+fn clock_shift() -> jiff::SignedDuration {
+    let s = std::env::var("SBCLOUD_TEST_SERVER_CLOCK_SHIFT").ok().and_then(|v| retention::parse_duration(&v).ok()).unwrap_or(0);
+    jiff::SignedDuration::from_secs(s)
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn clock_shift() -> jiff::SignedDuration {
+    jiff::SignedDuration::ZERO
+}
+
+// ---------- the prune lease ----------
+
+const LEASE: &str = "prune.lock";
+const LEASE_TTL: i64 = 6 * 3600;
+
+#[derive(Serialize, Deserialize)]
+struct LeaseBody {
+    nonce: String,
+    host: String,
+    /// Seconds after its LastModified (the server's clock) that the lease expires.
+    ttl: i64,
+}
+
+/// One forget, prune or squash per volume at a time.
+pub(crate) struct Lease {
+    op: opendal::Operator,
+    etag: Mutex<String>,
+}
+
+fn lease_body() -> Vec<u8> {
+    use sha2::Digest;
+    let seed = format!("{:?}{}{}", std::time::SystemTime::now(), std::process::id(), host());
+    let nonce = hex::encode(&sha2::Sha256::digest(seed.as_bytes())[..12]);
+    serde_json::to_vec(&LeaseBody { nonce, host: host(), ttl: LEASE_TTL }).unwrap()
+}
+
+impl Lease {
+    fn take(op: &opendal::Operator, clock: &Clock) -> Result<Lease> {
+        let body = lease_body();
+        for _ in 0..3 {
+            let r = rt().block_on(async { op.write_with(LEASE, body.clone()).if_not_exists(true).await });
+            match r {
+                Ok(m) => {
+                    let etag = match m.etag() { Some(e) => e.to_string(), None => lease_etag(op)?.0 };
+                    return Ok(Lease { op: op.clone(), etag: Mutex::new(etag) });
+                }
+                Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => {}
+                Err(e) => return Err(anyhow!("the prune lease couldn't be written: {}", e.kind())),
+            }
+            // (held: taken over only once expired, by CAS on the ETag read)
+            let (etag, modified) = match lease_etag(op) {
+                Ok(x) => x,
+                Err(_) => continue, // (released meanwhile)
+            };
+            let ttl = rt().block_on(async { op.read_with(LEASE).if_match(&etag).await }).ok()
+                .and_then(|b| serde_json::from_slice::<LeaseBody>(&b.to_vec()).ok())
+                .map(|l| l.ttl.clamp(60, 24 * 3600)).unwrap_or(LEASE_TTL);
+            let expires = modified.map(|m| m.as_second() + ttl);
+            if expires.is_some_and(|x| clock.now().as_second() > x) {
+                match rt().block_on(async { op.write_with(LEASE, body.clone()).if_match(&etag).await }) {
+                    Ok(m) => {
+                        let etag = match m.etag() { Some(e) => e.to_string(), None => lease_etag(op)?.0 };
+                        return Ok(Lease { op: op.clone(), etag: Mutex::new(etag) });
+                    }
+                    Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
+                    Err(e) => return Err(anyhow!("the prune lease couldn't be taken over: {}", e.kind())),
+                }
+            }
+            let until = expires.and_then(|x| jiff::Timestamp::from_second(x).ok()).map(|t| t.to_string()).unwrap_or_else(|| "?".into());
+            return Err(stop("lease-held", format!("another forget, prune or squash of this volume holds its lease (until {until}, \
+                                                   unless released first); nothing was done. Try again later")));
+        }
+        Err(stop("lease-held", "the prune lease kept changing while taken; nothing was done. Try again later"))
+    }
+    /// Still ours, renewed (its expiry moved on): before each delete phase.
+    fn renew(&self) -> Result<()> {
+        let mut etag = self.etag.lock().unwrap();
+        match rt().block_on(async { self.op.write_with(LEASE, lease_body()).if_match(&etag).await }) {
+            Ok(m) => {
+                *etag = match m.etag() { Some(e) => e.to_string(), None => lease_etag(&self.op)?.0 };
+                Ok(())
+            }
+            Err(_) => Err(stop("lease-lost", "the prune lease was taken over (it expired?); stopped before deleting more")),
+        }
+    }
+    fn release(&self) {
+        let etag = self.etag.lock().unwrap().clone();
+        if lease_etag(&self.op).is_ok_and(|(e, _)| e == etag) {
+            let _ = rt().block_on(self.op.delete(LEASE));
+        }
+    }
+}
+
+fn lease_etag(op: &opendal::Operator) -> Result<(String, Option<jiff::Timestamp>)> {
+    let m = rt().block_on(op.stat(LEASE)).map_err(|e| anyhow!("the prune lease: {}", e.kind()))?;
+    let etag = m.etag().map(str::to_string).ok_or_else(|| anyhow!("the prune lease has no ETag"))?;
+    Ok((etag, m.last_modified().map(|t| t.into_inner())))
+}
+
+// ---------- reading the volume ----------
+
+/// Every object under `dir` (recursive): its key under the volume's prefix, LastModified and size.
+fn list_meta(op: &opendal::Operator, dir: &str) -> Result<Vec<(String, Option<jiff::Timestamp>, u64)>> {
+    rt().block_on(async {
+        let entries = match op.list_with(dir).recursive(true).await {
+            Ok(v) => v,
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(anyhow!("listing {dir}: {}", e.kind())),
+        };
+        Ok(entries.into_iter().filter(|e| !e.path().ends_with('/'))
+            .map(|e| (e.path().to_string(), e.metadata().last_modified().map(|t| t.into_inner()), e.metadata().content_length()))
+            .collect())
+    })
+}
+
+/// The forgotten list and its ETag: none yet is an empty list; one that can't be read is an error.
+pub(crate) fn read_forgotten(op: &opendal::Operator) -> Result<(Forgotten, Option<String>)> {
+    rt().block_on(async {
+        for _ in 0..5 {
+            let m = match op.stat(retention::FORGOTTEN_FILE).await {
+                Ok(m) => m,
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok((Forgotten::default(), None)),
+                Err(e) => return Err(anyhow!("the forgotten list: {}", e.kind())),
+            };
+            let etag = m.etag().map(str::to_string).ok_or_else(|| anyhow!("the forgotten list has no ETag"))?;
+            match op.read_with(retention::FORGOTTEN_FILE).if_match(&etag).await {
+                Ok(b) => {
+                    let f = Forgotten::parse(&b.to_vec()).map_err(|e| stop("forgotten-list", format!("{e:#}; nothing was done")))?;
+                    return Ok((f, Some(etag)));
+                }
+                Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
+                Err(e) => return Err(anyhow!("the forgotten list: {}", e.kind())),
+            }
+        }
+        Err(anyhow!("the forgotten list kept changing while read"))
+    })
+}
+
+/// The snapshots `bases/` registrations keep: written within the cut-off, by the server's clock. A record that isn't
+/// one (no snapshot id in it) names nothing; one that can't be read stops the run (it might name a base).
+fn read_bases(op: &opendal::Operator, now: jiff::Timestamp) -> Result<(BTreeSet<String>, usize)> {
+    let mut keep = BTreeSet::new();
+    let mut expired = 0;
+    for (key, modified, _) in list_meta(op, "bases/")? {
+        if !key.ends_with(".json") {
+            continue;
+        }
+        let b = rt().block_on(op.read(&key)).map_err(|e| anyhow!("a bases/ record: {}", e.kind()))?;
+        let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()
+            .and_then(|v| v.get("base").and_then(|x| x.as_str()).map(str::to_string))
+            .filter(|s| retention::is_snapshot_id(s)) else { continue };
+        if retention::base_in_window(modified, now) {
+            keep.insert(base);
+        } else {
+            expired += 1;
+        }
+    }
+    Ok((keep, expired))
+}
+
+/// Change the forgotten list by CAS from the version read (`etag`), retried on lost races by re-reading it.
+fn forgotten_update(op: &opendal::Operator, mut etag: Option<String>, mut cur: Forgotten, f: impl Fn(&mut Forgotten)) -> Result<Forgotten> {
+    for _ in 0..5 {
+        let mut next = cur.clone();
+        f(&mut next);
+        if cas_obj(op, retention::FORGOTTEN_FILE, &next, etag.as_deref())? {
+            return Ok(next);
+        }
+        (cur, etag) = read_forgotten(op)?;
+    }
+    Err(stop("forgotten-list", "the forgotten list kept changing while written; run again"))
+}
+
+// ---------- the commands ----------
+
+pub(crate) struct Opts {
+    pub apply: bool,
+    pub prune: bool,
+    pub ages: Ages,
+    pub max_unused: String,
+    /// Plan and act even when HEAD's history lost most of what it was (see [`orphaned_history`]).
+    pub allow_orphaned_history: bool,
+}
+
+// ---------- the hub's key: tombstones a VM can't forge ----------
+
+/// The hub's own secret (`SBCLOUD_HUB_KEY_FILE`, at least 32 bytes), which no VM is given: it MACs the tombstones the
+/// hub writes, so one a VM adds to the list (which it can rewrite) is told apart and drives no early drop. Without
+/// it, every tombstone of an earlier run counts as unsigned.
+fn hub_key() -> Result<Option<Vec<u8>>> {
+    let Some(p) = std::env::var_os("SBCLOUD_HUB_KEY_FILE") else { return Ok(None) };
+    let k = std::fs::read_to_string(&p).map_err(|_| stop("usage", "SBCLOUD_HUB_KEY_FILE can't be read"))?;
+    let k = k.trim();
+    if k.len() < 32 {
+        return Err(stop("usage", "the hub key (SBCLOUD_HUB_KEY_FILE) must be at least 32 bytes"));
+    }
+    redact::register(k);
+    Ok(Some(k.as_bytes().to_vec()))
+}
+
+/// HMAC-SHA256(key, the volume, the id and the date), hex: HKDF's extract step is exactly that HMAC.
+fn tombstone_mac(key: &[u8], volume: &str, id: &str, after: &str) -> String {
+    let msg = format!("sb-cloud tombstone v1\0{volume}\0{id}\0{after}");
+    let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(key), msg.as_bytes());
+    hex::encode(prk)
+}
+
+fn signed(key: Option<&[u8]>, volume: &str, t: &Tombstone) -> bool {
+    let (Some(k), Some(mac)) = (key, t.mac.as_deref()) else { return false };
+    let want = tombstone_mac(k, volume, &t.id, &t.after);
+    want.len() == mac.len() && want.bytes().zip(mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+/// HEAD's history lost most of what it was: the snapshots it doesn't reach (neither forgotten nor failed pushes) are
+/// at least two and more than HEAD's history holds; or more than half of the history the last forget recorded is
+/// no longer reached (HEAD on a parentless snapshot, say). A person decides then, not a scheduled run. (A push that
+/// lost the race for HEAD leaves one orphan, rarely more.)
+fn orphaned_history(history: &[String], snaps: &BTreeMap<String, Snap>, forgotten: &BTreeSet<String>,
+                    recorded: &[retention::ChainEntry]) -> bool {
+    let in_history: BTreeSet<&String> = history.iter().collect();
+    let older = snaps.iter().filter(|(id, x)| !in_history.contains(id) && !forgotten.contains(*id) && !x.failed).count();
+    let recorded_now: Vec<&retention::ChainEntry> = recorded.iter().filter(|c| snaps.contains_key(&c.id) && !forgotten.contains(&c.id)).collect();
+    let lost = recorded_now.iter().filter(|c| !in_history.contains(&c.id)).count();
+    (older >= 2 && older > history.len()) || lost * 2 > recorded_now.len()
+}
+
+fn when(t: jiff::Timestamp) -> String {
+    t.strftime("%Y-%m-%d %H:%M UTC").to_string()
+}
+
+pub(crate) fn run(s: &Session, keep: Keep, o: &Opts, out: &mut Out) -> Result<i32> {
+    // (options are checked before anything is read, taken or changed)
+    max_unused_limit(&o.max_unused)?;
+    writable()?;
+    let clock = server_clock(s.c)?;
+    let lease = if o.apply { Some(Lease::take(&s.op, &clock)?) } else { None };
+    // (the lease is released on every path out, a panic included, then the panic goes on)
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_leased(s, keep, o, &clock, lease.as_ref(), out)));
+    if let Some(l) = lease {
+        l.release();
+    }
+    match r {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mut Out) -> Result<i32> {
+    let cmd = match keep { Keep::Policy(_) => "forget", Keep::History => "prune", Keep::Squash => "squash" };
+    let prune = o.prune || keep == Keep::History;
+    let ages = o.ages;
+    let now = clock.now();
+    out.put("layout", if ages.lock_age > 0 { "locked" } else { "plain" });
+    out.put("server_time", now.to_string());
+    out.put("applied", false);
+    // (HEAD missing while the volume has snapshots, or unreadable: a HEAD problem, exit 5, and nothing is planned)
+    let HeadRef { head, etag } = read_head(&s.op, "repo/")?;
+    let head = head.ok_or_else(|| stop("nothing-pushed", "nothing pushed yet: nothing to forget or prune"))?;
+    let head_etag = etag.ok_or_else(|| anyhow!("HEAD has no ETag"))?;
+    out.put("head", &head);
+    let (fl, fl_etag) = read_forgotten(&s.op)?;
+    let slot: Arc<GateSlot> = Arc::new(OnceLock::new());
+    let repo = s.c.open_gated(slot.clone())?;
+
+    // (every snapshot: its file's LastModified, and what it says)
+    let listed: BTreeMap<String, Option<jiff::Timestamp>> = list_meta(&s.op, "repo/snapshots/")?.into_iter()
+        .filter_map(|(k, m, _)| k.rsplit('/').next().filter(|i| retention::is_snapshot_id(i)).map(|i| (i.to_string(), m)))
+        .collect();
+    let all: BTreeMap<String, SnapshotFile> = repo.get_all_snapshots().map_err(|e| anyhow!("reading the snapshots: {e}"))?
+        .into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect();
+    if !all.contains_key(&head.snapshot) {
+        return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume", head.generation, short(&head.snapshot))).into());
+    }
+    let forgotten_ids = fl.ids();
+    let parent_of = |id: &str| all.get(id).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
+
+    // (HEAD's visible history, newest first)
+    let mut history = vec![head.snapshot.clone()];
+    let mut seen: BTreeSet<String> = history.iter().cloned().collect();
+    loop {
+        let cur = history.last().unwrap().clone();
+        let (next, _) = retention::next_in_history(&cur, parent_of(&cur).as_deref(), &forgotten_ids, &fl.chain, &mut |p| Ok(all.contains_key(p)))?;
+        match next {
+            Some(n) if seen.insert(n.clone()) => history.push(n),
+            _ => break,
+        }
+    }
+    let (bases, bases_expired) = read_bases(&s.op, now)?;
+    let (trash, _): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
+    let trash_ids: BTreeSet<String> = trash.iter().map(|t| t.snapshot.clone()).collect();
+    let snaps: BTreeMap<String, Snap> = all.iter().map(|(id, x)| (id.clone(), Snap {
+        time: x.time.timestamp(),
+        failed: x.summary.as_ref().is_some_and(|m| m.error_count > 0),
+        modified: listed.get(id).copied().flatten(),
+    })).collect();
+    let key = hub_key()?;
+    let unsigned: BTreeSet<String> = fl.forgotten.iter().filter(|t| !signed(key.as_deref(), &s.c.name, t)).map(|t| t.id.clone()).collect();
+    if orphaned_history(&history, &snaps, &forgotten_ids, &fl.chain) {
+        out.put("history_orphaned", true);
+        if !o.allow_orphaned_history {
+            return Err(stop("history-orphaned", "HEAD no longer reaches most of the volume's earlier history (moved to a parentless \
+                or unrelated snapshot?): nothing was done. A person should look; --allow-orphaned-history plans anyway"));
+        }
+        out.say("warning: HEAD no longer reaches most of the volume's earlier history (--allow-orphaned-history: planning anyway)");
+    }
+    let decisions = retention::plan(&PlanIn {
+        head: &head.snapshot, history: &history, snaps: &snaps, forgotten: &forgotten_ids, bases: &bases,
+        trash: &trash_ids, keep, now, unsigned: &unsigned, vm_age: ages.vm_driven(),
+    });
+    let by_id: BTreeMap<&str, &Decision> = decisions.iter().map(|d| (d.id.as_str(), d)).collect();
+
+    // (the forgotten list after this run: what it had (HEAD never), plus what this run forgets)
+    let mut next_list = fl.clone();
+    next_list.forgotten.retain(|t| t.id != head.snapshot);
+    for d in decisions.iter().filter(|d| !d.keep && !d.was_forgotten) {
+        let after = ages.tombstone_after(listed.get(&d.id).copied().flatten(), now).to_string();
+        let mac = key.as_deref().map(|k| tombstone_mac(k, &s.c.name, &d.id, &after));
+        next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac });
+    }
+    next_list.chain = recorded_history(&history, &by_id, &all, &fl.depths());
+    // (a squash's prune repacks with max-unused 0, and so does every prune after it until one has no pack too young)
+    if keep == Keep::Squash {
+        next_list.purge = true;
+    }
+    // (the files that go now, and those the lock still holds)
+    let mut files_go = vec![];
+    let mut files_wait = vec![];
+    for t in &next_list.forgotten {
+        if by_id.get(t.id.as_str()).is_some_and(|d| d.keep) || !listed.contains_key(&t.id) {
+            continue;
+        }
+        // (a signed tombstone's date counts too; an unsigned one's can't be trusted, and its drop waited already)
+        let after_ok = ages.immediate || unsigned.contains(&t.id) || t.after.parse::<jiff::Timestamp>().is_ok_and(|a| a <= now);
+        if ages.snapshot_file_deletable(listed[&t.id], now) && after_ok {
+            files_go.push(t.id.clone());
+        } else {
+            files_wait.push(t.clone());
+        }
+    }
+    let lost: Vec<&TrashEntry> = if keep == Keep::Squash {
+        trash.iter().filter(|t| !by_id.get(t.snapshot.as_str()).is_some_and(|d| d.keep)).collect()
+    } else {
+        vec![]
+    };
+
+    // (the plan, newest first along history, then the rest by time)
+    let pos: BTreeMap<&str, usize> = history.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let mut order: Vec<&Decision> = decisions.iter().collect();
+    order.sort_by_key(|d| (pos.get(d.id.as_str()).copied().unwrap_or(usize::MAX), std::cmp::Reverse(snaps[&d.id].time)));
+    let mut rows = vec![];
+    for d in &order {
+        let action = if d.keep { "kept" } else if d.was_forgotten { "forgotten" } else { "forget" };
+        out.say(format!("{:<36} {}  {}", format!("{action}: {}", d.reasons.join(", ")), short(&d.id), when(snaps[&d.id].time)));
+        rows.push(serde_json::json!({"snapshot": d.id, "time": snaps[&d.id].time.to_string(), "action": action, "reasons": d.reasons}));
+    }
+    let n_keep = decisions.iter().filter(|d| d.keep).count();
+    let n_forget = decisions.iter().filter(|d| !d.keep && !d.was_forgotten).count();
+    out.say(format!("{cmd}: {} snapshot(s): {n_keep} kept, {n_forget} to forget, {} forgotten earlier; \
+                     {} snapshot file(s) deleted now, {} kept until the lock age passes",
+                    decisions.len(), decisions.len() - n_keep - n_forget, files_go.len(), files_wait.len()));
+    if bases_expired > 0 {
+        out.say(format!("({bases_expired} bases/ registration(s) older than {} days keep nothing)", retention::BASES_MAX_AGE / 86400));
+    }
+    for t in &lost {
+        out.say(format!("Trash entry lost: /{} (removed from {})", plain_path(&t.path), short(&t.snapshot)));
+    }
+    out.put("plan", rows);
+    out.put("counts", serde_json::json!({"snapshots": decisions.len(), "kept": n_keep, "forget": n_forget,
+        "forgotten_earlier": decisions.len() - n_keep - n_forget, "bases_expired": bases_expired}));
+    out.put("snapshot_files", serde_json::json!({"delete": files_go,
+        "wait": files_wait.iter().map(|t| serde_json::json!({"snapshot": t.id, "after": t.after})).collect::<Vec<_>>()}));
+    if keep == Keep::Squash {
+        out.put("trash_lost", lost.iter().map(|t| serde_json::json!({"snapshot": t.snapshot, "time": t.time})).collect::<Vec<_>>());
+    }
+    let purge = keep == Keep::Squash || fl.purge;
+    // (prune's live set: a dropped snapshot whose file stays (the lock holds it, or the bucket refused) stays live,
+    //  its blobs kept, until its file goes: within the lock window it can still be restored. Only the hub's
+    //  --immediate, after a lift, drops it at once)
+    let live_dropped = |gone: &BTreeSet<String>| -> Vec<rustic_core::repofile::SnapshotId> {
+        decisions.iter().filter(|d| !d.keep && (ages.immediate || gone.contains(&d.id) || !listed.contains_key(&d.id)))
+            .filter_map(|d| d.id.parse::<Id>().ok().map(Into::into)).collect()
+    };
+
+    if !o.apply {
+        let mut left_unused = false;
+        if prune {
+            let popts = prune_options(o, &ages, purge, live_dropped(&files_go.iter().cloned().collect()))?;
+            let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
+            let (packs, _) = pack_ages(&s.op)?;
+            let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, now)).count();
+            put_prune_plan(&plan.stats, young, out);
+            left_unused = unused_left(&plan.stats);
+        }
+        // (it would be gone at once only with nothing to wait for: the plain layout, --immediate --no-push-in-flight
+        //  and a prune that leaves no unused bytes in a kept pack; the bucket may still refuse a delete. The plan
+        //  also counts unused bytes of earlier-marked packs the run would delete, so a dry run may say "hidden"
+        //  where the run says "removed": never the other way round)
+        let would = prune && ages.threshold() == 0 && files_wait.is_empty() && !left_unused;
+        say_removal(cmd, &ages, now, n_forget + lost.len() > 0, would, out);
+        out.put("repository_bytes", repo_bytes(&s.op)?);
+        out.say("dry run: nothing was changed (--apply does it)");
+        return Ok(0);
+    }
+
+    // ---- apply: HEAD as planned, then the tombstones, then the deletes ----
+    let lease = lease.expect("--apply takes the lease");
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_PLAN");
+    if !head_unmoved(&s.op, &head_etag) {
+        return Ok(head_moved(out, "nothing was written"));
+    }
+    lease.renew()?;
+    let written = forgotten_update(&s.op, fl_etag, fl.clone(), |f| {
+        let have = f.ids();
+        f.forgotten.retain(|t| t.id != head.snapshot);
+        f.forgotten.extend(next_list.forgotten.iter().filter(|t| !have.contains(&t.id)).cloned());
+        f.chain = next_list.chain.clone();
+        f.purge |= next_list.purge;
+    })?;
+    if !lost.is_empty() {
+        let gone: BTreeSet<String> = lost.iter().map(|t| t.snapshot.clone()).collect();
+        trash_update(&s.op, |t| t.retain(|e| !gone.contains(&e.snapshot)))?;
+    }
+    out.put("applied", true);
+    lease.renew()?;
+    if !head_unmoved(&s.op, &head_etag) {
+        return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
+    }
+    let mut deleted = vec![];
+    let mut refused_files = vec![];
+    for id in &files_go {
+        match rt().block_on(s.op.delete(&format!("repo/snapshots/{id}"))) {
+            Ok(()) => deleted.push(id.clone()),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => deleted.push(id.clone()),
+            Err(e) if refused(&e) => refused_files.push(id.clone()),
+            Err(e) => return Err(stop("delete-failed", format!("deleting a snapshot file failed ({}); the repository is readable, run again", e.kind()))),
+        }
+    }
+    // (tombstones of files that are gone: dropped)
+    let gone: BTreeSet<String> = deleted.iter().cloned()
+        .chain(written.forgotten.iter().filter(|t| !listed.contains_key(&t.id)).map(|t| t.id.clone())).collect();
+    let written = if gone.is_empty() { written } else {
+        let (cur, etag) = read_forgotten(&s.op)?;
+        forgotten_update(&s.op, etag, cur, |f| f.forgotten.retain(|t| !gone.contains(&t.id)))?
+    };
+    out.put("snapshot_files_deleted", &deleted);
+    out.put("snapshot_files_refused", &refused_files);
+    out.say(format!("snapshot files: {} deleted, {} refused by the bucket (kept, for the next run), {} kept until the lock age passes",
+                    deleted.len(), refused_files.len(), files_wait.len()));
+
+    let mut pending = !files_wait.is_empty() || !refused_files.is_empty() || !written.forgotten.is_empty();
+    let mut code = 0;
+    if prune {
+        lease.renew()?;
+        let popts = prune_options(o, &ages, purge, live_dropped(&deleted.iter().cloned().collect()))?;
+        let (packs, sizes) = pack_ages(&s.op)?;
+        let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, clock.now())).count();
+        let index = list_meta(&s.op, "repo/index/")?;
+        let mut index_packs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| anyhow!("reading the index: {e}"))? {
+            let (id, ix) = f.map_err(|e| anyhow!("reading the index: {e}"))?;
+            index_packs.insert(id.to_hex().to_string(), ix.packs.iter().map(|p| p.id.to_hex().to_string()).collect());
+        }
+        let mut modified: BTreeMap<String, Option<jiff::Timestamp>> = packs.into_iter().map(|(k, (m, _))| (k, m)).collect();
+        modified.extend(index.iter().map(|(k, m, _)| (k.clone(), *m)));
+        let gate = Gate { op: s.op.clone(), head_etag: head_etag.clone(), clock: *clock, ages, modified, sizes,
+                          index_packs, st: Mutex::new(GateState::default()) };
+        let _ = slot.set(gate);
+        let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
+        put_prune_plan(&plan.stats, young, out);
+        let r = repo.prune(&popts, plan);
+        let g = slot.get().unwrap();
+        if r.is_ok() {
+            if let Some(h) = g.finish(&head)? {
+                out.put("head", &h);
+            }
+        }
+        // (whether unused bytes stay in kept packs, by a fresh plan after the run: the plan before it counts the
+        //  unused bytes of earlier-marked packs this run deleted; only asked when nothing else is pending)
+        let left_unused = r.is_ok() && popts.instant_delete
+            && repo.prune_plan(&popts).map(|p| unused_left(&p.stats)).unwrap_or(true);
+        let st = g.st.lock().unwrap();
+        out.put("prune_result", serde_json::json!({
+            "packs_deleted": st.packs_deleted, "pack_bytes_deleted": st.pack_bytes_deleted, "index_files_deleted": st.index_deleted,
+            "packs_kept": st.packs_kept, "pack_bytes_kept": st.pack_bytes_kept, "index_files_kept": st.index_kept,
+            "head_index_updated": st.head_index,
+        }));
+        let reasons = |m: &BTreeMap<&'static str, u64>| if m.is_empty() { String::new() } else {
+            format!(" (kept: {})", m.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", "))
+        };
+        out.say(format!("prune: {} pack(s) ({}) deleted, {} kept ({}){}; {} index file(s) deleted, {} kept{}",
+            st.packs_deleted, human(st.pack_bytes_deleted), st.packs_kept.values().sum::<u64>(), human(st.pack_bytes_kept),
+            reasons(&st.packs_kept), st.index_deleted, st.index_kept.values().sum::<u64>(), reasons(&st.index_kept)));
+        r.map_err(|e| stop("prune-failed", format!("the prune stopped ({e}); the repository is readable, run again")))?;
+        // (unused packs are marked, and deleted only by a later run, unless --immediate)
+        pending |= !st.packs_kept.is_empty() || !popts.instant_delete || left_unused;
+        if st.head_moved {
+            drop(st);
+            code = head_moved(out, "the snapshot files and the index were handled; packs were kept for the next run");
+        } else if written.purge && young == 0 && st.packs_kept.is_empty() {
+            // (the purge a squash left is done: this prune repacked with max-unused 0, and no pack was too young for
+            //  it; else the next prune repacks with max-unused 0 again)
+            drop(st);
+            let (cur, etag) = read_forgotten(&s.op)?;
+            forgotten_update(&s.op, etag, cur, |f| f.purge = false)?;
+        }
+    } else {
+        pending = true;
+    }
+    say_removal(cmd, &ages, clock.now(), n_forget + lost.len() > 0, !pending, out);
+    out.put("repository_bytes", repo_bytes(&s.op)?);
+    Ok(code)
+}
+
+/// Packs by key: LastModified and size; and the sizes alone.
+#[allow(clippy::type_complexity)]
+fn pack_ages(op: &opendal::Operator) -> Result<(BTreeMap<String, (Option<jiff::Timestamp>, u64)>, BTreeMap<String, u64>)> {
+    let l = list_meta(op, "repo/data/")?;
+    let sizes = l.iter().map(|(k, _, n)| (k.clone(), *n)).collect();
+    Ok((l.into_iter().map(|(k, m, n)| (k, (m, n))).collect(), sizes))
+}
+
+/// `--max-unused`, checked before anything is changed: a percentage must be below 100 (rustic divides by 100 - p;
+/// "unlimited" is the way to allow any amount).
+pub(crate) fn max_unused_limit(v: &str) -> Result<rustic_core::LimitOption> {
+    use std::str::FromStr;
+    let l = rustic_core::LimitOption::from_str(v).map_err(|e| stop("usage", format!("--max-unused: {e}")))?;
+    if let rustic_core::LimitOption::Percentage(p) = l {
+        if p >= 100 {
+            return Err(stop("usage", format!("--max-unused {p}%: a percentage must be below 100% (use --max-unused unlimited to allow any amount)")));
+        }
+    }
+    Ok(l)
+}
+
+fn prune_options(o: &Opts, ages: &Ages, purge: bool, ignore: Vec<rustic_core::repofile::SnapshotId>) -> Result<rustic_core::PruneOptions> {
+    let max_unused = if purge { rustic_core::LimitOption::Size(Default::default()) } else {
+        max_unused_limit(&o.max_unused)?
+    };
+    let mut p = rustic_core::PruneOptions::default()
+        .ignore_snaps(ignore)
+        .max_unused(max_unused)
+        // (no age by the index's own time, a writer's clock: the gate keeps what is younger than the threshold by
+        //  LastModified, the server's clock, and a pack marked young is only deleted once old)
+        .keep_pack(jiff::Span::new())
+        // (marked packs are deleted by a later run past the grace: a push that started before this one and reuses a
+        //  blob only dropped snapshots had keeps it, as the next prune sees and recovers)
+        .keep_delete(jiff::Span::new().seconds((ages.grace - clock_shift().as_secs()).max(0)))
+        .instant_delete(ages.immediate);
+    if purge {
+        p = p.max_repack(rustic_core::LimitOption::Unlimited);
+    }
+    Ok(p)
+}
+
+/// Whether the plan leaves unused bytes in packs it keeps (a pack shared with live data that isn't repacked, e.g.
+/// with a high --max-unused): what was dropped is then still in storage, so it isn't "removed".
+fn unused_left(st: &rustic_core::PruneStats) -> bool {
+    let sz = st.size_sum();
+    sz.unused > sz.remove + sz.repackrm
+}
+
+fn put_prune_plan(st: &rustic_core::PruneStats, young: usize, out: &mut Out) {
+    let sz = st.size_sum();
+    out.say(format!("prune plan: {} used, {} unused; repack {} pack(s) ({}, {} of it unused); {} pack(s) unused, {} unreferenced ({}); \
+                     {} marked earlier to delete now; {} of {} index file(s) rewritten",
+        human(sz.used), human(sz.unused), st.packs.repack, human(sz.repack), human(sz.repackrm), st.packs.unused,
+        st.packs_unref, human(st.size_unref), st.packs_to_delete.remove, st.index_files_rebuild, st.index_files));
+    if young > 0 {
+        out.say(format!("kept: grace: {young} pack(s) younger than the threshold (by the server's clock) are never deleted by this run"));
+    }
+    out.put("prune", serde_json::json!({
+        "used_bytes": sz.used, "unused_bytes": sz.unused,
+        "repack_packs": st.packs.repack, "repack_bytes": sz.repack, "repack_unused_bytes": sz.repackrm,
+        "unused_packs": st.packs.unused, "partly_used_packs": st.packs.partly_used, "kept_packs": st.packs.keep,
+        "unreferenced_packs": st.packs_unref, "unreferenced_bytes": st.size_unref,
+        "marked_delete_packs": st.packs_to_delete.remove, "marked_delete_bytes": st.size_to_delete.remove,
+        "marked_kept_packs": st.packs_to_delete.keep, "recovered_packs": st.packs_to_delete.recover,
+        "index_files": st.index_files, "index_files_rewritten": st.index_files_rebuild,
+        "packs_within_grace": young,
+    }));
+}
+
+/// What the person is told about removal: "removed now" only when nothing of it is left (a dry run: `done` is
+/// whether it would be).
+fn say_removal(cmd: &str, ages: &Ages, now: jiff::Timestamp, something: bool, done: bool, out: &mut Out) {
+    if !something {
+        return;
+    }
+    if done {
+        out.say(format!("{cmd}: removed now"));
+        out.put("removal", serde_json::json!({"state": "removed"}));
+        return;
+    }
+    // (unused packs go once older than the threshold, by the first prune after: marked now, deleted past the grace)
+    let until = jiff::Timestamp::from_second(now.as_second() + ages.threshold().max(if ages.immediate { 0 } else { ages.grace })).unwrap_or(now);
+    out.say(format!("{cmd}: removed from history now; the bytes stay in storage, readable only with this volume's \
+                     password, at least until {} (then a prune deletes them, once it repacks them or the unused-space tolerance \
+                     allows)", when(until)));
+    out.put("removal", serde_json::json!({"state": "hidden", "bytes_until": until.to_string()}));
+}
+
+fn head_unmoved(op: &opendal::Operator, etag: &str) -> bool {
+    matches!(read_head_inner(op), Ok(HeadRef { etag: Some(e), .. }) if e == etag)
+}
+
+fn head_moved(out: &mut Out, what: &str) -> i32 {
+    eprintln!("sb-cloud: HEAD moved while this ran ({what}); run it again to plan against the new HEAD");
+    out.put("error", "stale");
+    3
+}
+
+/// The kept part of HEAD's history the next walk needs to cross gaps, newest first, with depths: every kept
+/// snapshot next to a gap (a parent that is forgotten or gone).
+fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: &BTreeMap<String, SnapshotFile>,
+                    old: &BTreeMap<String, u64>) -> Vec<retention::ChainEntry> {
+    let parent = |id: &str| all.get(id).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
+    // (depths, from the oldest up: a recorded one as recorded, else one more than the next older)
+    let mut depth = vec![0u64; history.len()];
+    for i in (0..history.len()).rev() {
+        depth[i] = match old.get(&history[i]) {
+            Some(d) => *d,
+            None if i + 1 < history.len() => depth[i + 1] + 1,
+            None => 1,
+        };
+    }
+    let kept: Vec<usize> = (0..history.len()).filter(|i| by_id.get(history[*i].as_str()).is_some_and(|d| d.keep)).collect();
+    let mut rec: Vec<retention::ChainEntry> = vec![];
+    for (j, &i) in kept.iter().enumerate() {
+        let next = kept.get(j + 1).map(|&k| history[k].clone());
+        let gap_below = parent(&history[i]).is_some() && parent(&history[i]) != next;
+        let gap_above = j > 0 && parent(&history[kept[j - 1]]).as_deref() != Some(history[i].as_str());
+        if gap_below || gap_above {
+            rec.push(retention::ChainEntry { id: history[i].clone(), depth: depth[i], gap: gap_below });
+        }
+    }
+    rec
+}
+
+/// Every object of the repository, in bytes (what storage bills).
+fn repo_bytes(op: &opendal::Operator) -> Result<u64> {
+    Ok(list_meta(op, "repo/")?.iter().map(|(_, _, n)| n).sum())
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn max_unused_percentages_must_be_below_100() {
+        for ok in ["0%", "5%", "99%", "unlimited", "10MiB"] {
+            assert!(max_unused_limit(ok).is_ok(), "{ok}");
+        }
+        for bad in ["100%", "150%", "x"] {
+            assert!(max_unused_limit(bad).is_err(), "{bad}");
+        }
+    }
+    use super::*;
+
+    fn id(n: u32) -> String {
+        format!("{n:064x}")
+    }
+
+    #[test]
+    fn the_recorded_history_marks_each_gap_with_depths_from_the_root() {
+        // (history h=5 -> 4 -> 3 -> 2 -> 1 (the root); 5, 4 and 2 kept, 3 and 1 forgotten)
+        let all: BTreeMap<String, SnapshotFile> = (1..=5u32).map(|i| {
+            let mut s = SnapshotFile::default();
+            s.parent = (i > 1).then(|| id(i - 1).parse::<Id>().unwrap().into());
+            (id(i), s)
+        }).collect();
+        let history: Vec<String> = (1..=5u32).rev().map(id).collect();
+        let decisions: Vec<Decision> = (1..=5u32).map(|i| Decision { id: id(i), keep: [5, 4, 2].contains(&i), reasons: vec![], was_forgotten: false }).collect();
+        let by_id: BTreeMap<&str, &Decision> = decisions.iter().map(|d| (d.id.as_str(), d)).collect();
+        let rec = recorded_history(&history, &by_id, &all, &BTreeMap::new());
+        let got: Vec<(String, u64, bool)> = rec.iter().map(|c| (c.id.clone(), c.depth, c.gap)).collect();
+        // (5 is its child's parent: not needed; 4's parent is gone (a gap), 2 is past it, and its parent is gone too)
+        assert_eq!(got, vec![(id(4), 4, true), (id(2), 2, true)]);
+        // (the walk over it: 5, 4, then 2 past the gap, then the end)
+        let forgotten: BTreeSet<String> = [id(3), id(1)].into();
+        let mut exists = |_: &str| -> Result<bool> { Ok(true) };
+        assert_eq!(retention::next_in_history(&id(5), Some(&id(4)), &forgotten, &rec, &mut exists).unwrap(), (Some(id(4)), false));
+        assert_eq!(retention::next_in_history(&id(4), Some(&id(3)), &forgotten, &rec, &mut exists).unwrap(), (Some(id(2)), true));
+        assert_eq!(retention::next_in_history(&id(2), Some(&id(1)), &forgotten, &rec, &mut exists).unwrap(), (None, true));
+        // (a later forget keeps what was recorded: depths from the record, not from the gap)
+        let old: BTreeMap<String, u64> = rec.iter().map(|c| (c.id.clone(), c.depth)).collect();
+        let history2 = vec![id(5), id(4), id(2)];
+        let rec2 = recorded_history(&history2, &by_id, &all, &old);
+        assert_eq!(rec2.iter().map(|c| (c.depth, c.gap)).collect::<Vec<_>>(), vec![(4, true), (2, true)]);
+    }
+
+    #[test]
+    fn only_the_hub_key_signs_a_tombstone() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let after = "2026-12-24T00:00:00Z".to_string();
+        let mut t = Tombstone { id: id(1), after: after.clone(), mac: Some(tombstone_mac(key, "vol", &id(1), &after)) };
+        assert!(signed(Some(key), "vol", &t));
+        assert!(!signed(None, "vol", &t), "without the key nothing counts as signed");
+        assert!(!signed(Some(b"another key, also 32 bytes long!"), "vol", &t));
+        assert!(!signed(Some(key), "other-vol", &t), "a MAC is for one volume");
+        t.after = "2026-12-17T00:00:00Z".into();
+        assert!(!signed(Some(key), "vol", &t), "a changed date breaks the MAC");
+        t.after = after;
+        t.id = id(2);
+        assert!(!signed(Some(key), "vol", &t), "moved to another id: not signed");
+        t.mac = None;
+        assert!(!signed(Some(key), "vol", &t));
+    }
+
+    #[test]
+    fn history_lost_to_a_parentless_head_is_reported() {
+        let t = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
+        let snap = |m: &str, failed: bool| Snap { time: t(m), failed, modified: Some(t(m)) };
+        // (HEAD 9 is new and parentless; 1-4 were history before it)
+        let mut snaps: BTreeMap<String, Snap> = (1..=4u32).map(|i| (id(i), snap(&format!("2026-12-1{i}T00:00:00Z"), false))).collect();
+        snaps.insert(id(9), snap("2026-12-16T00:00:00Z", false));
+        let none = BTreeSet::new();
+        assert!(orphaned_history(&[id(9)], &snaps, &none, &[]));
+        // (HEAD moved to the first commit, which has no parent: the same)
+        assert!(orphaned_history(&[id(1)], &snaps, &none, &[]));
+        // (they were forgotten (by the hub) or failed pushes: nothing lost)
+        let all: BTreeSet<String> = (1..=4).map(id).collect();
+        assert!(!orphaned_history(&[id(9)], &snaps, &all, &[]));
+        let failed: BTreeMap<String, Snap> = snaps.iter().map(|(k, v)| (k.clone(), Snap { failed: k != &id(9), ..v.clone() })).collect();
+        assert!(!orphaned_history(&[id(9)], &failed, &none, &[]));
+        // (one orphan, a push that lost the race, against a long history: normal)
+        let history: Vec<String> = [9, 4, 3, 2].map(id).to_vec();
+        assert!(!orphaned_history(&history, &snaps, &none, &[]));
+        // (the recorded history mostly unreached)
+        let rec: Vec<retention::ChainEntry> = [3, 2, 1].iter().map(|&i| retention::ChainEntry { id: id(i), depth: i as u64, gap: true }).collect();
+        let history: Vec<String> = [9, 4, 3].map(id).to_vec();
+        assert!(orphaned_history(&history, &snaps, &none, &rec));
+    }
+
+    #[test]
+    fn a_refused_delete_is_the_bucket_lock() {
+        let e = opendal::Error::new(opendal::ErrorKind::PermissionDenied, "AccessDenied");
+        assert!(refused(&e));
+        let e = opendal::Error::new(opendal::ErrorKind::Unexpected, "S3Error status: 409 ObjectLocked");
+        assert!(refused(&e));
+        let e = opendal::Error::new(opendal::ErrorKind::Unexpected, "status: 500");
+        assert!(!refused(&e));
+    }
+}

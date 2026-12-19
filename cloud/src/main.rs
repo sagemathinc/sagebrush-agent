@@ -143,8 +143,12 @@ enum Cmd {
     /// refuses (exit 1) until --snapshot chooses one.
     ///
     /// The new HEAD's generation is one more than both the broken HEAD's (when readable) and the deepest snapshot's
-    /// depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or the choice is ambiguous, 3 HEAD changed
-    /// meanwhile.
+    /// depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or the choice is ambiguous (or the volume's
+    /// lease can't be taken), 3 HEAD changed meanwhile (with --expect-head: HEAD isn't the one given).
+    ///
+    /// --apply takes the volume's lease (as forget, prune and squash do), so only the volume's owner or the hub can
+    /// run it. Both the dry run and --apply report `head_validator`: HEAD's exact stored version, or "absent". A hub
+    /// passes the dry run's value to `--apply --expect-head`, so HEAD is moved only from the version it reviewed.
     RepairHead {
         /// Move HEAD (without it, only say what would be done)
         #[arg(long)] apply: bool,
@@ -152,6 +156,8 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "full")] verify: repair::Verify,
         /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the newest that verifies
         #[arg(long)] snapshot: Option<String>,
+        /// Move HEAD only from this version of it (a dry run's head_validator, or "absent"); else exit 3, nothing written
+        #[arg(long, requires = "apply")] expect_head: Option<String>,
     },
     /// (The hub's.) Forget snapshots by a retention policy: a dry run unless --apply, printing every snapshot with why
     /// it is kept or forgotten
@@ -1396,6 +1402,17 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
         }
         let name = format!("bases/{}.json", f.client);
         let _ = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await });
+        // (read after the registration is written: a forget that marked this snapshot before reading bases/ may
+        //  delete it, so the folder then records no base (its next sync merges two-way) rather than rely on it)
+        if prune::read_forgotten(&op).is_ok_and(|(fl, _)| fl.contains(&base)) {
+            eprintln!("sb-cloud: warning: this folder's base {} was removed from history meanwhile (a forget); the folder \
+                       records no base, so its next sync merges two-way", short(&base));
+            if is_partial(&f) {
+                f.prefix_base = None;
+            } else {
+                f.base = String::new();
+            }
+        }
     }
     // (read, change and write back under the lock: the state as it is now, not as it was before the registry write)
     let _lock = state_lock(&p)?;
@@ -5578,8 +5595,8 @@ fn main() {
         };
         let s = Session::new(&c, level)?;
         let c = &s;
-        if let Cmd::RepairHead { apply, verify, snapshot } = &cli.cmd {
-            return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), &mut out);
+        if let Cmd::RepairHead { apply, verify, snapshot, expect_head } = &cli.cmd {
+            return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), expect_head.as_deref(), &mut out);
         }
         match &cli.cmd {
             Cmd::Forget { policy, keep_last, keep_hourly, keep_daily, keep_weekly, keep_monthly, prune, max_unused, d, .. } => {

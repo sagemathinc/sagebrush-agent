@@ -451,6 +451,9 @@ impl Lease {
                     return Ok(Lease { op: op.clone(), etag: Mutex::new(etag) });
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => {}
+                Err(e) if e.kind() == opendal::ErrorKind::PermissionDenied => return Err(stop("lease-refused",
+                    "this credential can't take the volume's lease: forget, prune, squash and repair-head --apply must \
+                     be run by the volume's owner or the hub. Nothing was done")),
                 Err(e) => return Err(anyhow!("the prune lease couldn't be written: {}", e.kind())),
             }
             // (held: taken over only once expired, by CAS on the ETag read)
@@ -494,6 +497,43 @@ impl Lease {
         if lease_etag(&self.op).is_ok_and(|(e, _)| e == etag) {
             let _ = rt().block_on(self.op.delete(LEASE));
         }
+    }
+}
+
+/// The volume's lease for `repair-head --apply` (the same one forget, prune and squash take, so none of them runs
+/// meanwhile), released when dropped.
+pub(crate) struct RepairLease(Lease);
+
+impl RepairLease {
+    pub fn take(c: &Conf, op: &opendal::Operator) -> Result<RepairLease> {
+        lease_refused_hook()?;
+        let clock = server_clock(c)?;
+        Ok(RepairLease(Lease::take(op, &clock)?))
+    }
+    /// Still ours, renewed: right before HEAD is written.
+    pub fn renew(&self) -> Result<()> {
+        self.0.renew()
+    }
+}
+
+/// Tests only (hooks build): SBCLOUD_TEST_LEASE_REFUSED=1 answers as a store does for a credential that may not write
+/// the lease (403), for rows that can't run with such a credential.
+#[cfg(feature = "test-index-hooks")]
+fn lease_refused_hook() -> Result<()> {
+    if std::env::var_os("SBCLOUD_TEST_LEASE_REFUSED").is_some() {
+        return Err(stop("lease-refused", "this credential can't take the volume's lease: forget, prune, squash and \
+            repair-head --apply must be run by the volume's owner or the hub. Nothing was done"));
+    }
+    Ok(())
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn lease_refused_hook() -> Result<()> {
+    Ok(())
+}
+
+impl Drop for RepairLease {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -821,6 +861,23 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     if !head_unmoved(&s.op, &head_etag) {
         return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
     }
+    // (read again now, after the forgotten list was written: a folder that registered one of these snapshots as its
+    //  base meanwhile, or a Trash entry naming one, keeps it, and it comes off the forgotten list again. The other way
+    //  round, a base registered after this read sees the forgotten list and records no base, so either the snapshot
+    //  is kept or no folder relies on it)
+    test_pause("SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT_DELETES");
+    let (bases_now, _) = read_bases(&s.op, clock.now())?;
+    let (trash_now, _): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
+    let named_now: BTreeSet<String> = bases_now.into_iter().chain(trash_now.into_iter().map(|t| t.snapshot)).collect();
+    let rescued: BTreeSet<String> = files_go.iter().filter(|id| named_now.contains(*id)).cloned().collect();
+    let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id)).collect();
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_BASES_REREAD");
+    let written = if rescued.is_empty() { written } else {
+        out.say(format!("kept: {} snapshot(s) registered as a base or in the Trash since the plan (no longer forgotten)", rescued.len()));
+        let (cur, etag) = read_forgotten(&s.op)?;
+        forgotten_update(&s.op, etag, cur, |f| f.forgotten.retain(|t| !rescued.contains(&t.id)))?
+    };
+    out.put("rescued", &rescued);
     let mut deleted = vec![];
     let mut refused_files = vec![];
     for id in &files_go {

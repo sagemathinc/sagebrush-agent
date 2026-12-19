@@ -49,7 +49,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `diff [FROM] [TO]` | files changed between two versions (`HEAD`, `HEAD~N`, `base:DIR`, a snapshot id); default `base:.` to `HEAD`, i.e. what the others changed since this folder last synced; renames shown as `R from -> to` |
 | `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
-| `repair-head [--apply] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply`, move HEAD to it by CAS (see below) |
+| `repair-head [--apply [--expect-head V]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 | `forget NAME [--policy home\|ckpt\|base] [--keep-last N] [--keep-hourly H] [--keep-daily D] [--keep-weekly W] [--keep-monthly M] [--prune] [--apply]` | (the hub's) forget snapshots by a retention policy over HEAD's history; with `--prune`, then prune (see "Retention" below) |
 | `prune NAME [--max-unused P] [--apply]` | (the hub's) delete the data no kept snapshot needs |
@@ -266,11 +266,22 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   A push that lost the race for HEAD leaves a snapshot that never was HEAD: one with no children that no folder
   registered. If the chosen snapshot looks like that, and another such snapshot of the same depth also verifies,
   the choice would be a guess. `--apply` then refuses (exit 1) until `--snapshot` names one.
+- **`--apply` takes the volume's lease** (`prune.lock`, the one forget, prune and squash take) before it reads HEAD,
+  and holds it until HEAD is written, so none of them runs meanwhile. A credential the store won't let write the lease
+  (a VM's) is refused: exit 1, nothing done. `repair-head --apply` is run by the volume's owner or the hub; the dry
+  run needs no lease.
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
   generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
   lists every index file.
+- **Binding `--apply` to what was reviewed:** the dry run and `--apply` report `head_validator`, HEAD's exact stored
+  version (a broken HEAD has one too), or `absent` when there is none. `--apply --expect-head V` moves HEAD only from
+  that version: if HEAD is any other (or present when `absent` was given) it exits 3 with `error` `head_changed`, and
+  the write itself is conditional on exactly that version, with no retry. With `--snapshot ID` too, nothing is chosen
+  again: HEAD goes to the reviewed snapshot from the reviewed HEAD, or not at all. Without `--expect-head`, `--apply`
+  works as before and warns that a hub should pass it.
 - **`--json`:**
   - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot` or `fails-verification`);
+  - `head_validator`;
   - `verify`;
   - `rejected` (each with its `problems`);
   - `chosen`;
@@ -280,7 +291,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
   base in `bases/`.
 
-The hub's flow on exit 5 is `repair-head` (logged), then `repair-head --apply`.
+The hub's flow on exit 5 is `repair-head --json` (logged and reviewed), then
+`repair-head --apply --expect-head <its head_validator> --snapshot <its chosen snapshot>`.
 
 ## Retention: forget, prune and squash
 

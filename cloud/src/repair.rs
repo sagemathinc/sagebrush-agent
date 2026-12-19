@@ -228,9 +228,31 @@ fn why(v: &rustic_core::SnapshotVerification) -> String {
     if v.problem_count > 1 { format!("{first} (and {} more)", v.problem_count - 1) } else { first.to_string() }
 }
 
-pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, out: &mut Out) -> Result<i32> {
+pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, expect: Option<&str>, out: &mut Out) -> Result<i32> {
     writable()?;
+    // (--apply: the volume's lease first, before HEAD is read, so no forget, prune or squash runs until HEAD is written;
+    //  a credential that can't take it (a VM's) is refused, nothing done)
+    let lease = if apply { Some(prune::RepairLease::take(s.c, &s.op)?) } else { None };
     let raw = read_raw_head(&s.op)?;
+    // (HEAD's exact stored version, or "absent": what a hub reviews, then binds --apply to with --expect-head)
+    let validator = match &raw {
+        RawHead::Missing => "absent".to_string(),
+        RawHead::Broken { etag, .. } | RawHead::Parsed { etag, .. } => etag.clone(),
+    };
+    out.put("head_validator", &validator);
+    if apply {
+        match expect {
+            Some(v) if v != validator => {
+                out.put("applied", false);
+                out.put("error", "head_changed");
+                eprintln!("sb-cloud: HEAD isn't the version --expect-head gives (it changed since it was reviewed); nothing was written");
+                return Ok(3);
+            }
+            Some(_) => {}
+            None => eprintln!("sb-cloud: warning: --apply without --expect-head; a hub should pass the head_validator of \
+                               the dry run it reviewed"),
+        }
+    }
     // (a forgotten snapshot is never a candidate: HEAD is never re-pointed at history that was removed, #1082)
     let forgotten = s.forgotten()?.clone();
     // (everything from the volume: no local cache, and every index file listed, not HEAD's list)
@@ -433,10 +455,16 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
     }
+    // (tests: everything decided, HEAD not yet written; a forget or another repair may try to run here)
+    crate::test_pause("SBCLOUD_TEST_PAUSE_REPAIR_BEFORE_CAS");
+    if let Some(l) = &lease {
+        l.renew()?;
+    }
     race_head(&s.op);
+    // (the write is conditional on exactly the version read above, the one --expect-head matched: no retry)
     if !cas_head(&s.op, &new, etag.as_deref())? {
         out.put("applied", false);
-        out.put("error", "stale");
+        out.put("error", if expect.is_some() { "head_changed" } else { "stale" });
         eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
         return Ok(3);
     }

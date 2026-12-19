@@ -303,7 +303,9 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   - `would_set` (a dry run) or `head` (applied);
   - `applied` (with `--apply`, on every exit: false unless HEAD was written).
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
-  base in `bases/`.
+  base in `bases/`. A base HEAD's list no longer names (one this repair rejected, or HEAD put back by hand) can't be
+  merged against: `sync` and `push --keep-both` exit 1 with `error` `base-not-in-head`, nothing written (`push
+  --force` publishes the folder as it is); a pull reads every existing file, as for a folder with no base.
 
 The hub's flow on exit 5 is `repair-head --json` (logged and reviewed), then
 `repair-head --apply --expect-head <its head_validator> --expect-covering-id <its covering_id> --snapshot <its chosen

@@ -2540,6 +2540,18 @@ fn larger_than(dir: &Path, max: u64) -> Big {
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
+/// Whether snapshot `base` is stored but its root tree isn't in the index this command loaded (HEAD's list): a base
+/// HEAD was moved back past. False when the snapshot itself can't be read (the caller's own read reports that).
+fn base_outside_head(s: &Session, base: &str) -> bool {
+    let check = || -> Result<bool> {
+        Ok(with_ids!(s, r => match snapshot(r, base) {
+            Ok(sn) => r.get_tree(&sn.tree).is_err(),
+            Err(_) => false,
+        }))
+    };
+    check().unwrap_or(false)
+}
+
 fn snapshot<S: rustic_core::Open>(repo: &Repository<S>, id: &str) -> Result<SnapshotFile> {
     repo.get_snapshots(&[id]).map_err(|e| anyhow!("{e}"))?.pop().ok_or_else(|| anyhow!("snapshot {id} not found"))
 }
@@ -4281,6 +4293,14 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
         // (HEAD hasn't moved: a plain push)
         return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
     }
+    // (a base whose root isn't in the index loaded from HEAD's list can't be merged against: HEAD was moved back past
+    //  it, by a repair or by hand, and only what HEAD names is read. Refused before anything is written)
+    if let Some(b) = base.as_deref().filter(|b| base_outside_head(s, b)) {
+        return Err(prune::stop_err("base-not-in-head", format!("{} last matched {}, which HEAD's index list doesn't name \
+            (HEAD {} was moved back past it), so there is nothing to merge against; nothing was written. Choose `sb-cloud \
+            push {} --force` (this folder as it is; HEAD's snapshot stays in history), or pull HEAD into another folder and \
+            compare", dir.display(), short(b), short(&head.snapshot), dir.display())));
+    }
     let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {
@@ -4669,6 +4689,12 @@ fn racy_before(snap: &SnapshotFile) -> Option<i64> {
 fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFile) -> Result<Option<(std::collections::BTreeSet<PathBuf>, Vec<PathBuf>)>> {
     let Some(f) = folder_state(s.c, dir).filter(|f| !is_partial(f) && !f.base.is_empty()) else { return Ok(None) };
     let Ok(bsnap) = snapshot(repo, &f.base) else { return Ok(None) };
+    // (a base whose root isn't in the index this command loaded (HEAD's list) isn't usable either: HEAD was moved back
+    //  past it, by a repair or by hand, and only what HEAD names is read. Every existing file is read then, as without
+    //  a base)
+    if repo.get_tree(&bsnap.tree).is_err() {
+        return Ok(None);
+    }
     // (the diff's paths start with the volume's folder; the restore's are relative to it)
     let rel = |p: PathBuf| p.strip_prefix(VOL.trim_start_matches('/')).or_else(|_| p.strip_prefix(VOL)).map(Path::to_path_buf).unwrap_or(p);
     let (mut changed, mut gone) = (std::collections::BTreeSet::new(), vec![]);

@@ -238,8 +238,9 @@ struct DeleteArgs {
     /// For the hub, after it lifted the volume's lock rule, and only when no writer can be mid-push (so only with
     /// --no-push-in-flight): no wait for the lock age, and marked packs go at once
     #[arg(long, requires = "no_push_in_flight")] immediate: bool,
-    /// For the hub only, with --immediate, when the VM is stopped and no VM credential is live: no grace for pushes
-    /// in flight either
+    /// For the hub only, with --immediate: an EXCLUSIVE OFFLINE run. Use only when write access to the volume is
+    /// withheld and enforced (no live write credential), never on a statement: no grace for pushes in flight either.
+    /// A HEAD read right before the pack deletes catches some violations (every pack kept, exit 3), not all
     #[arg(long, requires = "immediate")] no_push_in_flight: bool,
     /// The bucket's lock age for this volume (0: the plain layout). Until #1044's layout says it, the hub states it
     #[arg(long, value_parser = parse_duration_arg, default_value = "0")] lock_age: i64,

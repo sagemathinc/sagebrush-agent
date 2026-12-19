@@ -447,8 +447,12 @@ once it repacks them or the unused-space tolerance allows)". A dry run may say "
 
 **`--immediate`** is for the hub after it lifted the volume's lock rule (a fresh-2FA "delete now"): no wait for the
 lock age, and no grace. It requires **`--no-push-in-flight`** (refused without it, a dry run included): only for the
-hub, when the VM is stopped and no VM credential is live, so no push can be in flight. A `--grace` shorter than the
-48 h default is refused unless `--no-push-in-flight` is given too, since a push's publish bound assumes the default.
+hub, when the VM is stopped and no VM credential is live, so no push can be in flight. It is an **exclusive offline
+run**: its safety rests on the caller withholding and enforcing write access to the volume (no live write
+credential), never on a statement. HEAD is read again right before the pack deletes, and if it moved since the
+prune's compare-and-swap every pack is kept and it exits 3; that catches some violations, not all (a push stalled
+between its last check and its compare-and-swap isn't seen). A `--grace` shorter than the 48 h default is refused
+unless `--no-push-in-flight` is given too, since a push's publish bound assumes the default.
 The hub never passes `--immediate` for Sagebrush host folders.
 
 **`--max-unused`** (default 5%) is checked before anything is changed: a percentage must be below 100%

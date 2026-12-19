@@ -2926,7 +2926,7 @@ PYC
 head -c 48 /dev/urandom | base64 | tr -d '\n' > "$ROOT/hub.key"
 hub() { SBCLOUD_HUB_KEY_FILE="$ROOT/hub.key" "$@"; }
 # (JSON file $1's keys are all forget/prune/squash summary fields: a path is never a key)
-RETENTION_KEYS="layout server_time applied head snapshot generation host time index plan action reasons counts snapshots
+RETENTION_KEYS="layout server_time applied head snapshot generation host time index plan action reasons counts snapshots rescued
   kept forget forgotten_earlier bases_expired snapshot_files delete wait after trash_lost removal state bytes_until
   repository_bytes prune used_bytes unused_bytes repack_packs repack_bytes repack_unused_bytes unused_packs
   partly_used_packs kept_packs unreferenced_packs unreferenced_bytes marked_delete_packs marked_delete_bytes

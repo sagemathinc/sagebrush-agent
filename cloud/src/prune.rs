@@ -202,6 +202,8 @@ struct GateState {
     head_moved: bool,
     /// Packs allowed to go, deleted by `finish`.
     pending: Vec<(String, String)>,
+    /// Index files allowed to go, deleted by `finish` only once HEAD's index list no longer names them (its CAS won).
+    pending_index: Vec<(String, String)>,
     /// HEAD's index list was rewritten.
     head_index: bool,
     deleted_index: BTreeSet<String>,
@@ -267,14 +269,11 @@ impl Gate {
             st.pending.push((hex, key));
             return Ok(());
         }
-        match self.delete(&key) {
-            Ok(true) => {
-                st.index_deleted += 1;
-                st.deleted_index.insert(hex);
-            }
-            Ok(false) => self.keep(&mut st, kind, &key, "refused"),
-            Err(e) => return Err(e),
-        }
+        // (index files go in `finish` too, and only after this prune's compare-and-swap of HEAD's index list won: a
+        //  push that loaded one then either published first (the CAS loses and nothing is deleted) or loses its own
+        //  CAS to this one. No order leaves a HEAD naming a removed index file. For the packs' plan it counts as gone)
+        st.deleted_index.insert(hex.clone());
+        st.pending_index.push((hex, key));
         Ok(())
     }
 
@@ -308,11 +307,14 @@ impl Gate {
     fn finish(&self, head: &Head) -> Result<Option<Head>> {
         let mut st = self.st.lock().unwrap();
         let pending = std::mem::take(&mut st.pending);
+        let pending_index = std::mem::take(&mut st.pending_index);
+        let going: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
         let mut rewritten = None;
         test_pause("SBCLOUD_TEST_PAUSE_BEFORE_PACK_DELETES");
         if !st.head_moved && !head.index.is_empty() {
+            // (HEAD's new list: the index files there now, less those this prune removes)
             let mut now: Vec<String> = list_meta(&self.op, "repo/index/")?.into_iter()
-                .filter_map(|(k, _, _)| k.rsplit('/').next().map(str::to_string)).collect();
+                .filter_map(|(k, _, _)| k.rsplit('/').next().map(str::to_string)).filter(|h| !going.contains(h)).collect();
             now.sort();
             let mut was = head.index.clone();
             was.sort();
@@ -330,6 +332,25 @@ impl Gate {
         } else if !st.head_moved && !head_unmoved(&self.op, &self.head_etag) {
             st.head_moved = true;
         }
+        // (tests: HEAD's list rewritten (or not), the retired index files not yet deleted)
+        test_pause("SBCLOUD_TEST_PAUSE_AFTER_HEAD_REWRITE");
+        // (the index files: only now, with HEAD's list no longer naming them (or HEAD as planned), and none if HEAD
+        //  moved. One the bucket refuses stays, and so do the packs it names)
+        for (hex, key) in pending_index {
+            if st.head_moved {
+                st.deleted_index.remove(&hex);
+                self.keep(&mut st, "index", &key, "head-moved");
+                continue;
+            }
+            match self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
+                true => st.index_deleted += 1,
+                false => {
+                    st.deleted_index.remove(&hex);
+                    self.keep(&mut st, "index", &key, "refused");
+                }
+            }
+        }
+        test_pause("SBCLOUD_TEST_PAUSE_AFTER_INDEX_DELETES");
         for (hex, key) in pending {
             if st.head_moved {
                 self.keep(&mut st, "pack", &key, "head-moved");
@@ -476,8 +497,8 @@ impl Lease {
                 }
             }
             let until = expires.and_then(|x| jiff::Timestamp::from_second(x).ok()).map(|t| t.to_string()).unwrap_or_else(|| "?".into());
-            return Err(stop("lease-held", format!("another forget, prune or squash of this volume holds its lease (until {until}, \
-                                                   unless released first); nothing was done. Try again later")));
+            return Err(stop("lease-held", format!("another forget, prune, squash or repair-head --apply of this volume holds its \
+                                                   lease (until {until}, unless released first); nothing was done. Try again later")));
         }
         Err(stop("lease-held", "the prune lease kept changing while taken; nothing was done. Try again later"))
     }
@@ -489,7 +510,7 @@ impl Lease {
                 *etag = match m.etag() { Some(e) => e.to_string(), None => lease_etag(&self.op)?.0 };
                 Ok(())
             }
-            Err(_) => Err(stop("lease-lost", "the prune lease was taken over (it expired?); stopped before deleting more")),
+            Err(_) => Err(stop("lease-lost", "the volume's lease was taken over (it expired?); stopped before deleting or writing anything more")),
         }
     }
     fn release(&self) {

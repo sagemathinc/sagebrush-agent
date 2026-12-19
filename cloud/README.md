@@ -203,9 +203,12 @@ request). What makes it fast:
 - **A cached master key** (`~/.cache/sb-cloud/<bucket>-<volume>.masterkey`, 0600) skips the key listing, the key file
   read and scrypt, about 0.5 s. `SBCLOUD_NO_KEY_CACHE=1` turns it off; a stale cache falls back to the password.
 - **Snapshots are read by full id,** not found by listing.
-- **No listings on a warm command:** HEAD carries the ids of the repository's index files at its commit. The
-  repository opens in parallel from the ids last seen here (`<volume>.index.json`), and reopens from HEAD's ids only
-  if HEAD names files it didn't load. A missing file (a prune replaced it) falls back to listing.
+- **HEAD's list is the volume's membership:** HEAD carries the ids of the repository's index files at its commit,
+  and a command loads exactly those (read with HEAD), plus the index files it wrote itself; never a listing or a
+  cached list. A file HEAD doesn't name is never loaded, deduplicated against or named again: one a prune has retired
+  (it deletes it once HEAD no longer names it), or one a crashed push left. A file gone meanwhile means HEAD moved:
+  HEAD is read again (three tries, then the command stops, nothing done). The index files a new HEAD names are the
+  parent HEAD's plus the command's own; never a relisting.
 - **What remains:** two requests for the config (stat and read) plus HEAD's stat and conditional GET, on two
   connections in parallel. That's about 0.3 s from this machine (most of it TLS setup and about 70 ms R2 round trips).
 
@@ -274,9 +277,11 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
   lists every index file.
 - **Binding `--apply` to what was reviewed:** the dry run and `--apply` report `head_validator`, HEAD's exact stored
-  version (a broken HEAD has one too), or `absent` when there is none. `--apply --expect-head V` moves HEAD only from
+  version (a broken HEAD has one too), or `absent` when there is none. It is opaque: pass it back exactly as given,
+  its quotes included (as one argument, never through a shell). `--apply --expect-head V` moves HEAD only from
   that version: if HEAD is any other (or present when `absent` was given) it exits 3 with `error` `head_changed`, and
-  the write itself is conditional on exactly that version, with no retry. With `--snapshot ID` too, nothing is chosen
+  the write itself is conditional on exactly that version, with no retry. A refused lease exits 1 with `error`
+  `lease-held` (another holder: try later), `lease-refused` (this credential may not take it) or `lease-lost`. With `--snapshot ID` too, nothing is chosen
   again: HEAD goes to the reviewed snapshot from the reviewed HEAD, or not at all. Without `--expect-head`, `--apply`
   works as before and warns that a hub should pass it.
 - **`--json`:**
@@ -296,7 +301,27 @@ The hub's flow on exit 5 is `repair-head --json` (logged and reviewed), then
 
 ## Retention: forget, prune and squash
 
-These are the hub's commands (#1082): a VM never runs them. Each names its volume (`NAME`, which must match
+These are the hub's commands (#1082): a VM never runs them.
+
+**Index files are retired, then deleted, in that order.** A prune writes its new index files, moves HEAD's index list
+to them by compare-and-swap, and deletes the old ones only if that compare-and-swap won; if HEAD moved meanwhile, it
+deletes no index file in that run. A push publishes only while every index file it loaded is still listed and still in
+HEAD's list, so no order of a prune and a push leaves a HEAD naming a removed index file.
+
+**Older CLIs need exclusion.** An sb-cloud built before this ordering (one that loads or publishes index files from a
+listing) can name a retired index file again between a prune's compare-and-swap and its deletes. So a volume is never
+pruned while a writer on such a build can push to it: either every credential that can write it belongs to a writer
+on this ordering's build (its version recorded), or write access is withheld for the whole prune, cleanup included.
+"No one is pushing right now" is not enough.
+
+**A base registered during a forget.** A forget reads `bases/` and the Trash again right before deleting snapshot
+files, and keeps (and un-forgets) a snapshot registered meanwhile. A pull or sync registers its base, then reads the
+forgotten list, then checks that the snapshot's file exists; if any of that fails, or the snapshot is forgotten or
+gone, the folder records **no base** and warns. Its next sync then merges two-way: a change of its own alone goes
+through, and a path that differs on both sides stops with the usual conflict status (exit 4). So a folder never relies
+on a base a forget removed; it may lose the base and merge two-way instead.
+
+Each names its volume (`NAME`, which must match
 `SBCLOUD_NAME` when that is set), is a **dry run unless `--apply`**, and prints the exact plan: every snapshot with
 why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `kept: trash`, `kept: grace`,
 `kept: history`, `forget: policy`, `forget: orphan`, `forget: failed push`, `forget: squash`).

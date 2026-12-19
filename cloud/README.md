@@ -304,8 +304,12 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   - `applied` (with `--apply`, on every exit: false unless HEAD was written).
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
   base in `bases/`. A base HEAD's list no longer names (one this repair rejected, or HEAD put back by hand) can't be
-  merged against: `sync` and `push --keep-both` exit 1 with `error` `base-not-in-head`, nothing written (`push
-  --force` publishes the folder as it is); a pull reads every existing file, as for a folder with no base.
+  used: without it a local edit can't be told from a stale copy, nor HEAD's deletion from a local addition. So
+  `pull` (into a folder with files), `sync` and `push --keep-both` exit 1 with `error` `base-not-in-head` before
+  anything is restored, merged, deleted or written. The way out, also in the message: `push DIR --force` publishes
+  the folder as it is (HEAD's snapshot stays in history); or move DIR aside, `pull --to DIR` (an empty folder has
+  nothing to lose), copy back what to keep and `sync DIR`. A hub or service treats it as a failed save to show the
+  user, never one to retry.
 
 The hub's flow on exit 5 is `repair-head --json` (logged and reviewed), then
 `repair-head --apply --expect-head <its head_validator> --expect-covering-id <its covering_id> --snapshot <its chosen

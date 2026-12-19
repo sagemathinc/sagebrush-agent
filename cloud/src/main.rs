@@ -2540,16 +2540,31 @@ fn larger_than(dir: &Path, max: u64) -> Big {
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
-/// Whether snapshot `base` is stored but its root tree isn't in the index this command loaded (HEAD's list): a base
-/// HEAD was moved back past. False when the snapshot itself can't be read (the caller's own read reports that).
+/// Whether snapshot `base` is stored but its root tree isn't in `repo`'s index (loaded from HEAD's list): a base HEAD
+/// was moved back past, by a repair that rejected it or by hand. False when the snapshot itself can't be read (the
+/// caller's own read reports that).
+fn outside_index<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &str) -> bool {
+    match snapshot(repo, base) {
+        Ok(sn) => repo.get_tree(&sn.tree).is_err(),
+        Err(_) => false,
+    }
+}
+
+/// [`outside_index`] in this command's repository.
 fn base_outside_head(s: &Session, base: &str) -> bool {
-    let check = || -> Result<bool> {
-        Ok(with_ids!(s, r => match snapshot(r, base) {
-            Ok(sn) => r.get_tree(&sn.tree).is_err(),
-            Err(_) => false,
-        }))
-    };
+    let check = || -> Result<bool> { Ok(with_ids!(s, r => outside_index(r, base))) };
     check().unwrap_or(false)
+}
+
+/// The refusal of a pull, sync or merge into `dir`, whose base `base` HEAD's list doesn't name: without a base, local
+/// edits can't be told from stale copies, nor HEAD's deletions from local additions, so nothing is restored, merged or
+/// deleted. Exit 1, error "base-not-in-head", nothing written.
+fn base_not_in_head(dir: &Path, base: &str, head: &str) -> anyhow::Error {
+    prune::stop_err("base-not-in-head", format!("{d} last matched {b}, which HEAD's index list doesn't name (HEAD {h} \
+        was moved back past it): without that base a local edit can't be told from a stale copy, so nothing was \
+        restored, merged or deleted, and nothing written. Next: `sb-cloud push {d} --force` publishes this folder as it \
+        is (HEAD {h} stays in history); or move {d} aside, `sb-cloud pull --to {d}` (an empty folder), copy back what \
+        you want to keep and `sb-cloud sync {d}`", d = dir.display(), b = short(base), h = short(head)))
 }
 
 fn snapshot<S: rustic_core::Open>(repo: &Repository<S>, id: &str) -> Result<SnapshotFile> {
@@ -3412,6 +3427,22 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
+    // (a folder with files whose base HEAD's list doesn't name (its whole-folder base, or for a pull of the sub-path it
+    //  holds, that one's) is refused before anything is made, restored or deleted: see base_not_in_head. An empty or
+    //  new folder has nothing to lose)
+    if node.is_dir() {
+        if let Ok(canon) = std::fs::canonicalize(&target) {
+            let has_files = std::fs::read_dir(&canon).map(|mut d| d.next().is_some()).unwrap_or(false);
+            let base = folder_state(s.c, &canon).and_then(|f| if rel.is_empty() {
+                Some(f.base.clone()).filter(|_| !is_partial(&f))
+            } else {
+                f.prefix_base.clone().filter(|_| f.prefix.as_deref() == Some(rel))
+            }).filter(|b| !b.is_empty() && b != NO_BASE);
+            if let Some(b) = base.filter(|b| has_files && outside_index(repo, b)) {
+                return Err(base_not_in_head(&canon, &b, &h.snapshot));
+            }
+        }
+    }
     // (the topmost directory this pull makes for the folder, if any: removed again, with those below it, when the pull
     //  is only planned or is refused before changing anything, so either leaves the destination as it found it (#970
     //  item 4))
@@ -3594,6 +3625,11 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
         return Ok(Ok(()));
     }
     let empty = std::fs::read_dir(&dir)?.next().is_none();
+    // (a base HEAD's list doesn't name: neither "no local changes" nor a merge can be decided against it, refused
+    //  before anything is read or written)
+    if let Some(b) = base.as_deref().filter(|b| !empty && base_outside_head(s, b)) {
+        return Err(base_not_in_head(&dir, b, &head.snapshot));
+    }
     let clean = match &base {
         Some(b) => unchanged_since(s, &dir, b, hash, out)?,
         None => empty,
@@ -4296,10 +4332,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     // (a base whose root isn't in the index loaded from HEAD's list can't be merged against: HEAD was moved back past
     //  it, by a repair or by hand, and only what HEAD names is read. Refused before anything is written)
     if let Some(b) = base.as_deref().filter(|b| base_outside_head(s, b)) {
-        return Err(prune::stop_err("base-not-in-head", format!("{} last matched {}, which HEAD's index list doesn't name \
-            (HEAD {} was moved back past it), so there is nothing to merge against; nothing was written. Choose `sb-cloud \
-            push {} --force` (this folder as it is; HEAD's snapshot stays in history), or pull HEAD into another folder and \
-            compare", dir.display(), short(b), short(&head.snapshot), dir.display())));
+        return Err(base_not_in_head(&dir, b, &head.snapshot));
     }
     let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
     out.say(format!("ours: {}", plan_line(&ours)));
@@ -4689,9 +4722,8 @@ fn racy_before(snap: &SnapshotFile) -> Option<i64> {
 fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFile) -> Result<Option<(std::collections::BTreeSet<PathBuf>, Vec<PathBuf>)>> {
     let Some(f) = folder_state(s.c, dir).filter(|f| !is_partial(f) && !f.base.is_empty()) else { return Ok(None) };
     let Ok(bsnap) = snapshot(repo, &f.base) else { return Ok(None) };
-    // (a base whose root isn't in the index this command loaded (HEAD's list) isn't usable either: HEAD was moved back
-    //  past it, by a repair or by hand, and only what HEAD names is read. Every existing file is read then, as without
-    //  a base)
+    // (a base whose root isn't in the index this command loaded (HEAD's list) isn't usable either. A pull into a folder
+    //  with files refuses before this (base-not-in-head); here, for an empty folder, nothing is trusted)
     if repo.get_tree(&bsnap.tree).is_err() {
         return Ok(None);
     }
@@ -6748,6 +6780,34 @@ mod repo_tests {
         let r = e.downcast_ref::<FileReport>().expect("a per-file report");
         assert_eq!(r.report.entries, vec![progress::Entry { path: Some("d/big".into()), class: progress::Class::Vanished }]);
         assert_eq!(v.snapshots(), n, "nothing saved (no snapshot with two entries named d)");
+    }
+
+    #[test]
+    fn a_base_whose_index_file_head_does_not_list_is_outside_and_refused_with_its_class() {
+        let _serial = serial();
+        let v = Vol::new("base-outside");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x"), b"one").unwrap();
+        let ix0: std::collections::BTreeSet<String> = v.repo().list_index_ids().unwrap().into_iter().collect();
+        let s1 = id(&v.backup(&dir, None).unwrap());
+        let ix1: std::collections::BTreeSet<String> = v.repo().list_index_ids().unwrap().into_iter().collect();
+        std::fs::write(dir.join("x"), b"two").unwrap();
+        let s2 = id(&v.backup(&dir, Some(&s1)).unwrap());
+        // (HEAD put back at s1: its list names push 1's index files only)
+        let head_list: Vec<String> = ix1.iter().cloned().collect();
+        assert!(ix1.len() > ix0.len());
+        let backends = rustic_core::RepositoryBackends::new(v.be.clone(), None);
+        let at_s1 = Repository::new_with_progress(&RepositoryOptions::default().no_cache(true), &backends, progress::JsonBars).unwrap()
+            .open(&Credentials::Masterkey(v.key.clone())).unwrap().to_indexed_from_ids(&head_list).unwrap();
+        assert!(!outside_index(&at_s1, &s1), "HEAD's own snapshot is inside its list");
+        assert!(outside_index(&at_s1, &s2), "a base pushed after the list was taken is outside it");
+        assert!(!outside_index(&v.repo(), &s2), "with every index file loaded it is inside");
+        assert!(!outside_index(&at_s1, "0000000000000000000000000000000000000000000000000000000000000000"), "an unknown id is left to the caller");
+        let e = base_not_in_head(&dir, &s2, &s1);
+        let stop = e.downcast_ref::<prune::Stop>().expect("a classed stop");
+        assert_eq!(stop.class, "base-not-in-head");
+        assert!(e.to_string().contains("--force") && e.to_string().contains("pull --to"), "the way out is named: {e}");
     }
 
     #[test]

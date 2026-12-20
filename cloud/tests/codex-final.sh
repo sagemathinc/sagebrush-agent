@@ -3385,8 +3385,10 @@ itemrp1() { # a fresh index file around old packs isn't reused: an interrupted p
   for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/big$i; done
   packs > pb.txt || return 1
   for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}'); [ "$landed" -gt 0 ] && break
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
+    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
+    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
+    [ "$landed" -gt 0 ] && break
   done
   [ "$landed" -gt 0 ] || { fail "the interrupted pushes stored no pack: nothing to reuse"; return 1; }
   aged 2d $SBH --json push A > push.json 2> push.err || { tail -n 3 push.err; fail "the resumed push failed (refused, or an error)"; return 1; }
@@ -3672,8 +3674,10 @@ itemrf5() { # review's schedule on this build: an interrupted push (its saved st
   local hq="$PWD/pause-prune" pq rc f landed=0
   head -c 12000000 /dev/urandom > A/big2; packs > pb.txt || return 1
   for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}'); [ "$landed" -gt 0 ] && break
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
+    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
+    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
+    [ "$landed" -gt 0 ] && break
   done
   [ "$landed" -gt 0 ] || { fail "the interrupted push stored nothing"; return 1; }
   rm -f "$hq".*
@@ -3749,8 +3753,10 @@ itemlg1() { # a HEAD with no index list (an older client's) is refused by every 
   local f landed=0 rc c
   head -c 12000000 /dev/urandom > A/big1; packs > pb.txt || return 1
   for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}'); [ "$landed" -gt 0 ] && break
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
+    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
+    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
+    [ "$landed" -gt 0 ] && break
   done
   makelegacy || return 1
   s3 list repo/index/ | sort > ix.before
@@ -4225,8 +4231,10 @@ itemyo1() { # a young orphan is reused: an interrupted push leaves packs, the re
   for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/yo$i; done
   packs > pb.txt || return 1
   for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}'); [ "$landed" -gt 0 ] && break
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
+    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
+    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
+    [ "$landed" -gt 0 ] && break
   done
   [ "$landed" -gt 0 ] || { fail "the interrupted pushes stored no pack"; return 1; }
   s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort > yo-pre.txt
@@ -4438,8 +4446,10 @@ itemac1() { # a pack an added (repair) index file names, removed between the res
   for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/ac$i; done
   packs > pb.txt || return 1
   for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}'); [ "$landed" -gt 0 ] && break
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
+    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
+    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
+    [ "$landed" -gt 0 ] && break
   done
   [ "$landed" -gt 0 ] || { fail "the interrupted pushes stored no pack"; return 1; }
   comm -13 pb.txt <(packs) > adopted.txt
@@ -4455,20 +4465,29 @@ itemac1() { # a pack an added (repair) index file names, removed between the res
 }
 
 itemcp1() { # a directory named like a parse failure, and a read of its tree that fails (injected): never proof of missing
-            # data; the dry run and --apply stop with read-failed, nothing rejected, HEAD unchanged
+            # data; the dry run and --apply stop with read-failed, the trace showing that tree's read failure with the
+            # crafted path, nothing rejected, HEAD unchanged
   needhooks || return 1
-  local d="x) doesn't parse: y" tp rc c
+  local d="x) doesn't parse: y" tp="" p rc c
   mkdir -p "A/$d" && echo f > "A/$d/f" && packs > p0.txt && expect 0 $B push A || return 1
-  tp=$(comm -13 p0.txt <(packs) | sort -k2 -n | head -1 | cut -d' ' -f1 | sed 's#.*/##')
+  comm -13 p0.txt <(packs) | cut -d' ' -f1 | sed 's#.*/##' > cp-new.txt
   echo root > A/rootfile && expect 0 $B push A || return 1
   sethead garbage && cp head.new bad.head && stored > st0.txt || return 1
+  # (the tree pack, found by kind: the one whose failed read gives the crafted directory's tree diagnostic)
+  for p in $(cat cp-new.txt); do
+    SBCLOUD_TRACE=1 SBCLOUD_TEST_FAIL_READ="$p" $SBH --json repair-head > cp.json 2> cp.err
+    grep -q "(/volume/$d) can't be read: " cp.err && { tp=$p; break; }
+  done
+  [ -n "$tp" ] || { fail "no pack's failed read gave the crafted tree's diagnostic"; return 1; }
   for c in "repair-head" "repair-head --apply"; do
-    SBCLOUD_TEST_FAIL_READ="$tp" $SBH --json $c > cp.json 2> cp.err; rc=$?
-    [ $rc = 1 ] && [ "$(jget cp.json error)" = read-failed ] || { fail "$c: exit $rc, error $(jget cp.json error), chosen $(jget cp.json chosen.snapshot), rejected $(python3 -c 'import json,sys;print([(r["snapshot"][:8],r.get("reason")) for r in json.load(open(sys.argv[1])).get("rejected",[])])' cp.json)"; return 1; }
+    SBCLOUD_TRACE=1 SBCLOUD_TEST_FAIL_READ="$tp" $SBH --json $c > cp.json 2> cp.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget cp.json error)" = read-failed ] || { fail "$c: exit $rc, error $(jget cp.json error), chosen $(jget cp.json chosen.snapshot)"; return 1; }
+    grep -q "(/volume/$d) can't be read: " cp.err || { fail "$c: no tree diagnostic with the crafted path"; return 1; }
     [ "$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1])).get("rejected") or []))' cp.json)" = 0 ] || { fail "$c recorded a rejection"; return 1; }
     cmp -s bad.head <(s3 get HEAD) || { fail "$c wrote HEAD"; return 1; }
   done
   cmp -s st0.txt <(stored) || { fail "a stored file changed"; return 1; }
+  echo "(cp1) the crafted tree's failed read: read-failed in the dry run and --apply"
 }
 
 itemfp2() { # two first pushes sharing a file: the second's opener reads HEAD after the first stored its snapshot (not
@@ -4544,6 +4563,8 @@ itemh6r() { # HEAD's own verify failing on a read that failed (injected: HEAD's 
   s3 get HEAD > h0.head
   SBCLOUD_TEST_FAIL_READ="$dp" $SBH --json repair-head --apply > h6.json 2> h6.err; rc=$?
   [ $rc = 1 ] && [ "$(jget h6.json error)" = read-failed ] || { fail "exit $rc, error $(jget h6.json error), chosen $(jget h6.json chosen.snapshot)"; return 1; }
+  grep -q "HEAD's snapshot .* couldn't be judged" h6.err || { fail "not stopped at HEAD's own verdict: $(tail -c 300 h6.err)"; return 1; }
+  [ -z "$(jget h6.json rejected)" ] || [ "$(jget h6.json rejected)" = "[]" ] || { fail "candidates were processed after HEAD's failure"; return 1; }
   cmp -s h0.head <(s3 get HEAD) || { fail "HEAD was written"; return 1; }
 }
 
@@ -4594,31 +4615,39 @@ itemlg9() { # a HEAD whose list is present but empty is migrated by repair-head 
   verified A
 }
 
-itemll2() { # the lease taken over after the prune's re-list, before its first pack delete: nothing deleted, exit 3
-            # (lease-lost); then, as the control, the same prune run again (lease free) deletes at least 2 packs;
-            # HEAD verifies in full and pulls byte for byte
-  needhooks || return 1
-  local hq="$PWD/pause-ll2" pq rc
+# (rr5's setup for ll2: a big file pushed, removed and forgotten, then a +3d prune: the +6d prune's pack candidates)
+l2setup() {
   fenceprep || return 1; rm -f A/big
   head -c 300000 /dev/urandom > A/l2 && expect 0 $B push A || return 1
   rm A/l2 && expect 0 $B push A || return 1
   expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
-  expect 0 aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply || return 1
+  expect 0 aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply
+}
+
+itemll2() { # the lease taken over after the prune's re-list, before its first pack delete: nothing deleted, exit 3
+            # (lease-lost), the new holder's lease untouched. The control, the same setup on a fresh volume without
+            # the takeover, deletes at least 2 packs. HEAD verifies in full and pulls byte for byte
+  needhooks || return 1
+  local hq="$PWD/pause-ll2" pq rc v0=$SBCLOUD_NAME v2=$SBCLOUD_NAME-ll2c
+  # (the control first, on its own volume and folder)
+  ( export SBCLOUD_NAME=$v2 HOME="$PWD/ll2c/home"; mkdir -p "$HOME"; chmod 700 "$HOME"; rm -rf A.c; mkdir A.c; cd A.c && mkdir A && echo x > A/x \
+      && $B init > /dev/null 2>&1 && $B push A > /dev/null 2>&1 && l2setup > /dev/null 2>&1 \
+      && aged 6d $SBH --json prune "$SBCLOUD_NAME" --apply > ../ll2c.json 2> ../ll2c.err ) || { fail "the control: $(tail -n 2 ll2c.err)"; return 1; }
+  [ "$(jget ll2c.json prune_result.packs_deleted)" -ge 2 ] || { fail "the control deleted $(jget ll2c.json prune_result.packs_deleted) packs, wanted at least 2"; return 1; }
+  l2setup || return 1
   rm -f "$hq".*
   SBCLOUD_TEST_PAUSE_AFTER_RELIST="$hq" aged 6d $SBH --json prune "$SBCLOUD_NAME" --apply > pr.json 2> pr.err & pq=$!
   waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the prune never reached its re-list"; return 1; }
-  # (1: the lease is the running prune's before the takeover)
-  s3 get prune.lock > ours.lock || { touch "$hq.go"; wait $pq; fail "no lease held by the prune"; return 1; }
+  # (the lease is the running prune's before the takeover)
+  s3 get prune.lock > ours.lock && [ -s ours.lock ] || { touch "$hq.go"; wait $pq; fail "no lease held by the prune"; return 1; }
   packs > pk0.txt
   printf '{"holder":"someone else"}' > other.lock && s3 put prune.lock other.lock || { touch "$hq.go"; wait $pq; return 1; }
   touch "$hq.go"; wait $pq; rc=$?
   [ $rc = 3 ] && [ "$(jget pr.json error)" = lease-lost ] || { fail "the prune exited $rc, error $(jget pr.json error)"; return 1; }
   cmp -s pk0.txt <(packs) || { fail "a pack was deleted after the lease was lost: $(comm -23 pk0.txt <(packs) | head -2)"; return 1; }
+  cmp -s other.lock <(s3 get prune.lock) || { fail "the new holder's lease was changed"; return 1; }
+  echo "(ll2) lease lost after the re-list: 0 of $(wc -l < pk0.txt) packs deleted, exit 3, the new lease intact; control: $(jget ll2c.json prune_result.packs_deleted) deleted"
   s3 delete prune.lock
-  # (2: the control, the lease free: the same prune deletes the candidates, at least 2)
-  aged 6d $SBH --json prune "$SBCLOUD_NAME" --apply > pr2.json 2> pr2.err; rc=$?
-  [ $rc = 0 ] && [ "$(jget pr2.json prune_result.packs_deleted)" -ge 2 ] || { fail "the control prune: exit $rc, deleted $(jget pr2.json prune_result.packs_deleted)"; return 1; }
-  echo "(ll2) lease lost after the re-list: 0 deleted, exit 3; control: $(jget pr2.json prune_result.packs_deleted) deleted"
   verified A
 }
 
@@ -4874,6 +4903,7 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
     packs > p0.txt || { fail "listing packs failed"; return 1; }
     # (what the failed pushes stored before they stopped: the resume must adopt it, not upload it again)
     landed=$(comm -13 pb.txt p0.txt | awk '{s+=$2} END {print s+0}')
+    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
     [ "$landed" -gt 0 ] && break
   done
   [ "$landed" -gt 0 ] || { fail "the failed pushes stored no pack: nothing to adopt"; return 1; }
@@ -4881,7 +4911,7 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
   [ -s i0.txt ] || { fail "no index file before the resume"; return 1; }
   : > i0.sha; while read -r k n; do s3 get "$k" | sha256sum | sed "s#-#$k#" >> i0.sha || return 1; done < i0.txt
   expect 0 $B --json push A || return 1
-  [ "$(jget out.txt summary.data_added)" -le $((36000000 - landed + 2000000)) ] \
+  [ "$(jget out.txt summary.data_added)" -le $((72000000 - landed + 2000000)) ] \
     || { fail "the resumed push added $(jget out.txt summary.data_added) bytes, though $landed were stored before: not adopted"; return 1; }
   s3 list repo/index/ | sort > i1.txt
   [ -n "$(comm -13 i0.txt i1.txt)" ] || { fail "the resume added no index file"; return 1; }
@@ -4891,7 +4921,7 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
   packs > p1.txt; [ -z "$(comm -23 p0.txt p1.txt)" ] || { fail "a pack uploaded before the resume is gone or changed"; return 1; }
   [ "$(gen)" -gt "$g" ] || { fail "the resumed push didn't commit"; return 1; }
   expect 0 $B pull --to P || return 1
-  for i in 1 2 3; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
+  for i in 1 2 3 4 5 6; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
 }
 
 itemco4() { # (#1044 with #1093) a pulled folder emptied, then pushed: the walk finds nothing, and the snapshot made

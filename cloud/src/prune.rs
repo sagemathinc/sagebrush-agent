@@ -227,6 +227,15 @@ fn refused(e: &opendal::Error) -> bool {
 }
 
 /// What prune may delete, decided per object as rustic asks.
+/// HEAD's new list after a prune: the replaced HEAD's, plus the index files this prune wrote, less those it retires
+/// (sorted, never a listing). None when that would be empty: whatever the plan retired, HEAD's snapshot needs index
+/// files, so nothing is published.
+fn new_head_list(head_index: &[String], written: &[String], retired: &BTreeSet<String>) -> Option<Vec<String>> {
+    let now: Vec<String> = head_index.iter().chain(written.iter()).filter(|h| !retired.contains(*h)).cloned()
+        .collect::<BTreeSet<String>>().into_iter().collect();
+    (!now.is_empty()).then_some(now)
+}
+
 /// Which of the index files a prune would retire (`retiring`) must stay: a retired file stays unless every pack it names
 /// that stays (isn't in `packs_going`) is named by a file in the new list: HEAD's (`head_index`) less those retired, or
 /// one of this prune's own (`own_packs`). One whose packs weren't recorded (`index_packs` has no entry) stays; if one
@@ -460,25 +469,27 @@ impl Gate {
         if !st.head_moved && !head.index.is_empty() {
             // (HEAD's new list: the replaced HEAD's, plus the index files this prune wrote, less those it retires;
             //  never a listing, so no other writer's unpublished index file is adopted)
-            let mut now: Vec<String> = head.index.iter().cloned().chain(st.written_index.iter().cloned())
-                .filter(|h| !going.contains(h)).collect::<BTreeSet<String>>().into_iter().collect();
-            now.sort();
+            let written: Vec<String> = st.written_index.iter().cloned().collect();
             let mut was = head.index.clone();
             was.sort();
             // (never an empty list: whatever the plan retired, HEAD's snapshot needs index files. Then nothing is
             //  published and everything is kept, exit 3)
-            if now.is_empty() {
-                st.head_moved = true;
-            } else if now != was {
-                let new = Head { index: now, index_missing: false, ..head.clone() };
-                if cas_head(&self.op, &new, Some(&self.head_etag))? {
-                    st.head_index = true;
-                    rewritten = Some(new);
-                } else {
-                    st.head_moved = true;
+            match new_head_list(&head.index, &written, &going) {
+                None => st.head_moved = true,
+                Some(now) if now != was => {
+                    let new = Head { index: now, index_missing: false, ..head.clone() };
+                    if cas_head(&self.op, &new, Some(&self.head_etag))? {
+                        st.head_index = true;
+                        rewritten = Some(new);
+                    } else {
+                        st.head_moved = true;
+                    }
                 }
-            } else if !head_unmoved(&self.op, &self.head_etag) {
-                st.head_moved = true;
+                Some(_) => {
+                    if !head_unmoved(&self.op, &self.head_etag) {
+                        st.head_moved = true;
+                    }
+                }
             }
         } else if !st.head_moved && !head_unmoved(&self.op, &self.head_etag) {
             st.head_moved = true;
@@ -501,6 +512,13 @@ impl Gate {
             if st.head_moved {
                 st.deleted_index.remove(&hex);
                 self.keep(&mut st, "index", &key, "head-moved");
+                continue;
+            }
+            // (the lease checked (renewed) right before EVERY index delete too)
+            if !still_ours() {
+                st.lease_lost = true;
+                st.deleted_index.remove(&hex);
+                self.keep(&mut st, "index", &key, "lease-lost");
                 continue;
             }
             match self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
@@ -1386,6 +1404,17 @@ mod tests {
     fn set(v: &[&str]) -> BTreeSet<String> { v.iter().map(|x| x.to_string()).collect() }
 
     #[test]
+    fn the_new_head_list_is_never_empty_and_never_a_listing() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // (the replaced HEAD's, plus this prune's own, less the retired; sorted, no duplicates)
+        assert_eq!(new_head_list(&v(&["b", "a"]), &v(&["w", "a"]), &set(&["b"])), Some(v(&["a", "w"])));
+        // (the last file retired and nothing written: no list, so nothing is published)
+        assert_eq!(new_head_list(&v(&["a"]), &[], &set(&["a"])), None);
+        // (the last file retired, this prune's own written: its own)
+        assert_eq!(new_head_list(&v(&["a"]), &v(&["w"]), &set(&["a"])), Some(v(&["w"])));
+    }
+
+    #[test]
     fn a_retired_index_file_stays_while_a_pack_it_keeps_is_named_by_nothing_in_the_new_list() {
         // (HEAD names a and b; the plan retires a. a names p1 (stays) and p2 (deleted); b names p3)
         let head = vec!["a".to_string(), "b".to_string()];
@@ -1420,6 +1449,15 @@ mod tests {
         let mut own2: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         own2.insert("w".into(), set(&["p4"]));
         assert_eq!(still_needed_index(&set(&["a", "c"]), &head3, &packs, &own2, false, &going), set(&["a"]));
+        // (the last file of HEAD's list retired: its live pack covered only by this prune's own file's MARKED
+        //  (to-be-deleted) packs, which the caller counts as named: retired; not covered: kept)
+        let headl = vec!["l".to_string()];
+        let mut pl: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        pl.insert("l".into(), set(&["q1"]));
+        let mut marked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        marked.insert("w".into(), set(&["q1"]));
+        assert_eq!(still_needed_index(&set(&["l"]), &headl, &pl, &marked, false, &BTreeSet::new()), BTreeSet::new());
+        assert_eq!(still_needed_index(&set(&["l"]), &headl, &pl, &none, false, &BTreeSet::new()), set(&["l"]));
     }
 
     #[test]

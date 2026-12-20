@@ -337,15 +337,19 @@ HEAD's list, so no order of a prune and a push leaves a HEAD naming a removed in
 
 **Packs go last, and only those nothing names.** Right before its pack deletes, a prune lists `index/` again and reads
 HEAD again. An index file written since it planned (a push's, or an add-only repair's) is read, and every pack it names
-is kept (`named-after-plan`); if the listing or such a file can't be read, every pack is kept (`index-unread`). With
-the reduced wait (`--immediate --no-push-in-flight`), a HEAD that moved since the prune's compare-and-swap keeps every
-pack and exits 3.
+is kept (`named-after-plan`); if the listing or such a file can't be read, or HEAD doesn't parse with a usable list,
+every pack is kept (`index-unread`) and the run exits 3 (`relist-inconclusive`). With the reduced wait (`--immediate
+--no-push-in-flight`), a HEAD that moved since the prune's compare-and-swap keeps every pack and exits 3.
 
 **What a push may name.** A push's new HEAD list is the base HEAD's list, plus its backup's own index files, plus an
 add-only repair's file only if the push loaded it (its packs all younger than the reuse bound, 36 h). A repair file
 left out of the load is never loaded again by that command, nor published. Before every compare-and-swap, every index
-file the new list adds has each pack it names checked as stored at its size; one that isn't refuses (exit 3, nothing
-published). Why a prune running meanwhile can't delete what a push publishes: a pack a push newly names is younger than
+file the new list adds has each pack it names checked as stored at its size, and so has every pack of an orphan index
+file it loaded (one HEAD doesn't name); one that isn't refuses (exit 3, nothing published). Packs named by the base
+HEAD's own index files are trusted under the protocol and not checked: a compliant prune deletes a pack only after a
+compare-and-swap that removes every HEAD-listed index file naming it, which this push's own compare-and-swap then loses.
+A pack removed out of band (by hand) already damages the snapshots that use it: that is `repair-head`'s to find, and a
+push deduplicating against it is not refused. Why a prune running meanwhile can't delete what a push publishes: a pack a push newly names is younger than
 36 h at its load and the push publishes within 42 h (the publish bound) of it, while a prune deletes only packs older
 than its grace (48 h), on the same storage-server clock; HEAD-named files are retired only by a prune's
 compare-and-swap, which the push's own then loses. A writer stalled more than 6 h between its last check and its
@@ -434,13 +438,16 @@ file exists, so a forgotten secret's blobs are never kept by its lingering file)
 - The order always leaves a readable repository: the forgotten list first, then snapshot files, then new index files
   and repacked packs (create-only), then HEAD's index list set (by CAS, snapshot and generation unchanged) to the
   index files that remain, then, only if that CAS won and the lease is still this prune's, the superseded index files,
-  then packs no index file names (listed again right before). The plan sees only the index files HEAD's list names, and
-  a list that would come out empty is never published (everything kept, exit 3).
+  then packs no index file names (listed again right before). The plan reads every listed index file; an index file
+  it would retire is retired only if every pack it names that stays is named by a file in the new list (HEAD's
+  remaining files, or this prune's own, their to-be-deleted packs included), so a file no HEAD names can't stand in
+  for one HEAD names (`still-needed`). A list that would come out empty is never published (everything kept, exit 3).
 - HEAD's ETag is re-read after planning and before the deletes; if it moved, the run stops with exit 3 (packs are
   kept for the next run). A delete the bucket refuses (403/409: its lock) is kept for the next run, not an error.
 - One prune per volume: `--apply` takes a lease, `vols/<name>/prune.lock` (create-only; one expired after 6 h is
-  taken over by CAS on its ETag), and a run that loses it stops before deleting more: it is checked again after the
-  compare-and-swap and before the pack deletes, and a lost one keeps everything, exit 3 (`error` `lease-lost`). A second `--apply` meanwhile
+  taken over by CAS on its ETag), and a run that loses it stops before deleting more: it is checked (renewed) after the
+  compare-and-swap, before each index-file delete, after the re-list and before each pack delete; once lost, nothing
+  more is deleted and everything left is kept, exit 3 (`error` `lease-lost`). A second `--apply` meanwhile
   exits 1 with `error: lease-held`. A dry run takes none.
 - `--max-unused P` (default 5%): the unused space tolerated in kept packs. After a squash it is 0 for every prune
   until one finishes with no pack too young (`purge` in the forgotten list), so no kept pack still holds a dropped

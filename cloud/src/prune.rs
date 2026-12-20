@@ -533,6 +533,11 @@ impl Gate {
         }
         // (tests: index/ listed again and HEAD read again, the packs not yet deleted)
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_RELIST");
+        // (the lease checked once more after the re-list, right before the first pack delete: one taken over meanwhile
+        //  deletes nothing, exit 3)
+        if !st.head_moved && !st.lease_lost && !pending.is_empty() && !still_ours() {
+            st.lease_lost = true;
+        }
         let mut first = true;
         let mut since_check = 0usize;
         for (hex, key) in pending {

@@ -459,6 +459,9 @@ fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome
         } else if let Some(id) = pack.as_ref().filter(|_| p.ends_with(" is missing") || p.contains(" bytes; the index says ")) {
             // (a pack gone or resized: missing unless its blobs are stored elsewhere)
             elsewhere(id, 1).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(id)))
+        // (the fork's structural forms (rustic_core 8efdf90, commands/check.rs:960-979): "file {} has no content list",
+        //  "file {} blob {i} has a null id", "directory {} has no subtree", "directory {} has a null subtree". Each
+        //  ends in a fixed text after the path, so each is matched by that suffix only)
         } else if p.starts_with("file ") && (p.ends_with(" has no content list") || p.ends_with(" has a null id"))
             || p.starts_with("directory ") && (p.ends_with(" has no subtree") || p.ends_with(" has a null subtree")) {
             // (a malformed tree node: structural, deterministic)

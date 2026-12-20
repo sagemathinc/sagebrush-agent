@@ -400,6 +400,10 @@ fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome
     if vi.problem_count as usize > vi.problems.len() {
         return Outcome::Indeterminate(format!("{} problems, more than are listed", vi.problem_count));
     }
+    // (an index file the verify couldn't read may hold what it reported missing)
+    if let Some(f) = vi.unreadable_index_files.first() {
+        return Outcome::Indeterminate(format!("an index file couldn't be read during the verify ({f})"));
+    }
     // (stored copies: entries, in any index file, putting an id with this prefix in a pack stored at its size)
     let copies = |id: &str| -> usize {
         scan.files.iter().flat_map(|(_, packs)| packs.iter())
@@ -413,41 +417,53 @@ fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome
             .any(|b| scan.files.iter().flat_map(|(_, packs)| packs.iter())
                 .any(|q| !q.id.starts_with(pack) && scan.stored.get(&q.id) == Some(&q.size) && q.blobs.contains(b)))
     };
-    let hex = |word: &str| word.len() >= 8 && word.len() <= 64 && word.bytes().all(|b| b.is_ascii_hexdigit());
-    let after = |words: &[&str], kinds: &[&str]| words.windows(2).find(|w| kinds.contains(&w[0]) && hex(w[1].trim_end_matches(':'))).map(|w| w[1].trim_end_matches(':').to_string());
+    let hex = |w: &str| w.len() >= 8 && w.len() <= 64 && w.bytes().all(|b| b.is_ascii_hexdigit());
+    // (ids read only from the anchored forms the verify writes: "tree <id> (<path>) ...", "pack <id> ...", and
+    //  "file <path> blob <id> is not in the index" (the path may hold anything, so the id is the word right before the
+    //  suffix, after " blob "). Anything else is indeterminate)
+    let lead = |p: &str, kind: &str| -> Option<String> {
+        let rest = p.strip_prefix(kind)?.strip_prefix(' ')?;
+        let id = rest.split(' ').next()?;
+        hex(id).then(|| id.to_string())
+    };
+    const MISSING_BLOB: &str = " is not in the index";
     for p in &vi.problems {
-        let words: Vec<&str> = p.split_whitespace().collect();
-        let item = after(&words, &["tree", "blob"]);
-        if p.ends_with("is not in the index") || p.ends_with(" is missing") || p.contains(" bytes; the index says ") {
-            // (no entry here, or a pack gone or resized: missing unless a stored copy is indexed elsewhere)
-            if let Some(id) = &item {
-                if copies(id) >= 1 {
-                    return Outcome::Damaged(format!("{} has an entry whose pack is stored at its size ({p})", short(id)));
-                }
-            }
-        } else if p.contains("doesn't match its id") || p.contains("doesn't parse") || p.contains("has no content list")
-            || p.contains("has a null id") || p.contains("has no subtree") || p.contains("has a null subtree") {
-            // (corrupt or malformed: missing unless a second stored copy exists)
-            if let Some(id) = &item {
-                if copies(id) >= 2 {
-                    return Outcome::Damaged(format!("{} has another stored copy ({p})", short(id)));
-                }
-            }
-        } else if p.contains("hash") || p.contains("length") || p.starts_with("error checking pack") {
+        let tree = lead(p, "tree");
+        let pack = lead(p, "pack");
+        let blob = p.strip_prefix("file ").and_then(|r| r.strip_suffix(MISSING_BLOB))
+            .and_then(|r| r.rsplit_once(" blob ")).map(|(_, id)| id).filter(|id| hex(id)).map(str::to_string);
+        let verdict = if let Some(id) = tree.as_ref().filter(|_| p.ends_with(MISSING_BLOB)).or(blob.as_ref()) {
+            // (not indexed through the intact files: missing unless a stored copy is indexed elsewhere)
+            (copies(id) >= 1).then(|| format!("{} has an entry whose pack is stored at its size ({p})", short(id)))
+        } else if let Some(id) = tree.as_ref().filter(|_| p.ends_with("doesn't match its id") || p.contains(") doesn't parse: ")) {
+            // (a corrupt tree: missing unless a second stored copy exists)
+            (copies(id) >= 2).then(|| format!("{} has another stored copy ({p})", short(id)))
+        } else if let Some(id) = pack.as_ref().filter(|_| p.ends_with(" is missing") || p.contains(" bytes; the index says ")) {
+            // (a pack gone or resized: missing unless its blobs are stored elsewhere)
+            elsewhere(id).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(id)))
+        } else if p.starts_with("file ") && (p.ends_with(" has no content list") || p.contains(" has a null id"))
+            || p.starts_with("directory ") && (p.ends_with(" has no subtree") || p.ends_with(" has a null subtree")) {
+            // (a malformed tree node: structural, deterministic)
+            None
+        } else if let Some(id) = after_pack(p).filter(|_| p.contains("hash") || p.contains("length") || p.starts_with("error checking pack")) {
             // (a pack's content check failed: missing unless its blobs are stored elsewhere)
-            if let Some(pack) = after(&words, &["pack"]) {
-                if elsewhere(&pack) {
-                    return Outcome::Damaged(format!("pack {}'s blobs are stored elsewhere too ({p})", short(&pack)));
-                }
-            } else {
-                return Outcome::Indeterminate(p.clone());
-            }
+            elsewhere(&id).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(&id)))
         } else {
             // (a read that failed, or anything not known to be deterministic)
             return Outcome::Indeterminate(p.clone());
+        };
+        if let Some(why) = verdict {
+            return Outcome::Damaged(why);
         }
     }
     Outcome::Missing
+}
+
+/// The pack id in a content-check message ("error checking pack <id> : ...", "pack <id>: blob ... hash ..."), if any.
+fn after_pack(p: &str) -> Option<String> {
+    let rest = p.strip_prefix("error checking pack ").or_else(|| p.strip_prefix("pack "))?;
+    let id = rest.split(|c: char| c == ' ' || c == ':').next()?;
+    (id.len() >= 8 && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_string())
 }
 
 /// One pack an index file names: its id, the size it gives, and the blobs it holds there.
@@ -535,6 +551,14 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.say(format!("snapshot {} can't be read: {}", short(u["snapshot"].as_str().unwrap_or("")), u["error"].as_str().unwrap_or("")));
     }
     out.put("unreadable_snapshots", &unreadable);
+    // (a snapshot file that can't be read may be the newest: no candidate is judged against what can't be seen, and
+    //  its index files would drop out of the list. A forgotten one is history removed: no matter)
+    if let Some(u) = unreadable.iter().filter_map(|u| u["snapshot"].as_str()).find(|id| !forgotten.contains(id)) {
+        out.put("applied", false);
+        return Err(prune::stop_err("read-failed", format!("snapshot file {} can't be read, so whether it is newer than \
+            the snapshot a repair would choose can't be known: nothing was written and nothing rejected. Run it again; a \
+            file that never reads is for a person to look at", short(u))));
+    }
     let bases = registered_bases(&s.op);
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
     let depth = depths(&parents, &forgotten.depths());
@@ -929,6 +953,21 @@ mod tests {
         rf.problems = vec![format!("tree {} (/) can't be read: injected read failure", &b[..8])];
         rf.problem_count = 1;
         assert!(matches!(classify(&rf, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (a path holding " blob <id> " is never taken for the id: the word before the anchored suffix is)
+        let mut trick = rustic_core::SnapshotVerification::default();
+        trick.problems = vec![format!("file /volume/a blob {} b blob {} is not in the index", &b1[..8], "ffffffff")];
+        trick.problem_count = 1;
+        let files = vec![("x".to_string(), vec![ipk("q1", 5, &[&b1])])];
+        let one: BTreeMap<String, u64> = [("q1".to_string(), 5)].into_iter().collect();
+        assert_eq!(classify(&trick, &IndexScan { files, stored: one }), Outcome::Missing);
+        // (an index file the verify couldn't read: indeterminate)
+        let mut ui = vi.clone();
+        ui.unreadable_index_files = vec!["index file x: read failed".into()];
+        assert!(matches!(classify(&ui, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (unfamiliar text: indeterminate)
+        let mut odd = vi.clone();
+        odd.problems = vec!["something new".into()];
+        assert!(matches!(classify(&odd, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
     }
 
     fn pack(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {

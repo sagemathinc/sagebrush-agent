@@ -361,9 +361,12 @@ fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, i
         return Ok(vi);
     }
     crate::trace(&format!("repair: {} fails through the intact files: {:?}", short(&c.id), vi.problems));
-    if let Some(why) = classify(&vi, scan) {
-        return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify, but not for missing data: {why}. \
-            Nothing was written and no older snapshot is chosen over it; a person should look", short(&c.id))));
+    match classify(&vi, scan) {
+        Outcome::Missing => {}
+        Outcome::Damaged(why) => return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify, but not \
+            for missing data: {why}. Nothing was written and no older snapshot is chosen over it; a person should look", short(&c.id)))),
+        Outcome::Indeterminate(why) => return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be judged: \
+            {why}. A read that fails says nothing about the data: nothing was written and nothing rejected. Run it again", short(&c.id)))),
     }
     // (missing data: rejected; its problems reported as the listing's read found them, which names the packs, or as
     //  the intact read did when the listing's read can't be had)
@@ -376,35 +379,75 @@ fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, i
     Ok(v)
 }
 
-/// Whether the problems of a verify through the intact index files (where every pack is stored at its size) fall
-/// short of proven missing data. None: every problem is missing data (a blob or tree with no entry whose pack is stored
-/// at its size; one whose only such copy can't be read or doesn't check). Some(why): a blob or tree not indexed there
-/// has such an entry in another index file, or one that can't be read has a second stored copy, or there are more
-/// problems than are listed (then nothing is proven).
-fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Option<String> {
+/// What a failed verify through the intact index files (where every pack is stored at its size) shows.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    /// Proven missing data: each problem is a blob, tree or pack with no stored copy, or one whose only stored copy is
+    /// corrupt (deterministic: a hash, length or parse check failed). Only this may be rejected (rolled back past).
+    Missing,
+    /// Something a problem names has an entry whose pack is stored at its size (a blob or tree), or a second stored copy
+    /// (one that failed a check): the index is damaged, the data may be all there. Stop.
+    Damaged(String),
+    /// A read failed (the network, a timeout, permission), a problem isn't one of the known deterministic ones, or there
+    /// are more problems than are listed: nothing is proven. Stop.
+    Indeterminate(String),
+}
+
+/// The verdict on a failed verify through the intact index files, per problem: never a rejection on a guess. Ids in
+/// the problems are shortened (8 hex digits) and are only used to FIND entries, as a prefix of full ids: a collision
+/// can only find a copy too many, which makes the verdict Damaged, never Missing.
+fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome {
     if vi.problem_count as usize > vi.problems.len() {
-        return Some(format!("{} problems, more than are listed, so missing data can't be shown for each", vi.problem_count));
+        return Outcome::Indeterminate(format!("{} problems, more than are listed", vi.problem_count));
     }
-    // (stored copies: how many entries, in any index file, put the id in a pack stored at its size. The problems name
-    //  ids shortened (8 hex digits): matched as a prefix, so a collision can only count a copy too many, which makes
-    //  the verdict index-damaged, never a rejection)
+    // (stored copies: entries, in any index file, putting an id with this prefix in a pack stored at its size)
     let copies = |id: &str| -> usize {
         scan.files.iter().flat_map(|(_, packs)| packs.iter())
             .filter(|p| scan.stored.get(&p.id) == Some(&p.size) && p.blobs.iter().any(|b| b.starts_with(id)))
             .count()
     };
+    // (a pack's blobs that have a stored copy in another pack)
+    let elsewhere = |pack: &str| -> bool {
+        scan.files.iter().flat_map(|(_, packs)| packs.iter()).filter(|p| p.id.starts_with(pack))
+            .flat_map(|p| p.blobs.iter())
+            .any(|b| scan.files.iter().flat_map(|(_, packs)| packs.iter())
+                .any(|q| !q.id.starts_with(pack) && scan.stored.get(&q.id) == Some(&q.size) && q.blobs.contains(b)))
+    };
     let hex = |word: &str| word.len() >= 8 && word.len() <= 64 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    let after = |words: &[&str], kinds: &[&str]| words.windows(2).find(|w| kinds.contains(&w[0]) && hex(w[1].trim_end_matches(':'))).map(|w| w[1].trim_end_matches(':').to_string());
     for p in &vi.problems {
         let words: Vec<&str> = p.split_whitespace().collect();
-        // ("tree <id> (path) ..." or "file <path> blob <id> ...")
-        let id = words.windows(2).find(|w| (w[0] == "tree" || w[0] == "blob") && hex(w[1])).map(|w| w[1]);
-        let Some(id) = id else { continue };
-        let need = if p.ends_with("is not in the index") { 1 } else { 2 };
-        if copies(id) >= need {
-            return Some(format!("{} {} has an entry whose pack is stored at its size ({p})", if p.starts_with("tree") { "tree" } else { "blob" }, short(id)));
+        let item = after(&words, &["tree", "blob"]);
+        if p.ends_with("is not in the index") || p.ends_with(" is missing") || p.contains(" bytes; the index says ") {
+            // (no entry here, or a pack gone or resized: missing unless a stored copy is indexed elsewhere)
+            if let Some(id) = &item {
+                if copies(id) >= 1 {
+                    return Outcome::Damaged(format!("{} has an entry whose pack is stored at its size ({p})", short(id)));
+                }
+            }
+        } else if p.contains("doesn't match its id") || p.contains("doesn't parse") || p.contains("has no content list")
+            || p.contains("has a null id") || p.contains("has no subtree") || p.contains("has a null subtree") {
+            // (corrupt or malformed: missing unless a second stored copy exists)
+            if let Some(id) = &item {
+                if copies(id) >= 2 {
+                    return Outcome::Damaged(format!("{} has another stored copy ({p})", short(id)));
+                }
+            }
+        } else if p.contains("hash") || p.contains("length") || p.starts_with("error checking pack") {
+            // (a pack's content check failed: missing unless its blobs are stored elsewhere)
+            if let Some(pack) = after(&words, &["pack"]) {
+                if elsewhere(&pack) {
+                    return Outcome::Damaged(format!("pack {}'s blobs are stored elsewhere too ({p})", short(&pack)));
+                }
+            } else {
+                return Outcome::Indeterminate(p.clone());
+            }
+        } else {
+            // (a read that failed, or anything not known to be deterministic)
+            return Outcome::Indeterminate(p.clone());
         }
     }
-    None
+    Outcome::Missing
 }
 
 /// One pack an index file names: its id, the size it gives, and the blobs it holds there.
@@ -685,8 +728,9 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             //  is no proof of missing data: the repair stops, nothing written. If it doesn't, judge proved missing data)
             if v.problem_count == 0 {
                 out.put("applied", false);
-                return Err(prune::stop_err("index-damaged", format!("snapshot {} verifies, but its root couldn't be read to \
-                    show it holds /volume: no older snapshot is chosen over it; nothing was written, a person should look", short(&c.id))));
+                return Err(prune::stop_err("read-failed", format!("snapshot {} verifies, but its root couldn't be read to \
+                    show it holds /volume: no older snapshot is chosen over it, nothing was written and nothing rejected. \
+                    Run it again", short(&c.id))));
             }
             let mut j = cand_json(c, Some(&v));
             j["unconfirmed_volume"] = serde_json::json!(true);
@@ -852,15 +896,15 @@ mod tests {
         let stored: BTreeMap<String, u64> = [("p1".to_string(), 10)].into_iter().collect();
         for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
             let scan = IndexScan { files, stored: stored.clone() };
-            assert!(classify(&vi, &scan).is_some(), "b is stored: index damage, never a rejection");
+            assert!(matches!(classify(&vi, &scan), Outcome::Damaged(_)), "b is stored: index damage, never a rejection");
         }
         // (b only in gone packs, or in a pack of another size: missing data, in either order)
         let resized: BTreeMap<String, u64> = [("p1".to_string(), 11)].into_iter().collect();
         for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
             let scan = IndexScan { files: files.clone(), stored: resized.clone() };
-            assert!(classify(&vi, &scan).is_none(), "no stored copy: missing data");
+            assert_eq!(classify(&vi, &scan), Outcome::Missing, "no stored copy: missing data");
             let scan = IndexScan { files, stored: BTreeMap::new() };
-            assert!(classify(&vi, &scan).is_none());
+            assert_eq!(classify(&vi, &scan), Outcome::Missing);
         }
         // (a root tree likewise: an unreadable root with a stored copy is index damage)
         let mut root = rustic_core::SnapshotVerification::default();
@@ -868,13 +912,23 @@ mod tests {
         root.problem_count = 1;
         for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
             let scan = IndexScan { files, stored: stored.clone() };
-            assert!(classify(&root, &scan).is_some());
+            assert!(matches!(classify(&root, &scan), Outcome::Damaged(_)));
         }
         // (more problems than listed: nothing proven)
         let mut many = vi.clone();
         many.problem_count = 60;
         let scan = IndexScan { files: vec![orphan], stored: BTreeMap::new() };
-        assert!(classify(&many, &scan).is_some());
+        assert!(matches!(classify(&many, &scan), Outcome::Indeterminate(_)));
+        // (a prefix collision: two full ids share the problem's 8 digits, one stored, one gone: damaged, never missing)
+        let (b1, b2) = (format!("{}{}", &b[..8], "1".repeat(56)), format!("{}{}", &b[..8], "2".repeat(56)));
+        let files = vec![("x".to_string(), vec![ipk("q1", 5, &[&b1])]), ("y".to_string(), vec![ipk("q2", 6, &[&b2])])];
+        let one: BTreeMap<String, u64> = [("q1".to_string(), 5)].into_iter().collect();
+        assert!(matches!(classify(&vi, &IndexScan { files, stored: one }), Outcome::Damaged(_)));
+        // (a read that failed is never proof)
+        let mut rf = rustic_core::SnapshotVerification::default();
+        rf.problems = vec![format!("tree {} (/) can't be read: injected read failure", &b[..8])];
+        rf.problem_count = 1;
+        assert!(matches!(classify(&rf, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
     }
 
     fn pack(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {

@@ -2585,7 +2585,7 @@ itemrh4() { # the newest snapshot's packs gone: it is rejected (both verify leve
     [ "$(jget rh.json chosen.snapshot)" = "$s1" ] || { fail "the $v dry run chose $(jget rh.json chosen.snapshot), not $s1"; return 1; }
     python3 -c 'import json,sys
 r=json.load(open(sys.argv[1]))["rejected"]
-sys.exit(0 if any(c["snapshot"]==sys.argv[2] and any("missing" in p for p in c["problems"]) for c in r) else 1)' rh.json "$s2" \
+sys.exit(0 if any(c["snapshot"]==sys.argv[2] and c.get("reason")=="missing-data" and any("missing" in p for p in c["problems"]) for c in r) else 1)' rh.json "$s2" \
       || { fail "the $v dry run doesn't reject $s2 for its missing packs"; return 1; }
   done
   expect 0 $B repair-head --apply || return 1
@@ -4252,7 +4252,9 @@ itemsh1() { # SHOULD-1: candidates are read through the intact index files only.
   $B --json repair-head > sh.json 2> /dev/null
   [ "$(jget sh.json chosen.snapshot)" = "$want" ] || { fail "the newest snapshot wasn't chosen: $(jget sh.json chosen.snapshot), rejected $(python3 -c 'import json,sys;print([r.get("problems") for r in json.load(open(sys.argv[1])).get("rejected",[])])' sh.json)"; return 1; }
   [ -n "$(jget sh.json index_not_intact)" ] && [ "$(jget sh.json index_not_intact)" != "[]" ] || { fail "the crashed push's file wasn't reported not intact"; return 1; }
-  expect 0 $B --json repair-head --apply || return 1
+  local V C; V=$(jget sh.json head_validator); C=$(jget sh.json covering_id)
+  expect 0 $B --json repair-head --apply --expect-head "$V" --expect-covering-id "$C" || return 1
+  [ "$(jget out.txt chosen.snapshot)" = "$want" ] && [ "$(jget out.txt covering_id)" = "$C" ] || { fail "--apply decided differently from the dry run"; return 1; }
   verified B2
 }
 
@@ -4341,6 +4343,51 @@ itemdd1() { # a snapshot is rejected only on proven missing data: every byte the
   done
   cmp -s st0.txt <(stored) || { fail "a stored file changed"; return 1; }
   echo "(dd1) dry run and --apply: index-damaged; $(grep -o 'not for missing data: [^.]*' dd.err | head -1 | cut -c1-160)"
+}
+
+itemtr1() { # a read that fails while a candidate is judged (injected: every read of the newest snapshot's tree pack) stops
+            # the whole repair: exit 1, error read-failed, no candidate rejected, HEAD and the stored files as they were
+  needhooks || return 1
+  local rc tp
+  packs > p0.txt || return 1
+  head -c 50000 /dev/urandom > A/t1 && expect 0 $B push A || return 1
+  tp=$(comm -13 p0.txt <(packs) | sort -k2 -n | head -1 | cut -d' ' -f1 | sed 's#.*/##')
+  [ -n "$tp" ] || { fail "the push added no pack"; return 1; }
+  sethead garbage && cp head.new bad.head && stored > st0.txt || return 1
+  for c in "repair-head" "repair-head --apply"; do
+    SBCLOUD_TEST_FAIL_READ="$tp" $SBH --json $c > tr.json 2> tr.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget tr.json error)" = read-failed ] || { fail "$c: exit $rc, error $(jget tr.json error), chosen $(jget tr.json chosen.snapshot) $(tail -c 300 tr.err)"; return 1; }
+    [ "$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1])).get("rejected") or []))' tr.json)" = 0 ] || { fail "$c recorded a rejection on a failed read"; return 1; }
+    cmp -s bad.head <(s3 get HEAD) || { fail "$c wrote HEAD"; return 1; }
+  done
+  cmp -s st0.txt <(stored) || { fail "a stored file changed"; return 1; }
+  echo "(tr1) dry run and --apply: read-failed, nothing rejected, HEAD unchanged"
+}
+
+itemdr1() { # a root tree whose only stored copy is in a mixed file (the file names the root's pack, stored, and a data pack
+            # that is gone, whose blobs another, intact file also holds): the snapshot isn't rolled back past; the dry
+            # run and --apply stop with index-damaged, HEAD and the stored files as they were
+  local rc c s1 sn
+  s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort > ix0.txt; packs > p0.txt
+  head -c 80000 /dev/urandom > A/f1 && expect 0 $B push A || return 1
+  s1=$(headsnap) && s3 get HEAD > s1.head || return 1
+  comm -13 ix0.txt <(s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort) > x.txt; comm -13 p0.txt <(packs) > p1.txt
+  # (the same data written again by a push that doesn't load push 1's index file; that push's snapshot then removed)
+  python3 -c 'import json,sys;h=json.load(open(sys.argv[1]));x=set(open(sys.argv[2]).read().split());h["index"]=[i for i in h["index"] if i not in x];sys.stdout.write(json.dumps(h))' s1.head x.txt > nox.head
+  s3 put HEAD nox.head || return 1
+  echo n2 > A/new2 && expect 0 $B push A --force || { s3 put HEAD s1.head; return 1; }
+  sn=$(s3 get HEAD | python3 -c 'import json,sys;print(json.load(sys.stdin)["snapshot"])')
+  s3 delete "repo/snapshots/$sn" && s3 put HEAD s1.head || return 1
+  # (push 1's data pack gone: its index file is mixed, the root's tree pack still stored)
+  [ "$(wc -l < p1.txt)" = 2 ] || { fail "push 1 wrote $(wc -l < p1.txt) packs, wanted a data and a tree pack"; return 1; }
+  s3 delete "$(sort -k2 -n p1.txt | tail -1 | cut -d' ' -f1)" && sethead garbage && cp head.new bad.head && stored > st0.txt || return 1
+  for c in "repair-head" "repair-head --apply"; do
+    $B --json $c > dr.json 2> dr.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget dr.json error)" = index-damaged ] || { fail "$c: exit $rc, error $(jget dr.json error), chosen $(jget dr.json chosen.snapshot) (s1 ${s1:0:8}), rejected $(python3 -c 'import json,sys;print([(r["snapshot"][:8],r.get("reason"),[p[:90] for p in r.get("problems",[])]) for r in json.load(open(sys.argv[1])).get("rejected",[])])' dr.json) $(tail -c 300 dr.err)"; return 1; }
+    cmp -s bad.head <(s3 get HEAD) || { fail "$c wrote HEAD"; return 1; }
+  done
+  cmp -s st0.txt <(stored) || { fail "a stored file changed"; return 1; }
+  echo "(dr1) dry run and --apply: index-damaged; $(grep -o 'not for missing data: [^.]*' dr.err | head -1 | cut -c1-160)"
 }
 
 itemrt16() { # the negative of rt15: the same orphaned packs (a push killed after they landed) past the grace, with no
@@ -4675,9 +4722,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

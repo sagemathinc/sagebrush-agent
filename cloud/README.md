@@ -394,8 +394,12 @@ removes it.
   every stored snapshot again (one tree walk each, run only when something would go). Anything it can't read
   stops it (exit 3, `reclaim-inconclusive`, nothing deleted), never a reclaim with the snapshots it could read: a
   listing of the snapshot files that fails, a snapshot file that can't be read, decrypted or parsed, and a snapshot
-  that wouldn't verify even with every listed index file (already broken, or a tree that can't be read). A hub should alert when
-  `held_for_snapshots` stays non-empty across runs.
+  that wouldn't verify even with every listed index file (already broken, or a tree that can't be read).
+  So the two cases differ: a snapshot that needs a planned file holds the reclaim (exit 0; it costs only storage,
+  until the snapshot's file is gone), while a snapshot that fails even with every index file stops it (exit 3) on
+  every run until the volume is repaired or that snapshot is forgotten and its file removed. A hub should alert on
+  both: `held_for_snapshots` non-empty across runs, and a repeated exit 3 (`reclaim-inconclusive`); otherwise a
+  damaged volume silently stops reclaiming for good.
 - **Order and checks:** HEAD is read again right before the first index delete; then the index files go, with the
   lease checked before each; then `index/` is listed and HEAD read again, the lease checked, and the packs go, with
   the lease checked before each. An index file the bucket refuses to delete stays, and so do the packs it names.

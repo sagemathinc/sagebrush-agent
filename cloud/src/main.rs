@@ -3561,18 +3561,20 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         // (the synced folder holding it: the nearest registered one at or above it, so a target nested in a folder
         //  (`pull d/x --to F/d/x`, `pull d --to F/d`) is checked against that folder's base, not skipped because the
         //  directory itself isn't registered)
+        // (a sub-path folder: its sub-path's base, whichever path this pull takes; a whole folder: its base. One
+        //  registered with no base yet (a pull of it that didn't finish) is passed over exactly as an unregistered
+        //  directory is: the walk goes on up, and with no based folder above, the pull goes ahead as into any folder)
         let states = load_state_checked(s.c)?;
-        let holder = canon.ancestors().find_map(|p| states.get(&p.to_string_lossy().to_string()).map(|f| (p.to_path_buf(), f.clone())));
-        // (a sub-path folder: its sub-path's base, whichever path this pull takes; a whole folder: its base. One with
-        //  no base yet (a pull of it that didn't finish) has nothing published to lose)
-        let base = holder.as_ref().and_then(|(_, f)| if f.prefix.as_deref().is_some_and(|p| !p.is_empty()) {
+        let based = |f: &FolderState| if f.prefix.as_deref().is_some_and(|p| !p.is_empty()) {
             f.prefix_base.clone()
         } else {
             Some(f.base.clone()).filter(|_| !is_partial(f))
-        }).filter(|b| !b.is_empty() && b != NO_BASE);
-        if let (Some(b), Some((at, _))) = (base.filter(|_| has_files), holder.as_ref()) {
+        }.filter(|b| !b.is_empty() && b != NO_BASE);
+        let holder = canon.ancestors()
+            .find_map(|p| states.get(&p.to_string_lossy().to_string()).and_then(|f| based(f)).map(|b| (p.to_path_buf(), b)));
+        if let Some((at, b)) = holder.filter(|_| has_files) {
             if base_unusable(s, repo, &b)? {
-                return Err(base_not_in_head(at, &b, &h.snapshot));
+                return Err(base_not_in_head(&at, &b, &h.snapshot));
             }
         }
     }

@@ -295,7 +295,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   the write itself is conditional on exactly that version, with no retry. A refused lease exits 1 with `error`
   `lease-held` (another holder: try later), `lease-refused` (this credential may not take it) or `lease-lost`. With `--snapshot ID` too, nothing is chosen
   again: HEAD goes to the reviewed snapshot from the reviewed HEAD, or not at all. Without `--expect-head`, `--apply`
-  works as before and warns that a hub should pass it. `--expect-covering-id C` binds the list as well: C is the dry
+  works as before and warns that a hub should pass it; its write is still conditional on the HEAD it read, and losing
+  that race exits 3 with `error` `stale` (with `--expect-head`, `head_changed`). `--expect-covering-id C` binds the list as well: C is the dry
   run's `covering_id`, and if the set rebuilt before the write differs, it exits 3 with `error` `plan_changed`,
   nothing written.
 - **`--json`:**

@@ -2666,9 +2666,10 @@ itemrg1() { # two snapshots at one depth, both registered by a folder: the newer
   sethead garbage && cp head.new head.bad || return 1
   expect 0 $B --json repair-head || return 1
   [ "$(jget out.txt chosen.snapshot)" = "$sb" ] || { fail "with both registered, the dry run chose $(jget out.txt chosen.snapshot), not the newer $sb"; return 1; }
-  for c in "repair-head" "repair-head --apply"; do
+  # (--apply first: unprotected, it would publish the older leaf; then the dry run)
+  for c in "repair-head --apply" "repair-head"; do
     SBCLOUD_TEST_FAIL_BASE_READ="${rb##*/}" $SBH --json $c > rg.json 2> rg.err; rc=$?
-    [ $rc = 1 ] && [ "$(jget rg.json error)" = read-failed ] || { fail "$c with the newer's registration unreadable: exit $rc, error $(jget rg.json error), chosen $(jget rg.json chosen.snapshot)"; return 1; }
+    [ $rc = 1 ] && [ "$(jget rg.json error)" = read-failed ] || { fail "$c with the newer's registration unreadable: exit $rc, error $(jget rg.json error), applied $(jget rg.json applied), chosen $(jget rg.json chosen.snapshot) (older $sa, newer $sb)"; return 1; }
     [ "$(jget rg.json rejected)" = "" ] || [ "$(jget rg.json rejected)" = "[]" ] || { fail "$c rejected a candidate"; return 1; }
     same_head head.bad || { fail "$c wrote HEAD"; return 1; }
   done

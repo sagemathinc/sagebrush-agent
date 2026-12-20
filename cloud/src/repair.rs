@@ -193,12 +193,15 @@ fn registered_bases(op: &opendal::Operator) -> Result<std::collections::BTreeSet
         let mut out = std::collections::BTreeSet::new();
         let list = op.list("bases/").await.map_err(|e| anyhow!("listing bases/: {e}"))?;
         for e in list.iter().filter(|e| e.path().ends_with(".json")) {
-            // (tests, hooks build only: SBCLOUD_TEST_FAIL_BASE_READ=<text> fails the read of a record whose key holds it)
+            #[allow(unused_mut)]
+            let mut read = op.read(e.path()).await;
+            // (tests, hooks build only: SBCLOUD_TEST_FAIL_BASE_READ=<text> replaces the read's result for a record whose
+            //  key holds it with a refusal (403), which then takes the same path below as a real one)
             #[cfg(feature = "test-index-hooks")]
             if std::env::var("SBCLOUD_TEST_FAIL_BASE_READ").is_ok_and(|t| !t.is_empty() && e.path().contains(&t)) {
-                bail!("reading {}: injected read failure (test)", e.path());
+                read = Err(opendal::Error::new(opendal::ErrorKind::PermissionDenied, "injected 403 (test)"));
             }
-            let b = match op.read(e.path()).await {
+            let b = match read {
                 Ok(b) => b,
                 // (gone since the listing: unregistered meanwhile. This relies on the storage's strong read-after-write
                 //  and list-after-delete consistency (R2 and S3 have it): a record listed and then not found was deleted,

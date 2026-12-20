@@ -423,7 +423,8 @@ impl Gate {
                     || own_packs.values().any(|ps| ps.contains(p))
             };
             let uncovered: Vec<String> = going.iter().filter(|g| unreadable_own
-                || self.index_packs.get(*g).is_some_and(|ps| ps.iter().any(|p| !packs_going.contains(p) && !covers(p))))
+                // (a retired file whose packs weren't recorded at plan time counts as uncovered: kept)
+                || self.index_packs.get(*g).map_or(true, |ps| ps.iter().any(|p| !packs_going.contains(p) && !covers(p))))
                 .cloned().collect();
             if uncovered.is_empty() {
                 break;

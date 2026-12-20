@@ -786,26 +786,22 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     let pack_keys: BTreeMap<String, String> = pack_list.keys().filter_map(|k| k.rsplit('/').next().map(|h| (h.to_string(), k.clone()))).collect();
     let packs: BTreeMap<String, Option<i64>> = pack_list.iter().filter_map(|(k, (m, _))| k.rsplit('/').next().map(|h| (h.to_string(), ts(m)))).collect();
     let mut plan = reclaim_plan(&head_ids, &files, &packs, now.as_second(), bound, o.ages.threshold());
-    // (a snapshot file outside HEAD's history and not forgotten (a push that stopped after writing it) may need what a
-    //  planned file names: rustic's prune keeps a large index file as it is, so its packs can stay named only there.
-    //  Each such snapshot is verified (index level) against the files that would remain; one that doesn't verify holds
-    //  the whole reclaim until retention drops it. A verify that fails to read: nothing is reclaimed, exit 3)
+    // (a stored snapshot file (a push that stopped after writing it, one retention keeps for any reason, or one on the
+    //  forgotten list whose file is still stored) may need what a planned file names: rustic's prune keeps a large
+    //  index file as it is, so its packs can stay named only there. Every stored snapshot, HEAD's history included, is
+    //  verified (index level) against the files that would remain; one that doesn't verify holds the whole reclaim
+    //  until its file is gone. A verify that fails to read: nothing is reclaimed, exit 3)
     let mut held: Vec<String> = vec![];
     // (run whenever anything would go, loose packs included: a pack no listed file names may be what an add-only
     //  repair needs to recover a snapshot whose index file was lost out of band, and such a snapshot fails here)
     if !plan.index.is_empty() || !plan.packs.is_empty() {
-        let (fl, _) = read_forgotten(&s.op)?;
-        let forgotten = fl.ids();
         let all: BTreeMap<String, SnapshotFile> = repo.get_all_snapshots().map_err(|e| anyhow!("reading the snapshots: {e}"))?
             .into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect();
-        let mut history: BTreeSet<String> = BTreeSet::new();
-        let mut cur = Some(head.snapshot.clone());
-        while let Some(c) = cur.filter(|c| history.insert(c.clone())) {
-            let parent = all.get(&c).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
-            cur = retention::next_in_history(&c, parent.as_deref(), &forgotten, &fl.chain, &mut |p| Ok(all.contains_key(p)))?.0;
-        }
         let remaining: BTreeSet<String> = files.keys().filter(|f| !plan.index.contains(*f)).cloned().collect();
-        for (id, snap) in all.iter().filter(|(id, _)| !history.contains(*id) && !forgotten.contains(*id)) {
+        // (every stored snapshot file, whatever retention or the forgotten list says of it: the next prune counts each
+        //  one still stored as used (a forgotten one whose file a lock or the bucket keeps too), so this is a superset of
+        //  what any retention rule keeps, with no separate rule to drift from it)
+        for (id, snap) in &all {
             set_index_allow(Some(remaining.clone()));
             let v = repo.verify_snapshot(snap.tree, false);
             set_index_allow(None);
@@ -826,8 +822,8 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     let mut result = serde_json::json!({ "bound_hours": bound / 3600, "index_files": plan.index.len(), "packs": plan.packs.len(),
         "bytes": bytes, "applied": false, "index_files_deleted": 0, "packs_deleted": 0, "held_for_snapshots": held });
     if !held.is_empty() {
-        out.say(format!("reclaim held: {} snapshot(s) outside HEAD's history still need what it would remove (retention \
-            drops them later): {}", held.len(), held.iter().map(|h| short(h)).collect::<Vec<_>>().join(", ")));
+        out.say(format!("reclaim held: {} stored snapshot(s) still need what it would remove (it goes ahead once their \
+            files are gone): {}", held.len(), held.iter().map(|h| short(h)).collect::<Vec<_>>().join(", ")));
     }
     if let Some(why) = &plan.inconclusive {
         result["inconclusive"] = serde_json::json!(why);
@@ -1519,6 +1515,12 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let mut deleted = vec![];
     let mut refused_files = vec![];
     for id in &files_go {
+        // (tests, hooks build only: SBCLOUD_TEST_REFUSE_DELETE=snapshots makes the bucket refuse it, as a lock does)
+        #[cfg(feature = "test-index-hooks")]
+        if std::env::var("SBCLOUD_TEST_REFUSE_DELETE").is_ok_and(|k| k == "snapshots") {
+            refused_files.push(id.clone());
+            continue;
+        }
         match rt().block_on(s.op.delete(&format!("repo/snapshots/{id}"))) {
             Ok(()) => deleted.push(id.clone()),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => deleted.push(id.clone()),

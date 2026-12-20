@@ -4524,12 +4524,10 @@ itemrc3() { # (#1211) the lease taken over after the reclaim's index deletes, be
   verified A
 }
 
-itemrc4() { # (#1211) a push stopped AFTER writing its snapshot (10500 files, so a prune keeps its index file as it is),
-            # aged past the bound: prune --reclaim --apply removes nothing that snapshot needs (the reclaim is held, or
-            # plans nothing); afterwards that snapshot's index file(s) and every pack the push stored are still there
-            # (or retention removed the snapshot), a second prune exits 0, and HEAD verifies in full
-  needhooks || return 1
-  local bq="$PWD/pause-rc4" p s0 snap rc
+# (#1211) a push stopped AFTER writing its snapshot (10500 files, so a prune keeps its index file as it is): sets
+# $snap (its snapshot) and $orphan (its index files), and orphan-packs.txt (its packs); both sets non-empty
+stopped_after_snapshot() {
+  local bq="$PWD/pause-sa" p
   rm -rf OL hl && mkdir -p OL hl/home && chmod 700 hl/home || return 1
   python3 -c 'import sys
 for i in range(10500): open(f"{sys.argv[1]}/f{i}", "w").write(f"rc4-{i}\n")' OL || return 1
@@ -4540,24 +4538,109 @@ for i in range(10500): open(f"{sys.argv[1]}/f{i}", "w").write(f"rc4-{i}\n")' OL 
   kill -9 $p; wait $p 2>/dev/null
   comm -13 op0.txt <(packs) | cut -d' ' -f1 > orphan-packs.txt
   snap=$(comm -13 s0.txt <(s3 list repo/snapshots/ | awk '{print $1}' | sed 's#.*/##' | sort) | head -1)
+  orphan=$(comm -13 oi0.txt <(s3 list repo/index/ | awk '{print $1}' | sed 's#.*/##' | sort) | tr '\n' ' ')
   [ -n "$snap" ] || { fail "the stopped push wrote no snapshot"; return 1; }
-  local orphan; orphan=$(comm -13 oi0.txt <(s3 list repo/index/ | awk '{print $1}' | sed 's#.*/##' | sort) | tr '\n' ' ')
+  [ -n "${orphan// /}" ] || { fail "the stopped push wrote no index file"; return 1; }
+  [ -s orphan-packs.txt ] || { fail "the stopped push stored no pack"; return 1; }
+  s3 get HEAD | grep -q "$snap" && { fail "HEAD names the stopped push's snapshot"; return 1; }
+  return 0
+}
+
+# (the stopped push's snapshot, index files and packs are all still stored; $1 names the step)
+stopped_push_intact() {
+  s3 list repo/snapshots/ | grep -q "$snap" || { fail "($1) the stopped push's snapshot is gone"; return 1; }
+  local o; for o in $orphan; do s3 list repo/index/ | grep -q "$o" || { fail "($1) the stopped push's snapshot is stored but its index file $o is gone"; return 1; }; done
+  [ -z "$(comm -23 <(sort orphan-packs.txt) <(packs | cut -d' ' -f1 | sort))" ] \
+    || { fail "($1) the stopped push's snapshot is stored but $(comm -23 <(sort orphan-packs.txt) <(packs | cut -d' ' -f1 | sort) | wc -l) of its $(wc -l < orphan-packs.txt) packs are gone"; return 1; }
+}
+
+# (the reclaim in rc.json was held for exactly the stopped push's snapshot)
+held_exactly() {
+  python3 -c 'import json,sys
+r=json.load(open(sys.argv[1])).get("reclaim") or {}
+sys.exit(0 if r.get("held_for_snapshots")==[sys.argv[2]] and r.get("index_files_deleted")==0 and r.get("packs_deleted")==0 else 1)' rc.json "$snap" \
+    || { fail "($1) the reclaim wasn't held for exactly the stopped push's snapshot: $(jget rc.json reclaim)"; return 1; }
+}
+
+itemrc4() { # (#1211) a push stopped AFTER writing its snapshot (10500 files, so a prune keeps its index file as it is),
+            # aged past the bound (4 days, so retention keeps it in its grace): prune --reclaim --apply is held for
+            # exactly that snapshot, deletes nothing, and its index file(s) and every pack the push stored are still
+            # there; a second prune exits 0 with all of it still there, and HEAD verifies in full
+  needhooks || return 1
+  local rc snap orphan
+  stopped_after_snapshot || return 1
   aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err; rc=$?
   [ $rc = 0 ] || { fail "prune --reclaim --apply exited $rc: $(tail -n 2 rc.err)"; return 1; }
-  echo "(rc4) reclaim: $(jget rc.json reclaim); the stopped push's index file(s) left: $(for o in $orphan; do s3 list repo/index/ | grep -c "$o"; done | tr '\n' ' ')"
+  held_exactly rc4 && stopped_push_intact "rc4, the reclaim" || return 1
   aged 4d $SBH --json prune "$SBCLOUD_NAME" --apply > rc2.json 2> rc2.err; rc=$?
   [ $rc = 0 ] || { fail "the next prune exited $rc: $(tail -n 2 rc2.err)"; return 1; }
-  if s3 list repo/snapshots/ | grep -q "$snap"; then
-    # (its data: the stopped push's index file(s) still listed and every pack it stored still stored. It isn't
-    #  pullable by --rev: HEAD's list is the volume's index, and it names no file of that push)
-    local o; for o in $orphan; do s3 list repo/index/ | grep -q "$o" || { fail "the stopped push's snapshot is stored but its index file $o is gone"; return 1; }; done
-    [ -z "$(comm -23 <(sort orphan-packs.txt) <(packs | cut -d' ' -f1 | sort))" ] \
-      || { fail "the stopped push's snapshot is stored but $(comm -23 <(sort orphan-packs.txt) <(packs | cut -d' ' -f1 | sort) | wc -l) of its packs are gone"; return 1; }
-    echo "(rc4) the stopped push's snapshot is still stored, with its index file(s) and all $(wc -l < orphan-packs.txt) packs"
-  else
-    echo "(rc4) the stopped push's snapshot was removed by retention"
-  fi
+  stopped_push_intact "rc4, the next prune" || return 1
+  echo "(rc4) held for the stopped push's snapshot; it is still stored, with its $(echo $orphan | wc -w) index file(s) and all $(wc -l < orphan-packs.txt) packs"
   verified A
+}
+
+itemrc12() { # (#1211) the stopped push's snapshot (as rc4) put on the forgotten list by a VM (an unsigned tombstone),
+             # 4 days old: retention keeps it (the tombstone isn't the hub's and the file is young), so the prune
+             # counts it as used. prune --reclaim --apply is held for exactly it and deletes nothing; the next prune
+             # exits 0, and its index file(s) and packs are still stored
+  needhooks || return 1
+  local rc snap orphan
+  stopped_after_snapshot || return 1
+  { s3 get forgotten.json 2>/dev/null || echo '{"v":1,"forgotten":[]}'; } | python3 -c 'import json,sys
+f=json.load(sys.stdin); f.setdefault("forgotten",[]).append({"id":sys.argv[1],"after":"2026-01-01T00:00:00Z","mac":"0"*64}); print(json.dumps(f))' "$snap" > fl.vm || return 1
+  s3 put forgotten.json fl.vm || { fail "writing the list failed"; return 1; }
+  aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err; rc=$?
+  [ $rc = 0 ] || { fail "prune --reclaim --apply exited $rc: $(tail -n 2 rc.err)"; return 1; }
+  planrows rc.json | grep -q "^kept unsigned tombstone $snap$" || { fail "retention didn't keep the tombstoned snapshot: $(planrows rc.json | grep "$snap")"; return 1; }
+  held_exactly rc12 && stopped_push_intact "rc12, the reclaim" || return 1
+  aged 4d $SBH --json prune "$SBCLOUD_NAME" --apply > rc2.json 2> rc2.err; rc=$?
+  [ $rc = 0 ] || { fail "the next prune exited $rc: $(tail -n 2 rc2.err)"; return 1; }
+  stopped_push_intact "rc12, the next prune" || return 1
+  echo "(rc12) held for the tombstoned snapshot; its index file(s) and all $(wc -l < orphan-packs.txt) packs still stored"
+  verified A
+}
+
+# (rc13, rc14: the stopped push's snapshot dropped at 8 days, its file's delete refused by the bucket: forgotten,
+#  but still stored, so the prune counts it as used. $1: also tombstoned by a VM first)
+forgotten_but_stored() {
+  needhooks || return 1
+  local rc snap orphan tag=$2
+  stopped_after_snapshot || return 1
+  if [ "$1" = vm ]; then
+    { s3 get forgotten.json 2>/dev/null || echo '{"v":1,"forgotten":[]}'; } | python3 -c 'import json,sys
+f=json.load(sys.stdin); f.setdefault("forgotten",[]).append({"id":sys.argv[1],"after":"2026-01-01T00:00:00Z","mac":"0"*64}); print(json.dumps(f))' "$snap" > fl.vm || return 1
+    s3 put forgotten.json fl.vm || { fail "writing the list failed"; return 1; }
+  fi
+  SBCLOUD_TEST_REFUSE_DELETE=snapshots aged 8d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err; rc=$?
+  [ $rc = 0 ] || { fail "prune --reclaim --apply exited $rc: $(tail -n 2 rc.err)"; return 1; }
+  python3 -c 'import json,sys
+r=json.load(open(sys.argv[1])); sys.exit(0 if sys.argv[2] in r.get("snapshot_files_refused",[]) else 1)' rc.json "$snap" \
+    || { fail "($tag) the snapshot's file delete wasn't refused: $(jget rc.json snapshot_files_refused)"; return 1; }
+  s3 get forgotten.json | grep -q "$snap" || { fail "($tag) the snapshot isn't on the forgotten list"; return 1; }
+  held_exactly $tag && stopped_push_intact "$tag, the reclaim" || return 1
+  SBCLOUD_TEST_REFUSE_DELETE=snapshots aged 8d $SBH --json prune "$SBCLOUD_NAME" --apply > rc2.json 2> rc2.err; rc=$?
+  [ $rc = 0 ] || { fail "($tag) the next prune exited $rc: $(tail -n 2 rc2.err)"; return 1; }
+  stopped_push_intact "$tag, the next prune" || return 1
+  # (the bucket lets the file go: the next run deletes it, and the reclaim then takes what only that push used)
+  aged 8d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc3.json 2> rc3.err; rc=$?
+  [ $rc = 0 ] || { fail "($tag) the run after the refusal exited $rc: $(tail -n 2 rc3.err)"; return 1; }
+  s3 list repo/snapshots/ | grep -q "$snap" && { fail "($tag) the snapshot's file is still stored once deletes are allowed"; return 1; }
+  local o left=0; for o in $orphan; do s3 list repo/index/ | grep -q "$o" && left=$((left + 1)); done
+  [ $left = 0 ] || { fail "($tag) $left of the stopped push's index file(s) still stored after its snapshot went: $(jget rc3.json reclaim)"; return 1; }
+  echo "($tag) held while the forgotten snapshot's file was stored (index file(s) and all $(wc -l < orphan-packs.txt) packs kept); reclaimed once it went: $(jget rc3.json reclaim.index_files_deleted) index file(s), $(jget rc3.json reclaim.packs_deleted) pack(s)"
+  verified A
+}
+
+itemrc13() { # (#1211) the stopped push's snapshot (as rc4) dropped by retention at 8 days, its file's delete refused:
+             # on the forgotten list but still stored. prune --reclaim --apply is held for exactly it and deletes
+             # nothing, and so is the next prune; once the bucket lets the file go, the reclaim takes the push's index
+             # file(s); HEAD verifies
+  forgotten_but_stored hub rc13
+}
+
+itemrc14() { # (#1211) as rc13, with the snapshot tombstoned by a VM first (an unsigned tombstone, then past the VM age):
+             # the same hold, the same release
+  forgotten_but_stored vm rc14
 }
 
 itemrc5() { # (#1211) two stopped pushes past the bound; the lease taken over after the reclaim's FIRST index delete: the
@@ -5426,7 +5509,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -5438,4 +5521,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

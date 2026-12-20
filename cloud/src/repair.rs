@@ -459,7 +459,7 @@ fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome
         } else if let Some(id) = pack.as_ref().filter(|_| p.ends_with(" is missing") || p.contains(" bytes; the index says ")) {
             // (a pack gone or resized: missing unless its blobs are stored elsewhere)
             elsewhere(id, 1).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(id)))
-        } else if p.starts_with("file ") && (p.ends_with(" has no content list") || p.contains(" has a null id"))
+        } else if p.starts_with("file ") && (p.ends_with(" has no content list") || p.ends_with(" has a null id"))
             || p.starts_with("directory ") && (p.ends_with(" has no subtree") || p.ends_with(" has a null subtree")) {
             // (a malformed tree node: structural, deterministic)
             None
@@ -1065,6 +1065,23 @@ mod tests {
         v.problems = vec![format!("tree {} (/volume/x) doesn't parse: expected value (line 1) column 2", &b[..8])];
         v.problem_count = 1;
         assert!(matches!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (no fork message ends with the user path: each structural kind is matched by its fixed suffix, so a path
+        //  holding one of those suffixes inside an unknown line stays indeterminate)
+        for text in [" has a null id", " has no content list", " has no subtree", " has a null subtree"] {
+            let mut v = rustic_core::SnapshotVerification::default();
+            let lead = if text.contains("subtree") { "directory" } else { "file" };
+            v.problems = vec![format!("{lead} /volume/x{text} y something the fork never writes")];
+            v.problem_count = 1;
+            assert!(matches!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)), "{text}");
+        }
+        // (and the real forms, as the fork writes them, are structural: missing data)
+        for line in ["file /volume/x blob 3 has a null id", "file /volume/x has no content list",
+                     "directory /volume/d has no subtree", "directory /volume/d has a null subtree"] {
+            let mut v = rustic_core::SnapshotVerification::default();
+            v.problems = vec![line.into()];
+            v.problem_count = 1;
+            assert_eq!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Missing, "{line}");
+        }
     }
 
     fn pack(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {

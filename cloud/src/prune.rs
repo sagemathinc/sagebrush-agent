@@ -227,6 +227,35 @@ fn refused(e: &opendal::Error) -> bool {
 }
 
 /// What prune may delete, decided per object as rustic asks.
+/// Which of the index files a prune would retire (`retiring`) must stay: a retired file stays unless every pack it names
+/// that stays (isn't in `packs_going`) is named by a file in the new list: HEAD's (`head_index`) less those retired, or
+/// one of this prune's own (`own_packs`). One whose packs weren't recorded (`index_packs` has no entry) stays; if one
+/// of this prune's own files couldn't be read (`unreadable_own`), all stay. Keeping one can make another covered, so
+/// it runs to a fixed point (it shrinks the retired set each round, so it ends).
+fn still_needed_index(retiring: &BTreeSet<String>, head_index: &[String], index_packs: &BTreeMap<String, BTreeSet<String>>,
+                      own_packs: &BTreeMap<String, BTreeSet<String>>, unreadable_own: bool, packs_going: &BTreeSet<String>)
+                      -> BTreeSet<String> {
+    let mut going = retiring.clone();
+    let mut kept = BTreeSet::new();
+    loop {
+        let covers = |p: &String| -> bool {
+            head_index.iter().filter(|f| !going.contains(*f))
+                .any(|f| index_packs.get(f).is_some_and(|ps| ps.contains(p)))
+                || own_packs.values().any(|ps| ps.contains(p))
+        };
+        let uncovered: Vec<String> = going.iter().filter(|g| unreadable_own
+            || index_packs.get(*g).map_or(true, |ps| ps.iter().any(|p| !packs_going.contains(p) && !covers(p))))
+            .cloned().collect();
+        if uncovered.is_empty() {
+            return kept;
+        }
+        for u in uncovered {
+            going.remove(&u);
+            kept.insert(u);
+        }
+    }
+}
+
 pub(crate) struct Gate {
     op: opendal::Operator,
     head_etag: String,
@@ -417,27 +446,13 @@ impl Gate {
                 Err(_) => unreadable_own = true,
             }
         }
-        let mut pending_index = pending_index;
-        loop {
-            let going: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
-            let covers = |p: &String| -> bool {
-                head.index.iter().filter(|f| !going.contains(*f))
-                    .any(|f| self.index_packs.get(f).is_some_and(|ps| ps.contains(p)))
-                    || own_packs.values().any(|ps| ps.contains(p))
-            };
-            let uncovered: Vec<String> = going.iter().filter(|g| unreadable_own
-                // (a retired file whose packs weren't recorded at plan time counts as uncovered: kept)
-                || self.index_packs.get(*g).map_or(true, |ps| ps.iter().any(|p| !packs_going.contains(p) && !covers(p))))
-                .cloned().collect();
-            if uncovered.is_empty() {
-                break;
-            }
-            let (keep, rest): (Vec<(String, String)>, Vec<(String, String)>) = pending_index.into_iter().partition(|(h, _)| uncovered.contains(h));
-            for (hex, key) in keep {
-                st.deleted_index.remove(&hex);
-                self.keep(&mut st, "index", &key, "still-needed");
-            }
-            pending_index = rest;
+        let retiring: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
+        let still_needed = still_needed_index(&retiring, &head.index, &self.index_packs, &own_packs, unreadable_own, &packs_going);
+        let (keep, pending_index): (Vec<(String, String)>, Vec<(String, String)>) =
+            pending_index.into_iter().partition(|(h, _)| still_needed.contains(h));
+        for (hex, key) in keep {
+            st.deleted_index.remove(&hex);
+            self.keep(&mut st, "index", &key, "still-needed");
         }
         let going: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
         let mut rewritten = None;
@@ -539,16 +554,7 @@ impl Gate {
             st.lease_lost = true;
         }
         let mut first = true;
-        let mut since_check = 0usize;
         for (hex, key) in pending {
-            // (a long run of deletes: the lease checked (renewed) every 500, so one taken over stops them)
-            since_check += 1;
-            if since_check >= 500 {
-                since_check = 0;
-                if !st.lease_lost && !still_ours() {
-                    st.lease_lost = true;
-                }
-            }
             // (the reduced wait: HEAD read again before every pack delete, a tripwire for a writer that shouldn't be
             //  there; once it moved, every pack left is kept, exit 3)
             if !st.head_moved && reduced && !self.head_is(&expect) {
@@ -564,6 +570,10 @@ impl Gate {
                 self.keep(&mut st, "pack", &key, "named-after-plan");
             } else if self.named(&st, &hex) {
                 self.keep(&mut st, "pack", &key, "named");
+            } else if !still_ours() {
+                // (the lease checked (renewed) right before EVERY pack delete: one taken over deletes nothing more)
+                st.lease_lost = true;
+                self.keep(&mut st, "pack", &key, "lease-lost");
             } else if self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
                 st.packs_deleted += 1;
                 st.pack_bytes_deleted += self.sizes.get(&key).copied().unwrap_or(0);
@@ -1373,6 +1383,45 @@ fn repo_bytes(op: &opendal::Operator) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    fn set(v: &[&str]) -> BTreeSet<String> { v.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn a_retired_index_file_stays_while_a_pack_it_keeps_is_named_by_nothing_in_the_new_list() {
+        // (HEAD names a and b; the plan retires a. a names p1 (stays) and p2 (deleted); b names p3)
+        let head = vec!["a".to_string(), "b".to_string()];
+        let mut packs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        packs.insert("a".into(), set(&["p1", "p2"]));
+        packs.insert("b".into(), set(&["p3"]));
+        let going = set(&["p2"]);
+        let none: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // (p1 named by nothing that stays: a is kept)
+        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &none, false, &going), set(&["a"]));
+        // (the control: this prune's own new file names p1: a is retired)
+        let mut own: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        own.insert("w".into(), set(&["p1"]));
+        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &own, false, &going), BTreeSet::new());
+        // (b, which stays, names p1: a is retired)
+        packs.insert("b".into(), set(&["p1", "p3"]));
+        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &none, false, &going), BTreeSet::new());
+        // (b is retired too: then nothing that stays names p1 or p3, both kept)
+        assert_eq!(still_needed_index(&set(&["a", "b"]), &head, &packs, &none, false, &going), set(&["a", "b"]));
+        // (a file with no recorded packs stays; an unreadable own file keeps every retired one)
+        assert_eq!(still_needed_index(&set(&["c"]), &head, &packs, &own, false, &going), set(&["c"]));
+        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &own, true, &going), set(&["a"]));
+        // (two retired files covering only each other: both uncovered in the same round, both kept)
+        packs.insert("a".into(), set(&["p1", "p4"]));
+        packs.insert("c".into(), set(&["p4"]));
+        let head2 = vec!["a".to_string(), "c".to_string()];
+        assert_eq!(still_needed_index(&set(&["a", "c"]), &head2, &packs, &none, false, &going), set(&["a", "c"]));
+        // (a later round: a kept in the first (p1 uncovered) makes c, which a covers, retireable in the second)
+        let head3 = vec!["a".to_string(), "c".to_string()];
+        packs.insert("a".into(), set(&["p1", "p4"]));
+        packs.insert("c".into(), set(&["p4"]));
+        let mut own2: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        own2.insert("w".into(), set(&["p4"]));
+        assert_eq!(still_needed_index(&set(&["a", "c"]), &head3, &packs, &own2, false, &going), set(&["a"]));
+    }
+
     #[test]
     fn a_verification_never_sees_an_unlisted_index_file() {
         // (with an allow-list (HEAD's list, or the list about to be published), an index file outside it is invisible,

@@ -531,6 +531,8 @@ impl Conf {
                 return Ok(r);
             }
         }
+        // (tests: the opener about to read HEAD on its own)
+        test_pause("SBCLOUD_TEST_PAUSE_IN_OPENER");
         for _ in 0..3 {
             let ids = self.head_index_ids()?;
             if let Ok(r) = from_ids(&ids) {
@@ -551,6 +553,7 @@ impl Conf {
                 return Ok(i);
             }
         }
+        test_pause("SBCLOUD_TEST_PAUSE_IN_OPENER");
         for _ in 0..3 {
             let ids = self.head_index_ids()?;
             if let Ok(i) = self.open()?.to_indexed_from_ids(&ids) {
@@ -879,14 +882,27 @@ impl<'a> Session<'a> {
     /// `r`, opened from HEAD's list as read when it was opened; if the session's HEAD names index files it didn't
     /// load (HEAD moved between the two reads), opened again from exactly the session's HEAD's list.
     fn current(&self, r: AnyRepo) -> Result<AnyRepo> {
-        if let Ok(HeadRef { head: Some(h), .. }) = self.head() {
-            if !h.index.is_empty() {
-                let loaded = loaded_index().unwrap_or_default();
-                if !h.index.iter().all(|i| loaded.contains(i)) {
-                    trace("repo: HEAD names index files the load didn't: reopening from HEAD's list");
-                    return self.c.open_level(r.level(), Some(&h.index));
-                }
+        let Ok(hr) = self.head() else { return Ok(r) };
+        // (a HEAD with no list field (an older client's): reads list, writers refuse it; nothing to compare)
+        if hr.head.as_ref().is_some_and(|h| h.index_missing) {
+            return Ok(r);
+        }
+        // (the load must be exactly what this session's HEAD names plus this command's own usable files: all of
+        //  HEAD's list, and nothing else. The opener reads HEAD on its own, so it may have seen another HEAD (or none,
+        //  or a HEAD problem and listed); then it is opened again from exactly that set)
+        let mut allowed: Vec<String> = hr.head.as_ref().map(|h| h.index.clone()).unwrap_or_default();
+        for w in usable_written() {
+            if !allowed.contains(&w) {
+                allowed.push(w);
             }
+        }
+        let loaded = loaded_index().unwrap_or_default();
+        let missing = hr.head.as_ref().is_some_and(|h| h.index.iter().any(|i| !loaded.contains(i)));
+        let extra = loaded.iter().any(|i| !allowed.contains(i));
+        if missing || extra {
+            trace("repo: the load isn't exactly this session's HEAD's list (and this command's own): reopening from it");
+            reset_loaded_index();
+            return self.c.open_level(r.level(), Some(&allowed));
         }
         Ok(r)
     }
@@ -988,6 +1004,14 @@ fn usable_written() -> std::collections::BTreeSet<String> {
 fn loaded_index_add(ids: &[String]) {
     if let Some(set) = LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.extend(ids.iter().cloned());
+    }
+}
+
+/// The loads so far were discarded (a repository opened from another set): the record starts again from the next.
+fn reset_loaded_index() {
+    let mut g = LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_some() {
+        *g = Some(std::collections::BTreeSet::new());
     }
 }
 
@@ -1210,6 +1234,12 @@ fn stat_packs_in(op: &opendal::Operator, dir: &str, packs: &[(String, u64)], wha
 /// The refusal of a HEAD whose list adds (beyond the base HEAD's, `named`) an index file this command may not name, or
 /// one naming a pack that isn't stored at the size it gives. None: every added file is this command's own or loaded,
 /// and all their packs are there.
+/// The first of `added` (index files a new HEAD list adds beyond its base) that isn't one of `usable` (this command's
+/// own, that it may name).
+fn addition_not_ours<'a>(added: &[&'a String], usable: &std::collections::BTreeSet<String>) -> Option<&'a String> {
+    added.iter().find(|i| !usable.contains(**i)).copied()
+}
+
 fn added_index_refusal(s: &Session, new: &[String], named: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
     let added: Vec<&String> = new.iter().filter(|i| !named.contains(*i)).collect();
     if added.is_empty() {
@@ -1218,8 +1248,7 @@ fn added_index_refusal(s: &Session, new: &[String], named: &std::collections::BT
     // (an addition is only ever one of this command's own: its backup's, or an add-only repair's that its load used.
     //  Loaded ids are never added by union: a HEAD-named one is in the base list already, and the retry checks those
     //  against the HEAD it reread)
-    let usable = usable_written();
-    if let Some(bad) = added.iter().find(|i| !usable.contains(**i)) {
+    if let Some(bad) = addition_not_ours(&added, &usable_written()) {
         return Ok(Some(format!("the new HEAD would name index file {}, which isn't one this command wrote and may name", short(bad))));
     }
     let mut packs: BTreeMap<String, u64> = BTreeMap::new();
@@ -3519,18 +3548,27 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     // (a folder with files whose base HEAD's list doesn't name (its whole-folder base, or for a pull of the sub-path it
     //  holds, that one's) is refused before anything is made, restored or deleted: see base_not_in_head. An empty or
     //  new folder has nothing to lose)
-    if node.is_dir() {
-        if let Ok(canon) = std::fs::canonicalize(&target) {
-            let has_files = std::fs::read_dir(&canon).map(|mut d| d.next().is_some()).unwrap_or(false);
-            let base = folder_state(s.c, &canon).and_then(|f| if rel.is_empty() {
-                Some(f.base.clone()).filter(|_| !is_partial(&f))
-            } else {
-                f.prefix_base.clone().filter(|_| f.prefix.as_deref() == Some(rel))
-            }).filter(|b| !b.is_empty() && b != NO_BASE);
-            if let Some(b) = base.filter(|_| has_files) {
-                if base_unusable(s, repo, &b)? {
-                    return Err(base_not_in_head(&canon, &b, &h.snapshot));
-                }
+    // (a single file goes into a synced folder too (the target the folder, or a path in it): that folder's base is
+    //  checked the same way. The folder state is read checked: a damaged one is an error here, before any change)
+    let folder = if node.is_dir() || target.is_dir() {
+        std::fs::canonicalize(&target).ok()
+    } else {
+        target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).or(Some(PathBuf::from(".")))
+            .and_then(|p| std::fs::canonicalize(p).ok())
+    };
+    if let Some(canon) = folder {
+        let has_files = std::fs::read_dir(&canon).map(|mut d| d.next().is_some()).unwrap_or(false);
+        let state = load_state_checked(s.c)?.get(&canon.to_string_lossy().to_string()).cloned();
+        let base = state.and_then(|f| if node.is_dir() && !rel.is_empty() {
+            f.prefix_base.clone().filter(|_| f.prefix.as_deref() == Some(rel))
+        } else if f.prefix.as_deref().is_some_and(|p| !p.is_empty()) {
+            f.prefix_base.clone()
+        } else {
+            Some(f.base.clone()).filter(|_| !is_partial(&f))
+        }).filter(|b| !b.is_empty() && b != NO_BASE);
+        if let Some(b) = base.filter(|_| has_files) {
+            if base_unusable(s, repo, &b)? {
+                return Err(base_not_in_head(&canon, &b, &h.snapshot));
             }
         }
     }
@@ -7177,6 +7215,15 @@ mod forget_flag_tests {
         }
         let m = jiff::Timestamp::from_second(now.as_second() - retention::GRACE_DEFAULT - 1).unwrap();
         assert!(ages.may_delete(Some(m), now), "past the grace it may");
+    }
+
+    #[test]
+    fn an_addition_that_is_not_this_commands_own_is_refused() {
+        let usable: std::collections::BTreeSet<String> = ["own".to_string()].into_iter().collect();
+        let (own, other) = ("own".to_string(), "someone-else".to_string());
+        assert_eq!(addition_not_ours(&[&own], &usable), None);
+        assert_eq!(addition_not_ours(&[&own, &other], &usable), Some(&other));
+        assert_eq!(addition_not_ours(&[], &usable), None);
     }
 
     #[test]

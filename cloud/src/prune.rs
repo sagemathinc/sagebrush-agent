@@ -244,6 +244,9 @@ pub(crate) struct Gate {
 struct GateState {
     index_checked: bool,
     head_moved: bool,
+    /// The volume's lease was lost after the compare-and-swap (it expired, and someone else took it): nothing more
+    /// is deleted, exit 3.
+    lease_lost: bool,
     /// Packs allowed to go, deleted by `finish`.
     pending: Vec<(String, String)>,
     /// Index files allowed to go, deleted by `finish` only once HEAD's index list no longer names them (its CAS won).
@@ -343,11 +346,12 @@ impl Gate {
         let listed = list_meta(&self.op, "repo/index/").ok()?;
         let mut out: BTreeSet<String> = listed.iter().filter_map(|(k, _, _)| k.rsplit('/').next())
             .filter(|id| !known(id)).map(str::to_string).collect();
-        let head = rt().block_on(self.op.read("HEAD")).ok()?.to_vec();
-        let ids: Vec<String> = serde_json::from_slice::<serde_json::Value>(&head).ok()
-            .and_then(|v| v.get("index").and_then(|i| serde_json::from_value(i.clone()).ok()))
-            .unwrap_or_default();
-        out.extend(ids.into_iter().filter(|id| !known(id)));
+        // (HEAD must parse, with a usable index list: anything else is inconclusive, as a failed read is)
+        let head = crate::parse_head(&rt().block_on(self.op.read("HEAD")).ok()?.to_vec()).ok()?;
+        if head.index_missing || head.index.is_empty() {
+            return None;
+        }
+        out.extend(head.index.into_iter().filter(|id| !known(id)));
         Some(out)
     }
 
@@ -386,7 +390,7 @@ impl Gate {
 
     /// After rustic's prune: HEAD re-read (moved: every pack is kept, exit 3); HEAD's index list set to the index
     /// files that remain (by CAS on HEAD as planned: snapshot and generation unchanged); then the packs deleted.
-    fn finish(&self, head: &Head, read_packs: &dyn Fn(&str) -> Result<BTreeSet<String>>) -> Result<Option<Head>> {
+    fn finish(&self, head: &Head, read_packs: &dyn Fn(&str) -> Result<BTreeSet<String>>, still_ours: &dyn Fn() -> bool) -> Result<Option<Head>> {
         let mut st = self.st.lock().unwrap();
         let pending = std::mem::take(&mut st.pending);
         // (only index files the replaced HEAD named are retired: one it didn't name (a push's, written and not yet
@@ -408,7 +412,11 @@ impl Gate {
             now.sort();
             let mut was = head.index.clone();
             was.sort();
-            if now != was {
+            // (never an empty list: whatever the plan retired, HEAD's snapshot needs index files. Then nothing is
+            //  published and everything is kept, exit 3)
+            if now.is_empty() {
+                st.head_moved = true;
+            } else if now != was {
                 let new = Head { index: now, index_missing: false, ..head.clone() };
                 if cas_head(&self.op, &new, Some(&self.head_etag))? {
                     st.head_index = true;
@@ -424,9 +432,19 @@ impl Gate {
         }
         // (tests: HEAD's list rewritten (or not), the retired index files not yet deleted)
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_HEAD_REWRITE");
+        // (the lease still this prune's, before any delete: one taken over (expired) means another process may be
+        //  writing HEAD (a repair), so nothing is deleted)
+        if !st.head_moved && !still_ours() {
+            st.lease_lost = true;
+        }
         // (the index files: only now, with HEAD's list no longer naming them (or HEAD as planned), and none if HEAD
         //  moved. One the bucket refuses stays, and so do the packs it names)
         for (hex, key) in pending_index {
+            if st.lease_lost {
+                st.deleted_index.remove(&hex);
+                self.keep(&mut st, "index", &key, "lease-lost");
+                continue;
+            }
             if st.head_moved {
                 st.deleted_index.remove(&hex);
                 self.keep(&mut st, "index", &key, "head-moved");
@@ -441,6 +459,9 @@ impl Gate {
             }
         }
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_INDEX_DELETES");
+        if !st.head_moved && !st.lease_lost && !pending.is_empty() && !still_ours() {
+            st.lease_lost = true;
+        }
         // (right before the pack deletes: index/ listed again and HEAD read again. An index file this prune didn't
         //  know when it planned (written since: a push's, or an add-only repair's adopting packs that just lost their
         //  index file) may name a pack about to go, and this prune can't read it; then every pack is kept, for the
@@ -454,10 +475,10 @@ impl Gate {
         //  left, every pack is kept, exit 3)
         let reduced = self.ages.threshold() < crate::retention::GRACE_DEFAULT;
         let expect = rewritten.clone().unwrap_or_else(|| head.clone());
-        if !st.head_moved && !pending.is_empty() && reduced && !self.head_is(&expect) {
+        if !st.head_moved && !st.lease_lost && !pending.is_empty() && reduced && !self.head_is(&expect) {
             st.head_moved = true;
         }
-        if !st.head_moved && !pending.is_empty() {
+        if !st.head_moved && !st.lease_lost && !pending.is_empty() {
             match self.unknown_index(&st) {
                 None => keep_all = true,
                 // (and this prune's own new index files: the packs they name stay, whatever rustic planned)
@@ -475,10 +496,12 @@ impl Gate {
         for (hex, key) in pending {
             // (the reduced wait: HEAD read again before every pack delete, a tripwire for a writer that shouldn't be
             //  there; once it moved, every pack left is kept, exit 3)
-            if !st.head_moved && reduced && !first && !self.head_is(&expect) {
+            if !st.head_moved && reduced && !self.head_is(&expect) {
                 st.head_moved = true;
             }
-            if st.head_moved {
+            if st.lease_lost {
+                self.keep(&mut st, "pack", &key, "lease-lost");
+            } else if st.head_moved {
                 self.keep(&mut st, "pack", &key, "head-moved");
             } else if keep_all {
                 self.keep(&mut st, "pack", &key, "index-unread");
@@ -925,7 +948,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let mac = key.as_deref().map(|k| tombstone_mac(k, &s.c.name, &d.id, &after));
         next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac });
     }
-    next_list.chain = recorded_history(&history, &by_id, &all, &fl.depths());
+    next_list.chain = recorded_history(&history, &by_id, &all, &fl.depths(), &BTreeSet::new());
     // (a squash's prune repacks with max-unused 0, and so does every prune after it until one has no pack too young)
     if keep == Keep::Squash {
         next_list.purge = true;
@@ -993,7 +1016,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let mut left_unused = false;
         if prune {
             let popts = prune_options(o, &ages, purge, live_dropped(&files_go.iter().cloned().collect()))?;
-            let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
+            set_index_allow(Some(head.index.iter().cloned().collect()));
+            let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"));
+            set_index_allow(None);
+            let plan = plan?;
             let (packs, _) = pack_ages(&s.op)?;
             let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, now)).count();
             put_prune_plan(&plan.stats, young, out);
@@ -1041,13 +1067,20 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let (bases_now, _) = read_bases(&s.op, clock.now())?;
     let (trash_now, _): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
     let named_now: BTreeSet<String> = bases_now.into_iter().chain(trash_now.into_iter().map(|t| t.snapshot)).collect();
-    let rescued: BTreeSet<String> = files_go.iter().filter(|id| named_now.contains(*id)).cloned().collect();
+    // (every snapshot this run forgets that is named now is rescued, whatever its lock age: its tombstone goes and the
+    //  history chain is recorded again with it kept, so HEAD~N walks to it)
+    let forgotten_now: BTreeSet<String> = decisions.iter().filter(|d| !d.keep && !d.was_forgotten).map(|d| d.id.clone()).collect();
+    let rescued: BTreeSet<String> = forgotten_now.iter().filter(|id| named_now.contains(*id)).cloned().collect();
     let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id)).collect();
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BASES_REREAD");
     let written = if rescued.is_empty() { written } else {
         out.say(format!("kept: {} snapshot(s) registered as a base or in the Trash since the plan (no longer forgotten)", rescued.len()));
+        let chain = recorded_history(&history, &by_id, &all, &fl.depths(), &rescued);
         let (cur, etag) = read_forgotten(&s.op)?;
-        forgotten_update(&s.op, etag, cur, |f| f.forgotten.retain(|t| !rescued.contains(&t.id)))?
+        forgotten_update(&s.op, etag, cur, |f| {
+            f.forgotten.retain(|t| !rescued.contains(&t.id));
+            f.chain = chain.clone();
+        })?
     };
     out.put("rescued", &rescued);
     let mut deleted = vec![];
@@ -1090,9 +1123,15 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let gate = Gate { op: s.op.clone(), head_etag: head_etag.clone(), clock: *clock, ages, modified, sizes,
                           index_packs, st: Mutex::new(GateState::default()) };
         let _ = slot.set(gate);
-        let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
+        // (planned and run through HEAD's list only: an index file no HEAD names (a crashed push's, or an earlier prune's
+        //  that never published) is invisible to the plan, so nothing is retired in its favour. The Gate still keeps
+        //  every pack any listed index file names)
+        set_index_allow(Some(head.index.iter().cloned().collect()));
+        let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"));
+        let plan = match plan { Ok(p) => p, Err(e) => { set_index_allow(None); return Err(e); } };
         put_prune_plan(&plan.stats, young, out);
         let r = repo.prune(&popts, plan);
+        set_index_allow(None);
         let g = slot.get().unwrap();
         if r.is_ok() {
             // (an index file written since the plan: the packs it names, read through this prune's repository)
@@ -1102,7 +1141,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
                     .map_err(|e| anyhow!("reading index file {id}: {e}"))?;
                 Ok(ix.packs.iter().map(|p| p.id.to_hex().to_string()).collect())
             };
-            if let Some(h) = g.finish(&head, &read_packs)? {
+            let still_ours = || lease.renew().is_ok();
+            if let Some(h) = g.finish(&head, &read_packs, &still_ours)? {
                 out.put("head", &h);
             }
         }
@@ -1125,7 +1165,12 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         r.map_err(|e| stop("prune-failed", format!("the prune stopped ({e}); the repository is readable, run again")))?;
         // (unused packs are marked, and deleted only by a later run, unless --immediate)
         pending |= !st.packs_kept.is_empty() || !popts.instant_delete || left_unused;
-        if st.head_moved {
+        if st.lease_lost {
+            drop(st);
+            out.put("error", "lease-lost");
+            out.say("the volume's lease was taken over after this prune's compare-and-swap: nothing more was deleted");
+            code = 3;
+        } else if st.head_moved {
             drop(st);
             code = head_moved(out, "the snapshot files and the index were handled; packs were kept for the next run");
         } else if written.purge && young == 0 && st.packs_kept.is_empty() {
@@ -1244,7 +1289,7 @@ fn head_moved(out: &mut Out, what: &str) -> i32 {
 /// The kept part of HEAD's history the next walk needs to cross gaps, newest first, with depths: every kept
 /// snapshot next to a gap (a parent that is forgotten or gone).
 fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: &BTreeMap<String, SnapshotFile>,
-                    old: &BTreeMap<String, u64>) -> Vec<retention::ChainEntry> {
+                    old: &BTreeMap<String, u64>, also_kept: &BTreeSet<String>) -> Vec<retention::ChainEntry> {
     let parent = |id: &str| all.get(id).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
     // (depths, from the oldest up: a recorded one as recorded, else one more than the next older)
     let mut depth = vec![0u64; history.len()];
@@ -1255,7 +1300,8 @@ fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: 
             None => 1,
         };
     }
-    let kept: Vec<usize> = (0..history.len()).filter(|i| by_id.get(history[*i].as_str()).is_some_and(|d| d.keep)).collect();
+    let kept: Vec<usize> = (0..history.len())
+        .filter(|i| also_kept.contains(&history[*i]) || by_id.get(history[*i].as_str()).is_some_and(|d| d.keep)).collect();
     let mut rec: Vec<retention::ChainEntry> = vec![];
     for (j, &i) in kept.iter().enumerate() {
         let next = kept.get(j + 1).map(|&k| history[k].clone());
@@ -1315,7 +1361,7 @@ mod tests {
         let history: Vec<String> = (1..=5u32).rev().map(id).collect();
         let decisions: Vec<Decision> = (1..=5u32).map(|i| Decision { id: id(i), keep: [5, 4, 2].contains(&i), reasons: vec![], was_forgotten: false }).collect();
         let by_id: BTreeMap<&str, &Decision> = decisions.iter().map(|d| (d.id.as_str(), d)).collect();
-        let rec = recorded_history(&history, &by_id, &all, &BTreeMap::new());
+        let rec = recorded_history(&history, &by_id, &all, &BTreeMap::new(), &BTreeSet::new());
         let got: Vec<(String, u64, bool)> = rec.iter().map(|c| (c.id.clone(), c.depth, c.gap)).collect();
         // (5 is its child's parent: not needed; 4's parent is gone (a gap), 2 is past it, and its parent is gone too)
         assert_eq!(got, vec![(id(4), 4, true), (id(2), 2, true)]);
@@ -1328,7 +1374,7 @@ mod tests {
         // (a later forget keeps what was recorded: depths from the record, not from the gap)
         let old: BTreeMap<String, u64> = rec.iter().map(|c| (c.id.clone(), c.depth)).collect();
         let history2 = vec![id(5), id(4), id(2)];
-        let rec2 = recorded_history(&history2, &by_id, &all, &old);
+        let rec2 = recorded_history(&history2, &by_id, &all, &old, &BTreeSet::new());
         assert_eq!(rec2.iter().map(|c| (c.depth, c.gap)).collect::<Vec<_>>(), vec![(4, true), (2, true)]);
     }
 

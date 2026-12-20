@@ -284,7 +284,10 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   verification are left out of the list exactly as in the dry run. A HEAD with no list naming a snapshot the volume
   doesn't have is refused (`head-without-index-list`) by the dry run and `--apply` alike. Before its write,
   `--apply` verifies the chosen snapshot in full against exactly that list, whatever `--verify` says (a dry run
-  verifies at the level asked); a failure is `index-damaged`, nothing written. `repair-head` never deletes anything.
+  verifies at the level asked, so a dry run at `--verify=index` can pass where `--apply` then stops); a failure is
+  `index-damaged`, nothing written. Where a blob or tree has two stored copies and one is corrupt, which copy a verify
+  reads can differ between runs, so the same volume can pass once and stop the next time; neither can become a
+  rejection. A failed read stops it with `read-failed` (run it again). `repair-head` never deletes anything.
 - **Binding `--apply` to what was reviewed:** the dry run and `--apply` report `head_validator`, HEAD's exact stored
   version (a broken HEAD has one too), or `absent` when there is none. It is opaque: pass it back exactly as given,
   its quotes included (as one argument, never through a shell). `--apply --expect-head V` moves HEAD only from
@@ -429,12 +432,15 @@ file exists, so a forgotten secret's blobs are never kept by its lingering file)
   reuses a blob only dropped snapshots had is seen by the next prune, which recovers the pack. With `--immediate`,
   they go at once.
 - The order always leaves a readable repository: the forgotten list first, then snapshot files, then new index files
-  and repacked packs (create-only), then superseded index files, then HEAD's index list set (by CAS, snapshot and
-  generation unchanged) to the index files that remain, then packs no remaining index names.
+  and repacked packs (create-only), then HEAD's index list set (by CAS, snapshot and generation unchanged) to the
+  index files that remain, then, only if that CAS won and the lease is still this prune's, the superseded index files,
+  then packs no index file names (listed again right before). The plan sees only the index files HEAD's list names, and
+  a list that would come out empty is never published (everything kept, exit 3).
 - HEAD's ETag is re-read after planning and before the deletes; if it moved, the run stops with exit 3 (packs are
   kept for the next run). A delete the bucket refuses (403/409: its lock) is kept for the next run, not an error.
 - One prune per volume: `--apply` takes a lease, `vols/<name>/prune.lock` (create-only; one expired after 6 h is
-  taken over by CAS on its ETag), and a run that loses it stops before deleting more. A second `--apply` meanwhile
+  taken over by CAS on its ETag), and a run that loses it stops before deleting more: it is checked again after the
+  compare-and-swap and before the pack deletes, and a lost one keeps everything, exit 3 (`error` `lease-lost`). A second `--apply` meanwhile
   exits 1 with `error: lease-held`. A dry run takes none.
 - `--max-unused P` (default 5%): the unused space tolerated in kept packs. After a squash it is 0 for every prune
   until one finishes with no pack too young (`purge` in the forgotten list), so no kept pack still holds a dropped

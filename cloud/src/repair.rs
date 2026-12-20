@@ -213,6 +213,10 @@ fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[Strin
     let v = verified(repo, c, level);
     prune::set_index_allow(None);
     let v = v?;
+    if v.problems.iter().any(|p| p.contains(") can't be read: ") || p.to_lowercase().contains("error reading pack")) {
+        return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be read in full against the list that \
+            would be published ({}); nothing was written. Run it again", short(&c.id), why(&v))));
+    }
     if v.problem_count > 0 {
         return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify against the list that would be \
             published ({}); nothing was written", short(&c.id), why(&v))));
@@ -281,7 +285,6 @@ struct IndexScan {
 }
 
 fn scan_index(s: &Session) -> Result<IndexScan> {
-    let damaged = |m: String| prune::stop_err("index-damaged", m);
     let dir = format!("{}data/", repo_dir(s.c));
     let stored: BTreeMap<String, u64> = rt().block_on(async {
         s.op.list_with(&dir).recursive(true).await.map_err(|e| anyhow!("listing packs: {}", e.kind()))
@@ -296,7 +299,8 @@ fn scan_index(s: &Session) -> Result<IndexScan> {
     for id in repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))? {
         let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
         let ix = repo.get_file::<rustic_core::repofile::IndexFile>(&rustic_core::repofile::IndexId::from(iid))
-            .map_err(|e| damaged(format!("index file {} can't be read ({e}); nothing was written", short(&id))))?;
+            .map_err(|e| prune::stop_err("read-failed", format!("index file {} can't be read ({e}); nothing was written. \
+                Run it again; one that never reads is for a person to look at", short(&id))))?;
         let packs = ix.packs.iter().map(|p| IndexedPack {
             id: p.id.to_hex().to_string(),
             size: u64::from(p.pack_size()),
@@ -368,11 +372,14 @@ fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, i
         Outcome::Indeterminate(why) => return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be judged: \
             {why}. A read that fails says nothing about the data: nothing was written and nothing rejected. Run it again", short(&c.id)))),
     }
-    // (missing data: rejected; its problems reported as the listing's read found them, which names the packs, or as
-    //  the intact read did when the listing's read can't be had)
+    // (missing data: rejected; its problems reported as the listing's read found them, which names the packs. A
+    //  listing read that verifies, or fails to run, contradicts the verdict: stop)
     let mut v = match verified(repo, c, verify) {
         Ok(vl) if vl.problem_count > 0 => vl,
-        _ => vi.clone(),
+        Ok(_) => return Err(prune::stop_err("index-damaged", format!("snapshot {} shows missing data through the intact \
+            index files but verifies through the listing: nothing was written and nothing rejected; a person should look", short(&c.id)))),
+        Err(e) => return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be read through the listing \
+            ({e}): nothing was written and nothing rejected. Run it again", short(&c.id)))),
     };
     // (the verdict is the intact read's: never "verified" from the listing)
     v.problem_count = v.problem_count.max(1);
@@ -410,12 +417,15 @@ fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome
             .filter(|p| scan.stored.get(&p.id) == Some(&p.size) && p.blobs.iter().any(|b| b.starts_with(id)))
             .count()
     };
-    // (a pack's blobs that have a stored copy in another pack)
-    let elsewhere = |pack: &str| -> bool {
+    // (whether the blobs of the pack(s) the prefix names have at least `need` stored copies (in packs stored at their
+    //  size, any id, prefix-sharers included: nothing is excluded by prefix). A pack gone or resized isn't stored at its
+    //  size, so one stored copy is another pack's (need 1); a pack whose content check failed is itself stored, so
+    //  another copy means two (need 2))
+    let elsewhere = |pack: &str, need: usize| -> bool {
         scan.files.iter().flat_map(|(_, packs)| packs.iter()).filter(|p| p.id.starts_with(pack))
             .flat_map(|p| p.blobs.iter())
             .any(|b| scan.files.iter().flat_map(|(_, packs)| packs.iter())
-                .any(|q| !q.id.starts_with(pack) && scan.stored.get(&q.id) == Some(&q.size) && q.blobs.contains(b)))
+                .filter(|q| scan.stored.get(&q.id) == Some(&q.size) && q.blobs.contains(b)).count() >= need)
     };
     let hex = |w: &str| w.len() >= 8 && w.len() <= 64 && w.bytes().all(|b| b.is_ascii_hexdigit());
     // (ids read only from the anchored forms the verify writes: "tree <id> (<path>) ...", "pack <id> ...", and
@@ -428,26 +438,34 @@ fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome
     };
     const MISSING_BLOB: &str = " is not in the index";
     for p in &vi.problems {
+        // (a read that failed, first: a path may hold any text, so a line with this anywhere is never proof; a crafted
+        //  name can only make the verdict stop)
+        if p.contains(") can't be read: ") || p.to_lowercase().contains("error reading pack") {
+            return Outcome::Indeterminate(p.clone());
+        }
         let tree = lead(p, "tree");
+        // (a tree line's kind: the text after its LAST ") ", the path being "(<path>)" with anything in it)
+        let tree_tail = tree.as_ref().and_then(|_| p.rsplit_once(") ")).map(|(_, t)| t);
         let pack = lead(p, "pack");
         let blob = p.strip_prefix("file ").and_then(|r| r.strip_suffix(MISSING_BLOB))
             .and_then(|r| r.rsplit_once(" blob ")).map(|(_, id)| id).filter(|id| hex(id)).map(str::to_string);
-        let verdict = if let Some(id) = tree.as_ref().filter(|_| p.ends_with(MISSING_BLOB)).or(blob.as_ref()) {
+        let verdict = if let Some(id) = tree.as_ref().filter(|_| tree_tail == Some("is not in the index")).or(blob.as_ref()) {
             // (not indexed through the intact files: missing unless a stored copy is indexed elsewhere)
             (copies(id) >= 1).then(|| format!("{} has an entry whose pack is stored at its size ({p})", short(id)))
-        } else if let Some(id) = tree.as_ref().filter(|_| p.ends_with("doesn't match its id") || p.contains(") doesn't parse: ")) {
+        } else if let Some(id) = tree.as_ref().filter(|_| tree_tail == Some("doesn't match its id")
+            || tree_tail.is_some_and(|t| t.starts_with("doesn't parse: ") && !t["doesn't parse: ".len()..].contains(") "))) {
             // (a corrupt tree: missing unless a second stored copy exists)
             (copies(id) >= 2).then(|| format!("{} has another stored copy ({p})", short(id)))
         } else if let Some(id) = pack.as_ref().filter(|_| p.ends_with(" is missing") || p.contains(" bytes; the index says ")) {
             // (a pack gone or resized: missing unless its blobs are stored elsewhere)
-            elsewhere(id).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(id)))
+            elsewhere(id, 1).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(id)))
         } else if p.starts_with("file ") && (p.ends_with(" has no content list") || p.contains(" has a null id"))
             || p.starts_with("directory ") && (p.ends_with(" has no subtree") || p.ends_with(" has a null subtree")) {
             // (a malformed tree node: structural, deterministic)
             None
-        } else if let Some(id) = after_pack(p).filter(|_| p.contains("hash") || p.contains("length") || p.starts_with("error checking pack")) {
+        } else if let Some(id) = after_pack(p).filter(|_| { let l = p.to_lowercase(); l.contains("hash") || l.contains("length") || l.starts_with("error checking pack") }) {
             // (a pack's content check failed: missing unless its blobs are stored elsewhere)
-            elsewhere(&id).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(&id)))
+            elsewhere(&id, 2).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(&id)))
         } else {
             // (a read that failed, or anything not known to be deterministic)
             return Outcome::Indeterminate(p.clone());
@@ -462,7 +480,7 @@ fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome
 /// The pack id in a content-check message ("error checking pack <id> : ...", "pack <id>: blob ... hash ..."), if any.
 fn after_pack(p: &str) -> Option<String> {
     let rest = p.strip_prefix("error checking pack ").or_else(|| p.strip_prefix("pack "))?;
-    let id = rest.split(|c: char| c == ' ' || c == ':').next()?;
+    let id = rest.split(|c: char| c == ' ' || c == ':' || c == ',').next()?;
     (id.len() >= 8 && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_string())
 }
 
@@ -654,12 +672,32 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                 // (a HEAD with a list is verified against exactly that list: no other index file can stand in)
                 // (an empty list too: exactly nothing is visible, and the snapshot can't verify against it)
                 // (a HEAD with no list: as a candidate is, intact files first, then the listing)
-                let v = if h.index_missing {
+                // (an index file HEAD's list names that isn't stored: HEAD is broken, whatever the rest says; a reader
+                //  opening exactly that list fails)
+                let absent: Vec<&String> = h.index.iter().filter(|i| !scan.files.iter().any(|(f, _)| f == *i)).collect();
+                let v = if h.index_missing || h.index.is_empty() {
+                    // (no usable list (missing, or empty): judged as a candidate is, through the intact files)
                     judge(&repo, c, verify, &intact, &scan)
+                } else if !absent.is_empty() {
+                    let mut v = rustic_core::SnapshotVerification::default();
+                    v.problems = absent.iter().map(|i| format!("index file {} named by HEAD's list isn't stored", short(i))).collect();
+                    v.problem_count = v.problems.len() as u64;
+                    Ok(v)
                 } else {
                     prune::set_index_allow(Some(h.index.iter().cloned().collect()));
                     let v = verified(&repo, c, verify);
                     prune::set_index_allow(None);
+                    // (HEAD's own verify failing on a read that failed, or text not known to be deterministic, says
+                    //  nothing about it: the repair stops before any other snapshot is considered)
+                    if let Ok(v) = &v {
+                        if v.problem_count > 0 {
+                            if let Outcome::Indeterminate(why) = classify(v, &scan) {
+                                out.put("applied", false);
+                                return Err(prune::stop_err("read-failed", format!("HEAD's snapshot {} couldn't be judged: \
+                                    {why}. Nothing was written and no other snapshot considered. Run it again", short(&c.id))));
+                            }
+                        }
+                    }
                     v
                 };
                 let v = v?;
@@ -679,7 +717,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                             return Ok(code);
                         }
                         out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing", "index_source": src}));
-                        let new = Head { snapshot: h.snapshot.clone(), generation: h.generation + 1, host: host(), time: now(), index, index_missing: false };
+                        let new = Head { snapshot: h.snapshot.clone(), generation: h.generation.checked_add(1).ok_or_else(|| anyhow!("HEAD's generation can't go higher"))?, host: host(), time: now(), index, index_missing: false };
                         if !apply {
                             out.say(format!("HEAD: generation {}, snapshot {}, verifies, but names no index list: --apply writes it \
                                              (the same snapshot, generation {})", h.generation, short(&h.snapshot), new.generation));
@@ -786,15 +824,22 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             bail!("snapshot {} can't be shown to hold /volume (its root can't be read): HEAD is left as it is", short(&c.id));
         }
         if let Some(j) = rejected.iter().find(|j| j["snapshot"].as_str() == Some(c.id.as_str())) {
+            let why = j["problems"].to_string();
             out.put("rejected", &rejected);
-            bail!("snapshot {} fails verification ({} verify): {}", short(&c.id), verify.name(), j["problems"]);
+            out.put("applied", false);
+            bail!("snapshot {} fails verification ({} verify): {why}", short(&c.id), verify.name());
         }
         let v = match tried.remove(&c.id) {
             Some(v) if v.problem_count == 0 => v,
             _ => judge(&repo, &c, verify, &intact, &scan)?,
         };
         if v.problem_count > 0 {
-            out.put("rejected", vec![cand_json(&c, Some(&v))]);
+            // (the earlier rejections kept, this one added with its reason)
+            let mut j = cand_json(&c, Some(&v));
+            j["reason"] = serde_json::json!("missing-data");
+            rejected.push(j);
+            out.put("rejected", &rejected);
+            out.put("applied", false);
             bail!("snapshot {} fails verification ({} verify): {}", short(&c.id), verify.name(), why(&v));
         }
         tried.insert(c.id.clone(), v);
@@ -803,9 +848,17 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         // (a leaf nobody registered may be a push that lost the race for HEAD: another such leaf of the same depth
         //  that also verifies makes the choice a guess)
         // (an unconfirmed leaf is left out on purpose: it can never be chosen, so it can't make the choice a guess)
-        for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered && !unconfirmed.contains(&o.id)) {
+        for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered) {
             let v = judge(&repo, o, verify, &intact, &scan)?;
             if v.problem_count == 0 {
+                // (one whose root couldn't be read at the /volume check but verifies now: a read that failed once.
+                //  Whether it makes the choice a guess can't be known: stop)
+                if unconfirmed.contains(&o.id) {
+                    out.put("applied", false);
+                    return Err(prune::stop_err("read-failed", format!("snapshot {} at the same depth verifies, but its \
+                        root couldn't be read once: whether the choice is ambiguous can't be known; nothing was written. \
+                        Run it again", short(&o.id))));
+                }
                 ambiguous.push(cand_json(o, Some(&v)));
             }
         }
@@ -968,6 +1021,50 @@ mod tests {
         let mut odd = vi.clone();
         odd.problems = vec!["something new".into()];
         assert!(matches!(classify(&odd, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (a pack gone, another pack sharing its 8-digit prefix stored and holding the blob: damaged, never missing)
+        let (pg, ps) = (format!("{}{}", "abcdef01", "0".repeat(56)), format!("{}{}", "abcdef01", "1".repeat(56)));
+        let mut gone = rustic_core::SnapshotVerification::default();
+        gone.problems = vec!["pack abcdef01 is missing".into()];
+        gone.problem_count = 1;
+        let files = vec![("g".to_string(), vec![ipk(&pg, 7, &[&b])]), ("s".to_string(), vec![ipk(&ps, 8, &[&b])])];
+        let st: BTreeMap<String, u64> = [(ps.clone(), 8)].into_iter().collect();
+        assert!(matches!(classify(&gone, &IndexScan { files: files.clone(), stored: st.clone() }), Outcome::Damaged(_)));
+        // (a content check failed on a stored pack: its own copy doesn't count, a second one does)
+        let mut bad = rustic_core::SnapshotVerification::default();
+        bad.problems = vec![format!("error checking pack {} : hash mismatch", &ps[..8])];
+        bad.problem_count = 1;
+        let alone = vec![("s".to_string(), vec![ipk(&ps, 8, &[&b])])];
+        assert_eq!(classify(&bad, &IndexScan { files: alone, stored: st.clone() }), Outcome::Missing);
+        let both: BTreeMap<String, u64> = [(ps.clone(), 8), (pg.clone(), 7)].into_iter().collect();
+        assert!(matches!(classify(&bad, &IndexScan { files, stored: both }), Outcome::Damaged(_)));
+        // (a directory named to look like a parse failure, and a read that failed: never proof)
+        let mut crafted = rustic_core::SnapshotVerification::default();
+        crafted.problems = vec![format!("tree {} (/volume/x) doesn't parse: y) can't be read: timeout", &b[..8])];
+        crafted.problem_count = 1;
+        assert!(matches!(classify(&crafted, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (a corrupt blob in a pack, as the fork writes it: "pack <id>, blob ...: Hash mismatch")
+        let mut hm = rustic_core::SnapshotVerification::default();
+        hm.problems = vec![format!("pack {}, blob {}: Hash mismatch", &ps[..8], &b[..8])];
+        hm.problem_count = 1;
+        let alone = vec![("s".to_string(), vec![ipk(&ps, 8, &[&b])])];
+        assert_eq!(classify(&hm, &IndexScan { files: alone, stored: st.clone() }), Outcome::Missing);
+        // (each marker text inside a name, on a read that failed: indeterminate, never proof)
+        for name in ["a doesn't parse: b", "a doesn't match its id", "a is not in the index", "a blob ffffffff b", "a) can't be read: b"] {
+            let mut v = rustic_core::SnapshotVerification::default();
+            v.problems = vec![format!("tree {} (/volume/{name}) can't be read: timeout", &b[..8])];
+            v.problem_count = 1;
+            assert!(matches!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)), "{name}");
+        }
+        // (and a marker inside a name on a real "not in the index" line: the kind is the last suffix)
+        let mut v = rustic_core::SnapshotVerification::default();
+        v.problems = vec![format!("tree {} (/volume/x) doesn't match its id) is not in the index", &b[..8])];
+        v.problem_count = 1;
+        assert_eq!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Missing);
+        // (a parse message holding ") " itself: ambiguous, refused)
+        let mut v = rustic_core::SnapshotVerification::default();
+        v.problems = vec![format!("tree {} (/volume/x) doesn't parse: expected value (line 1) column 2", &b[..8])];
+        v.problem_count = 1;
+        assert!(matches!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
     }
 
     fn pack(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {

@@ -50,7 +50,7 @@ item1() { # pull trusted matching size and mtime: a destination file with other 
 }
 
 item2() { # an unreadable tracked file was dropped and HEAD advanced: push and sync fail, HEAD unchanged
-  [ "$(id -u)" != 0 ] || { echo "(2) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(2) skipped as root"; return 77; }
   echo u > A/u; expect 0 $B push A || return 1; local g; g=$(gen)
   chmod 000 A/u
   local ok=0
@@ -156,7 +156,7 @@ item9() { # a case collision was refused only after HEAD moved: it is refused be
 }
 
 item12() { # a permission-only change in a pulled folder was discarded: it reaches HEAD and the next pull
-  [ "$(uname)" != Linux ] && [ "$(uname)" != Darwin ] && { echo "(12) skipped: no Unix modes"; return 0; }
+  [ "$(uname)" != Linux ] && [ "$(uname)" != Darwin ] && { echo "(12) skipped: no Unix modes"; return 77; }
   expect 0 $B pull --to C --delete || return 1
   chmod 755 C/x
   expect 0 $B sync C --hash || return 1
@@ -923,7 +923,7 @@ itemx1() { # (#871 Codex HOLD) an extended attribute removed at the source: a pl
   # verifies (the file's metadata isn't "matching" while it has an attribute the node lacks), and the next backup
   # doesn't bring it back (x's mtime stays the same throughout, so only the attribute differs)
   python3 -c 'import os,sys; os.setxattr(sys.argv[1], "user.xdg.tags", b"draft")' A/x 2>/dev/null \
-    || { echo "(user extended attributes unsupported here: x1 skipped)"; return 0; }
+    || { echo "(user extended attributes unsupported here: x1 skipped)"; return 77; }
   local m=$(( $(date +%s) - 7200 ))
   touch -d @$m A/x && expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
@@ -951,7 +951,7 @@ itemv7() { # (#883) a verified file on another device than the clock probe (a mo
 }
 itemv9() { # (#886) an unchanged plain pull reads each verified file once: the bytes it reads from the folder equal the
   # files' total size. On a build that reads a verified blob again in the restore, it reads more (needs strace, Linux)
-  command -v strace >/dev/null || { echo "(v9) skipped: no strace"; return 0; }
+  command -v strace >/dev/null || { echo "(v9) skipped: no strace"; return 77; }
   head -c 3000000 /dev/urandom > A/big && touch -d "2 hours ago" A/x A/z A/d/k A/big && expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
   # (past the racy window: the files the first pull wrote are then old enough to be recorded from one verifying read;
@@ -1326,7 +1326,7 @@ itemspq5() { # (#979 Codex round 2) a timestamp-only edit in a sub-path folder i
 itemspq6() { # (#979 Codex round 2) a tag-only edit (an extended attribute, user.xdg.tags) in a sub-path folder is pushed:
   # HEAD moves, and a fresh pull has the tag
   expect 0 $B pull d --to S || return 1
-  python3 -c 'import os; os.setxattr("S/k", "user.xdg.tags", b"red")' 2>/dev/null || { echo "(spq6) skipped: no user xattrs here"; return 0; }
+  python3 -c 'import os; os.setxattr("S/k", "user.xdg.tags", b"red")' 2>/dev/null || { echo "(spq6) skipped: no user xattrs here"; return 77; }
   local g; g=$(gen)
   expect 0 $B push S || return 1
   [ "$(gen)" != "$g" ] || { fail "a push of a tag-only edit didn't move HEAD"; return 1; }
@@ -1355,7 +1355,7 @@ itemspq8() { # (#979 TESTS round 3) a timestamp-only edit of the sub-path folder
 itemspq9() { # (#979 TESTS round 3) a tag (user.xdg.tags) on the sub-path folder itself is pushed, and a sub-path pull
   # into a new folder sets it there too
   expect 0 $B pull d --to S || return 1
-  python3 -c 'import os; os.setxattr("S", "user.xdg.tags", b"blue")' 2>/dev/null || { echo "(spq9) skipped: no user xattrs here"; return 0; }
+  python3 -c 'import os; os.setxattr("S", "user.xdg.tags", b"blue")' 2>/dev/null || { echo "(spq9) skipped: no user xattrs here"; return 77; }
   local g; g=$(gen)
   expect 0 $B push S || return 1
   [ "$(gen)" != "$g" ] || { fail "a push of a tag on the folder itself didn't move HEAD"; return 1; }
@@ -1387,7 +1387,7 @@ itemspq11() { # (#979 Codex round 4) a chmod of S is a local change for sync: al
 }
 itemspq12() { # (#979 Codex round 4) a tag removed from /d in HEAD is removed from S by a sub-path pull, and a push after it
   # changes nothing
-  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"blue")' 2>/dev/null || { echo "(spq12) skipped: no user xattrs here"; return 0; }
+  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"blue")' 2>/dev/null || { echo "(spq12) skipped: no user xattrs here"; return 77; }
   expect 0 $B push A || return 1
   expect 0 $B pull d --to S || return 1
   python3 -c 'import os; os.removexattr("A/d", "user.xdg.tags")' && expect 0 $B push A || return 1
@@ -1399,7 +1399,7 @@ itemspq12() { # (#979 Codex round 4) a tag removed from /d in HEAD is removed fr
 }
 itemspq13() { # (#979 Codex round 4 backlog) a read-only (0555), tagged /d: a sub-path pull gives S both, a push after it
   # changes nothing, and a second pull into S works
-  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"ro")' 2>/dev/null || { echo "(spq13) skipped: no user xattrs here"; return 0; }
+  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"ro")' 2>/dev/null || { echo "(spq13) skipped: no user xattrs here"; return 77; }
   chmod 555 A/d && expect 0 $B push A || return 1
   expect 0 $B pull d --to S || return 1
   [ "$(stat -c %a S)" = 555 ] || { fail "S's mode is $(stat -c %a S), not 555"; return 1; }
@@ -1412,7 +1412,7 @@ itemspq13() { # (#979 Codex round 4 backlog) a read-only (0555), tagged /d: a su
 }
 itemspq14() { # (#979 SEC round 4) a --to that is a symlink to a directory: the directory it leads to takes /d's own mode
   # and tag, as it takes /d's files
-  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"via")' 2>/dev/null || { echo "(spq14) skipped: no user xattrs here"; return 0; }
+  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"via")' 2>/dev/null || { echo "(spq14) skipped: no user xattrs here"; return 77; }
   chmod 750 A/d && expect 0 $B push A || return 1
   mkdir R && ln -s R L && expect 0 $B pull d --to L || return 1
   [ "$(cat R/k)" = keep ] && [ "$(stat -c %a R)" = 750 ] || { fail "R's files or mode aren't /d's"; return 1; }
@@ -1475,7 +1475,7 @@ else:
     print(" ".join("%x:%o:%s" % (t, p, "-" if i == U else i) for t, p, i in struct.iter_unpack("<HHI", b[4:])))
 PY11
   }
-  chmod 750 A/d && acl set A/d 2>/dev/null || { echo "(fm4) skipped: no POSIX ACLs here"; return 0; }
+  chmod 750 A/d && acl set A/d 2>/dev/null || { echo "(fm4) skipped: no POSIX ACLs here"; return 77; }
   expect 0 $B push A || return 1
   expect 0 $B pull d --to S || return 1
   chmod u-w S && expect 0 $B push S || return 1
@@ -1511,7 +1511,7 @@ itemfx2() { # (#987 item 2) a pull the space check refuses into an empty folder 
 itemfx3() { # (#987 item 3) a change to HEAD's default ACL on /d alone isn't a change to /d for a sub-path folder: status
   # doesn't report it, and a local edit syncs (a push), not exit 4
   expect 0 $B pull d --to S || return 1
-  python3 - <<'PY12' 2>/dev/null || { echo "(fx3) skipped: no POSIX ACLs here"; return 0; }
+  python3 - <<'PY12' 2>/dev/null || { echo "(fx3) skipped: no POSIX ACLs here"; return 77; }
 import os, struct
 U = 0xFFFFFFFF
 e = [(1, 7, U), (2, 5, 1234), (4, 5, U), (0x10, 5, U), (0x20, 5, U)]
@@ -1537,7 +1537,7 @@ else:
     print(" ".join("%x:%o:%s" % (t, p, "-" if i == U else i) for t, p, i in struct.iter_unpack("<HHI", b[4:])))
 PY13
   }
-  acl set A/d 2>/dev/null || { echo "(fm6) skipped: no POSIX ACLs here"; return 0; }
+  acl set A/d 2>/dev/null || { echo "(fm6) skipped: no POSIX ACLs here"; return 77; }
   expect 0 $B push A || return 1
   expect 0 $B pull d --to S || return 1
   chmod u-w S && expect 0 $B push S || return 1
@@ -1549,7 +1549,7 @@ PY13
 itemfm5() { # (#984 item 1) a read-only directory (0555) and file (0444), each with a tag (user.xdg.tags): a whole-volume
   # pull gives both their mode and their tag (the restore sets attributes before the mode)
   mkdir -p A/ro && echo f > A/ro/f
-  python3 -c 'import os; os.setxattr("A/ro", "user.xdg.tags", b"dir"); os.setxattr("A/ro/f", "user.xdg.tags", b"file")' 2>/dev/null || { echo "(fm5) skipped: no user xattrs here"; return 0; }
+  python3 -c 'import os; os.setxattr("A/ro", "user.xdg.tags", b"dir"); os.setxattr("A/ro/f", "user.xdg.tags", b"file")' 2>/dev/null || { echo "(fm5) skipped: no user xattrs here"; return 77; }
   chmod 444 A/ro/f && chmod 555 A/ro && expect 0 $B push A || return 1
   rm -rf V && expect 0 $B pull --to V || return 1
   local modes tags
@@ -1564,7 +1564,7 @@ itemro1() { # (#989 TESTS) a file and a directory read-only here (0444, 0555) th
   mkdir -p A/w && echo f > A/w/f && expect 0 $B push A || return 1
   expect 0 $B pull --to C || return 1
   chmod 444 C/w/f && chmod 555 C/w
-  python3 -c 'import os; os.setxattr("A/w", "user.xdg.tags", b"new"); os.setxattr("A/w/f", "user.xdg.tags", b"new")' 2>/dev/null || { chmod -R u+w C; echo "(ro1) skipped: no user xattrs here"; return 0; }
+  python3 -c 'import os; os.setxattr("A/w", "user.xdg.tags", b"new"); os.setxattr("A/w/f", "user.xdg.tags", b"new")' 2>/dev/null || { chmod -R u+w C; echo "(ro1) skipped: no user xattrs here"; return 77; }
   expect 0 $B push A || { chmod -R u+w C; return 1; }
   expect 0 $B pull --to C --delete || { chmod -R u+w C; return 1; }
   local got; got="$(stat -c %a C/w) $(stat -c %a C/w/f) $(python3 -c 'import os; print(os.getxattr("C/w", "user.xdg.tags").decode(), os.getxattr("C/w/f", "user.xdg.tags").decode())' 2>/dev/null)"
@@ -1572,7 +1572,7 @@ itemro1() { # (#989 TESTS) a file and a directory read-only here (0444, 0555) th
   [ "$got" = "755 644 new new" ] || fail "modes and tags after the pull: $got"
 }
 itemro2() { # (#989 TESTS) a file that stays read-only (0444) with a changed tag in HEAD: a pull gives the new tag
-  echo f > A/ro && python3 -c 'import os; os.setxattr("A/ro", "user.xdg.tags", b"t1")' 2>/dev/null || { echo "(ro2) skipped: no user xattrs here"; return 0; }
+  echo f > A/ro && python3 -c 'import os; os.setxattr("A/ro", "user.xdg.tags", b"t1")' 2>/dev/null || { echo "(ro2) skipped: no user xattrs here"; return 77; }
   chmod 444 A/ro && expect 0 $B push A || return 1
   expect 0 $B pull --to C || return 1
   chmod 644 A/ro && python3 -c 'import os; os.setxattr("A/ro", "user.xdg.tags", b"t2")' && chmod 444 A/ro && expect 0 $B push A || return 1
@@ -1585,7 +1585,7 @@ itemro3() { # (#989 Codex) a directory read-only here (0555, no ACL) that HEAD g
   mkdir -p A/acl && expect 0 $B push A || return 1
   expect 0 $B pull --to C || return 1
   chmod 555 C/acl
-  python3 - <<'PY14' 2>/dev/null || { chmod -R u+w C; echo "(ro3) skipped: no POSIX ACLs here"; return 0; }
+  python3 - <<'PY14' 2>/dev/null || { chmod -R u+w C; echo "(ro3) skipped: no POSIX ACLs here"; return 77; }
 import os, struct
 U = 0xFFFFFFFF
 e = [(1, 7, U), (2, 5, 1234), (4, 0, U), (0x10, 5, U), (0x20, 0, U)]
@@ -1643,7 +1643,7 @@ itemrd3() { # (#989 follow-up) a sync of a folder whose directory is read-only h
 itemrd4() { # (#989 follow-up) a directory here that can't be read (0000), where HEAD removed a file: `pull --delete` can't see what
   # to remove, so it fails and names it, and the folder isn't taken as synced; once readable, a pull works. Before, the
   # pull exited 0 and kept the file
-  [ "$(id -u)" != 0 ] || { echo "(rd4) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(rd4) skipped as root"; return 77; }
   mkdir -p A/w && echo f > A/w/f && expect 0 $B push A || return 1
   expect 0 $B pull --to C || return 1
   chmod 000 C/w
@@ -1725,9 +1725,9 @@ itemsc8() { # (#970 item 4) a refused pull, or a plan, into a destination that d
 }
 itemrs2() { # (#910) a pull as root doesn't restore setuid or setgid bits, and says so; a pull as the user keeps them.
   # Needs passwordless sudo (else skipped); root's state goes in a HOME of its own here, removed after
-  sudo -n true 2>/dev/null || { echo "(rs2) skipped: no passwordless sudo"; return 0; }
+  sudo -n true 2>/dev/null || { echo "(rs2) skipped: no passwordless sudo"; return 77; }
   echo s > A/suid && echo g > A/sgid && chmod 4755 A/suid && chmod 2755 A/sgid
-  [ "$(stat -c %a A/suid A/sgid | tr '\n' ' ')" = "4755 2755 " ] || { echo "(rs2) skipped: setuid/setgid bits can't be set here"; return 0; }
+  [ "$(stat -c %a A/suid A/sgid | tr '\n' ' ')" = "4755 2755 " ] || { echo "(rs2) skipped: setuid/setgid bits can't be set here"; return 77; }
   expect 0 $B push A || return 1
   expect 0 $B pull --to C || return 1
   [ "$(stat -c %a C/suid C/sgid | tr '\n' ' ')" = "4755 2755 " ] || { fail "a pull as the user changed the modes: $(stat -c %a C/suid C/sgid | tr '\n' ' ')"; return 1; }
@@ -1751,13 +1751,13 @@ itemdm1() { # a sub-path folder's own mode is recorded and restored in the encod
   # setgid bit (1775, as for files, #910)
   expect 0 $B pull d --to S || return 1
   chmod 3775 S
-  [ "$(stat -c %a S)" = 3775 ] || { echo "(dm1) skipped: setgid/sticky can't be set here"; return 0; }
+  [ "$(stat -c %a S)" = 3775 ] || { echo "(dm1) skipped: setgid/sticky can't be set here"; return 77; }
   expect 0 $B push S || return 1
   expect 0 $B pull --to V || return 1
   [ "$(stat -c %a V/d)" = 3775 ] || { fail "a whole pull gave /d the mode $(stat -c %a V/d)"; return 1; }
   expect 0 $B pull d --to S2 || return 1
   [ "$(stat -c %a S2)" = 3775 ] || { fail "a sub-path pull gave the folder the mode $(stat -c %a S2)"; return 1; }
-  sudo -n true 2>/dev/null || { echo "(dm1) as root: skipped (no passwordless sudo)"; return 0; }
+  sudo -n true 2>/dev/null || { echo "(dm1) as root: skipped (no passwordless sudo)"; return 77; }
   mkdir -p rh && chmod 700 rh
   sudo -n env HOME="$PWD/rh" SBCLOUD_CREDS="$SBCLOUD_CREDS" SBCLOUD_BUCKET="$SBCLOUD_BUCKET" SBCLOUD_NAME="$SBCLOUD_NAME" \
     SBCLOUD_PASSWORD="$SBCLOUD_PASSWORD" SBCLOUD_FAST_PULL=0 $B --json pull d --to S3 >out.txt 2>err.txt; local rc=$?
@@ -1771,9 +1771,9 @@ itemdm1() { # a sub-path folder's own mode is recorded and restored in the encod
 }
 itemdm2() { # (#999 Codex) a pull as root leaves a setgid directory (2775) without the bit, and an unchanged sync as root
   # then pushes nothing: the volume keeps 2775 (a later pull as the user restores it)
-  sudo -n true 2>/dev/null || { echo "(dm2) skipped: no passwordless sudo"; return 0; }
+  sudo -n true 2>/dev/null || { echo "(dm2) skipped: no passwordless sudo"; return 77; }
   mkdir -p A/g && echo f > A/g/f && chmod 2775 A/g
-  [ "$(stat -c %a A/g)" = 2775 ] || { echo "(dm2) skipped: setgid can't be set here"; return 0; }
+  [ "$(stat -c %a A/g)" = 2775 ] || { echo "(dm2) skipped: setgid can't be set here"; return 77; }
   expect 0 $B push A || return 1
   local g1; g1=$(gen)
   mkdir -p rh && chmod 700 rh
@@ -1805,7 +1805,7 @@ itempm1() { # (#1001) a repeated sub-path pull of an unchanged folder (its own m
   # it: the folder's ctime stays (its attributes, mtime and mode are set only when they differ). (The state directory is
   # put on the folder's filesystem: with it elsewhere, the pull probes that filesystem's clock with a file in the
   # folder, which moves its ctime)
-  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"t")' 2>/dev/null || { echo "(pm1) skipped: no user xattrs here"; return 0; }
+  python3 -c 'import os; os.setxattr("A/d", "user.xdg.tags", b"t")' 2>/dev/null || { echo "(pm1) skipped: no user xattrs here"; return 77; }
   chmod 750 A/d && expect 0 $B push A || return 1
   mkdir -m 700 hh
   expect 0 env HOME="$PWD/hh" $B pull d --to S || return 1
@@ -1990,7 +1990,7 @@ itemsp4() { # (#913 Codex 4) a file or symlink pulled alone marks no folder: a f
 }
 itemsp5() { # (#913 Codex 5) a folder state that can't be read refuses push and sync: it can't show the folder isn't a
   # sub-path one
-  [ "$(id -u)" != 0 ] || { echo "(sp5) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(sp5) skipped as root"; return 77; }
   local g; g=$(gen); local st=~/.sb-cloud/$SBCLOUD_NAME.json c ok=0
   expect 0 $B pull d --to S || return 1
   chmod 000 "$st" || { fail "couldn't make the state unreadable"; return 1; }
@@ -2278,7 +2278,7 @@ itemx1f() { # as x1, with the second pull a fast pull
 itemx2() { # (#887) an extended attribute's value changed at the source (draft to final, mtime kept): the pull sets the
   # new value, and the next backup keeps it
   python3 -c 'import os,sys; os.setxattr(sys.argv[1], "user.xdg.tags", b"draft")' A/x 2>/dev/null \
-    || { echo "(user extended attributes unsupported here: x2 skipped)"; return 0; }
+    || { echo "(user extended attributes unsupported here: x2 skipped)"; return 77; }
   local m=$(( $(date +%s) - 7200 ))
   touch -d @$m A/x && expect 0 $B push A || return 1
   expect 0 $B pull --to C --delete || return 1
@@ -2712,7 +2712,7 @@ report_rows() { python3 -c 'import json,sys
 for e in json.load(open(sys.argv[1])).get(sys.argv[2]) or []: print(e["path"], e["class"])' "$1" "$2" | sort; }
 itempr1() { # a file that can't be read (0000): the push exits 1, --json lists it as {path, class: permission} with the
             # total, the message names no file, the plain output summarizes it, and no snapshot file is written
-  [ "$(id -u)" != 0 ] || { echo "(pr1) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(pr1) skipped as root"; return 77; }
   local g n; g=$(gen); n=$(nsnaps)
   mkdir -p A/d/e && echo u > A/d/e/u && echo v > A/v && chmod 000 A/d/e/u
   $B --json push A > pr.json 2> pr.err; local rc=$?
@@ -2748,7 +2748,7 @@ itempr3() { # a path holding a registered secret (a synthetic marker, registered
             # SBCLOUD_TEST_REDACT; nothing is derived from the real credentials): scrubbed from the --json list, the
             # plain summary and stderr. The marker is never printed, even on a failure
   needhooks || return 1
-  [ "$(id -u)" != 0 ] || { echo "(pr3) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(pr3) skipped as root"; return 77; }
   local mk=SYNTHMARKERpr3Qx7Zk
   echo s > "A/k-$mk" && chmod 000 "A/k-$mk"
   SBCLOUD_TEST_REDACT=$mk $SBH --json push A > pr.json 2> pr.err; local rc1=$?
@@ -2760,7 +2760,7 @@ itempr3() { # a path holding a registered secret (a synthetic marker, registered
   grep -qF "k-[redacted] (permission)" pr.out || fail "the plain summary lacks the scrubbed entry"
 }
 itempr4() { # no --json object of a failed push uses a path as a key (the #1081 guard), even for paths named like fields
-  [ "$(id -u)" != 0 ] || { echo "(pr4) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(pr4) skipped as root"; return 77; }
   mkdir -p A/error A/path && echo a > A/error/class && echo b > A/unreadable_total && echo c > A/path/x && echo big > A/big
   chmod 000 A/error/class A/unreadable_total A/path
   $B --json push A > pr.json 2> pr.err; local rc=$?
@@ -2841,7 +2841,7 @@ itempr7() { # a sparse file (512 MiB, three 4 KiB data regions) restores sparse:
   python3 -c 'import os,sys
 f=open(sys.argv[1],"wb"); f.truncate(512<<20)
 for off in (0, 100<<20, (512<<20)-4096-7): f.seek(off); f.write(os.urandom(4096))' A/sparse || return 1
-  [ "$(du -k A/sparse | cut -f1)" -lt 16384 ] || { echo "(pr7) this filesystem doesn't keep holes: skipped"; return 0; }
+  [ "$(du -k A/sparse | cut -f1)" -lt 16384 ] || { echo "(pr7) this filesystem doesn't keep holes: skipped"; return 77; }
   expect 0 $B push A || return 1
   expect 0 $B pull --to P || return 1
   local k; k=$(du -k P/sparse | cut -f1)
@@ -3007,12 +3007,13 @@ itemrt2() { # the locked layout (--lock-age): the forgotten snapshots' files sta
     [ "$(python3 -c 'import json;print(len(json.load(open("out.txt"))["snapshot_files_refused"]))')" = 2 ] && [ "$(nsnaps)" = 3 ] \
       || { fail "the refused deletes: $(head -c 400 out.txt)"; return 1; }
   else
-    echo "(rt2) not a loopback fake S3: the bucket-refusal part is skipped"
+    echo "(rt2) not a loopback fake S3: the bucket-refusal part is skipped"; local partial=1
   fi
   expect 0 hub aged 8d $SBH prune "$SBCLOUD_NAME" --lock-age 7d --apply || return 1
   [ "$(nsnaps)" = 1 ] || { fail "$(nsnaps) snapshot files after the lock age"; return 1; }
   s3 get forgotten.json > fl.json && python3 -c 'import json,sys;sys.exit(len(json.load(open("fl.json"))["forgotten"]))' \
-    || fail "tombstones of deleted files remain: $(head -c 300 fl.json)"
+    || { fail "tombstones of deleted files remain: $(head -c 300 fl.json)"; return 1; }
+  [ -z "${partial:-}" ] || return 78
 }
 
 itemrt3() { # prune frees the packs of forgotten history (marked, then deleted past the grace by the server's clock), a
@@ -3557,7 +3558,9 @@ itemrk8() { # a base registered while a forget runs is kept: the forget, paused 
   touch "$hook.go"; wait $pid; rc=$?
   [ $rc = 0 ] || { fail "the forget exited $rc"; return 1; }
   s3 get "repo/snapshots/$s1" > /dev/null 2>&1 || { fail "the newly registered base's snapshot was deleted"; return 1; }
-  ! s3 get forgotten.json 2>/dev/null | grep -q "$s1" || { fail "the newly registered base is still forgotten"; return 1; }
+  ! s3 get forgotten.json 2>/dev/null | python3 -c 'import json,sys;sys.exit(0 if sys.argv[1] in [t["id"] for t in json.load(sys.stdin).get("forgotten",[])] else 1)' "$s1" \
+    || { fail "the newly registered base is still forgotten"; return 1; }
+  logids | grep -q "$s1" || { fail "the rescued snapshot isn't in the history: $(logids)"; return 1; }
 }
 
 itemrk9() { # the reverse: a base registered after the forget read bases/ (paused there) sees its snapshot forgotten;
@@ -3690,7 +3693,7 @@ itemrf5() { # review's schedule on this build: an interrupted push (its saved st
 itemow1() { # an older CLI's push (the build hosts run today) while a prune waits before moving HEAD: the push publishes,
             # the prune loses its compare-and-swap and deletes nothing, and HEAD verifies and pulls byte for byte
   needhooks || return 1
-  [ -x "${SB_OLD:-}" ] || { echo "(ow1) skipped: SB_OLD names no older build"; return 0; }
+  [ -x "${SB_OLD:-}" ] || { echo "(ow1) skipped: SB_OLD names no older build"; return 77; }
   fenceprep || return 1
   local hq="$PWD/pause-prune" pq rc; rm -f "$hq".*
   SBCLOUD_TEST_PAUSE_BEFORE_PACK_DELETES="$hq" aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > pr.json 2> /dev/null & pq=$!
@@ -3704,7 +3707,7 @@ itemow1() { # an older CLI's push (the build hosts run today) while a prune wait
 
 itemow2() { # an older CLI's push after a prune finished: it publishes, and HEAD verifies and pulls byte for byte
   needhooks || return 1
-  [ -x "${SB_OLD:-}" ] || { echo "(ow2) skipped: SB_OLD names no older build"; return 0; }
+  [ -x "${SB_OLD:-}" ] || { echo "(ow2) skipped: SB_OLD names no older build"; return 77; }
   fenceprep || return 1
   aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > pr.json 2> /dev/null || { fail "the prune failed"; return 1; }
   $SB_OLD push A > push.out 2>&1 || { fail "the older push failed"; return 1; }
@@ -3813,7 +3816,7 @@ itemfr1() { # two first pushes to a fresh volume (no HEAD, no snapshots), both h
 itemlg4() { # volumes an older build made: one with an empty folder pushed (its HEAD still names the index file holding
             # the empty tree: a push always writes one), and one only initialized (no HEAD, no snapshots); this build
             # pushes to both (exit 0), and HEAD verifies in full and pulls byte for byte
-  [ -x "${SB_OLD:-}" ] || { echo "(lg4) skipped: SB_OLD names no older build"; return 0; }
+  [ -x "${SB_OLD:-}" ] || { echo "(lg4) skipped: SB_OLD names no older build"; return 77; }
   local v rc
   mkdir -p E && v=$SBCLOUD_NAME-o1
   ( export SBCLOUD_NAME=$v; $SB_OLD init && $SB_OLD push E ) > old.out 2>&1 || { fail "the older build couldn't push an empty folder"; return 1; }
@@ -3913,7 +3916,7 @@ itemcr1() { # a prune killed right after its compare-and-swap of HEAD's list, be
   needhooks || return 1
   crashprune AFTER_HEAD_REWRITE || return 1
   verified A || return 1
-  [ -x "${SB_OLD:-}" ] || { echo "(cr1) the older CLI's push skipped: SB_OLD names no older build"; return 0; }
+  [ -x "${SB_OLD:-}" ] || { echo "(cr1) the older CLI's push skipped: SB_OLD names no older build"; return 77; }
   echo after > A/after && $SB_OLD push A > old.out 2>&1 || { fail "the older CLI's push failed: $(tail -n 2 old.out)"; return 1; }
   verified A
 }
@@ -3923,7 +3926,7 @@ itemcr2() { # a prune killed between its index deletes and its pack deletes (ind
   needhooks || return 1
   crashprune AFTER_INDEX_DELETES || return 1
   verified A || return 1
-  [ -x "${SB_OLD:-}" ] || { echo "(cr2) the older CLI's push skipped: SB_OLD names no older build"; return 0; }
+  [ -x "${SB_OLD:-}" ] || { echo "(cr2) the older CLI's push skipped: SB_OLD names no older build"; return 77; }
   echo after > A/after && $SB_OLD push A > old.out 2>&1 || { fail "the older CLI's push failed: $(tail -n 2 old.out)"; return 1; }
   verified A
 }
@@ -4112,6 +4115,9 @@ resumerace() {
   kill -9 $p; wait $p 2>/dev/null
   s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort > rr-pre.txt
   SBCLOUD_TRACE=1 SBCLOUD_TEST_SERVER_CLOCK_SHIFT=6d $SBH push A > rr-p2.out 2>&1; rc=$?
+  [ $rc = 0 ] || { touch "$hq.go"; wait $pq; fail "the resume exited $rc: $(tail -n 2 rr-p2.out)"; return 1; }
+  $B --json repair-head > rr-v.json 2> /dev/null
+  [ "$(jget rr-v.json head_found.state)" = ok ] || { touch "$hq.go"; wait $pq; fail "HEAD right after the resume: $(jget rr-v.json head_found.state)"; return 1; }
   local new inhead
   new=$(comm -13 rr-pre.txt <(s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort))
   inhead=$(for i in $new; do s3 get HEAD | grep -q "$i" && echo "$i"; done | wc -l)
@@ -4407,6 +4413,187 @@ itemus1() { # a snapshot file that can't be read (the newest's, garbage): whethe
   cmp -s st0.txt <(stored) || { fail "a stored file changed"; return 1; }
 }
 
+itemrr5() { # HEAD malformed while a prune waits after its index deletes (before its re-list): the re-read is inconclusive,
+            # so every pack is kept (index-unread), none deleted
+  needhooks || return 1
+  local hq="$PWD/pause-prune" pq rc
+  fenceprep || return 1; rm -f A/big
+  expect 0 $B push A || return 1
+  expect 0 aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply || return 1
+  rm -f "$hq".*
+  SBCLOUD_TEST_PAUSE_AFTER_INDEX_DELETES="$hq" aged 6d $SBH --json prune "$SBCLOUD_NAME" --apply > pr.json 2> pr.err & pq=$!
+  waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the prune never paused"; return 1; }
+  packs > pk0.txt; printf '{"snapshot": ' > bad.head; s3 put HEAD bad.head || { touch "$hq.go"; wait $pq; return 1; }
+  touch "$hq.go"; wait $pq; rc=$?
+  [ $rc = 0 ] || [ $rc = 3 ] || { fail "the prune exited $rc"; return 1; }
+  cmp -s pk0.txt <(packs) || { fail "a pack was deleted with HEAD malformed: $(comm -23 pk0.txt <(packs) | head -2)"; return 1; }
+  [ "$(jget pr.json prune_result.packs_kept.index-unread)" -ge 1 ] 2>/dev/null || { fail "packs not kept as index-unread: $(jget pr.json prune_result.packs_kept)"; return 1; }
+  echo "(rr5) HEAD malformed: prune exit $rc, packs kept $(jget pr.json prune_result.packs_kept), none deleted"
+}
+
+itemac1() { # a pack an added (repair) index file names, removed between the resume's load and its publish: the push is
+            # refused (exit 3), HEAD unchanged, every index file kept
+  needhooks || return 1
+  local landed=0 f hk="$PWD/pause-head" pid rc g0
+  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/ac$i; done
+  packs > pb.txt || return 1
+  for f in 2 3 4 5; do
+    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
+    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}'); [ "$landed" -gt 0 ] && break
+  done
+  [ "$landed" -gt 0 ] || { fail "the interrupted pushes stored no pack"; return 1; }
+  comm -13 pb.txt <(packs) > adopted.txt
+  s3 get HEAD > h0.head; s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort > ix0.txt; rm -f "$hk".*
+  SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hk" $SBH --json push A > ac.json 2> ac.err & pid=$!
+  waitpause "$hk" $pid || { kill $pid 2>/dev/null; wait $pid; fail "the resume never reached its publish: $(tail -n 2 ac.err)"; return 1; }
+  s3 delete "$(head -1 adopted.txt | cut -d' ' -f1)" || { touch "$hk.go"; wait $pid; return 1; }
+  touch "$hk.go"; wait $pid; rc=$?
+  [ $rc = 3 ] || { fail "the push exited $rc, wanted 3: $(tail -n 2 ac.err)"; return 1; }
+  cmp -s h0.head <(s3 get HEAD) || { fail "HEAD moved"; return 1; }
+  [ -z "$(comm -23 ix0.txt <(s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort))" ] || { fail "an index file went"; return 1; }
+  echo "(ac1) resume refused (exit 3): $(grep -o "aren't stored[^;]*" ac.err | head -1 | cut -c1-120)"
+}
+
+itemcp1() { # a directory named like a parse failure, and a read of its tree that fails (injected): never proof of missing
+            # data; the dry run and --apply stop with read-failed, nothing rejected, HEAD unchanged
+  needhooks || return 1
+  local d="x) doesn't parse: y" tp rc c
+  mkdir -p "A/$d" && echo f > "A/$d/f" && packs > p0.txt && expect 0 $B push A || return 1
+  tp=$(comm -13 p0.txt <(packs) | sort -k2 -n | head -1 | cut -d' ' -f1 | sed 's#.*/##')
+  echo root > A/rootfile && expect 0 $B push A || return 1
+  sethead garbage && cp head.new bad.head && stored > st0.txt || return 1
+  for c in "repair-head" "repair-head --apply"; do
+    SBCLOUD_TEST_FAIL_READ="$tp" $SBH --json $c > cp.json 2> cp.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget cp.json error)" = read-failed ] || { fail "$c: exit $rc, error $(jget cp.json error), chosen $(jget cp.json chosen.snapshot), rejected $(python3 -c 'import json,sys;print([(r["snapshot"][:8],r.get("reason")) for r in json.load(open(sys.argv[1])).get("rejected",[])])' cp.json)"; return 1; }
+    [ "$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1])).get("rejected") or []))' cp.json)" = 0 ] || { fail "$c recorded a rejection"; return 1; }
+    cmp -s bad.head <(s3 get HEAD) || { fail "$c wrote HEAD"; return 1; }
+  done
+  cmp -s st0.txt <(stored) || { fail "a stored file changed"; return 1; }
+}
+
+itemfp2() { # two first pushes sharing a file: the second's opener reads HEAD after the first stored its snapshot (not
+            # yet published), its own HEAD read having seen none: the second never deduplicates against the first's
+            # unpublished index file; whichever publishes, a cold pull of HEAD gives the shared file byte for byte
+  needhooks || return 1
+  local v=$SBCLOUD_NAME-fp2 ho="$PWD/pause-open" hb="$PWD/pause-b" pa pb rca rcb; rm -f "$ho".* "$hb".*
+  SBCLOUD_NAME=$v $B init > /dev/null 2>&1 || { fail "init failed"; return 1; }
+  rm -rf FA FB && mkdir FA FB && head -c 200000 /dev/urandom > FA/shared && cp FA/shared FB/shared && echo a > FA/a && echo b > FB/b
+  ( export HOME="$PWD/fa/home"; mkdir -p "$HOME"; chmod 700 "$HOME"; SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_IN_OPENER="$ho" exec $SBH push FA ) > fa.out 2>&1 & pa=$!
+  waitpause "$ho" $pa || { kill $pa 2>/dev/null; wait $pa; fail "A's opener never paused: $(tail -n 2 fa.out)"; return 1; }
+  ( export HOME="$PWD/fb/home"; mkdir -p "$HOME"; chmod 700 "$HOME"; SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hb" exec $SBH push FB ) > fb.out 2>&1 & pb=$!
+  waitpause "$hb" $pb || { kill $pa $pb 2>/dev/null; wait; fail "B never reached its publish: $(tail -n 2 fb.out)"; return 1; }
+  touch "$ho.go"; wait $pa; rca=$?
+  touch "$hb.go"; wait $pb; rcb=$?
+  echo "(fp2) A exit $rca, B exit $rcb"
+  { [ $rca = 0 ] || [ $rcb = 0 ]; } || { fail "neither push published: $(tail -n 1 fa.out) / $(tail -n 1 fb.out)"; return 1; }
+  rm -rf G && ( export HOME="$PWD/fp2c/home"; mkdir -p "$HOME"; chmod 700 "$HOME"; SBCLOUD_NAME=$v exec $B pull --to G ) > fp2pull.out 2>&1 \
+    || { fail "a cold pull of HEAD failed: $(tail -n 2 fp2pull.out)"; return 1; }
+  cmp -s G/shared FA/shared || { fail "the shared file doesn't pull back"; return 1; }
+}
+
+itempc1() { # a prune killed after writing its index files and before its compare-and-swap, then run again: the second
+            # plans only through HEAD's list (the first's unpublished files invisible to it), never publishes an empty
+            # list, and HEAD verifies in full and pulls byte for byte
+  needhooks || return 1
+  local hq="$PWD/pause-pc" pq rc
+  fenceprep || return 1; rm -f A/big
+  rm -f "$hq".*
+  SBCLOUD_TEST_PAUSE_BEFORE_PACK_DELETES="$hq" aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > pr1.json 2> /dev/null & pq=$!
+  waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the prune never reached its compare-and-swap"; return 1; }
+  kill -9 $pq; wait $pq 2>/dev/null
+  aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > pr2.json 2> pr2.err; rc=$?
+  [ $rc = 0 ] || [ $rc = 3 ] || { fail "the second prune exited $rc: $(tail -n 2 pr2.err)"; return 1; }
+  [ "$(s3 get HEAD | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["index"]))')" -gt 0 ] || { fail "HEAD's list is empty"; return 1; }
+  verified A
+}
+
+itemll1() { # a prune whose lease is taken over after its compare-and-swap (as an expired one would be): nothing more is
+            # deleted, exit 3 (lease-lost); HEAD verifies in full and pulls byte for byte
+  needhooks || return 1
+  local hq="$PWD/pause-ll" pq rc
+  fenceprep || return 1; rm -f A/big
+  rm -f "$hq".*; s3 list repo/index/ > ix0.txt; packs > pk0.txt
+  SBCLOUD_TEST_PAUSE_AFTER_HEAD_REWRITE="$hq" aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > pr.json 2> pr.err & pq=$!
+  waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the prune never paused"; return 1; }
+  printf '{"holder":"someone else"}' > other.lock && s3 put prune.lock other.lock || { touch "$hq.go"; wait $pq; return 1; }
+  touch "$hq.go"; wait $pq; rc=$?
+  [ $rc = 3 ] && [ "$(jget pr.json error)" = lease-lost ] || { fail "the prune exited $rc, error $(jget pr.json error)"; return 1; }
+  cmp -s pk0.txt <(packs) || { fail "a pack was deleted after the lease was lost"; return 1; }
+  s3 delete prune.lock
+  verified A
+}
+
+itemhd1() { # a HEAD whose list names an index file that isn't stored (a well-formed id): repair-head says it fails
+            # verification (never "nothing to repair"), and --apply republishes a list that verifies
+  local rc
+  s3 get HEAD | python3 -c 'import json,sys;h=json.load(sys.stdin);h["index"].append("0"*64);sys.stdout.write(json.dumps(h))' > absent.head && s3 put HEAD absent.head || return 1
+  $B --json repair-head > hd.json 2> /dev/null; rc=$?
+  [ "$(jget hd.json head_found.state)" = fails-verification ] || { fail "repair-head said $(jget hd.json head_found.state) (exit $rc)"; return 1; }
+  expect 0 $B --json repair-head --apply || return 1
+  ! s3 get HEAD | grep -q "$(printf '0%.0s' $(seq 64))" || { fail "the repaired HEAD still names the absent file"; return 1; }
+  verified A
+}
+
+itemh6r() { # HEAD's own verify failing on a read that failed (injected: HEAD's newest data pack) stops the repair with
+            # read-failed before any other snapshot is considered; HEAD unchanged
+  needhooks || return 1
+  local rc dp
+  packs > p0.txt || return 1
+  head -c 80000 /dev/urandom > A/h6 && expect 0 $B push A || return 1
+  dp=$(comm -13 p0.txt <(packs) | sort -k2 -n | tail -1 | cut -d' ' -f1 | sed 's#.*/##')
+  s3 get HEAD > h0.head
+  SBCLOUD_TEST_FAIL_READ="$dp" $SBH --json repair-head --apply > h6.json 2> h6.err; rc=$?
+  [ $rc = 1 ] && [ "$(jget h6.json error)" = read-failed ] || { fail "exit $rc, error $(jget h6.json error), chosen $(jget h6.json chosen.snapshot)"; return 1; }
+  cmp -s h0.head <(s3 get HEAD) || { fail "HEAD was written"; return 1; }
+}
+
+itemsl1() { # a single file pulled into a synced folder whose base can't be used: refused, base-not-in-head, the local
+            # edit kept
+  local rc
+  bhsetup || return 1
+  $B --json pull x --to A > sl.json 2> /dev/null; rc=$?
+  [ $rc = 1 ] && [ "$(jget sl.json error)" = base-not-in-head ] || { fail "exit $rc, error $(jget sl.json error)"; return 1; }
+  diff -r A.snap A > /dev/null || { fail "the folder changed"; return 1; }
+}
+
+itemds1() { # a damaged folder-state file: a whole-folder pull --delete stops with an error before changing anything
+  local rc st
+  echo local > A/localonly && rm -rf A.snap && cp -a A A.snap
+  st=~/.sb-cloud/$SBCLOUD_NAME.json
+  [ -n "$st" ] || { echo "(ds1) no folder-state file found here: skipped"; return 77; }
+  printf '{ not json' > "$st"
+  $B pull --to A --delete > ds.out 2>&1; rc=$?
+  [ $rc != 0 ] || { fail "the pull succeeded with a damaged state file"; return 1; }
+  diff -r A.snap A > /dev/null || { fail "the pull changed the folder before reporting the damaged state"; return 1; }
+}
+
+itemfg1() { # a base registered while a forget with a lock age runs: the snapshot is rescued (its tombstone gone) and
+            # HEAD~1 is it again
+  needhooks || return 1
+  pushes 3 || return 1
+  local hook="$PWD/pause-fg" pid rc s1; rm -f "$hook".*
+  s1=$(logids | cut -d' ' -f2)
+  SBCLOUD_TEST_PAUSE_AFTER_PLAN="$hook" hub $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --lock-age 7d --apply > fg.json 2> fg.err & pid=$!
+  waitpause "$hook" $pid || { kill $pid 2>/dev/null; wait $pid; fail "the forget never paused: $(tail -n 2 fg.err)"; return 1; }
+  $B pull --rev HEAD~1 --to Q > pl.out 2>&1 || { touch "$hook.go"; wait $pid; fail "the pull of HEAD~1 failed"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 0 ] || { fail "the forget exited $rc: $(tail -n 2 fg.err)"; return 1; }
+  ! s3 get forgotten.json 2>/dev/null | python3 -c 'import json,sys;sys.exit(0 if sys.argv[1] in [t["id"] for t in json.load(sys.stdin).get("forgotten",[])] else 1)' "$s1" \
+    || { fail "the newly registered base is still forgotten"; return 1; }
+  [ "$(logids | cut -d' ' -f2)" = "$s1" ] || { fail "HEAD~1 isn't the rescued snapshot: $(logids)"; return 1; }
+}
+
+itemlg9() { # a HEAD whose list is present but empty is migrated by repair-head --apply like a missing one: the same
+            # snapshot, a list that verifies; a push works after
+  local s0
+  s0=$(headsnap) || return 1
+  s3 get HEAD | python3 -c 'import json,sys;h=json.load(sys.stdin);h["index"]=[];sys.stdout.write(json.dumps(h))' > empty.head && s3 put HEAD empty.head || return 1
+  expect 0 $B --json repair-head --apply || return 1
+  [ "$(s3 get HEAD | python3 -c 'import json,sys;h=json.load(sys.stdin);print(h["snapshot"], len(h["index"])>0)')" = "$s0 True" ] || { fail "not migrated as the same snapshot with a list"; return 1; }
+  echo after > A/after && expect 0 $B push A || return 1
+  verified A
+}
+
 itemrt16() { # the negative of rt15: the same orphaned packs (a push killed after they landed) past the grace, with no
              # push in flight, go with --no-lock-age (no lock wait, the grace alone); HEAD still verifies and restores
   needhooks || return 1
@@ -4574,7 +4761,7 @@ itemrt13() { # a forgotten snapshot whose file the lock still holds stays live f
              # lock-held ones) uses is neither repacked nor deleted, so within the lock window a person can still
              # restore it (here: by taking the tombstones out)
   needhooks || return 1
-  fakectl age repo/data/ 0 || { echo "(rt13) not a loopback fake S3 (it ages the packs): skipped"; return 0; }
+  fakectl age repo/data/ 0 || { echo "(rt13) not a loopback fake S3 (it ages the packs): skipped"; return 77; }
   head -c 300000 /dev/urandom > A/c && cp A/c c.keep && expect 0 $B push A || return 1
   rm A/c && expect 0 $B push A || return 1
   cp c.keep A/c && expect 0 $B push A || return 1        # (c's blobs again: the old pack, deduplicated)
@@ -4739,9 +4926,16 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
-  if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+  # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
+  if setup; then "item$ITEM"; rc=$?; else rc=1; fi
+  case $rc in
+    0) echo "ok   ($ITEM)" ;;
+    77) echo "skip ($ITEM)" ;;
+    78) echo "part ($ITEM): ran, a part of it skipped" ;;
+    *) FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break ;;
+  esac
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

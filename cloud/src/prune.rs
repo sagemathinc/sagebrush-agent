@@ -247,6 +247,9 @@ struct GateState {
     /// The volume's lease was lost after the compare-and-swap (it expired, and someone else took it): nothing more
     /// is deleted, exit 3.
     lease_lost: bool,
+    /// The re-check right before the pack deletes couldn't be done (index/ or HEAD unreadable, HEAD malformed): every
+    /// pack was kept, exit 3.
+    inconclusive: bool,
     /// Packs allowed to go, deleted by `finish`.
     pending: Vec<(String, String)>,
     /// Index files allowed to go, deleted by `finish` only once HEAD's index list no longer names them (its CAS won).
@@ -525,10 +528,22 @@ impl Gate {
                 },
             }
         }
+        if keep_all {
+            st.inconclusive = true;
+        }
         // (tests: index/ listed again and HEAD read again, the packs not yet deleted)
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_RELIST");
         let mut first = true;
+        let mut since_check = 0usize;
         for (hex, key) in pending {
+            // (a long run of deletes: the lease checked (renewed) every 500, so one taken over stops them)
+            since_check += 1;
+            if since_check >= 500 {
+                since_check = 0;
+                if !st.lease_lost && !still_ours() {
+                    st.lease_lost = true;
+                }
+            }
             // (the reduced wait: HEAD read again before every pack delete, a tripwire for a writer that shouldn't be
             //  there; once it moved, every pack left is kept, exit 3)
             if !st.head_moved && reduced && !self.head_is(&expect) {
@@ -1192,7 +1207,12 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         r.map_err(|e| stop("prune-failed", format!("the prune stopped ({e}); the repository is readable, run again")))?;
         // (unused packs are marked, and deleted only by a later run, unless --immediate)
         pending |= !st.packs_kept.is_empty() || !popts.instant_delete || left_unused;
-        if st.lease_lost {
+        if st.inconclusive && !st.lease_lost && !st.head_moved {
+            drop(st);
+            out.put("error", "relist-inconclusive");
+            out.say("index/ or HEAD couldn't be read (or HEAD is malformed) right before the pack deletes: every pack was kept; run again");
+            code = 3;
+        } else if st.lease_lost {
             drop(st);
             out.put("error", "lease-lost");
             out.say("the volume's lease was taken over after this prune's compare-and-swap: nothing more was deleted");

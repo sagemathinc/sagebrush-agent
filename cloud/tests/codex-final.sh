@@ -1887,7 +1887,7 @@ itemct3() { # (#1008) uploads that start failing part-way through a push (as whe
   # push exits non-zero and HEAD doesn't move; a later push with working ones completes
   needhooks || return 1
   local g; g=$(gen_n) || return 1
-  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
+  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/big$i; done
   SB_TEST_FAIL_PACK=2 $SBH push A > ct.out 2> ct.err && { fail "a push whose second pack upload failed succeeded"; return 1; }
   [ "$(gen_n)" = "$g" ] || { fail "a failed push moved HEAD ($g -> $(gen_n))"; return 1; }
   expect 0 $B push A || return 1
@@ -3382,7 +3382,7 @@ itemrp1() { # a fresh index file around old packs isn't reused: an interrupted p
             # publishes (exit 0), HEAD verifies and pulls byte for byte
   needhooks || return 1
   local g0 landed=0 f; g0=$(gen_n) || return 1
-  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
+  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/big$i; done
   packs > pb.txt || return 1
   for f in 2 3 4 5; do
     SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
@@ -3394,7 +3394,7 @@ itemrp1() { # a fresh index file around old packs isn't reused: an interrupted p
   [ "$(gen_n)" -gt "$g0" ] || { fail "HEAD didn't move"; return 1; }
   expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
   rm -rf P && expect 0 $B pull --to P || return 1
-  for i in 1 2 3; do cmp -s P/big$i A/big$i || { fail "big$i differs after the pull"; return 1; }; done
+  for i in 1 2 3 4 5 6; do cmp -s P/big$i A/big$i || { fail "big$i differs after the pull"; return 1; }; done
 }
 
 itemrq1() { # an old orphan index file doesn't block a push: a push killed after its packs and index file are stored, before
@@ -4222,7 +4222,7 @@ itemyo1() { # a young orphan is reused: an interrupted push leaves packs, the re
             # it names was checked as stored; HEAD verifies and pulls byte for byte
   needhooks || return 1
   local landed=0 f
-  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/yo$i; done
+  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/yo$i; done
   packs > pb.txt || return 1
   for f in 2 3 4 5; do
     SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
@@ -4232,7 +4232,7 @@ itemyo1() { # a young orphan is reused: an interrupted push leaves packs, the re
   s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort > yo-pre.txt
   SBCLOUD_TRACE=1 $SBH --json push A > yo.json 2> yo.err || { tail -n 3 yo.err; fail "the resumed push failed"; return 1; }
   ! grep -q "orphan index file(s) not loaded" yo.err || { fail "the young repair file wasn't loaded"; return 1; }
-  [ "$(jget yo.json summary.data_added)" -lt 36000000 ] || { fail "nothing was reused"; return 1; }
+  [ "$(jget yo.json summary.data_added)" -lt 72000000 ] || { fail "nothing was reused"; return 1; }
   local new; new=$(comm -13 yo-pre.txt <(s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort))
   for i in $new; do s3 get HEAD | grep -q "$i" || { fail "HEAD doesn't name index file $i the push wrote and loaded"; return 1; }; done
   verified A
@@ -4425,7 +4425,7 @@ itemrr5() { # HEAD malformed while a prune waits after its index deletes (before
   waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the prune never paused"; return 1; }
   packs > pk0.txt; printf '{"snapshot": ' > bad.head; s3 put HEAD bad.head || { touch "$hq.go"; wait $pq; return 1; }
   touch "$hq.go"; wait $pq; rc=$?
-  [ $rc = 0 ] || [ $rc = 3 ] || { fail "the prune exited $rc"; return 1; }
+  [ $rc = 3 ] || { fail "the prune exited $rc, wanted 3 (everything kept, the re-check inconclusive)"; return 1; }
   cmp -s pk0.txt <(packs) || { fail "a pack was deleted with HEAD malformed: $(comm -23 pk0.txt <(packs) | head -2)"; return 1; }
   [ "$(jget pr.json prune_result.packs_kept.index-unread)" -ge 1 ] 2>/dev/null || { fail "packs not kept as index-unread: $(jget pr.json prune_result.packs_kept)"; return 1; }
   echo "(rr5) HEAD malformed: prune exit $rc, packs kept $(jget pr.json prune_result.packs_kept), none deleted"
@@ -4435,7 +4435,7 @@ itemac1() { # a pack an added (repair) index file names, removed between the res
             # refused (exit 3), HEAD unchanged, every index file kept
   needhooks || return 1
   local landed=0 f hk="$PWD/pause-head" pid rc g0
-  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/ac$i; done
+  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/ac$i; done
   packs > pb.txt || return 1
   for f in 2 3 4 5; do
     SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
@@ -4813,7 +4813,7 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
             # the whole folder), and the resumed push commits every byte
   needhooks || return 1
   local g k n; g=$(gen)
-  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
+  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/big$i; done
   packs > pb.txt || { fail "listing packs failed"; return 1; }
   # (uploads run concurrently: a failure injected at pack N can cancel the packs still in flight before it, so a
   #  push failed early may store nothing. The failure moves later until one stored something to adopt)

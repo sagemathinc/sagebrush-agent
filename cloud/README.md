@@ -313,7 +313,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   base in `bases/`. A base that can't be read through HEAD's list (one this repair rejected, HEAD put back by hand,
   or its snapshot file gone) can't be used: without it a local edit can't be told from a stale copy, nor HEAD's deletion from a local addition. So
   `pull` (into a folder with files, or into a path inside one: a single file, or a sub-path, with or without
-  `--delete`, is checked against the nearest synced folder at or above the target), `sync` and `push --keep-both`
+  `--delete`, is checked against the nearest synced folder at or above the target; a folder registered with no base
+  yet, whose own pull never finished, is treated as an unregistered folder), `sync` and `push --keep-both`
   exit 1 with `error` `base-not-in-head` before
   anything is restored, merged, deleted or written. HEAD moved back past a folder's base usually means someone else
   changed the volume. The ways out, also in the message:

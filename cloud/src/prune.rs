@@ -595,7 +595,13 @@ impl Gate {
                 continue;
             }
             match self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
-                true => st.index_deleted += 1,
+                true => {
+                    st.index_deleted += 1;
+                    if st.index_deleted == 1 {
+                        // (tests: one index file deleted, the others not yet)
+                        test_pause("SBCLOUD_TEST_PAUSE_AFTER_FIRST_INDEX_DELETE");
+                    }
+                }
                 false => {
                     st.deleted_index.remove(&hex);
                     self.keep(&mut st, "index", &key, "refused");

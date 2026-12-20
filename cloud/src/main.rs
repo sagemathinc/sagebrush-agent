@@ -104,6 +104,9 @@ enum Cmd {
     Pull {
         path: Option<String>,
         #[arg(long)] to: Option<PathBuf>,
+        /// Also remove what the target has that the pulled version doesn't. Into a synced folder, or a path inside
+        /// one, it is refused (base-not-in-head) when that folder's base can't be used; a folder registered with no
+        /// base yet (its pull never finished) is treated as an unregistered folder: the pull goes ahead
         #[arg(long)] delete: bool,
         #[arg(long)] plan: bool,
         /// A past version: HEAD~N, a snapshot id, base:DIR (default HEAD)

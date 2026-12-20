@@ -184,20 +184,31 @@ fn rank(c: &mut [Cand]) {
         .then(a.id.cmp(&b.id)));
 }
 
-/// The snapshots folders registered as their bases (bases/*.json); a record that can't be read is skipped.
-fn registered_bases(op: &opendal::Operator) -> std::collections::BTreeSet<String> {
+/// The snapshots folders registered as their bases (bases/*.json). A registration ranks a candidate, so one that can't
+/// be read (the listing, or a record that exists and fails to read) is an error: a read that failed once must never
+/// steer the choice toward an older leaf. A record gone between the listing and its read (unregistered meanwhile) is
+/// skipped, and so is one that reads but isn't a record (no `base`): that reads the same every time.
+fn registered_bases(op: &opendal::Operator) -> Result<std::collections::BTreeSet<String>> {
     rt().block_on(async {
         let mut out = std::collections::BTreeSet::new();
-        let Ok(list) = op.list("bases/").await else { return out };
+        let list = op.list("bases/").await.map_err(|e| anyhow!("listing bases/: {e}"))?;
         for e in list.iter().filter(|e| e.path().ends_with(".json")) {
-            if let Ok(b) = op.read(e.path()).await {
-                if let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()
-                    .and_then(|v| v.get("base").and_then(|x| x.as_str()).map(str::to_string)) {
-                    out.insert(base);
-                }
+            // (tests, hooks build only: SBCLOUD_TEST_FAIL_BASE_READ=<text> fails the read of a record whose key holds it)
+            #[cfg(feature = "test-index-hooks")]
+            if std::env::var("SBCLOUD_TEST_FAIL_BASE_READ").is_ok_and(|t| !t.is_empty() && e.path().contains(&t)) {
+                bail!("reading {}: injected read failure (test)", e.path());
+            }
+            let b = match op.read(e.path()).await {
+                Ok(b) => b,
+                Err(x) if x.kind() == opendal::ErrorKind::NotFound => continue,
+                Err(x) => bail!("reading {}: {x}", e.path()),
+            };
+            if let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()
+                .and_then(|v| v.get("base").and_then(|x| x.as_str()).map(str::to_string)) {
+                out.insert(base);
             }
         }
-        out
+        Ok(out)
     })
 }
 
@@ -213,6 +224,12 @@ fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[Strin
     let v = verified(repo, c, level);
     prune::set_index_allow(None);
     let v = v?;
+    // (an index file of the list that couldn't be read: the list about to be published isn't known to be whole, even
+    //  with zero problems (the others covered the snapshot this time). Fail closed: nothing is published on it)
+    if let Some(f) = v.unreadable_index_files.first() {
+        return Err(prune::stop_err("read-failed", format!("an index file of the list that would be published couldn't \
+            be read while verifying snapshot {} ({f}); nothing was written. Run it again", short(&c.id))));
+    }
     if v.problems.iter().any(|p| p.contains(") can't be read: ") || p.to_lowercase().contains("error reading pack")) {
         return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be read in full against the list that \
             would be published ({}); nothing was written. Run it again", short(&c.id), why(&v))));
@@ -580,7 +597,14 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             the snapshot a repair would choose can't be known: nothing was written and nothing rejected. Run it again; a \
             file that never reads is for a person to look at", short(u))));
     }
-    let bases = registered_bases(&s.op);
+    let bases = match registered_bases(&s.op) {
+        Ok(b) => b,
+        Err(e) => {
+            out.put("applied", false);
+            return Err(prune::stop_err("read-failed", format!("the folders' base registrations couldn't all be read ({e}), \
+                and they rank candidates of the same depth: nothing was written and nothing rejected. Run it again")));
+        }
+    };
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
     let depth = depths(&parents, &forgotten.depths());
     let with_children: std::collections::BTreeSet<String> = parents.values().flatten().cloned().collect();

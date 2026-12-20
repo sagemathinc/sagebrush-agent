@@ -4524,6 +4524,174 @@ itemrc3() { # (#1211) the lease taken over after the reclaim's index deletes, be
   verified A
 }
 
+itemrc4() { # (#1211) a push stopped AFTER writing its snapshot (10500 files, so a prune keeps its index file as it is),
+            # aged past the bound: prune --reclaim --apply removes nothing that snapshot needs (the reclaim is held, or
+            # plans nothing); afterwards that snapshot's index file(s) and every pack the push stored are still there
+            # (or retention removed the snapshot), a second prune exits 0, and HEAD verifies in full
+  needhooks || return 1
+  local bq="$PWD/pause-rc4" p s0 snap rc
+  rm -rf OL hl && mkdir -p OL hl/home && chmod 700 hl/home || return 1
+  python3 -c 'import sys
+for i in range(10500): open(f"{sys.argv[1]}/f{i}", "w").write(f"rc4-{i}\n")' OL || return 1
+  s3 list repo/snapshots/ | awk '{print $1}' | sed 's#.*/##' | sort > s0.txt; s3 list repo/index/ | awk '{print $1}' | sed 's#.*/##' | sort > oi0.txt; packs > op0.txt
+  rm -f "$bq".*
+  HOME=$PWD/hl/home SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$bq" $SBH push OL --force > op.out 2>&1 & p=$!
+  waitpause "$bq" $p || { kill $p 2>/dev/null; wait $p; fail "the push never reached HEAD"; return 1; }
+  kill -9 $p; wait $p 2>/dev/null
+  comm -13 op0.txt <(packs) | cut -d' ' -f1 > orphan-packs.txt
+  snap=$(comm -13 s0.txt <(s3 list repo/snapshots/ | awk '{print $1}' | sed 's#.*/##' | sort) | head -1)
+  [ -n "$snap" ] || { fail "the stopped push wrote no snapshot"; return 1; }
+  local orphan; orphan=$(comm -13 oi0.txt <(s3 list repo/index/ | awk '{print $1}' | sed 's#.*/##' | sort) | tr '\n' ' ')
+  aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err; rc=$?
+  [ $rc = 0 ] || { fail "prune --reclaim --apply exited $rc: $(tail -n 2 rc.err)"; return 1; }
+  echo "(rc4) reclaim: $(jget rc.json reclaim); the stopped push's index file(s) left: $(for o in $orphan; do s3 list repo/index/ | grep -c "$o"; done | tr '\n' ' ')"
+  aged 4d $SBH --json prune "$SBCLOUD_NAME" --apply > rc2.json 2> rc2.err; rc=$?
+  [ $rc = 0 ] || { fail "the next prune exited $rc: $(tail -n 2 rc2.err)"; return 1; }
+  if s3 list repo/snapshots/ | grep -q "$snap"; then
+    # (its data: the stopped push's index file(s) still listed and every pack it stored still stored. It isn't
+    #  pullable by --rev: HEAD's list is the volume's index, and it names no file of that push)
+    local o; for o in $orphan; do s3 list repo/index/ | grep -q "$o" || { fail "the stopped push's snapshot is stored but its index file $o is gone"; return 1; }; done
+    [ -z "$(comm -23 <(sort orphan-packs.txt) <(packs | cut -d' ' -f1 | sort))" ] \
+      || { fail "the stopped push's snapshot is stored but $(comm -23 <(sort orphan-packs.txt) <(packs | cut -d' ' -f1 | sort) | wc -l) of its packs are gone"; return 1; }
+    echo "(rc4) the stopped push's snapshot is still stored, with its index file(s) and all $(wc -l < orphan-packs.txt) packs"
+  else
+    echo "(rc4) the stopped push's snapshot was removed by retention"
+  fi
+  verified A
+}
+
+itemrc5() { # (#1211) two stopped pushes past the bound; the lease taken over after the reclaim's FIRST index delete: the
+            # other index file and every pack stay (the index listing and the packs at the pause and after are the
+            # same), exit 3 (lease-lost), the new holder's lease untouched; HEAD verifies in full
+  needhooks || return 1
+  local hq="$PWD/pause-rc5" pq rc o1 o2
+  o1=$(orphan_push) || return 1; o2=$(orphan_push) || return 1
+  [ -n "$o1" ] && [ -n "$o2" ] || { fail "two stopped pushes didn't leave two index files"; return 1; }
+  rm -f "$hq".*
+  SBCLOUD_TEST_PAUSE_AFTER_FIRST_RECLAIM_INDEX_DELETE="$hq" aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err & pq=$!
+  waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the reclaim deleted no index file (never paused)"; return 1; }
+  s3 list repo/index/ | awk '{print $1}' | sort > ix0.txt; packs > pk0.txt
+  { grep -q "$o1" ix0.txt || grep -q "$o2" ix0.txt; } || { touch "$hq.go"; wait $pq; fail "no second planned index file left at the pause"; return 1; }
+  printf '{"holder":"someone else"}' > other.lock && s3 put prune.lock other.lock || { touch "$hq.go"; wait $pq; return 1; }
+  touch "$hq.go"; wait $pq; rc=$?
+  [ $rc = 3 ] && [ "$(jget rc.json error)" = lease-lost ] || { fail "the reclaim exited $rc, error $(jget rc.json error)"; return 1; }
+  cmp -s ix0.txt <(s3 list repo/index/ | awk '{print $1}' | sort) || { fail "an index file was deleted after the lease was lost"; return 1; }
+  cmp -s pk0.txt <(packs) || { fail "a pack was deleted after the lease was lost"; return 1; }
+  cmp -s other.lock <(s3 get prune.lock) || { fail "the new holder's lease was changed"; return 1; }
+  s3 delete prune.lock
+  verified A
+}
+
+itemrc6() { # (#1211) with the reduced wait (so the prune's rewrite leaves the stopped push's packs to the reclaim), the
+            # lease taken over after the reclaim's FIRST pack delete: exactly that pack deleted, the rest kept, exit 3
+            # (lease-lost). The packs left, named by no index file now, are collected by a later prune --reclaim once
+            # eligible (kept while a 7-day lock age isn't past, removed past it); HEAD verifies in full
+  needhooks || return 1
+  local hq="$PWD/pause-rc6" pq rc o n0 n1
+  o=$(orphan_push) || return 1
+  rm -f "$hq".*; n0=$(packs | wc -l)
+  SBCLOUD_TEST_PAUSE_AFTER_FIRST_RECLAIM_PACK_DELETE="$hq" aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --immediate --no-push-in-flight > rc.json 2> rc.err & pq=$!
+  waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the reclaim deleted no pack (never paused): $(tail -n 2 rc.err)"; return 1; }
+  packs > pk0.txt
+  printf '{"holder":"someone else"}' > other.lock && s3 put prune.lock other.lock || { touch "$hq.go"; wait $pq; return 1; }
+  touch "$hq.go"; wait $pq; rc=$?
+  [ $rc = 3 ] && [ "$(jget rc.json error)" = lease-lost ] || { fail "the reclaim exited $rc, error $(jget rc.json error)"; return 1; }
+  [ "$(jget rc.json reclaim.packs_deleted)" = 1 ] && cmp -s pk0.txt <(packs) || { fail "deleted $(jget rc.json reclaim.packs_deleted) pack(s), or one after the takeover"; return 1; }
+  s3 delete prune.lock
+  # (the packs left: no index file names them now. A later reclaim keeps them while not eligible (a 7-day lock age
+  #  needs more than 9 days) and removes them once eligible)
+  local left; left=$(comm -12 <(cut -d' ' -f1 orphan-packs.txt | sort) <(packs | cut -d' ' -f1 | sort) | wc -l)
+  [ "$left" -ge 1 ] || { fail "no pack of the stopped push was left to collect"; return 1; }
+  aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --lock-age 7d > rc2.json 2> rc2.err || { fail "the later reclaim (lock age 7d) exited $?: $(tail -n 2 rc2.err)"; return 1; }
+  [ "$(comm -12 <(cut -d' ' -f1 orphan-packs.txt | sort) <(packs | cut -d' ' -f1 | sort) | wc -l)" = "$left" ] \
+    || { fail "a leftover pack was removed before it was eligible (lock age 7d at 4 days)"; return 1; }
+  aged 10d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --lock-age 7d > rc3.json 2> rc3.err || { fail "the later reclaim at 10 days exited $?: $(tail -n 2 rc3.err)"; return 1; }
+  [ -z "$(comm -12 <(cut -d' ' -f1 orphan-packs.txt | sort) <(packs | cut -d' ' -f1 | sort))" ] \
+    || { fail "leftover packs of the interrupted reclaim are still stored once eligible: $(jget rc3.json reclaim)"; return 1; }
+  echo "(rc6) lease lost after the first reclaim pack delete: 1 deleted, exit 3; $left left, kept at 4 days (lock age 7d), collected at 10 days"
+  verified A
+}
+
+itemrc7() { # (#1211) the bucket refuses the index file's delete (its lock): that file stays, and so does every pack it
+            # names, in the same run; exit 0; HEAD verifies in full
+  needhooks || return 1
+  local o; o=$(orphan_push) || return 1
+  SBCLOUD_TEST_REFUSE_DELETE=index aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --immediate --no-push-in-flight > rc.json 2> rc.err \
+    || { fail "the reclaim exited $?: $(tail -n 2 rc.err)"; return 1; }
+  s3 list repo/index/ | grep -q "$o" || { fail "the refused index file is gone"; return 1; }
+  [ "$(jget rc.json reclaim.packs)" -ge 1 ] || { fail "the reclaim planned no pack (the row can't tell): $(jget rc.json reclaim)"; return 1; }
+  [ -z "$(comm -23 <(cut -d' ' -f1 orphan-packs.txt | sort) <(packs | cut -d' ' -f1 | sort))" ] \
+    || { fail "a pack the refused index file names was deleted"; return 1; }
+  echo "(rc7) index delete refused: the file and its $(wc -l < orphan-packs.txt) pack(s) kept, $(jget rc.json reclaim.packs) planned"
+  verified A
+}
+
+itemrc8() { # (#1211) HEAD names a planned index file by the time the reclaim deletes (adopted since its plan): nothing is
+            # deleted, exit 3 (reclaim-inconclusive); HEAD verifies in full
+  needhooks || return 1
+  local hq="$PWD/pause-rc8" pq rc o
+  o=$(orphan_push) || return 1
+  rm -f "$hq".*
+  SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_INDEX="$hq" aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err & pq=$!
+  waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the reclaim never reached its index deletes"; return 1; }
+  s3 get HEAD | python3 -c 'import json,sys;h=json.load(sys.stdin);h["index"]=sorted(set(h["index"])|{sys.argv[1]});print(json.dumps(h))' "$o" > adopted.head \
+    && s3 put HEAD adopted.head || { touch "$hq.go"; wait $pq; return 1; }
+  touch "$hq.go"; wait $pq; rc=$?
+  [ $rc = 3 ] && [ "$(jget rc.json error)" = reclaim-inconclusive ] || { fail "the reclaim exited $rc, error $(jget rc.json error)"; return 1; }
+  s3 list repo/index/ | grep -q "$o" || { fail "the index file HEAD now names was deleted"; return 1; }
+  verified A
+}
+
+itemrc9() { # (#1211) the lock age is honoured: a stopped push 8 days old with --lock-age 7d (eligible only past 9 days)
+            # is not reclaimed; at 10 days it is
+  needhooks || return 1
+  local o; o=$(orphan_push) || return 1
+  aged 8d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --lock-age 7d > rc.json 2> rc.err || { fail "at 8 days: exit $?: $(tail -n 2 rc.err)"; return 1; }
+  [ "$(jget rc.json reclaim.index_files)" = 0 ] && s3 list repo/index/ | grep -q "$o" || { fail "reclaimed at 8 days with a 7-day lock age: $(jget rc.json reclaim)"; return 1; }
+  aged 10d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --lock-age 7d > rc.json 2> rc.err || { fail "at 10 days: exit $?: $(tail -n 2 rc.err)"; return 1; }
+  s3 list repo/index/ | grep -q "$o" && { fail "not reclaimed at 10 days with a 7-day lock age: $(jget rc.json reclaim)"; return 1; }
+  echo "(rc9) lock age 7d: kept at 8 days, reclaimed at 10"
+  verified A
+}
+
+itemrc10() { # (#1211) HEAD rewritten at the reclaim's pack pause to name an index file it just deleted (adopted
+             # meanwhile): no pack is deleted, exit 3 (reclaim-inconclusive); with HEAD put back, it verifies in full
+  needhooks || return 1
+  local hq="$PWD/pause-rc10" pq rc o
+  o=$(orphan_push) || return 1
+  s3 get HEAD > h0.head || return 1
+  rm -f "$hq".*
+  SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_PACKS="$hq" aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --immediate --no-push-in-flight > rc.json 2> rc.err & pq=$!
+  waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the reclaim never reached its packs"; return 1; }
+  s3 get HEAD > h1.head; packs > pk0.txt
+  python3 -c 'import json,sys;h=json.load(open(sys.argv[1]));h["index"]=sorted(set(h["index"])|{sys.argv[2]});print(json.dumps(h))' h1.head "$o" > adopted.head \
+    && s3 put HEAD adopted.head || { touch "$hq.go"; wait $pq; return 1; }
+  touch "$hq.go"; wait $pq; rc=$?
+  [ $rc = 3 ] && [ "$(jget rc.json error)" = reclaim-inconclusive ] || { fail "the reclaim exited $rc, error $(jget rc.json error)"; return 1; }
+  cmp -s pk0.txt <(packs) || { fail "a pack was deleted though HEAD named a reclaimed file"; return 1; }
+  s3 put HEAD h1.head || return 1
+  verified A
+}
+
+itemrcc() { # (#1211) a folder registers s2 as its base, then HEAD is moved back to s1, so s2's index file is named
+            # by no HEAD; aged 4 days: --reclaim --apply may delete that index file, but both of s2's packs stay (the
+            # prune covered them in HEAD's index first), and survive the next prune; HEAD verifies
+  local p0 i0 s2packs
+  s3 get HEAD > h1.head || return 1
+  packs | cut -d' ' -f1 | sort > p0.txt
+  echo s2-data-$RANDOM > A/s2file && head -c 200000 /dev/urandom > A/s2big && expect 0 $B push A || return 1
+  comm -13 p0.txt <(packs | cut -d' ' -f1 | sort) > s2packs.txt
+  [ -s s2packs.txt ] || { fail "s2 stored no pack"; return 1; }
+  s3 put HEAD h1.head || return 1
+  aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err || { fail "prune --reclaim exited $?: $(tail -n 2 rc.err)"; return 1; }
+  [ -z "$(comm -23 s2packs.txt <(packs | cut -d' ' -f1 | sort))" ] || { fail "a pack of s2 (a registered base) was reclaimed: $(jget rc.json reclaim)"; return 1; }
+  aged 4d $SBH --json prune "$SBCLOUD_NAME" --apply > rc2.json 2> rc2.err || { fail "the next prune exited $?: $(tail -n 2 rc2.err)"; return 1; }
+  [ -z "$(comm -23 s2packs.txt <(packs | cut -d' ' -f1 | sort))" ] || { fail "a pack of s2 (a registered base) didn't survive the next prune"; return 1; }
+  echo "(rcc) s2's $(wc -l < s2packs.txt) pack(s) kept; reclaim: $(jget rc.json reclaim.index_files_deleted) index file(s) deleted"
+  $B --json repair-head > rh.json 2> /dev/null
+  [ "$(jget rh.json head_found.state)" = ok ] || { fail "HEAD fails full verification"; return 1; }
+}
+
 itemdd1() { # a snapshot is rejected only on proven missing data: every byte the newest needs is stored, but its blob's
             # only good entry is in a file naming another pack that is gone, and an orphan file maps the same blob to a
             # deleted pack. Both reads fail, yet it isn't rolled back past: the dry run and --apply stop with
@@ -5243,7 +5411,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -5255,4 +5423,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

@@ -702,8 +702,10 @@ struct ReclaimPlan {
 }
 
 fn reclaim_plan(head: &BTreeSet<String>, files: &BTreeMap<String, (Option<i64>, Option<BTreeSet<String>>)>,
-                packs: &BTreeMap<String, Option<i64>>, now: i64, bound: i64) -> ReclaimPlan {
-    let old = |t: &Option<i64>| t.is_some_and(|t| now - t >= bound);
+                packs: &BTreeMap<String, Option<i64>>, now: i64, bound: i64, threshold: i64) -> ReclaimPlan {
+    // (old enough: past the reclaim's own bound AND deletable as any unreferenced object is (`Ages::may_delete`: past
+    //  max(grace, lock age + margin), so a locked layout's lock age is waited out too)
+    let old = |t: &Option<i64>| t.is_some_and(|t| now - t >= bound && (now - t > threshold || (threshold == 0 && now - t >= 0)));
     let candidate = |f: &String, (m, ps): &(Option<i64>, Option<BTreeSet<String>>)| -> bool {
         !head.contains(f) && old(m) && ps.as_ref().is_some_and(|ps| ps.iter().all(|p| packs.get(p).map_or(true, old)))
     };
@@ -712,9 +714,32 @@ fn reclaim_plan(head: &BTreeSet<String>, files: &BTreeMap<String, (Option<i64>, 
         return ReclaimPlan { inconclusive: Some(format!("index file {} couldn't be read", short(f))), ..Default::default() };
     }
     let kept: BTreeSet<&String> = files.iter().filter(|(f, _)| !index.contains(*f)).flat_map(|(_, (_, ps))| ps.iter().flatten()).collect();
-    let packs: BTreeSet<String> = index.iter().flat_map(|f| files[f].1.iter().flatten())
+    let mut out: BTreeSet<String> = index.iter().flat_map(|f| files[f].1.iter().flatten())
         .filter(|p| !kept.contains(p) && packs.get(*p).is_some_and(old)).cloned().collect();
-    ReclaimPlan { index, packs, inconclusive: None }
+    // (and a stored pack no listed index file names at all, past the same bounds: what an interrupted reclaim (its
+    //  index files deleted, its lease lost before the packs) or a push that stopped before writing any index file
+    //  left. Rustic's prune marks such packs only when it rewrites some index file, so they could stay for ever)
+    let named: BTreeSet<&String> = files.values().flat_map(|(_, ps)| ps.iter().flatten()).collect();
+    out.extend(packs.iter().filter(|(p, t)| !named.contains(p) && old(t)).map(|(p, _)| p.clone()));
+    ReclaimPlan { index, packs: out, inconclusive: None }
+}
+
+/// The re-check right before the reclaim's pack deletes (pure, unit-tested): from HEAD's list now (`head_index`), the
+/// files planned for removal, the files the plan knew (`known`), the index ids listed now and a reader of a file's
+/// packs, the packs to keep (every pack a file written since the plan names) and why nothing may be deleted, if so:
+/// HEAD naming a planned file, or a new file that can't be read. A known id listed again is skipped: index files are
+/// content-addressed, so one deleted and written again names the same packs (and HEAD naming it is caught above).
+fn relist_decision<T>(head_index: &[String], planned: &BTreeSet<String>, known: &BTreeMap<String, T>, listed: &[String],
+                      read: &dyn Fn(&str) -> Option<BTreeSet<String>>) -> (BTreeSet<String>, Option<String>) {
+    let mut keep = BTreeSet::new();
+    let mut why = head_index.iter().find(|f| planned.contains(*f)).map(|f| format!("HEAD now names index file {}", short(f)));
+    for id in listed.iter().filter(|id| !known.contains_key(*id)) {
+        match read(id) {
+            Some(p) => keep.extend(p),
+            None => why = why.or(Some(format!("index file {} (written since the plan) couldn't be read", short(id)))),
+        }
+    }
+    (keep, why)
 }
 
 /// The reclaim (`prune --reclaim`): under the prune's lease, after it. Index files no HEAD names can belong to a push
@@ -748,10 +773,48 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     let (pack_list, sizes) = pack_ages(&s.op)?;
     let pack_keys: BTreeMap<String, String> = pack_list.keys().filter_map(|k| k.rsplit('/').next().map(|h| (h.to_string(), k.clone()))).collect();
     let packs: BTreeMap<String, Option<i64>> = pack_list.iter().filter_map(|(k, (m, _))| k.rsplit('/').next().map(|h| (h.to_string(), ts(m)))).collect();
-    let plan = reclaim_plan(&head_ids, &files, &packs, now.as_second(), bound);
+    let mut plan = reclaim_plan(&head_ids, &files, &packs, now.as_second(), bound, o.ages.threshold());
+    // (a snapshot file outside HEAD's history and not forgotten (a push that stopped after writing it) may need what a
+    //  planned file names: rustic's prune keeps a large index file as it is, so its packs can stay named only there.
+    //  Each such snapshot is verified (index level) against the files that would remain; one that doesn't verify holds
+    //  the whole reclaim until retention drops it. A verify that fails to read: nothing is reclaimed, exit 3)
+    let mut held: Vec<String> = vec![];
+    if !plan.index.is_empty() {
+        let (fl, _) = read_forgotten(&s.op)?;
+        let forgotten = fl.ids();
+        let all: BTreeMap<String, SnapshotFile> = repo.get_all_snapshots().map_err(|e| anyhow!("reading the snapshots: {e}"))?
+            .into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect();
+        let mut history: BTreeSet<String> = BTreeSet::new();
+        let mut cur = Some(head.snapshot.clone());
+        while let Some(c) = cur.filter(|c| history.insert(c.clone())) {
+            let parent = all.get(&c).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
+            cur = retention::next_in_history(&c, parent.as_deref(), &forgotten, &fl.chain, &mut |p| Ok(all.contains_key(p)))?.0;
+        }
+        let remaining: BTreeSet<String> = files.keys().filter(|f| !plan.index.contains(*f)).cloned().collect();
+        for (id, snap) in all.iter().filter(|(id, _)| !history.contains(*id) && !forgotten.contains(*id)) {
+            set_index_allow(Some(remaining.clone()));
+            let v = repo.verify_snapshot(snap.tree, false);
+            set_index_allow(None);
+            match v {
+                Ok(v) if v.problem_count == 0 && v.unreadable_index_files.is_empty() => {}
+                Ok(v) if v.unreadable_index_files.is_empty() => held.push(id.clone()),
+                _ => {
+                    plan = ReclaimPlan { inconclusive: Some(format!("snapshot {} couldn't be verified", short(id))), ..Default::default() };
+                    break;
+                }
+            }
+        }
+        if !held.is_empty() && plan.inconclusive.is_none() {
+            plan = ReclaimPlan::default();
+        }
+    }
     let bytes: u64 = plan.packs.iter().filter_map(|p| pack_keys.get(p)).filter_map(|k| sizes.get(k)).sum();
     let mut result = serde_json::json!({ "bound_hours": bound / 3600, "index_files": plan.index.len(), "packs": plan.packs.len(),
-        "bytes": bytes, "applied": false, "index_files_deleted": 0, "packs_deleted": 0 });
+        "bytes": bytes, "applied": false, "index_files_deleted": 0, "packs_deleted": 0, "held_for_snapshots": held });
+    if !held.is_empty() {
+        out.say(format!("reclaim held: {} snapshot(s) outside HEAD's history still need what it would remove (retention \
+            drops them later): {}", held.len(), held.iter().map(|h| short(h)).collect::<Vec<_>>().join(", ")));
+    }
     if let Some(why) = &plan.inconclusive {
         result["inconclusive"] = serde_json::json!(why);
         out.put("reclaim", &result);
@@ -767,60 +830,88 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     };
     let still_ours = || lease.renew().is_ok();
     let mut lost = false;
+    let mut inconclusive: Option<String> = None;
     let (mut index_deleted, mut packs_deleted) = (0u64, 0u64);
-    for id in &plan.index {
+    // (a delete, as rustic's through the gate: SBCLOUD_TEST_REFUSE_DELETE=index (or data), hooks build only, makes the
+    //  bucket refuse it, as a lock does. Ok(false): refused)
+    let delete = |key: &str| -> Result<bool> {
+        #[cfg(feature = "test-index-hooks")]
+        if std::env::var("SBCLOUD_TEST_REFUSE_DELETE").is_ok_and(|k| key.contains(&format!("/{k}/"))) {
+            return Ok(false);
+        }
+        match rt().block_on(s.op.delete(key)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(true),
+            Err(e) if refused(&e) => Ok(false),
+            Err(e) => Err(stop("delete-failed", format!("deleting {key}: {e}; run again"))),
+        }
+    };
+    test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_INDEX");
+    // (HEAD read again right before the first index delete: one that now names a planned file (adopted since the
+    //  plan), or can't be read, deletes nothing, exit 3)
+    match read_head(&s.op, "repo/") {
+        Ok(HeadRef { head: Some(h), .. }) if !crate::legacy_head(&h) => {
+            if let Some(f) = h.index.iter().find(|f| plan.index.contains(*f)) {
+                inconclusive = Some(format!("HEAD now names index file {}", short(f)));
+            }
+        }
+        _ => inconclusive = Some("HEAD couldn't be read again".to_string()),
+    }
+    // (an index file whose delete the bucket refuses stays, and so do the packs it names, in this run)
+    let mut refused_packs: BTreeSet<String> = BTreeSet::new();
+    for id in plan.index.iter().filter(|_| inconclusive.is_none()) {
+        // (the lease checked right before EVERY index delete)
         if !still_ours() {
             lost = true;
             break;
         }
         let Some(key) = index_keys.get(id) else { continue };
-        match rt().block_on(s.op.delete(key)) {
-            Ok(()) => index_deleted += 1,
-            Err(e) if refused(&e) => {}
-            Err(e) => return Err(stop("delete-failed", format!("deleting {key}: {e}; run again"))),
+        if delete(key)? {
+            index_deleted += 1;
+            if index_deleted == 1 {
+                // (tests: one index file deleted, the others not yet)
+                test_pause("SBCLOUD_TEST_PAUSE_AFTER_FIRST_RECLAIM_INDEX_DELETE");
+            }
+        } else {
+            refused_packs.extend(files.get(id).and_then(|(_, ps)| ps.clone()).unwrap_or_default());
         }
     }
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_PACKS");
     // (right before the pack deletes: index/ listed again and HEAD read again. A file written since the plan keeps
     //  the packs it names; one that can't be read, a listing that fails, or a HEAD that now names a reclaimed file
     //  keeps every pack, exit 3)
-    let mut keep: BTreeSet<String> = BTreeSet::new();
-    let mut inconclusive = None;
-    if !lost {
+    let mut keep: BTreeSet<String> = refused_packs;
+    if !lost && inconclusive.is_none() {
         match (list_meta(&s.op, "repo/index/"), read_head(&s.op, "repo/")) {
             (Ok(now_listed), Ok(HeadRef { head: Some(h), .. })) if !crate::legacy_head(&h) => {
-                if let Some(f) = h.index.iter().find(|f| plan.index.contains(*f)) {
-                    inconclusive = Some(format!("HEAD now names index file {}", short(f)));
-                }
-                for (k, _, _) in now_listed {
-                    let Some(id) = k.rsplit('/').next() else { continue };
-                    if files.contains_key(id) {
-                        continue;
-                    }
-                    match read_packs(id) {
-                        Some(p) => keep.extend(p),
-                        None => inconclusive = Some(format!("index file {} (written since the plan) couldn't be read", short(id))),
-                    }
+                let ids: Vec<String> = now_listed.iter().filter_map(|(k, _, _)| k.rsplit('/').next().map(str::to_string)).collect();
+                let (k, why) = relist_decision(&h.index, &plan.index, &files, &ids, &|id| read_packs(id));
+                keep.extend(k);
+                if why.is_some() {
+                    inconclusive = why;
                 }
             }
             _ => inconclusive = Some("index/ or HEAD couldn't be read again".to_string()),
         }
     }
     // (the lease checked after the re-list too, whether or not a pack is left to delete)
-    if !lost && !still_ours() {
+    if !lost && inconclusive.is_none() && !still_ours() {
         lost = true;
     }
     if !lost && inconclusive.is_none() {
         for p in plan.packs.iter().filter(|p| !keep.contains(*p)) {
+            // (the lease checked right before EVERY pack delete)
             if !still_ours() {
                 lost = true;
                 break;
             }
             let Some(key) = pack_keys.get(p) else { continue };
-            match rt().block_on(s.op.delete(key)) {
-                Ok(()) => packs_deleted += 1,
-                Err(e) if refused(&e) => {}
-                Err(e) => return Err(stop("delete-failed", format!("deleting {key}: {e}; run again"))),
+            if delete(key)? {
+                packs_deleted += 1;
+                if packs_deleted == 1 {
+                    // (tests: one pack deleted, the others not yet)
+                    test_pause("SBCLOUD_TEST_PAUSE_AFTER_FIRST_RECLAIM_PACK_DELETE");
+                }
             }
         }
     }
@@ -1707,6 +1798,24 @@ mod tests {
     }
 
     #[test]
+    fn the_reclaim_recheck_keeps_what_new_files_name_and_stops_on_head_or_unreadable() {
+        let set = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<BTreeSet<String>>();
+        let planned = set(&["old"]);
+        let known: BTreeMap<String, ()> = [("old".to_string(), ()), ("live".to_string(), ())].into_iter().collect();
+        let read = |id: &str| -> Option<BTreeSet<String>> {
+            match id { "new" => Some(["p2".to_string()].into_iter().collect()), _ => None }
+        };
+        let head = vec!["live".to_string()];
+        // (a file written since the plan keeps what it names; known files are skipped)
+        assert_eq!(relist_decision(&head, &planned, &known, &["live".into(), "new".into()], &read), (set(&["p2"]), None));
+        // (HEAD now naming a planned file: nothing may be deleted)
+        let h2 = vec!["live".to_string(), "old".to_string()];
+        assert!(relist_decision(&h2, &planned, &known, &["live".into()], &read).1.is_some());
+        // (a new file that can't be read: nothing may be deleted)
+        assert!(relist_decision(&head, &planned, &known, &["live".into(), "bad".into()], &read).1.is_some());
+    }
+
+    #[test]
     fn a_reclaim_removes_only_old_files_no_head_names_and_packs_only_they_name() {
         let h = 3600;
         let (now, bound) = (1000 * h, 90 * h);
@@ -1721,7 +1830,7 @@ mod tests {
         for (p, age) in [("p1", 500), ("shared", 200), ("p2", 100), ("p3", 10), ("p4", 20)] {
             packs.insert(p.into(), Some(now - age * h));
         }
-        let plan = reclaim_plan(&head, &files, &packs, now, bound);
+        let plan = reclaim_plan(&head, &files, &packs, now, bound, 0);
         // (the old file no HEAD names goes, and its own pack; the pack HEAD's file also names stays; a gone pack is
         //  nothing to delete; a younger file, or an old one with a young pack, stays with its pack)
         assert_eq!(plan, ReclaimPlan { index: set(&["old"]), packs: set(&["p2"]), inconclusive: None });
@@ -1730,19 +1839,28 @@ mod tests {
         // (a pack a younger file (a push in flight) names stays too)
         let mut f2 = files.clone();
         f2.insert("young2".into(), (Some(now - 5 * h), Some(set(&["p2"]))));
-        assert_eq!(reclaim_plan(&head, &f2, &packs, now, bound).packs, BTreeSet::new());
+        assert_eq!(reclaim_plan(&head, &f2, &packs, now, bound, 0).packs, BTreeSet::new());
         // (a listed file that can't be read: nothing at all)
         let mut f3 = files.clone();
         f3.insert("unreadable".into(), (Some(now - 5 * h), None));
-        let p3 = reclaim_plan(&head, &f3, &packs, now, bound);
+        let p3 = reclaim_plan(&head, &f3, &packs, now, bound, 0);
         assert!(p3.index.is_empty() && p3.packs.is_empty() && p3.inconclusive.is_some());
         // (a file or pack whose age isn't known is never old)
         let mut f4 = files.clone();
         f4.get_mut("old").unwrap().0 = None;
-        assert_eq!(reclaim_plan(&head, &f4, &packs, now, bound).index, BTreeSet::new());
+        assert_eq!(reclaim_plan(&head, &f4, &packs, now, bound, 0).index, BTreeSet::new());
         let mut pk = packs.clone();
         pk.insert("p2".into(), None);
-        assert_eq!(reclaim_plan(&head, &files, &pk, now, bound).index, BTreeSet::new());
+        assert_eq!(reclaim_plan(&head, &files, &pk, now, bound, 0).index, BTreeSet::new());
+        // (a pack no listed file names: gone once old, kept while young)
+        let mut pu = packs.clone();
+        pu.insert("loose_old".into(), Some(now - 100 * h));
+        pu.insert("loose_young".into(), Some(now - 10 * h));
+        let pl = reclaim_plan(&head, &files, &pu, now, bound, 0);
+        assert!(pl.packs.contains("loose_old") && !pl.packs.contains("loose_young"));
+        // (a lock age past the bound: the file (100 h) and its pack wait for it too; past it, they go)
+        assert_eq!(reclaim_plan(&head, &files, &packs, now, bound, 200 * h), ReclaimPlan::default());
+        assert_eq!(reclaim_plan(&head, &files, &packs, now, bound, 99 * h).index, set(&["old"]));
     }
 
     #[test]

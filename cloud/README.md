@@ -371,18 +371,28 @@ left alone with its packs. So what a crashed or refused push stored stays, using
 removes it.
 
 **`prune --reclaim`** (after the prune, under the same lease; a dry run without `--apply`, reporting `reclaim`:
-`index_files`, `packs`, `bytes`, `bound_hours`, and with `--apply` `index_files_deleted`, `packs_deleted`):
-- It removes the index files no HEAD names that are older than the age bound, the publish bound (42 h) plus the grace
-  (at least 48 h), on the storage server's clock, and whose packs are all gone or past the bound too. No push can
-  publish such a file, nor reuse its packs.
-- Then it lists `index/` again and reads HEAD again, and deletes the packs only those files named: never one any other
-  listed index file names (HEAD's, or a younger one's), never one younger than the bound, never one whose age isn't
-  known. Packs a prune's own rewrite has marked to delete go with the next prune.
-- Any listed index file it can't read, a HEAD that now names a file it removed, or an index file written since that it
-  can't read keeps everything: exit 3, `error` `reclaim-inconclusive`. The lease is checked before every delete and
-  after the re-list; once lost, nothing more is deleted: exit 3, `lease-lost`.
-- A snapshot a stopped push did write is retention's: HEAD's history doesn't reach it, so `forget` or `prune` drops it
-  once it is older than the VM-driven age, and its packs go with a later prune.
+`index_files`, `packs`, `bytes`, `bound_hours`, `held_for_snapshots`, and with `--apply` `index_files_deleted`,
+`packs_deleted`):
+- **Old enough** means past the age bound, the publish bound (42 h) plus the grace (at least 48 h), on the storage
+  server's clock, AND deletable as any unreferenced object is (past max(grace, lock age + margin), so `--lock-age` is
+  honoured). An object whose age isn't known is never old enough.
+- **What it removes:** the index files no HEAD names that are old enough, with all their packs gone or old enough too
+  (no push can publish such a file, nor reuse its packs); then the packs only those files named, and any stored pack no
+  listed index file names that is old enough (what an interrupted reclaim, or a push that stopped before writing an
+  index file, left).
+- **What stays:** anything HEAD names; any pack another listed index file names (HEAD's, or a younger one's); packs a
+  prune's own rewrite marked to delete (they go with the next prune).
+- **Snapshots outside HEAD's history** (a push that stopped after writing its snapshot): each one not forgotten is
+  verified against the index files that would remain. One that wouldn't verify holds the whole reclaim
+  (`held_for_snapshots`, exit 0) until retention drops it (`forget` or `prune`, past the VM-driven age).
+- **Order and checks:** HEAD is read again right before the first index delete; then the index files go, with the
+  lease checked before each; then `index/` is listed and HEAD read again, the lease checked, and the packs go, with
+  the lease checked before each. An index file the bucket refuses to delete stays, and so do the packs it names.
+- **The dry run** plans against HEAD as it is before this run's prune (a dry run moves nothing), so its counts can
+  differ from `--apply`'s, which plans after the prune.
+- **Stops (exit 3, everything left kept):** a listed index file it can't read, a snapshot it can't verify, a HEAD that
+  names a file it planned, or an index file written since that it can't read: `error` `reclaim-inconclusive`; a lost
+  lease: `lease-lost`.
 
 **A base registered during a forget.** A forget reads `bases/` and the Trash again right before deleting snapshot
 files, and keeps (and un-forgets) a snapshot registered meanwhile. A pull or sync registers its base, then reads the

@@ -401,6 +401,40 @@ impl Gate {
             st.deleted_index.remove(&hex);
             self.keep(&mut st, "index", &key, "not-in-head");
         }
+        // (a retired index file is retired only if every pack it names that stays is named by a file in the new list (the
+        //  replaced HEAD's less the retired, plus this prune's own): the plan sees every listed index file, and one no
+        //  HEAD names (a crashed earlier run's, never published) must never stand in for files HEAD names. One that
+        //  isn't covered stays in the list, and stays. A file of this prune's own that can't be read: nothing retired)
+        let packs_going: BTreeSet<String> = pending.iter().map(|(h, _)| h.clone()).collect();
+        let mut own_packs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut unreadable_own = false;
+        for w in st.written_index.iter() {
+            match read_packs(w) {
+                Ok(p) => { own_packs.insert(w.clone(), p); }
+                Err(_) => unreadable_own = true,
+            }
+        }
+        let mut pending_index = pending_index;
+        loop {
+            let going: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
+            let covers = |p: &String| -> bool {
+                head.index.iter().filter(|f| !going.contains(*f))
+                    .any(|f| self.index_packs.get(f).is_some_and(|ps| ps.contains(p)))
+                    || own_packs.values().any(|ps| ps.contains(p))
+            };
+            let uncovered: Vec<String> = going.iter().filter(|g| unreadable_own
+                || self.index_packs.get(*g).is_some_and(|ps| ps.iter().any(|p| !packs_going.contains(p) && !covers(p))))
+                .cloned().collect();
+            if uncovered.is_empty() {
+                break;
+            }
+            let (keep, rest): (Vec<(String, String)>, Vec<(String, String)>) = pending_index.into_iter().partition(|(h, _)| uncovered.contains(h));
+            for (hex, key) in keep {
+                st.deleted_index.remove(&hex);
+                self.keep(&mut st, "index", &key, "still-needed");
+            }
+            pending_index = rest;
+        }
         let going: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
         let mut rewritten = None;
         test_pause("SBCLOUD_TEST_PAUSE_BEFORE_PACK_DELETES");
@@ -1016,10 +1050,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let mut left_unused = false;
         if prune {
             let popts = prune_options(o, &ages, purge, live_dropped(&files_go.iter().cloned().collect()))?;
-            set_index_allow(Some(head.index.iter().cloned().collect()));
-            let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"));
-            set_index_allow(None);
-            let plan = plan?;
+            let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
             let (packs, _) = pack_ages(&s.op)?;
             let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, now)).count();
             put_prune_plan(&plan.stats, young, out);
@@ -1123,15 +1154,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let gate = Gate { op: s.op.clone(), head_etag: head_etag.clone(), clock: *clock, ages, modified, sizes,
                           index_packs, st: Mutex::new(GateState::default()) };
         let _ = slot.set(gate);
-        // (planned and run through HEAD's list only: an index file no HEAD names (a crashed push's, or an earlier prune's
-        //  that never published) is invisible to the plan, so nothing is retired in its favour. The Gate still keeps
-        //  every pack any listed index file names)
-        set_index_allow(Some(head.index.iter().cloned().collect()));
-        let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"));
-        let plan = match plan { Ok(p) => p, Err(e) => { set_index_allow(None); return Err(e); } };
+        let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
         put_prune_plan(&plan.stats, young, out);
         let r = repo.prune(&popts, plan);
-        set_index_allow(None);
         let g = slot.get().unwrap();
         if r.is_ok() {
             // (an index file written since the plan: the packs it names, read through this prune's repository)
@@ -1139,7 +1164,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
                 let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {id}: {e:?}"))?;
                 let ix: rustic_core::repofile::IndexFile = repo.get_file(&rustic_core::repofile::IndexId::from(iid))
                     .map_err(|e| anyhow!("reading index file {id}: {e}"))?;
-                Ok(ix.packs.iter().map(|p| p.id.to_hex().to_string()).collect())
+                // (packs marked to delete later are named by the file too)
+                Ok(ix.packs.iter().chain(ix.packs_to_delete.iter()).map(|p| p.id.to_hex().to_string()).collect())
             };
             let still_ours = || lease.renew().is_ok();
             if let Some(h) = g.finish(&head, &read_packs, &still_ours)? {

@@ -212,6 +212,9 @@ enum Cmd {
         name: String,
         /// The unused space tolerated in packs that are kept rather than repacked (as rustic's: 5%, a size, unlimited)
         #[arg(long, default_value = "5%")] max_unused: String,
+        /// Then reclaim index files no HEAD names, and the packs only they name, once all are older than the publish
+        /// bound plus the grace (a push that stopped before publishing). Under the same lease; a dry run without --apply
+        #[arg(long)] reclaim: bool,
         #[command(flatten)] d: DeleteArgs,
     },
     /// (The hub's.) Keep only HEAD (and what bases/ names): every other version is forgotten, and the Trash's entries
@@ -5987,15 +5990,15 @@ fn main() {
                 if p.is_empty() {
                     return Err(prune::Stop { class: "usage", msg: "forget needs --policy or a --keep-* rule that keeps something (squash keeps only HEAD)".into() }.into());
                 }
-                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages()?, max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history };
+                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages()?, max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history, reclaim: false };
                 return prune::run(c, retention::Keep::Policy(p), &o, &mut out);
             }
-            Cmd::Prune { max_unused, d, .. } => {
-                let o = prune::Opts { apply: d.apply, prune: true, ages: d.ages()?, max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history };
+            Cmd::Prune { max_unused, reclaim, d, .. } => {
+                let o = prune::Opts { apply: d.apply, prune: true, ages: d.ages()?, max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history, reclaim: *reclaim };
                 return prune::run(c, retention::Keep::History, &o, &mut out);
             }
             Cmd::Squash { prune, d, .. } => {
-                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages()?, max_unused: "0%".into(), allow_orphaned_history: d.allow_orphaned_history };
+                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages()?, max_unused: "0%".into(), allow_orphaned_history: d.allow_orphaned_history, reclaim: false };
                 return prune::run(c, retention::Keep::Squash, &o, &mut out);
             }
             _ => {}

@@ -52,7 +52,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `repair-head [--apply [--expect-head V] [--expect-covering-id C]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 | `forget NAME [--policy home\|ckpt\|base] [--keep-last N] [--keep-hourly H] [--keep-daily D] [--keep-weekly W] [--keep-monthly M] [--prune] [--apply]` | (the hub's) forget snapshots by a retention policy over HEAD's history; with `--prune`, then prune (see "Retention" below) |
-| `prune NAME [--max-unused P] [--apply]` | (the hub's) delete the data no kept snapshot needs |
+| `prune NAME [--max-unused P] [--reclaim] [--apply]` | (the hub's) delete the data no kept snapshot needs; with `--reclaim`, also what pushes that stopped before publishing left, past the age bound |
 | `squash NAME [--prune] [--apply]` | (the hub's) keep only HEAD (and what `bases/` names); the Trash's entries go with the rest, and are listed |
 
 `--progress` (any command) writes progress as JSON lines on stderr, one object per line, while stdout (and `--json`'s
@@ -367,8 +367,22 @@ on this ordering's build (its version recorded), or write access is withheld for
 
 **Index files no HEAD names are never deleted here.** A prune retires only index files the HEAD it replaces named,
 and deletes their packs after them. An index file no HEAD names, such as one a push wrote and hasn't published yet, is
-left alone with its packs. So what a crashed or refused push stored stays, using space, until a later reclaim step
-(#1211) removes what is past the age bound.
+left alone with its packs. So what a crashed or refused push stored stays, using space, until `prune --reclaim`
+removes it.
+
+**`prune --reclaim`** (after the prune, under the same lease; a dry run without `--apply`, reporting `reclaim`:
+`index_files`, `packs`, `bytes`, `bound_hours`, and with `--apply` `index_files_deleted`, `packs_deleted`):
+- It removes the index files no HEAD names that are older than the age bound, the publish bound (42 h) plus the grace
+  (at least 48 h), on the storage server's clock, and whose packs are all gone or past the bound too. No push can
+  publish such a file, nor reuse its packs.
+- Then it lists `index/` again and reads HEAD again, and deletes the packs only those files named: never one any other
+  listed index file names (HEAD's, or a younger one's), never one younger than the bound, never one whose age isn't
+  known. Packs a prune's own rewrite has marked to delete go with the next prune.
+- Any listed index file it can't read, a HEAD that now names a file it removed, or an index file written since that it
+  can't read keeps everything: exit 3, `error` `reclaim-inconclusive`. The lease is checked before every delete and
+  after the re-list; once lost, nothing more is deleted: exit 3, `lease-lost`.
+- A snapshot a stopped push did write is retention's: HEAD's history doesn't reach it, so `forget` or `prune` drops it
+  once it is older than the VM-driven age, and its packs go with a later prune.
 
 **A base registered during a forget.** A forget reads `bases/` and the Trash again right before deleting snapshot
 files, and keeps (and un-forgets) a snapshot registered meanwhile. A pull or sync registers its base, then reads the

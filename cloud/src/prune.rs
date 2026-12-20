@@ -742,6 +742,15 @@ fn relist_decision<T>(head_index: &[String], planned: &BTreeSet<String>, known: 
     (keep, why)
 }
 
+/// HEAD's list naming an index file that isn't stored: the packs it named are then named by nothing listed, and a
+/// delete would make a volume that `repair-head` could still rebuild a permanent loss. Forget, prune, squash and the
+/// reclaim refuse (exit 5, a HEAD problem) before deleting anything. None: every file HEAD names is listed.
+fn head_index_missing(op: &opendal::Operator, head: &Head) -> Result<Option<String>> {
+    let listed: BTreeSet<String> = list_meta(op, "repo/index/")?.into_iter()
+        .filter_map(|(k, _, _)| k.rsplit('/').next().map(str::to_string)).collect();
+    Ok(head.index.iter().find(|f| !listed.contains(*f)).cloned())
+}
+
 /// The reclaim (`prune --reclaim`): under the prune's lease, after it. Index files no HEAD names can belong to a push
 /// in flight; past the publish bound plus the grace (on the storage server's clock) none can publish them, nor reuse
 /// their packs, so the files go first, then (index/ listed and HEAD read again) the packs only they named. The lease
@@ -753,6 +762,9 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     let head = head.ok_or_else(|| stop("nothing-pushed", "nothing pushed yet: nothing to reclaim"))?;
     if crate::legacy_head(&head) {
         return Err(stop("head-without-index-list", "HEAD names no index list: run `sb-cloud repair-head --apply` first; nothing was reclaimed"));
+    }
+    if let Some(f) = head_index_missing(&s.op, &head)? {
+        return Err(HeadProblem(format!("HEAD names index file {}, which isn't stored: run `sb-cloud repair-head` first; nothing was reclaimed", short(&f))).into());
     }
     let head_ids: BTreeSet<String> = head.index.iter().cloned().collect();
     let repo = s.c.open_gated(Arc::new(OnceLock::new()))?;
@@ -779,7 +791,9 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     //  Each such snapshot is verified (index level) against the files that would remain; one that doesn't verify holds
     //  the whole reclaim until retention drops it. A verify that fails to read: nothing is reclaimed, exit 3)
     let mut held: Vec<String> = vec![];
-    if !plan.index.is_empty() {
+    // (run whenever anything would go, loose packs included: a pack no listed file names may be what an add-only
+    //  repair needs to recover a snapshot whose index file was lost out of band, and such a snapshot fails here)
+    if !plan.index.is_empty() || !plan.packs.is_empty() {
         let (fl, _) = read_forgotten(&s.op)?;
         let forgotten = fl.ids();
         let all: BTreeMap<String, SnapshotFile> = repo.get_all_snapshots().map_err(|e| anyhow!("reading the snapshots: {e}"))?
@@ -1319,6 +1333,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         .into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect();
     if !all.contains_key(&head.snapshot) {
         return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume", head.generation, short(&head.snapshot))).into());
+    }
+    if let Some(f) = head_index_missing(&s.op, &head)? {
+        return Err(HeadProblem(format!("HEAD names index file {}, which isn't stored: run `sb-cloud repair-head` first; \
+            nothing was deleted", short(&f))).into());
     }
     let forgotten_ids = fl.ids();
     let parent_of = |id: &str| all.get(id).and_then(|x| x.parent).map(|p| p.to_hex().to_string());

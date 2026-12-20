@@ -384,12 +384,20 @@ removes it.
   prune's own rewrite marked to delete (they go with the next prune).
 - **Snapshots outside HEAD's history** (a push that stopped after writing its snapshot): each one not forgotten is
   verified against the index files that would remain. One that wouldn't verify holds the whole reclaim
-  (`held_for_snapshots`, exit 0) until retention drops it (`forget` or `prune`, past the VM-driven age).
+  (`held_for_snapshots`, exit 0) until retention drops it (`forget` or `prune`). The check also runs before loose packs
+  are collected. There is no fixed bound on a hold: retention drops such a snapshot only once it is older than
+  max(7 days, the grace, the lock age plus its margin) and is neither a registered base nor in the Trash, so a renewed
+  base, a Trash entry, an unknown age or a recurring stopped push can keep it held. Each run checks every such snapshot
+  again. A snapshot that wouldn't verify even with every listed file holds it too (on purpose: what it still has is
+  kept). A hub should alert when `held_for_snapshots` stays non-empty across runs.
 - **Order and checks:** HEAD is read again right before the first index delete; then the index files go, with the
   lease checked before each; then `index/` is listed and HEAD read again, the lease checked, and the packs go, with
   the lease checked before each. An index file the bucket refuses to delete stays, and so do the packs it names.
 - **The dry run** plans against HEAD as it is before this run's prune (a dry run moves nothing), so its counts can
   differ from `--apply`'s, which plans after the prune.
+- **A HEAD naming an index file that isn't stored** (lost or damaged, the case `repair-head` exists for): forget,
+  prune, squash and the reclaim refuse before deleting anything (exit 5, a HEAD problem): the packs it named are what a
+  repair needs.
 - **Stops (exit 3, everything left kept):** a listed index file it can't read, a snapshot it can't verify, a HEAD that
   names a file it planned, or an index file written since that it can't read: `error` `reclaim-inconclusive`; a lost
   lease: `lease-lost`.

@@ -790,24 +790,48 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     //  forgotten list whose file is still stored) may need what a planned file names: rustic's prune keeps a large
     //  index file as it is, so its packs can stay named only there. Every stored snapshot, HEAD's history included, is
     //  verified (index level) against the files that would remain; one that doesn't verify holds the whole reclaim
-    //  until its file is gone. A verify that fails to read: nothing is reclaimed, exit 3)
+    //  until its file is gone. Anything that can't be read stops it: nothing is reclaimed, exit 3)
     let mut held: Vec<String> = vec![];
     // (run whenever anything would go, loose packs included: a pack no listed file names may be what an add-only
     //  repair needs to recover a snapshot whose index file was lost out of band, and such a snapshot fails here)
     if !plan.index.is_empty() || !plan.packs.is_empty() {
-        let all: BTreeMap<String, SnapshotFile> = repo.get_all_snapshots().map_err(|e| anyhow!("reading the snapshots: {e}"))?
-            .into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect();
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_SNAPSHOTS");
+        // (rustic lists snapshots/ and reads every listed file, failing on the first that can't be read, decrypted or
+        //  parsed: a listing that fails or any such file stops the reclaim, never one with the snapshots it could
+        //  read. SBCLOUD_TEST_FAIL_LIST=snapshots, hooks build only, makes the listing fail here)
+        let read_all = || -> std::result::Result<Vec<SnapshotFile>, ()> {
+            #[cfg(feature = "test-index-hooks")]
+            if std::env::var("SBCLOUD_TEST_FAIL_LIST").is_ok_and(|k| k == "snapshots") {
+                return Err(());
+            }
+            repo.get_all_snapshots().map_err(|_| ())
+        };
+        let all: BTreeMap<String, SnapshotFile> = match read_all() {
+            Ok(v) => v.into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect(),
+            Err(()) => {
+                plan = ReclaimPlan { inconclusive: Some("the snapshot files couldn't all be listed and read".to_string()), ..Default::default() };
+                BTreeMap::new()
+            }
+        };
         let remaining: BTreeSet<String> = files.keys().filter(|f| !plan.index.contains(*f)).cloned().collect();
         // (every stored snapshot file, whatever retention or the forgotten list says of it: the next prune counts each
         //  one still stored as used (a forgotten one whose file a lock or the bucket keeps too), so this is a superset of
         //  what any retention rule keeps, with no separate rule to drift from it)
-        for (id, snap) in &all {
+        for (id, snap) in all.iter().filter(|_| plan.inconclusive.is_none()) {
             set_index_allow(Some(remaining.clone()));
             let v = repo.verify_snapshot(snap.tree, false);
             set_index_allow(None);
             match v {
                 Ok(v) if v.problem_count == 0 && v.unreadable_index_files.is_empty() => {}
-                Ok(v) if v.unreadable_index_files.is_empty() => held.push(id.clone()),
+                // (held only when it verifies with every listed file: one that doesn't (already broken, or a tree that
+                //  can't be read) stops the reclaim, exit 3, so it is never counted as needing nothing)
+                Ok(v) if v.unreadable_index_files.is_empty() => match repo.verify_snapshot(snap.tree, false) {
+                    Ok(f) if f.problem_count == 0 && f.unreadable_index_files.is_empty() => held.push(id.clone()),
+                    _ => {
+                        plan = ReclaimPlan { inconclusive: Some(format!("snapshot {} doesn't verify even with every index file", short(id))), ..Default::default() };
+                        break;
+                    }
+                },
                 _ => {
                     plan = ReclaimPlan { inconclusive: Some(format!("snapshot {} couldn't be verified", short(id))), ..Default::default() };
                     break;

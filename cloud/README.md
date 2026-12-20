@@ -391,8 +391,10 @@ removes it.
   retention drops such a snapshot only once it is older than max(7 days, the grace, the lock age plus its margin) and
   is neither a registered base nor in the Trash, and its file goes only once the lock and the bucket allow, so a
   renewed base, a Trash entry, an unknown age, a lock or a recurring stopped push can keep it held. Each run checks
-  every stored snapshot again (one tree walk each, run only when something would go). A snapshot that wouldn't
-  verify even with every listed file holds it too (on purpose: what it still has is kept). A hub should alert when
+  every stored snapshot again (one tree walk each, run only when something would go). Anything it can't read
+  stops it (exit 3, `reclaim-inconclusive`, nothing deleted), never a reclaim with the snapshots it could read: a
+  listing of the snapshot files that fails, a snapshot file that can't be read, decrypted or parsed, and a snapshot
+  that wouldn't verify even with every listed index file (already broken, or a tree that can't be read). A hub should alert when
   `held_for_snapshots` stays non-empty across runs.
 - **Order and checks:** HEAD is read again right before the first index delete; then the index files go, with the
   lease checked before each; then `index/` is listed and HEAD read again, the lease checked, and the packs go, with

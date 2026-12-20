@@ -413,7 +413,9 @@ removes it.
   lease: `lease-lost`.
 
 **A base registered during a forget.** A forget reads `bases/` and the Trash again right before deleting snapshot
-files, and keeps (and un-forgets) a snapshot registered meanwhile. A pull or sync registers its base, then reads the
+files, and keeps (and un-forgets) a snapshot registered meanwhile. A forget that stops after writing its tombstones
+(HEAD moved, exit 3) leaves such a snapshot tombstoned; the next forget or prune keeps it as a base or Trash entry and
+un-forgets it then, recording the history chain again so HEAD~N walks to it. A pull or sync registers its base, then reads the
 forgotten list, then checks that the snapshot's file exists; if any of that fails, or the snapshot is forgotten or
 gone, the folder records **no base** and warns. Its next sync then merges two-way: a change of its own alone goes
 through, and a path that differs on both sides stops with the usual conflict status (exit 4). So a folder never relies

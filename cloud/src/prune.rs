@@ -1508,6 +1508,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         trash_update(&s.op, |t| t.retain(|e| !gone.contains(&e.snapshot)))?;
     }
     out.put("applied", true);
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_TOMBSTONES");
     lease.renew()?;
     if !head_unmoved(&s.op, &head_etag) {
         return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
@@ -1521,14 +1522,41 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let (trash_now, _): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
     let named_now: BTreeSet<String> = bases_now.into_iter().chain(trash_now.into_iter().map(|t| t.snapshot)).collect();
     // (every snapshot this run forgets that is named now is rescued, whatever its lock age: its tombstone goes and the
-    //  history chain is recorded again with it kept, so HEAD~N walks to it)
+    //  history chain is recorded again with it kept, so HEAD~N walks to it. So is one an earlier run tombstoned that
+    //  this plan keeps as a base or a Trash entry and that is still named: that run stopped (HEAD moved) after writing
+    //  its tombstones, before its own rescue)
     let forgotten_now: BTreeSet<String> = decisions.iter().filter(|d| !d.keep && !d.was_forgotten).map(|d| d.id.clone()).collect();
-    let rescued: BTreeSet<String> = forgotten_now.iter().filter(|id| named_now.contains(*id)).cloned().collect();
+    let kept_tombstoned: BTreeSet<String> = decisions.iter()
+        .filter(|d| d.keep && d.was_forgotten && d.reasons.iter().any(|r| *r == "base" || *r == "trash"))
+        .map(|d| d.id.clone()).collect();
+    let rescued: BTreeSet<String> = forgotten_now.iter().chain(kept_tombstoned.iter()).filter(|id| named_now.contains(*id)).cloned().collect();
     let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id)).collect();
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BASES_REREAD");
     let written = if rescued.is_empty() { written } else {
         out.say(format!("kept: {} snapshot(s) registered as a base or in the Trash since the plan (no longer forgotten)", rescued.len()));
-        let chain = recorded_history(&history, &by_id, &all, &fl.depths(), &rescued);
+        // (one an earlier run tombstoned isn't on HEAD's visible history (the walk skips it, and the chain that run
+        //  recorded doesn't name it), so the chain is recorded along the line of stored parents, forgotten or not; at a
+        //  parent that isn't stored the walk goes on as before. Snapshots on it that aren't kept are gaps, as always)
+        let line: Vec<String> = if rescued.iter().any(|id| kept_tombstoned.contains(id)) {
+            let mut h = vec![head.snapshot.clone()];
+            let mut seen: BTreeSet<String> = h.iter().cloned().collect();
+            loop {
+                let cur = h.last().unwrap().clone();
+                let p = parent_of(&cur);
+                let next = match p.as_deref() {
+                    Some(q) if all.contains_key(q) => Some(q.to_string()),
+                    _ => retention::next_in_history(&cur, p.as_deref(), &forgotten_ids, &fl.chain, &mut |q| Ok(all.contains_key(q)))?.0,
+                };
+                match next {
+                    Some(n) if seen.insert(n.clone()) => h.push(n),
+                    _ => break,
+                }
+            }
+            h
+        } else {
+            history.clone()
+        };
+        let chain = recorded_history(&line, &by_id, &all, &fl.depths(), &rescued);
         let (cur, etag) = read_forgotten(&s.op)?;
         forgotten_update(&s.op, etag, cur, |f| {
             f.forgotten.retain(|t| !rescued.contains(&t.id));

@@ -2676,6 +2676,25 @@ itemrg1() { # two snapshots at one depth, both registered by a folder: the newer
   echo "(rg1) the newer's registration unreadable: dry run and --apply read-failed, HEAD unchanged; readable: $sb chosen"
 }
 
+itemrg2() { # rg1's two registered leaves, the newer's record overwritten with bytes that aren't JSON: --apply and the
+            # dry run stop with read-failed (exit 1), nothing rejected, HEAD as it was
+  mkdir B && expect 0 $B pull --to B || return 1
+  s3 get HEAD > head.s1 || { fail "reading HEAD failed"; return 1; }
+  echo a > A/a && expect 0 $B push A || return 1
+  local sa sb rb c rc; sa=$(headsnap)
+  s3 put HEAD head.s1 || return 1
+  sleep 1; echo b > B/b && expect 0 $B push B || return 1
+  sb=$(headsnap); rb=$(base_record "$sb"); [ -n "$rb" ] || { fail "no base record for the newer snapshot"; return 1; }
+  printf '{' > corrupt.json && s3 put "$rb" corrupt.json || return 1
+  sethead garbage && cp head.new head.bad || return 1
+  for c in "repair-head --apply" "repair-head"; do
+    $B --json $c > rg.json 2> rg.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget rg.json error)" = read-failed ] || { fail "$c with the newer's record corrupt: exit $rc, error $(jget rg.json error), applied $(jget rg.json applied), chosen $(jget rg.json chosen.snapshot) (older $sa, newer $sb)"; return 1; }
+    same_head head.bad || { fail "$c wrote HEAD"; return 1; }
+  done
+  echo "(rg2) the newer's record not JSON: --apply and dry run read-failed, HEAD unchanged"
+}
+
 itemrh7() { # HEAD moved by another writer between repair-head's read and its write (garbage HEAD, then a missing
             # one): --apply exits 3, writes nothing, and HEAD is still the other writer's
   needhooks || return 1
@@ -4640,19 +4659,23 @@ itempc1() { # a prune killed after writing its index files and before its compar
   verified A
 }
 
+# (index files the replaced HEAD (list in $1) named that the current HEAD doesn't, and that are still stored: retired,
+#  not yet deleted)
+retired_left() { comm -23 <(sort "$1") <(s3 get HEAD | python3 -c 'import json,sys;print("\n".join(json.load(sys.stdin)["index"]))' | sort) \
+  | grep -xF -f <(s3 list repo/index/ | awk '{print $1}' | sed 's#.*/##'); }
 itemll1() { # a prune whose lease is taken over after its compare-and-swap (as an expired one would be): nothing more is
             # deleted, exit 3 (lease-lost); HEAD verifies in full and pulls byte for byte
   needhooks || return 1
   local hq="$PWD/pause-ll" pq rc
   fenceprep || return 1; rm -f A/big
-  rm -f "$hq".*
+  rm -f "$hq".*; s3 get HEAD | python3 -c 'import json,sys;print("\n".join(json.load(sys.stdin)["index"]))' > h0.txt
   SBCLOUD_TEST_PAUSE_AFTER_HEAD_REWRITE="$hq" aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > pr.json 2> pr.err & pq=$!
   waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the prune never paused"; return 1; }
   # (what is stored at the pause: HEAD's list rewritten, nothing deleted yet; the index files the replaced HEAD named
   #  are still there)
   s3 list repo/index/ | awk '{print $1, $2}' | sort > ix0.txt; packs > pk0.txt
-  [ "$(s3 get HEAD | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["index"]))')" -lt "$(wc -l < ix0.txt)" ] \
-    || { touch "$hq.go"; wait $pq; fail "no index file was retired (nothing for the row to keep)"; return 1; }
+  [ -n "$(retired_left h0.txt)" ] \
+    || { touch "$hq.go"; wait $pq; fail "no index file the replaced HEAD named was retired (nothing for the row to keep)"; return 1; }
   printf '{"holder":"someone else"}' > other.lock && s3 put prune.lock other.lock || { touch "$hq.go"; wait $pq; return 1; }
   touch "$hq.go"; wait $pq; rc=$?
   [ $rc = 3 ] && [ "$(jget pr.json error)" = lease-lost ] || { fail "the prune exited $rc, error $(jget pr.json error)"; return 1; }
@@ -4777,14 +4800,13 @@ itemli1() { # the lease taken over after the prune's FIRST index-file delete: th
   needhooks || return 1
   local hq="$PWD/pause-li1" pq rc
   fenceprep || return 1; rm -f A/big
-  rm -f "$hq".*
+  rm -f "$hq".*; s3 get HEAD | python3 -c 'import json,sys;print("\n".join(json.load(sys.stdin)["index"]))' > h0.txt
   SBCLOUD_TEST_PAUSE_AFTER_FIRST_INDEX_DELETE="$hq" aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > pr.json 2> pr.err & pq=$!
   waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the prune deleted no index file (never paused)"; return 1; }
   s3 list repo/index/ | awk '{print $1, $2}' | sort > ix0.txt; packs > pk0.txt
-  local named; named=$(s3 get HEAD | python3 -c 'import json,sys;print(" ".join(json.load(sys.stdin)["index"]))')
-  # (index files still stored that HEAD's new list doesn't name: retired, not yet deleted; the row needs one)
-  [ -n "$(awk '{print $1}' ix0.txt | sed 's#.*/##' | grep -vxF -f <(tr ' ' '\n' <<< "$named"))" ] \
-    || { touch "$hq.go"; wait $pq; fail "only one index file was retired: the row needs two"; return 1; }
+  # (an index file the replaced HEAD named, retired and still stored: the second delete the row holds back)
+  [ -n "$(retired_left h0.txt)" ] \
+    || { touch "$hq.go"; wait $pq; fail "no second index file of the replaced HEAD was left to delete: the row needs two"; return 1; }
   printf '{"holder":"someone else"}' > other.lock && s3 put prune.lock other.lock || { touch "$hq.go"; wait $pq; return 1; }
   touch "$hq.go"; wait $pq; rc=$?
   [ $rc = 3 ] && [ "$(jget pr.json error)" = lease-lost ] || { fail "the prune exited $rc, error $(jget pr.json error)"; return 1; }
@@ -5152,7 +5174,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -5164,4 +5186,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

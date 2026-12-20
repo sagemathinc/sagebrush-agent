@@ -185,9 +185,9 @@ fn rank(c: &mut [Cand]) {
 }
 
 /// The snapshots folders registered as their bases (bases/*.json). A registration ranks a candidate, so one that can't
-/// be read (the listing, or a record that exists and fails to read) is an error: a read that failed once must never
-/// steer the choice toward an older leaf. A record gone between the listing and its read (unregistered meanwhile) is
-/// skipped, and so is one that reads but isn't a record (no `base`): that reads the same every time.
+/// be read (the listing, a record that exists and fails to read, or one that isn't JSON) is an error: a read that
+/// failed once, or a damaged record, must never steer the choice toward an older leaf. A record gone between the
+/// listing and its read (unregistered meanwhile) is skipped, and so is valid JSON without a `base`.
 fn registered_bases(op: &opendal::Operator) -> Result<std::collections::BTreeSet<String>> {
     rt().block_on(async {
         let mut out = std::collections::BTreeSet::new();
@@ -200,12 +200,18 @@ fn registered_bases(op: &opendal::Operator) -> Result<std::collections::BTreeSet
             }
             let b = match op.read(e.path()).await {
                 Ok(b) => b,
+                // (gone since the listing: unregistered meanwhile. This relies on the storage's strong read-after-write
+                //  and list-after-delete consistency (R2 and S3 have it): a record listed and then not found was deleted,
+                //  never one that exists but isn't visible yet)
                 Err(x) if x.kind() == opendal::ErrorKind::NotFound => continue,
                 Err(x) => bail!("reading {}: {x}", e.path()),
             };
-            if let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()
-                .and_then(|v| v.get("base").and_then(|x| x.as_str()).map(str::to_string)) {
-                out.insert(base);
+            // (a record that isn't JSON (truncated, corrupt) is unreadable too: it may be the newer leaf's. Only valid
+            //  JSON without a `base` is skipped)
+            let v: serde_json::Value = serde_json::from_slice(&b.to_vec())
+                .map_err(|x| anyhow!("{} isn't a readable registration: {x}", e.path()))?;
+            if let Some(base) = v.get("base").and_then(|x| x.as_str()) {
+                out.insert(base.to_string());
             }
         }
         Ok(out)
@@ -223,7 +229,12 @@ fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[Strin
     prune::set_index_allow(Some(index.iter().cloned().collect()));
     let v = verified(repo, c, level);
     prune::set_index_allow(None);
-    let v = v?;
+    reverify_verdict(&v?, c)
+}
+
+/// What the final verify before the write decides (pure, unit-tested): `read-failed` for an unreadable index file of the
+/// list (even with zero problems) or a read that failed, `index-damaged` for any other problem, else Ok.
+fn reverify_verdict(v: &rustic_core::SnapshotVerification, c: &Cand) -> Result<()> {
     // (an index file of the list that couldn't be read: the list about to be published isn't known to be whole, even
     //  with zero problems (the others covered the snapshot this time). Fail closed: nothing is published on it)
     if let Some(f) = v.unreadable_index_files.first() {
@@ -986,6 +997,26 @@ fn race_head(_: &opendal::Operator) {}
 mod tests {
     fn ipk(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {
         IndexedPack { id: id.into(), size, blobs: blobs.iter().map(|b| b.to_string()).collect() }
+    }
+
+    #[test]
+    fn the_final_verify_fails_closed_on_an_unreadable_index_file_even_with_no_problems() {
+        let c = Cand { id: "c".repeat(64), tree: Default::default(), parent: None, time: 0, host: String::new(), depth: 1,
+                       has_children: false, registered: false };
+        let class = |r: Result<()>| r.err().and_then(|e| e.downcast_ref::<prune::Stop>().map(|s| s.class));
+        let ok = rustic_core::SnapshotVerification::default();
+        assert!(reverify_verdict(&ok, &c).is_ok());
+        let mut unreadable = ok.clone();
+        unreadable.unreadable_index_files = vec!["index file x: read failed".into()];
+        assert_eq!(class(reverify_verdict(&unreadable, &c)), Some("read-failed"));
+        let mut failed_read = ok.clone();
+        failed_read.problems = vec!["pack 1234abcd (/volume/x) can't be read: timeout".into()];
+        failed_read.problem_count = 1;
+        assert_eq!(class(reverify_verdict(&failed_read, &c)), Some("read-failed"));
+        let mut missing = ok.clone();
+        missing.problems = vec!["blob 1234abcd is not in the index".into()];
+        missing.problem_count = 1;
+        assert_eq!(class(reverify_verdict(&missing, &c)), Some("index-damaged"));
     }
 
     #[test]

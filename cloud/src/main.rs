@@ -3558,17 +3558,21 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     if let Some(canon) = folder {
         let has_files = std::fs::read_dir(&canon).map(|mut d| d.next().is_some()).unwrap_or(false);
-        let state = load_state_checked(s.c)?.get(&canon.to_string_lossy().to_string()).cloned();
-        let base = state.and_then(|f| if node.is_dir() && !rel.is_empty() {
-            f.prefix_base.clone().filter(|_| f.prefix.as_deref() == Some(rel))
-        } else if f.prefix.as_deref().is_some_and(|p| !p.is_empty()) {
+        // (the synced folder holding it: the nearest registered one at or above it, so a target nested in a folder
+        //  (`pull d/x --to F/d/x`, `pull d --to F/d`) is checked against that folder's base, not skipped because the
+        //  directory itself isn't registered)
+        let states = load_state_checked(s.c)?;
+        let holder = canon.ancestors().find_map(|p| states.get(&p.to_string_lossy().to_string()).map(|f| (p.to_path_buf(), f.clone())));
+        // (a sub-path folder: its sub-path's base, whichever path this pull takes; a whole folder: its base. One with
+        //  no base yet (a pull of it that didn't finish) has nothing published to lose)
+        let base = holder.as_ref().and_then(|(_, f)| if f.prefix.as_deref().is_some_and(|p| !p.is_empty()) {
             f.prefix_base.clone()
         } else {
-            Some(f.base.clone()).filter(|_| !is_partial(&f))
+            Some(f.base.clone()).filter(|_| !is_partial(f))
         }).filter(|b| !b.is_empty() && b != NO_BASE);
-        if let Some(b) = base.filter(|_| has_files) {
+        if let (Some(b), Some((at, _))) = (base.filter(|_| has_files), holder.as_ref()) {
             if base_unusable(s, repo, &b)? {
-                return Err(base_not_in_head(&canon, &b, &h.snapshot));
+                return Err(base_not_in_head(at, &b, &h.snapshot));
             }
         }
     }

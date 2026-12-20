@@ -4322,6 +4322,57 @@ itembh3() { # SHOULD-4: a folder's base snapshot file gone (deleted by hand): sy
   diff -r A B2 > /dev/null || { fail "the pull into the emptied folder isn't HEAD"; return 1; }
 }
 
+itembh4() { # a pull/base interaction (#1210 final review): three pulls into a folder whose base HEAD's list doesn't
+            # name each exit 1 with error "base-not-in-head" before anything changes: the folder byte for byte as it
+            # was, HEAD and the stored files as they were; a control folder outside it pulls
+  local c rc
+  mkdir -p A/d && echo old > A/d/x && echo keep > A/d/y || return 1
+  bhsetup || return 1
+  echo local-edit > A/d/x && echo unpublished > A/d/new && rm -rf A.snap && cp -a A A.snap || return 1
+  stored > st0.txt || return 1
+  for c in "pull d/x --to A/d/x" "pull d --to A/d" "pull d --to A/d --delete"; do
+    $B --json $c > bh.json 2> bh.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget bh.json error)" = base-not-in-head ] || { fail "$c: exit $rc, error $(jget bh.json error)"; return 1; }
+    diff -r A.snap A > /dev/null || { fail "$c changed the folder: $(diff -r A.snap A | head -3)"; return 1; }
+    cmp -s head.keep <(s3 get HEAD) || { fail "$c wrote HEAD"; return 1; }
+  done
+  cmp -s st0.txt <(stored) || { fail "a refused pull wrote or deleted a stored file"; return 1; }
+  echo "(bh4) pull d/x --to A/d/x, pull d --to A/d (plain, --delete): exit 1, base-not-in-head; folder unchanged"
+  rm -rf E && mkdir -p E/d && expect 0 $B pull d/x --to E/d/x && expect 0 $B pull d --to E/d --delete || return 1
+}
+
+itemcx1() { # a prune/push interaction (#1210 final review): HEAD verifies in full and pulls byte for byte after each of
+            # two prunes (the plan's choice follows the index files' order: tried on fresh volumes until it comes up;
+            # never: 78)
+  needhooks || return 1
+  local t bq="$PWD/pause-loser" p hit=0 name0=$SBCLOUD_NAME
+  for t in 1 2 3 4 5 6 7 8; do
+    export SBCLOUD_NAME=$name0-t$t
+    rm -rf L W hl && mkdir -p L W hl/home && chmod 700 hl/home && echo seed > W/seed || return 1
+    expect 0 $B init && expect 0 $B push W || return 1
+    echo shared > L/x && python3 -c 'import sys
+for i in range(10500): open(f"{sys.argv[1]}/f{i}", "w").write(f"f{i}\n")' L || return 1
+    rm -f "$bq".*
+    HOME=$PWD/hl/home SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$bq" $SBH push L --force > cx-l.out 2>&1 & p=$!
+    waitpause "$bq" $p || { kill $p 2>/dev/null; wait $p; fail "the loser's push never reached HEAD"; return 1; }
+    rm W/seed && echo shared > W/x && expect 0 $B push W || { kill -9 $p; wait $p 2>/dev/null; return 1; }
+    kill -9 $p; wait $p 2>/dev/null
+    aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > cx-p1.json 2> cx-p1.err \
+      || { fail "prune 1 exited $?: $(tail -n 2 cx-p1.err)"; return 1; }
+    verified W || { echo "(cx1 try $t) unused packs planned: $(jget cx-p1.json prune.unused_packs)"; return 1; }
+    echo "(cx1 try $t) prune 1: unused packs $(jget cx-p1.json prune.unused_packs), index files rewritten $(jget cx-p1.json prune.index_files_rewritten); HEAD verifies"
+    [ "$(jget cx-p1.json prune.unused_packs)" -gt 0 ] || continue
+    hit=1
+    aged 6d $SBH --json prune "$SBCLOUD_NAME" --apply > cx-p2.json 2> cx-p2.err \
+      || { fail "prune 2 exited $?: $(tail -n 2 cx-p2.err)"; return 1; }
+    verified W || return 1
+    echo "(cx1 try $t) exercised: unused packs $(jget cx-p1.json prune.unused_packs), then deleted $(jget cx-p2.json prune_result.packs_deleted) pack(s); HEAD verifies"
+    break
+  done
+  export SBCLOUD_NAME=$name0
+  [ $hit = 1 ] || { echo "(cx1) not exercised in 8 tries"; return 78; }
+}
+
 itemdd1() { # a snapshot is rejected only on proven missing data: every byte the newest needs is stored, but its blob's
             # only good entry is in a file naming another pack that is gone, and an orphan file maps the same blob to a
             # deleted pack. Both reads fail, yet it isn't rolled back past: the dry run and --apply stop with
@@ -5007,7 +5058,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 cx1 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -5019,4 +5070,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 cx1 sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 hd1 h6r sl1 ds1 fg1 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

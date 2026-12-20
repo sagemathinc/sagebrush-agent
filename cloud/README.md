@@ -312,7 +312,9 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
   base in `bases/`. A base that can't be read through HEAD's list (one this repair rejected, HEAD put back by hand,
   or its snapshot file gone) can't be used: without it a local edit can't be told from a stale copy, nor HEAD's deletion from a local addition. So
-  `pull` (into a folder with files), `sync` and `push --keep-both` exit 1 with `error` `base-not-in-head` before
+  `pull` (into a folder with files, or into a path inside one: a single file, or a sub-path, with or without
+  `--delete`, is checked against the nearest synced folder at or above the target), `sync` and `push --keep-both`
+  exit 1 with `error` `base-not-in-head` before
   anything is restored, merged, deleted or written. HEAD moved back past a folder's base usually means someone else
   changed the volume. The ways out, also in the message:
   1. (the default; loses nothing) move DIR aside, `pull --to DIR` (an empty folder has nothing to lose), copy back
@@ -442,6 +444,9 @@ file exists, so a forgotten secret's blobs are never kept by its lingering file)
   it would retire is retired only if every pack it names that stays is named by a file in the new list (HEAD's
   remaining files, or this prune's own, their to-be-deleted packs included), so a file no HEAD names can't stand in
   for one HEAD names (`still-needed`). A list that would come out empty is never published (everything kept, exit 3).
+  A pack holding a blob whose other live copy only an index file outside HEAD's list shows is neither deleted nor
+  counted as covering (`copy-outside-head`), so the file in HEAD's list naming it stays; it stays as long as that
+  outside file does.
 - HEAD's ETag is re-read after planning and before the deletes; if it moved, the run stops with exit 3 (packs are
   kept for the next run). A delete the bucket refuses (403/409: its lock) is kept for the next run, not an error.
 - One prune per volume: `--apply` takes a lease, `vols/<name>/prune.lock` (create-only; one expired after 6 h is

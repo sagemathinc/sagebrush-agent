@@ -265,6 +265,57 @@ fn still_needed_index(retiring: &BTreeSet<String>, head_index: &[String], index_
     }
 }
 
+/// Each pack of an index file's section, and its blobs.
+fn pack_blobs(packs: &[rustic_core::repofile::IndexPack]) -> BTreeMap<String, Vec<rustic_core::BlobId>> {
+    packs.iter().map(|p| (p.id.to_hex().to_string(), p.blobs.iter().map(|b| b.id).collect())).collect()
+}
+
+/// An index file read after the plan: the packs it names live (readers find blobs only in these) and the packs it
+/// marks to delete later (named, so kept by this run, but no reader finds a blob in one), each with its blobs.
+pub(crate) struct IndexRead<B = rustic_core::BlobId> {
+    pub live: BTreeMap<String, Vec<B>>,
+    pub marked: BTreeMap<String, Vec<B>>,
+}
+
+impl<B> IndexRead<B> {
+    fn named(&self) -> impl Iterator<Item = &String> {
+        self.live.keys().chain(self.marked.keys())
+    }
+}
+
+/// The packs each of this prune's own files covers, for `still_needed_index`: those it names live, and those it marks
+/// to delete unless `outside` holds them (a marked pack's blobs are unused: no reader needs a copy of them, so a file
+/// naming it live may retire; one `copies_outside_head` holds isn't, and readers don't find blobs in a marked pack).
+fn coverage_packs<B>(own: &BTreeMap<String, IndexRead<B>>, outside: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
+    own.iter().map(|(w, r)| (w.clone(), r.live.keys().chain(r.marked.keys().filter(|p| !outside.contains(*p))).cloned().collect()))
+        .collect()
+}
+
+/// Which of the `candidates` (packs about to be deleted, or marked to delete by this prune's own files; each with its
+/// blobs) hold a blob whose other live copy is only in a pack the new list doesn't show: named live by an index file
+/// outside HEAD's list (`listed`: each listed index file before the prune, its live packs and their blobs), with the
+/// blob not live in any file the new list keeps (HEAD's less the `retiring`, plus this prune's own, `own_live`).
+/// Rustic's plan sees every listed file, so it may keep that copy and let the visible one go: such a pack is neither
+/// deleted nor counted as covering, and HEAD's snapshot still finds the blob.
+fn copies_outside_head<B: Ord + Clone>(head_index: &[String], retiring: &BTreeSet<String>,
+                                       listed: &BTreeMap<String, BTreeMap<String, Vec<B>>>,
+                                       own_live: &BTreeMap<String, Vec<B>>,
+                                       candidates: &BTreeMap<String, Vec<B>>) -> BTreeSet<String> {
+    let mut visible: BTreeSet<&B> = own_live.values().flatten().collect();
+    for f in head_index.iter().filter(|f| !retiring.contains(*f)) {
+        if let Some(ps) = listed.get(f) {
+            visible.extend(ps.values().flatten());
+        }
+    }
+    let mut outside: BTreeSet<&B> = BTreeSet::new();
+    for ps in listed.iter().filter(|(f, _)| !head_index.contains(f)).map(|(_, ps)| ps) {
+        for (_, bs) in ps.iter().filter(|(p, _)| !candidates.contains_key(*p)) {
+            outside.extend(bs.iter().filter(|b| !visible.contains(b)));
+        }
+    }
+    candidates.iter().filter(|(_, bs)| bs.iter().any(|b| outside.contains(b))).map(|(p, _)| p.clone()).collect()
+}
+
 pub(crate) struct Gate {
     op: opendal::Operator,
     head_etag: String,
@@ -275,6 +326,8 @@ pub(crate) struct Gate {
     sizes: BTreeMap<String, u64>,
     /// Each index file before the prune, and the packs it names.
     index_packs: BTreeMap<String, BTreeSet<String>>,
+    /// Each index file before the prune, the packs it names live, and their blobs.
+    index_blobs: BTreeMap<String, BTreeMap<String, Vec<rustic_core::BlobId>>>,
     st: Mutex<GateState>,
 }
 
@@ -431,9 +484,9 @@ impl Gate {
 
     /// After rustic's prune: HEAD re-read (moved: every pack is kept, exit 3); HEAD's index list set to the index
     /// files that remain (by CAS on HEAD as planned: snapshot and generation unchanged); then the packs deleted.
-    fn finish(&self, head: &Head, read_packs: &dyn Fn(&str) -> Result<BTreeSet<String>>, still_ours: &dyn Fn() -> bool) -> Result<Option<Head>> {
+    fn finish(&self, head: &Head, read_index: &dyn Fn(&str) -> Result<IndexRead>, still_ours: &dyn Fn() -> bool) -> Result<Option<Head>> {
         let mut st = self.st.lock().unwrap();
-        let pending = std::mem::take(&mut st.pending);
+        let mut pending = std::mem::take(&mut st.pending);
         // (only index files the replaced HEAD named are retired: one it didn't name (a push's, written and not yet
         //  published, or a crashed one's) is never deleted here, and the packs it names stay named)
         let (pending_index, orphans): (Vec<(String, String)>, Vec<(String, String)>) =
@@ -446,16 +499,36 @@ impl Gate {
         //  replaced HEAD's less the retired, plus this prune's own): the plan sees every listed index file, and one no
         //  HEAD names (a crashed earlier run's, never published) must never stand in for files HEAD names. One that
         //  isn't covered stays in the list, and stays. A file of this prune's own that can't be read: nothing retired)
-        let packs_going: BTreeSet<String> = pending.iter().map(|(h, _)| h.clone()).collect();
-        let mut own_packs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut own: BTreeMap<String, IndexRead> = BTreeMap::new();
         let mut unreadable_own = false;
         for w in st.written_index.iter() {
-            match read_packs(w) {
-                Ok(p) => { own_packs.insert(w.clone(), p); }
+            match read_index(w) {
+                Ok(r) => { own.insert(w.clone(), r); }
                 Err(_) => unreadable_own = true,
             }
         }
         let retiring: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
+        // (a pack about to go, or one this prune's own files mark to delete, holding a blob whose other live copy only
+        //  an index file outside HEAD's list shows (a push that lost its race, or a crashed one's): the plan sees that
+        //  copy, readers of HEAD don't. Such a pack isn't deleted and doesn't count as covering, so the file naming
+        //  it live stays in the list, and HEAD's snapshot still finds the blob)
+        let own_live: BTreeMap<String, Vec<rustic_core::BlobId>> =
+            own.values().flat_map(|r| r.live.iter().map(|(p, b)| (p.clone(), b.clone()))).collect();
+        let mut candidates: BTreeMap<String, Vec<rustic_core::BlobId>> =
+            own.values().flat_map(|r| r.marked.iter().map(|(p, b)| (p.clone(), b.clone()))).collect();
+        let going_now: BTreeSet<&String> = pending.iter().map(|(h, _)| h).collect();
+        for (hex, bs) in self.index_blobs.values().flatten().filter(|(h, _)| going_now.contains(h)) {
+            candidates.entry(hex.clone()).or_insert_with(|| bs.clone());
+        }
+        let outside = copies_outside_head(&head.index, &retiring, &self.index_blobs, &own_live, &candidates);
+        let (held, go): (Vec<(String, String)>, Vec<(String, String)>) =
+            pending.into_iter().partition(|(h, _)| outside.contains(h));
+        pending = go;
+        for (_, key) in held {
+            self.keep(&mut st, "pack", &key, "copy-outside-head");
+        }
+        let packs_going: BTreeSet<String> = pending.iter().map(|(h, _)| h.clone()).collect();
+        let own_packs = coverage_packs(&own, &outside);
         let still_needed = still_needed_index(&retiring, &head.index, &self.index_packs, &own_packs, unreadable_own, &packs_going);
         let (keep, pending_index): (Vec<(String, String)>, Vec<(String, String)>) =
             pending_index.into_iter().partition(|(h, _)| still_needed.contains(h));
@@ -554,8 +627,8 @@ impl Gate {
                 None => keep_all = true,
                 // (and this prune's own new index files: the packs they name stay, whatever rustic planned)
                 Some(ids) => for id in ids.into_iter().chain(st.written_index.iter().cloned()) {
-                    match read_packs(&id) {
-                        Ok(p) => named_after.extend(p),
+                    match read_index(&id) {
+                        Ok(r) => named_after.extend(r.named().cloned()),
                         Err(_) => keep_all = true,
                     }
                 },
@@ -1194,14 +1267,16 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, clock.now())).count();
         let index = list_meta(&s.op, "repo/index/")?;
         let mut index_packs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut index_blobs: BTreeMap<String, BTreeMap<String, Vec<rustic_core::BlobId>>> = BTreeMap::new();
         for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| anyhow!("reading the index: {e}"))? {
             let (id, ix) = f.map_err(|e| anyhow!("reading the index: {e}"))?;
             index_packs.insert(id.to_hex().to_string(), ix.packs.iter().map(|p| p.id.to_hex().to_string()).collect());
+            index_blobs.insert(id.to_hex().to_string(), pack_blobs(&ix.packs));
         }
         let mut modified: BTreeMap<String, Option<jiff::Timestamp>> = packs.into_iter().map(|(k, (m, _))| (k, m)).collect();
         modified.extend(index.iter().map(|(k, m, _)| (k.clone(), *m)));
         let gate = Gate { op: s.op.clone(), head_etag: head_etag.clone(), clock: *clock, ages, modified, sizes,
-                          index_packs, st: Mutex::new(GateState::default()) };
+                          index_packs, index_blobs, st: Mutex::new(GateState::default()) };
         let _ = slot.set(gate);
         let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
         put_prune_plan(&plan.stats, young, out);
@@ -1209,15 +1284,15 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let g = slot.get().unwrap();
         if r.is_ok() {
             // (an index file written since the plan: the packs it names, read through this prune's repository)
-            let read_packs = |id: &str| -> Result<BTreeSet<String>> {
+            let read_index = |id: &str| -> Result<IndexRead> {
                 let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {id}: {e:?}"))?;
                 let ix: rustic_core::repofile::IndexFile = repo.get_file(&rustic_core::repofile::IndexId::from(iid))
                     .map_err(|e| anyhow!("reading index file {id}: {e}"))?;
-                // (packs marked to delete later are named by the file too)
-                Ok(ix.packs.iter().chain(ix.packs_to_delete.iter()).map(|p| p.id.to_hex().to_string()).collect())
+                // (live and marked apart: both are named (kept by this run), only live ones are found by readers)
+                Ok(IndexRead { live: pack_blobs(&ix.packs), marked: pack_blobs(&ix.packs_to_delete) })
             };
             let still_ours = || lease.renew().is_ok();
-            if let Some(h) = g.finish(&head, &read_packs, &still_ours)? {
+            if let Some(h) = g.finish(&head, &read_index, &still_ours)? {
                 out.put("head", &h);
             }
         }
@@ -1458,6 +1533,49 @@ mod tests {
         marked.insert("w".into(), set(&["q1"]));
         assert_eq!(still_needed_index(&set(&["l"]), &headl, &pl, &marked, false, &BTreeSet::new()), BTreeSet::new());
         assert_eq!(still_needed_index(&set(&["l"]), &headl, &pl, &none, false, &BTreeSet::new()), set(&["l"]));
+    }
+
+    #[test]
+    fn a_pack_whose_blob_has_its_other_copy_only_outside_head_is_neither_deleted_nor_coverage() {
+        // (two pushes raced: HEAD names only the winner's file "win" (pack pw: blob x); the loser's file "lose" (pack
+        //  q: blobs x, y) stayed outside HEAD's list. The plan saw both, rewrote "win" (this prune's own file "w" marks
+        //  pw to delete) and kept q's copy of x)
+        let bl = |ps: &[(&str, &[&str])]| -> BTreeMap<String, Vec<String>> {
+            ps.iter().map(|(p, bs)| (p.to_string(), bs.iter().map(|b| b.to_string()).collect())).collect()
+        };
+        let head = vec!["win".to_string()];
+        let mut listed: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        listed.insert("win".into(), bl(&[("pw", &["x"])]));
+        listed.insert("lose".into(), bl(&[("q", &["x", "y"])]));
+        let none = BTreeMap::new();
+        let marked_pw = bl(&[("pw", &["x"])]);
+        // (pw holds x, whose other live copy only "lose" shows: held)
+        assert_eq!(copies_outside_head(&head, &set(&["win"]), &listed, &none, &marked_pw), set(&["pw"]));
+        // (so it isn't coverage: "win", naming pw live, stays in HEAD's list, and HEAD's snapshot finds x)
+        let mut own: BTreeMap<String, IndexRead<String>> = BTreeMap::new();
+        own.insert("w".into(), IndexRead { live: BTreeMap::new(), marked: marked_pw.clone() });
+        let outside = copies_outside_head(&head, &set(&["win"]), &listed, &none, &marked_pw);
+        let mut ip: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        ip.insert("win".into(), set(&["pw"]));
+        ip.insert("lose".into(), set(&["q"]));
+        assert_eq!(still_needed_index(&set(&["win"]), &head, &ip, &coverage_packs(&own, &outside), false, &BTreeSet::new()),
+                   set(&["win"]));
+        // (controls: no file outside HEAD: nothing held, the marked pack covers, "win" retires)
+        let mut alone = listed.clone();
+        alone.remove("lose");
+        let none_out = copies_outside_head(&head, &set(&["win"]), &alone, &none, &marked_pw);
+        assert_eq!(none_out, BTreeSet::new());
+        assert_eq!(still_needed_index(&set(&["win"]), &head, &ip, &coverage_packs(&own, &none_out), false, &BTreeSet::new()),
+                   BTreeSet::new());
+        // (x copied into a pack this prune's file names live: visible, nothing held)
+        assert_eq!(copies_outside_head(&head, &set(&["win"]), &listed, &bl(&[("n", &["x"])]), &marked_pw), BTreeSet::new());
+        // ("win" not retiring: x visible through it, nothing held)
+        assert_eq!(copies_outside_head(&head, &BTreeSet::new(), &listed, &none, &marked_pw), BTreeSet::new());
+        // (the outside copy's pack is itself going: it is no copy, nothing held)
+        let both = bl(&[("pw", &["x"]), ("q", &["x", "y"])]);
+        assert_eq!(copies_outside_head(&head, &set(&["win"]), &listed, &none, &both), BTreeSet::new());
+        // (a pack about to be deleted (not only marked) is held the same way)
+        assert_eq!(copies_outside_head(&head, &set(&["win"]), &listed, &none, &bl(&[("pw", &["x"]), ("z", &["k"])])), set(&["pw"]));
     }
 
     #[test]

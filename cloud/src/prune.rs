@@ -1563,7 +1563,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         decisions.iter().filter(|d| !d.keep && !d.was_forgotten).map(|d| d.id.clone()).collect()
     };
     // (an earlier tombstone is a candidate only if an interrupted retention forget left it pending (the hub's MAC,
-    //  within the bound, at this decision), and this plan keeps it as a base or a Trash entry)
+    //  within the bound, at this decision), and this plan keeps it as a base or a Trash entry. With a valid mark the
+    //  tombstone is the hub's (signed), and retention keeps a signed tombstone's snapshot only as a base or in the
+    //  Trash (no grace or tombstone keep: retention::plan's (true, false, _) arm), and never HEAD (HEAD's tombstone
+    //  is dropped): so the reason filter is implied by the mark today, and stays as a guard against later changes)
     let decided_at = clock.now().as_second();
     let pending_now: BTreeSet<String> = written.forgotten.iter()
         .filter(|t| pending_valid(key.as_deref(), &s.c.name, t, decided_at)).map(|t| t.id.clone()).collect();

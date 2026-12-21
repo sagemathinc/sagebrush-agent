@@ -1384,7 +1384,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let all: BTreeMap<String, SnapshotFile> = match repo.get_all_snapshots() {
         Ok(v) => v.into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect(),
         Err(e) => {
-            eprintln!("sb-cloud: a snapshot file couldn't be read ({e}); nothing was planned or deleted");
+            // (through the same scrubber as every other error: a storage or decrypt error can carry a registered secret)
+            eprintln!("{}", crate::redact::scrub(&format!("sb-cloud: a snapshot file couldn't be read ({e}); nothing was planned or deleted")));
             out.put("error", "snapshots-unreadable");
             return Ok(3);
         }

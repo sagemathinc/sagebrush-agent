@@ -5472,21 +5472,26 @@ itemfg15() { # (#1227) a forget run without the hub key after an interrupted for
 }
 
 itemfg16() { # (#1236) a snapshot file that can't be read (corrupted): forget, prune and squash stop before planning or
-             # writing anything (exit 3, snapshots-unreadable); every snapshot file, index file and pack is unchanged
+             # writing anything (exit 3, snapshots-unreadable, no plan, applied not true); every stored object, HEAD and
+             # the forgotten list are byte-for-byte unchanged; a registered redact marker (the snapshot's short id,
+             # which the read error names) never reaches stderr or the JSON
   needhooks || return 1
   local s1 cmd rc
   pushes 3 || return 1
   s1=$(logids | cut -d' ' -f2)
   s3 get "repo/snapshots/$s1" > snap.orig && [ -s snap.orig ] || { fail "reading the snapshot file failed"; return 1; }
   head -c 400 /dev/urandom > snap.bad && s3 put "repo/snapshots/$s1" snap.bad || return 1
-  stored > st0.txt
+  state16() { stored; for k in HEAD forgotten.json; do echo "$k $(s3 get "$k" 2>/dev/null | sha256sum | cut -d' ' -f1)"; done; s3 get "repo/snapshots/$s1" | sha256sum; }
+  state16 > st0.txt
   for cmd in "forget $SBCLOUD_NAME --keep-last 1 --apply" "prune $SBCLOUD_NAME --apply" "squash $SBCLOUD_NAME --apply"; do
-    hub $SBH --json $cmd > out.txt 2> fg16.err; rc=$?
+    SBCLOUD_TEST_REDACT=${s1:0:8} hub $SBH --json $cmd > out.txt 2> fg16.err; rc=$?
     [ $rc = 3 ] && [ "$(jget out.txt error)" = snapshots-unreadable ] || { fail "($cmd) exit $rc, error $(jget out.txt error)"; s3 put "repo/snapshots/$s1" snap.orig; return 1; }
-    cmp -s st0.txt <(stored) || { fail "($cmd) the stored files changed"; s3 put "repo/snapshots/$s1" snap.orig; return 1; }
+    [ -z "$(jget out.txt plan)" ] && [ "$(jget out.txt applied)" != True ] || { fail "($cmd) a plan or applied in the output"; s3 put "repo/snapshots/$s1" snap.orig; return 1; }
+    grep -q "${s1:0:8}" fg16.err out.txt && { fail "($cmd) the registered marker reached the output"; s3 put "repo/snapshots/$s1" snap.orig; return 1; }
+    cmp -s st0.txt <(state16) || { fail "($cmd) the stored objects, HEAD or the forgotten list changed"; s3 put "repo/snapshots/$s1" snap.orig; return 1; }
   done
   s3 put "repo/snapshots/$s1" snap.orig || return 1
-  echo "(fg16) a corrupted snapshot file: forget, prune and squash each exit 3 (snapshots-unreadable), nothing changed"
+  echo "(fg16) a corrupted snapshot file: forget, prune and squash each exit 3 (snapshots-unreadable), no plan, nothing changed, the marker scrubbed"
   verified A
 }
 

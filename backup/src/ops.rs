@@ -344,7 +344,7 @@ impl Progress {
     fn line(done: u64) {
         use std::io::Write;
         // (written by hand, in this key order: the host matches the whole line exactly, and serde_json sorts keys)
-        let _ = writeln!(std::io::stderr(), "{{\"v\":1,\"progress\":{{\"done_bytes\":{done}}}}}"); // scrub-gate: constant (a number)
+        let _ = writeln!(std::io::stderr(), "{{\"v\":1,\"progress\":{{\"done_bytes\":{}}}}}", crate::redact::scrub_json(&serde_json::Value::from(done))); // scrub-gate: engine-progress
     }
 
     fn start(up: std::sync::Arc<crate::s3::Uploads>) -> Self {
@@ -796,7 +796,7 @@ fn tree(ctx: &Ctx, snapshot: &str, path: &str, cursor: Option<&str>) -> Result<V
 
 /// A `Write` that only hashes and counts (a file's contents, read through the repository).
 struct HashWriter(Sha256, u64);
-impl std::io::Write for HashWriter {
+impl std::io::Write for HashWriter { // scrub-gate: hash-writer
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.update(b);
         self.1 += b.len() as u64;

@@ -363,6 +363,12 @@ fn conf() -> Result<Conf> {
             redact::register(&m);
         }
     }
+    // (hooks build only: SBCLOUD_TEST_PANIC=<text> panics with that text here, after the marker is registered, so a
+    //  test can check that a panic's message is scrubbed)
+    #[cfg(feature = "test-index-hooks")]
+    if let Ok(t) = std::env::var("SBCLOUD_TEST_PANIC") {
+        panic!("{t}");
+    }
     let password = match std::env::var("SBCLOUD_PASSWORD") {
         Ok(p) if !p.is_empty() => p,
         _ => match std::env::var("SBCLOUD_PASSWORD_FILE") {
@@ -1722,15 +1728,22 @@ struct Out {
     opened: bool,
 }
 
-/// Every line the binary writes to stderr goes through here, scrubbed of every registered secret (redact.rs). A test
-/// (`every_output_line_is_scrubbed`) fails on any other stderr or stdout writer.
+/// Every line the binary writes to stderr goes through here, scrubbed of every registered secret (redact.rs). The scrub
+/// gate (scripts/scrub-gate.mjs, against the inventory cloud/output-sites.json) fails on any other stderr or stdout
+/// writer.
 pub(crate) fn say_err(line: &str) {
-    eprintln!("{}", redact::scrub(line)); // scrub-gate: helper
+    eprintln!("{}", redact::scrub(line)); // scrub-gate: say-err
+}
+
+/// The line a panic prints: its message and where, scrubbed like every other line (the hook that prints it is the
+/// first thing `main` installs).
+pub(crate) fn panic_line(info: &std::panic::PanicHookInfo<'_>) -> String {
+    redact::scrub(&format!("sb-cloud: internal error: {info}"))
 }
 
 /// Every plain line the binary writes to stdout goes through here, scrubbed as `say_err` is.
 pub(crate) fn say_out(line: &str) {
-    println!("{}", redact::scrub(line)); // scrub-gate: helper
+    println!("{}", redact::scrub(line)); // scrub-gate: say-out
 }
 
 impl Out {
@@ -1748,14 +1761,13 @@ impl Out {
     /// and marked incomplete (the JSON array closed and `"incomplete": true`; a last plain line saying so) and the
     /// error returned, so the command exits non-zero with its JSON still one valid object.
     fn stream<I>(&mut self, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
-        let stdout = std::io::stdout();
-        let mut w = std::io::BufWriter::new(stdout.lock());
+        let mut w = std::io::BufWriter::new(std::io::stdout().lock()); // scrub-gate: list-stream
         self.stream_to(&mut w, key, items, line, json)
     }
-    fn stream_to<I>(&mut self, w: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
+    fn stream_to<I>(&mut self, w: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> { // scrub-gate: list-writer
         let mut n = 0u64;
         if self.json {
-            write!(w, "{{{}:[", redact::scrub(&serde_json::Value::String(key.into()).to_string()))?;
+            write!(w, "{{{}:[", redact::scrub_json(&serde_json::Value::String(key.into())))?;
             self.opened = true;
         }
         let mut failed = None;
@@ -1771,7 +1783,7 @@ impl Out {
                 if n > 0 {
                     w.write_all(b",")?;
                 }
-                w.write_all(redact::scrub(&json(&item).to_string()).as_bytes())?;
+                w.write_all(redact::scrub_json(&json(&item)).as_bytes())?;
             } else {
                 writeln!(w, "{}", redact::scrub(&line(&item)))?;
             }
@@ -1795,84 +1807,23 @@ impl Out {
     }
     /// Write the rest of the output and flush it; a failure here (a full disk, a closed pipe) is the caller's error.
     fn done(self) -> std::io::Result<()> {
-        let stdout = std::io::stdout();
-        let mut w = stdout.lock();
+        let mut w = std::io::stdout().lock(); // scrub-gate: result-stream
         self.done_to(&mut w)?;
         w.flush()
     }
-    fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+    fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> { // scrub-gate: result-writer
         if self.json {
+            // (every key and string value through the credentials' redaction, #1009; numbers kept as numbers)
             if self.opened {
-                let mut rest = String::new();
                 for (k, v) in &self.obj {
-                    rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
+                    write!(w, ",{}:{}", redact::scrub_json(&serde_json::Value::String(k.clone())), redact::scrub_json(v))?;
                 }
-                // (every value through the credentials' redaction, #1009)
-                writeln!(w, "{}}}", redact::scrub(&rest))?;
+                writeln!(w, "}}")?;
             } else {
-                writeln!(w, "{}", redact::scrub(&serde_json::Value::Object(self.obj).to_string()))?;
+                writeln!(w, "{}", redact::scrub_json(&serde_json::Value::Object(self.obj)))?;
             }
         }
         Ok(())
-    }
-}
-
-/// The lines of `src` that write to stderr or stdout without the scrubber: a print macro anywhere but in the two helpers
-/// (`say_err`, `say_out`, marked `scrub-gate: helper`), or a write to stderr, stdout or the output writer `w` with no
-/// `redact::scrub` on its line and no `scrub-gate:` reason. Writes to a file or a formatter (`write!(f, ...)`) are not
-/// output. Line comments are skipped.
-#[cfg(test)]
-fn scrub_gate_violations(src: &str) -> Vec<(usize, String)> {
-    let prints = [concat!("eprint", "ln!("), concat!("print", "ln!("), concat!("eprint", "!("), concat!("print", "!(")];
-    let writers = ["(std::io::stderr()", "(std::io::stdout()", "(stderr,", "(stdout,", "(w,"];
-    let mut bad = vec![];
-    for (i, line) in src.lines().enumerate() {
-        let code = line.trim_start();
-        if code.starts_with("//") {
-            continue;
-        }
-        let printing = prints.iter().any(|p| code.contains(p));
-        let writing = [concat!("write", "ln!"), concat!("write", "!")].iter()
-            .any(|m| writers.iter().any(|w| code.contains(&format!("{m}{w}"))));
-        let ok = (printing && line.contains("scrub-gate: helper")) || (!printing && (line.contains("redact::scrub") || line.contains("scrub-gate:")));
-        if (printing || writing) && !ok {
-            bad.push((i + 1, line.trim().to_string()));
-        }
-    }
-    bad
-}
-
-#[cfg(test)]
-mod scrub_gate_tests {
-    use super::*;
-
-    #[test]
-    fn every_output_line_is_scrubbed() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut checked = 0;
-        for dir in [root.join("src"), root.join("../backup/src")] {
-            for e in std::fs::read_dir(&dir).unwrap() {
-                let p = e.unwrap().path();
-                if p.extension().is_some_and(|x| x == "rs") {
-                    let bad = scrub_gate_violations(&std::fs::read_to_string(&p).unwrap());
-                    assert!(bad.is_empty(), "{}: output not through the scrubber: {bad:?}", p.display());
-                    checked += 1;
-                }
-            }
-        }
-        assert!(checked >= 10, "the gate read only {checked} files");
-    }
-
-    #[test]
-    fn the_gate_catches_a_raw_writer() {
-        let raw = format!("fn f(e: &str) {{\n    {}\"sb-cloud: {{e}}\");\n}}\n", concat!("eprint", "ln!("));
-        assert_eq!(scrub_gate_violations(&raw).len(), 1, "a raw stderr print passed the gate");
-        let raw = format!("    let _ = {}std::io::stderr(), \"{{why}}\");\n", concat!("write", "ln!("));
-        assert_eq!(scrub_gate_violations(&raw).len(), 1, "a raw stderr write passed the gate");
-        let raw = format!("    {}w, \"{{}}\", line)?;\n", concat!("write", "ln!("));
-        assert_eq!(scrub_gate_violations(&raw).len(), 1, "a raw write to the output passed the gate");
-        let ok = format!("    {}w, \"{{}}\", redact::scrub(&line))?;\n    // {}\"comment\")\n    write!(f, \"{{}}\", x)\n", concat!("write", "ln!("), concat!("eprint", "ln!("));
-        assert!(scrub_gate_violations(&ok).is_empty(), "the gate flags a scrubbed write, a comment or a formatter");
     }
 }
 
@@ -4287,7 +4238,7 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
     // (only the chunks under [lo, hi) are fetched: a range read, not the whole file)
     if hi > lo {
         let bytes = repo.read_file_at(&f, lo, hi - lo).map_err(|e| anyhow!("{e}"))?;
-        std::io::stdout().write_all(&bytes)?;
+        std::io::stdout().write_all(&bytes)?; // scrub-gate: cat-bytes
     }
     Ok(())
 }
@@ -5467,7 +5418,7 @@ fn probe_clock(_: &Path, _: &Path) -> Option<(i64, u64)> {
 fn make_probe(p: &Path, list: &ProbeDir, entry: &std::ffi::CStr, secret: &str) -> std::io::Result<std::fs::Metadata> {
     use std::os::unix::fs::MetadataExt;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p)?;
-    std::io::Write::write_all(&mut f, secret.as_bytes())?;
+    std::io::Write::write_all(&mut f, secret.as_bytes())?; // scrub-gate: probe-file
     let m = f.metadata()?;
     let _ = list.write(entry, &probe_record(p, Some((m.dev(), m.ino(), secret))));
     Ok(m)
@@ -5545,7 +5496,7 @@ impl ProbeDir {
         }
         // SAFETY: `fd` was just opened here.
         let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        std::io::Write::write_all(&mut f, bytes)
+        std::io::Write::write_all(&mut f, bytes) // scrub-gate: state-file
     }
     fn unlink(&self, name: &std::ffi::CStr) {
         use std::os::fd::AsRawFd;
@@ -5944,6 +5895,8 @@ impl log::Log for ScrubLogger {
 }
 
 fn main() {
+    // (a panic's message goes through the scrubber too)
+    std::panic::set_hook(Box::new(|info| say_err(&panic_line(info))));
     trace("start");
     if let Ok(level) = std::env::var("SBCLOUD_LOG") {
         // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,

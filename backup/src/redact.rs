@@ -57,6 +57,23 @@ pub fn scrub(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
+/// `v` as JSON text with every string in it, object keys too, scrubbed (`scrub`); numbers, booleans and null as they
+/// are. Scrubbing the JSON text whole instead could replace part of a number and leave invalid JSON (a bare
+/// `[redacted]`), or reach across a string's quotes; this keeps the output valid JSON of the same shape. (A string's
+/// secret is found in its own value, before it is escaped for JSON; two keys that scrub to the same text are one.)
+pub fn scrub_json(v: &serde_json::Value) -> String {
+    fn walk(v: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match v {
+            Value::String(s) => Value::String(scrub(s)),
+            Value::Array(a) => Value::Array(a.iter().map(walk).collect()),
+            Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (scrub(k), walk(x))).collect()),
+            other => other.clone(),
+        }
+    }
+    walk(v).to_string()
+}
+
 /// The length of a copy of `secret` at the start of `t`, the longest when there are several. Each byte of the secret may
 /// be written as itself; percent-encoded (`%` and two hex digits of either case, RFC 3986 §2.1); or JSON-escaped, since
 /// an error body is often JSON (`\/`, `\"` and `\\` for those three bytes, `\u00` and two hex digits of either case
@@ -93,6 +110,34 @@ fn match_at(t: &[u8], secret: &[u8]) -> Option<usize> {
         at = next;
     }
     at.last().copied()
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    /// Strings and keys at any depth scrubbed; numbers, booleans and null kept, even a number whose digits are a secret;
+    /// the result parses as JSON of the same shape.
+    #[test]
+    fn scrub_json_scrubs_strings_and_keys_and_keeps_numbers() {
+        register("JSONsecret-93z");
+        register("4242424242");
+        let v = serde_json::json!({
+            "id": "snap JSONsecret-93z", "n": 4242424242u64, "ok": true, "none": null,
+            "JSONsecret-93z": [1, "x/JSONsecret-93z/y", {"deep": "JSONsecret-93z"}],
+        });
+        let out = scrub_json(&v);
+        assert!(!out.contains("JSONsecret-93z"), "{out}");
+        let back: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(back["n"], 4242424242u64, "a number stays a number: {out}");
+        assert_eq!(back["id"], "snap [redacted]");
+        assert_eq!(back["ok"], true);
+        assert!(back["none"].is_null());
+        assert_eq!(back["[redacted]"][1], "x/[redacted]/y");
+        assert_eq!(back["[redacted]"][2]["deep"], "[redacted]");
+        // (scrubbing the text whole is what this replaces: it would break the number)
+        assert!(serde_json::from_str::<serde_json::Value>(&scrub(&v.to_string())).is_err());
+    }
 }
 
 #[cfg(test)]

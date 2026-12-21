@@ -69,6 +69,18 @@ pub(crate) struct Tombstone {
     /// honoured by readers, but drives no early drop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
+    /// Written only by a scheduled retention forget, on its own new tombstones, in the same write: the run's start and
+    /// the hub's MAC over (volume, id, after, start), domain-separated from the tombstone's. If that forget stops
+    /// before its rescue step, the next run may rescue such a snapshot (named, verified) within a bounded time; every
+    /// completed run clears it. Absent, unsigned, invalid, future-dated or too old: not pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pending {
+    pub start: String,
+    pub mac: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

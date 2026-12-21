@@ -1278,6 +1278,28 @@ fn tombstone_mac(key: &[u8], volume: &str, id: &str, after: &str) -> String {
     hex::encode(prk)
 }
 
+/// How long an interrupted retention forget's own tombstones stay rescuable (from that run's start), and how far in the
+/// future a start may be (clock skew) before it counts as invalid.
+const PENDING_BOUND: i64 = 24 * 3600;
+const PENDING_SKEW: i64 = 300;
+
+fn pending_mac(key: &[u8], volume: &str, id: &str, after: &str, start: &str) -> String {
+    let msg = format!("sb-cloud pending v1\0{volume}\0{id}\0{after}\0{start}");
+    let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(key), msg.as_bytes());
+    hex::encode(prk)
+}
+
+/// A tombstone is pending (rescuable) only with the hub's valid MAC over (volume, id, after, start), a start that parses,
+/// isn't in the future (beyond the skew) and is within PENDING_BOUND of `now`, checked at decision time.
+fn pending_valid(key: Option<&[u8]>, volume: &str, t: &Tombstone, now: i64) -> bool {
+    let (Some(k), Some(p)) = (key, t.pending.as_ref()) else { return false };
+    let want = pending_mac(k, volume, &t.id, &t.after, &p.start);
+    let mac_ok = want.len() == p.mac.len() && want.bytes().zip(p.mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    let Ok(start) = p.start.parse::<jiff::Timestamp>() else { return false };
+    let age = now - start.as_second();
+    mac_ok && age >= -PENDING_SKEW && age <= PENDING_BOUND
+}
+
 fn signed(key: Option<&[u8]>, volume: &str, t: &Tombstone) -> bool {
     let (Some(k), Some(mac)) = (key, t.mac.as_deref()) else { return false };
     let want = tombstone_mac(k, volume, &t.id, &t.after);
@@ -1397,12 +1419,20 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let by_id: BTreeMap<&str, &Decision> = decisions.iter().map(|d| (d.id.as_str(), d)).collect();
 
     // (the forgotten list after this run: what it had (HEAD never), plus what this run forgets)
+    // (a run that erases on purpose (squash, a purge, --immediate) is never undone: its tombstones aren't pending, and
+    //  it retires earlier pending ones in the same write as its own)
+    let erasure = keep == Keep::Squash || fl.purge || ages.immediate;
+    let start = now.to_string();
     let mut next_list = fl.clone();
     next_list.forgotten.retain(|t| t.id != head.snapshot);
     for d in decisions.iter().filter(|d| !d.keep && !d.was_forgotten) {
         let after = ages.tombstone_after(listed.get(&d.id).copied().flatten(), now).to_string();
         let mac = key.as_deref().map(|k| tombstone_mac(k, &s.c.name, &d.id, &after));
-        next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac });
+        let pending = match (key.as_deref(), keep) {
+            (Some(k), Keep::Policy(_)) if !erasure => Some(retention::Pending { mac: pending_mac(k, &s.c.name, &d.id, &after, &start), start: start.clone() }),
+            _ => None,
+        };
+        next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac, pending });
     }
     next_list.chain = recorded_history(&history, &by_id, &all, &fl.depths(), &BTreeSet::new());
     // (a squash's prune repacks with max-unused 0, and so does every prune after it until one has no pack too young)
@@ -1499,6 +1529,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let written = forgotten_update(&s.op, fl_etag, fl.clone(), |f| {
         let have = f.ids();
         f.forgotten.retain(|t| t.id != head.snapshot);
+        // (earlier tombstones are kept as they are, pending or not; an erasure retires every pending one)
+        if erasure {
+            f.forgotten.iter_mut().for_each(|t| t.pending = None);
+        }
         f.forgotten.extend(next_list.forgotten.iter().filter(|t| !have.contains(&t.id)).cloned());
         f.chain = next_list.chain.clone();
         f.purge |= next_list.purge;
@@ -1525,10 +1559,19 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     //  history chain is recorded again with it kept, so HEAD~N walks to it. So is one an earlier run tombstoned that
     //  this plan keeps as a base or a Trash entry and that is still named: that run stopped (HEAD moved) after writing
     //  its tombstones, before its own rescue)
-    let forgotten_now: BTreeSet<String> = decisions.iter().filter(|d| !d.keep && !d.was_forgotten).map(|d| d.id.clone()).collect();
-    let kept_tombstoned: BTreeSet<String> = decisions.iter()
-        .filter(|d| d.keep && d.was_forgotten && d.reasons.iter().any(|r| *r == "base" || *r == "trash"))
-        .map(|d| d.id.clone()).collect();
+    let forgotten_now: BTreeSet<String> = if erasure { BTreeSet::new() } else {
+        decisions.iter().filter(|d| !d.keep && !d.was_forgotten).map(|d| d.id.clone()).collect()
+    };
+    // (an earlier tombstone is a candidate only if an interrupted retention forget left it pending (the hub's MAC,
+    //  within the bound, at this decision), and this plan keeps it as a base or a Trash entry)
+    let decided_at = clock.now().as_second();
+    let pending_now: BTreeSet<String> = written.forgotten.iter()
+        .filter(|t| pending_valid(key.as_deref(), &s.c.name, t, decided_at)).map(|t| t.id.clone()).collect();
+    let kept_tombstoned: BTreeSet<String> = if erasure { BTreeSet::new() } else {
+        decisions.iter()
+            .filter(|d| d.keep && d.was_forgotten && pending_now.contains(&d.id) && d.reasons.iter().any(|r| *r == "base" || *r == "trash"))
+            .map(|d| d.id.clone()).collect()
+    };
     // (an earlier-tombstoned one comes back only if its data is still all there: verified (index level) against HEAD's
     //  index list, the volume's index, as a pull would read it. One that doesn't verify, or can't be verified, keeps
     //  its tombstone (reported in `not_rescued`): a prune since may have dropped what only it used)
@@ -1541,6 +1584,11 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let mut rescued: BTreeSet<String> = forgotten_now.iter().filter(|id| named_now.contains(*id)).cloned().collect();
     for id in kept_tombstoned.iter().filter(|id| named_now.contains(*id)) {
         let ok = all.get(id).is_some_and(|snap| {
+            // (tests, hooks build only: SBCLOUD_TEST_FAIL_RESCUE_VERIFY makes the verify fail as a read error would)
+            #[cfg(feature = "test-index-hooks")]
+            if std::env::var("SBCLOUD_TEST_FAIL_RESCUE_VERIFY").is_ok() {
+                return false;
+            }
             set_index_allow(Some(head.index.iter().cloned().collect()));
             let v = repo.verify_snapshot(snap.tree, false);
             set_index_allow(None);
@@ -1548,17 +1596,26 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         });
         if ok { rescued.insert(id.clone()); } else { not_rescued.push(id.clone()); }
     }
-    // (a verify can be slow: the lease and HEAD are confirmed again after it, before anything is written)
-    if kept_tombstoned.iter().any(|id| named_now.contains(id)) {
-        lease.renew()?;
-        if !head_unmoved(&s.op, &head_etag) {
-            return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
-        }
-    }
     out.put("not_rescued", &not_rescued);
-    let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id)).collect();
+    // (a snapshot named now keeps its file in this run, rescued or not: an erasure doesn't un-forget it, but doesn't
+    //  delete what a folder relies on either)
+    let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id) && !named_now.contains(id)).collect();
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BASES_REREAD");
-    let written = if rescued.is_empty() { written } else {
+    // (the verifies can be slow: the lease and HEAD are confirmed again right before the completion write)
+    lease.renew()?;
+    if !head_unmoved(&s.op, &head_etag) {
+        return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
+    }
+    // (the completion write, always: the rescued come off the list, and every pending marker is retired, rescued or
+    //  not, so an interrupted run's marks are assessed once and a completed run leaves none)
+    let written = if rescued.is_empty() {
+        let (cur, etag) = read_forgotten(&s.op)?;
+        if cur.forgotten.iter().any(|t| t.pending.is_some()) {
+            forgotten_update(&s.op, etag, cur, |f| f.forgotten.iter_mut().for_each(|t| t.pending = None))?
+        } else {
+            written
+        }
+    } else {
         out.say(format!("kept: {} snapshot(s) registered as a base or in the Trash since the plan (no longer forgotten)", rescued.len()));
         // (one that comes back into the visible history shifts HEAD~N of every older snapshot by one)
         let back = rescued.iter().filter(|id| kept_tombstoned.contains(*id)).count();
@@ -1599,6 +1656,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let (cur, etag) = read_forgotten(&s.op)?;
         forgotten_update(&s.op, etag, cur, |f| {
             f.forgotten.retain(|t| !rescued.contains(&t.id));
+            f.forgotten.iter_mut().for_each(|t| t.pending = None);
             f.chain = chain.clone();
         })?
     };
@@ -2087,7 +2145,7 @@ mod tests {
     fn only_the_hub_key_signs_a_tombstone() {
         let key = b"0123456789abcdef0123456789abcdef";
         let after = "2026-12-24T00:00:00Z".to_string();
-        let mut t = Tombstone { id: id(1), after: after.clone(), mac: Some(tombstone_mac(key, "vol", &id(1), &after)) };
+        let mut t = Tombstone { id: id(1), after: after.clone(), mac: Some(tombstone_mac(key, "vol", &id(1), &after)), pending: None };
         assert!(signed(Some(key), "vol", &t));
         assert!(!signed(None, "vol", &t), "without the key nothing counts as signed");
         assert!(!signed(Some(b"another key, also 32 bytes long!"), "vol", &t));
@@ -2099,6 +2157,42 @@ mod tests {
         assert!(!signed(Some(key), "vol", &t), "moved to another id: not signed");
         t.mac = None;
         assert!(!signed(Some(key), "vol", &t));
+    }
+
+    #[test]
+    fn a_tombstone_is_pending_only_with_the_hubs_mac_over_its_start_within_the_bound() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let after = "2026-12-24T00:00:00Z".to_string();
+        let start = "2026-12-20T00:00:00Z".to_string();
+        let s0 = start.parse::<jiff::Timestamp>().unwrap().as_second();
+        let p = |st: &str| retention::Pending { start: st.into(), mac: pending_mac(key, "vol", &id(1), &after, st) };
+        let mut t = Tombstone { id: id(1), after: after.clone(), mac: Some(tombstone_mac(key, "vol", &id(1), &after)), pending: Some(p(&start)) };
+        assert!(pending_valid(Some(key), "vol", &t, s0 + 3600));
+        assert!(pending_valid(Some(key), "vol", &t, s0 + PENDING_BOUND), "at the bound");
+        assert!(!pending_valid(Some(key), "vol", &t, s0 + PENDING_BOUND + 1), "past the bound (a replay later)");
+        assert!(pending_valid(Some(key), "vol", &t, s0 - PENDING_SKEW), "within the skew");
+        assert!(!pending_valid(Some(key), "vol", &t, s0 - PENDING_SKEW - 1), "future-dated");
+        assert!(!pending_valid(None, "vol", &t, s0), "without the key nothing is pending");
+        assert!(!pending_valid(Some(b"another key, also 32 bytes long!"), "vol", &t, s0));
+        assert!(!pending_valid(Some(key), "other-vol", &t, s0), "for one volume");
+        // (the tombstone's own MAC doesn't make it pending: domain-separated)
+        t.pending = Some(retention::Pending { start: start.clone(), mac: tombstone_mac(key, "vol", &id(1), &after) });
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
+        // (a refreshed start breaks the MAC: a retry or a VM can't extend it)
+        t.pending = Some(retention::Pending { start: "2026-12-21T00:00:00Z".into(), mac: pending_mac(key, "vol", &id(1), &after, &start) });
+        assert!(!pending_valid(Some(key), "vol", &t, s0 + 86400));
+        // (an unparsable start, a moved id, a changed date, an absent marker)
+        t.pending = Some(p("yesterday"));
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
+        t.pending = Some(p(&start));
+        t.after = "2026-12-17T00:00:00Z".into();
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
+        t.after = after;
+        t.id = id(2);
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
+        t.id = id(1);
+        t.pending = None;
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
     }
 
     #[test]

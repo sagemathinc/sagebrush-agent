@@ -1668,10 +1668,13 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
     }
     // (the completion write, always: the rescued come off the list, and every pending marker is retired, rescued or
-    //  not, so an interrupted run's marks are assessed once and a completed run leaves none)
+    //  not, so an interrupted run's marks are assessed once and a completed run leaves none. Only a run with the hub's
+    //  key assesses marks, so only it retires them: one without leaves them for the next hub run (an erasure retires
+    //  them in its first write either way))
+    let retire = key.is_some();
     let written = if rescued.is_empty() {
         let (cur, etag) = read_forgotten(&s.op)?;
-        if cur.forgotten.iter().any(|t| t.pending.is_some()) {
+        if retire && cur.forgotten.iter().any(|t| t.pending.is_some()) {
             forgotten_update(&s.op, etag, cur, |f| f.forgotten.iter_mut().for_each(|t| t.pending = None))?
         } else {
             written
@@ -1690,7 +1693,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let (cur, etag) = read_forgotten(&s.op)?;
         forgotten_update(&s.op, etag, cur, |f| {
             f.forgotten.retain(|t| !rescued.contains(&t.id));
-            f.forgotten.iter_mut().for_each(|t| t.pending = None);
+            if retire {
+                f.forgotten.iter_mut().for_each(|t| t.pending = None);
+            }
             f.chain = chain.clone();
         })?
     };

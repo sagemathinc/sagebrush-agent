@@ -419,8 +419,8 @@ before its own rescue. Its new tombstones carry a pending mark (the run's start,
 forget or prune rescues such a snapshot if a base or the Trash still names it, its data verifies against HEAD's index
 (every pack present, at its size), and the mark is valid, at most 24 hours old and not dated more than 5 minutes ahead of the server's clock
 (the gap allowed between two runs' readings of it). It records the history chain again
-so HEAD~N walks to it (HEAD~N of older snapshots moves by one; the output says so). Every run that gets that far
-retires every mark, rescued or not, so a completed forget is never undone by a later registration; squash, a purge and
+so HEAD~N walks to it (HEAD~N of older snapshots moves by one; the output says so). Every run with the hub's key that
+gets that far retires every mark, rescued or not (one without the key can't check marks and leaves them), so a completed forget is never undone by a later registration; squash, a purge and
 `--immediate` never rescue and retire marks too. A rescue candidate that doesn't verify, or can't be read, stays
 forgotten with its file kept, and the run stops with exit 3 (`rescue-unverified`) before deleting anything; its mark is
 retired, so the next run goes on. A candidate that can't be put back on HEAD's history (its newer

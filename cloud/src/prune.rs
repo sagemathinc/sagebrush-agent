@@ -1384,8 +1384,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let all: BTreeMap<String, SnapshotFile> = match repo.get_all_snapshots() {
         Ok(v) => v.into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect(),
         Err(e) => {
-            // (through the same scrubber as every other error: a storage or decrypt error can carry a registered secret)
-            eprintln!("{}", crate::redact::scrub(&format!("sb-cloud: a snapshot file couldn't be read ({e}); nothing was planned or deleted")));
+            // (say_err: through the same scrubber as every other line; a storage or decrypt error can carry a registered secret)
+            crate::say_err(&format!("sb-cloud: a snapshot file couldn't be read ({e}); nothing was planned or deleted"));
             out.put("error", "snapshots-unreadable");
             return Ok(3);
         }
@@ -1926,7 +1926,7 @@ fn head_unmoved(op: &opendal::Operator, etag: &str) -> bool {
 }
 
 fn head_moved(out: &mut Out, what: &str) -> i32 {
-    eprintln!("sb-cloud: HEAD moved while this ran ({what}); run it again to plan against the new HEAD");
+    crate::say_err(&format!("sb-cloud: HEAD moved while this ran ({what}); run it again to plan against the new HEAD"));
     out.put("error", "stale");
     3
 }

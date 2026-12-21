@@ -344,7 +344,7 @@ impl Progress {
     fn line(done: u64) {
         use std::io::Write;
         // (written by hand, in this key order: the host matches the whole line exactly, and serde_json sorts keys)
-        let _ = writeln!(std::io::stderr(), "{{\"v\":1,\"progress\":{{\"done_bytes\":{done}}}}}");
+        let _ = writeln!(std::io::stderr(), "{{\"v\":1,\"progress\":{{\"done_bytes\":{done}}}}}"); // scrub-gate: constant (a number)
     }
 
     fn start(up: std::sync::Arc<crate::s3::Uploads>) -> Self {

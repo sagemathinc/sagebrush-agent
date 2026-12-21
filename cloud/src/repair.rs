@@ -276,8 +276,8 @@ fn plan_changed(out: &mut Out, apply: bool, expect_cover: Option<&str>, hash: &s
         (true, Some(want)) if want != hash => {
             out.put("applied", false);
             out.put("error", "plan_changed");
-            eprintln!("sb-cloud: the index list this repair would publish isn't the one the reviewed plan had \
-                       (--expect-covering-id); nothing was written. Review a new dry run");
+            crate::say_err(&format!("sb-cloud: the index list this repair would publish isn't the one the reviewed plan had \
+                       (--expect-covering-id); nothing was written. Review a new dry run"));
             Some(3)
         }
         _ => None,
@@ -574,12 +574,12 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             Some(v) if v != validator => {
                 out.put("applied", false);
                 out.put("error", "head_changed");
-                eprintln!("sb-cloud: HEAD isn't the version --expect-head gives (it changed since it was reviewed); nothing was written");
+                crate::say_err(&format!("sb-cloud: HEAD isn't the version --expect-head gives (it changed since it was reviewed); nothing was written"));
                 return Ok(3);
             }
             Some(_) => {}
-            None => eprintln!("sb-cloud: warning: --apply without --expect-head; a hub should pass the head_validator of \
-                               the dry run it reviewed"),
+            None => crate::say_err(&format!("sb-cloud: warning: --apply without --expect-head; a hub should pass the head_validator of \
+                               the dry run it reviewed")),
         }
     }
     // (a forgotten snapshot is never a candidate: HEAD is never re-pointed at history that was removed, #1082)
@@ -775,7 +775,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                         if !cas_head(&s.op, &new, etag.as_deref())? {
                             out.put("applied", false);
                             out.put("error", if expect.is_some() { "head_changed" } else { "stale" });
-                            eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
+                            crate::say_err(&format!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again."));
                             return Ok(3);
                         }
                         s.c.save_index_cache(&new.index);
@@ -973,7 +973,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !cas_head(&s.op, &new, etag.as_deref())? {
         out.put("applied", false);
         out.put("error", if expect.is_some() { "head_changed" } else { "stale" });
-        eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
+        crate::say_err(&format!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again."));
         return Ok(3);
     }
     s.c.save_index_cache(&new.index);

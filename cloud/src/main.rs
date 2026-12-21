@@ -323,7 +323,7 @@ fn warn_if_shared(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
-            eprintln!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display());
+            say_err(&format!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display()));
         }
     }
     #[cfg(not(unix))]
@@ -747,7 +747,7 @@ pub(crate) fn trace(what: &str) {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     let t0 = T0.get_or_init(std::time::Instant::now);
     if std::env::var_os("SBCLOUD_TRACE").is_some() {
-        eprintln!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), redact::scrub(what));
+        say_err(&format!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), what));
     }
 }
 
@@ -1635,8 +1635,8 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
             }
         };
         if let Some(why) = why {
-            eprintln!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so its next sync \
-                       merges two-way", short(&base));
+            say_err(&format!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so its next sync \
+                       merges two-way", short(&base)));
             if is_partial(&f) {
                 f.prefix_base = None;
             } else {
@@ -1722,10 +1722,21 @@ struct Out {
     opened: bool,
 }
 
+/// Every line the binary writes to stderr goes through here, scrubbed of every registered secret (redact.rs). A test
+/// (`every_output_line_is_scrubbed`) fails on any other stderr or stdout writer.
+pub(crate) fn say_err(line: &str) {
+    eprintln!("{}", redact::scrub(line)); // scrub-gate: helper
+}
+
+/// Every plain line the binary writes to stdout goes through here, scrubbed as `say_err` is.
+pub(crate) fn say_out(line: &str) {
+    println!("{}", redact::scrub(line)); // scrub-gate: helper
+}
+
 impl Out {
     fn say(&mut self, line: impl AsRef<str>) {
         if !self.json {
-            println!("{}", redact::scrub(line.as_ref()));
+            say_out(line.as_ref());
         }
     }
     fn put(&mut self, k: &str, v: impl Serialize) {
@@ -1744,7 +1755,7 @@ impl Out {
     fn stream_to<I>(&mut self, w: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
         let mut n = 0u64;
         if self.json {
-            write!(w, "{{{}:[", serde_json::Value::String(key.into()))?;
+            write!(w, "{{{}:[", redact::scrub(&serde_json::Value::String(key.into()).to_string()))?;
             self.opened = true;
         }
         let mut failed = None;
@@ -1760,9 +1771,9 @@ impl Out {
                 if n > 0 {
                     w.write_all(b",")?;
                 }
-                serde_json::to_writer(&mut *w, &json(&item))?;
+                w.write_all(redact::scrub(&json(&item).to_string()).as_bytes())?;
             } else {
-                writeln!(w, "{}", line(&item))?;
+                writeln!(w, "{}", redact::scrub(&line(&item)))?;
             }
             n += 1;
         }
@@ -1803,6 +1814,65 @@ impl Out {
             }
         }
         Ok(())
+    }
+}
+
+/// The lines of `src` that write to stderr or stdout without the scrubber: a print macro anywhere but in the two helpers
+/// (`say_err`, `say_out`, marked `scrub-gate: helper`), or a write to stderr, stdout or the output writer `w` with no
+/// `redact::scrub` on its line and no `scrub-gate:` reason. Writes to a file or a formatter (`write!(f, ...)`) are not
+/// output. Line comments are skipped.
+#[cfg(test)]
+fn scrub_gate_violations(src: &str) -> Vec<(usize, String)> {
+    let prints = [concat!("eprint", "ln!("), concat!("print", "ln!("), concat!("eprint", "!("), concat!("print", "!(")];
+    let writers = ["(std::io::stderr()", "(std::io::stdout()", "(stderr,", "(stdout,", "(w,"];
+    let mut bad = vec![];
+    for (i, line) in src.lines().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        let printing = prints.iter().any(|p| code.contains(p));
+        let writing = [concat!("write", "ln!"), concat!("write", "!")].iter()
+            .any(|m| writers.iter().any(|w| code.contains(&format!("{m}{w}"))));
+        let ok = (printing && line.contains("scrub-gate: helper")) || (!printing && (line.contains("redact::scrub") || line.contains("scrub-gate:")));
+        if (printing || writing) && !ok {
+            bad.push((i + 1, line.trim().to_string()));
+        }
+    }
+    bad
+}
+
+#[cfg(test)]
+mod scrub_gate_tests {
+    use super::*;
+
+    #[test]
+    fn every_output_line_is_scrubbed() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut checked = 0;
+        for dir in [root.join("src"), root.join("../backup/src")] {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.extension().is_some_and(|x| x == "rs") {
+                    let bad = scrub_gate_violations(&std::fs::read_to_string(&p).unwrap());
+                    assert!(bad.is_empty(), "{}: output not through the scrubber: {bad:?}", p.display());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 10, "the gate read only {checked} files");
+    }
+
+    #[test]
+    fn the_gate_catches_a_raw_writer() {
+        let raw = format!("fn f(e: &str) {{\n    {}\"sb-cloud: {{e}}\");\n}}\n", concat!("eprint", "ln!("));
+        assert_eq!(scrub_gate_violations(&raw).len(), 1, "a raw stderr print passed the gate");
+        let raw = format!("    let _ = {}std::io::stderr(), \"{{why}}\");\n", concat!("write", "ln!("));
+        assert_eq!(scrub_gate_violations(&raw).len(), 1, "a raw stderr write passed the gate");
+        let raw = format!("    {}w, \"{{}}\", line)?;\n", concat!("write", "ln!("));
+        assert_eq!(scrub_gate_violations(&raw).len(), 1, "a raw write to the output passed the gate");
+        let ok = format!("    {}w, \"{{}}\", redact::scrub(&line))?;\n    // {}\"comment\")\n    write!(f, \"{{}}\", x)\n", concat!("write", "ln!("), concat!("eprint", "ln!("));
+        assert!(scrub_gate_violations(&ok).is_empty(), "the gate flags a scrubbed write, a comment or a formatter");
     }
 }
 
@@ -3357,8 +3427,8 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     };
     let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
     if let Some((false, _, _)) = theirs {
-        eprintln!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
-                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display());
+        say_err(&format!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
+                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display()));
         out.put("error", "not-a-directory");
         out.put("prefix", prefix);
         out.put("base", pb);
@@ -5867,7 +5937,7 @@ impl log::Log for ScrubLogger {
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
             let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
-            eprintln!("{line}");
+            say_err(&format!("{line}"));
         }
     }
     fn flush(&self) {}
@@ -5889,16 +5959,16 @@ fn main() {
     let fast = match fast_pull_on(cli.fast_pull, cli.no_fast_pull, std::env::var("SBCLOUD_FAST_PULL").ok().as_deref()) {
         Ok(f) => f,
         Err(why) => {
-            eprintln!("sb-cloud: {why}");
+            say_err(&format!("sb-cloud: {why}"));
             std::process::exit(2);
         }
     };
     if cli.fast_sync && !cfg!(unix) {
-        eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
+        say_err(&format!("sb-cloud: --fast-sync needs unix (its local index)"));
         std::process::exit(2);
     }
     if let Err(why) = host_from_env() {
-        eprintln!("sb-cloud: {why}");
+        say_err(&format!("sb-cloud: {why}"));
         std::process::exit(2);
     }
     FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
@@ -6015,16 +6085,16 @@ fn main() {
             Cmd::Init => { init(c, &mut out)?; 0 }
             Cmd::Push { dir, plan, force: _, hash, keep_both: true, .. } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, *plan, *force, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Pull { path, to, delete, plan, rev } => { pull(c, path.as_deref(), to.as_deref(), *delete, *plan, rev.as_deref(), &mut out)?; 0 }
             Cmd::Sync { dir, plan, hash } => match sync(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
+                Err(Both(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "both-changed"); 4 }
             },
             Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
             Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
@@ -6033,13 +6103,13 @@ fn main() {
             Cmd::Cat { path, range, rev } => { cat(c, path, range.as_deref(), rev.as_deref())?; 0 }
             Cmd::Rm { path, plan } => match rm(c, path, *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Bases => { bases(c, &mut out)?; 0 }
             Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
             Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::RepairHead { .. } | Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. } => unreachable!("handled above"),
         }) })();
@@ -6065,8 +6135,8 @@ fn main() {
             // (every message through the redaction of the credentials, #1008)
             let full = redact::scrub(&format!("{e:#}"));
             match credential_refusal(&full) {
-                Some(why) => eprintln!("sb-cloud: {why}\nsb-cloud: {full}"),
-                None => eprintln!("sb-cloud: {full}"),
+                Some(why) => say_err(&format!("sb-cloud: {why}\nsb-cloud: {full}")),
+                None => say_err(&format!("sb-cloud: {full}")),
             }
             if let Some(r) = e.downcast_ref::<FileReport>() {
                 // (the files: only on stdout, the list or the plain summary; the message above names none)
@@ -6101,7 +6171,7 @@ fn main() {
     progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     if !is_cat {
         if let Err(e) = out.done() {
-            eprintln!("sb-cloud: writing the output failed: {e}");
+            say_err(&format!("sb-cloud: writing the output failed: {e}"));
             if code == 0 { code = 1; }
         }
     }

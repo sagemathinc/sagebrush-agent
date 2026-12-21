@@ -99,7 +99,7 @@ fn main() -> ExitCode {
         Err(f) => (json!({ "ok": false, "error": { "code": f.code, "message": redact::scrub(&f.message) } }), ExitCode::FAILURE),
     };
     let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{out}");
+    let _ = writeln!(stdout, "{}", redact::scrub(&out.to_string()));
     let _ = stdout.flush();
     code
 }

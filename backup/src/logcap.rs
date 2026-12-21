@@ -30,7 +30,7 @@ impl Log for Capture {
             CACHE_FULL.store(true, Ordering::Relaxed);
         }
         if LINES.fetch_add(1, Ordering::Relaxed) < MAX_LINES {
-            let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), line_of(&text));
+            let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), line_of(&text)); // scrub-gate: line_of scrubs
         }
     }
 

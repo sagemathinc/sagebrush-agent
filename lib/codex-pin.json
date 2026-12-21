@@ -1,34 +1,34 @@
 {
  "comment": "The Codex sagebrush-agent runs, per platform: npm's platform tarball for @openai/codex (the same bytes as OpenAI's GitHub release and the Homebrew cask), its size and sha256, and every file in it. From scripts/codex-pin.mjs, by a reviewed edit only.",
- "version": "0.177.4",
- "pinnedAt": "2026-12-14",
+ "version": "0.179.0",
+ "pinnedAt": "2026-12-21",
  "platforms": {
   "linux-x64": {
-   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-linux-x64.tgz",
-   "size": 156572468,
-   "sha256": "59e1a39c26fefa79dc757aaaa0bdcb5416d68b0cb27f0f810b63f653c3709182",
-   "integrity": "sha512-DRvCCqRt4krDATyxcEYVHHniCshGkSlDOAyZXp0APe1y9F3ZFlDnNKZSnGVtQVUPhjR/h5t4GeT8jCp/kUnfFw==",
+   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-linux-x64.tgz",
+   "size": 161972582,
+   "sha256": "d30846a4ec4cf6176887936b204af7cf2125c06869958194856a4cc5d08e4810",
+   "integrity": "sha512-4+3scHuHLyLkwveuIEifTvBeNJq+P66Y1S/e/b6DhJ07egobs0yjfLqDt4eLgrKHqGjjZOZGPC7D6ExlGWBMqA==",
    "bin": "vendor/x86_64-unknown-linux-musl/bin/codex",
-   "binSha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+   "binSha256": "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316",
    "files": {
     "vendor/x86_64-unknown-linux-musl/codex-resources/bwrap": {
      "size": 492984,
-     "sha256": "512b7d47b27de10e13e86525a03d43c1a85422021b013bb15dc6384ae51f6425",
+     "sha256": "91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/bin/codex": {
-     "size": 300694200,
-     "sha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+     "size": 313966136,
+     "sha256": "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/bin/codex-code-mode-host": {
-     "size": 58927640,
-     "sha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+     "size": 58952216,
+     "sha256": "f7d8d2508f4c757b712ba736579b95d3249b602245136760cd95770cd21d9fec",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host": {
-     "size": 41757624,
-     "sha256": "7eb0ad5ffd230f038650a6a4784cd4fb987e0a30fd4f3006875ccb01a5c34e51",
+     "size": 41901992,
+     "sha256": "cf53f21260b5955cfb17edfe8afe8a79dd40312d19b4a44c9f234389a0c80a5a",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-path/rg": {
@@ -38,77 +38,77 @@
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgio-2.0.so.0": {
      "size": 2336176,
-     "sha256": "f449a98138aef4b2748162e1f5d48ad82cb6c492e3d57ee9fdc7fa312d8b998c",
+     "sha256": "771bdda325f7ad8d6554748a4a77446c22849c7c42b5fb1a9312b5616e4dc276",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libglib-2.0.so.0": {
      "size": 1520592,
-     "sha256": "c3c1f1a7503c4255b9123b0393f21788a6dab6d47e9bc5e030a7c7cf37e3b3eb",
+     "sha256": "c1b173cec45d01d682df58087a3d8e9f2009e6d091a898d660653529102545fe",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgmodule-2.0.so.0": {
      "size": 15736,
-     "sha256": "c0f1baa030ae108302ef14408365e4ebbd10a671197c9d6875ac6af7276bbbb7",
+     "sha256": "0b9fc2be52e51ce23b8da9923ac59f9a3b2561d58edadf29a336cf78c5c2f136",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgobject-2.0.so.0": {
      "size": 455408,
-     "sha256": "8f04d1cbe7b300d8c741c0e887fc5763dbf7e343e96fc4fc071f3198d97d789f",
+     "sha256": "24d48a502ec7c75a1018ac7b53f879cb262777f235bcb8738c32bbe7b902930f",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstallocators-1.0.so.0": {
      "size": 30352,
-     "sha256": "976971b3378bba868b09ef84de75a82137091e7311f5d0f3c2a9f32641c55d5a",
+     "sha256": "cfc6da5785d98558025bf8de2dc0833e5845a12f98d315c06ccc754efd5d1736",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstapp-1.0.so.0": {
      "size": 106128,
-     "sha256": "128962197bd05dbcb7ea5ba00949536ed7ff93bf18dbed44feff2554a858aee3",
+     "sha256": "683b647d0616738bb80f005bbea41f53c7855470aeb1d9a6d332a2c4d95edc43",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstaudio-1.0.so.0": {
      "size": 637664,
-     "sha256": "12d10095930e176015d8cb88bcd88de6018dc215e661143e198caa6928fb95be",
+     "sha256": "7e9426e6b9e2ffa0ea0d7373cf05be8e3545b722218feb07d68d87ec7f5128bc",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstbase-1.0.so.0": {
      "size": 573472,
-     "sha256": "fdeccca98d0f6a6d1b3ced305ef80defc7ddeadfdb97376885c2887791c03783",
+     "sha256": "42ed575646c4f0ba3b497b06b48ec92c66afaa45b09c150cd4fe1a2865315813",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstnet-1.0.so.0": {
      "size": 74160,
-     "sha256": "16a10acd46942a14c7dc41959845464c3ab7db67753a647b6197fe6827f6d219",
+     "sha256": "6215019d351c150bbd78f78d55f4ada8282052f487a0468b0b7c2f87cfd90926",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstpbutils-1.0.so.0": {
      "size": 323208,
-     "sha256": "36fef1f483c10c5c13dccc0c0825170cc4a9a7a9b0d3236fd8b49a08c37e9123",
+     "sha256": "d8b5f1afd7cc2d0a4bc0f48536b8aee956d46cce7b57590632d5b79e53bbf696",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstreamer-1.0.so.0": {
      "size": 1582984,
-     "sha256": "e707a9a974a9067ad8b9bbde23b56f2b4a732a40857f58465c1b3d4fb7b961d7",
+     "sha256": "1a86d9db2aa690f1de19f6f1334a71a75c9d953aa06a3a42f48043afc735666e",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstrtp-1.0.so.0": {
      "size": 211696,
-     "sha256": "7d43a414ed87ccd0a1a45f75d43d94679c46cc6b2a050620ebda58e1e97176a5",
+     "sha256": "53cf4e5b1a531f6cad3f89271cae0ec50f65a1afc731deeb752558e35b062878",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgsttag-1.0.so.0": {
      "size": 273992,
-     "sha256": "00be6e4480165b8685c620af542874878ed32a74fc346d0d693c4adb5ed3d1c4",
+     "sha256": "32a649e8cff59fa911a3f9efd4c648f1109e9b2b69be59cc4dc19a7253b6dbfb",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libgstvideo-1.0.so.0": {
      "size": 1006016,
-     "sha256": "c5c6375bf730315b134b5fff5b6b480903ba0c3b3e92e736d6c0de2fd29a5f10",
+     "sha256": "e1901fcd1500320bed2eddcf41849d55372f9419f55c7af157ef9bd19a26298b",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libopus.so.0": {
      "size": 563184,
-     "sha256": "7482a42485fb6e9fd43230078b4cf73647511a58ae912bf11629b75c3578b5cb",
+     "sha256": "a6e7824cbeade5f93598a511c5f44bf68be721fa03de91a4d2185e37ede40ee3",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/libpcre2-8.so.0": {
@@ -133,19 +133,19 @@
     },
     "vendor/x86_64-unknown-linux-musl/codex-package.json": {
      "size": 205,
-     "sha256": "ecde7ae5cf3fc1181f1931c1df9b51326c4c1199679554cf15455c815b47d103"
+     "sha256": "e2f8c9fd5ede37268b8b924d59ab244fb99ad660b8acd6584a9647785a07a61e"
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/manifest.json": {
      "size": 4768,
-     "sha256": "48beff293412d4ac52469dfacc5b1943dd38c8727d331eb250dfcd8e8fa6ff23"
+     "sha256": "4e268838890dd77a9b22bb9537d1f5c4258b1623c6452b9e6b7e96c0863d5afa"
     },
     "package.json": {
      "size": 511,
-     "sha256": "a8a8a010529224c1e33a02e8cb30d1b7f4294ec47540b38d1ea71419550ee991"
+     "sha256": "ea9dfbf30cbc9243d93d0c1067a638c6b3cc66d69e821a54fcd8cafacad9d35e"
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/runtime.json": {
      "size": 13941,
-     "sha256": "45584c158d96f57290f6aa26e5981acb877ad79739f9b0623cdf2023f2ee5fee",
+     "sha256": "5e132fe9710162de4ffc5c8dae33e1f31340f7ec7299bdb75b93d1da91aa9d45",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/sources.json": {
@@ -166,37 +166,37 @@
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstapp.so": {
      "size": 6488,
-     "sha256": "bc3032356d0bffaa0e7e5459d11a0a6731c0cdf91e8c1100c1487f41c4c4046a",
+     "sha256": "5454d36d1ad24b0a8c941b9cd3591de406bfb2fafa643c5dc828eed524cdb066",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstaudioconvert.so": {
      "size": 41040,
-     "sha256": "791f514ee3eb45dbbb7cc7fe00534cbc75f610eec3879abfcaf0d15f2c5de603",
+     "sha256": "dce801a1ee948b08f60585e0442fd17a5d69e4181c083b31c7b54d0ac7f0e478",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstaudioresample.so": {
      "size": 35248,
-     "sha256": "724107e15301c148ddbee264d53fb4c0410d3641b7905184111cb1b119fe6557",
+     "sha256": "a91c8c065bbb513941cf5c0d9627f16a6293b6526999c6feec85f8a25cf6eb3f",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstcoreelements.so": {
      "size": 479464,
-     "sha256": "d9b55b8109566d538670da43104da91cd914ee05b2f80341bb15d4d8305da73c",
+     "sha256": "86fbf3c86532ec8e0f41c95a6879f95331970c1a79752920367d2533b59a1e33",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstopus.so": {
      "size": 73496,
-     "sha256": "be5f4e4a25282ff8a9cc6e645f3a229e6fe3b92e36d297b6792fddcfcadc4b77",
+     "sha256": "8e8b5c9283eb5efe51d0a98f4877b086e061e926ea924b05739fb41a72ef51e6",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstrtp.so": {
      "size": 759304,
-     "sha256": "5ca89b8f058b7c4c53c10411a55611e26433e700768e598baa94136d995f633c",
+     "sha256": "0a9f36f775d16313a550ac431c469f6a94a3aa356bb4d7f5717a8bb4e20ef53e",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstrtpmanager.so": {
      "size": 563976,
-     "sha256": "28d0d1d0dbb05f8fef4acca04ab1b3d4372fcf660292e31dacc1ed934d95f079",
+     "sha256": "13501433a7d59243a1ebf81976a6116d73060de7c83cea0822006780e9c44df0",
      "exec": true
     },
     "vendor/x86_64-unknown-linux-musl/codex-resources/voice/licenses/LGPL-2.1.txt": {
@@ -226,12 +226,12 @@
    }
   },
   "linux-arm64": {
-   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-linux-arm64.tgz",
-   "size": 158903045,
-   "sha256": "bdc7e9f5645badfaac5af26f147e7c885bab95e98662c4d4d49fccffb0f90b1c",
-   "integrity": "sha512-vjnkpPe0ZsQRgJSin3gjQ7pxkwXwjNKl6JCVna1aATurelz76ezktRGvjhkZY+T8GK/bGsjFiBgVAtOXt1nM1Q==",
+   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-linux-arm64.tgz",
+   "size": 164365594,
+   "sha256": "8a712f8d26f108851f47c6c0ae84d6992b2e885bf5ef7754327824226307c233",
+   "integrity": "sha512-lC8ru79BqsM45MgS5GD7oRYKucRp7KrKrSPkk9WMecOZPJ2M9HQc/RAHn7kujvevS5UDQG1d+eBAExAvL9jTzg==",
    "bin": "vendor/aarch64-unknown-linux-musl/bin/codex",
-   "binSha256": "8258eb0e4ebc1e36afd199f9f043b3b7c81fd3bbd164f497838d5a3c0566c8a5",
+   "binSha256": "ee3d5dc0b4aa3dd3ad758d580b91dac0e88a464d24e49c4e506d965969bbf6ac",
    "files": {
     "vendor/aarch64-unknown-linux-musl/codex-resources/bwrap": {
      "size": 529304,
@@ -239,98 +239,98 @@
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/bin/codex": {
-     "size": 296758304,
-     "sha256": "8258eb0e4ebc1e36afd199f9f043b3b7c81fd3bbd164f497838d5a3c0566c8a5",
+     "size": 309405088,
+     "sha256": "ee3d5dc0b4aa3dd3ad758d580b91dac0e88a464d24e49c4e506d965969bbf6ac",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/bin/codex-code-mode-host": {
-     "size": 61991256,
-     "sha256": "d7103ea32f0af0482bae6e53e8d1f8ba5926c08ec76dd1f44dcb9dabbb1c45f3",
+     "size": 61925720,
+     "sha256": "daaa67b565c1e8480b94f6f23565c1d7e4cb349f11cb8f63fff37f8cee8e6e84",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host": {
-     "size": 43675200,
-     "sha256": "f176270913c3f4977936a4f022cc683e0e4d39b57722eb685061cdc9d1bef434",
+     "size": 43788448,
+     "sha256": "cfacf93d6d9e262a7be57d2b1aa00baeab652e090de8c24ff735c482adad3081",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-path/rg": {
-     "size": 4400648,
-     "sha256": "f27e3e91d65cb9c31bbc607444a9d315ad5657ac4f2794991832d5d1f9e8b2f7",
+     "size": 4371944,
+     "sha256": "f2d163ba909715818890c754b4faef6cff0d67025b503577a4700f8177b8dc12",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgio-2.0.so.0": {
      "size": 2673512,
-     "sha256": "5519fc00d5f133548b668347884d95e08b414ab71a71d1ad7e82a6429fdf99a5",
+     "sha256": "8ddcd3189f4c5d4ecf5158239ed2dbe8117fb9f0f4244ca9d468438b26b704a2",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libglib-2.0.so.0": {
      "size": 1638232,
-     "sha256": "15f67a0c35c9e0022f660bb45c9a0aacb46a884703b8bb066c971952b8f9154c",
+     "sha256": "bb914cf41a3257e6c0251fa6c90741aa933b0145a1376e19445e20493dfec710",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgmodule-2.0.so.0": {
      "size": 16656,
-     "sha256": "3013b1ee267ab9c7f0ba6916024d015edeac771f3990ce77816046bab314eb52",
+     "sha256": "4a0b029a877aa676d037c52b7fa25325a470ba39b89e153f12062e0f212bb686",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgobject-2.0.so.0": {
      "size": 512144,
-     "sha256": "807926709474dfcfa3cb170422a896e6d0a488b7298bd66921d8dfcd6fdf491b",
+     "sha256": "4705f8496e2506dec5b6f7fec1ea5ff509adaff4b0862f2325daf7a75f83abed",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstallocators-1.0.so.0": {
      "size": 33952,
-     "sha256": "5506144f5355665ded04bf55d1340cfcd9d05397858ac8a30edcc3c996927196",
+     "sha256": "ff0f0d0cf98fa214135c405feba38fb727d6964535083f9e24d20d85cb4eb8b5",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstapp-1.0.so.0": {
      "size": 114744,
-     "sha256": "f56207241d7d1f6f6df37b9779b08caa08dbcc35fd07339945e364e3de385521",
+     "sha256": "03b90628ff86835a40fe34c3e149302f180c4f92cd7ab2a378efaaa3929a746f",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstaudio-1.0.so.0": {
      "size": 625544,
-     "sha256": "ba1f34e6534da821ed0e343e8bc4e7c8d5944cdab9b0348104e1cc469d35df37",
+     "sha256": "348312385a7171b400fac0a56f6b9527e785762bcc16b2591ad48f8150c22dc4",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstbase-1.0.so.0": {
      "size": 593264,
-     "sha256": "1ab47cc74ab1cd21674a553082c1efa305ccf0da0084a2ea953820931d958b90",
+     "sha256": "08a9552e024eccecb13ad428a19506ac7c0d5b7e47ec3646a3ba7bdf7b8d097f",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstnet-1.0.so.0": {
      "size": 78864,
-     "sha256": "6d830151aa90da16b172b17f30c0ae4830df36677d340377f39d227066e5ae7a",
+     "sha256": "06be5589aec216b54bc229b6afce1346b4294353aabd02a73ad4e911609a54cf",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstpbutils-1.0.so.0": {
      "size": 358688,
-     "sha256": "916f8cfceddef4e749dc033b8a084febe2a267aff6bedeeeadd863b59ba3f926",
+     "sha256": "bdd0899b94c52fb4635a4c419095287a4e9929cb8e23af3c10e9444902823e0a",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstreamer-1.0.so.0": {
      "size": 1764960,
-     "sha256": "478430fa28e94d485c20f19d0fe48aaefe69c3b7361ad9f8bef01af56ee2b004",
+     "sha256": "66d03710fef946c7c1c32b43b8977745abaeb85a66c9c449ee60dbf9d41abac3",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstrtp-1.0.so.0": {
      "size": 232400,
-     "sha256": "69e08bb6e4445ceaf492cf57fdff6e30a210592bd5049f614ca3a4f6031793d5",
+     "sha256": "5da0df15635fab8b80038034a4545013e9e57cd05f61decd430720f5bcbdc33b",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgsttag-1.0.so.0": {
      "size": 287296,
-     "sha256": "bb5cca56402036234f0a4a7ee211bc90c2f2da2b2bc9eca6c7a5f7058cae251d",
+     "sha256": "9696f8350228641641bdaae3cc835b96c1066a43b0ef4d0e808e44fe6b241469",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libgstvideo-1.0.so.0": {
      "size": 1108800,
-     "sha256": "40137d7c6dfb0cc43e2296c0d1d57690f087a2d3d82c22b492f34a5a7e645646",
+     "sha256": "1cafdcdbcf02eb70d0b24c17edd5ab1f2414a268e0e53486c5700582d0289bc3",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libopus.so.0": {
      "size": 501592,
-     "sha256": "d423da3304e9233cc24230bcb59b50c9673fe39fc95521d180c655e5815bf552",
+     "sha256": "4d7c051d4434657ea77fccfba77d760e8a616d1ec8955f6b5995b10807e042b0",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/libpcre2-8.so.0": {
@@ -355,19 +355,19 @@
     },
     "vendor/aarch64-unknown-linux-musl/codex-package.json": {
      "size": 206,
-     "sha256": "2897d825ec65d74049bc3bd471d5d74705eb5c99a4a1f60a42dd5e3ac9893b8c"
+     "sha256": "5c922b12f75671ae582d7c3e21dcc62e9792e8e31ae9f261daeb06be184744eb"
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/manifest.json": {
      "size": 4770,
-     "sha256": "fb95a26eb6dd5a9e105cc5793acabae5e2e2e09366870359a7d778f35e467f62"
+     "sha256": "a1b9e099bc433fe321f25bf99c63180713c20799086db86a62a6f4499e782d29"
     },
     "package.json": {
      "size": 515,
-     "sha256": "517034654684b2baba892ec66fafb35a2b083504a7a442775229b52d39929061"
+     "sha256": "03efe4bfac40528570f3dd831d07111a8a790eec441b533623a0afe91f88bf27"
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/runtime.json": {
      "size": 14536,
-     "sha256": "6d885c9fd5ef0cca279d5dc67affa1e5964fa310db2a9bcd8e2e53381fbfa865",
+     "sha256": "9ee88ca52ba35f20a43dc1a4db3dfdaf9eef36e6f51e5cac81e9824aa5256616",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/sources.json": {
@@ -388,37 +388,37 @@
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstapp.so": {
      "size": 7280,
-     "sha256": "6ba87b1c9330fdaa29f370208feccd50790eca68c4e46e81ebb1ade19c0bba43",
+     "sha256": "497e2d8ef71d892eea01048f6d5cdbdbeffc4158abedff7706d12192e4ae0782",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstaudioconvert.so": {
      "size": 43000,
-     "sha256": "0443b281d99207bc1a2f1c73d261b9424c358236598f2fabca15e4b9ac5df6b0",
+     "sha256": "995c9c67d8c7b720ef11d7364c695df7504cbfbbfc524b1ee5f327d65ca19687",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstaudioresample.so": {
      "size": 36520,
-     "sha256": "02b97169360c6375070484fadf7bdd1767b3eab6849458f2462a1a9a90e36799",
+     "sha256": "72d551d048685a82bab85d42f45f8a296fcd3e361c46b68840dcbd1b5d5146b5",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstcoreelements.so": {
      "size": 489544,
-     "sha256": "8c7d6da4725aa621d86016e160b9760a084ceb6dd195d47c9f8bff6c71ad45d8",
+     "sha256": "1e671670c236e848eb2cc26c121bdafc5731fdc4aa448b1de6cadf41ca2df0c0",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstopus.so": {
      "size": 73176,
-     "sha256": "f3ad391ece88b2d13509396e13ef0d412c9cc87e0c46647c4856c41363fde311",
+     "sha256": "fdb3e0171b72a3446ae21e72fb72a1fc226c8ba6ce7401b654e59c83dc742d34",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstrtp.so": {
      "size": 789912,
-     "sha256": "fd0f8c7dd8ff1c69da6794be3a54bbb717db951b07e0785239683f2f594a3bb4",
+     "sha256": "f604114986983efd1f76d5db0b8f4a14b81986ab9121321efa8377d7e840924a",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/lib/gstreamer-1.0/libgstrtpmanager.so": {
      "size": 587632,
-     "sha256": "535cd465509d51494f8aca12577611fd74ea5defb557ef36d8abf3ec7f39d39a",
+     "sha256": "dfed553e12c556513e41d5c0b7bf0b873eba7787d1669484e4bf0f64d4f2f8c0",
      "exec": true
     },
     "vendor/aarch64-unknown-linux-musl/codex-resources/voice/licenses/LGPL-2.1.txt": {
@@ -448,173 +448,173 @@
    }
   },
   "darwin-x64": {
-   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-darwin-x64.tgz",
-   "size": 152270085,
-   "sha256": "611796f783b8c66ed467ad425b8afc4829b2fdd41be8f9e08d2f5ba1ca7c707a",
-   "integrity": "sha512-bOV0V5q7fUYrZngA2WTbhifGigA1OR4ihub5oBkiokG8uBtoeBoZm7cg4icYQPhqpcB/tuR2doKMa9xZKSFpuQ==",
+   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-darwin-x64.tgz",
+   "size": 157476698,
+   "sha256": "435e2cfd63a5e50002163291f85cc0652fd6891bede8051c634fabd685caf02a",
+   "integrity": "sha512-k0UcN5+YNcOD7MsRSP8mhhKRid82/rRrsIRgEmxRv2rm6pek7rOQVFe7uwWyCLpQPQt+H2xpKC+u1oYSHaNSkQ==",
    "bin": "vendor/x86_64-apple-darwin/bin/codex",
-   "binSha256": "bad17514757c689e7cec0f0a62af85b6e7fc19890e3f2b6c12a0cebe8b9c91d2",
+   "binSha256": "0dc1100426aba1eaa168a979a71940ee48cdae25e7faa22d1ab2513b70eefc7b",
    "files": {
     "vendor/x86_64-apple-darwin/bin/codex": {
-     "size": 306394736,
-     "sha256": "bad17514757c689e7cec0f0a62af85b6e7fc19890e3f2b6c12a0cebe8b9c91d2",
+     "size": 319283872,
+     "sha256": "0dc1100426aba1eaa168a979a71940ee48cdae25e7faa22d1ab2513b70eefc7b",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/bin/codex-code-mode-host": {
-     "size": 62408864,
-     "sha256": "aae7871d4add57d8d2fc736506b7707c143fb4138b1f32c8bcfed46091221818",
+     "size": 62412976,
+     "sha256": "f8f8c538e8313af9db7c3957c24e0944ba393f961e011e61db2f7f8338d9bf0e",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/bin/codex-voice-host": {
-     "size": 10894208,
-     "sha256": "41c291341444134ff35ba41a4922d49921bbb093bda7dd8c31f5ec75145c644f",
+     "size": 10933312,
+     "sha256": "816142fc6761bc038e482deade97518c03b349e1ea8fabd50dea8788aabf080a",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-path/rg": {
      "size": 4273072,
-     "sha256": "7cbcb0a746e2423b63cd3cab002ab8ccec392ea3a78e8a5d1ca82fe2933d0f61",
+     "sha256": "4d4a46843012da6ccf5f40f87b7b4d379f022a8aea62564f2bb7bf9d71da83c2",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libffi.8.dylib": {
      "size": 77056,
-     "sha256": "0e4c9e830d0d41eed371ed7568d89f4c097bce7f0bfbd76d9c295f4887d1dd2a",
+     "sha256": "2179e250831a228cfbf5c5e74ff4d9c02a60fb20fd7825070c3c620b68a443d1",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgio-2.0.0.dylib": {
      "size": 1845984,
-     "sha256": "f1a3678d85d5dcea3b2b87ffd319ac652828a4be55953c80da0725728c72e7fd",
+     "sha256": "24ccd1afb9e2d68e53a54313481d9c5ce7496a422eda348bc078dd15f6003c80",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libglib-2.0.0.dylib": {
      "size": 1344304,
-     "sha256": "3b665ff9f0183520425d62e2c654e98b6e73e94d6eb15934cd5f7126c73c8ef0",
+     "sha256": "276bade990c437a21571f86c061547194f3436c2f8400835edff48d399608f5f",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgmodule-2.0.0.dylib": {
      "size": 44336,
-     "sha256": "4dd9112ff22896850d5c6dc69b364fa504b6f1f48482f5c4d5acb44e92711c26",
+     "sha256": "1701663f532ee05c42314e61b3071a431d202dd5555df80d38fc00f286437898",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgobject-2.0.0.dylib": {
      "size": 386816,
-     "sha256": "eac136679731a6f69f84245fa7f42d8d4589120782587c8e6be9310e87de717c",
+     "sha256": "c872e8966b50579cd7b43b8239559e5edd1456a786ac29ee6195767a3b5856c2",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgstapp-1.0.0.dylib": {
      "size": 119840,
-     "sha256": "d21474d3f24bfab47da4b40fcaac3c4141d5ff12f74b4a36d1eb507a4b88da62",
+     "sha256": "297365c76c30caefe98bc31b2dc4ece72c4676f898fafeff604422177c63a04c",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/plugins/libgstapp.dylib": {
      "size": 33488,
-     "sha256": "3e1d6f4ec68d0cae3e5c1d40a34f32aa46d406408377d028162cac9cd30efc19",
+     "sha256": "ce62f230589446fce15afef13e2d9727485fbd64707f8620fc1ff1714a840ec6",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgstaudio-1.0.0.dylib": {
      "size": 585424,
-     "sha256": "2272798992285f6236746697647e60cea025147164b5e56c3d90c4abe423c22e",
+     "sha256": "15433fb3d79e194defcd69803d610a2ccaeb7a5f5ea2b2e40c079b17eea6c867",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/plugins/libgstaudioconvert.dylib": {
      "size": 68176,
-     "sha256": "2b0b815a50b1e3cdac5e959beadbcd3e987e4eaf70b2ae455e0a69fccd8e712c",
+     "sha256": "5c1a2b68b5ef9017291f623a710732c6ba9a75c6c07c9eae4d5017adc4db2e19",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/plugins/libgstaudioresample.dylib": {
      "size": 62160,
-     "sha256": "7afdc96330a1e02c4053b5d1a31fded7498d3021eaecf645389e9da3accfadc6",
+     "sha256": "61d5635ed9dff1be7a6aa58b7cac8358cc043375eeabbd1d69b9249d68718215",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgstbase-1.0.0.dylib": {
      "size": 526416,
-     "sha256": "03817d007a69988df42d20a3494da92921b6b5e82b216ba73a22b16e752d2938",
+     "sha256": "efbc2b2fc7fdb0865a0ce7c52229351aafa37cf78b6e6baeb8ef4f16ba95ad78",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/plugins/libgstcoreelements.dylib": {
      "size": 450800,
-     "sha256": "65776b26310ffbaf11eadbc74d22a05cfc230d87435df36cb7b78fa4db323f1c",
+     "sha256": "302461fcd5d55b3ca8d5f5f45aabc019062c752a57d72491969829f40810fb40",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgstnet-1.0.0.dylib": {
      "size": 92464,
-     "sha256": "d08609f816aac1e743bdfbc4de4e87e4e4b6fc71ef9f2d310b1706ef004b967e",
+     "sha256": "0d83b4c1e5cd7b67d3a58112f5c54d4f0eda63aeb0a4211f21e2e593fe0c8f46",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/plugins/libgstopus.dylib": {
      "size": 99008,
-     "sha256": "3110c3322dff8b7c605f92d792b5826c1334852e4b5ce227faafb550eccf226b",
+     "sha256": "8b3b5a4c59aef59721440e2f4b27f6282d015b8225d2cc065f85d93b13f2e7bd",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgstpbutils-1.0.0.dylib": {
      "size": 326304,
-     "sha256": "28b432ce23470d0131df6b5d6727bf43772a62e78353b3689c0f591c1044fd5f",
+     "sha256": "37ebbc772fa4296a185851b6f84c3610ffbff207f4567a03ada6ef20cb379c5f",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgstreamer-1.0.0.dylib": {
      "size": 1325680,
-     "sha256": "73427b94388282bb27507f63ecaa2fb163d32ffea5f53d2c8d7816b2df26a751",
+     "sha256": "2f4ad083b1b6c6f48eb0ddda4108f5e10bdc3d4119da4e884c1beabe4bb5e2ad",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgstrtp-1.0.0.dylib": {
      "size": 193440,
-     "sha256": "e53a13d1a9b0c9d3c2f4f1cb0194b199a140aed1743b2cdcdbdd4c2d772567e8",
+     "sha256": "56b210e51d7261785d572ca127b9c61bc1e25cae2632a8db92201f6f6b415c20",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/plugins/libgstrtp.dylib": {
      "size": 710688,
-     "sha256": "97636d7e1c8d3b21cebc3d2d51b54eb0ff61d72f5a087b4d1497c4a12df500a9",
+     "sha256": "578fc1748943d32476062f4182b0d7dd9744e69e952607f9d78d36fead63e9af",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/plugins/libgstrtpmanager.dylib": {
      "size": 531696,
-     "sha256": "1c3db04710b9b248d62ecdec57fb62b17a00134036da1bdb9ec01e758b4afc83",
+     "sha256": "8d8d6e9be8c99c5989b986cfb235a7c630d7a28efb68b39758ac81a7fe05c3d0",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgsttag-1.0.0.dylib": {
      "size": 267344,
-     "sha256": "bdd96fbb354a4cba71a86aa690c1579206edac70f95aeade78775977324ace6e",
+     "sha256": "4e821af360de7542674632b84d7e19b291976ab18016e913af06c36f16ff3ea2",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libgstvideo-1.0.0.dylib": {
      "size": 928288,
-     "sha256": "efa03da2558c036fbf21d9f279b96d5265984005340579c5076c7aebdf2cd0e1",
+     "sha256": "dbb29afd45ea199154320ad6d457f0c5adc7a88e23deec8ded879a24f411c8fe",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libintl.8.dylib": {
      "size": 29632,
-     "sha256": "4b7d3b1abb8fd885f8c20d58d4bc8149f7db96b4d2716ba30ece9b7ad42b7036",
+     "sha256": "929bdfb78f068f1601a0e9e3e6c96a238b6cb4d8f6f814663ed5b1e3df7c0f99",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libopus.0.dylib": {
      "size": 558416,
-     "sha256": "1ae242a1d215e978acb4749d1f0df8acb59a1465085901ea031a1e817379fe48",
+     "sha256": "980fff1f5ac9157346813faa2908fc58754e53a1ef343359b72a0def02849511",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libpcre2-8.0.dylib": {
      "size": 465312,
-     "sha256": "7992ff988e90b4fbea47f9a8a663cefa6a2c4b25126fc059c25673a3f533d397",
+     "sha256": "7aabe8d30414fab9f42497c73ce426797bcc24ee4036a5863513ddeb2774d340",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/lib/libz.1.dylib": {
      "size": 127472,
-     "sha256": "f5e44c7ba8d298820604ed894b42d645a366abbdefd168fa1196eb7db2dea4f6",
+     "sha256": "5ccebbc9f398c9143c8a9f52c45f1a04203292518f2777d8663174dc8730c35e",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-package.json": {
      "size": 199,
-     "sha256": "0d8e7dbc1bfaf9caf1b7784abfb81b2252bbb68fa50fa965444e9025b3dc0bd1"
+     "sha256": "ee5e3347c0ac7b689b7165c1a9cd7bad5aedc2747b105155fbfaa6c31442c1d5"
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/manifest.json": {
      "size": 4635,
-     "sha256": "e9ab7a1690950a45dfabd8b48b69fc767260406bc733b82047f3819c7b2a3f7d"
+     "sha256": "6f3575725a45b33098e506cb69671a838a1b560f95b3b61696887e458b6dab1d"
     },
     "package.json": {
      "size": 513,
-     "sha256": "bc6bd9c8c40c65767b11d7a0435e0438f0c6098fd9efeeef4d5c5f2a4f4aed90"
+     "sha256": "37a4deef301120e55f5bdcf13bec86604bb6674b2c8818476113e0372c786c5d"
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/runtime.json": {
      "size": 14914,
-     "sha256": "e906a3e10ba3cbea347b754d696accfc43362b68a4e47c32a972b6f8a1ab080b",
+     "sha256": "d37a8aefab14f074a153d385256bd320ca925d9514c6f7fa0a37bafaa97da221",
      "exec": true
     },
     "vendor/x86_64-apple-darwin/codex-resources/voice/sources.json": {
@@ -660,173 +660,173 @@
    }
   },
   "darwin-arm64": {
-   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-darwin-arm64.tgz",
-   "size": 141431477,
-   "sha256": "38ebfe0d774a57c9daa20db059291349f08ed8ef703497140551bd125da59131",
-   "integrity": "sha512-3oTLmYi96o82dAFaxdxj0k1csY1Jw4if54aIrYUB1rE5UWNPv/mLzCQW9R4HjsVkuAOn4PUltYc41IJMDBh/9Q==",
+   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-darwin-arm64.tgz",
+   "size": 146070789,
+   "sha256": "0877c27c872a62c2eddf45f7d55653fea678608c65bf58393450a11d54eaf93f",
+   "integrity": "sha512-JOzMa/uSwC1HH4qnyNtWF9Mr5cwjF1ZEyC+JlahIja13aBw8K1rEKdSJhYSUddG2aprUwlaIPHAtjs8QSQjnMg==",
    "bin": "vendor/aarch64-apple-darwin/bin/codex",
-   "binSha256": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53",
+   "binSha256": "dff4bebb18d09865a49a8175b4872cbeebeef752e60cdce0d061fa94ad5ab7bf",
    "files": {
     "vendor/aarch64-apple-darwin/bin/codex": {
-     "size": 287628112,
-     "sha256": "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53",
+     "size": 298985840,
+     "sha256": "dff4bebb18d09865a49a8175b4872cbeebeef752e60cdce0d061fa94ad5ab7bf",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/bin/codex-code-mode-host": {
-     "size": 59679344,
-     "sha256": "16d0dfeb115d4fbbf1b9a8c99ed212346088289fb77441c7aead25d3ea6b9ad5",
+     "size": 59678976,
+     "sha256": "688664cd7a94fd10e14f5620356fef2114141ddd419e0da50c7d6aacffd332cf",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/bin/codex-voice-host": {
-     "size": 10312128,
-     "sha256": "e5f29b7cb1f89c7ae7b3111b07540330da78dff96fa0648f54c11ea3a9335b19",
+     "size": 10383232,
+     "sha256": "1ee5398133d5785563fac8267554b3ea74ad5273e829a4ad3970f075e4897924",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-path/rg": {
      "size": 3849760,
-     "sha256": "6ee849f90ba4bdca249522719381f1f04213842bf0dbb9265de53c75e8e64f3f",
+     "sha256": "8add767c59552481cb779f1ff74897d9dee97968b19bd88e06bc17abfd792443",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libffi.8.dylib": {
      "size": 136768,
-     "sha256": "60275c01d90a2bb37f1d71cc118aa79cc5f288f23562147e9cdbe4dff750d0e1",
+     "sha256": "6092170bc028a77c4b4380cd5f24adfe4f5294edb2e4c40ff800adf617f4ec2f",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgio-2.0.0.dylib": {
      "size": 1903344,
-     "sha256": "356377595086c3dfb26f22e4ee6f6ecc4dfabc38488bfc73945d9680dfa6eebf",
+     "sha256": "bdfa77f6532e5515540e52a9e901e545a5b1f8de64e79622095d98ee1b0c245f",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libglib-2.0.0.dylib": {
      "size": 1354064,
-     "sha256": "f7c0214ad3bbff03099b137cb2aefaaf89525b4904f51c15e55eae333ff66865",
+     "sha256": "b70e0b6b46a0514f3ff8dfe01a3c64000012de0bbe7f7e1aa16d58444cc47184",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgmodule-2.0.0.dylib": {
      "size": 68720,
-     "sha256": "2fdbb960a8722a194ced34d73534cae9847dee735c40d39037088d3d74a4d8ea",
+     "sha256": "77e7e4571b9d59e0e1a8899639927c5ab0b42b5a09e51d502d60ac6978c795e3",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgobject-2.0.0.dylib": {
      "size": 417008,
-     "sha256": "c2cc803eb0ffd5cfaae2ad958f105dcccb6f3c1cb8fb41812daefb7d1007caab",
+     "sha256": "bf96138fe8231dbe68a87b45ef9dfdd8b03113942761f744e12ec16732ff98d7",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgstapp-1.0.0.dylib": {
      "size": 151984,
-     "sha256": "6d70a93095a66fbcd3a45ced39b08a151ec32c715b8904e927597f838afc422f",
+     "sha256": "549e7db5c9583ef02ca6c17c0dc73d77808397623264f3cccc76f023fc6df56b",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/plugins/libgstapp.dylib": {
      "size": 49872,
-     "sha256": "76e88b392e55a650e174266b14c022d0a692aefea81f0769acee83a597376db4",
+     "sha256": "479da010ab4454fb165370f78c6de67dd3edc687a8472da22f6589f58ad82a23",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgstaudio-1.0.0.dylib": {
      "size": 560384,
-     "sha256": "edefd8ab8a400187036bb37f06860a6bd58126f3d0ebb016a8519cd0364227a3",
+     "sha256": "eedf8b2eff0f43ae15369651232b7f371283fa64dba3ad5175ce03c8dd1e0e8e",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/plugins/libgstaudioconvert.dylib": {
      "size": 93344,
-     "sha256": "28e42b0a1f54a14a2637496c12a42cbbdfafccd7dde02fd7986abaa3a5582599",
+     "sha256": "32dc79367653877666e98a5ad7b012e54b4439cba820876148171953a26a9e05",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/plugins/libgstaudioresample.dylib": {
      "size": 91696,
-     "sha256": "9694aba082937c3885e722641c02fd49810acc8425c88ae040cd9169d25e3032",
+     "sha256": "47b8e807357f430c29cd611b8dd103dea4f2bf89d75ef87061abef14b6cd4389",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgstbase-1.0.0.dylib": {
      "size": 520256,
-     "sha256": "5ef31181273506bb0c9911d88c48aa67123a4478a1b39e3c035926cf5f46e1c2",
+     "sha256": "25208a93bd14c60eee6d19989d8c129bb06b54caca13f5f55dea76551d8f3da2",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/plugins/libgstcoreelements.dylib": {
      "size": 458832,
-     "sha256": "985be9366925f1a90620d2683281f3b786814e6387dc7e2e4c9b2c930075d148",
+     "sha256": "5c3c8c0cb2aca9d23bc48aaf5e5593ea7516e2fc0deb9ffc2755834db9070bb8",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgstnet-1.0.0.dylib": {
      "size": 115920,
-     "sha256": "33e549ee5f509ee1e6500815ab40f22848372c5010b6fea167aa22b92fe9e10b",
+     "sha256": "fb83885ebb8adb95de2ecc6034401a1132f6925534acead389b0553378506862",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/plugins/libgstopus.dylib": {
      "size": 131120,
-     "sha256": "f61c52d9692ac1183a27abe03017b14cfb53a9ba51d3469b0b2fd2b4ffb75ad0",
+     "sha256": "13c944532f1f2c53b8176d65c52a37012fd03b84ec845a9d9a37e8ab7ec71cdb",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgstpbutils-1.0.0.dylib": {
      "size": 323568,
-     "sha256": "d650f16d15001a208f76564649795bc9ff7db25e59987d642b50298ce88f0a87",
+     "sha256": "0a6d67aa716fd6482bf5ee84d144b95a2eac49489159dbe34dc78c3316f1b7ee",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgstreamer-1.0.0.dylib": {
      "size": 1357856,
-     "sha256": "0f2803f28a0791a99000865dd14ed0481072feceec827fc8cfcf60dcb1f3899b",
+     "sha256": "545a6a1b84c9534249eef2a43804edaae87eaa41858a45391317ff08f5bf8b2a",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgstrtp-1.0.0.dylib": {
      "size": 222192,
-     "sha256": "22fb27239dc624d51b10e46bafbe1bfe4670d2d3bada8055776519cdc0e7c968",
+     "sha256": "a7968f7ceb3a616b030b3bd5a0d59e83fa6f7e8c2713c194f78fb790656a9f2a",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/plugins/libgstrtp.dylib": {
      "size": 674960,
-     "sha256": "8bc36bef0c5295d61d169017cb54459e36c9ea3b409e4b7c4fdfb0986bf59394",
+     "sha256": "7a98c169713968a091b838215d8361ed0c30583e5c0195a486d909c6bbba7f5c",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/plugins/libgstrtpmanager.dylib": {
      "size": 538400,
-     "sha256": "4c202026936a4b7eaaf6626fce6e0e10d5b70049f33607d6bb03010460a7ed97",
+     "sha256": "cfbd536dd522d28ec4db2294a4dc8b50ef4853004c6e78393a8e1f408df8d443",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgsttag-1.0.0.dylib": {
      "size": 283280,
-     "sha256": "82453c624e365416f7d13e64360494c9706deae0eb1321afca1ae42f4639a730",
+     "sha256": "ecf4d49d6bee90413c74b30d872cf851c6ceccbba4be8352ffa20129cd93cc8a",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libgstvideo-1.0.0.dylib": {
      "size": 948944,
-     "sha256": "d5fc48d49f174b86ddbd7fb7e74a1be7c6f0382e8a554458097437715187ef1b",
+     "sha256": "61c881d6032d414e8977beee2ec0334e29fde2600d6829635e02f05a71221a3e",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libintl.8.dylib": {
      "size": 50080,
-     "sha256": "631ed4f3b3c76f79133b92199bb298dda3c48a45eb2034eb7f88cb6f5817dc39",
+     "sha256": "c5346fcfd70d53b67062b9562774155c0dc068ea67f17b16a3132a5025f89fdc",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libopus.0.dylib": {
      "size": 520480,
-     "sha256": "bc8a77f6bdb33e4896d2c6b70863a47bba6e492146a8105f040d159e181056da",
+     "sha256": "b8f84d06c5ab3b4069eb590f1c0535e3523870e1a531c638388c86c9a90d371a",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libpcre2-8.0.dylib": {
      "size": 456832,
-     "sha256": "e94d575832e460e55f17be9eb750d2ec323241ff274b6b2046bd8c06de81132b",
+     "sha256": "bbc4691fed73db4c0e6d5473ad465e864a755b06e99900b54d372dbe3f3dae3f",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/lib/libz.1.dylib": {
      "size": 139712,
-     "sha256": "121baa07839d892468c89e29844815fc0786868cb4d8cd5aece5935298425886",
+     "sha256": "01c11e82b6594642ea9f158ed705311f7cd9390e1bde68e1955755aae7d3f0e2",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-package.json": {
      "size": 200,
-     "sha256": "fb2c0b590a27c12009dae9d8716a0bb37deb22e9bc47d3c056c98a15b4e3a6ca"
+     "sha256": "a19ec3d14ffc2da5b5b1eeabf6adc88b6cf35815d39e96922d8ec0b5f1a8c04f"
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/manifest.json": {
      "size": 4637,
-     "sha256": "0a847d701f6309a833ec082f32b978f60b555f872a27e9c2dec8c5cfc918e78e"
+     "sha256": "77f4133beba9c78f7043057805bf71ccf88df44688baf81a30d2fa10bbdd3451"
     },
     "package.json": {
      "size": 517,
-     "sha256": "60c0fd6afb9bdb74a55ee2bd4feb65c2899ca6894149eb48c1af9fba16900838"
+     "sha256": "0ac2c2fc0552327a1cde38fda1fcd17b7d72fdffb6a3b5922aeb3b9e8f33a92f"
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/runtime.json": {
      "size": 14915,
-     "sha256": "be258495a0e59feed2b3b3d89e9602d51235241b2087120ece9cc1f0b95ebe6a",
+     "sha256": "f5caefacf6c7ded2f8f1ff60c21e8fee8e7b2fbcf9343cf0f362e30792d94a14",
      "exec": true
     },
     "vendor/aarch64-apple-darwin/codex-resources/voice/sources.json": {
@@ -872,108 +872,108 @@
    }
   },
   "win32-x64": {
-   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-win32-x64.tgz",
-   "size": 165918406,
-   "sha256": "1974a4c0f4d21b92f01a957c4f98b638abf82c98232c66830743048e4dcbffb1",
-   "integrity": "sha512-DYswDG//5F6E1/a5g16ymZV5lx5/zdhiY0tIMGqj2mYOD2/LO3/ymubqjP/HFdMfYv3Lx30mYrz8Fx/YscL+dg==",
+   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-win32-x64.tgz",
+   "size": 171569812,
+   "sha256": "af7baa2ba1106e278cb26da29cb6e3f9b7fc8d358e6ed5363aa3a50313889799",
+   "integrity": "sha512-+5PWoSzczP4pq5IiBTSSyQme0kbpYBRYqKbpZ8lxkH3InEa93WlHhYEAJ/yWem1zE2/YboHeF4hgoSC8Aj+mdg==",
    "bin": "vendor/x86_64-pc-windows-msvc/bin/codex.exe",
-   "binSha256": "a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b",
+   "binSha256": "a6820f2e507da17ca63f7d27b0ab1dae8481895f99f8f3192924c6c0fddd2213",
    "files": {
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gio-2.0-0.dll": {
      "size": 1695536,
-     "sha256": "2a93255d7f03206e8392863107e815499741151153734c6256d57fbd2ecfa500"
+     "sha256": "1600bd9354bd6c51dd079646bf2a1acdd4cf825d2514b34eaddaeeb24ad1b2c4"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/glib-2.0-0.dll": {
      "size": 1390896,
-     "sha256": "f499dd45941dc2fec1fc4ed99be3e53569e013431d0cc2c67b89c6b5dbca1f19"
+     "sha256": "bef697d07224d26510a305370c1152e39bcfc0aa3f45c36bbce7dc22f315cd56"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gmodule-2.0-0.dll": {
-     "size": 34608,
-     "sha256": "7c962a2b6c300e51e575c7a099c23dbcf999e58ab1a019923a9891d4b817cad1"
+     "size": 34600,
+     "sha256": "a6847e13d15de8465b446822aa3e987ecbfac45575051f18088dd2de79d15ca5"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gobject-2.0-0.dll": {
      "size": 348464,
-     "sha256": "bdbc14891efae0a2d7e6b14e54fa6c59ee73b56d5a284c3d9272834b1757c94f"
+     "sha256": "d20a24f0b3c1740b8f6407c527c7c43da5e157f03d69d9714c939d0709de963b"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstapp-1.0-0.dll": {
      "size": 100144,
-     "sha256": "0c07570f0ac31a8574313807a48d730666dc74fafd518d946598662c4a8148c7"
+     "sha256": "5fc1106f572ce253b6812166b0d966e80cd38ff9da0c651ec34b48ab133ce082"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstapp.dll": {
      "size": 25392,
-     "sha256": "4090f9389b045d3c20bc333f3e2d305969eccca5d41d4dae7d243f50184b4bc2"
+     "sha256": "2163c2f877c88e6e5badf2540495a51ae59abc33ab7503ce67b7c0b70b033021"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstaudio-1.0-0.dll": {
      "size": 512304,
-     "sha256": "719b27211f0f7fefac7f6cf3a864aa8afe8e2bd6b32c574f276ed293c4eb4169"
+     "sha256": "8f5aa8cb76903e7d620160cf63f3c55b91ca5bbbb12ee13f5bbe3397362aac58"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstaudioconvert.dll": {
      "size": 48432,
-     "sha256": "b906ace320c14d427442693bc81ddf1be819944d704a4286d290e4f76b35c055"
+     "sha256": "7d798abbaf36cb863b44f74b284db152d25437bf5f54022fec70058582c57baf"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstaudioresample.dll": {
      "size": 45360,
-     "sha256": "daeed48b0b0ea09c0314aaf19ce1baf8475f6445c02cbc75c0eb5351102f0021"
+     "sha256": "1a965d2bc3ec3b9ae7dc21c6ab57d858e6dcf0e86a7704b8edcf2239c8255929"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstbase-1.0-0.dll": {
      "size": 484144,
-     "sha256": "19eac56a7a3ee9e30930d7d615ebe25bcf8a02eda23a169483a94d3b40596533"
+     "sha256": "32d56ec468c5efd2091166247ff41e186c3bd679b9dd26785b1941663f29b54f"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstcoreelements.dll": {
      "size": 409904,
-     "sha256": "6e898a92c71f45b21c2638a62d11ebdeff445f021d97bd71e2af705338fc6b14"
+     "sha256": "9b2b09fa6316d2758132d70a16bcbeb5c0beb2d7e051eefd89353d3d2292403f"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstnet-1.0-0.dll": {
      "size": 116528,
-     "sha256": "53ad1648ec9fa5f8ecc02fe917018fb0435da00e1a2b691494841217a80e12c5"
+     "sha256": "58957fb622a8726ddc7e8a221b77a5dd694bac509d15b12f452fa8eacf9d88a9"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstopus.dll": {
      "size": 69424,
-     "sha256": "9057c9bab8ece2fbc8741a2235f5969750ff7e8580e01fa4a11812429a0b15c8"
+     "sha256": "9fb1809b5ac9ceedafa09fec0fc97e76eb5155a9e74ee110947b465b4dfd5ce7"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstpbutils-1.0-0.dll": {
      "size": 262448,
-     "sha256": "adb20e047742c8230d1c80ae9a9781d1ce33d3f1581826b72db6633ce9abe739"
+     "sha256": "eae2732593d812e90ff5a9a3eb44a28043d000b454263b5d71c6215c0ffbba49"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstreamer-1.0-0.dll": {
      "size": 1257264,
-     "sha256": "6baf8840239e769c89716fb3ba4d324843ef997ffefe6230221cb88a5e612a19"
+     "sha256": "ecf31c324f08edd24dfccdcff1335f68fda402b2a3a0e448ecef4cd4b65d076d"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstrtp-1.0-0.dll": {
      "size": 167216,
-     "sha256": "22f9a51fecda2c22d630d282cdf557a63dfd8fb447d2547052ff396831fc2887"
+     "sha256": "d7271770d2dbff3238a32a1508c2d652554dced233a59776cec2b751e7052cde"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstrtp.dll": {
      "size": 607536,
-     "sha256": "39ef9ff14620e860b109b31729c31f28514fa4df4f99ea36004bbc9dbd47eea2"
+     "sha256": "2f01a24f33be3669c0ad64cf51adda39314db94bdda98ffd3b6681664164645e"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstrtpmanager.dll": {
      "size": 501040,
-     "sha256": "2105ae38f012761f9dbd2ef7b7e6249d170c8d8385b0f9e13c0cafc96dace0f5"
+     "sha256": "cd44ece54a29ec23a253e66b8f455f602eee174064e75ab196119e95e808f9dd"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gsttag-1.0-0.dll": {
      "size": 254256,
-     "sha256": "1b48ce32e2748e5fefb52b83e1e262c45cf81eef0aa4cba3352c95e274065600"
+     "sha256": "a659d3ea226554e646d4608f8698762c27e70f436ddd7ac58f0f006b49ab3d67"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/gstvideo-1.0-0.dll": {
      "size": 769840,
-     "sha256": "ceaab18b391dbf8c81f385c03a2115ecf45e1f7bb5b53fd4993b6cc458c73c12"
+     "sha256": "1bf95846839cee9d33db0df3451abe47ee26cdb20c9a7012af365ab75502d620"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/intl-8.dll": {
      "size": 25392,
-     "sha256": "445ac06d26fa4fb1b33079e3c64052c91812a797aa984c2f3b79f1af6c57be3d"
+     "sha256": "e71dabd53e4cc59db8842d5b85b99ff7d4fffdc900ed5b3324c9fc4c024caed1"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/libffi-8.dll": {
      "size": 43312,
-     "sha256": "739a1e74d812fbca2d4bd7cbce08909173e5e870cc987a7367e60001fd527e68"
+     "sha256": "f47d4ee6472fcb2c974dbdab9beb658c25ddc41b18b0e33dc4404b7f9fa56913"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/opus.dll": {
      "size": 440112,
-     "sha256": "c0558e3ba250c273a114aad4a65291ab22aa7f251ced6a0905e81e77bb3f0f31"
+     "sha256": "f854c0d6e2310cdd591bb4ff2430068199ff5c93a1bd040aceb085f3144a613d"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/pcre2-8.dll": {
      "size": 397616,
-     "sha256": "e40b93311816f98dc04a7b3162d23a74869e2870867a4cf194c9b88b5bd38041"
+     "sha256": "65201712bfff7813e949dc2b5e648c91b9a05b5b2155f99ae8fd8476f651c758"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/vcruntime140.dll": {
      "size": 123472,
@@ -981,31 +981,31 @@
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/z.dll": {
      "size": 105264,
-     "sha256": "31c3dc0f53e9c70ccd3d7cb8957a94a0298344ee5d8ffc02c26acee434e15245"
+     "sha256": "228d96b8b2379358edbbb41869c65a0786dfb5b9506eda92b1e2afed6ce82e05"
     },
     "vendor/x86_64-pc-windows-msvc/bin/codex-code-mode-host.exe": {
-     "size": 67977520,
-     "sha256": "62e3c8308cdfdb0bfe300108b10ca33fbd8ca1dc9bd6bf8c9d408501f1a85be6",
+     "size": 67982128,
+     "sha256": "99dda69333934211bbe36af14bd281dfd9627f82926bb383dd48d40758217cfa",
      "exec": true
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/codex-command-runner.exe": {
-     "size": 2278192,
-     "sha256": "b5933ab6a17e6226f36ad45631aa387ae6951d0935a2ab1eeb94f05d23b08a8b",
+     "size": 2282288,
+     "sha256": "3ad337c73777210c366cb95898b62e95bcc131fb37025088b1780d9ec71f6eb4",
      "exec": true
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/bin/codex-voice-host.exe": {
-     "size": 9248048,
-     "sha256": "e0c033cbe4cdf0fa00861433d8065f0861c6d1b36f158a3bbf73e66bbe635c74",
+     "size": 9265968,
+     "sha256": "dd6908de13ac0e9c92e1fede845b3dca8b26a4d2b9748b9fd944e16886e09191",
      "exec": true
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/codex-windows-sandbox-setup.exe": {
-     "size": 8750896,
-     "sha256": "f136a2e50461c972a9fd5547aa9a29e5387db9657a4f7088acec691ff3c6a123",
+     "size": 8767280,
+     "sha256": "234e98f05228836f1702e1fa0046f1a30d5222ad20ebda6f76b3ed76d18b5040",
      "exec": true
     },
     "vendor/x86_64-pc-windows-msvc/bin/codex.exe": {
-     "size": 389464880,
-     "sha256": "a7e945068d6eee4c2f6ffbaf0e7532fb1f2fbee787f87c967c0303d81a19b03b",
+     "size": 406134576,
+     "sha256": "a6820f2e507da17ca63f7d27b0ab1dae8481895f99f8f3192924c6c0fddd2213",
      "exec": true
     },
     "vendor/x86_64-pc-windows-msvc/codex-path/rg.exe": {
@@ -1015,19 +1015,19 @@
     },
     "vendor/x86_64-pc-windows-msvc/codex-package.json": {
      "size": 206,
-     "sha256": "df2a86a9e92a784b587b1a28211cd24e8a4d50b18f0dff900b5b267548d80174"
+     "sha256": "65b72e43c4f12372f9b600283f644522fbaa180abbc394e84f5b54ee5a777ff2"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/manifest.json": {
      "size": 4773,
-     "sha256": "e9dc408225d9f91bbc00a40e39ab5ddbdd60b572adec07ba54d038e98362072d"
+     "sha256": "74661559a0e8e1ecd5f4f42c0e21f56a56fb226a0cb6ba8869cf8d1b05b1b23a"
     },
     "package.json": {
      "size": 511,
-     "sha256": "1c8573719eb01b9730503dc8d4707d4077434244eeeeb71787b2d2173f556763"
+     "sha256": "5efa137f06a3cf041249b0e68e8c23b4fe13ec1e5c4b1ccf1732242baee393a3"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/runtime.json": {
      "size": 16894,
-     "sha256": "faed0b78602de54d8c9fb721cad79876c0245e28d45e4ab4c5a76545772419f2"
+     "sha256": "9be456c3821d7349a7427b1f66d3eeabe94628c00473e2188a823c33cae09a83"
     },
     "vendor/x86_64-pc-windows-msvc/codex-resources/voice/sources.json": {
      "size": 4911,

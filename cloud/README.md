@@ -547,7 +547,9 @@ the plain layout). When #1044 lands, the lock age and the repository's keys come
 files deleted, kept by reason, `head_index_updated`), `snapshot_files_deleted`, `snapshot_files_refused`, `removal`
 (`state`: `removed` or `hidden`, `bytes_until`), and `repository_bytes` after the run (for billing). No paths and no
 raw errors: a failure's `error` is a fixed class (`history-orphaned`, `lease-held`, `lease-lost`, `forgotten-list`, `server-clock`,
-`stale`, `nothing-pushed`, `prune-failed`, `delete-failed`, `usage`, else `failed`), the message on stderr.
+`stale`, `nothing-pushed`, `prune-failed`, `delete-failed`, `snapshots-unreadable`, `rescue-unverified`, `usage`, else
+`failed`), the message on stderr. A snapshot file that can't be read, decrypted or parsed stops forget, prune and squash
+before anything is planned or written (exit 3, `snapshots-unreadable`).
 
 Every repository sb-cloud opens refuses deletes, except the one forget, prune and squash open, whose deletes go
 through the plan.

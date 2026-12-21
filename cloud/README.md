@@ -548,8 +548,11 @@ files deleted, kept by reason, `head_index_updated`), `snapshot_files_deleted`, 
 (`state`: `removed` or `hidden`, `bytes_until`), and `repository_bytes` after the run (for billing). No paths and no
 raw errors: a failure's `error` is a fixed class (`history-orphaned`, `lease-held`, `lease-lost`, `forgotten-list`, `server-clock`,
 `stale`, `nothing-pushed`, `prune-failed`, `delete-failed`, `snapshots-unreadable`, `rescue-unverified`, `usage`, else
-`failed`), the message on stderr. A snapshot file that can't be read, decrypted or parsed stops forget, prune and squash
-before anything is planned or written (exit 3, `snapshots-unreadable`).
+`failed`), the message on stderr. If the initial retention scan can't read a snapshot file (read, decrypted or parsed),
+forget, prune and squash exit 3 with `snapshots-unreadable` before producing a plan or changing retained data (with
+`--apply` the lease is still taken and released). A later read, the prune's own planning read of the snapshots, can still
+fail after the retention changes (the forgotten list, snapshot-file deletes) were applied: that is exit 1 (`failed`).
+The reclaim's own snapshot read stops with exit 3 as well, as `reclaim-inconclusive`.
 
 Every repository sb-cloud opens refuses deletes, except the one forget, prune and squash open, whose deletes go
 through the plan.

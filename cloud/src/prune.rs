@@ -1378,8 +1378,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let listed: BTreeMap<String, Option<jiff::Timestamp>> = list_meta(&s.op, "repo/snapshots/")?.into_iter()
         .filter_map(|(k, m, _)| k.rsplit('/').next().filter(|i| retention::is_snapshot_id(i)).map(|i| (i.to_string(), m)))
         .collect();
-    // (a snapshot file that can't be read, decrypted or parsed stops the run before anything is planned or written:
-    //  exit 3 with `snapshots-unreadable`, as the reclaim's own read does; nothing is deleted)
+    // (the initial retention scan: a snapshot file it can't read, decrypt or parse stops the run before a plan is made
+    //  or retained data changed: exit 3 with `snapshots-unreadable`. The prune's own planning read later reads the
+    //  snapshots again; a failure there comes after the retention changes and is exit 1)
     let all: BTreeMap<String, SnapshotFile> = match repo.get_all_snapshots() {
         Ok(v) => v.into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect(),
         Err(e) => {

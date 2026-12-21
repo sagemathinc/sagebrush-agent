@@ -1548,6 +1548,13 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         });
         if ok { rescued.insert(id.clone()); } else { not_rescued.push(id.clone()); }
     }
+    // (a verify can be slow: the lease and HEAD are confirmed again after it, before anything is written)
+    if kept_tombstoned.iter().any(|id| named_now.contains(id)) {
+        lease.renew()?;
+        if !head_unmoved(&s.op, &head_etag) {
+            return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
+        }
+    }
     out.put("not_rescued", &not_rescued);
     let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id)).collect();
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BASES_REREAD");
@@ -1596,6 +1603,15 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         })?
     };
     out.put("rescued", &rescued);
+    // (a snapshot a base or the Trash names that couldn't come back (its data isn't all there, or couldn't be read)
+    //  keeps its tombstone and its file, and the run stops here with exit 3 before any delete: a person (or the hub's
+    //  alert) should look)
+    if !not_rescued.is_empty() {
+        out.put("error", "rescue-unverified");
+        out.say(format!("{} snapshot(s) a base or the Trash names didn't verify and stay forgotten (their files kept): {}; \
+            nothing was deleted; a person should look", not_rescued.len(), not_rescued.iter().map(|x| short(x)).collect::<Vec<_>>().join(", ")));
+        return Ok(3);
+    }
     let mut deleted = vec![];
     let mut refused_files = vec![];
     for id in &files_go {
@@ -1706,14 +1722,6 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     }
     say_removal(cmd, &ages, clock.now(), n_forget + lost.len() > 0, !pending, out);
     out.put("repository_bytes", repo_bytes(&s.op)?);
-    // (a snapshot a base or the Trash names that couldn't come back (its data isn't all there) keeps its file and its
-    //  tombstone, and the run says so with exit 3: a person (or the hub's alert) should look; never 0)
-    if code == 0 && !not_rescued.is_empty() {
-        out.put("error", "rescue-unverified");
-        out.say(format!("{} snapshot(s) a base or the Trash names didn't verify and stay forgotten (their files kept): {}; \
-            a person should look", not_rescued.len(), not_rescued.iter().map(|x| short(x)).collect::<Vec<_>>().join(", ")));
-        code = 3;
-    }
     Ok(code)
 }
 

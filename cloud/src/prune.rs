@@ -1279,7 +1279,8 @@ fn tombstone_mac(key: &[u8], volume: &str, id: &str, after: &str) -> String {
 }
 
 /// How long an interrupted retention forget's own tombstones stay rescuable (from that run's start), and how far in the
-/// future a start may be (clock skew) before it counts as invalid.
+/// future a start may be before it counts as invalid: 5 minutes, for the gap between the server clock readings of the
+/// run that wrote it and the run that checks it (both use the server's clock); a start further ahead is refused.
 const PENDING_BOUND: i64 = 24 * 3600;
 const PENDING_SKEW: i64 = 300;
 
@@ -1287,6 +1288,12 @@ fn pending_mac(key: &[u8], volume: &str, id: &str, after: &str, start: &str) -> 
     let msg = format!("sb-cloud pending v1\0{volume}\0{id}\0{after}\0{start}");
     let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(key), msg.as_bytes());
     hex::encode(prk)
+}
+
+/// An earlier tombstone's snapshot is a rescue candidate only if the plan keeps it, it was on the forgotten list, its
+/// mark is valid (`pending`), and it is kept as a base or a Trash entry (not for grace or anything else).
+fn rescue_candidate(d: &Decision, pending: bool) -> bool {
+    d.keep && d.was_forgotten && pending && d.reasons.iter().any(|r| *r == "base" || *r == "trash")
 }
 
 /// A tombstone is pending (rescuable) only with the hub's valid MAC over (volume, id, after, start), a start that parses,
@@ -1562,23 +1569,25 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let forgotten_now: BTreeSet<String> = if erasure { BTreeSet::new() } else {
         decisions.iter().filter(|d| !d.keep && !d.was_forgotten).map(|d| d.id.clone()).collect()
     };
-    // (an earlier tombstone is a candidate only if an interrupted retention forget left it pending (the hub's MAC,
-    //  within the bound, at this decision), and this plan keeps it as a base or a Trash entry. With a valid mark the
-    //  tombstone is the hub's (signed), and retention keeps a signed tombstone's snapshot only as a base or in the
-    //  Trash (no grace or tombstone keep: retention::plan's (true, false, _) arm), and never HEAD (HEAD's tombstone
-    //  is dropped): so the reason filter is implied by the mark today, and stays as a guard against later changes)
+    // (an earlier tombstone is a candidate only if an interrupted retention forget left it pending (the hub's MAC
+    //  over its mark, within the bound, at this decision; see `rescue_candidate`), and this plan keeps it as a base or
+    //  a Trash entry. The mark's MAC and the tombstone's own MAC are checked separately; hub-written entries carry
+    //  both, so for them the reason filter adds nothing today (retention keeps a signed tombstone's snapshot only as a
+    //  base or in the Trash), but it is required on its own, not inferred from the mark)
     let decided_at = clock.now().as_second();
     let pending_now: BTreeSet<String> = written.forgotten.iter()
         .filter(|t| pending_valid(key.as_deref(), &s.c.name, t, decided_at)).map(|t| t.id.clone()).collect();
     let kept_tombstoned: BTreeSet<String> = if erasure { BTreeSet::new() } else {
         decisions.iter()
-            .filter(|d| d.keep && d.was_forgotten && pending_now.contains(&d.id) && d.reasons.iter().any(|r| *r == "base" || *r == "trash"))
+            .filter(|d| rescue_candidate(d, pending_now.contains(&d.id)))
             .map(|d| d.id.clone()).collect()
     };
     // (an earlier-tombstoned one comes back only if its data is still all there: verified (index level) against HEAD's
     //  index list, the volume's index, as a pull would read it. One that doesn't verify, or can't be verified, keeps
     //  its tombstone (reported in `not_rescued`): a prune since may have dropped what only it used)
     let mut not_rescued: Vec<String> = vec![];
+    // (why each wasn't rescued: data-missing (definitive), unreadable (a read failed: may be transient), not-on-history)
+    let mut rescue_why: Vec<serde_json::Value> = vec![];
     // (against the index list of HEAD as it is now: HEAD read again, unmoved, right before the verify; its index files
     //  are read at the verify itself)
     if kept_tombstoned.iter().any(|id| named_now.contains(id)) && !head_unmoved(&s.op, &head_etag) {
@@ -1586,20 +1595,69 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     }
     let mut rescued: BTreeSet<String> = forgotten_now.iter().filter(|id| named_now.contains(*id)).cloned().collect();
     for id in kept_tombstoned.iter().filter(|id| named_now.contains(*id)) {
-        let ok = all.get(id).is_some_and(|snap| {
+        let ok = all.get(id).map_or(Some("not-stored"), |snap| {
             // (tests, hooks build only: SBCLOUD_TEST_FAIL_RESCUE_VERIFY makes the verify fail as a read error would)
             #[cfg(feature = "test-index-hooks")]
             if std::env::var("SBCLOUD_TEST_FAIL_RESCUE_VERIFY").is_ok() {
-                return false;
+                return Some("unreadable");
             }
             set_index_allow(Some(head.index.iter().cloned().collect()));
             let v = repo.verify_snapshot(snap.tree, false);
             set_index_allow(None);
-            matches!(v, Ok(v) if v.problem_count == 0 && v.unreadable_index_files.is_empty())
+            match v {
+                Ok(v) if v.problem_count == 0 && v.unreadable_index_files.is_empty() => None,
+                Ok(v) if v.unreadable_index_files.is_empty() => Some("data-missing"),
+                _ => Some("unreadable"),
+            }
         });
-        if ok { rescued.insert(id.clone()); } else { not_rescued.push(id.clone()); }
+        match ok {
+            None => { rescued.insert(id.clone()); }
+            Some(why) => { not_rescued.push(id.clone()); rescue_why.push(serde_json::json!({"snapshot": id, "reason": why})); }
+        }
     }
+    // (one an earlier run tombstoned isn't on HEAD's visible history (the walk skips it, and the chain that run
+    //  recorded doesn't name it). The chain is recorded along a line that holds the visible history, in order, and
+    //  between each two of its snapshots the stored parents the gap skipped (up to the next one, or a parent that
+    //  isn't stored): a rescued snapshot lands at its parent position, and nothing visible is dropped. Kept are
+    //  only the visible history's kept snapshots and the rescued ones; the others on the line are gaps)
+    let line: Vec<String> = if rescued.iter().any(|id| kept_tombstoned.contains(id)) {
+        let mut l: Vec<String> = vec![];
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (i, h) in history.iter().enumerate() {
+            if seen.insert(h.clone()) { l.push(h.clone()); }
+            let stop = history.get(i + 1);
+            let mut cur = h.clone();
+            while let Some(p) = parent_of(&cur).filter(|p| all.contains_key(p) && Some(p) != stop && !seen.contains(p)) {
+                seen.insert(p.clone());
+                l.push(p.clone());
+                cur = p;
+            }
+        }
+        // (fail closed: every visible snapshot is on the line, in order, or nothing is written)
+        let mut it = l.iter();
+        if !history.iter().all(|h| it.any(|x| x == h)) {
+            return Err(stop("rescue-inconclusive", "the history line for the rescue couldn't be built: nothing was deleted; run again"));
+        }
+        l
+    } else {
+        history.clone()
+    };
+    // (an earlier-tombstoned one comes back only if it lands on that line: one the line can't reach (a stored parent
+    //  chain from the visible history broken above it, e.g. its newer child deleted earlier) can't be put back on
+    //  HEAD's history, so it stays forgotten (its file kept while named, its mark retired) and the run stops with
+    //  exit 3 before any delete, as an unverified one does)
+    let on_line: BTreeSet<&String> = line.iter().collect();
+    let misplaced: Vec<String> = rescued.iter().filter(|id| kept_tombstoned.contains(*id) && !on_line.contains(id)).cloned().collect();
+    for id in &misplaced {
+        rescued.remove(id);
+        not_rescued.push(id.clone());
+        rescue_why.push(serde_json::json!({"snapshot": id, "reason": "not-on-history"}));
+    }
+    let line: Vec<String> = if rescued.iter().any(|id| kept_tombstoned.contains(id)) { line } else { history.clone() };
     out.put("not_rescued", &not_rescued);
+    if !rescue_why.is_empty() {
+        out.put("not_rescued_why", &rescue_why);
+    }
     // (a snapshot named now keeps its file in this run, rescued or not: an erasure doesn't un-forget it, but doesn't
     //  delete what a folder relies on either)
     let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id) && !named_now.contains(id)).collect();
@@ -1626,33 +1684,6 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             out.put("history_shift", back);
             out.say(format!("{back} snapshot(s) back in HEAD's history: HEAD~N of older snapshots moved by up to {back}"));
         }
-        // (one an earlier run tombstoned isn't on HEAD's visible history (the walk skips it, and the chain that run
-        //  recorded doesn't name it). The chain is recorded along a line that holds the visible history, in order, and
-        //  between each two of its snapshots the stored parents the gap skipped (up to the next one, or a parent that
-        //  isn't stored): a rescued snapshot lands at its parent position, and nothing visible is dropped. Kept are
-        //  only the visible history's kept snapshots and the rescued ones; the others on the line are gaps)
-        let line: Vec<String> = if rescued.iter().any(|id| kept_tombstoned.contains(id)) {
-            let mut l: Vec<String> = vec![];
-            let mut seen: BTreeSet<String> = BTreeSet::new();
-            for (i, h) in history.iter().enumerate() {
-                if seen.insert(h.clone()) { l.push(h.clone()); }
-                let stop = history.get(i + 1);
-                let mut cur = h.clone();
-                while let Some(p) = parent_of(&cur).filter(|p| all.contains_key(p) && Some(p) != stop && !seen.contains(p)) {
-                    seen.insert(p.clone());
-                    l.push(p.clone());
-                    cur = p;
-                }
-            }
-            // (fail closed: every visible snapshot is on the line, in order, or nothing is written)
-            let mut it = l.iter();
-            if !history.iter().all(|h| it.any(|x| x == h)) {
-                return Err(stop("rescue-inconclusive", "the history line for the rescue couldn't be built: nothing was deleted; run again"));
-            }
-            l
-        } else {
-            history.clone()
-        };
         let in_history: BTreeSet<&str> = history.iter().map(String::as_str).collect();
         let by_id_line: BTreeMap<&str, &Decision> = by_id.iter().filter(|(k, _)| in_history.contains(*k)).map(|(k, v)| (*k, *v)).collect();
         let chain = recorded_history(&line, &by_id_line, &all, &fl.depths(), &rescued);
@@ -1669,8 +1700,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     //  alert) should look)
     if !not_rescued.is_empty() {
         out.put("error", "rescue-unverified");
-        out.say(format!("{} snapshot(s) a base or the Trash names didn't verify and stay forgotten (their files kept): {}; \
-            nothing was deleted; a person should look", not_rescued.len(), not_rescued.iter().map(|x| short(x)).collect::<Vec<_>>().join(", ")));
+        out.say(format!("{} snapshot(s) a base or the Trash names couldn't be rescued (their data didn't verify, or they \
+            can't be put back on HEAD's history) and stay forgotten (their files kept): {}; nothing was deleted; a person \
+            should look", not_rescued.len(), not_rescued.iter().map(|x| short(x)).collect::<Vec<_>>().join(", ")));
         return Ok(3);
     }
     let mut deleted = vec![];
@@ -2160,6 +2192,20 @@ mod tests {
         assert!(!signed(Some(key), "vol", &t), "moved to another id: not signed");
         t.mac = None;
         assert!(!signed(Some(key), "vol", &t));
+    }
+
+    #[test]
+    fn only_a_marked_earlier_tombstone_kept_as_a_base_or_in_the_trash_is_a_rescue_candidate() {
+        let d = |keep: bool, was: bool, reasons: Vec<&'static str>| Decision { id: id(1), keep, reasons, was_forgotten: was };
+        assert!(rescue_candidate(&d(true, true, vec!["base"]), true));
+        assert!(rescue_candidate(&d(true, true, vec!["trash"]), true));
+        assert!(rescue_candidate(&d(true, true, vec!["grace", "base"]), true));
+        assert!(!rescue_candidate(&d(true, true, vec!["base"]), false), "no valid mark");
+        assert!(!rescue_candidate(&d(true, true, vec!["grace"]), true), "kept for grace only");
+        assert!(!rescue_candidate(&d(true, true, vec!["unsigned tombstone"]), true), "kept as a VM's tombstone only");
+        assert!(!rescue_candidate(&d(true, true, vec!["HEAD"]), true), "HEAD");
+        assert!(!rescue_candidate(&d(true, false, vec!["base"]), true), "not on the forgotten list");
+        assert!(!rescue_candidate(&d(false, true, vec![]), true), "not kept");
     }
 
     #[test]

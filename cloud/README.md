@@ -474,8 +474,9 @@ ranks by the recorded depths. A list that can't be read is an error for every co
 forgotten". A forgotten snapshot's file is deleted at once on the plain layout or with `--immediate`, else once past
 the lock age; then its id leaves the list.
 
-**Prune** (rustic's, given the plan's kept set as the live set: every other snapshot counts as dropped even while its
-file exists, so a forgotten secret's blobs are never kept by its lingering file):
+**Prune** (rustic's, with every snapshot file still stored as live: a forgotten snapshot whose file the lock (or a
+refused delete) still holds keeps its blobs until its file goes, so within the lock window it can still be restored.
+Only `--immediate`, after a lift, drops a forgotten snapshot's blobs while its file is still stored):
 - A pack or index file no kept snapshot needs goes only once older than max(`--grace`, lock age + 48 h) (`--grace`
   defaults to 48 h; the lock age is 0 on the plain layout), by **the server's clock**: LastModified against R2's
   `Date` header. A missing LastModified counts as too new. Index files younger than that (the newest) always stay.

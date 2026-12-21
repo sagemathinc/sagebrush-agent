@@ -5180,6 +5180,32 @@ itemfg1() { # a base registered while a forget with a lock age runs: the snapsho
   [ "$(logids | cut -d' ' -f2)" = "$s1" ] || { fail "HEAD~1 isn't the rescued snapshot: $(logids)"; return 1; }
 }
 
+# (#1227 rows) a forget (--keep-last 1, lock age 7d) that registers HEAD~$1 as a base at its plan pause and has HEAD
+# moved by a push at its after-tombstones pause: it exits 3 with that snapshot tombstoned; sets $reg to it
+interrupted_forget() {
+  local h1="$PWD/pause-if-a" h2="$PWD/pause-if-b" pid rc; rm -f "$h1".* "$h2".*
+  reg=$(logids | cut -d' ' -f$(( $1 + 1 )))
+  [ -n "$reg" ] || { fail "no HEAD~$1 to register"; return 1; }
+  SBCLOUD_TEST_PAUSE_AFTER_PLAN="$h1" SBCLOUD_TEST_PAUSE_AFTER_TOMBSTONES="$h2" hub $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --lock-age 7d --apply > fg.json 2> fg.err & pid=$!
+  waitpause "$h1" $pid || { kill $pid 2>/dev/null; wait $pid; fail "the forget never paused after its plan: $(tail -n 2 fg.err)"; return 1; }
+  $B pull --rev "HEAD~$1" --to "Q$RANDOM" > pl.out 2>&1 || { touch "$h1.go" "$h2.go"; wait $pid; fail "the pull of HEAD~$1 failed"; return 1; }
+  touch "$h1.go"
+  waitpause "$h2" $pid || { kill $pid 2>/dev/null; wait $pid; fail "the forget never paused after its tombstones: $(tail -n 2 fg.err)"; return 1; }
+  echo moved-$RANDOM > A/moved && $B push A > mv.out 2>&1 || { touch "$h2.go"; wait $pid; fail "the push moving HEAD failed"; return 1; }
+  touch "$h2.go"; wait $pid; rc=$?
+  [ $rc = 3 ] || { fail "the forget whose HEAD moved exited $rc: $(tail -n 2 fg.err)"; return 1; }
+  tombstoned "$reg" || { fail "the interrupted forget left the registered snapshot untombstoned (the row can't tell)"; return 1; }
+}
+tombstoned() { s3 get forgotten.json 2>/dev/null | python3 -c 'import json,sys;sys.exit(0 if sys.argv[1] in [t["id"] for t in json.load(sys.stdin).get("forgotten",[])] else 1)' "$1"; }
+# (the visible log after a rescue, without the rescued ids, is the log before it restricted to what the plan in
+#  out.txt keeps: nothing kept drops out of HEAD's history, nothing moves except by the rescued ones)
+same_history() {
+  python3 -c 'import json,sys
+o=json.load(open("out.txt")); kept={r["snapshot"] for r in o["plan"] if r["action"] in ("kept","keep")}; resc=set(o.get("rescued") or [])
+before=[x for x in sys.argv[1].split() if x in kept]; after=[x for x in sys.argv[2].split() if x not in resc]
+sys.exit(0 if before==after else 1)' "$1" "$(logids)" || { fail "($2) the kept history changed: before $1, after $(logids), plan $(planrows out.txt | tr '\n' ';')"; return 1; }
+}
+
 itemfg2() { # (#1227) a base registered while a forget runs, and HEAD moved after its tombstones are written, before its
             # own rescue: that forget exits 3 with the registered snapshot tombstoned. The next forget rescues it (its
             # tombstone gone) and it is in the log again
@@ -5197,11 +5223,80 @@ itemfg2() { # (#1227) a base registered while a forget runs, and HEAD moved afte
   [ $rc = 3 ] || { fail "the forget whose HEAD moved exited $rc: $(tail -n 2 fg.err)"; return 1; }
   s3 get forgotten.json 2>/dev/null | python3 -c 'import json,sys;sys.exit(0 if sys.argv[1] in [t["id"] for t in json.load(sys.stdin).get("forgotten",[])] else 1)' "$s1" \
     || { fail "the interrupted forget left the registered snapshot untombstoned (the row can't tell)"; return 1; }
+  local before; before=$(logids)
   expect 0 hub $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --lock-age 7d --apply || return 1
   ! s3 get forgotten.json 2>/dev/null | python3 -c 'import json,sys;sys.exit(0 if sys.argv[1] in [t["id"] for t in json.load(sys.stdin).get("forgotten",[])] else 1)' "$s1" \
     || { fail "the registered snapshot is still tombstoned after the next forget: $(jget out.txt rescued)"; return 1; }
+  same_history "$before" fg2 || return 1
   logids | tr ' ' '\n' | grep -qx "$s1" || { fail "the registered snapshot isn't in the log: $(logids)"; return 1; }
   echo "(fg2) the interrupted forget (exit 3) left it tombstoned; the next forget rescued it: $(jget out.txt rescued)"
+}
+
+# (fg3, fg4) s1 registered as a base (kept beyond a gap), s2 forgotten and its file deleted, then s3, s4, s5: the
+# interrupted forget registers HEAD~$1 (s4 for fg3: s3, tombstoned and stored, sits on the deleted gap; s3 for fg4:
+# its own parent s2 was deleted). The next forget rescues it, and s1 stays in HEAD's history, in order
+rescue_over_gap() {
+  needhooks || return 1
+  local s1 s2 reg before tag=$2
+  pushes 1 || return 1; s1=$(headsnap)
+  $B pull --rev HEAD --to "Q1$RANDOM" > pl1.out 2>&1 || { fail "($tag) registering s1 failed"; return 1; }
+  pushes 1 || return 1; s2=$(headsnap); pushes 1 || return 1
+  expect 0 hub aged 3d $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+  s3 list repo/snapshots/ | grep -q "$s2" && { fail "($tag) s2's file wasn't deleted (the row can't tell)"; return 1; }
+  logids | tr ' ' '\n' | grep -qx "$s1" || { fail "($tag) s1 isn't in the log before: $(logids)"; return 1; }
+  pushes 2 || return 1
+  interrupted_forget "$1" || return 1
+  before=$(logids)
+  expect 0 hub $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --lock-age 7d --apply || return 1
+  tombstoned "$reg" && { fail "($tag) the registered snapshot is still tombstoned: $(jget out.txt rescued)"; return 1; }
+  logids | tr ' ' '\n' | grep -qx "$reg" || { fail "($tag) the rescued snapshot isn't in the log: $(logids)"; return 1; }
+  logids | tr ' ' '\n' | grep -qx "$s1" || { fail "($tag) s1 (kept as a base, beyond the gap) dropped out of HEAD's history: $(logids)"; return 1; }
+  same_history "$before" "$tag" || return 1
+  echo "($tag) rescued over a deleted gap; log $(logids | wc -w) deep, s1 kept in order; $(jget out.txt history_shift) back"
+}
+itemfg3() { # (#1227) a rescue whose line crosses a tombstoned, stored snapshot sitting on a deleted gap: kept history
+            # beyond the gap stays in HEAD's history, in order
+  rescue_over_gap 1 fg3
+}
+itemfg4() { # (#1227) a rescued snapshot whose own parent was deleted earlier: kept history beyond it stays, in order
+  rescue_over_gap 2 fg4
+}
+
+itemfg5() { # (#1227) the interrupted forget's registered snapshot, whose base is removed between the next forget's plan
+            # and its re-read: not rescued (it stays tombstoned)
+  needhooks || return 1
+  local reg hq="$PWD/pause-fg5" pid k
+  pushes 3 || return 1
+  interrupted_forget 1 || return 1
+  rm -f "$hq".*
+  SBCLOUD_TEST_PAUSE_AFTER_PLAN="$hq" hub $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --lock-age 7d --apply > out.txt 2> fg5.err & pid=$!
+  waitpause "$hq" $pid || { kill $pid 2>/dev/null; wait $pid; fail "the forget never paused: $(tail -n 2 fg5.err)"; return 1; }
+  for k in $(base_record "$reg"); do s3 delete "$k" || { touch "$hq.go"; wait $pid; return 1; }; done
+  touch "$hq.go"; wait $pid || { fail "the forget exited $?: $(tail -n 2 fg5.err)"; return 1; }
+  tombstoned "$reg" || { fail "a snapshot no longer named was rescued: $(jget out.txt rescued)"; return 1; }
+  echo "(fg5) base removed after the plan: not rescued, still tombstoned"
+}
+
+itemfg6() { # (#1227) the interrupted forget's registered snapshot loses its data (its base removed, an --immediate prune
+            # with its file's delete refused drops what only it used, the base put back): the next forget doesn't
+            # un-forget it (it doesn't verify against HEAD's index), keeps its file, and exits 3 (rescue-unverified)
+  needhooks || return 1
+  local reg k rc
+  pushes 3 || return 1
+  head -c 200000 /dev/urandom > A/fg6-only && expect 0 $B push A || return 1
+  rm -f A/fg6-only && pushes 1 || return 1
+  interrupted_forget 2 || return 1
+  mkdir -p fg6b; for k in $(base_record "$reg"); do s3 get "$k" > "fg6b/$(basename "$k")" && s3 delete "$k" || return 1; done
+  [ -n "$(ls fg6b)" ] || { fail "no base record named the snapshot"; return 1; }
+  SBCLOUD_TEST_REFUSE_DELETE=snapshots hub aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply --immediate --no-push-in-flight > imm.json 2> imm.err \
+    || { fail "the --immediate prune exited $?: $(tail -n 2 imm.err)"; return 1; }
+  s3 list repo/snapshots/ | grep -q "$reg" || { fail "the snapshot's file is gone (the row can't tell)"; return 1; }
+  for k in fg6b/*; do s3 put "bases/$(basename "$k")" "$k" || return 1; done
+  hub aged 3d $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --lock-age 7d --apply > out.txt 2> fg6.err; rc=$?
+  [ $rc = 3 ] && [ "$(jget out.txt error)" = rescue-unverified ] || { fail "a snapshot without its data: exit $rc, error $(jget out.txt error), rescued $(jget out.txt rescued)"; return 1; }
+  tombstoned "$reg" || { fail "a snapshot without its data was un-forgotten"; return 1; }
+  s3 list repo/snapshots/ | grep -q "$reg" || { fail "the unverified snapshot's file was deleted"; return 1; }
+  echo "(fg6) data gone: not rescued ($(jget out.txt not_rescued)), file kept, exit 3"
 }
 
 itemlg9() { # a HEAD whose list is present but empty is migrated by repair-head --apply like a missing one: the same
@@ -5631,7 +5726,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -5643,4 +5738,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

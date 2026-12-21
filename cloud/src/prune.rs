@@ -1278,6 +1278,35 @@ fn tombstone_mac(key: &[u8], volume: &str, id: &str, after: &str) -> String {
     hex::encode(prk)
 }
 
+/// How long an interrupted retention forget's own tombstones stay rescuable (from that run's start), and how far in the
+/// future a start may be before it counts as invalid: 5 minutes, for the gap between the server clock readings of the
+/// run that wrote it and the run that checks it (both use the server's clock); a start further ahead is refused.
+const PENDING_BOUND: i64 = 24 * 3600;
+const PENDING_SKEW: i64 = 300;
+
+fn pending_mac(key: &[u8], volume: &str, id: &str, after: &str, start: &str) -> String {
+    let msg = format!("sb-cloud pending v1\0{volume}\0{id}\0{after}\0{start}");
+    let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(key), msg.as_bytes());
+    hex::encode(prk)
+}
+
+/// An earlier tombstone's snapshot is a rescue candidate only if the plan keeps it, it was on the forgotten list, its
+/// mark is valid (`pending`), and it is kept as a base or a Trash entry (not for grace or anything else).
+fn rescue_candidate(d: &Decision, pending: bool) -> bool {
+    d.keep && d.was_forgotten && pending && d.reasons.iter().any(|r| *r == "base" || *r == "trash")
+}
+
+/// A tombstone is pending (rescuable) only with the hub's valid MAC over (volume, id, after, start), a start that parses,
+/// isn't in the future (beyond the skew) and is within PENDING_BOUND of `now`, checked at decision time.
+fn pending_valid(key: Option<&[u8]>, volume: &str, t: &Tombstone, now: i64) -> bool {
+    let (Some(k), Some(p)) = (key, t.pending.as_ref()) else { return false };
+    let want = pending_mac(k, volume, &t.id, &t.after, &p.start);
+    let mac_ok = want.len() == p.mac.len() && want.bytes().zip(p.mac.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    let Ok(start) = p.start.parse::<jiff::Timestamp>() else { return false };
+    let age = now - start.as_second();
+    mac_ok && age >= -PENDING_SKEW && age <= PENDING_BOUND
+}
+
 fn signed(key: Option<&[u8]>, volume: &str, t: &Tombstone) -> bool {
     let (Some(k), Some(mac)) = (key, t.mac.as_deref()) else { return false };
     let want = tombstone_mac(k, volume, &t.id, &t.after);
@@ -1397,12 +1426,20 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let by_id: BTreeMap<&str, &Decision> = decisions.iter().map(|d| (d.id.as_str(), d)).collect();
 
     // (the forgotten list after this run: what it had (HEAD never), plus what this run forgets)
+    // (a run that erases on purpose (squash, a purge, --immediate) is never undone: its tombstones aren't pending, and
+    //  it retires earlier pending ones in the same write as its own)
+    let erasure = keep == Keep::Squash || fl.purge || ages.immediate;
+    let start = now.to_string();
     let mut next_list = fl.clone();
     next_list.forgotten.retain(|t| t.id != head.snapshot);
     for d in decisions.iter().filter(|d| !d.keep && !d.was_forgotten) {
         let after = ages.tombstone_after(listed.get(&d.id).copied().flatten(), now).to_string();
         let mac = key.as_deref().map(|k| tombstone_mac(k, &s.c.name, &d.id, &after));
-        next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac });
+        let pending = match (key.as_deref(), keep) {
+            (Some(k), Keep::Policy(_)) if !erasure => Some(retention::Pending { mac: pending_mac(k, &s.c.name, &d.id, &after, &start), start: start.clone() }),
+            _ => None,
+        };
+        next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac, pending });
     }
     next_list.chain = recorded_history(&history, &by_id, &all, &fl.depths(), &BTreeSet::new());
     // (a squash's prune repacks with max-unused 0, and so does every prune after it until one has no pack too young)
@@ -1499,6 +1536,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let written = forgotten_update(&s.op, fl_etag, fl.clone(), |f| {
         let have = f.ids();
         f.forgotten.retain(|t| t.id != head.snapshot);
+        // (earlier tombstones are kept as they are, pending or not; an erasure retires every pending one)
+        if erasure {
+            f.forgotten.iter_mut().for_each(|t| t.pending = None);
+        }
         f.forgotten.extend(next_list.forgotten.iter().filter(|t| !have.contains(&t.id)).cloned());
         f.chain = next_list.chain.clone();
         f.purge |= next_list.purge;
@@ -1508,6 +1549,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         trash_update(&s.op, |t| t.retain(|e| !gone.contains(&e.snapshot)))?;
     }
     out.put("applied", true);
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_TOMBSTONES");
     lease.renew()?;
     if !head_unmoved(&s.op, &head_etag) {
         return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
@@ -1521,21 +1563,153 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let (trash_now, _): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
     let named_now: BTreeSet<String> = bases_now.into_iter().chain(trash_now.into_iter().map(|t| t.snapshot)).collect();
     // (every snapshot this run forgets that is named now is rescued, whatever its lock age: its tombstone goes and the
-    //  history chain is recorded again with it kept, so HEAD~N walks to it)
-    let forgotten_now: BTreeSet<String> = decisions.iter().filter(|d| !d.keep && !d.was_forgotten).map(|d| d.id.clone()).collect();
-    let rescued: BTreeSet<String> = forgotten_now.iter().filter(|id| named_now.contains(*id)).cloned().collect();
-    let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id)).collect();
+    //  history chain is recorded again with it kept, so HEAD~N walks to it. So is one an earlier run tombstoned that
+    //  this plan keeps as a base or a Trash entry and that is still named: that run stopped (HEAD moved) after writing
+    //  its tombstones, before its own rescue)
+    let forgotten_now: BTreeSet<String> = if erasure { BTreeSet::new() } else {
+        decisions.iter().filter(|d| !d.keep && !d.was_forgotten).map(|d| d.id.clone()).collect()
+    };
+    // (an earlier tombstone is a candidate only if an interrupted retention forget left it pending (the hub's MAC
+    //  over its mark, within the bound, at this decision; see `rescue_candidate`), and this plan keeps it as a base or
+    //  a Trash entry. The mark's MAC and the tombstone's own MAC are checked separately; hub-written entries carry
+    //  both, so for them the reason filter adds nothing today (retention keeps a signed tombstone's snapshot only as a
+    //  base or in the Trash), but it is required on its own, not inferred from the mark)
+    let decided_at = clock.now().as_second();
+    let pending_now: BTreeSet<String> = written.forgotten.iter()
+        .filter(|t| pending_valid(key.as_deref(), &s.c.name, t, decided_at)).map(|t| t.id.clone()).collect();
+    let kept_tombstoned: BTreeSet<String> = if erasure { BTreeSet::new() } else {
+        decisions.iter()
+            .filter(|d| rescue_candidate(d, pending_now.contains(&d.id)))
+            .map(|d| d.id.clone()).collect()
+    };
+    // (an earlier-tombstoned one comes back only if its data is still all there: verified (index level) against HEAD's
+    //  index list, the volume's index, as a pull would read it. One that doesn't verify, or can't be verified, keeps
+    //  its tombstone (reported in `not_rescued`): a prune since may have dropped what only it used)
+    let mut not_rescued: Vec<String> = vec![];
+    // (why each wasn't rescued: data-missing (definitive), unreadable (a read failed: may be transient), not-on-history)
+    let mut rescue_why: Vec<serde_json::Value> = vec![];
+    // (against the index list of HEAD as it is now: HEAD read again, unmoved, right before the verify; its index files
+    //  are read at the verify itself)
+    if kept_tombstoned.iter().any(|id| named_now.contains(id)) && !head_unmoved(&s.op, &head_etag) {
+        return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
+    }
+    let mut rescued: BTreeSet<String> = forgotten_now.iter().filter(|id| named_now.contains(*id)).cloned().collect();
+    for id in kept_tombstoned.iter().filter(|id| named_now.contains(*id)) {
+        let ok = all.get(id).map_or(Some("not-stored"), |snap| {
+            // (tests, hooks build only: SBCLOUD_TEST_FAIL_RESCUE_VERIFY makes the verify fail as a read error would)
+            #[cfg(feature = "test-index-hooks")]
+            if std::env::var("SBCLOUD_TEST_FAIL_RESCUE_VERIFY").is_ok() {
+                return Some("unreadable");
+            }
+            set_index_allow(Some(head.index.iter().cloned().collect()));
+            let v = repo.verify_snapshot(snap.tree, false);
+            set_index_allow(None);
+            match v {
+                Ok(v) if v.problem_count == 0 && v.unreadable_index_files.is_empty() => None,
+                Ok(v) if v.unreadable_index_files.is_empty() => Some("data-missing"),
+                _ => Some("unreadable"),
+            }
+        });
+        match ok {
+            None => { rescued.insert(id.clone()); }
+            Some(why) => { not_rescued.push(id.clone()); rescue_why.push(serde_json::json!({"snapshot": id, "reason": why})); }
+        }
+    }
+    // (one an earlier run tombstoned isn't on HEAD's visible history (the walk skips it, and the chain that run
+    //  recorded doesn't name it). The chain is recorded along a line that holds the visible history, in order, and
+    //  between each two of its snapshots the stored parents the gap skipped (up to the next one, or a parent that
+    //  isn't stored): a rescued snapshot lands at its parent position, and nothing visible is dropped. Kept are
+    //  only the visible history's kept snapshots and the rescued ones; the others on the line are gaps)
+    let line: Vec<String> = if rescued.iter().any(|id| kept_tombstoned.contains(id)) {
+        let mut l: Vec<String> = vec![];
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for (i, h) in history.iter().enumerate() {
+            if seen.insert(h.clone()) { l.push(h.clone()); }
+            let stop = history.get(i + 1);
+            let mut cur = h.clone();
+            while let Some(p) = parent_of(&cur).filter(|p| all.contains_key(p) && Some(p) != stop && !seen.contains(p)) {
+                seen.insert(p.clone());
+                l.push(p.clone());
+                cur = p;
+            }
+        }
+        // (fail closed: every visible snapshot is on the line, in order, or nothing is written)
+        let mut it = l.iter();
+        if !history.iter().all(|h| it.any(|x| x == h)) {
+            return Err(stop("rescue-inconclusive", "the history line for the rescue couldn't be built: nothing was deleted; run again"));
+        }
+        l
+    } else {
+        history.clone()
+    };
+    // (an earlier-tombstoned one comes back only if it lands on that line: one the line can't reach (a stored parent
+    //  chain from the visible history broken above it, e.g. its newer child deleted earlier) can't be put back on
+    //  HEAD's history, so it stays forgotten (its file kept while named, its mark retired) and the run stops with
+    //  exit 3 before any delete, as an unverified one does)
+    let on_line: BTreeSet<&String> = line.iter().collect();
+    let misplaced: Vec<String> = rescued.iter().filter(|id| kept_tombstoned.contains(*id) && !on_line.contains(id)).cloned().collect();
+    for id in &misplaced {
+        rescued.remove(id);
+        not_rescued.push(id.clone());
+        rescue_why.push(serde_json::json!({"snapshot": id, "reason": "not-on-history"}));
+    }
+    let line: Vec<String> = if rescued.iter().any(|id| kept_tombstoned.contains(id)) { line } else { history.clone() };
+    out.put("not_rescued", &not_rescued);
+    if !rescue_why.is_empty() {
+        out.put("not_rescued_why", &rescue_why);
+    }
+    // (a snapshot named now keeps its file in this run, rescued or not: an erasure doesn't un-forget it, but doesn't
+    //  delete what a folder relies on either)
+    let files_go: Vec<String> = files_go.into_iter().filter(|id| !rescued.contains(id) && !named_now.contains(id)).collect();
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BASES_REREAD");
-    let written = if rescued.is_empty() { written } else {
+    // (the verifies can be slow: the lease and HEAD are confirmed again right before the completion write)
+    lease.renew()?;
+    if !head_unmoved(&s.op, &head_etag) {
+        return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
+    }
+    // (the completion write, always: the rescued come off the list, and every pending marker is retired, rescued or
+    //  not, so an interrupted run's marks are assessed once and a completed run leaves none. Only a run with the hub's
+    //  key assesses marks, so only it retires them: one without leaves them for the next hub run (an erasure retires
+    //  them in its first write either way))
+    let retire = key.is_some();
+    let written = if rescued.is_empty() {
+        let (cur, etag) = read_forgotten(&s.op)?;
+        if retire && cur.forgotten.iter().any(|t| t.pending.is_some()) {
+            forgotten_update(&s.op, etag, cur, |f| f.forgotten.iter_mut().for_each(|t| t.pending = None))?
+        } else {
+            written
+        }
+    } else {
         out.say(format!("kept: {} snapshot(s) registered as a base or in the Trash since the plan (no longer forgotten)", rescued.len()));
-        let chain = recorded_history(&history, &by_id, &all, &fl.depths(), &rescued);
+        // (one that comes back into the visible history shifts HEAD~N of every older snapshot by one)
+        let back = rescued.iter().filter(|id| kept_tombstoned.contains(*id)).count();
+        if back > 0 {
+            out.put("history_shift", back);
+            out.say(format!("{back} snapshot(s) back in HEAD's history: HEAD~N of older snapshots moved by up to {back}"));
+        }
+        let in_history: BTreeSet<&str> = history.iter().map(String::as_str).collect();
+        let by_id_line: BTreeMap<&str, &Decision> = by_id.iter().filter(|(k, _)| in_history.contains(*k)).map(|(k, v)| (*k, *v)).collect();
+        let chain = recorded_history(&line, &by_id_line, &all, &fl.depths(), &rescued);
         let (cur, etag) = read_forgotten(&s.op)?;
         forgotten_update(&s.op, etag, cur, |f| {
             f.forgotten.retain(|t| !rescued.contains(&t.id));
+            if retire {
+                f.forgotten.iter_mut().for_each(|t| t.pending = None);
+            }
             f.chain = chain.clone();
         })?
     };
     out.put("rescued", &rescued);
+    // (a snapshot a base or the Trash names that couldn't come back (its data isn't all there, or couldn't be read)
+    //  keeps its tombstone and its file, and the run stops here with exit 3 before any delete: a person (or the hub's
+    //  alert) should look)
+    if !not_rescued.is_empty() {
+        out.put("error", "rescue-unverified");
+        out.say(format!("{} snapshot(s) a base or the Trash names couldn't be rescued (their data didn't verify, or they \
+            can't be put back on HEAD's history) and stay forgotten (their files kept): {}; nothing was deleted; a person \
+            should look", not_rescued.len(), not_rescued.iter().map(|x| short(x)).collect::<Vec<_>>().join(", ")));
+        return Ok(3);
+    }
     let mut deleted = vec![];
     let mut refused_files = vec![];
     for id in &files_go {
@@ -2011,7 +2185,7 @@ mod tests {
     fn only_the_hub_key_signs_a_tombstone() {
         let key = b"0123456789abcdef0123456789abcdef";
         let after = "2026-12-24T00:00:00Z".to_string();
-        let mut t = Tombstone { id: id(1), after: after.clone(), mac: Some(tombstone_mac(key, "vol", &id(1), &after)) };
+        let mut t = Tombstone { id: id(1), after: after.clone(), mac: Some(tombstone_mac(key, "vol", &id(1), &after)), pending: None };
         assert!(signed(Some(key), "vol", &t));
         assert!(!signed(None, "vol", &t), "without the key nothing counts as signed");
         assert!(!signed(Some(b"another key, also 32 bytes long!"), "vol", &t));
@@ -2023,6 +2197,56 @@ mod tests {
         assert!(!signed(Some(key), "vol", &t), "moved to another id: not signed");
         t.mac = None;
         assert!(!signed(Some(key), "vol", &t));
+    }
+
+    #[test]
+    fn only_a_marked_earlier_tombstone_kept_as_a_base_or_in_the_trash_is_a_rescue_candidate() {
+        let d = |keep: bool, was: bool, reasons: Vec<&'static str>| Decision { id: id(1), keep, reasons, was_forgotten: was };
+        assert!(rescue_candidate(&d(true, true, vec!["base"]), true));
+        assert!(rescue_candidate(&d(true, true, vec!["trash"]), true));
+        assert!(rescue_candidate(&d(true, true, vec!["grace", "base"]), true));
+        assert!(!rescue_candidate(&d(true, true, vec!["base"]), false), "no valid mark");
+        assert!(!rescue_candidate(&d(true, true, vec!["grace"]), true), "kept for grace only");
+        assert!(!rescue_candidate(&d(true, true, vec!["unsigned tombstone"]), true), "kept as a VM's tombstone only");
+        assert!(!rescue_candidate(&d(true, true, vec!["HEAD"]), true), "HEAD");
+        assert!(!rescue_candidate(&d(true, false, vec!["base"]), true), "not on the forgotten list");
+        assert!(!rescue_candidate(&d(false, true, vec![]), true), "not kept");
+    }
+
+    #[test]
+    fn a_tombstone_is_pending_only_with_the_hubs_mac_over_its_start_within_the_bound() {
+        let key = b"0123456789abcdef0123456789abcdef";
+        let after = "2026-12-24T00:00:00Z".to_string();
+        let start = "2026-12-20T00:00:00Z".to_string();
+        let s0 = start.parse::<jiff::Timestamp>().unwrap().as_second();
+        let p = |st: &str| retention::Pending { start: st.into(), mac: pending_mac(key, "vol", &id(1), &after, st) };
+        let mut t = Tombstone { id: id(1), after: after.clone(), mac: Some(tombstone_mac(key, "vol", &id(1), &after)), pending: Some(p(&start)) };
+        assert!(pending_valid(Some(key), "vol", &t, s0 + 3600));
+        assert!(pending_valid(Some(key), "vol", &t, s0 + PENDING_BOUND), "at the bound");
+        assert!(!pending_valid(Some(key), "vol", &t, s0 + PENDING_BOUND + 1), "past the bound (a replay later)");
+        assert!(pending_valid(Some(key), "vol", &t, s0 - PENDING_SKEW), "within the skew");
+        assert!(!pending_valid(Some(key), "vol", &t, s0 - PENDING_SKEW - 1), "future-dated");
+        assert!(!pending_valid(None, "vol", &t, s0), "without the key nothing is pending");
+        assert!(!pending_valid(Some(b"another key, also 32 bytes long!"), "vol", &t, s0));
+        assert!(!pending_valid(Some(key), "other-vol", &t, s0), "for one volume");
+        // (the tombstone's own MAC doesn't make it pending: domain-separated)
+        t.pending = Some(retention::Pending { start: start.clone(), mac: tombstone_mac(key, "vol", &id(1), &after) });
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
+        // (a refreshed start breaks the MAC: a retry or a VM can't extend it)
+        t.pending = Some(retention::Pending { start: "2026-12-21T00:00:00Z".into(), mac: pending_mac(key, "vol", &id(1), &after, &start) });
+        assert!(!pending_valid(Some(key), "vol", &t, s0 + 86400));
+        // (an unparsable start, a moved id, a changed date, an absent marker)
+        t.pending = Some(p("yesterday"));
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
+        t.pending = Some(p(&start));
+        t.after = "2026-12-17T00:00:00Z".into();
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
+        t.after = after;
+        t.id = id(2);
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
+        t.id = id(1);
+        t.pending = None;
+        assert!(!pending_valid(Some(key), "vol", &t, s0));
     }
 
     #[test]

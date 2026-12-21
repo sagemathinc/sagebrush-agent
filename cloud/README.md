@@ -413,7 +413,20 @@ removes it.
   lease: `lease-lost`.
 
 **A base registered during a forget.** A forget reads `bases/` and the Trash again right before deleting snapshot
-files, and keeps (and un-forgets) a snapshot registered meanwhile. A pull or sync registers its base, then reads the
+files, and keeps (and un-forgets) a snapshot registered meanwhile. Deletes are final otherwise, with one exception: a scheduled
+retention forget (`forget` with a policy, run by the hub) that stops after writing its tombstones (HEAD moved, exit 3)
+before its own rescue. Its new tombstones carry a pending mark (the run's start, under the hub's MAC), and the next
+forget or prune rescues such a snapshot if a base or the Trash still names it, its data verifies against HEAD's index
+(every pack present, at its size), and the mark is valid, at most 24 hours old and not dated more than 5 minutes ahead of the server's clock
+(the gap allowed between two runs' readings of it). It records the history chain again
+so HEAD~N walks to it (HEAD~N of older snapshots moves by one; the output says so). Every run with the hub's key that
+gets that far retires every mark, rescued or not (one without the key can't check marks and leaves them), so a completed forget is never undone by a later registration; squash, a purge and
+`--immediate` never rescue and retire marks too. A rescue candidate that doesn't verify, or can't be read, stays
+forgotten with its file kept, and the run stops with exit 3 (`rescue-unverified`) before deleting anything; its mark is
+retired, so the next run goes on. A candidate that can't be put back on HEAD's history (its newer
+child was deleted earlier, so no stored line from the visible history reaches it) is treated the same way. Residual:
+within those 24 hours, whoever can write the volume's storage can put back a mark it read, and a base, for a snapshot
+that run tombstoned; that includes putting back a mark a later squash, purge or `--immediate` retired. A pull or sync registers its base, then reads the
 forgotten list, then checks that the snapshot's file exists; if any of that fails, or the snapshot is forgotten or
 gone, the folder records **no base** and warns. Its next sync then merges two-way: a change of its own alone goes
 through, and a path that differs on both sides stops with the usual conflict status (exit 4). So a folder never relies
@@ -472,8 +485,9 @@ ranks by the recorded depths. A list that can't be read is an error for every co
 forgotten". A forgotten snapshot's file is deleted at once on the plain layout or with `--immediate`, else once past
 the lock age; then its id leaves the list.
 
-**Prune** (rustic's, given the plan's kept set as the live set: every other snapshot counts as dropped even while its
-file exists, so a forgotten secret's blobs are never kept by its lingering file):
+**Prune** (rustic's, with every snapshot file still stored as live: a forgotten snapshot whose file the lock (or a
+refused delete) still holds keeps its blobs until its file goes, so within the lock window it can still be restored.
+Only `--immediate`, after a lift, drops a forgotten snapshot's blobs while its file is still stored):
 - A pack or index file no kept snapshot needs goes only once older than max(`--grace`, lock age + 48 h) (`--grace`
   defaults to 48 h; the lock age is 0 on the plain layout), by **the server's clock**: LastModified against R2's
   `Date` header. A missing LastModified counts as too new. Index files younger than that (the newest) always stay.

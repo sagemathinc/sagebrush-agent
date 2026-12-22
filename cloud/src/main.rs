@@ -5876,6 +5876,16 @@ mod repo_tests {
     use super::*;
     use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticResult, WriteBackend};
 
+    /// The most memory a key file may ask for (rustic_core's `scrypt_memory`) is right only while scrypt works one lane at
+    /// a time. Its `parallel` feature, which adds rayon, takes `N` blocks for each lane at once.
+    #[test]
+    fn scrypt_is_built_without_its_parallel_feature() {
+        let lock = include_str!("../Cargo.lock");
+        let scrypt: Vec<_> = lock.split("[[package]]").filter(|p| p.contains("\nname = \"scrypt\"\n")).collect();
+        assert_eq!(scrypt.len(), 1);
+        assert!(scrypt[0].contains("\"salsa20\"") && !scrypt[0].contains("rayon"), "{}", scrypt[0]);
+    }
+
     /// A repository's files in memory.
     #[derive(Debug, Default)]
     struct Mem(std::sync::RwLock<BTreeMap<(String, String), (Id, bytes::Bytes)>>);

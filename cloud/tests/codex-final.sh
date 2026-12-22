@@ -1840,14 +1840,14 @@ s = socketserver.TCPServer(("127.0.0.1", 0), H); print(s.server_address[1], flus
 PYR
   REFUSER=$!; local i; for i in $(seq 50); do [ -s refuser.port ] && break; sleep 0.1; done; }
 fakecreds() { printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=http://127.0.0.1:%s\nsession_token=FAKETOKEN3X\n' "$1" > fake.creds; chmod 600 fake.creds; }
-itempw1() { # a NEW volume's password is at least 8 characters: init with a 7-character one refuses and creates nothing
+itempw1() { # a NEW volume's password is at least 8 bytes: init with a 7-byte one refuses and creates nothing
             # (the same name then inits with a long one: "created"), never printing it; a volume made with a short one
             # before the rule (hooks build: SBCLOUD_TEST_SHORT_PASSWORD) still opens with the release binary: init
             # reports it there, and a push and a pull work
   needhooks || return 1
   local v1="$SBCLOUD_NAME-pw1" v2="$SBCLOUD_NAME-pw2" pw="sh0rt7x" rc
   SBCLOUD_NAME=$v1 SBCLOUD_PASSWORD=$pw $B init > pw.out 2> pw.err; rc=$?
-  [ $rc != 0 ] && grep -q "at least 8 characters" pw.err || { fail "(new, short) exit $rc: $(tail -n 2 pw.err | cut -c1-160)"; return 1; }
+  [ $rc != 0 ] && grep -q "at least 8 bytes" pw.err || { fail "(new, short) exit $rc: $(tail -n 2 pw.err | cut -c1-160)"; return 1; }
   grep -q "$pw" pw.out pw.err && { fail "the password was printed"; return 1; }
   SBCLOUD_NAME=$v1 SBCLOUD_PASSWORD=long-enough-pw expect 0 $B init || return 1
   grep -q "repository created" out.txt || { fail "the refused init had created something: $(head -c 200 out.txt)"; return 1; }
@@ -1857,7 +1857,7 @@ itempw1() { # a NEW volume's password is at least 8 characters: init with a 7-ch
   SBCLOUD_NAME=$v2 SBCLOUD_PASSWORD=$pw expect 0 $B push A || return 1
   SBCLOUD_NAME=$v2 SBCLOUD_PASSWORD=$pw expect 0 $B pull --to PW2 || return 1
   [ "$(cat PW2/x)" = AAAA ] || { fail "the short-password volume's pull lost x"; return 1; }
-  echo "(pw1) a new volume refuses a 7-character password (nothing created, nothing printed); one made with it still opens"
+  echo "(pw1) a new volume refuses a 7-byte password (nothing created, nothing printed); one made with it still opens"
 }
 
 itemct1() { # (#1008) temporary credentials the endpoint refuses: one clear message per kind (expired or invalid; outside the

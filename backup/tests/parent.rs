@@ -6,7 +6,6 @@ use std::{
     fs,
     io::Write,
     os::unix::process::CommandExt,
-    path::PathBuf,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -17,14 +16,8 @@ use serde_json::Value;
 const BIN: &str = env!("CARGO_BIN_EXE_sagebrush-agent-backup");
 
 /// A fresh directory whose path is plain (letters, digits, '-', '/'), so a shell row can use it unquoted.
-fn tmpdir(tag: &str) -> PathBuf {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let d = std::env::temp_dir().join(format!("sb-parent-{tag}-{}-{n}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    d
-}
+mod common;
+use common::tmpdir;
 
 /// Runs the binary with `extra` args (and `pre` before exec), the request on stdin; returns the error code (or "ok").
 fn code_of(extra: &[&str], pre: Option<libc::c_int>) -> String {

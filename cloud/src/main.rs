@@ -2021,9 +2021,30 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 // ---------- commands ----------
 
+/// A NEW volume's password is at least this many characters: a shorter one is weak even under scrypt. A volume that
+/// already exists opens with whatever password it has.
+const MIN_NEW_PASSWORD: usize = 8;
+
+/// Whether `password` may create a new volume. (hooks build only: SBCLOUD_TEST_SHORT_PASSWORD lets a test create one
+/// with a short password, to show that such an existing volume still opens; compiled out of a release build)
+fn new_volume_password_ok(password: &str) -> Result<()> {
+    if password.chars().count() >= MIN_NEW_PASSWORD {
+        return Ok(());
+    }
+    #[cfg(feature = "test-index-hooks")]
+    if std::env::var_os("SBCLOUD_TEST_SHORT_PASSWORD").is_some() {
+        return Ok(());
+    }
+    bail!("init: a new volume's password must be at least {MIN_NEW_PASSWORD} characters (SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE); nothing was created")
+}
+
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
     let repo = s.c.repo()?;
+    // (only a volume that doesn't exist yet is held to the minimum; an existing one is reported as before)
+    if repo.config_id().map_err(|e| anyhow!("init: {e}"))?.is_none() {
+        new_volume_password_ok(&s.c.password)?;
+    }
     match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
         Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
         Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
@@ -6210,5 +6231,25 @@ mod repo_tests {
         assert!(!e.to_string().contains(&*v.tmp.to_string_lossy()), "the message names no folder: {e}");
         assert!(!v.c.key_cache().with_extension("pushing").exists(), "no interrupted-upload marker");
         assert_eq!(v.snapshots(), 0);
+    }
+}
+
+#[cfg(test)]
+mod new_volume_password_tests {
+    use super::*;
+
+    /// A new volume needs a password of 8 characters or more, counted as characters, not bytes (seven two-byte
+    /// characters are still seven); the refusal names the rule, never the password.
+    #[test]
+    fn a_new_volume_password_is_at_least_8_characters() {
+        assert!(new_volume_password_ok("12345678").is_ok());
+        assert!(new_volume_password_ok("a longer passphrase").is_ok());
+        for short in ["", "1234567", "ééééééé"] {
+            let e = new_volume_password_ok(short).unwrap_err().to_string();
+            assert!(e.contains("at least 8 characters") && e.contains("nothing was created"), "{e}");
+            if !short.is_empty() {
+                assert!(!e.contains(short), "the refusal repeated the password: {e}");
+            }
+        }
     }
 }

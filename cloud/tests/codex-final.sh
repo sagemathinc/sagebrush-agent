@@ -2958,20 +2958,25 @@ itempr11() { # backlog of #1093: --skip-larger-than 0 counts every nonempty file
   [ -z "$(ls P | grep '^odd')" ] || fail "the oversized odd-named file was uploaded and restored"
 }
 
-itemic5() { # a volume holding a second key the password also opens (a concurrent-init race left it): it opens with the
-            # key its config was sealed with, the stray key listed first or last, from a fresh HOME (no cached key)
-  local v=$SBCLOUD_NAME-ic5 k name rc
+itemic5() { # a volume holding a second key file: one the password also opens (a concurrent-init race left it), then one
+            # that isn't a key file. It opens with the key its config was sealed with, the other listed first or last,
+            # from a fresh HOME (no cached key); the other is removed whatever the outcome, since later rows use the volume
+  local v=$SBCLOUD_NAME-ic5 k at other name home rc bad=
   SBCLOUD_NAME=$v expect 0 $B init || return 1
   k=$(SBCLOUD_NAME=$v s3 list repo/keys/ | awk '{print $1}' | sed 's|.*/||' | head -n 1)
+  [ -n "$k" ] || { fail "the second volume has no key"; return 1; }
   SBCLOUD_NAME=$v s3 get "repo/keys/$k" > stray.key || return 1
-  for name in 0000000000000000000000000000000000000000000000000000000000000000 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff; do
-    SBCLOUD_NAME=$SBCLOUD_NAME s3 put "repo/keys/$name" stray.key || return 1
-    mkdir -p "fresh-$name" && chmod 700 "fresh-$name"
-    HOME=$PWD/fresh-$name $B ls > ic.out 2> ic.err; rc=$?
-    [ $rc = 0 ] || { grep -v '^ ' ic.err | sed 's#https\?://[^ ]*#<url>#g' | tail -n 1; fail "with a stray key named ${name:0:2}.. ls exited $rc"; return 1; }
-    grep -q x ic.out || { fail "ls with a stray key named ${name:0:2}.. lists nothing"; return 1; }
-    SBCLOUD_NAME=$SBCLOUD_NAME s3 delete "repo/keys/$name" || return 1
-  done
+  echo 'not a key file' > broken.key
+  for other in stray broken; do for at in 0 f; do
+    name=$(printf "$at%.0s" $(seq 64)); home=$PWD/fresh-$other-$at
+    s3 put "repo/keys/$name" $other.key || return 1
+    mkdir -p "$home" && chmod 700 "$home"
+    HOME=$home $B ls > ic.out 2> ic.err; rc=$?
+    s3 delete "repo/keys/$name" || return 1
+    [ $rc = 0 ] || { grep -v '^ ' ic.err | sed 's#https\?://[^ ]*#<url>#g' | tail -n 1; bad="$bad, with a $other key named $at$at.. ls exited $rc"; continue; }
+    grep -q x ic.out || bad="$bad, ls with a $other key named $at$at.. lists nothing"
+  done; done
+  [ -z "$bad" ] || fail "${bad#, }"
 }
 
 

@@ -570,6 +570,19 @@ packs it already uploaded are on R2 but no index names them. The next push sees 
 `repair index`, which writes index entries for those packs. The backup then reuses their blobs instead of uploading
 them again. HEAD never moves until the commit, so readers never see a half-pushed state.
 
+A long push also saves index files while it uploads (one every 5 minutes, or every 50,000 blobs), and so does a
+resumed push for the packs it adopts. If HEAD then doesn't move (the push is interrupted, or another push moved HEAD
+first), no HEAD names those files. So the marker records the id of each index file the push writes, before it is sent,
+and stays until HEAD has moved. The next push, or a `sync` that merges, loads the recorded files too, when they and all
+their packs are stored and the packs are under 36 hours old. It says how much it found (`reusing N uploaded pack(s)`;
+`resumed` with `--json`).
+
+The marker is only a hint. Another push's or a pruned index file is safe to load under those conditions, because a prune
+deletes no pack or index file below its grace (48 hours), and a push must publish within 42 hours of its oldest reused
+pack. Limits: the marker is local, so on another machine, or after the cache folder is lost, those packs are uploaded
+again (`prune --reclaim` removes the first copies later); a push of a sub-path folder keeps no marker; and a merge
+interrupted while it uploads leaves none.
+
 A first version adopted the packs only in memory (`to_indexed_checked`). The snapshot then referenced blobs that no
 saved index named, so `cat` failed. `tests/faults.sh` caught it, and it now checks the resumed content byte for byte.
 

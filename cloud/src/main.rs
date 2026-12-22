@@ -10,6 +10,7 @@
 mod index;
 mod progress;
 mod keyring;
+mod marker;
 // (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
 //  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
 #[path = "../../backup/src/config.rs"]
@@ -507,19 +508,21 @@ impl Conf {
     /// than [`ORPHAN_REUSE_MAX_AGE`]. Older, it isn't loaded, so nothing is deduplicated against it and nothing a prune
     /// may soon take is reused: its data is uploaded again if needed. One whose packs can't all be found isn't loaded
     /// either. HEAD's own index files are always loaded: removing one moves HEAD.
-    fn without_old_orphans(&self, ids: Vec<String>) -> Result<Vec<String>> {
+    /// With them, what the orphans that stay hold: (index files, packs).
+    fn without_old_orphans(&self, ids: Vec<String>) -> Result<(Vec<String>, (usize, usize))> {
         let op = self.op()?;
         let named: std::collections::BTreeSet<String> = read_head(&op, repair::repo_dir_of(self))?.head
             .map(|h| h.index.into_iter().collect()).unwrap_or_default();
         let orphans: Vec<String> = ids.iter().filter(|i| !named.contains(*i)).cloned().collect();
         if orphans.is_empty() {
-            return Ok(ids);
+            return Ok((ids, (0, 0)));
         }
         let repo = self.open()?;
         let now = prune::server_date(&prune::ClockSrc::of(self))
             .map_err(|why| anyhow!("the storage server's clock couldn't be read ({why}); nothing was done"))?;
         let dir = format!("{}data/", repair::repo_dir_of(self));
         let mut old = std::collections::BTreeSet::new();
+        let (mut files, mut kept) = (0, std::collections::BTreeSet::new());
         for id in orphans {
             let ix: Option<rustic_core::repofile::IndexFile> = id.parse::<rustic_core::Id>().ok()
                 .and_then(|i| repo.get_file(&rustic_core::repofile::IndexId::from(i)).ok());
@@ -531,12 +534,15 @@ impl Conf {
             let (missing, oldest) = stat_packs_op(&op, &dir, &packs)?;
             if !missing.is_empty() || oldest.is_some_and(|t| now.as_second() - t.as_second() >= ORPHAN_REUSE_MAX_AGE) {
                 old.insert(id);
+            } else {
+                files += 1;
+                kept.extend(packs.into_iter().map(|(p, _)| p));
             }
         }
         if !old.is_empty() {
             trace(&format!("repo: {} orphan index file(s) not loaded (their packs are too old to reuse, or gone)", old.len()));
         }
-        Ok(ids.into_iter().filter(|i| !old.contains(i)).collect())
+        Ok((ids.into_iter().filter(|i| !old.contains(i)).collect(), (files, kept.len())))
     }
     /// The repository opened at `level`, from exactly `ids` when given (no listing), else by listing index/; a
     /// missing file (a prune replaced it) falls back to listing.
@@ -1024,10 +1030,22 @@ fn reject_index(ids: impl IntoIterator<Item = String>) {
     REJECTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).extend(ids);
 }
 
-/// The index files this command wrote that it may load and publish: every one but the rejected (see [`REJECTED_INDEX`]).
+/// The index files that earlier pushes whose HEAD didn't move wrote (their marker recorded them) and this resumed push
+/// loaded: named by its HEAD as its own are. Only ones the load kept (stored, with young packs, all stored) get here, so
+/// a recorded file that is gone never stops a publish. Kept apart from the files this process wrote: their packs are
+/// reused ones, whose age bounds this push's publish.
+static ADOPTED_INDEX: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn adopt_index(ids: impl IntoIterator<Item = String>) {
+    ADOPTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).extend(ids);
+}
+
+/// The index files this command may load and publish as its own: every one it wrote but the rejected (see
+/// [`REJECTED_INDEX`]), and those a resumed push adopted (see [`ADOPTED_INDEX`]).
 fn usable_written() -> std::collections::BTreeSet<String> {
     let rejected = REJECTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    prune::written_index().into_iter().filter(|w| !rejected.contains(w)).collect()
+    let adopted = ADOPTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    prune::written_index().into_iter().chain(adopted).filter(|w| !rejected.contains(w)).collect()
 }
 
 fn loaded_index_add(ids: &[String]) {
@@ -1324,12 +1342,16 @@ fn publish_refusal(s: &Session, reused: &[(String, u64)], named: &std::collectio
     }
     // (and HEAD as it is now must still name every one it loaded that the HEAD it began from named: a prune whose
     //  compare-and-swap won removes the old ones right after, so a HEAD that names them again can't be published)
+    // (a second check, said here for its clearer message: such a HEAD has another ETag, so the compare-and-swap would
+    //  lose, and the retry after that requires every loaded file in HEAD's list)
     // (read raw: before a first HEAD the volume already has this command's snapshot, which isn't a HEAD problem here)
     if let Some(cur) = read_head_inner(&s.op)?.head {
         if let Some(gone) = loaded.iter().find(|i| named.contains(*i) && !cur.index.contains(*i)) {
             return Ok(Some(format!("an index file this command loaded ({}) is no longer in HEAD's list (a prune replaced it)", short(gone))));
         }
     }
+    // (missing ones are a second check: they are named by index files the new HEAD adds, whose packs added_index_refusal
+    //  checks too. Their age is checked only here)
     let (gone, oldest) = stat_packs(s, reused, "the packs this command reuses")?;
     if let Some(id) = gone.first() {
         return Ok(Some(format!("{} of the packs this command reuses (one is {}) aren't stored", gone.len(), short(id))));
@@ -2783,6 +2805,61 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
+/// The repository for a backup after a push whose HEAD didn't move left `marker`: with what that push uploaded adopted.
+///
+/// Its packs that no index file names get one here (an add-only repair); the index files it wrote, which no HEAD names,
+/// are loaded as this command's own. Naming one in a new HEAD is safe whatever became of it since, even if a HEAD named
+/// it and a prune retired it: `without_old_orphans` keeps only files whose packs are all stored and younger than
+/// [`ORPHAN_REUSE_MAX_AGE`], an index file is younger than its packs, a prune deletes neither below its grace, and
+/// `publish_refusal` bounds how much later HEAD may move.
+fn resume(s: &Session, marker: &Path, out: &mut Out) -> Result<Repository<rustic_core::IndexedFullStatus>> {
+    out.say("an earlier push was interrupted: indexing its uploaded packs, then reusing them");
+    marker::record_in(marker);
+    // (repair_index writes index entries for packs on R2 that no index names: the adopted blobs must be in a
+    //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
+    let open = s.c.open()?;
+    // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
+    open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
+    // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
+    //  below would deduplicate against them: a snapshot that can't be restored. Any such entry refuses the push,
+    //  nothing committed and every index file kept, #1172 Codex)
+    // (loaded by listing: the files this push may deduplicate against aren't recorded, so a lost HEAD is never
+    //  retried, #1184)
+    loaded_index_unknown();
+    // (HEAD's list, plus the repair's own index file when the packs it adopted are young enough to reuse; never
+    //  a listing, so neither a retired index file nor another push's orphan is loaded)
+    // (head_index_ids adds the repair's own files: so far this command wrote nothing else)
+    let mut ids = s.c.head_index_ids()?;
+    // (and the index files the unfinished pushes wrote, as their marker records them: the repair above passed over the
+    //  packs they name, so without them those packs would be uploaded again. Only ones still stored)
+    let stored = open.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+    let recorded: Vec<String> = marker::recorded(marker).into_iter().filter(|r| stored.contains(r) && !ids.contains(r)).collect();
+    ids.extend(recorded.iter().cloned());
+    let (ids, (files, packs)) = s.c.without_old_orphans(ids)?;
+    adopt_index(recorded.into_iter().filter(|r| ids.contains(r)));
+    out.say(format!("reusing {packs} uploaded pack(s)"));
+    out.put("resumed", &serde_json::json!({ "index_files": files, "packs": packs }));
+    // (the repair's files left out of the load are never loaded again, nor published: their packs may be ones a
+    //  paused prune is about to delete, and HEAD would name what is gone)
+    reject_index(prune::written_index().into_iter().filter(|w| !ids.contains(w)));
+    // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
+    //  below would deduplicate against them: a snapshot that can't be restored. Any such entry, in the index files
+    //  this push loads (only those: another push's orphan is none of its business), refuses the push, nothing
+    //  committed and every index file kept, #1172 Codex)
+    prune::set_index_allow(Some(ids.iter().cloned().collect()));
+    let bad = unusable_index_packs(s, &open);
+    prune::set_index_allow(None);
+    let bad = bad?;
+    if bad > 0 {
+        bail!("push: the volume's index names {bad} pack(s) that are missing or have another size; a push now could \
+               reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
+               needs an index repair that can rewrite index files");
+    }
+    let fresh = open.to_indexed_from_ids(&ids).map_err(|e| anyhow!("{e}"))?;
+    resume_loaded_set(ids.into_iter().collect());
+    Ok(fresh)
+}
+
 fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
@@ -2815,41 +2892,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     //  opens with the pack-header scan (to_indexed_checked), which adopts them instead of uploading them again)
     let marker = s.c.key_cache().with_extension("pushing");
     let snap = if marker.exists() {
-        out.say("an earlier push was interrupted: indexing its uploaded packs, then reusing them");
-        // (repair_index writes index entries for packs on R2 that no index names: the adopted blobs must be in a
-        //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
-        let open = s.c.open()?;
-        // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
-        open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
-        // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
-        //  below would deduplicate against them: a snapshot that can't be restored. Any such entry refuses the push,
-        //  nothing committed and every index file kept, #1172 Codex)
-        // (loaded by listing: the files this push may deduplicate against aren't recorded, so a lost HEAD is never
-        //  retried, #1184)
-        loaded_index_unknown();
-        // (HEAD's list, plus the repair's own index file when the packs it adopted are young enough to reuse; never
-        //  a listing, so neither a retired index file nor another push's orphan is loaded)
-        // (head_index_ids adds the repair's own files: so far this command wrote nothing else)
-        let ids = s.c.head_index_ids()?;
-        let ids = s.c.without_old_orphans(ids)?;
-        // (the repair's files left out of the load are never loaded again, nor published: their packs may be ones a
-        //  paused prune is about to delete, and HEAD would name what is gone)
-        reject_index(prune::written_index().into_iter().filter(|w| !ids.contains(w)));
-        // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
-        //  below would deduplicate against them: a snapshot that can't be restored. Any such entry, in the index files
-        //  this push loads (only those: another push's orphan is none of its business), refuses the push, nothing
-        //  committed and every index file kept, #1172 Codex)
-        prune::set_index_allow(Some(ids.iter().cloned().collect()));
-        let bad = unusable_index_packs(s, &open);
-        prune::set_index_allow(None);
-        let bad = bad?;
-        if bad > 0 {
-            bail!("push: the volume's index names {bad} pack(s) that are missing or have another size; a push now could \
-                   reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
-                   needs an index repair that can rewrite index files");
-        }
-        let fresh = open.to_indexed_from_ids(&ids).map_err(|e| anyhow!("{e}"))?;
-        resume_loaded_set(ids.into_iter().collect());
+        let fresh = resume(s, &marker, out)?;
         backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
     } else {
         // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size
@@ -2857,6 +2900,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         source_root(&dir)?;
         if let Some(d) = marker.parent() { let _ = private_dir(d); }
         let _ = std::fs::write(&marker, b"");
+        marker::record_in(&marker);
         match backup(s, &dir, hs.as_deref(), false, hash) {
             Ok(snap) => snap,
             Err(e) => {
@@ -2867,13 +2911,17 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
             }
         }
     };
-    let _ = std::fs::remove_file(&marker);
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
     // (tests: the snapshot and its packs and index are stored, HEAD not yet moved; a prune may run here)
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index, index_missing: false };
-    let new = match publish_head(s, new, h, out)? {
+    let published = publish_head(s, new, h, out)?;
+    // (only now: a push that stops before this, or loses HEAD, uploaded everything, and the next one must reuse it)
+    if let Published::Head(_) = published {
+        let _ = std::fs::remove_file(&marker);
+    }
+    let new = match published {
         Published::Head(new) => new,
         Published::Lost => return Ok(Err(Stale(format!(
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id))))),
@@ -4539,7 +4587,14 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
             return Err(base_not_in_head(&dir, b, &head.snapshot));
         }
     }
-    let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
+    // (a push that lost HEAD says to sync: what it uploaded is reused here as by the next push)
+    let marker = s.c.key_cache().with_extension("pushing");
+    let ours = if !plan && marker.exists() {
+        let fresh = resume(s, &marker, out)?;
+        backup_in(s, &fresh, &dir, base.as_deref(), false, hash)?
+    } else {
+        backup(s, &dir, base.as_deref(), plan, hash)?
+    };
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {
         out.say(format!("plan: merge with HEAD {} (generation {}) against base {}", short(&head.snapshot), head.generation,
@@ -4608,6 +4663,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
         Ok(h) => h,
         Err(Stale(m)) => return Ok(Err(MergeStop::Stale(m))),
     };
+    let _ = std::fs::remove_file(&marker);
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
     // (the folder may have changed since our backup read it: restoring the merge would overwrite or delete those
     //  changes. Compare it with our backup first (racy files re-read); if anything changed, leave the folder as it

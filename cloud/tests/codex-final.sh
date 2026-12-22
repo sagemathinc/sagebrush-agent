@@ -2571,6 +2571,20 @@ itemrh3() { # HEAD deleted while the volume has snapshots: a push exits 5 instea
 
 # (the packs a push adds: data/ before and after)
 packs() { s3 list repo/data/ | sort; }
+# (interrupt a push of A at the upload of its tree pack, until it has left new packs beyond pb.txt; landed.txt lists
+#  them. $1: the tree pack's place among the uploads, which must not depend on where the chunks fall (#1235): 4 after
+#  new99 (a data pack ends at 34 to 43 MB, so its 99 MB are always exactly 3 data packs), 2 for up to 30 MB of new data.
+#  The tree pack's failure doesn't cancel the data packs in flight before it in every case: up to 5 tries)
+new99() { local i; for i in 1 2 3 4 5 6; do head -c 16500000 /dev/urandom > "A/$1$i"; done; packs > pb.txt; }
+interrupted() {
+  local t
+  for t in 1 2 3 4 5; do
+    SB_TEST_FAIL_PACK=$1 $SBH push A > out.txt 2> err.txt && { fail "a push whose upload $1 failed succeeded"; return 1; }
+    sleep 2; comm -13 pb.txt <(packs) > landed.txt
+    [ -s landed.txt ] && { echo "(interrupted push) try $t left $(awk '{printf "%s ", $2}' landed.txt)bytes"; return 0; }
+  done
+  fail "5 interrupted pushes stored no pack"; return 1
+}
 itemrh4() { # the newest snapshot's packs gone: it is rejected (both verify levels), and HEAD goes to the one before
   local s1; s1=$(headsnap) || { fail "status failed"; return 1; }
   packs > p0.txt || { fail "listing packs failed"; return 1; }
@@ -2815,7 +2829,8 @@ itempr4() { # no --json object of a failed push uses a path as a key (the #1081 
   keys_only pr.json error unreadable unreadable_total path class head_retries > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
   $B --json push A --skip-larger-than 2 --fail-on-skip > ps.json 2> ps.err; rc=$?
   [ $rc = 1 ] || { fail "the --fail-on-skip push exited $rc, wanted 1"; return 1; }
-  keys_only ps.json error skipped skipped_total path class head_retries > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
+  # (the failed push before it left its marker, so this one says what it adopted: resumed)
+  keys_only ps.json error skipped skipped_total path class head_retries resumed index_files packs > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
   # (a push that keeps HEAD's versions, and a pull that reports them stale)
   rm -rf A/error A/path A/unreadable_total
   head -c 3000 /dev/urandom > A/old && backdate A/old && expect 0 $B push A || return 1
@@ -3426,16 +3441,8 @@ itemrp1() { # a fresh index file around old packs isn't reused: an interrupted p
             # packs are older than a push may reuse, so that file isn't loaded: the push uploads its data again and
             # publishes (exit 0), HEAD verifies and pulls byte for byte
   needhooks || return 1
-  local g0 landed=0 f; g0=$(gen_n) || return 1
-  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/big$i; done
-  packs > pb.txt || return 1
-  for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
-    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
-    [ "$landed" -gt 0 ] && break
-  done
-  [ "$landed" -gt 0 ] || { fail "the interrupted pushes stored no pack: nothing to reuse"; return 1; }
+  local g0; g0=$(gen_n) || return 1
+  new99 big && interrupted 4 || return 1
   aged 2d $SBH --json push A > push.json 2> push.err || { tail -n 3 push.err; fail "the resumed push failed (refused, or an error)"; return 1; }
   [ "$(jget push.json summary.data_added)" -ge 30000000 ] || { fail "the resumed push added $(jget push.json summary.data_added) bytes: it reused the old packs"; return 1; }
   [ "$(gen_n)" -gt "$g0" ] || { fail "HEAD didn't move"; return 1; }
@@ -3469,7 +3476,9 @@ itemrp2() { # a crashed push's index file is never deleted by a prune (only inde
   needhooks || return 1
   local hook="$PWD/pause-snap" pid w
   head -c 400000 /dev/urandom > A/late; rm -f "$hook".*
-  SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hook" $SBH push A > push1.out 2>&1 & pid=$!
+  # (another client's push: one of this client's would be adopted by its next push, and named by HEAD)
+  mkdir -p hl/home && chmod 700 hl/home || return 1
+  HOME=$PWD/hl/home SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hook" $SBH push A --force > push1.out 2>&1 & pid=$!
   waitpause "$hook" $pid || { kill $pid 2>/dev/null; wait $pid; fail "the first push never paused"; return 1; }
   w=$(comm -13 <(s3 get HEAD | python3 -c 'import json,sys;print("\n".join(sorted(json.load(sys.stdin)["index"])))') <(s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort))
   kill -9 $pid; wait $pid 2>/dev/null
@@ -3625,6 +3634,21 @@ itemrk9() { # the reverse: a base registered after the forget read bases/ (pause
   [ $prc != 0 ] || grep -q "records no base" pl.out || { fail "the pull relied on a base being forgotten (exit $prc, no warning)"; return 1; }
 }
 
+itemrk12() { # a pull whose base is forgotten while it runs, the snapshot's file still there: the pull pauses before it records
+             # its state, a forget puts the snapshot on the forgotten list and pauses before it deletes the file; the pull
+             # goes on, and only the list says the base is going: it records no base, and says why
+  needhooks || return 1
+  pushes 3 || return 1
+  local h1="$PWD/pause-state" h2="$PWD/pause-tomb" p1 p2 rc; rm -f "$h1".* "$h2".*
+  SBCLOUD_TEST_PAUSE_BEFORE_SET_STATE="$h1" $SBH pull --rev HEAD~1 --to Q > pl.out 2>&1 & p1=$!
+  waitpause "$h1" $p1 || { kill $p1 2>/dev/null; wait $p1; fail "the pull never paused"; return 1; }
+  SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT_DELETES="$h2" $SBH forget "$SBCLOUD_NAME" --keep-last 1 --apply > fg.out 2>&1 & p2=$!
+  waitpause "$h2" $p2 || { kill $p2 2>/dev/null; touch "$h1.go"; wait; fail "the forget never paused: $(tail -n 2 fg.out)"; return 1; }
+  touch "$h1.go"; wait $p1; rc=$?
+  touch "$h2.go"; wait $p2
+  [ $rc = 0 ] && grep -q "it was removed from history meanwhile" pl.out || { fail "the pull (exit $rc) recorded a base being forgotten: $(tail -n 2 pl.out)"; return 1; }
+}
+
 # (a fence row's start: x pushed by setup; a 200000-byte file pushed, removed and pushed again, its version forgotten;
 #  then the same bytes put back in A/big, so a push may deduplicate against what was forgotten)
 fenceprep() {
@@ -3716,15 +3740,9 @@ itemrf5() { # review's schedule on this build: an interrupted push (its saved st
             # reintroduced bytes, both publish; the prune deletes; HEAD verifies and pulls byte for byte
   needhooks || return 1
   fenceprep || return 1
-  local hq="$PWD/pause-prune" pq rc f landed=0
+  local hq="$PWD/pause-prune" pq rc
   head -c 12000000 /dev/urandom > A/big2; packs > pb.txt || return 1
-  for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
-    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
-    [ "$landed" -gt 0 ] && break
-  done
-  [ "$landed" -gt 0 ] || { fail "the interrupted push stored nothing"; return 1; }
+  interrupted 2 || return 1
   rm -f "$hq".*
   SBCLOUD_TEST_PAUSE_AFTER_HEAD_REWRITE="$hq" aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply > pr.json 2> /dev/null & pq=$!
   waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the prune never paused"; return 1; }
@@ -3795,14 +3813,9 @@ itemlg1() { # a HEAD with no index list (an older client's) is refused by every 
             # anything is written: push, a resumed push, sync, rm, forget, prune and squash exit 1 with error
             # "head-without-index-list"; HEAD and the index files are as they were; reads still work
   needhooks || return 1
-  local f landed=0 rc c
+  local rc c
   head -c 12000000 /dev/urandom > A/big1; packs > pb.txt || return 1
-  for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
-    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
-    [ "$landed" -gt 0 ] && break
-  done
+  interrupted 2 || return 1
   makelegacy || return 1
   s3 list repo/index/ | sort > ix.before
   for c in "push A" "sync A" "rm z" "forget $SBCLOUD_NAME --keep-last 1 --apply" "prune $SBCLOUD_NAME --apply" "squash $SBCLOUD_NAME --apply"; do
@@ -4272,22 +4285,120 @@ itemyo1() { # a young orphan is reused: an interrupted push leaves packs, the re
             # add-only repair) and loads that file (its packs are young); it publishes, HEAD names the file, every pack
             # it names was checked as stored; HEAD verifies and pulls byte for byte
   needhooks || return 1
-  local landed=0 f
-  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/yo$i; done
-  packs > pb.txt || return 1
-  for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
-    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
-    [ "$landed" -gt 0 ] && break
-  done
-  [ "$landed" -gt 0 ] || { fail "the interrupted pushes stored no pack"; return 1; }
+  new99 yo && interrupted 4 || return 1
   s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort > yo-pre.txt
   SBCLOUD_TRACE=1 $SBH --json push A > yo.json 2> yo.err || { tail -n 3 yo.err; fail "the resumed push failed"; return 1; }
   ! grep -q "orphan index file(s) not loaded" yo.err || { fail "the young repair file wasn't loaded"; return 1; }
-  [ "$(jget yo.json summary.data_added)" -lt 72000000 ] || { fail "nothing was reused"; return 1; }
+  reusedall yo.json 99000000 || return 1
   local new; new=$(comm -13 yo-pre.txt <(s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort))
   for i in $new; do s3 get HEAD | grep -q "$i" || { fail "HEAD doesn't name index file $i the push wrote and loaded"; return 1; }; done
+  verified A
+}
+
+ixids() { s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort; }
+pushmarker() { ls "$HOME/.cache/sb-cloud/"*"-$SBCLOUD_NAME.pushing"; }
+# (the push whose --json is $1 reused every pack in landed.txt: it says so, and uploaded only the rest of $2 bytes)
+reusedall() {
+  local n b; n=$(wc -l < landed.txt); b=$(awk '{s+=$2} END {print s+0}' landed.txt)
+  [ "$(jget "$1" resumed.packs)" = "$n" ] || { fail "$n packs were left, the push reused $(jget "$1" resumed.packs)"; return 1; }
+  [ "$(jget "$1" summary.data_added_files)" -le $(($2 - b + 1000000)) ] || { fail "the push added $(jget "$1" summary.data_added_files) of $2 bytes, though $b were stored: not reused"; return 1; }
+}
+
+itemyo2() { # interrupted twice: the first push leaves packs, the second (a resume) indexes them and fails at its first
+            # upload; the third reuses them all, its HEAD names that index file, and a new client pulls byte for byte
+  needhooks || return 1
+  new99 yp && interrupted 4 || return 1
+  ixids > ix0.txt
+  SB_TEST_FAIL_PACK=1 $SBH push A > out.txt 2> err.txt && { fail "the second push succeeded"; return 1; }
+  sleep 2; comm -13 pb.txt <(packs) > landed.txt; ixids | comm -13 ix0.txt - > mine.txt
+  [ "$(wc -l < mine.txt)" = 1 ] || { fail "the second push left $(wc -l < mine.txt) index files, wanted its repair's one"; return 1; }
+  # (what a crash between the record and the file leaves, an unreadable line, and one cut short: all passed over)
+  printf '%064d\nnot an id\n%s' 7 abcdef >> "$(pushmarker)" || return 1
+  $SBH --json push A > yo.json 2> yo.err || { tail -n 3 yo.err; fail "the third push failed"; return 1; }
+  reusedall yo.json 99000000 || return 1
+  s3 get HEAD > yo.head; grep -q "$(cat mine.txt)" yo.head || { fail "HEAD doesn't name the index file it reuses"; return 1; }
+  ! grep -q "$(printf '%064d' 7)" yo.head || { fail "HEAD names an index file that was never stored"; return 1; }
+  ! pushmarker 2> /dev/null || { fail "the marker is still there after the push"; return 1; }
+  verified A
+}
+
+itemyo3() { # interrupted once, after it saved an index file mid-push (a push saves one every 5 minutes, or 50,000 blobs:
+            # here 52,000 small files, 6 data packs of up to 10,000): the next push reuses every data pack
+  needhooks || return 1
+  packs > pb.txt || return 1; ixids > ix0.txt
+  python3 -c 'import os
+for d in range(52):
+    os.mkdir(f"A/m{d}")
+    for i in range(1000): open(f"A/m{d}/{i}","wb").write(os.urandom(100))' || return 1
+  SB_TEST_FAIL_PACK=7 $SBH push A > out.txt 2> err.txt && { fail "a push whose 7th pack upload failed succeeded"; return 1; }
+  sleep 2; comm -13 pb.txt <(packs) > landed.txt; ixids | comm -13 ix0.txt - > mine.txt
+  [ "$(wc -l < mine.txt)" = 1 ] && [ "$(wc -l < landed.txt)" -ge 5 ] \
+    || { fail "the interrupted push left $(wc -l < landed.txt) packs and $(wc -l < mine.txt) index files: not a save mid-push"; return 1; }
+  $SBH --json push A > yo.json 2> yo.err || { tail -n 3 yo.err; fail "the next push failed"; return 1; }
+  [ "$(jget yo.json resumed.packs)" = "$(wc -l < landed.txt)" ] || { fail "$(wc -l < landed.txt) packs were left, the push reused $(jget yo.json resumed.packs)"; return 1; }
+  [ "$(jget yo.json summary.data_added_files)" -le 500000 ] || { fail "the push added $(jget yo.json summary.data_added_files) bytes of file data again"; return 1; }
+  s3 get HEAD | grep -q "$(cat mine.txt)" || { fail "HEAD doesn't name the index file saved mid-push"; return 1; }
+  verified A
+}
+
+# (the bytes of the packs stored since the listing in file $1)
+newbytes() { comm -13 "$1" <(packs) | awk '{s+=$2} END {print s+0}'; }
+itemyo4() { # what a push uploaded is reused whenever HEAD didn't move, by whatever comes next: (a) a push killed when all is
+            # stored but HEAD hasn't moved, then a push; (b) one that lost HEAD to two other pushes (exit 3), then
+            # push --force; (c) the same, then the sync that merges, as the message says. Each stores almost nothing new
+  needhooks || return 1
+  local hk="$PWD/pause-head" pid rc c
+  for c in a b c; do
+    rm -rf B2 && expect 0 $B pull --to B2 || return 1
+    head -c 3000000 /dev/urandom > A/late$c; rm -f "$hk".*
+    SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hk" $SBH push A > p1.out 2>&1 & pid=$!
+    waitpause "$hk" $pid || { kill $pid 2> /dev/null; wait $pid; fail "($c) the push never paused"; return 1; }
+    if [ $c = a ]; then kill -9 $pid; wait $pid 2> /dev/null; else
+      ( export HOME="$PWD/other$c/home"; mkdir -p "$HOME"; chmod 700 "$HOME"
+        for n in 1 2; do echo $n > B2/other$c; $B push --force B2 > /dev/null 2>&1 || exit 1; done ) \
+        || { kill -9 $pid; wait $pid 2> /dev/null; fail "($c) the other pushes failed"; return 1; }
+      touch "$hk.go"; wait $pid; rc=$?
+      [ $rc = 3 ] || { fail "($c) the push that lost HEAD exited $rc, wanted 3"; return 1; }
+    fi
+    packs > pb.txt || return 1
+    case $c in a) set -- push A;; b) set -- push --force A;; c) set -- sync A;; esac
+    $SBH --json "$@" > yo.json 2> yo.err || { tail -n 3 yo.err; fail "($c) $* failed"; return 1; }
+    [ "$(jget yo.json resumed.packs)" -ge 1 ] || { fail "($c) $* adopted nothing"; return 1; }
+    [ "$(newbytes pb.txt)" -le 500000 ] || { fail "($c) $* stored $(newbytes pb.txt) new bytes: not reused"; return 1; }
+    ! pushmarker 2> /dev/null || { fail "($c) the marker is still there after $*"; return 1; }
+    [ $c != c ] || cmp -s A/otherc B2/otherc || { fail "(c) the merge lacks the other push's file"; return 1; }
+    verified A || return 1
+  done
+}
+
+itemyo5() { # what a resume must not adopt: (old) a recorded index file whose packs are too old to reuse (2 days, by the
+            # storage server's clock); (unrecorded) one written but never recorded (nothing says whose it is). The push
+            # commits, HEAD doesn't name the file, and a new client pulls byte for byte. And (stale) the marker of a push
+            # whose HEAD did move, put back: the next push commits, HEAD naming no file twice
+  needhooks || return 1
+  local c m keep
+  for c in old unrecorded; do
+    head -c 3000000 /dev/urandom > A/n$c; ixids > ix0.txt; rm -f "$PWD"/pause-snap.*
+    SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$PWD/pause-snap" $SBH push A > p.out 2>&1 & m=$!
+    waitpause "$PWD/pause-snap" $m || { kill $m 2> /dev/null; wait $m; fail "($c) the push never paused"; return 1; }
+    kill -9 $m; wait $m 2> /dev/null
+    ixids | comm -13 ix0.txt - > mine.txt; [ "$(wc -l < mine.txt)" = 1 ] || { fail "($c) the killed push left $(wc -l < mine.txt) index files"; return 1; }
+    keep=$(pushmarker) && grep -q "$(cat mine.txt)" "$keep" || { fail "($c) the marker doesn't record the index file"; return 1; }
+    if [ $c = old ]; then aged 2d $SBH --json push A > yo.json 2> yo.err; else : > "$keep"; $SBH --json push A > yo.json 2> yo.err; fi \
+      || { tail -n 3 yo.err; fail "($c) the next push failed"; return 1; }
+    [ "$(jget yo.json resumed.packs)" = 0 ] && [ "$(jget yo.json summary.data_added_files)" -ge 3000000 ] || { fail "($c) it reused $(jget yo.json resumed.packs) packs"; return 1; }
+    ! s3 get HEAD | grep -q "$(cat mine.txt)" || { fail "($c) HEAD names the index file"; return 1; }
+    verified A || return 1
+  done
+  head -c 3000000 /dev/urandom > A/npub; rm -f "$PWD"/pause-head.*
+  SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$PWD/pause-head" $SBH push A > p.out 2>&1 & m=$!
+  waitpause "$PWD/pause-head" $m || { kill $m 2> /dev/null; wait $m; fail "(stale) the push never paused"; return 1; }
+  cp "$(pushmarker)" marker.kept; touch "$PWD/pause-head.go"; wait $m || { fail "(stale) the push failed"; return 1; }
+  s3 get HEAD | grep -qf <(grep . marker.kept) || { fail "(stale) HEAD doesn't name what the marker records"; return 1; }
+  cp marker.kept "$keep"; echo more > A/more
+  $SBH --json push A > yo.json 2> yo.err || { tail -n 3 yo.err; fail "(stale) the next push failed"; return 1; }
+  [ "$(jget yo.json resumed.packs)" = 0 ] || { fail "(stale) it counts $(jget yo.json resumed.packs) packs HEAD already names as reused"; return 1; }
+  s3 get HEAD | python3 -c 'import json,sys; v=json.load(sys.stdin)["index"]; sys.exit(len(v) != len(set(v)))' || { fail "(stale) HEAD names an index file twice"; return 1; }
   verified A
 }
 
@@ -4300,7 +4411,9 @@ itemsh1() { # SHOULD-1: candidates are read through the intact index files only.
   rm -rf B2 && expect 0 $B pull --to B2 || return 1
   head -c 200000 /dev/urandom > dup.bytes && cp dup.bytes A/dup && cp dup.bytes B2/dup
   packs > pb.txt || return 1; rm -f "$hk".*
-  SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hk" $SBH push A > sh-p1.out 2>&1 & pid=$!
+  # (another client's push: one of this client's would be adopted by its next push, whose HEAD would need its pack)
+  mkdir -p hl/home && chmod 700 hl/home || return 1
+  HOME=$PWD/hl/home SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hk" $SBH push A --force > sh-p1.out 2>&1 & pid=$!
   waitpause "$hk" $pid || { kill $pid 2>/dev/null; wait $pid; fail "the push never paused"; return 1; }
   packs > pa.txt
   expect 0 $B push B2 || { kill -9 $pid; wait $pid 2>/dev/null; return 1; }
@@ -4874,6 +4987,25 @@ itemrcc() { # (#1211) a folder registers s2 as its base, then HEAD is moved back
   [ "$(jget rh.json head_found.state)" = ok ] || { fail "HEAD fails full verification"; return 1; }
 }
 
+itemrc19() { # (#1211) packs the reclaim planned are adopted while it runs: the stopped push's own client pushes again at the
+             # reclaim's pack pause (its index file is deleted by then, so its index repair writes a new one naming those
+             # packs) and stops before HEAD moves; the reclaim keeps every one of them, the push then publishes, and HEAD
+             # verifies in full and pulls byte for byte
+  needhooks || return 1
+  local hq="$PWD/pause-rc19" hp="$PWD/pause-rc19p" pq pp o; o=$(orphan_push) || return 1
+  rm -f "$hq".* "$hp".*
+  SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_PACKS="$hq" aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err & pq=$!
+  waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the reclaim never reached its packs"; return 1; }
+  s3 list repo/index/ | grep -q "$o" && { touch "$hq.go"; wait $pq; fail "the stopped push's index file wasn't deleted: nothing to adopt"; return 1; }
+  HOME=$PWD/hl/home SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hp" $SBH push OL --force > op2.out 2>&1 & pp=$!
+  waitpause "$hp" $pp || { kill $pp 2>/dev/null; touch "$hq.go"; wait; fail "the push never reached HEAD: $(tail -n 2 op2.out)"; return 1; }
+  touch "$hq.go"; wait $pq
+  [ -z "$(comm -23 orphan-packs.txt <(packs))" ] || { touch "$hp.go"; wait $pp; fail "the reclaim deleted a pack an index file written since its plan names"; return 1; }
+  touch "$hp.go"; wait $pp || { fail "the push failed: $(tail -n 2 op2.out)"; return 1; }
+  [ "$(jget rc.json reclaim.index_files_deleted)" -ge 1 ] || { fail "the reclaim deleted no index file: $(jget rc.json reclaim)"; return 1; }
+  verified OL
+}
+
 itemrc11() { # (#1211) HEAD names an index file that isn't stored (lost): prune --reclaim --apply, past every bound,
              # refuses before deleting anything (exit 5, a HEAD problem): every pack is still stored, so the volume
              # stays repairable
@@ -5009,17 +5141,9 @@ itemrr5() { # HEAD malformed while a prune waits after its index deletes (before
 itemac1() { # a pack an added (repair) index file names, removed between the resume's load and its publish: the push is
             # refused (exit 3), HEAD unchanged, every index file kept
   needhooks || return 1
-  local landed=0 f hk="$PWD/pause-head" pid rc g0
-  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/ac$i; done
-  packs > pb.txt || return 1
-  for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded (it wrote fewer than $f packs)"; return 1; }
-    landed=$(comm -13 pb.txt <(packs) | awk '{s+=$2} END {print s+0}')
-    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
-    [ "$landed" -gt 0 ] && break
-  done
-  [ "$landed" -gt 0 ] || { fail "the interrupted pushes stored no pack"; return 1; }
-  comm -13 pb.txt <(packs) > adopted.txt
+  local hk="$PWD/pause-head" pid rc
+  new99 ac && interrupted 4 || return 1
+  cp landed.txt adopted.txt
   s3 get HEAD > h0.head; s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort > ix0.txt; rm -f "$hk".*
   SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hk" $SBH --json push A > ac.json 2> ac.err & pid=$!
   waitpause "$hk" $pid || { kill $pid 2>/dev/null; wait $pid; fail "the resume never reached its publish: $(tail -n 2 ac.err)"; return 1; }
@@ -5930,25 +6054,14 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
             # the whole folder), and the resumed push commits every byte
   needhooks || return 1
   local g k n; g=$(gen)
-  for i in 1 2 3 4 5 6; do head -c 12000000 /dev/urandom > A/big$i; done
-  packs > pb.txt || { fail "listing packs failed"; return 1; }
-  # (uploads run concurrently: a failure injected at pack N can cancel the packs still in flight before it, so a
-  #  push failed early may store nothing. The failure moves later until one stored something to adopt)
-  local landed=0 f
-  for f in 2 3 4 5; do
-    SB_TEST_FAIL_PACK=$f $SBH push A > out.txt 2> err.txt && { fail "a push whose pack $f failed succeeded"; return 1; }
-    packs > p0.txt || { fail "listing packs failed"; return 1; }
-    # (what the failed pushes stored before they stopped: the resume must adopt it, not upload it again)
-    landed=$(comm -13 pb.txt p0.txt | awk '{s+=$2} END {print s+0}')
-    echo "(pack-failure loop) fail at upload $f: exit nonzero (the hook fired), $landed bytes landed"
-    [ "$landed" -gt 0 ] && break
-  done
-  [ "$landed" -gt 0 ] || { fail "the failed pushes stored no pack: nothing to adopt"; return 1; }
+  new99 big && interrupted 4 || return 1
+  packs > p0.txt || { fail "listing packs failed"; return 1; }
+  local landed; landed=$(awk '{s+=$2} END {print s+0}' landed.txt)
   s3 list repo/index/ | sort > i0.txt || { fail "listing index files failed"; return 1; }
   [ -s i0.txt ] || { fail "no index file before the resume"; return 1; }
   : > i0.sha; while read -r k n; do s3 get "$k" | sha256sum | sed "s#-#$k#" >> i0.sha || return 1; done < i0.txt
   expect 0 $B --json push A || return 1
-  [ "$(jget out.txt summary.data_added)" -le $((72000000 - landed + 2000000)) ] \
+  [ "$(jget out.txt summary.data_added)" -le $((99000000 - landed + 2000000)) ] \
     || { fail "the resumed push added $(jget out.txt summary.data_added) bytes, though $landed were stored before: not adopted"; return 1; }
   s3 list repo/index/ | sort > i1.txt
   [ -n "$(comm -13 i0.txt i1.txt)" ] || { fail "the resume added no index file"; return 1; }
@@ -6044,7 +6157,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -6056,4 +6169,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

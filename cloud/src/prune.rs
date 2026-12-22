@@ -152,6 +152,9 @@ impl WriteBackend for Guarded {
         if tpe == FileType::Index && WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
             crate::test_pause("SBCLOUD_TEST_PAUSE_BEFORE_INDEX");
         }
+        if tpe == FileType::Index {
+            crate::marker::record_index(id.to_hex().as_str());
+        }
         let size = content.size() as u64;
         self.inner.write_bytes(tpe, id, cacheable, content)?;
         match tpe {

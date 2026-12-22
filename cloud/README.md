@@ -353,7 +353,8 @@ file it loaded (one HEAD doesn't name); one that isn't refuses (exit 3, nothing 
 HEAD's own index files are trusted under the protocol and not checked: a compliant prune deletes a pack only after a
 compare-and-swap that removes every HEAD-listed index file naming it, which this push's own compare-and-swap then loses.
 A pack removed out of band (by hand) already damages the snapshots that use it: that is `repair-head`'s to find, and a
-push deduplicating against it is not refused. Why a prune running meanwhile can't delete what a push publishes: a pack a push newly names is younger than
+push deduplicating against it is not refused, unless it resumes an unfinished one: it then checks every pack that
+the index files it loads name, HEAD's included, and refuses. Why a prune running meanwhile can't delete what a push publishes: a pack a push newly names is younger than
 36 h at its load and the push publishes within 42 h (the publish bound) of it, while a prune deletes only packs older
 than its grace (48 h), on the same storage-server clock; HEAD-named files are retired only by a prune's
 compare-and-swap, which the push's own then loses. A writer stalled more than 6 h between its last check and its
@@ -565,23 +566,35 @@ handled yet.
 
 ## Interrupted pushes resume
 
-A push writes a marker (`~/.cache/sb-cloud/<bucket>-<volume>.pushing`) while it uploads. If the push is killed, the
-packs it already uploaded are on R2 but no index names them. The next push sees the marker and runs rustic's
-`repair index`, which writes index entries for those packs. The backup then reuses their blobs instead of uploading
-them again. HEAD never moves until the commit, so readers never see a half-pushed state.
+A push writes a marker (`~/.cache/sb-cloud/<bucket>-<volume>.<folder's hash>.pushing`) while it uploads, and so does a
+`sync` or `push --keep-both` that merges. If the push is killed, the packs it already uploaded are on R2 but no index
+names them. The folder's next push or merge sees the marker and runs rustic's `repair index`, which writes index entries
+for those packs. The backup then reuses their blobs instead of uploading them again. HEAD never moves until the commit,
+so readers never see a half-pushed state.
 
 A long push also saves index files while it uploads (one every 5 minutes, or every 50,000 blobs), and so does a
-resumed push for the packs it adopts. If HEAD then doesn't move (the push is interrupted, or another push moved HEAD
-first), no HEAD names those files. So the marker records the id of each index file the push writes, before it is sent,
-and stays until HEAD has moved. The next push, or a `sync` that merges, loads the recorded files too, when they and all
-their packs are stored and the packs are under 36 hours old. It says how much it found (`reusing N uploaded pack(s)`;
-`resumed` with `--json`).
+resumed push for the packs it adopts. If HEAD then doesn't move (the push is interrupted, another push moved HEAD
+first, or a sync stops on a conflict), no HEAD names those files. So the marker records the id of each index file the
+push writes, before it is sent, and stays until HEAD has moved. The folder's next push or merge loads the recorded files
+too, when they and all their packs are stored and the packs are under 36 hours old. It says how much it found
+(`reusing N uploaded pack(s)`; `resumed` with `--json`).
 
-The marker is only a hint. Another push's or a pruned index file is safe to load under those conditions, because a prune
-deletes no pack or index file below its grace (48 hours), and a push must publish within 42 hours of its oldest reused
-pack. Limits: the marker is local, so on another machine, or after the cache folder is lost, those packs are uploaded
-again (`prune --reclaim` removes the first copies later); a push of a sub-path folder keeps no marker; and a merge
-interrupted while it uploads leaves none.
+The marker is only a hint. A recorded index file is safe to load under those conditions whatever happened to it since,
+because a prune deletes no pack or index file below its grace (at least 48 hours, unless `--no-push-in-flight` says that
+no push is running), and a push must publish within 42 hours of its oldest reused pack.
+
+Limits, each of which costs a second upload and never data (`prune --reclaim` removes the first copies later):
+
+- The marker is local: on another machine, or once the cache folder is lost, nothing that has an index file is reused.
+- A push of a sub-path folder keeps no marker.
+- The repair writes an index file (several for a very large upload) for all the packs that no index names, whoever
+  uploaded them. If one of a file's packs is over 36 hours old, none of them are reused. The file is recorded for this
+  machine's other folders too, but not on other machines, whose unfinished pushes then upload their packs again.
+- Packs that no index named and that a prune has marked for deletion meanwhile aren't reused.
+
+A push that reused packs close to 36 hours old has only 6 hours to finish: one that takes longer is refused at the end,
+and the next one uploads those packs again. And a push that resumed isn't retried by itself when a prune moves HEAD
+under it: it stops as for any other push that got there first, and the next one reuses what it uploaded.
 
 A first version adopted the packs only in memory (`to_indexed_checked`). The snapshot then referenced blobs that no
 saved index named, so `cat` failed. `tests/faults.sh` caught it, and it now checks the resumed content byte for byte.

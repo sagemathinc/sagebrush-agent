@@ -1071,7 +1071,7 @@ fn loaded_index() -> Option<std::collections::BTreeSet<String>> {
 }
 
 /// A resumed push's loads, for the publish checks only (a lost HEAD is still never retried after one): every index file
-/// listed just before or just after its index was loaded.
+/// its load read.
 static RESUME_LOADED: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(None);
 
 fn resume_loaded_set(ids: std::collections::BTreeSet<String>) {
@@ -1079,7 +1079,7 @@ fn resume_loaded_set(ids: std::collections::BTreeSet<String>) {
 }
 
 /// The index files this command may have deduplicated against, for the publish checks: what its loads recorded, else
-/// a resumed push's bracketing listings. None: neither is known.
+/// what a resumed push's load read. None: neither is known.
 fn loaded_for_checks() -> Option<std::collections::BTreeSet<String>> {
     loaded_index().or_else(|| RESUME_LOADED.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
@@ -1292,11 +1292,12 @@ fn added_index_refusal(s: &Session, new: &[String], named: &std::collections::BT
     if added.is_empty() {
         return Ok(None);
     }
-    // (an addition is only ever one of this command's own: its backup's, or an add-only repair's that its load used.
+    // (an addition is only ever one this command may name: its backup's, an add-only repair's that its load used, or
+    //  one an unfinished push of the folder recorded and this command's load adopted (`resume`).
     //  Loaded ids are never added by union: a HEAD-named one is in the base list already, and the retry checks those
     //  against the HEAD it reread)
     if let Some(bad) = addition_not_ours(&added, &usable_written()) {
-        return Ok(Some(format!("the new HEAD would name index file {}, which isn't one this command wrote and may name", short(bad))));
+        return Ok(Some(format!("the new HEAD would name index file {}, which isn't one this command wrote or adopted, and may name", short(bad))));
     }
     let mut packs: BTreeMap<String, u64> = BTreeMap::new();
     for id in added {
@@ -1598,9 +1599,14 @@ impl Drop for FolderLock {
     }
 }
 
+/// The name of `dir`'s files among this machine's records of a volume: no path, so none is shown by a listing.
+fn folder_id(dir: &Path) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(unix)]
 fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
-    use sha2::Digest;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let mut held = HELD_FOLDERS.lock().map_err(|_| anyhow!("folder lock table poisoned"))?;
@@ -1609,8 +1615,7 @@ fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
     }
     let d = state_path(c).parent().map(|p| p.join("locks")).unwrap_or_else(|| PathBuf::from("locks"));
     private_dir(&d)?;
-    let h = sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes());
-    let l = d.join(format!("{}.lock", h.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()));
+    let l = d.join(format!("{}.lock", folder_id(dir)));
     let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
         .open(&l).with_context(|| format!("can't open the folder lock {}", l.display()))?;
     // SAFETY: flock on a descriptor this function owns.
@@ -2813,21 +2818,19 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
 /// [`ORPHAN_REUSE_MAX_AGE`], an index file is younger than its packs, a prune deletes neither below its grace, and
 /// `publish_refusal` bounds how much later HEAD may move.
 fn resume(s: &Session, marker: &Path, out: &mut Out) -> Result<Repository<rustic_core::IndexedFullStatus>> {
-    out.say("an earlier push was interrupted: indexing its uploaded packs, then reusing them");
-    marker::record_in(marker);
+    out.say("an earlier push or sync of this folder didn't finish: indexing the packs it uploaded, then reusing them");
     // (repair_index writes index entries for packs on R2 that no index names: the adopted blobs must be in a
     //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
     let open = s.c.open()?;
     // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
     open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
-    // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
-    //  below would deduplicate against them: a snapshot that can't be restored. Any such entry refuses the push,
-    //  nothing committed and every index file kept, #1172 Codex)
-    // (loaded by listing: the files this push may deduplicate against aren't recorded, so a lost HEAD is never
-    //  retried, #1184)
+    // (it indexed every such pack of the volume, another folder's unfinished push's included)
+    marker::record_in_others(marker, &prune::written_index());
+    // (a command that resumed is never retried after a lost HEAD, #1184: its loads count as unknown there, and
+    //  `resume_loaded_set` below keeps them for the publish checks)
     loaded_index_unknown();
-    // (HEAD's list, plus the repair's own index file when the packs it adopted are young enough to reuse; never
-    //  a listing, so neither a retired index file nor another push's orphan is loaded)
+    // (HEAD's list, the repair's own index file, and the recorded ones below: never a listing. A recorded file may since
+    //  have been named by a HEAD and retired by a prune; what `without_old_orphans` asks makes loading it safe)
     // (head_index_ids adds the repair's own files: so far this command wrote nothing else)
     let mut ids = s.c.head_index_ids()?;
     // (and the index files the unfinished pushes wrote, as their marker records them: the repair above passed over the
@@ -2851,13 +2854,50 @@ fn resume(s: &Session, marker: &Path, out: &mut Out) -> Result<Repository<rustic
     prune::set_index_allow(None);
     let bad = bad?;
     if bad > 0 {
-        bail!("push: the volume's index names {bad} pack(s) that are missing or have another size; a push now could \
-               reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
+        bail!("the volume's index names {bad} pack(s) that are missing or have another size; committing now could \
+               reuse what they held and store a snapshot that can't be restored. Nothing was committed; the volume \
                needs an index repair that can rewrite index files");
     }
     let fresh = open.to_indexed_from_ids(&ids).map_err(|e| anyhow!("{e}"))?;
     resume_loaded_set(ids.into_iter().collect());
     Ok(fresh)
+}
+
+/// The marker of `dir`'s unfinished pushes (see `marker`). Each folder has its own, and only a command holding the
+/// folder's lock (on Unix) reads or removes it; another folder's only adds to it (`marker::record_in_others`).
+fn push_marker(c: &Conf, dir: &Path) -> PathBuf {
+    let shared = c.key_cache();
+    let own = shared.with_extension(format!("{}.pushing", folder_id(dir)));
+    // (an older version kept one marker, empty, for all the volume's folders: the first to push takes it over)
+    if !own.exists() {
+        let _ = std::fs::rename(shared.with_extension("pushing"), &own);
+    }
+    own
+}
+
+/// The backup a push or a merge commits, reusing what unfinished ones of the folder uploaded, and the marker that says
+/// so to the next one until the caller, once HEAD has moved, removes it. The caller holds the folder's lock.
+fn backup_resuming(s: &Session, dir: &Path, parent: Option<&str>, hash: bool, out: &mut Out) -> Result<(SnapshotFile, PathBuf)> {
+    let marker = push_marker(s.c, dir);
+    marker::record_in(&marker);
+    if marker.exists() {
+        let fresh = resume(s, &marker, out)?;
+        return Ok((backup_in(s, &fresh, dir, parent, false, hash)?, marker));
+    }
+    // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size limit
+    //  with --fail-on-skip; the next push then needs no index repair)
+    source_root(dir)?;
+    if let Some(d) = marker.parent() { let _ = private_dir(d); }
+    marker::create(&marker);
+    match backup(s, dir, parent, false, hash) {
+        Ok(snap) => Ok((snap, marker)),
+        Err(e) => {
+            if e.downcast_ref::<FileReport>().is_some_and(|r| r.kind == ReportKind::Skipped) {
+                let _ = std::fs::remove_file(&marker);
+            }
+            Err(e)
+        }
+    }
 }
 
 fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
@@ -2888,29 +2928,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         report_skips(out);
         return Ok(Ok(()));
     }
-    // (resume: a push killed mid-upload leaves packs that no index names yet; the marker says so, and the next push
-    //  opens with the pack-header scan (to_indexed_checked), which adopts them instead of uploading them again)
-    let marker = s.c.key_cache().with_extension("pushing");
-    let snap = if marker.exists() {
-        let fresh = resume(s, &marker, out)?;
-        backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
-    } else {
-        // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size
-        //  limit with --fail-on-skip; the next push then needs no index repair)
-        source_root(&dir)?;
-        if let Some(d) = marker.parent() { let _ = private_dir(d); }
-        let _ = std::fs::write(&marker, b"");
-        marker::record_in(&marker);
-        match backup(s, &dir, hs.as_deref(), false, hash) {
-            Ok(snap) => snap,
-            Err(e) => {
-                if e.downcast_ref::<FileReport>().is_some_and(|r| r.kind == ReportKind::Skipped) {
-                    let _ = std::fs::remove_file(&marker);
-                }
-                return Err(e);
-            }
-        }
-    };
+    let (snap, marker) = backup_resuming(s, &dir, hs.as_deref(), hash, out)?;
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
     // (tests: the snapshot and its packs and index are stored, HEAD not yet moved; a prune may run here)
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
@@ -4334,8 +4352,8 @@ pub(crate) fn legacy_head(h: &Head) -> bool {
 }
 
 /// The index list a new HEAD names: `head`'s (the HEAD it is a child of; none for a first HEAD), plus the index files
-/// this command wrote that are still listed (its own data, and an add-only repair's). Never a listing, which may still
-/// show files a prune has retired and is about to delete, or another writer's unpublished ones.
+/// this command wrote or adopted from an unfinished push of the folder (`resume`) that are still listed. Never the
+/// listing itself, which may still show files a prune has retired and is about to delete, or another writer's.
 fn publish_index_list(head: Option<&Head>, listed: &[String]) -> Vec<String> {
     publish_list(head.map(|h| h.index.as_slice()).unwrap_or(&[]), &usable_written(), listed)
 }
@@ -4587,13 +4605,13 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
             return Err(base_not_in_head(&dir, b, &head.snapshot));
         }
     }
-    // (a push that lost HEAD says to sync: what it uploaded is reused here as by the next push)
-    let marker = s.c.key_cache().with_extension("pushing");
-    let ours = if !plan && marker.exists() {
-        let fresh = resume(s, &marker, out)?;
-        backup_in(s, &fresh, &dir, base.as_deref(), false, hash)?
+    // (a push that lost HEAD says to sync: what it uploaded is reused here as by the next push; and what a merge
+    //  that stops, on conflicts or because HEAD moved, uploaded is reused by whatever the user chooses next)
+    let (ours, marker) = if plan {
+        (backup(s, &dir, base.as_deref(), true, hash)?, None)
     } else {
-        backup(s, &dir, base.as_deref(), plan, hash)?
+        let (ours, marker) = backup_resuming(s, &dir, base.as_deref(), hash, out)?;
+        (ours, Some(marker))
     };
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {
@@ -4663,7 +4681,9 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
         Ok(h) => h,
         Err(Stale(m)) => return Ok(Err(MergeStop::Stale(m))),
     };
-    let _ = std::fs::remove_file(&marker);
+    if let Some(m) = &marker {
+        let _ = std::fs::remove_file(m);
+    }
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
     // (the folder may have changed since our backup read it: restoring the merge would overwrite or delete those
     //  changes. Compare it with our backup first (racy files re-read); if anything changed, leave the folder as it
@@ -7282,8 +7302,28 @@ mod repo_tests {
         let r = e.downcast_ref::<FileReport>().expect("a per-file report");
         assert_eq!(r.kind, ReportKind::Skipped);
         assert!(!e.to_string().contains(&*v.tmp.to_string_lossy()), "the message names no folder: {e}");
-        assert!(!v.c.key_cache().with_extension("pushing").exists(), "no interrupted-upload marker");
+        assert!(!push_marker(&v.c, &std::fs::canonicalize(&dir).unwrap()).exists(), "no interrupted-upload marker");
         assert_eq!(v.snapshots(), 0);
+    }
+
+    #[test]
+    fn each_folder_has_its_own_push_marker_and_the_first_to_push_takes_over_an_older_versions() {
+        let _serial = serial();
+        let v = Vol::new("markers");
+        let (a, b) = (v.tmp.join("a"), v.tmp.join("b"));
+        private_dir(v.c.key_cache().parent().unwrap()).unwrap();
+        let old = v.c.key_cache().with_extension("pushing");
+        assert!(!push_marker(&v.c, &a).exists());
+        std::fs::write(&old, b"").unwrap();
+        let (ma, mb) = (push_marker(&v.c, &a), push_marker(&v.c, &b));
+        assert!(ma != mb && ma.exists() && !mb.exists() && !old.exists());
+        // (a folder that has its own leaves the older one for another)
+        std::fs::write(&ma, b"x").unwrap();
+        std::fs::write(&old, b"").unwrap();
+        assert_eq!(std::fs::read(push_marker(&v.c, &a)).unwrap(), b"x");
+        assert!(old.exists() && push_marker(&v.c, &b).exists() && !old.exists());
+        std::fs::remove_file(ma).unwrap();
+        std::fs::remove_file(mb).unwrap();
     }
 }
 

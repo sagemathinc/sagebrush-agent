@@ -3444,7 +3444,7 @@ itemrp1() { # a fresh index file around old packs isn't reused: an interrupted p
   local g0; g0=$(gen_n) || return 1
   new99 big && interrupted 4 || return 1
   aged 2d $SBH --json push A > push.json 2> push.err || { tail -n 3 push.err; fail "the resumed push failed (refused, or an error)"; return 1; }
-  [ "$(jget push.json summary.data_added)" -ge 30000000 ] || { fail "the resumed push added $(jget push.json summary.data_added) bytes: it reused the old packs"; return 1; }
+  [ "$(jget push.json summary.data_added)" -ge 98000000 ] || { fail "the resumed push added $(jget push.json summary.data_added) bytes: it reused the old packs"; return 1; }
   [ "$(gen_n)" -gt "$g0" ] || { fail "HEAD didn't move"; return 1; }
   expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
   rm -rf P && expect 0 $B pull --to P || return 1
@@ -4296,7 +4296,7 @@ itemyo1() { # a young orphan is reused: an interrupted push leaves packs, the re
 }
 
 ixids() { s3 list repo/index/ | sed 's#.*/##; s# .*##' | sort; }
-pushmarker() { ls "$HOME/.cache/sb-cloud/"*"-$SBCLOUD_NAME.pushing"; }
+pushmarker() { ls "$HOME/.cache/sb-cloud/"*"-$SBCLOUD_NAME."*pushing; } # (one for each folder)
 # (the push whose --json is $1 reused every pack in landed.txt: it says so, and uploaded only the rest of $2 bytes)
 reusedall() {
   local n b; n=$(wc -l < landed.txt); b=$(awk '{s+=$2} END {print s+0}' landed.txt)
@@ -4399,6 +4399,90 @@ itemyo5() { # what a resume must not adopt: (old) a recorded index file whose pa
   $SBH --json push A > yo.json 2> yo.err || { tail -n 3 yo.err; fail "(stale) the next push failed"; return 1; }
   [ "$(jget yo.json resumed.packs)" = 0 ] || { fail "(stale) it counts $(jget yo.json resumed.packs) packs HEAD already names as reused"; return 1; }
   s3 get HEAD | python3 -c 'import json,sys; v=json.load(sys.stdin)["index"]; sys.exit(len(v) != len(set(v)))' || { fail "(stale) HEAD names an index file twice"; return 1; }
+  verified A
+}
+
+itemyo6() { # each folder's unfinished pushes are its own: while folder A's push is stopped before its snapshot, folder B2,
+            # on the same machine, pushes: it adopts nothing of A's, its HEAD doesn't name A's index file, and A's record
+            # stays. A's push is then killed, and the sync that merges A reuses what it uploaded
+  needhooks || return 1
+  local hk="$PWD/pause-snap" pid rc keep
+  rm -rf B2 && expect 0 $B pull --to B2 || return 1
+  head -c 3000000 /dev/urandom > A/six; ixids > ix0.txt; rm -f "$hk".*
+  SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hk" $SBH push A > p.out 2>&1 & pid=$!
+  waitpause "$hk" $pid || { kill $pid 2> /dev/null; wait $pid; fail "the push never paused"; return 1; }
+  ixids | comm -13 ix0.txt - > mine.txt; keep=$(pushmarker)
+  echo b > B2/two; $SBH --json push B2 > b2.json 2> b2.err; rc=$?
+  kill -9 $pid; wait $pid 2> /dev/null
+  [ $rc = 0 ] || { fail "the other folder's push exited $rc: $(tail -n 2 b2.err)"; return 1; }
+  [ -s mine.txt ] && [ -n "$keep" ] || { fail "the stopped push left no index file, or no marker"; return 1; }
+  ! grep -q '"resumed"' b2.json || { fail "the other folder's push resumed this one's"; return 1; }
+  ! s3 get HEAD | grep -qf mine.txt || { fail "HEAD names the stopped push's index file"; return 1; }
+  [ "$(pushmarker)" = "$keep" ] && grep -qf mine.txt "$keep" || { fail "the stopped push's record is gone after the other folder's push"; return 1; }
+  packs > pb.txt || return 1
+  $SBH --json sync A > yo.json 2> yo.err || { fail "the sync failed: $(tail -n 2 yo.err)"; return 1; }
+  [ "$(jget yo.json resumed.packs)" -ge 1 ] && [ "$(newbytes pb.txt)" -le 500000 ] || { fail "the sync adopted $(jget yo.json resumed.packs) packs and stored $(newbytes pb.txt) bytes: not reused"; return 1; }
+  [ "$(cat A/two)" = b ] || { fail "the merge lacks the other folder's file"; return 1; }
+  verified A
+}
+
+itemyo7() { # what a sync that stops on a conflict uploaded is reused by the push --keep-both, or the push --force, that
+            # the user then chooses; and no marker is left once HEAD has moved
+  needhooks || return 1
+  local c rc
+  for c in keep-both force; do
+    rm -rf B2 && expect 0 $B pull --to B2 || return 1
+    echo theirs $c > B2/both && expect 0 $B push B2 || return 1
+    echo ours $c > A/both; head -c 3000000 /dev/urandom > A/seven$c
+    $SBH --json sync A > yo.json 2> yo.err; rc=$?
+    [ $rc = 4 ] || { fail "($c) the sync exited $rc, wanted 4 (a conflict): $(tail -n 2 yo.err)"; return 1; }
+    pushmarker > /dev/null 2>&1 || { fail "($c) the stopped sync left no marker"; return 1; }
+    packs > pb.txt || return 1
+    $SBH --json push --$c A > yo.json 2> yo.err || { fail "($c) the push failed: $(tail -n 2 yo.err)"; return 1; }
+    [ "$(jget yo.json resumed.packs)" -ge 1 ] && [ "$(newbytes pb.txt)" -le 500000 ] || { fail "($c) the push adopted $(jget yo.json resumed.packs) packs and stored $(newbytes pb.txt) bytes: not reused"; return 1; }
+    ! pushmarker 2> /dev/null || { fail "($c) the marker is still there"; return 1; }
+    verified A || return 1
+  done
+}
+
+itemyo8() { # a merge that uploaded everything but didn't move HEAD, (lost) because HEAD moved meanwhile (exit 3) or (killed),
+            # leaves its marker, and the next sync reuses what it uploaded and merges
+  needhooks || return 1
+  local hk="$PWD/pause-snap" pid rc c
+  for c in lost killed; do
+    rm -rf B2 && expect 0 $B pull --to B2 || return 1
+    echo $c > B2/one$c && expect 0 $B push B2 || return 1
+    head -c 3000000 /dev/urandom > A/eight$c; rm -f "$hk".*
+    SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$hk" $SBH push --keep-both A > m.out 2>&1 & pid=$!
+    waitpause "$hk" $pid || { kill $pid 2> /dev/null; wait $pid; fail "($c) the merge never paused"; return 1; }
+    if [ $c = killed ]; then kill -9 $pid; wait $pid 2> /dev/null; else
+      ( export HOME="$PWD/o8/home"; mkdir -p "$HOME"; chmod 700 "$HOME"; echo 2 > B2/two$c; $B push --force B2 > /dev/null 2>&1 ) \
+        || { kill -9 $pid; wait $pid 2> /dev/null; fail "($c) the other push failed"; return 1; }
+      touch "$hk.go"; wait $pid; rc=$?
+      [ $rc = 3 ] || { fail "($c) the merge that lost HEAD exited $rc, wanted 3: $(tail -n 2 m.out)"; return 1; }
+    fi
+    pushmarker > /dev/null 2>&1 || { fail "($c) the merge left no marker"; return 1; }
+    packs > pb.txt || return 1
+    $SBH --json sync A > yo.json 2> yo.err || { fail "($c) the sync failed: $(tail -n 2 yo.err)"; return 1; }
+    [ "$(jget yo.json resumed.packs)" -ge 1 ] && [ "$(newbytes pb.txt)" -le 500000 ] || { fail "($c) the sync adopted $(jget yo.json resumed.packs) packs and stored $(newbytes pb.txt) bytes: not reused"; return 1; }
+    [ "$(cat A/one$c)" = $c ] || { fail "($c) the merge lacks the other folder's file"; return 1; }
+    ! pushmarker 2> /dev/null || { fail "($c) the marker is still there"; return 1; }
+    verified A || return 1
+  done
+}
+
+itemyo9() { # two folders of one machine, both interrupted: B2's resume writes the index file that names A's packs, then
+            # stops too, so no HEAD names it; A's next push still reuses all of A's packs
+  needhooks || return 1
+  local t; rm -rf B2 && expect 0 $B pull --to B2 || return 1
+  new99 nine && interrupted 4 || return 1
+  ixids > ix0.txt; head -c 300000 /dev/urandom > B2/b
+  for t in 1 2; do SB_TEST_FAIL_PACK=1 $SBH push B2 > out.txt 2> err.txt && { fail "B2's push $t succeeded"; return 1; }; done
+  sleep 2; ixids | comm -13 ix0.txt - > mine.txt
+  [ -s mine.txt ] || { fail "B2's resume wrote no index file: nothing to test"; return 1; }
+  comm -13 pb.txt <(packs) > landed.txt
+  $SBH --json push A > yo.json 2> yo.err || { tail -n 3 yo.err; fail "A's push failed"; return 1; }
+  reusedall yo.json 99000000 || return 1
   verified A
 }
 
@@ -4993,15 +5077,17 @@ itemrc19() { # (#1211) packs the reclaim planned are adopted while it runs: the 
              # verifies in full and pulls byte for byte. (With the reduced wait, as rc6: otherwise the prune's own
              # rewrite names those packs, and the reclaim plans none)
   needhooks || return 1
-  local hq="$PWD/pause-rc19" hp="$PWD/pause-rc19p" pq pp o; o=$(orphan_push) || return 1
+  local hq="$PWD/pause-rc19" hp="$PWD/pause-rc19p" pq pp rc o; o=$(orphan_push) || return 1
   rm -f "$hq".* "$hp".*
   SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_PACKS="$hq" aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --immediate --no-push-in-flight > rc.json 2> rc.err & pq=$!
   waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the reclaim never reached its packs"; return 1; }
   s3 list repo/index/ | grep -q "$o" && { touch "$hq.go"; wait $pq; fail "the stopped push's index file wasn't deleted: nothing to adopt"; return 1; }
   HOME=$PWD/hl/home SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hp" $SBH push OL --force > op2.out 2>&1 & pp=$!
   waitpause "$hp" $pp || { kill $pp 2>/dev/null; touch "$hq.go"; wait; fail "the push never reached HEAD: $(tail -n 2 op2.out)"; return 1; }
-  touch "$hq.go"; wait $pq
+  touch "$hq.go"; wait $pq; rc=$?
   [ -z "$(comm -23 orphan-packs.txt <(packs))" ] || { touch "$hp.go"; wait $pp; fail "the reclaim deleted a pack an index file written since its plan names"; return 1; }
+  # (kept because the re-check saw it named, not because the reclaim gave up)
+  [ $rc = 0 ] || { touch "$hp.go"; wait $pp; fail "the reclaim exited $rc: $(tail -n 2 rc.err)"; return 1; }
   touch "$hp.go"; wait $pp || { fail "the push failed: $(tail -n 2 op2.out)"; return 1; }
   [ "$(jget rc.json reclaim.index_files_deleted)" -ge 1 ] && [ "$(jget rc.json reclaim.packs)" -ge "$(wc -l < orphan-packs.txt)" ] \
     || { fail "the reclaim didn't plan the stopped push's files: $(jget rc.json reclaim)"; return 1; }
@@ -6159,7 +6245,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -6171,4 +6257,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 rtm1 rtm2 rtm3})"

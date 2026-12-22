@@ -28,6 +28,8 @@ hkdf = "0.12"
 sha2 = "0.10"
 aes-gcm = "0.10"
 hex = "0.4"
+# (the pack-size limit given to a new repository's config, in rustic_core's own type)
+bytesize = "2.7"
 # (the local file index: SQLite, bundled so that no system library is needed; SQLite is public domain)
 rusqlite = { version = "0.37", features = ["bundled"] }
 

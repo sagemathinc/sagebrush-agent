@@ -1478,8 +1478,13 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
 
 /// Hooks build only: SBCLOUD_TEST_OLD_CLIENT=1 acts as a client from before the checks on failed pushes' snapshots
 /// (#1094) and before strict backups (#1082), so the rows can make the snapshots and histories such clients leave.
+#[cfg(feature = "test-index-hooks")]
 fn old_client() -> bool {
-    cfg!(feature = "test-index-hooks") && std::env::var("SBCLOUD_TEST_OLD_CLIENT").is_ok_and(|v| v == "1")
+    std::env::var("SBCLOUD_TEST_OLD_CLIENT").is_ok_and(|v| v == "1")
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn old_client() -> bool {
+    false
 }
 
 /// A snapshot from an older client's push that failed: some files couldn't be read, so they are missing from it, and the push refused

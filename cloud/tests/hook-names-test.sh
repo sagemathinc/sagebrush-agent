@@ -7,10 +7,10 @@ cd "$(dirname "$0")"
 T=$(mktemp -d) && [ -n "$T" ] && [ -d "$T" ] || { echo "hook-names-test: can't make a temporary directory" >&2; exit 1; }
 trap 'rm -rf "$T"' EXIT
 mkdir "$T/src"
-# (the sources' names, as the real ones spell them: the five required ones and the three longer SBCLOUD_TEST_HOOK_*)
-printf '"SB_TEST_FAIL_PACK" "SB_TEST_PUT_DELAY_MS" "SBCLOUD_TEST_MKDIR_RACE" "SBCLOUD_TEST_HOOK" "SBCLOUD_TEST_FREE_BYTES"
+# (the sources' names, as the real ones spell them: the six required ones and the three longer SBCLOUD_TEST_HOOK_*)
+printf '"SB_TEST_FAIL_PACK" "SB_TEST_PUT_DELAY_MS" "SBCLOUD_TEST_MKDIR_RACE" "SBCLOUD_TEST_HOOK" "SBCLOUD_TEST_FREE_BYTES" "SBCLOUD_TEST_OLD_CLIENT"
 "SBCLOUD_TEST_HOOK_DELAY_MS" "SBCLOUD_TEST_HOOK_MTIME" "SBCLOUD_TEST_HOOK_SLEEP_MS"\n' > "$T/src/a.rs"
-OTHERS=SB_TEST_FAIL_PACKSB_TEST_PUT_DELAY_MSSBCLOUD_TEST_MKDIR_RACESBCLOUD_TEST_FREE_BYTES
+OTHERS=SB_TEST_FAIL_PACKSB_TEST_PUT_DELAY_MSSBCLOUD_TEST_MKDIR_RACESBCLOUD_TEST_FREE_BYTESSBCLOUD_TEST_OLD_CLIENT
 LONGER=SBCLOUD_TEST_HOOK_DELAY_MSSBCLOUD_TEST_HOOK_MTIMESBCLOUD_TEST_HOOK_SLEEP_MS
 printf 'plain release bytes' > "$T/rel"
 printf 'xx%sSBCLOUD_TEST_HOOK%syy' "$OTHERS" "$LONGER" > "$T/good"

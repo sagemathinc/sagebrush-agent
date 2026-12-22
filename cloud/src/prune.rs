@@ -1378,8 +1378,18 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let listed: BTreeMap<String, Option<jiff::Timestamp>> = list_meta(&s.op, "repo/snapshots/")?.into_iter()
         .filter_map(|(k, m, _)| k.rsplit('/').next().filter(|i| retention::is_snapshot_id(i)).map(|i| (i.to_string(), m)))
         .collect();
-    let all: BTreeMap<String, SnapshotFile> = repo.get_all_snapshots().map_err(|e| anyhow!("reading the snapshots: {e}"))?
-        .into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect();
+    // (the initial retention scan: a snapshot file it can't read, decrypt or parse stops the run before a plan is made
+    //  or retained data changed: exit 3 with `snapshots-unreadable`. The prune's own planning read later reads the
+    //  snapshots again; a failure there comes after the retention changes and is exit 1)
+    let all: BTreeMap<String, SnapshotFile> = match repo.get_all_snapshots() {
+        Ok(v) => v.into_iter().map(|x| (x.id.to_hex().to_string(), x)).collect(),
+        Err(e) => {
+            // (through the same scrubber as every other error: a storage or decrypt error can carry a registered secret)
+            eprintln!("{}", crate::redact::scrub(&format!("sb-cloud: a snapshot file couldn't be read ({e}); nothing was planned or deleted")));
+            out.put("error", "snapshots-unreadable");
+            return Ok(3);
+        }
+    };
     if !all.contains_key(&head.snapshot) {
         return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume", head.generation, short(&head.snapshot))).into());
     }
@@ -2211,6 +2221,7 @@ mod tests {
         assert!(!rescue_candidate(&d(true, true, vec!["HEAD"]), true), "HEAD");
         assert!(!rescue_candidate(&d(true, false, vec!["base"]), true), "not on the forgotten list");
         assert!(!rescue_candidate(&d(false, true, vec![]), true), "not kept");
+        assert!(!rescue_candidate(&d(false, true, vec!["base"]), true), "not kept, even with a base reason listed");
     }
 
     #[test]

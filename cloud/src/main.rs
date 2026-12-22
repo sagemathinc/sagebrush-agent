@@ -6036,6 +6036,32 @@ mod repo_tests {
         tmp: PathBuf,
     }
 
+    /// The error init's re-read is for, from rustic itself: a second create of a volume that is there fails, and the
+    /// store, read again, holds the config, so it's "already there"; the first create's config is untouched. On an
+    /// empty store there is none to find, and the same error stays an error.
+    #[test]
+    fn a_second_real_create_fails_and_the_store_shows_the_volume() {
+        fn open(be: &std::sync::Arc<Mem>) -> Repository<()> {
+            let backends = rustic_core::RepositoryBackends::new(be.clone(), None);
+            Repository::new_with_progress(&RepositoryOptions::default().no_cache(true), &backends, progress::JsonBars).unwrap()
+        }
+        let there = |be: &std::sync::Arc<Mem>| open(be).config_id().map(|c| c.is_some()).map_err(|e| anyhow!("{e}"));
+        let create = |be: &std::sync::Arc<Mem>| {
+            let key = Credentials::Masterkey(rustic_core::repofile::MasterKey::new());
+            open(be).init(&key, &rustic_core::KeyOptions::default(), &rustic_core::ConfigOptions::default()).map(|_| ()).map_err(|e| anyhow!("{e}"))
+        };
+        let be = std::sync::Arc::new(Mem::default());
+        assert!(!there(&be).unwrap(), "an empty store holds no config");
+        create(&be).unwrap();
+        let before = open(&be).config_id().unwrap().map(|c| format!("{c:?}"));
+        let second = create(&be).expect_err("rustic created a second repository over the first");
+        assert!(there(&be).unwrap());
+        assert!(failed_create(there(&be), second).is_ok(), "a volume that is there wasn't reported so");
+        assert_eq!(open(&be).config_id().unwrap().map(|c| format!("{c:?}")), before, "the first config was replaced");
+        let second = create(&be).unwrap_err();
+        assert!(failed_create(there(&std::sync::Arc::new(Mem::default())), second).is_err(), "an empty store was taken for a volume");
+    }
+
     /// push's size limit for one test, cleared again when it ends.
     struct Limit;
     impl Limit {
@@ -6430,7 +6456,9 @@ mod new_volume_password_tests {
         assert!(failed_create(Ok(true), anyhow!("the bucket does not exist")).is_ok());
         let e = failed_create(Ok(false), anyhow!("backend: Config file already exists for `x`")).unwrap_err().to_string();
         assert!(e.contains("Config file already exists"), "the create's own error: {e}");
-        assert!(failed_create(Err(anyhow!("init: the store didn't answer")), anyhow!("Config file already exists")).is_err());
+        // (the re-read fails too: init's error is the create's own, not the re-read's)
+        let e = failed_create(Err(anyhow!("the re-read's error")), anyhow!("the create's error")).unwrap_err().to_string();
+        assert_eq!(e, "the create's error");
     }
 
     #[test]

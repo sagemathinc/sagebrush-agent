@@ -1531,20 +1531,37 @@ fn refuse_incomplete_ids(s: &Session, head: Option<&str>, base: Option<&str>) ->
     Ok(())
 }
 
-/// Snapshot `id`; none when its file is gone, or is there but doesn't decode. A file that can't be fetched is an error,
-/// never "none": a check that a passing network failure turns off is no check.
+/// Snapshot `id`; none when its file is gone, or damaged: its content no longer hashes to its name. One that is there and
+/// whole but can't be read is an error, never "none": a check that a passing network failure turns off is no check.
 fn snapshot_if_readable(s: &Session, id: &str) -> Result<Option<SnapshotFile>> {
+    let couldnt = |e: String| anyhow!("couldn't read snapshot {} to check it: {e}; nothing was changed", short(id));
     with_ids!(s, r => {
-        if let Ok(snap) = snapshot(r, id) {
+        let read = || -> Result<SnapshotFile> {
+            #[cfg(feature = "test-index-hooks")]
+            if std::env::var_os("SBCLOUD_TEST_SNAPSHOT_READ_FAIL").is_some() {
+                bail!("the read failed (test hook)");
+            }
+            snapshot(r, id)
+        };
+        if let Ok(snap) = read() {
             return Ok(Some(snap));
         }
         let file = format!("{}snapshots/{id}", repair::repo_dir(s.c));
         match rt().block_on(async { s.op.read(&file).await }) {
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(anyhow!("couldn't read snapshot {} to check it: {e}; nothing was changed", short(id))),
-            Ok(_) => Ok(snapshot(r, id).ok()),
+            // (only a full id names a file)
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound && id.len() == 64 => Ok(None),
+            Err(e) => Err(couldnt(e.to_string())),
+            Ok(data) if !named_by_content(id, &data.to_vec()) => Ok(None),
+            // (the file is whole, so the first read failed for another reason: once more, and its error counts)
+            Ok(_) => read().map(Some).map_err(|e| couldnt(format!("{e:#}"))),
         }
     })
+}
+
+/// Whether `data` is what a repository file named `id` was written with: the name is its SHA-256.
+fn named_by_content(id: &str, data: &[u8]) -> bool {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>() == id
 }
 
 /// The folder a backup reads, as the source's path: refused unless it is a directory (a file given as the folder would
@@ -6464,6 +6481,13 @@ mod new_volume_password_tests {
         // (the re-read fails too: init's error is the create's own, not the re-read's)
         let e = failed_create(Err(anyhow!("the re-read's error")), anyhow!("the create's error")).unwrap_err().to_string();
         assert_eq!(e, "the create's error");
+    }
+
+    #[test]
+    fn a_repository_file_is_named_by_its_content() {
+        let id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        assert!(named_by_content(id, b"test"));
+        assert!(!named_by_content(id, b"tesT") && !named_by_content(&id[..8], b"test"));
     }
 
     #[test]

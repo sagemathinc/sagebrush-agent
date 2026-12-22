@@ -2825,7 +2825,7 @@ itempr4() { # no --json object of a failed push uses a path as a key (the #1081 
   head -c 4000 /dev/urandom > A/old
   expect 0 $B --json push A --skip-larger-than 1K || return 1
   cp out.txt ps.json; [ "$(jget ps.json skipped_total)" -gt 0 ] || { fail "no skipped files reported"; return 1; }
-  keys_only ps.json head summary skipped skipped_total path class kept generation host index snapshot time \
+  keys_only ps.json head summary skipped skipped_total path class kept generation host index declared_bytes declared_files snapshot time \
     $(python3 -c 'import json,sys; print(" ".join((json.load(open(sys.argv[1])).get("summary") or {}).keys()))' ps.json) > bad.txt \
     || { fail "push: keys that aren't field names: $(cat bad.txt)"; return 1; }
   expect 0 $B --json pull --to P || return 1
@@ -3101,9 +3101,93 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7}; do
+# ---------- HEAD's totals: declared_bytes and declared_files ----------
+# (HEAD's totals against a fresh pull of HEAD: the files' sizes, and the entries that aren't folders. $1 says after what)
+totalsok() {
+  local want got; rm -rf TP && expect 0 $B pull --to TP || return 1
+  want=$(python3 -c 'import os,stat
+b=n=0
+for d,ds,fs in os.walk("TP"):
+    for f in fs+[x for x in ds if os.path.islink(os.path.join(d,x))]:
+        st=os.lstat(os.path.join(d,f)); n+=1; b+=st.st_size if stat.S_ISREG(st.st_mode) else 0
+print(b,n)') || { fail "couldn't count the pulled files"; return 1; }
+  got=$(s3 get HEAD | python3 -c 'import json,sys; h=json.load(sys.stdin); print(h.get("declared_bytes"), h.get("declared_files"))')
+  [ "$got" = "$want" ] || { fail "after $1, HEAD declares $got (bytes, files), and holds $want"; return 1; }
+}
+# (HEAD as an older client writes it: the same, without the totals)
+forgettotals() {
+  s3 get HEAD | python3 -c 'import json,sys; h=json.load(sys.stdin); del h["declared_bytes"], h["declared_files"]; print(json.dumps(h))' > old.head && s3 put HEAD old.head
+}
+itemht1() { # HEAD declares what it holds after each command that moves it: push, a sub-path push, rm, restore, a merging
+            # sync, --keep-both, push --force
+  # (with an empty file, a symlink that stays, a file with two names and one that is mostly hole)
+  mkdir -p A/t/u && head -c 5000 /dev/urandom > A/t/u/f && head -c 70000 /dev/urandom > A/t/g && : > A/zero || return 1
+  ln -s some/long/target A/t/link && ln A/t/g A/hard && python3 -c 'open("A/sparse","wb").truncate(3000000)' || return 1
+  expect 0 $B push A && totalsok "a push" || return 1
+  head -c 90000 /dev/urandom > A/t/g; echo small > A/s
+  expect 0 $B push A --skip-larger-than 60000 && totalsok "a push that keeps HEAD's version of a skipped file" || return 1
+  rm A/t/g; echo grown >> A/t/u/f; expect 0 $B push A && totalsok "a push that removes and grows files" || return 1
+  expect 0 $B pull t --to S || return 1
+  head -c 1234 /dev/urandom > S/new; rm S/u/f; expect 0 $B push S && totalsok "a sub-path push" || return 1
+  expect 0 $B rm t && totalsok "rm" || return 1
+  expect 0 $B push S --force && totalsok "a sub-path push of a folder HEAD lacks" || return 1
+  expect 0 $B rm t && expect 0 $B restore t && totalsok "restore" || return 1
+  expect 0 $B sync A || return 1
+  rm -rf B2 && expect 0 $B pull --to B2 || return 1
+  head -c 999 /dev/urandom > B2/theirs; expect 0 $B push B2 || return 1
+  head -c 777 /dev/urandom > A/ours; expect 0 $B sync A && totalsok "a merge" || return 1
+  echo b2 > B2/both; expect 0 $B sync B2 || return 1
+  echo "a longer line" > A/both; expect 0 $B push --keep-both A && totalsok "a merge that keeps both" || return 1
+  echo one > B2/last; expect 0 $B push --force B2 && totalsok "push --force" || return 1
+  rm -rf B2/t && echo "a file now" > B2/t && expect 0 $B push B2 && totalsok "a folder that became a file" || return 1
+  echo s > S/s && expect 0 $B push S --force && totalsok "a sub-path push over that file" || return 1
+}
+itemht2() { # an older client's HEAD has no totals: every command still works; status shows none, never 0; and the next
+            # rm, sub-path push or push writes the right ones. A HEAD whose totals are too small gives none after an rm
+            # that takes out more, not a wrapped number
+  local c
+  mkdir -p A/t A/v && head -c 5000 /dev/urandom > A/t/f && echo v > A/v/f && expect 0 $B push A && expect 0 $B pull t --to S || return 1
+  for c in "rm v" "push S" "push A --force"; do
+    forgettotals || return 1
+    $B --json status > st.json 2> /dev/null && ! grep -q declared_ st.json || { fail "status shows totals HEAD doesn't have"; return 1; }
+    echo "$c" > S/for-s; expect 0 $B $c && totalsok "$c on an older client's HEAD" || return 1
+  done
+  s3 get HEAD | python3 -c 'import json,sys; h=json.load(sys.stdin); h["declared_bytes"]=1; print(json.dumps(h))' > low.head && s3 put HEAD low.head || return 1
+  expect 0 $B rm t || return 1
+  s3 get HEAD > now.head && grep -q '"generation"' now.head && ! grep -q declared_ now.head || { fail "HEAD declares totals made from wrong ones"; return 1; }
+}
+itemht3() { # repair-head --apply counts the snapshot it chooses; and of two pushes that race, HEAD declares the winner's
+  local i p1 p2 r1 r2
+  head -c 4321 /dev/urandom > A/r && expect 0 $B push A || return 1
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  expect 0 $B repair-head --apply && totalsok "repair-head" || return 1
+  rm -rf B2 && expect 0 $B pull --to B2 && expect 0 $B pull --to A --delete || return 1
+  for i in 1 2 3; do
+    head -c $((1000 * i)) /dev/urandom > A/race$i; head -c $((333 * i)) /dev/urandom > B2/other$i
+    $B push A > r1.out 2>&1 & p1=$!; $B push B2 > r2.out 2>&1 & p2=$!
+    wait $p1; r1=$?; wait $p2; r2=$?
+    case "$r1 $r2" in "0 3"|"3 0"|"0 0") ;; *) fail "the racing pushes exited $r1 and $r2: $(tail -n 1 r1.out r2.out)"; return 1;; esac
+    totalsok "two racing pushes" && expect 0 $B sync A && expect 0 $B sync B2 && expect 0 $B sync A || return 1
+  done
+}
+itemht4() { # what can't be counted never stops a command: an edit whose change can't be counted, and one on a HEAD without
+            # totals whose tree can't be walked, both commit, and declare nothing. A HEAD that has totals needs no walk:
+            # there the same failure changes nothing. So with repair-head
+  needhooks || return 1
+  local c
+  mkdir -p A/t A/v A/w && echo t > A/t/f && echo v > A/v/f && echo w > A/w/f && expect 0 $B push A || return 1
+  none() { s3 get HEAD > now.head && grep -q '"generation"' now.head && ! grep -q declared_ now.head || { fail "after $1, HEAD declares what couldn't be counted"; return 1; }; }
+  SBCLOUD_TEST_HOOK_COUNT_FAIL=walk expect 0 $SBH rm t && totalsok "rm on a HEAD with totals, which needs no walk" || return 1
+  SBCLOUD_TEST_HOOK_COUNT_FAIL=change expect 0 $SBH rm v && none "an rm whose change can't be counted" || return 1
+  SBCLOUD_TEST_HOOK_COUNT_FAIL=walk expect 0 $SBH restore v && none "a restore whose HEAD can't be walked" || return 1
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  SBCLOUD_TEST_HOOK_COUNT_FAIL=walk expect 0 $SBH repair-head --apply && none "a repair-head that can't walk the tree" || return 1
+  expect 0 $B rm w && totalsok "the next edit" || return 1
+}
+
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 ht1 ht2 ht3 ht4}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 ht1 ht2 ht3 ht4})"

@@ -29,6 +29,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 mod repair;
+mod totals;
 use repair::HeadProblem;
 use rustic_core::{
     repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination, LsOptions,
@@ -462,6 +463,13 @@ struct Head {
     /// The repository's index files at this commit: a reader loads exactly these, without listing index/.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     index: Vec<String>,
+    /// What the tree holds: the sum of its files' sizes, and its entries other than directories (see `totals`). None:
+    /// not known (an older client committed it, say), never 0. Always both or neither; neither for a browser volume, whose
+    /// HEAD gives only the bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    declared_files: Option<u64>,
 }
 
 /// A browser volume's HEAD (cloud-drive-interfaces.md section 3): `{v: 1, snapshot, generation, device, time_ms,
@@ -506,7 +514,15 @@ fn parse_head(b: &[u8]) -> Result<Head> {
     if h.snapshot.len() != 64 || !h.snapshot.bytes().all(|c| c.is_ascii_hexdigit()) {
         bail!("HEAD's snapshot isn't a snapshot id");
     }
-    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index })
+    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index,
+        declared_bytes: None, declared_files: None })
+}
+
+impl Head {
+    /// What HEAD says its tree holds, if it does.
+    fn totals(&self) -> Option<totals::Totals> {
+        Some(totals::Totals { bytes: self.declared_bytes?, files: self.declared_files? })
+    }
 }
 
 struct HeadRef {
@@ -2178,7 +2194,9 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     let _ = std::fs::remove_file(&marker);
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
     let index = repo_index_ids(s)?;
-    let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
+    let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index,
+        declared_bytes: snap.summary.as_ref().map(|m| m.total_bytes_processed),
+        declared_files: snap.summary.as_ref().map(|m| m.total_files_processed) };
     if !cas_head(&s.op, &new, h.etag.as_deref())? {
         return Ok(Err(Stale(format!(
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
@@ -2595,6 +2613,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     // (the prefix directory's own node too: a chmod, a new mtime or a tag on the folder itself is a change)
     let hsnap = snapshot(&fresh, &head.snapshot)?;
     let our_node = prefix_node(&fresh, &hsnap, prefix, &ours, dir)?;
+    let in_head = theirs.is_some();
     let same = match (theirs, fresh.node_from_snapshot_and_path(&hsnap, &root).ok()) {
         (Some((true, Some(t), _)), Some(h)) => {
             folder_key(&h) == folder_key(&our_node) && same_entries(&fresh, t, our_node.subtree.unwrap_or(ours.tree))?
@@ -2608,7 +2627,10 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
         out.put("head", &head);
         return Ok(Ok(()));
     }
-    let new = match commit_tree(s, &fresh, tree, "push-subtree", out)? {
+    // (HEAD has something there, but it can't be read now: the change can't be told, and isn't "nothing removed")
+    let replaced = fresh.node_from_snapshot_and_path(&hsnap, &root).ok();
+    let change = if in_head && replaced.is_none() { None } else { totals::change(&fresh, replaced.as_ref(), Some(&our_node)).ok() };
+    let new = match commit_tree(s, &fresh, tree, change, "push-subtree", out)? {
         Ok(new) => new,
         Err(Stale(m)) => return Ok(Err(Stale(m))),
     };
@@ -3519,10 +3541,15 @@ fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
 // ---------- step 2: tree edits (no data re-read, every blob reused) ----------
 
 /// A new snapshot of `tree`, child of HEAD (its metadata copied, the summary dropped), committed by CAS.
-fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, tree: rustic_core::TreeId, tag: &str, out: &mut Out) -> Result<Result<Head, Stale>> {
+fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, tree: rustic_core::TreeId, change: Option<totals::Change>, tag: &str, out: &mut Out) -> Result<Result<Head, Stale>> {
     let h = s.head()?;
     let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let mut snap = snapshot(repo, &head.snapshot)?;
+    // (what HEAD's tree held, with the edit's change. A HEAD that doesn't say, an older client's above all, may name a
+    //  push's snapshot, whose summary does; only one that doesn't either is walked. What can't be told is left out: it
+    //  never stops a commit)
+    let held = head.totals().or_else(|| change.and_then(|_| totals::of_snapshot(repo, &snap).ok()));
+    let holds = held.zip(change).and_then(|(t, c)| c.applied_to(t));
     snap.tree = tree;
     snap.parent = Some(head.snapshot.parse().map_err(|e| anyhow!("HEAD's snapshot id: {e:?}"))?);
     snap.time = jiff::Zoned::now();
@@ -3532,7 +3559,8 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     snap.summary = None;
     let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
     let index = repo_index_ids(s)?;
-    let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index };
+    let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index,
+        declared_bytes: holds.map(|t| t.bytes), declared_files: holds.map(|t| t.files) };
     if !cas_head(&s.op, &new, h.etag.as_deref())? {
         return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id)))));
     }
@@ -3636,7 +3664,8 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     //  doesn't move, the entry is taken out again; one left behind is harmless, since restore refuses a path HEAD has)
     let entry = TrashEntry { path: rel.clone(), snapshot: head.snapshot.clone(), time: now(), host: host() };
     trash_update(&s.op, |t| t.push(entry.clone()))?;
-    let r = commit_tree(s, repo, tree, "rm", out)?;
+    let change = totals::change(repo, Some(&node), None).ok();
+    let r = commit_tree(s, repo, tree, change, "rm", out)?;
     match &r {
         Ok(_) => out.say(format!("in the Trash: /{rel} (sb-cloud restore {rel})")),
         Err(_) => {
@@ -3687,9 +3716,10 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     let node = repo.node_from_snapshot_and_path(&from, &format!("{VOL}/{rel}")).map_err(|e| anyhow!("{e}"))?;
     out.say(format!("plan: put /{rel} ({}) back from snapshot {}", human(node_size(repo, &node)?), short(&entry.snapshot)));
     if plan { return Ok(Ok(())); }
+    let change = totals::change(repo, None, Some(&node)).ok();
     let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{rel}", &VOL[1..])), node: Some(node) };
     let tree = repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"))?;
-    let r = commit_tree(s, repo, tree, "restore", out)?;
+    let r = commit_tree(s, repo, tree, change, "restore", out)?;
     if r.is_ok() {
         trash.remove(i);
         let _ = cas_obj(&s.op, "TRASH", &trash, etag.as_deref())?;
@@ -3795,7 +3825,8 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
         root.subtree = Some(merged);
         check_case_collisions(&fresh2, &root, &dir, true)?;
     }
-    let new = match commit_tree(s, repo, merged, if require_clean { "merge" } else { "keep-both" }, out)? {
+    let change = totals::change(&fresh2, Some(&totals::root(theirs)), Some(&totals::root(merged))).ok();
+    let new = match commit_tree(s, repo, merged, change, if require_clean { "merge" } else { "keep-both" }, out)? {
         Ok(h) => h,
         Err(Stale(m)) => return Ok(Err(MergeStop::Stale(m))),
     };
@@ -5964,7 +5995,7 @@ mod repo_tests {
             let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
                 repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
                 trees: Default::default() };
-            let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![] });
+            let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![], declared_bytes: None, declared_files: None });
             let _ = s.head.set(HeadRef { head, etag: None });
             if let Some(r) = repo {
                 let _ = s.repo.set(r);
@@ -6264,6 +6295,80 @@ mod repo_tests {
         let e = v.backup(&f, None).expect_err("a file isn't a folder");
         assert!(e.to_string().contains("isn't a folder"), "{e}");
         assert_eq!(v.snapshots(), 0);
+    }
+
+    /// (the reference for `totals`: every entry of the listing)
+    fn listed(repo: &Repo, tree: rustic_core::TreeId) -> totals::Totals {
+        let mut o = LsOptions::default();
+        o.recursive = true;
+        let mut t = totals::Totals::default();
+        for item in repo.ls(&totals::root(tree), &o).unwrap() {
+            let (_, n) = item.unwrap();
+            t.files += u64::from(!n.is_dir());
+            t.bytes += if n.is_file() { n.meta.size } else { 0 };
+        }
+        t
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trees_totals_are_its_listings_and_a_change_reads_only_what_differs() {
+        let _serial = serial();
+        let v = Vol::new("totals");
+        let dir = v.tmp.join("f");
+        let put = |p: &str, n: usize| {
+            std::fs::create_dir_all(dir.join(p).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(p), vec![b'x'; n]).unwrap();
+        };
+        for (p, n) in [("a", 10), ("d/b", 200), ("d/e/c", 3000), ("same/k", 7), ("gone/x", 50), ("was-file", 9)] {
+            put(p, n);
+        }
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        std::os::unix::fs::symlink("a/long/target", dir.join("link")).unwrap();
+        std::fs::hard_link(dir.join("a"), dir.join("a2")).unwrap();
+        let one = v.backup(&dir, None).unwrap();
+        // (a file that grows, one that goes with its folder, a file that becomes a folder, a new one, an empty file)
+        put("d/e/c", 40);
+        std::fs::remove_dir_all(dir.join("gone")).unwrap();
+        std::fs::remove_file(dir.join("was-file")).unwrap();
+        put("was-file/now", 1000);
+        put("zero", 0);
+        let two = v.backup(&dir, Some(&one.id.to_hex().to_string())).unwrap();
+        let repo = v.repo();
+        let (t1, t2) = (listed(&repo, one.tree), listed(&repo, two.tree));
+        assert_eq!((t1.files, t1.bytes), (8, 10 + 10 + 200 + 3000 + 7 + 50 + 9));
+        assert_eq!((t2.files, t2.bytes), (8, 10 + 10 + 200 + 40 + 7 + 1000));
+        assert_eq!((totals::of_tree(&repo, one.tree).unwrap(), totals::of_tree(&repo, two.tree).unwrap()), (t1, t2));
+        let c = totals::change(&repo, Some(&totals::root(one.tree)), Some(&totals::root(two.tree))).unwrap();
+        assert_eq!(c.applied_to(t1), Some(t2));
+        // (every file of a folder that differs is on both sides, and cancels; the folder that is the same isn't read)
+        assert_eq!((c.removed, c.added), (totals::Totals { files: 7, bytes: t1.bytes - 7 }, totals::Totals { files: 7, bytes: t2.bytes - 7 }));
+        assert_eq!(totals::change(&repo, Some(&totals::root(one.tree)), Some(&totals::root(one.tree))).unwrap(), Default::default());
+        // (a push's own counters say the same, the unchanged link in the second included; without them, or with the zeros
+        //  of a summary that never counted, the tree is walked)
+        for (snap, t) in [(&one, t1), (&two, t2)] {
+            let m = snap.summary.as_ref().unwrap();
+            assert_eq!(totals::Totals { files: m.total_files_processed, bytes: m.total_bytes_processed }, t);
+            for summary in [None, Some(rustic_core::repofile::SnapshotSummary::default()), snap.summary.clone()] {
+                assert_eq!(totals::of_snapshot(&repo, &SnapshotFile { summary, ..snap.clone() }).unwrap(), t);
+            }
+        }
+        // (totals that can't be right give none, never a wrapped or clamped number)
+        assert_eq!(c.applied_to(totals::Totals { files: 2, bytes: 1 << 40 }), None);
+        assert_eq!(c.applied_to(totals::Totals { files: 100, bytes: 5 }), None);
+    }
+
+    #[test]
+    fn a_heads_totals_are_both_or_none_and_an_older_head_still_parses() {
+        let old = r#"{"snapshot":"ab","generation":3,"host":"h","time":1,"index":["cd"]}"#;
+        let h: Head = serde_json::from_str(old).unwrap();
+        assert!(h.totals().is_none());
+        assert_eq!(serde_json::to_string(&h).unwrap(), old, "nothing is written for what isn't known");
+        let h: Head = serde_json::from_str(r#"{"snapshot":"ab","generation":3,"host":"h","time":1,"declared_bytes":0}"#).unwrap();
+        assert!(h.totals().is_none(), "one alone says nothing");
+        let h = Head { declared_files: Some(0), ..h };
+        assert_eq!(h.totals(), Some(Default::default()), "an empty volume holds 0, which is known");
+        assert!(serde_json::to_string(&h).unwrap().ends_with(r#""declared_bytes":0,"declared_files":0}"#));
     }
 
     #[test]

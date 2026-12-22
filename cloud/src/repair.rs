@@ -388,7 +388,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let generation = old_generation.unwrap_or(0).max(max_depth).checked_add(1)
         .ok_or_else(|| anyhow!("HEAD's generation can't go higher"))?;
     let index = repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))?;
-    let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index };
+    let mut new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index, declared_bytes: None, declared_files: None };
     let v = &tried[&c.id];
     out.say(format!("chosen: {} (depth {}, from {}, t={}): verifies ({} verify: {} trees, {} packs, {})",
         short(&c.id), c.depth, c.host, c.time, verify.name(), v.trees, v.packs, human(v.pack_bytes)));
@@ -414,6 +414,11 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     // (the id HEAD will name is the snapshot file's own: a HEAD naming anything else would be a new HEAD problem)
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
+    }
+    // (from the snapshot's summary; an edit's has none, and only then is its tree walked)
+    if let Ok(t) = s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}")))
+        .and_then(|r| totals::of_snapshot(&r, &snapshot(&r, &c.id)?)) {
+        (new.declared_bytes, new.declared_files) = (Some(t.bytes), Some(t.files));
     }
     race_head(&s.op);
     if !cas_head(&s.op, &new, etag.as_deref())? {

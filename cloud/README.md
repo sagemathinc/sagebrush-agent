@@ -8,6 +8,18 @@ Data stays readable by stock restic/rustic with the password: there is no lock-i
 Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/HEAD`, `vols/<name>/TRASH` and
 `vols/<name>/bases/`.
 
+HEAD also says what its tree holds, so a disk or a pull can be sized from `status --json` alone (`head.declared_bytes` and
+`head.declared_files`), without opening the repository:
+
+- `declared_bytes` is the sum of the regular files' sizes: a sparse file at its full length, a hard link at each of its
+  names, and a file that changed while a push read it at the size that was read. (A snapshot that an older client pushed
+  can be off by such a file, and by the lengths of its symlinks' targets, until the next full push.)
+- `declared_files` counts the entries that aren't directories, symlinks included.
+- **Missing means unknown, never 0.** HEAD has both or neither. It has neither after a commit by an older client, or when
+  the size couldn't be told; the next push sets them again, and so does the next `rm`, `restore`, sub-path push or merge
+  after an older client's HEAD.
+- They are what the client that committed says, not a check of what is stored.
+
 ## Setup
 
 ```bash
@@ -256,7 +268,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   the choice would be a guess. `--apply` then refuses (exit 1) until `--snapshot` names one.
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
   generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
-  lists every index file.
+  lists every index file, and declares what the chosen snapshot's tree holds (a dry run doesn't show it).
 - **`--json`:**
   - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot` or `fails-verification`);
   - `verify`;

@@ -2025,10 +2025,12 @@ fn changes(s: &SnapshotFile) -> u64 {
 /// square root of the repository's size, and data packs pass 95 MiB at about 4 TB). Each pack is one PUT, and a proxy in
 /// front of the storage may cap a request's body (a Cloudflare Worker: 100 MB on its Free and Pro plans).
 ///
-/// It is a target, not a bound: the packer adds a whole blob, then ends the pack if it has reached the target. A data
-/// blob is a chunk, 8 MiB at most, so a data pack stays under about 73 MiB (64 + 8, and its header). A tree blob is a
-/// whole directory (its entries with their extended attributes), which nothing splits, so a tree pack holding a huge
-/// directory can be larger than any limit: 1,024 files with 28 links and 3,840 bytes of attributes each make 110 MB.
+/// It is a target, not a bound: the packer adds a whole blob, then ends the pack if it has reached the target (or
+/// holds 10,000 blobs, or is 5 minutes old, which only make packs smaller). A data blob is a chunk, 8 MiB at most, so a
+/// data pack stays under about 73 MiB (64 + 8, and its header). A tree blob is a whole directory (its entries with
+/// their extended attributes, compressed), which nothing splits, so a tree pack holding a huge directory can be larger
+/// than any limit: 1,024 files, each with 3,840 random bytes of attributes and 28 links whose names sort far apart,
+/// make 111 MB.
 ///
 /// Set once, in the config a new repository is created with; an existing repository's config is never rewritten.
 const PACK_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -2038,6 +2040,11 @@ fn new_volume_config() -> ConfigOptions {
     ConfigOptions::default()
         .set_datapack_size_limit(bytesize::ByteSize::b(PACK_SIZE_LIMIT))
         .set_treepack_size_limit(bytesize::ByteSize::b(PACK_SIZE_LIMIT))
+}
+
+/// Create a new volume's repository (every one is made here, so every one has [`new_volume_config`]).
+fn create_volume<S>(repo: Repository<S>, creds: &Credentials) -> rustic_core::RusticResult<Repository<rustic_core::OpenStatus>> {
+    repo.init(creds, &KeyOptions::default(), &new_volume_config())
 }
 
 /// A NEW volume's password is at least this many bytes (UTF-8, String::len; the same unit as the threshold at which a
@@ -2107,7 +2114,7 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
             let forced: Option<String> = None;
             let created = match forced {
                 Some(text) => Err(anyhow!("{text}")),
-                None => repo.init(&s.c.creds(), &KeyOptions::default(), &new_volume_config()).map(|_| ()).map_err(|e| anyhow!("init: {e}")),
+                None => create_volume(repo, &s.c.creds()).map(|_| ()).map_err(|e| anyhow!("init: {e}")),
             };
             match created {
                 Ok(()) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
@@ -5933,19 +5940,28 @@ mod repo_tests {
     #[test]
     fn a_new_volume_caps_its_packs() {
         let be: std::sync::Arc<dyn rustic_core::WriteBackend> = std::sync::Arc::new(Mem::default());
-        let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &rustic_core::RepositoryBackends::new(be, None)).unwrap()
-            .init(&Credentials::password("unit-pw"), &KeyOptions::default(), &new_volume_config()).unwrap();
+        let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &rustic_core::RepositoryBackends::new(be, None)).unwrap();
+        // (the function init creates with)
+        let repo = create_volume(repo, &Credentials::password("unit-pw")).unwrap();
         let c = repo.config();
         assert_eq!(c.datapack_size_limit, Some(67_108_864));
         assert_eq!(c.treepack_size_limit, Some(67_108_864));
     }
 
     /// The cap is what ends a data pack: with the starting target raised to 256 MiB (as a volume of many TB would have
-    /// grown to), 80 MB of new data goes into packs of at most 64 MiB plus one 8 MiB chunk and the header; the same
-    /// push without the cap writes it all as one larger pack (so the check can tell).
+    /// grown to), the largest pack of 80 MB of new data is 64 MiB plus at most one 8 MiB chunk and the header; the same
+    /// push without the cap makes a larger one (so the check can tell). Data only: the tree limit's enforcement is
+    /// rustic's same code, not exercised here.
     #[test]
     fn the_cap_ends_a_data_pack_whose_target_is_larger() {
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("sbcloud-unit-packcap-{}", std::process::id()));
+        let _gone = Gone(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // (random, so nothing compresses or repeats)
@@ -5966,10 +5982,10 @@ mod repo_tests {
             packs.iter().map(|(_, n)| *n).max().unwrap()
         };
         let (capped, uncapped) = (largest(new_volume_config()), largest(ConfigOptions::default().set_datapack_size_limit(bytesize::ByteSize::gib(1))));
-        let _ = std::fs::remove_dir_all(&dir);
+        // (a pack open for 5 minutes ends too, whatever its size: a push that slow makes either check fail)
         let bound = 73 * 1024 * 1024;
-        assert!((67_108_864..=bound).contains(&capped), "the largest pack is {capped} bytes with the cap");
-        assert!(uncapped > bound, "without the cap the largest pack is only {uncapped} bytes: this test can't tell");
+        assert!((67_108_864..=bound).contains(&capped), "the largest pack is {capped} bytes with the cap (or the push took over 5 minutes)");
+        assert!(uncapped > bound, "without the cap the largest pack is only {uncapped} bytes: this test can't tell (or the push took over 5 minutes)");
     }
 
     /// A volume in memory: its repository and a folder state of its own.

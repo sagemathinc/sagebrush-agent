@@ -3127,20 +3127,28 @@ itemnc5() { # (#1051 Codex) unchanged pushes store no snapshot for an empty fold
 }
 
 itemnc6() { # (#1051 TESTS) a file written just before the push that stores it can't be told unchanged by its times, so the
-            # next push reads it again: once, not on every push that changes nothing. From then on the size limit keeps
-            # HEAD's version of it too; and an edit that keeps its size and mtime is still found
-  local i n t
-  for i in 1 2 3 4; do
-    [ $i != 1 ] || { head -c 300000 /dev/urandom > A/big; expect 0 $B push A || return 1; }
-    [ $i != 3 ] || sleep 2.2 # (the push before must have begun over 2 s after the file was written)
-    expect 0 $B --json push A || return 1
-    n=$(python3 -c 'import json; j=json.load(open("out.txt")); print(j["summary"].get("files_rehashed", 0) if j.get("unchanged") is True else "a commit")')
-    case "$i $n" in "1 "[1-9]*|"2 "[0-9]*|"3 "[0-9]*|"4 0") ;; *) fail "push $i after the file was written re-read: $n"; return 1;; esac
-  done
-  expect 0 $B push A --skip-larger-than 100000 || return 1
+            # next push reads it again: once, not on every push that changes nothing. From then on an edit that keeps its
+            # size and mtime is still found, and the size limit keeps HEAD's version of such a file
+  local t
+  # (settled FILE: written, pushed, and pushed again with no change until it is no longer read)
+  settled() {
+    local f=$1 i n try
+    for try in 1 2 3 4 5; do
+      head -c 300000 /dev/urandom > "$f"; expect 0 $B push A && rehashed || return 1
+      [ "$n" = 0 ] || break # (0: over 2 s between the write and the start of the push that stored it, so once more)
+    done
+    case "$n" in [1-9]*) ;; *) fail "the push after the one that stored $f re-read: $n"; return 1;; esac
+    sleep 2.2; rehashed || return 1 # (this one begins over 2 s after the file was written)
+    [ "$n" != "a commit" ] && rehashed && [ "$n" = 0 ] || { fail "a later push that changes nothing re-read: $n"; return 1; }
+  }
+  rehashed() { expect 0 $B --json push A || return 1
+    n=$(python3 -c 'import json; j=json.load(open("out.txt")); print(j["summary"].get("files_rehashed", 0) if j.get("unchanged") is True else "a commit")'); }
+  settled A/big || return 1
   t=$(python3 -c 'import os; print(os.stat("A/big").st_mtime_ns)')
   python3 -c 'import os,sys; t=int(sys.argv[1]); f=open("A/big","r+b"); f.write(b"edit"); f.close(); os.utime("A/big",ns=(t,t))' "$t" || return 1
-  expect 0 $B push A && expect 0 $B pull --to Q && cmp -s A/big Q/big || fail "an edit that kept the size and mtime wasn't pushed"
+  expect 0 $B push A && expect 0 $B pull --to Q && cmp -s A/big Q/big || { fail "an edit that kept the size and mtime wasn't pushed"; return 1; }
+  settled A/big2 && expect 0 $B push A --skip-larger-than 100000 || return 1
+  rm -rf Q && expect 0 $B pull --to Q && cmp -s A/big Q/big && cmp -s A/big2 Q/big2 || fail "a push with a size limit lost HEAD's version of a larger file"
 }
 
 itemco5() { # (#1044) the config's name isn't a content hash, so the same-size rule doesn't apply to it: a second

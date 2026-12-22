@@ -2263,7 +2263,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
             if !repair::snapshot_exists(s, hsnap)? {
                 return Err(HeadProblem(format!("HEAD names snapshot {}, which isn't in the volume", short(hsnap))).into());
             }
-            // (every push registers its folder's base, the unchanged one too: set_base refreshes bases/<client>.json's
+            // (every push registers its folder's base, the unchanged one too: set_state refreshes bases/<client>.json's
             //  time and writes it again if it is gone, so retention keeps an active folder's base, #1051 Codex)
             let unchanged_at = snap.summary.as_ref().map(|m| m.backup_start.timestamp().to_string());
             set_state(s.c, &dir, FolderState { base: hsnap.to_string(), unchanged_at, ..Default::default() })?;

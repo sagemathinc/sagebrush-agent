@@ -93,39 +93,11 @@
       "code": "std::io::Write::write_all(&mut f, bytes)"
     },
     {
-      "id": "fd-probe-dir",
+      "id": "fd-owned",
       "file": "cloud/src/main.rs",
       "treatment": "not-output",
-      "why": "a directory descriptor this code just opened with openat, owned here; not stdout or stderr",
-      "code": "let dir = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });"
-    },
-    {
-      "id": "fd-probe-read",
-      "file": "cloud/src/main.rs",
-      "treatment": "not-output",
-      "why": "a file descriptor this code just opened with openat, owned here; not stdout or stderr",
-      "code": "let f = unsafe { std::fs::File::from_raw_fd(fd) };"
-    },
-    {
-      "id": "fd-probe-write",
-      "file": "cloud/src/main.rs",
-      "treatment": "not-output",
-      "why": "a file descriptor this code just opened with openat, owned here; not stdout or stderr",
-      "code": "let mut f = unsafe { std::fs::File::from_raw_fd(fd) };"
-    },
-    {
-      "id": "fd-parent-dir",
-      "file": "cloud/src/main.rs",
-      "treatment": "not-output",
-      "why": "a directory descriptor this code just opened with open, owned here; not stdout or stderr",
-      "code": "let dir = unsafe { OwnedFd::from_raw_fd(dfd) };"
-    },
-    {
-      "id": "fd-entry",
-      "file": "cloud/src/main.rs",
-      "treatment": "not-output",
-      "why": "a file descriptor this code just opened with openat, owned here; not stdout or stderr",
-      "code": "let f = unsafe { std::fs::File::from_raw_fd(fd) };"
+      "why": "the one place a descriptor this code just opened (open or openat) is owned; one numbered 0, 1 or 2 is closed and refused, so it can never be a standard stream's",
+      "code": "let owned = (fd > 2).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });"
     },
     {
       "id": "progress",

@@ -6,7 +6,9 @@
 //
 //   node scripts/scrub-gate.mjs        the violations, one per line; exit 1 if there are any
 //
-// A seatbelt, not a parser, and it fails closed: what it can't follow is a violation. It reads each .rs file under the
+// A seatbelt, not a parser: it fails closed on the forms below, and what it can't follow among them is a violation.
+// Output built by obfuscation (a path assembled with concat! or format!, a macro that generates a print, code that
+// hides a handle behind other names) is out of its reach and left to review; so is a dependency's own output. It reads each .rs file under the
 // roots (recursively) with its comments blanked out (strings are kept, so a sink named in a string still counts), and
 // works on whole statements, whatever the line breaks. It flags:
 //   - a SINK not inside a marked statement: any mention of stdout or stderr (the functions, the types, a /dev or
@@ -30,6 +32,10 @@
 //                   `code` for it, so a changed raw site fails until the inventory is reviewed again.
 //       not-output  not stdout or stderr (a file, a hasher, a descriptor this code just opened); bound to its `code`
 //                   the same way, and with no stdout, stderr or print macro in it.
+//   - a child process (Command::, Stdio::: it inherits stdout and stderr), and a scrubber defined anywhere but
+//     backup/src/redact.rs (an inline `mod redact { .. }`, a `fn scrub..`, or another module imported as `redact`).
+//   - a scrubbed write's own arguments that name a sink (a block, closure or match arm inside the scrub call that
+//     writes elsewhere).
 //   - a TRACKED writer used anywhere in its file but in a scrubbed write, `.flush()`, its own declaration, or passed
 //     as `&mut w` to a function of the same file whose signature is a marked scrubbed one.
 // A scrubbed write scrubs every argument: a format macro (write!, writeln!) whose placeholders are all `{}` and whose
@@ -54,7 +60,7 @@ const TEST_ROOTS = ["cloud/src", "cloud/tests", "backup/src", "backup/tests"];
 
 const PRINT = /\b(?:eprintln|println|eprint|print|dbg)\b/;
 const STD = /\b(?:stdout|stderr|Stdout|Stderr|StdoutLock|StderrLock)\b|\/dev\/(?:stdout|stderr|tty|fd\/[12])\b|\/proc\/self\/fd\/[12]\b|\b(?:STDOUT_FILENO|STDERR_FILENO)\b|\b[12]\s*as\s+(?:[\w:]*::)?RawFd\b/;
-const RAW = /\bfrom_raw_fd\b|\bborrow_raw\b|\blibc::(?:write|writev|dprintf|printf|puts|fputs|fwrite)\b|\b(?:nix|rustix)::[\w:]*\b(?:write\w*|stdout|stderr)\b/;
+const RAW = /\b(?:Command|Stdio)\s*::|\bfrom_raw_fd\b|\bborrow_raw\b|\blibc::(?:write|writev|dprintf|printf|puts|fputs|fwrite)\b|\b(?:nix|rustix)::[\w:]*\b(?:write\w*|stdout|stderr)\b/;
 const WRITE_TRAIT = /\bWrite\b/;
 const MARKER = /^\/\/\s*scrub-gate:\s*([A-Za-z0-9_-]+)\s*$/;
 const HELPER = /^e?println!\("\{\}", redact::scrub\([a-z_]+\)\);$/;
@@ -494,6 +500,10 @@ export function violations(files, inventory, exists = () => true) {
             out.push(`${at}: a scrubbed site the gate can't follow`);
             return;
           }
+          // (its arguments, after the target or receiver, name no other sink: a block, closure or match arm inside the
+          //  scrub call could write anywhere)
+          const after = stmt.trimStart().slice(m[0].length);
+          if (STD.test(after) || RAW.test(after) || WRITE_TRAIT.test(after) || PRINT.test(after)) out.push(`${at}: a scrubbed write whose arguments reach another sink`);
           const lead = mk.from + (stmt.length - stmt.trimStart().length);
           const open = lead + (m[1] ? m[0].indexOf("(") : m[0].length - 1);
           const kind = m[1] ? "macro" : m[4];
@@ -505,6 +515,11 @@ export function violations(files, inventory, exists = () => true) {
         }
       }
     });
+    // (the scrubber is backup/src/redact.rs and nothing else: no inline redact module, no other fn scrub.., no other
+    //  module imported under its name)
+    if (path !== "backup/src/redact.rs") {
+      for (const m of code.matchAll(/\bmod\s+redact\s*\{|\bfn\s+scrub\w*\s*[<(]|\bas\s+redact\b/g)) out.push(`${path}:${lineOf(m.index) + 1}: a scrubber defined outside backup/src/redact.rs`);
+    }
     // (every sink outside a marked statement: the marked statements' own text blanked, so whatever else shares a line
     //  with one is still read)
     const outside = code.split("");

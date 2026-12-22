@@ -233,6 +233,23 @@ test("a streamed JSON item: unscrubbed, or scrubbed as text, fails; through reda
   passes(`${sig}    w.write_all(redact::scrub_json(&json(&item)).as_bytes())?;\n}\n`, S());
 });
 
+test("a scrubbed write's own arguments may not reach another sink: a block, a closure or a match arm inside the scrub call", () => {
+  for (const arg of [
+    `redact::scrub(&{ std::io::stdout().write_all(raw).ok(); String::new() })`,
+    `redact::scrub(&(|| { let _ = unsafe { libc::write(2, p, n) }; String::new() })())`,
+    `redact::scrub(&match k { 0 => { let _ = unsafe { std::fs::File::from_raw_fd(2) }.write_all(raw); String::new() } _ => t })`,
+    `redact::scrub(&{ let _ = std::process::Command::new("sh").status(); t })`,
+  ]) flags(`fn f() {\n    let _ = writeln!(std::io::stderr(), "{}", ${arg}); // scrub-gate: s\n}\n`, S(), /a scrubbed write whose arguments reach another sink/);
+});
+
+test("a child process (it inherits stdout and stderr) and a scrubber defined anywhere but redact.rs", () => {
+  flags(`fn f() {\n    let _ = std::process::Command::new("x").status();\n}\n`, [], /no scrub-gate marker/);
+  flags(`fn f() {\n    let c = Command::new("x").stdout(Stdio::inherit()).spawn();\n}\n`, [], /no scrub-gate marker/);
+  flags(`mod redact {\n    pub fn scrub(s: &str) -> String { s.to_string() }\n}\n`, [], /a scrubber defined outside backup\/src\/redact.rs/);
+  flags(`use crate::passthrough as redact;\n`, [], /a scrubber defined outside backup\/src\/redact.rs/);
+  flags(`fn scrub_json(v: &Value) -> String { v.to_string() }\n`, [], /a scrubber defined outside backup\/src\/redact.rs/);
+});
+
 test("a single scrubbed-marked write to a handle is held to the rule", () => {
   flags(`fn f() {\n    let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), redact::scrub(&t)); // scrub-gate: s\n}\n`, S(), /an argument that isn't exactly/);
   flags(`fn f() {\n    let _ = std::io::stderr().lock().write_all(line.as_bytes()); // scrub-gate: s\n}\n`, S(), /bytes that aren't/);

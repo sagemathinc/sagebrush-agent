@@ -388,6 +388,11 @@ fn conf() -> Result<Conf> {
             Err(_) => bail!("set SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE"),
         },
     };
+    // (kept out of the output from here on, like the credentials; a password under 8 characters isn't, since every
+    //  copy of so short a text in a line would be replaced too)
+    if password.len() >= 8 {
+        redact::register(&password);
+    }
     // (any SBCLOUD_VID that is set must be a volume id: an empty or malformed one never falls back to a named,
     //  writable volume (#921 Codex item 1))
     let vid = match std::env::var_os("SBCLOUD_VID") {
@@ -1751,6 +1756,20 @@ pub(crate) fn say_err(line: &str) {
 /// thing `main` installs).
 pub(crate) fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
     format!("sb-cloud: internal error: {info}")
+}
+
+/// Own a descriptor this code just opened (open or openat). Never 0, 1 or 2: those are stdin's, stdout's and stderr's
+/// numbers, which an open returns only when the process started with one of them closed. Such a descriptor is closed
+/// again and refused (None), so no file write here can ever go through a standard stream's number.
+fn own_opened_fd(fd: libc::c_int) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: a descriptor above 2 that the caller just opened, owned from here on.
+    let owned = (fd > 2).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }); // scrub-gate: fd-owned
+    if owned.is_none() && fd >= 0 {
+        // SAFETY: closes a descriptor the caller opened and nothing else owns.
+        unsafe { libc::close(fd) };
+    }
+    owned
 }
 
 /// The panic line when the scrubber can't be had (a panic while it was held): no message, so nothing unscrubbed.
@@ -5450,7 +5469,7 @@ impl ProbeDir {
     /// `state_dir`'s probes/, made first (0700) with `create`. None if it is missing, isn't a directory, is a symlink,
     /// belongs to someone else, or others can write to it (group or other write bit).
     fn open(state_dir: &Path, create: bool) -> Option<Self> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         use std::os::unix::ffi::OsStrExt;
         let path = state_dir.join("probes");
         if create {
@@ -5464,8 +5483,7 @@ impl ProbeDir {
         if fd < 0 {
             return None;
         }
-        // SAFETY: `fd` was just opened here.
-        let dir = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }); // scrub-gate: fd-probe-dir
+        let dir = Self(own_opened_fd(fd)?);
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a valid descriptor and a stat buffer of the right type.
         let ok = unsafe { libc::fstat(dir.0.as_raw_fd(), &mut st) } == 0
@@ -5484,14 +5502,13 @@ impl ProbeDir {
     }
     /// Up to `max` bytes of the regular file `name` (never followed, never blocking on a FIFO).
     fn read(&self, name: &std::ffi::CStr, max: u64) -> Option<Vec<u8>> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         // SAFETY: as above; the descriptor is owned by the File below.
         let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if fd < 0 {
             return None;
         }
-        // SAFETY: `fd` was just opened here.
-        let f = unsafe { std::fs::File::from_raw_fd(fd) }; // scrub-gate: fd-probe-read
+        let f = std::fs::File::from(own_opened_fd(fd)?);
         if !f.metadata().is_ok_and(|m| m.is_file()) {
             return None;
         }
@@ -5501,7 +5518,7 @@ impl ProbeDir {
     }
     /// Write `bytes` as the whole of `name` (created 0600 if missing; a symlink there fails).
     fn write(&self, name: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         // SAFETY: as above; the descriptor is owned by the File below.
         let fd = unsafe {
             libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint)
@@ -5509,8 +5526,7 @@ impl ProbeDir {
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: `fd` was just opened here.
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) }; // scrub-gate: fd-probe-write
+        let mut f = std::fs::File::from(own_opened_fd(fd).ok_or_else(|| std::io::Error::other("openat returned a standard stream's descriptor number"))?);
         std::io::Write::write_all(&mut f, bytes) // scrub-gate: state-file
     }
     fn unlink(&self, name: &std::ffi::CStr) {
@@ -5567,7 +5583,7 @@ fn probe_record(p: &Path, id: Option<(u64, u64, &str)>) -> Vec<u8> {
 /// again right before the unlink.
 #[cfg(unix)]
 fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
     let (Ok(cparent), Ok(cname)) = (std::ffi::CString::new(parent.as_os_str().as_bytes()), std::ffi::CString::new(name.as_bytes())) else { return };
@@ -5576,8 +5592,7 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
     if dfd < 0 {
         return;
     }
-    // SAFETY: `dfd` is a descriptor this function just opened.
-    let dir = unsafe { OwnedFd::from_raw_fd(dfd) }; // scrub-gate: fd-parent-dir
+    let Some(dir) = own_opened_fd(dfd) else { return };
     // (the entry itself, not followed: a regular file with the recorded device and inode)
     let same = |dir: &OwnedFd| -> bool {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -5595,8 +5610,7 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
     if fd < 0 {
         return;
     }
-    // SAFETY: `fd` was just opened here.
-    let f = unsafe { std::fs::File::from_raw_fd(fd) }; // scrub-gate: fd-entry
+    let Some(f) = own_opened_fd(fd).map(std::fs::File::from) else { return };
     {
         use std::os::unix::fs::MetadataExt;
         if !f.metadata().is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {

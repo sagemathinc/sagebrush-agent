@@ -123,6 +123,27 @@ export async function build() {
   ];
   // (a skipped seq: an entry signed for seq + 1)
   { const save = seq; seq = save + 1; chain.push({ name: "a skipped seq", entries: honest, append: next(N, nId, "policy", { policy: { require_native_for_widening: true } }), expect: "chain_fork" }); seq = save; }
+  // (what only a newer client writes: unsupported_op once its signer, signature and place are checked, else as any entry)
+  {
+    const own = { policy: { require_native_for_widening: true } };
+    const forged = (t) => { const e = JSON.parse(t); e.sig = b64(new Uint8Array(64)); return canonText(e); };
+    const add = (name, append, expect) => chain.push({ name, entries: honest, append, expect });
+    add("an unknown op by a current device", next(N, nId, "promote", { level: 1 }), "unsupported_op");
+    add("an unknown op by the recovery key", next(R2, null, "promote", {}, "recovery"), "unsupported_op");
+    add("an unknown op by the spent recovery key", next(R, null, "promote", {}, "recovery"), "recovery_key_mismatch");
+    add("an unknown op by a device not in the chain", next(H, id(26), "promote", {}), "device_unknown");
+    add("an unknown op with a bad signature", forged(next(N, nId, "promote", {})), "bad_signature");
+    add("an unknown op on another predecessor", next(N, nId, "promote", { prev: "A".repeat(43) }), "chain_fork");
+    add("an unknown op named like an object's own property", next(N, nId, "constructor", {}), "unsupported_op");
+    add("an op that couldn't be one", next(N, nId, "__proto__", {}), "bad_form");
+    add("an op that isn't a string", next(N, nId, ["policy"], own), "bad_form");
+    add("an unknown op without a sign-in time", next(N, nId, "promote", { auth_time_ms: null }), "bad_form");
+    add("an unknown field on a known op", next(N, nId, "policy", { ...own, why: 1 }), "unsupported_op");
+    add("an unknown field on a known op, its own field missing", next(N, nId, "policy", { why: 1 }), "bad_form");
+    add("another op's field on a known op", next(N, nId, "policy", { ...own, remove: bId }), "bad_form");
+    add("an unknown field on a device's op, by the recovery key", next(R2, null, "policy", { ...own, why: 1 }, "recovery"), "device_unknown");
+    add("an unknown field on an add the new device didn't countersign", txt(sealAdd(signer(N, nId), body("add", { device: dev(keyFromSeed(seed(27)), id(27), "native"), why: 1 }), N, N2)), "bad_signature");
+  }
 
   // ---- 5. service keys over half-open intervals (§1.7)
   const sv = (sid, k) => ({ kind: "service", id: sid, alg: "ed25519", key: k.key });
@@ -680,7 +701,7 @@ export async function build() {
     onHonest("bind: an e2e purpose without the account", N, nId, "bind", bindAt(nId, b1, [CS(C), ES(E3)]), "bad_form"),
     onHonest("bind: the account without an e2e purpose", N, nId, "bind", bindAt(nId, b1, [CS(C)], { account }), "bad_form"),
     onHonest("bind: no request digest", N, nId, "bind", bindAt(nId, b1, [CS(C)], { request: undefined }), "bad_form"),
-    onHonest("bind: d1.1's chain_seq and chain_hash (removed forms)", N, nId, "bind", bindAt(nId, b1, [CS(C)], { chain_seq: headAt.seq, chain_hash: headAt.hash }), "bad_form"),
+    onHonest("bind: d1.1's chain_seq and chain_hash (removed forms)", N, nId, "bind", bindAt(nId, b1, [CS(C)], { chain_seq: headAt.seq, chain_hash: headAt.hash }), "unsupported_op"),
   );
   // (the removed device on the transfers' removed chain: the browser device removed at the honest chain's next seq)
   push(enc(removedChain[removedChain.length - 1]));
@@ -747,7 +768,7 @@ export async function build() {
     onRepo("repo: a repo id in upper-case hex", N, nId, { ...repoAt("machine-c", 4, fpA), repo_id: repoId(4).toUpperCase() }, "bad_form"),
     onRepo("repo: a repo id of 63 hex digits", N, nId, { ...repoAt("machine-c", 4, fpA), repo_id: repoId(4).slice(1) }, "bad_form"),
     onRepo("repo: a key_fp that isn't 32 bytes", N, nId, { ...repoAt("machine-c", 4, fpA), key_fp: fpA.slice(1) }, "bad_form"),
-    onRepo("repo: an extra field", N, nId, repoAt("machine-c", 4, fpA, { key: b64(repoKeyBytes(34)) }), "bad_form"),
+    onRepo("repo: an extra field", N, nId, repoAt("machine-c", 4, fpA, { key: b64(repoKeyBytes(34)) }), "unsupported_op"),
     // (the control plane's case: a service key signs no chain entry, so it can neither set nor replace a binding)
     { name: "repo: signed with a service key", entries: repoChain, append: rawSeal("sb.device-chain.v1", { kind: "service", id: s1Id, alg: "ed25519", key: S1.key },
       body("repo", repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 })), S1), expect: "bad_signature" },

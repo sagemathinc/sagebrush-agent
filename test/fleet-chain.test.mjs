@@ -8,6 +8,7 @@ import {
   serviceKeyAt, newRecoveryCode, readCode, recoveryKey, showCode,
 } from "../lib/fleet/index.mjs";
 import { seal as sealAsync } from "../lib/fleet/core/envelope.mjs";
+import { canonText } from "../lib/fleet/core/canonical.mjs";
 
 const AUD = "https://dev.sagebrush.space";
 const code = async (fn) => { try { await fn(); } catch (e) { if (e instanceof FleetError) return e.code; throw e; } return "ok"; };
@@ -207,4 +208,103 @@ test("a chain is bound to its own fleet and audience: another context can't exte
   assert.equal(await code(() => replay(c.entries, c.ctx, { fleet: newId(), aud: AUD, seq: 0, hash: c.state.hashes[0] })), "chain_fork");
   assert.equal(await code(() => replay(c.entries, c.ctx, { fleet: c.fleet, aud: "https://sagebrush.space", seq: 0, hash: c.state.hashes[0] })), "chain_fork");
   assert.equal((await replay(c.entries, c.ctx, { fleet: c.fleet, aud: AUD, seq: 1, hash: c.state.head })).seq, 1);
+});
+
+// ---- what a newer client writes: unsupported_op (update), never bad_form (damaged), and only once the entry is known to
+// be signed by the chain's own keys at its next position
+
+const POLICY = { policy: { require_native_for_widening: true } };
+/** A fleet of a native device (which signs), a browser one, and a removed one; its recovery key. */
+async function fleetOf() {
+  const c = chain(), nat = c.dev("native"), b1 = c.dev("browser"), gone = c.dev("browser"), rec = key();
+  await c.genesis(nat, rec);
+  await c.push(c.add(nat, b1));
+  await c.push(c.add(nat, gone));
+  await c.push(c.sign(nat, "remove", { remove: gone.id, regrants: [] }));
+  const get = (bytes, ctx = c.ctx) => code(() => apply(c.state, bytes, ctx));
+  return { c, nat, b1, gone, rec, get };
+}
+const edit = (bytes, fn) => { const e = JSON.parse(new TextDecoder().decode(bytes)); fn(e); return new TextEncoder().encode(canonText(e)); };
+
+test("an unknown op: unsupported_op from any current device or the current recovery key, whatever its fields; the chain doesn't advance", async () => {
+  const { c, nat, b1, rec, get } = await fleetOf();
+  const before = c.state, bytes = c.sign(nat, "promote", { level: { any: ["thing"] }, device: null });
+  assert.equal(await get(bytes), "unsupported_op");
+  assert.equal(await get(c.sign(b1, "promote", {})), "unsupported_op", "a browser device");
+  assert.equal(await get(await c.signRecovery(rec, "promote", {})), "unsupported_op", "the recovery key");
+  assert.equal(await get(c.sign(nat, "constructor", {})), "unsupported_op", "a well-formed name, never an object's own property");
+  // (never skipped: a chain holding it is refused whole, with or without a pin before it, and what follows doesn't apply)
+  const after = seal("sb.device-chain.v1", c.signerOf(nat), { fleet: c.fleet, aud: AUD, seq: before.seq + 2, prev: sha256b64(bytes), op: "policy", at_ms: 1, auth_time_ms: 1, ...POLICY }, nat.k);
+  for (const pin of [null, { seq: before.seq, hash: before.head }]) assert.equal(await code(() => replay([...c.entries, bytes, after], c.ctx, pin)), "unsupported_op");
+  assert.equal(await get(after), "chain_fork");
+  assert.equal(c.state, before);
+  assert.deepEqual([before.seq, before.hashes.length], [3, 4]);
+  await c.push(c.sign(nat, "policy", POLICY)); // (the state it was refused against still extends)
+});
+
+test("an unknown op whose signer, signature or place doesn't check says nothing about a version", async () => {
+  const { c, nat, b1, gone, get } = await fleetOf();
+  const good = c.sign(nat, "promote", {});
+  assert.equal(await get(edit(good, (e) => { e.sig = b64(new Uint8Array(64)); })), "bad_signature");
+  assert.equal(await get(edit(good, (e) => { e.body.level = 2; })), "bad_signature", "changed after signing");
+  assert.equal(await get(c.sign({ id: nat.id, k: { ...b1.k, key: nat.k.key } }, "promote", {})), "bad_signature", "another key in the device's name");
+  assert.equal(await get(c.sign(gone, "promote", {})), "device_unknown", "a removed device");
+  assert.equal(await get(c.sign(c.dev("native"), "promote", {})), "device_unknown", "a device never enrolled");
+  assert.equal(await get(await c.signRecovery(key(), "promote", {})), "recovery_key_mismatch", "another recovery key");
+  assert.equal(await get(c.sign(nat, "promote", { seq: c.state.seq + 2 })), "chain_fork");
+  assert.equal(await get(c.sign(nat, "promote", { seq: c.state.seq })), "chain_fork");
+  assert.equal(await get(c.sign(nat, "promote", { prev: c.state.hashes[0] })), "chain_fork");
+  // (the service's sign-in check holds for it too)
+  assert.equal(await get(good, { ...c.ctx, checkAuthTime: true, now: 1001 + 15 * 60_000 }), "stale_auth");
+  assert.equal(await get(good, { ...c.ctx, checkAuthTime: true, now: 1000 }), "unsupported_op");
+});
+
+test("an op that couldn't be one, or an unknown op without the fields every op has, is a damaged entry", async () => {
+  const { c, nat, get } = await fleetOf();
+  for (const op of ["__proto__", "hasOwnProperty", "Promote", "", " promote", "promote\n", "9x", "a".repeat(33), 7, null, true, ["policy"], {}]) assert.equal(await get(c.sign(nat, op, {})), "bad_form", JSON.stringify(op));
+  assert.equal(await get(c.sign(nat, "a".repeat(32), {})), "unsupported_op");
+  for (const f of ["op", "seq", "prev", "at_ms", "auth_time_ms"]) {
+    const { [f]: _, ...body } = JSON.parse(new TextDecoder().decode(c.sign(nat, "promote", {}))).body;
+    assert.equal(await get(seal("sb.device-chain.v1", c.signerOf(nat), body, nat.k)), "bad_form", `no ${f}`);
+  }
+  for (const bad of [{ seq: "4" }, { seq: -1 }, { prev: 7 }, { at_ms: "1000" }, { auth_time_ms: -1 }]) assert.equal(await get(c.sign(nat, "promote", bad)), "bad_form", JSON.stringify(bad));
+});
+
+test("an unknown field beside a known op's own: unsupported_op; a missing, bad or misplaced known field stays bad_form", async () => {
+  const { c, nat, b1, gone, rec, get } = await fleetOf();
+  const before = c.state;
+  assert.equal(await get(c.sign(nat, "policy", { ...POLICY, why: 1 })), "unsupported_op");
+  assert.equal(await get(c.sign(nat, "policy", { ...POLICY, constructor: 1 })), "unsupported_op");
+  assert.equal(await get(edit(c.sign(nat, "policy", { ...POLICY, why: 1 }), (e) => { e.body.why = 2; })), "bad_signature");
+  assert.equal(await get(c.sign(gone, "policy", { ...POLICY, why: 1 })), "device_unknown");
+  assert.equal(await get(c.sign(nat, "policy", { ...POLICY, why: 1, seq: 9 })), "chain_fork");
+  assert.equal(await get(c.sign(nat, "policy", { why: 1 })), "bad_form", "its own field missing");
+  assert.equal(await get(c.sign(nat, "policy", { policy: { require_native_for_widening: 1 }, why: 1 })), "bad_form", "its own field malformed");
+  assert.equal(await get(c.sign(nat, "policy", { ...POLICY, remove: b1.id })), "bad_form", "another op's field");
+  assert.equal(await get(c.sign(nat, "policy", { ...POLICY, remove: b1.id, why: 1 })), "bad_form", "another op's field beside an unknown one");
+  assert.equal(await get(c.sign(nat, "policy", { policy: { ...POLICY.policy, why: 1 } })), "bad_form", "inside a known field");
+  assert.equal(await get(c.sign(nat, "genesis", { device: nat.entry, recovery_key: { alg: "ed25519", key: b64(rec.raw) }, why: 1 })), "bad_form", "one genesis");
+  // (a known op keeps its signer kind, and an add its second signature)
+  const nd = c.dev("browser"), recover = { device: nd.entry, recovery_key: { alg: "ed25519", key: b64(key().raw) }, why: 1 };
+  assert.equal(await get(await c.signRecovery(rec, "policy", { ...POLICY, why: 1 })), "device_unknown");
+  assert.equal(await get(await c.signRecovery(rec, "recover", recover)), "unsupported_op");
+  assert.equal(await get(c.sign(nat, "recover", recover)), "recovery_key_mismatch");
+  const body = { ...JSON.parse(new TextDecoder().decode(c.add(nat, nd))).body, why: 1 };
+  assert.equal(await get(sealAdd(c.signerOf(nat), body, nat.k, nd.k)), "unsupported_op");
+  assert.equal(await get(sealAdd(c.signerOf(nat), body, nat.k, b1.k)), "bad_signature");
+  assert.equal(c.state, before);
+});
+
+test("genesis: a chain never starts with an unknown op; an unknown field on a genesis is unsupported_op once its device's signature holds", async () => {
+  const c = chain(), d = c.dev("native"), rec = key(), first = (op, extra, k = d.k) => seal("sb.device-chain.v1", c.signerOf(d),
+    { fleet: c.fleet, aud: AUD, seq: 0, prev: "", op, at_ms: 1000, auth_time_ms: 1000, device: d.entry, recovery_key: { alg: "ed25519", key: b64(rec.raw) }, ...extra }, k);
+  const get = (bytes) => code(() => apply(null, bytes, c.ctx));
+  assert.equal(await get(first("genesis", {})), "ok");
+  assert.equal(await get(first("promote", {})), "bad_form");
+  assert.equal(await get(first("genesis", { why: 1 })), "unsupported_op");
+  assert.equal(await get(first("genesis", { why: 1 }, key())), "bad_signature");
+  assert.equal(await get(first("genesis", { why: 1, seq: 1 })), "chain_fork");
+  assert.equal(await get(first("genesis", { why: 1, recovery_key: null })), "bad_form");
+  assert.equal(await get(first("genesis", { why: 1, recovery_key: null }, key())), "bad_form", "its form is checked before the key it names is used");
+  assert.equal(await get(first("genesis", { remove: d.id })), "bad_form");
 });

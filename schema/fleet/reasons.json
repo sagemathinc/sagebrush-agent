@@ -9,6 +9,12 @@
       "meaning": "a header, body or signed object isn't in its exact form"
     },
     {
+      "name": "unsupported_op",
+      "owner": "service",
+      "status": 400,
+      "meaning": "a device-chain entry, signed by a key the chain names and in its place, has an op or a field this version doesn't know: a newer client wrote it, so update"
+    },
+    {
       "name": "bad_audience",
       "owner": "service",
       "status": 401,

@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 from .core import b64, check_public_key, concat, is_id, key_id, refuse, sha256, sha256b64, unb64, verify_strict
-from .envelope import body_validator, open_envelope
+from .envelope import body_validator, open_envelope, schemas
 
 RANK = {"browser": 1, "native": 2}
 # (a signed write's sign-in: at most 15 minutes old and at most the 5-minute clock skew ahead, as lib/fleet/core's
@@ -17,6 +17,8 @@ DAY = 24 * 3600_000
 # (each purpose's one alg, device-binding-and-browser-channel-d1.md §2: an e2e-kem key is X25519, so it never signs)
 PURPOSE_ALG = {"channel-sign": "ed25519", "e2e-sign": "ed25519", "e2e-kem": "x25519"}
 SAFE = 2**53 - 1
+# (a name a newer client's op could have; the rule for adding an op or a field is in chain.mjs, beside its WORD)
+WORD = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 
 def _safe_int(v) -> bool:
@@ -104,6 +106,24 @@ def tier_of(state: ChainState, signer) -> str:
     return "native" if signer["kind"] == "recovery" else state.devices[signer["id"]].tier
 
 
+def _check_body(body):
+    """None when this version knows all of the body, else "an op" or "a field" that only a newer client writes."""
+    fields = {s["properties"]["op"]["const"]: set(s["properties"]) for s in schemas().fleet["$defs"]["device-chain"]["oneOf"]}
+    op = body.get("op")
+    if not isinstance(op, str) or op not in fields:
+        if not isinstance(op, str) or not WORD.fullmatch(op):
+            refuse("bad_form", "not an op")
+        body_validator("count")(body.get("seq"))
+        if not isinstance(body.get("prev"), str):
+            refuse("bad_form", "no prev")
+        body_validator("ms")(body.get("at_ms"))
+        body_validator("ms")(body.get("auth_time_ms"))
+        return "an op"
+    used = set().union(*fields.values())  # (another op's field is misplaced here, not new: the schema refuses it)
+    body_validator("device-chain")({k: v for k, v in body.items() if k in used})
+    return "a field" if any(k not in used for k in body) else None
+
+
 def apply(state: ChainState | None, data: bytes, ctx):
     """One entry's bytes against `state` (None before genesis). ctx: { aud, fleet, now?, check_auth_time? }."""
     if state is not None and state.aud != ctx["aud"]:
@@ -118,7 +138,7 @@ def apply(state: ChainState | None, data: bytes, ctx):
             dev = body.get("device")
             if body.get("op") != "genesis" or signer["kind"] != "device" or not isinstance(dev, dict) or signer["id"] != dev.get("id"):
                 refuse("bad_form", "a chain starts with genesis")
-            body_validator("device-chain")(body)
+            _check_body(body)
             raw = raw_key(dev)
             if key_id("ed25519", raw) != signer["key"]:
                 refuse("bad_signature")
@@ -136,7 +156,7 @@ def apply(state: ChainState | None, data: bytes, ctx):
 
     env = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})
     body, signer = env["body"], env["signer"]
-    body_validator("device-chain")(body)
+    newer = _check_body(body)
     if ctx.get("check_auth_time"):
         now = ctx["now"]
         if not (now - body["auth_time_ms"] <= AUTH_MAX_AGE_MS and body["auth_time_ms"] <= now + AUTH_SKEW_MS):
@@ -147,6 +167,14 @@ def apply(state: ChainState | None, data: bytes, ctx):
         refuse("bad_form", "one genesis")
     if body.get("seq") != seq or not _safe_int(body.get("seq")) or body.get("prev") != (state.head if state is not None else ""):
         refuse("chain_fork", "not the next entry")
+    if newer == "a field":
+        # (a known op's signer kind, and an add's second signature, hold whatever else the entry carries)
+        if (body["op"] == "recover") != (signer["kind"] == "recovery"):
+            refuse("recovery_key_mismatch" if body["op"] == "recover" else "device_unknown")
+        if body["op"] == "add" and not verify_strict(raw_key(body["device"]), env["signed"], env["sig2"]):
+            refuse("bad_signature", "the new device's countersignature")
+    if newer:
+        refuse("unsupported_op", f"{newer} this version doesn't know: update Sagebrush")
 
     devices = dict(state.devices) if state is not None else {}
     recovery = state.recovery if state is not None else None

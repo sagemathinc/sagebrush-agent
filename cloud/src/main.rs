@@ -1535,27 +1535,27 @@ fn refuse_incomplete_ids(s: &Session, head: Option<&str>, base: Option<&str>) ->
 /// whole but can't be read is an error, never "none": a check that a passing network failure turns off is no check.
 fn snapshot_if_readable(s: &Session, id: &str) -> Result<Option<SnapshotFile>> {
     let couldnt = |e: String| anyhow!("couldn't read snapshot {} to check it: {e}; nothing was changed", short(id));
-    with_ids!(s, r => {
-        let read = || -> Result<SnapshotFile> {
-            #[cfg(feature = "test-index-hooks")]
-            if std::env::var_os("SBCLOUD_TEST_SNAPSHOT_READ_FAIL").is_some() {
-                bail!("the read failed (test hook)");
-            }
-            snapshot(r, id)
-        };
-        if let Ok(snap) = read() {
+    // (hooks build only: reading a snapshot whose id begins with the value fails)
+    #[cfg(feature = "test-index-hooks")]
+    let fails = std::env::var("SBCLOUD_TEST_SNAPSHOT_READ_FAIL").is_ok_and(|v| id.starts_with(&v));
+    #[cfg(not(feature = "test-index-hooks"))]
+    let fails = false;
+    if !fails {
+        if let Ok(snap) = with_ids!(s, r => snapshot(r, id)) {
             return Ok(Some(snap));
         }
-        let file = format!("{}snapshots/{id}", repair::repo_dir(s.c));
-        match rt().block_on(async { s.op.read(&file).await }) {
-            // (only a full id names a file)
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound && id.len() == 64 => Ok(None),
-            Err(e) => Err(couldnt(e.to_string())),
-            Ok(data) if !named_by_content(id, &data.to_vec()) => Ok(None),
-            // (the file is whole, so the first read failed for another reason: once more, and its error counts)
-            Ok(_) => read().map(Some).map_err(|e| couldnt(format!("{e:#}"))),
-        }
-    })
+    }
+    let file = format!("{}snapshots/{id}", repair::repo_dir(s.c));
+    match rt().block_on(async { s.op.read(&file).await }) {
+        // (only a full id names a file)
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound && id.len() == 64 => Ok(None),
+        Err(e) => Err(couldnt(e.kind().to_string())),
+        Ok(data) if !named_by_content(id, &data.to_vec()) => Ok(None),
+        Ok(_) if fails => Err(couldnt("the read failed (test hook)".into())),
+        // (the file is whole, so the first read failed for another reason: once more, past the local cache, whose copy may
+        //  be the damaged one; and now its error counts)
+        Ok(_) => s.c.open_uncached().and_then(|r| snapshot(&r, id)).map(Some).map_err(|e| couldnt(format!("{e:#}"))),
+    }
 }
 
 /// Whether `data` is what a repository file named `id` was written with: the name is its SHA-256.

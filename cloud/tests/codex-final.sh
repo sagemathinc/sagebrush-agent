@@ -3026,8 +3026,8 @@ itemof11() { # (#1094) a HEAD naming a failed push's snapshot, against folders t
 }
 
 itemof12() { # (#1094 Codex) a check that couldn't read the snapshot it checks refuses: a folder pulled from a failed push's
-             # snapshot by an older client, whose snapshot reads fail each time though the file is there, isn't pushed; a
-             # snapshot file that is damaged is still left to the command's own handling
+             # snapshot by an older client isn't pushed when reads of that snapshot fail each time though its file is there:
+             # neither while HEAD names it, nor, with --force, once HEAD is the good one and only the folder's base is it
   [ "$(id -u)" != 0 ] || { echo "(of12) skipped as root"; return 0; }
   needhooks || return 1
   local good bad g rc h f
@@ -3035,12 +3035,16 @@ itemof12() { # (#1094 Codex) a check that couldn't read the snapshot it checks r
   mkdir W && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to W > of.out 2> of.err || { tail -n 2 of.err; fail "the old client's pull failed"; return 1; }
   h=$(s3 get HEAD) && echo edit > W/edit || return 1
   for f in "" --force; do
-    SBCLOUD_TEST_SNAPSHOT_READ_FAIL=1 $SBH push W $f > of.out 2> of.err; rc=$?
+    SBCLOUD_TEST_SNAPSHOT_READ_FAIL=$bad $SBH push W $f > of.out 2> of.err; rc=$?
     [ $rc = 1 ] && grep -q "couldn't read snapshot" of.err || { tail -n 2 of.err; fail "push $f with a snapshot it couldn't read exited $rc, wanted 1 and the reason"; return 1; }
     [ "$(s3 get HEAD)" = "$h" ] || { fail "push $f with a snapshot it couldn't read moved HEAD"; return 1; }
   done
   $B push W > of.out 2> of.err; rc=$?
   [ $rc = 5 ] || { tail -n 2 of.err; fail "push onto the failed push's snapshot exited $rc, wanted 5"; return 1; }
+  s3 put HEAD good.head && h=$(s3 get HEAD) || return 1
+  SBCLOUD_TEST_SNAPSHOT_READ_FAIL=$bad $SBH push W --force > of.out 2> of.err; rc=$?
+  [ $rc = 1 ] && grep -q "couldn't read snapshot $(echo "$bad" | cut -c1-8)" of.err || { tail -n 2 of.err; fail "push --force with a base it couldn't read exited $rc, wanted 1 and the reason"; return 1; }
+  [ "$(s3 get HEAD)" = "$h" ] || { fail "push --force with a base it couldn't read moved HEAD"; return 1; }
 }
 
 # ---------- the per-file push report (#1082 PR i) ----------

@@ -1,92 +1,99 @@
-//! The test-root sweep (tests/common/mod.rs) removes only what it made: a directory named exactly `sbb-run-<pid>` (the
-//! pid canonical decimal), holding its marker, whose process is gone. Look-alike names, a missing or wrong marker, a
-//! symlink (to a real root or anywhere), a live process's root and anything else are kept.
+//! The test root (tests/common/mod.rs): made new and private under a name nothing else holds, and removed at exit only
+//! if the path is still that very directory. Nothing else in the temp dir is touched.
 
-use std::{fs, os::unix::fs::symlink, path::Path, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    process::Command,
+};
 
 mod common;
-use common::{make_root, root_pid, sweep_dead_roots, tmpdir};
+use common::{make_root, remove_if_same, this_root, tmpdir};
 
-/// A pid that was just used and is gone (a child run to completion).
-fn dead_pid() -> u32 {
-    let mut c = Command::new("true").spawn().unwrap();
-    let pid = c.id();
-    c.wait().unwrap();
-    pid
-}
-
-fn root_with_marker(base: &Path, name: &str, marker: Option<&str>) {
-    fs::create_dir_all(base.join(name)).unwrap();
-    fs::write(base.join(name).join("payload"), b"x").unwrap();
-    if let Some(m) = marker {
-        fs::write(base.join(name).join(".sbb-test-root"), m).unwrap();
-    }
-}
-
+/// A name already taken, by a directory, a link (to a directory elsewhere) or a file, is skipped: none of them is
+/// used or changed, and the root is made under the next free name, mode 0700.
 #[test]
-fn root_names_are_exact() {
-    assert_eq!(root_pid("sbb-run-123"), Some(123));
-    for name in ["sbb-run-+123", "sbb-run-0123", "sbb-run-00", "sbb-run-0", "sbb-run--5", "sbb-run-123x", "sbb-run-", "sbb-run- 12", "sbb-other-123", "xsbb-run-123"] {
-        assert_eq!(root_pid(name), None, "{name}");
-    }
-}
-
-#[test]
-fn the_sweep_removes_only_a_dead_root_it_made() {
-    let base = tmpdir("sweep");
-    let (d1, d2, d3) = (dead_pid(), dead_pid(), dead_pid());
-    let mine = format!("sbb-run-{d1}");
-    root_with_marker(&base, &mine, Some(&mine));
-    // (look-alikes of a dead pid, each with a marker naming itself)
-    for name in [format!("sbb-run-+{d1}"), format!("sbb-run-0{d1}"), format!("sbb-run-{d1}x")] {
-        root_with_marker(&base, &name, Some(&name));
-    }
-    // (the right name, but no marker, or a marker that doesn't name it)
-    let unmarked = format!("sbb-run-{d2}");
-    root_with_marker(&base, &unmarked, None);
-    let wrong = format!("sbb-run-{d3}");
-    root_with_marker(&base, &wrong, Some("someone else's"));
-    // (a symlink with a root's name, to a directory that looks like a dead root: neither followed nor removed)
-    let target = base.join("target-dir");
-    fs::create_dir_all(&target).unwrap();
-    let linked = format!("sbb-run-{}", dead_pid());
-    fs::write(target.join(".sbb-test-root"), &linked).unwrap();
-    symlink(&target, base.join(&linked)).unwrap();
-    // (a live process's root: pid 1 always exists)
-    root_with_marker(&base, "sbb-run-1", Some("sbb-run-1"));
-    // (unrelated)
-    root_with_marker(&base, "sbb-weed-1-2", None);
-
-    sweep_dead_roots(&base);
-
-    assert!(!base.join(&mine).exists(), "the dead root this code made was removed");
-    for kept in [format!("sbb-run-+{d1}"), format!("sbb-run-0{d1}"), format!("sbb-run-{d1}x"), unmarked, wrong, "sbb-run-1".into(), "sbb-weed-1-2".into()] {
-        assert!(base.join(&kept).join("payload").exists(), "{kept} was touched");
-    }
-    assert!(fs::symlink_metadata(base.join(&linked)).unwrap().file_type().is_symlink(), "the symlink was removed");
-    assert!(target.join(".sbb-test-root").exists(), "the symlink was followed");
-}
-
-/// A root is always made new: one already there is refused, so its marker is never written through a link someone left
-/// in it (symbolic or hard) to an unrelated file, whose contents stay as they were.
-#[test]
-fn a_root_is_made_new_and_its_marker_never_written_through_a_link() {
+fn a_taken_name_is_skipped_and_left_alone() {
     let base = tmpdir("make");
-    let r = make_root(&base, "sbb-run-777").unwrap();
-    assert_eq!(fs::read_to_string(r.join(".sbb-test-root")).unwrap(), "sbb-run-777");
-    assert!(make_root(&base, "sbb-run-777").is_err(), "an existing root is refused");
     let victim = base.join("victim");
-    for (name, link) in [("sbb-run-778", "symlink"), ("sbb-run-779", "hardlink")] {
-        fs::write(&victim, b"unrelated").unwrap();
-        fs::create_dir(base.join(name)).unwrap();
-        if link == "symlink" {
-            symlink(&victim, base.join(name).join(".sbb-test-root")).unwrap();
-        } else {
-            fs::hard_link(&victim, base.join(name).join(".sbb-test-root")).unwrap();
-        }
-        assert!(make_root(&base, name).is_err(), "{link}: a pre-existing root was accepted");
-        assert_eq!(fs::read(&victim).unwrap(), b"unrelated", "{link}: the marker was written through the link");
-        fs::remove_file(base.join(name).join(".sbb-test-root")).unwrap();
-        fs::remove_file(&victim).unwrap();
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("keep"), b"victim").unwrap();
+    fs::create_dir(base.join("taken-dir")).unwrap();
+    fs::write(base.join("taken-dir").join("keep"), b"dir").unwrap();
+    symlink(&victim, base.join("taken-link")).unwrap();
+    fs::write(base.join("taken-file"), b"file").unwrap();
+    let mut names = ["taken-dir", "taken-link", "taken-file", "fresh"].into_iter().map(String::from);
+    let (r, dev, ino, uid) = make_root(&base, || names.next().unwrap()).unwrap();
+    assert_eq!(r, base.join("fresh"));
+    let m = fs::symlink_metadata(&r).unwrap();
+    assert!(m.file_type().is_dir() && (m.dev(), m.ino(), m.uid()) == (dev, ino, uid));
+    assert_eq!(m.permissions().mode() & 0o777, 0o700, "private");
+    assert_eq!(fs::read_dir(&victim).unwrap().count(), 1, "nothing added to the link's target");
+    assert_eq!(fs::read(victim.join("keep")).unwrap(), b"victim");
+    assert_eq!(fs::read_dir(base.join("taken-dir")).unwrap().count(), 1, "nothing added to the taken directory");
+    assert_eq!(fs::read(base.join("taken-file")).unwrap(), b"file");
+}
+
+/// At exit the root is removed only if the path is still that very directory: a different directory or a link put in
+/// its place (even a link to the original) is left alone, and so is the original wherever it was moved.
+#[test]
+fn only_the_same_directory_is_removed() {
+    let base = tmpdir("remove");
+    let mut n = 0;
+    let (r, dev, ino, uid) = make_root(&base, || {
+        n += 1;
+        format!("root-{n}")
+    })
+    .unwrap();
+    fs::write(r.join("payload"), b"x").unwrap();
+    let moved = base.join("moved");
+    fs::rename(&r, &moved).unwrap();
+    // (another directory in its place)
+    fs::create_dir(&r).unwrap();
+    fs::write(r.join("other"), b"y").unwrap();
+    remove_if_same(&r, dev, ino, uid);
+    assert!(r.join("other").exists(), "a different directory in its place was removed");
+    fs::remove_dir_all(&r).unwrap();
+    // (a link to the original in its place)
+    symlink(&moved, &r).unwrap();
+    remove_if_same(&r, dev, ino, uid);
+    assert!(fs::symlink_metadata(&r).unwrap().file_type().is_symlink(), "the link in its place was removed");
+    assert!(moved.join("payload").exists(), "the original was removed through the link");
+    fs::remove_file(&r).unwrap();
+    // (the very directory, back in place: removed)
+    fs::rename(&moved, &r).unwrap();
+    remove_if_same(&r, dev, ino, uid);
+    assert!(fs::symlink_metadata(&r).is_err(), "the root itself was kept");
+}
+
+/// The child half of the next test: with SBB_TMP_ROOT_CHILD set, make a test directory and print the root.
+#[test]
+fn child_prints_its_root() {
+    if std::env::var_os("SBB_TMP_ROOT_CHILD").is_none() {
+        return;
     }
+    let d = tmpdir("child");
+    fs::write(d.join("payload"), b"x").unwrap();
+    assert!(this_root().is_dir());
+    println!("SBB_TEST_ROOT={}", this_root().display());
+}
+
+/// A test process's root is gone once the process exits: a child run of this binary makes one and prints it, and
+/// after the child exits the parent finds nothing there.
+#[test]
+fn the_root_is_removed_when_the_process_exits() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_prints_its_root", "--nocapture", "--test-threads=1"])
+        .env("SBB_TMP_ROOT_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "the child failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // (the harness may print the test's name on the same line first)
+    let root = stdout
+        .lines()
+        .find_map(|l| l.find("SBB_TEST_ROOT=").map(|i| l[i + "SBB_TEST_ROOT=".len()..].trim()))
+        .unwrap_or_else(|| panic!("no root printed: {stdout}"));
+    assert!(root.contains("sbb-run-"), "{root}");
+    assert!(fs::symlink_metadata(root).is_err(), "the child's root {root} is still there after it exited");
 }

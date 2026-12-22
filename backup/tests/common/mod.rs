@@ -1,106 +1,87 @@
-//! The integration tests' directories: all of one test process's under one root in the system temp dir
-//! (`sbb-run-<pid>`), removed when the process exits (an atexit handler: the harness ends through `exit`, by returning
-//! from main or by `std::process::exit`). A root left by a run that died before its handler ran (its process gone) is
-//! removed by the next run's first call, and only a root this code made: its name exactly `sbb-run-` and a pid in
-//! canonical decimal (no sign, no leading zero), a directory itself (never a symlink, never followed), holding the
-//! ownership marker this code writes into every root. Anything else in the temp dir is never touched, and a root
-//! whose process is alive (or can't be checked) is kept.
+//! The integration tests' directories: all of one test process's under one fresh, private root in the system temp
+//! dir, removed when the process exits (an atexit handler: the harness ends through `exit`, by returning from main or
+//! by `std::process::exit`). The root is made new and exclusively (mode 0700, never an existing path, whatever is
+//! there: a directory, a file or a link), under a name no other run uses; at exit, it is removed only if the path is
+//! still that very directory (same device, inode and owner), never anything put in its place. Nothing else in the
+//! temp dir is ever touched: a run that dies before its handler runs leaves its root for the job or the OS to clean.
 
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const PREFIX: &str = "sbb-run-";
-/// The marker file in every root, with its exact contents (the root's own name): proof this code made the directory.
-const MARKER: &str = ".sbb-test-root";
-static ROOT: OnceLock<PathBuf> = OnceLock::new();
+/// The root, with the identity it was made with: (path, device, inode, owner).
+static ROOT: OnceLock<(PathBuf, u64, u64, u32)> = OnceLock::new();
 
 extern "C" fn remove_root() {
-    if let Some(r) = ROOT.get() {
-        let _ = fs::remove_dir_all(r);
+    if let Some((path, dev, ino, uid)) = ROOT.get() {
+        remove_if_same(path, *dev, *ino, *uid);
     }
+}
+
+/// Remove the directory at `path` only if it is still the one with this identity (an lstat: a link or any other
+/// entry put in its place is left alone).
+pub fn remove_if_same(path: &Path, dev: u64, ino: u64, uid: u32) {
+    let Ok(m) = fs::symlink_metadata(path) else { return };
+    if m.file_type().is_dir() && m.dev() == dev && m.ino() == ino && m.uid() == uid {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+/// A fresh name for a root: `sbb-run-<pid>-<16 hex digits>`, the digits mixing the time, a counter and the pid.
+fn fresh_name() -> String {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let c = COUNT.fetch_add(1, Ordering::Relaxed);
+    let mixed = n ^ c.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (u64::from(std::process::id()) << 32);
+    format!("sbb-run-{}-{mixed:016x}", std::process::id())
+}
+
+/// Make a new private directory under `base`, named by `name()`: created exclusively (mode 0700), so a name already
+/// taken, by anything, is skipped and never used or changed; returns the path and its identity.
+pub fn make_root(base: &Path, mut name: impl FnMut() -> String) -> std::io::Result<(PathBuf, u64, u64, u32)> {
+    for _ in 0..64 {
+        let r = base.join(name());
+        match fs::DirBuilder::new().mode(0o700).create(&r) {
+            Ok(()) => {
+                let m = fs::symlink_metadata(&r)?;
+                return Ok((r, m.dev(), m.ino(), m.uid()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free name for a test root after 64 tries"))
 }
 
 fn root() -> &'static Path {
-    ROOT.get_or_init(|| {
-        let base = std::env::temp_dir();
-        sweep_dead_roots(&base);
-        let name = format!("{PREFIX}{}", std::process::id());
-        // (a root with this process's name already there is a leftover of an earlier process with the same pid: one
-        //  this code made is removed and made again; anything else stops the run rather than being written into)
-        let r = match make_root(&base, &name) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && owned_root(&base.join(&name), &name) => {
-                fs::remove_dir_all(base.join(&name)).unwrap();
-                make_root(&base, &name)
-            }
-            other => other,
-        }
-        .unwrap_or_else(|e| panic!("can't make the test root {}: {e} (remove it if it's a leftover)", base.join(&name).display()));
-        // SAFETY: registers a plain function of no arguments, run once at exit; it only removes this process's root.
-        unsafe { libc::atexit(remove_root) };
-        r
-    })
+    &ROOT
+        .get_or_init(|| {
+            let made = make_root(&std::env::temp_dir(), fresh_name).unwrap_or_else(|e| panic!("can't make a test root: {e}"));
+            // SAFETY: registers a plain function of no arguments, run once at exit; it removes only this root.
+            unsafe { libc::atexit(remove_root) };
+            made
+        })
+        .0
 }
 
-/// Make the root `base/name`: a NEW directory (create_dir: one already there, of any kind, is refused), and in it the
-/// marker, created new and never through a link (create_new, O_NOFOLLOW), holding the root's name.
-pub fn make_root(base: &Path, name: &str) -> std::io::Result<PathBuf> {
-    let r = base.join(name);
-    fs::create_dir(&r)?;
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(r.join(MARKER))?;
-    f.write_all(name.as_bytes())?;
-    Ok(r)
-}
-
-/// Whether `path` is a root this code made under `name`: a real directory (lstat), holding the marker as a regular
-/// file (lstat) whose contents are exactly `name`.
-fn owned_root(path: &Path, name: &str) -> bool {
-    let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir());
-    let marker = path.join(MARKER);
-    is_dir && fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_file()) && fs::read_to_string(&marker).is_ok_and(|t| t == name)
-}
-
-/// The pid in `name` if it is exactly `sbb-run-<pid>` with the pid in canonical decimal (what `root` makes), else None.
-pub fn root_pid(name: &str) -> Option<i32> {
-    let digits = name.strip_prefix(PREFIX)?;
-    let pid = digits.parse::<i32>().ok().filter(|&p| p > 0)?;
-    (pid.to_string() == digits).then_some(pid)
-}
-
-/// Remove every root under `base` that this code made and whose process is gone (see the module's doc).
-pub fn sweep_dead_roots(base: &Path) {
-    let Ok(entries) = fs::read_dir(base) else { return };
-    for e in entries.flatten() {
-        let name = e.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(pid) = root_pid(name) else { continue };
-        if pid as u32 == std::process::id() {
-            continue;
-        }
-        let path = e.path();
-        // (lstat on the root and its marker: a symlink, or anything but a real directory holding the marker this code
-        //  wrote with the root's own name, is never followed or removed)
-        if !owned_root(&path, name) {
-            continue;
-        }
-        // SAFETY: signal 0 sends nothing; it only asks whether the process exists.
-        let alive = unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        if !alive {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
+/// This process's root (made on first use).
+#[allow(dead_code)]
+pub fn this_root() -> PathBuf {
+    root().to_path_buf()
 }
 
 /// A new directory for one test, `<root>/<tag>-<count>-<nanoseconds>`.
 #[allow(dead_code)]
 pub fn tmpdir(tag: &str) -> PathBuf {
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let c = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let c = COUNT.fetch_add(1, Ordering::Relaxed);
     let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let d = root().join(format!("{tag}-{c}-{n}"));
     fs::create_dir_all(&d).unwrap();

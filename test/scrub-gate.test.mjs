@@ -194,6 +194,12 @@ test("a tracked writer used any other way fails: copied into, moved, or passed t
   flags(`${bind}    std::io::copy(&mut r, &mut out)?;\n}\n`, S(), /tracked writer out used where the gate can't follow/);
   flags(`${bind}    let other = out;\n}\n`, S(), /tracked writer out used where the gate can't follow/);
   flags(`${bind}    emit(&mut out, raw);\n}\n`, S(), /tracked writer out used where the gate can't follow/);
+  // (an alias of it, written raw or with write_fmt; serde_json::to_writer into it)
+  flags(`${bind}    let alias = &mut out;\n    writeln!(alias, "{}", raw)?;\n}\n`, S(), /tracked writer out used where the gate can't follow/);
+  flags(`${bind}    let alias = &mut *out;\n    alias.write_fmt(format_args!("{}", raw))?;\n}\n`, S(), /tracked writer out used where the gate can't follow/);
+  flags(`${bind}    serde_json::to_writer(&mut out, &v)?;\n}\n`, S(), /tracked writer out used where the gate can't follow/);
+  flags(`fn f(v: &Value) {\n    let _ = serde_json::to_writer(std::io::stdout(), v);\n}\n`, [], /no scrub-gate marker/);
+  flags(`fn f(m: &str) {\n    let _ = writeln!(\n        std::io::stderr(),\n        "{m}"\n    );\n}\n`, [], /no scrub-gate marker/);
   // (passed to this file's marked function: followed)
   passes(`${bind}    emit(&mut out, "x")?;\n    out.flush()\n}\nfn emit(out: &mut impl Write, x: &str) -> std::io::Result<()> { // scrub-gate: t\n    writeln!(out, "{}", redact::scrub(x))\n}\n`, [site("s", "scrubbed"), site("t", "scrubbed")]);
 });

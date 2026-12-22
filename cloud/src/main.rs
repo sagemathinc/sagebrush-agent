@@ -2021,11 +2021,16 @@ fn changes(s: &SnapshotFile) -> u64 {
 
 // ---------- commands ----------
 
-/// The largest pack a new volume writes, data and tree alike. Each pack is one PUT, and a proxy in front of the storage
-/// may cap a request's body (a Cloudflare Worker: 100 MB on its Free and Pro plans). A pack ends within one chunk (8 MiB
-/// at most) of its target, so 64 MiB keeps every PUT under about 72 MiB. Without a limit, rustic's packs grow with the
-/// square root of the repository's size and pass 95 MiB at about 4 TB. Set once, in the config a new repository is
-/// created with; an existing repository's config is never rewritten.
+/// The most a new volume's pack target grows to, data and tree alike (without a limit, rustic's targets grow with the
+/// square root of the repository's size, and data packs pass 95 MiB at about 4 TB). Each pack is one PUT, and a proxy in
+/// front of the storage may cap a request's body (a Cloudflare Worker: 100 MB on its Free and Pro plans).
+///
+/// It is a target, not a bound: the packer adds a whole blob, then ends the pack if it has reached the target. A data
+/// blob is a chunk, 8 MiB at most, so a data pack stays under about 73 MiB (64 + 8, and its header). A tree blob is a
+/// whole directory (its entries with their extended attributes), which nothing splits, so a tree pack holding a huge
+/// directory can be larger than any limit: 1,024 files with 28 links and 3,840 bytes of attributes each make 110 MB.
+///
+/// Set once, in the config a new repository is created with; an existing repository's config is never rewritten.
 const PACK_SIZE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// The config options every new volume is created with (see [`PACK_SIZE_LIMIT`]).
@@ -2035,13 +2040,85 @@ fn new_volume_config() -> ConfigOptions {
         .set_treepack_size_limit(bytesize::ByteSize::b(PACK_SIZE_LIMIT))
 }
 
+/// A NEW volume's password is at least this many bytes (UTF-8, String::len; the same unit as the threshold at which a
+/// password is registered with the scrubber): a shorter one is weak even under scrypt. A volume that already exists
+/// opens with whatever password it has.
+const MIN_NEW_PASSWORD: usize = 8;
+
+/// Whether `password` may create a new volume. (hooks build only: SBCLOUD_TEST_SHORT_PASSWORD lets a test create one
+/// with a short password, to show that such an existing volume still opens; compiled out of a release build)
+fn new_volume_password_ok(password: &str) -> Result<()> {
+    if password.len() >= MIN_NEW_PASSWORD {
+        return Ok(());
+    }
+    #[cfg(feature = "test-index-hooks")]
+    if std::env::var_os("SBCLOUD_TEST_SHORT_PASSWORD").is_some() {
+        return Ok(());
+    }
+    bail!("init: a new volume's password must be at least {MIN_NEW_PASSWORD} bytes (8 ASCII characters; SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE); nothing was created")
+}
+
+/// What init does, decided once from one read of whether the volume's config exists (`found`) and the password.
+#[derive(Debug, PartialEq)]
+enum InitAction {
+    /// The volume exists: report it; no create call at all, so a config that vanishes after the read can't lead to a
+    /// volume created here (with any password).
+    ReportExisting,
+    /// The volume doesn't exist and the password meets the new-volume minimum: create it.
+    Create,
+}
+
+/// The decision: a lookup that failed creates nothing (its error is init's); an existing volume is only reported; an
+/// absent one is checked against the minimum before anything is created.
+fn init_action(found: Result<bool>, password: &str) -> Result<InitAction> {
+    if found? {
+        return Ok(InitAction::ReportExisting);
+    }
+    new_volume_password_ok(password)?;
+    Ok(InitAction::Create)
+}
+
+/// After a create that failed: the volume is "already there" only if the store, read again after the failure, holds
+/// its config (another init created it meanwhile); otherwise the create's own error is init's. The error's text is
+/// never read: it can quote anything a backend said (rustic_core doesn't expose its error's kind).
+fn failed_create(found_now: Result<bool>, error: anyhow::Error) -> Result<()> {
+    if matches!(found_now, Ok(true)) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
     let repo = s.c.repo()?;
-    match repo.init(&s.c.creds(), &KeyOptions::default(), &new_volume_config()) {
-        Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
-        Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
-        Err(e) => bail!("init: {e}"),
+    let found = repo.config_id().map(|c| c.is_some()).map_err(|e| anyhow!("init: {e}"));
+    // (hooks build only: a test removes the volume's config here, between the check and any create)
+    #[cfg(feature = "test-index-hooks")]
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK");
+    match init_action(found, &s.c.password)? {
+        InitAction::ReportExisting => out.say(format!("volume {:?}: repository already there", s.c.name)),
+        InitAction::Create => {
+            // (hooks build only: SBCLOUD_TEST_INIT_FAIL=<text> makes the create fail with that text, so a test can show
+            //  that no wording of an error makes init report a volume that isn't there)
+            #[cfg(feature = "test-index-hooks")]
+            let forced = std::env::var("SBCLOUD_TEST_INIT_FAIL").ok();
+            #[cfg(not(feature = "test-index-hooks"))]
+            let forced: Option<String> = None;
+            let created = match forced {
+                Some(text) => Err(anyhow!("{text}")),
+                None => repo.init(&s.c.creds(), &KeyOptions::default(), &new_volume_config()).map(|_| ()).map_err(|e| anyhow!("init: {e}")),
+            };
+            match created {
+                Ok(()) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
+                Err(e) => {
+                    // (another init may have created it first, between our read and this create: read the store again)
+                    let found_now = s.c.repo().and_then(|r| r.config_id().map(|c| c.is_some()).map_err(|e| anyhow!("init: {e}")));
+                    failed_create(found_now, e)?;
+                    out.say(format!("volume {:?}: repository already there", s.c.name));
+                }
+            }
+        }
     }
     let h = s.head()?;
     out.say(match &h.head {
@@ -5536,7 +5613,8 @@ mod report_tests {
         }
     }
 
-    #[cfg(unix)]
+    // (not on macOS: APFS refuses a file name that isn't UTF-8, so the test's setup can't create one)
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn larger_than_lists_regular_files_over_the_limit_only() {
         let d = std::env::temp_dir().join(format!("sbcloud-larger-{}", std::process::id()));
@@ -5851,16 +5929,47 @@ mod repo_tests {
     /// Mem fails every removal (not as create-only storage) while set (tests holding serial() only).
     static FAIL_REMOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    /// A new volume's config caps both pack kinds at PACK_SIZE_LIMIT (the packer's target is the smaller of its
-    /// size-grown target and this limit).
+    /// A new volume's config caps both pack kinds' targets at 64 MiB: the number itself, so changing it is a decision.
     #[test]
     fn a_new_volume_caps_its_packs() {
         let be: std::sync::Arc<dyn rustic_core::WriteBackend> = std::sync::Arc::new(Mem::default());
         let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &rustic_core::RepositoryBackends::new(be, None)).unwrap()
             .init(&Credentials::password("unit-pw"), &KeyOptions::default(), &new_volume_config()).unwrap();
         let c = repo.config();
-        assert_eq!(c.datapack_size_limit, Some(PACK_SIZE_LIMIT as u32));
-        assert_eq!(c.treepack_size_limit, Some(PACK_SIZE_LIMIT as u32));
+        assert_eq!(c.datapack_size_limit, Some(67_108_864));
+        assert_eq!(c.treepack_size_limit, Some(67_108_864));
+    }
+
+    /// The cap is what ends a data pack: with the starting target raised to 256 MiB (as a volume of many TB would have
+    /// grown to), 80 MB of new data goes into packs of at most 64 MiB plus one 8 MiB chunk and the header; the same
+    /// push without the cap writes it all as one larger pack (so the check can tell).
+    #[test]
+    fn the_cap_ends_a_data_pack_whose_target_is_larger() {
+        let dir = std::env::temp_dir().join(format!("sbcloud-unit-packcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // (random, so nothing compresses or repeats)
+        let mut data = vec![0u8; 80_000_000];
+        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").unwrap(), &mut data).unwrap();
+        std::fs::write(dir.join("big"), &data).unwrap();
+        drop(data);
+        let largest = |config: ConfigOptions| {
+            let be = std::sync::Arc::new(Mem::default());
+            let backends = rustic_core::RepositoryBackends::new(be.clone(), None);
+            let repo = Repository::new(&RepositoryOptions::default().no_cache(true), &backends).unwrap()
+                .init(&Credentials::password("unit-pw"), &KeyOptions::default(), &config.set_datapack_size(bytesize::ByteSize::mib(256))).unwrap()
+                .to_indexed_ids().unwrap();
+            let paths = PathList::from_string(dir.to_str().unwrap()).unwrap().sanitize().unwrap();
+            repo.backup(&BackupOptions::default(), &paths, SnapshotFile::default()).unwrap();
+            let packs = be.list_with_size(FileType::Pack).unwrap();
+            assert!(packs.iter().map(|(_, n)| u64::from(*n)).sum::<u64>() > 80_000_000, "the data was stored");
+            packs.iter().map(|(_, n)| *n).max().unwrap()
+        };
+        let (capped, uncapped) = (largest(new_volume_config()), largest(ConfigOptions::default().set_datapack_size_limit(bytesize::ByteSize::gib(1))));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bound = 73 * 1024 * 1024;
+        assert!((67_108_864..=bound).contains(&capped), "the largest pack is {capped} bytes with the cap");
+        assert!(uncapped > bound, "without the cap the largest pack is only {uncapped} bytes: this test can't tell");
     }
 
     /// A volume in memory: its repository and a folder state of its own.
@@ -6181,7 +6290,8 @@ mod repo_tests {
         assert!(changed_since_backup(&s, &repo, &dir, &ours).unwrap(), "a deleted directory");
     }
 
-    #[cfg(unix)]
+    // (not on macOS: APFS refuses a file name that isn't UTF-8, so the test's setup can't create one)
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_folder_whose_path_is_not_utf8_is_refused_never_read_as_another() {
         use std::os::unix::ffi::OsStrExt;
@@ -6234,5 +6344,50 @@ mod repo_tests {
         assert!(!e.to_string().contains(&*v.tmp.to_string_lossy()), "the message names no folder: {e}");
         assert!(!v.c.key_cache().with_extension("pushing").exists(), "no interrupted-upload marker");
         assert_eq!(v.snapshots(), 0);
+    }
+}
+
+#[cfg(test)]
+mod new_volume_password_tests {
+    use super::*;
+
+    /// A new volume needs a password of 8 bytes or more (UTF-8, String::len: the scrubber's registration threshold),
+    /// on both sides of the boundary; the refusal names the rule, never the password.
+    /// The three ways init can go, each decided before any create: an existing volume is reported (no create call, a
+    /// short password or not); a failed lookup creates nothing; an absent volume is checked against the minimum first.
+    #[test]
+    fn init_creates_only_an_absent_volume_with_a_long_enough_password() {
+        assert_eq!(init_action(Ok(true), "sh0rt7x").unwrap(), InitAction::ReportExisting);
+        assert_eq!(init_action(Ok(true), "long-enough-pw").unwrap(), InitAction::ReportExisting);
+        assert!(init_action(Err(anyhow!("init: the store didn't answer")), "long-enough-pw").is_err());
+        assert!(init_action(Err(anyhow!("init: the store didn't answer")), "sh0rt7x").is_err());
+        let e = init_action(Ok(false), "sh0rt7x").unwrap_err().to_string();
+        assert!(e.contains("at least 8 bytes"), "{e}");
+        assert_eq!(init_action(Ok(false), "long-enough-pw").unwrap(), InitAction::Create);
+    }
+
+    /// A failed create is "already there" only when the store, read again, holds the config: never because of what
+    /// the error says ("Config file already exists" quoted by a backend, a "does not exist"), and never when the
+    /// re-read fails.
+    #[test]
+    fn a_failed_create_is_there_only_if_the_store_says_so() {
+        assert!(failed_create(Ok(true), anyhow!("the bucket does not exist")).is_ok());
+        let e = failed_create(Ok(false), anyhow!("backend: Config file already exists for `x`")).unwrap_err().to_string();
+        assert!(e.contains("Config file already exists"), "the create's own error: {e}");
+        assert!(failed_create(Err(anyhow!("init: the store didn't answer")), anyhow!("Config file already exists")).is_err());
+    }
+
+    #[test]
+    fn a_new_volume_password_is_at_least_8_bytes() {
+        assert!(new_volume_password_ok("12345678").is_ok());
+        assert!(new_volume_password_ok("éééé").is_ok(), "four two-byte characters are 8 bytes");
+        assert!(new_volume_password_ok("a longer passphrase").is_ok());
+        for short in ["", "1234567", "ééé"] {
+            let e = new_volume_password_ok(short).unwrap_err().to_string();
+            assert!(e.contains("at least 8 bytes") && e.contains("nothing was created"), "{e}");
+            if !short.is_empty() {
+                assert!(!e.contains(short), "the refusal repeated the password: {e}");
+            }
+        }
     }
 }

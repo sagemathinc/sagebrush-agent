@@ -2933,10 +2933,10 @@ itemof7() { # (#1094 Codex) repair-head --snapshot counts a failed push's snapsh
 # (of8-of10: HEAD made to name a failed push's snapshot that lacks A/x, as an older repair-head could leave it)
 partial_head() { # -> sets $good, $bad, $g
   good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])'); g=$(gen)
-  chmod 000 A/x
+  snapids > snaps0.txt; chmod 000 A/x
   SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { chmod 644 A/x; fail "the push with an unreadable file succeeded"; return 1; }
   chmod 644 A/x
-  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  bad=$(snapids | comm -13 snaps0.txt - | head -n 1)
   [ -n "$bad" ] || { fail "the failed push left no snapshot"; return 1; }
   # (the good HEAD's fields, with every index file listed: the failed push's trees are in an index file of its own)
   s3 get HEAD > good.head || return 1
@@ -3000,17 +3000,19 @@ itemof10() { # (#1094 Codex) a sub-path push while HEAD names a failed push's sn
 }
 
 itemof11() { # (#1094) a HEAD naming a failed push's snapshot, against folders that match it or could follow it: sync of a
-             # whole folder with that base and no changes, sync and pull of a sub-path folder each exit 5 and change
+             # whole folder with that base and no changes, sync and pull of sub-path folders each exit 5 and change
              # nothing; the sub-path folder still knows what it matched, and syncs once HEAD is repaired. And the
              # repaired HEAD's generation is past the failed push's place in history, with HEAD unreadable too
   [ "$(id -u)" != 0 ] || { echo "(of11) skipped as root"; return 0; }
   needhooks || return 1
   local good bad g rc cmd
-  expect 0 $B pull d --to S || return 1
-  # (the failed push also changes d, so the sub-path folder has something to follow)
+  mkdir A/e && echo e > A/e/f && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1; expect 0 $B pull e --to T || return 1
+  # (the failed push also changes d, so S has something to follow; T's subtree is the same there, and must not record
+  #  that snapshot as what it matched)
   echo more > A/d/of11 && partial_head || return 1
   mkdir W && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to W > of.out 2> of.err || { tail -n 2 of.err; fail "the old client's pull failed"; return 1; }
-  for cmd in "sync W" "sync S" "pull d --to S"; do
+  for cmd in "sync W" "sync T" "sync S" "pull d --to S"; do
     $B $cmd > of.out 2> of.err; rc=$?
     [ $rc = 5 ] || { tail -n 2 of.out of.err; fail "$cmd exited $rc, wanted 5"; return 1; }
     [ ! -e S/of11 ] || { fail "$cmd changed the folder"; return 1; }
@@ -3019,7 +3021,8 @@ itemof11() { # (#1094) a HEAD naming a failed push's snapshot, against folders t
   expect 0 $B repair-head --apply || return 1
   [ "$(gen)" -gt $((g + 1)) ] || { fail "the repaired HEAD has generation $(gen), which a folder may have seen for the failed push's"; return 1; }
   echo mine > S/mine && expect 0 $B sync S || return 1
-  $B cat d/mine 2> /dev/null | grep -qx mine || { fail "the sub-path folder's change isn't in HEAD"; return 1; }
+  cp out.txt sync.out; expect 0 $B cat d/mine || { tail -n 4 sync.out; return 1; }
+  [ "$(cat out.txt)" = mine ] || { fail "HEAD has '$(head -c 80 out.txt)' as d/mine"; return 1; }
 }
 
 # ---------- the per-file push report (#1082 PR i) ----------

@@ -142,6 +142,18 @@ fn safe(_: &Path, _: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `path` as SQLite is given it: its directory resolved (every symlink above the file followed), its file name kept.
+/// SQLite's NOFOLLOW refuses a symlink anywhere in the path, and some systems' standard directories are symlinks
+/// (macOS: /var is /private/var, so every temporary directory; a home directory can be one too). The index directory
+/// and the state directory are checked first, as given, by [`safe_dirs`] (neither may be a symlink); the file itself
+/// is still never followed (NOFOLLOW).
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    let dir = path.parent().ok_or("the local index has no directory")?;
+    let name = path.file_name().ok_or("the local index has no file name")?;
+    let dir = std::fs::canonicalize(dir).map_err(|e| format!("the local index's directory can't be resolved ({e})"))?;
+    Ok(dir.join(name))
+}
+
 /// The index directory (and the state directory above it) must be this user's alone.
 fn safe_dirs(path: &Path) -> Result<(), String> {
     let dir = path.parent().ok_or("the local index has no directory")?;
@@ -197,7 +209,7 @@ impl Index {
             }
         }
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(path, flags).map_err(|e| format!("the local index can't be opened ({e})"))?;
+        let conn = Connection::open_with_flags(resolved(path)?, flags).map_err(|e| format!("the local index can't be opened ({e})"))?;
         let v: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| format!("the local index is unreadable ({e})"))?;
@@ -251,7 +263,7 @@ impl Index {
         }
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let e = |e: rusqlite::Error| format!("can't create the local index ({e})");
-        let conn = Connection::open_with_flags(path, flags).map_err(e)?;
+        let conn = Connection::open_with_flags(resolved(path)?, flags).map_err(e)?;
         conn.execute_batch(
             "CREATE TABLE files (path BLOB PRIMARY KEY, ino INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, \
              size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, content BLOB NOT NULL, recorded_ns INTEGER NOT NULL) WITHOUT ROWID; \
@@ -607,6 +619,39 @@ mod tests {
         let _ = Index::create(&fresh.join("i.db")).unwrap();
         assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    /// A symlink above the state directory is followed (macOS: /var is /private/var, so every temporary directory),
+    /// while the state and index directories themselves still may not be symlinks, nor the index file.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_above_the_state_directory_is_followed_not_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("sbcloud-index-test-{}-ancestor", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("state/index")).unwrap();
+        for p in [real.join("state"), real.join("state/index")] {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let p = link.join("state/index/i.db");
+        let mut ix = Index::create(&p).expect("create through a symlinked ancestor");
+        ix.put(Path::new("x"), rec(1)).unwrap();
+        ix.commit().unwrap();
+        drop(ix);
+        assert!(Index::open(&p).expect("open through a symlinked ancestor").get(Path::new("x")).unwrap().is_some());
+        // (the state directory itself a symlink, or the index directory: still refused)
+        let state_link = base.join("state-link");
+        std::os::unix::fs::symlink(real.join("state"), &state_link).unwrap();
+        assert!(Index::open(&state_link.join("index/i.db")).err().unwrap().contains("symlink"));
+        let via = base.join("via");
+        std::fs::create_dir_all(&via).unwrap();
+        std::fs::set_permissions(&via, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(real.join("state/index"), via.join("index")).unwrap();
+        assert!(Index::open(&via.join("index/i.db")).err().unwrap().contains("symlink"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

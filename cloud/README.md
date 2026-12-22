@@ -38,7 +38,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | | |
 |---|---|
 | `init` | create the repository (idempotent) |
-| `push DIR [--plan] [--force] [--hash]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it |
+| `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it; unreadable and too-large files are listed (see below) |
 | `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
 | `sync DIR [--plan] [--hash]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
@@ -70,8 +70,13 @@ letters, digits, `.`, `_` and `-`, not starting with `.`. Any other value, empty
 anything is read or written. The snapshots' own host stays `sbcloud`.
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed, 5 a HEAD problem (HEAD
-missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have;
-`--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have or an
+incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+
+An **incomplete snapshot** is what a push by an older client left when it failed because it couldn't read some files: they
+are missing from it. No command restores one, builds on one or commits one, and it doesn't count as the volume having a
+snapshot. A HEAD that names one (an older `repair-head` could do that) gives exit 5 from `push`, `pull`, `sync`, `rm` and
+`restore`; `status`, `log`, `ls` and `cat` still show it as it is.
 
 Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the
 pull finished.
@@ -139,10 +144,53 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
   - **The index is a cache: deleting it is always safe.** A missing, damaged or other-version index makes the pull
     read every file, say why (`verify_all` in `--json`), and rebuild the index.
 - **Unreadable files stop a push:** a file or folder that can't be read would be missing from the snapshot, and so
-  deleted for everyone; the push (or sync) fails instead, before HEAD moves.
+  deleted for everyone; the push (or sync) fails instead (exit 1), before HEAD moves, and writes no snapshot file (the
+  backup is strict: it reads everything else, reports every file it couldn't read, and refuses before saving the
+  snapshot). Packs it uploaded before refusing stay, named by no snapshot, until a prune collects them.
+  - `--json` lists them: `"unreadable": [{"path": "d/e/u", "class": "permission"}], "unreadable_total": 1`. Paths are
+    relative to the folder and always values, never object keys; the list holds the first 100, the total counts all.
+    `class` is one of `permission` (EACCES, EPERM), `vanished` (ENOENT: removed during the push), `not-a-file`
+    (ENOTDIR, EISDIR, ENXIO, ELOOP, a filesystem loop), `too-large` (see below) or `io` (anything else). The OS's
+    error text is never shown.
+  - The plain output prints a summary on stdout: `2 file(s) could not be read: d/e/u (permission), v (vanished)`, up to
+    10 named.
+  - The paths go to stdout only, through the credentials' scrub; the error message (stderr, `--json` `error`) names
+    none, not even the folder's, so a caller that keeps stderr or the error keeps no paths.
+- **Large files (`push --skip-larger-than SIZE`):** SIZE is bytes or a number with K, M, G or T (powers of 1024).
+  Without it, `push` uses a 1 TB (10^12 bytes) ceiling on Linux, where files are read hole-aware (a sparse file costs
+  its data, not its size), and none elsewhere. A regular file whose apparent size is strictly greater is not read:
+  - if HEAD has a regular file at that path, the new snapshot keeps HEAD's version (a stale copy, never a deletion);
+    otherwise it is left out;
+  - the push reports them: `"skipped": [{"path", "class": "too-large", "kept": true|false}], "skipped_total"`
+    (first 100), or a plain summary;
+  - the snapshot's description records them (`SBCLOUD_SKIPPED_FILES {"max_file_bytes", "count", "kept_count",
+    "files": [{"path", "size", "kept"}]}`, the first 100), and a pull of that snapshot reports each kept one:
+    `"stale": [{"path", "class": "too-large"}], "stale_total"` (plain: "N file(s) restored at an older version").
+    A malformed record is an error, never "nothing skipped", and refuses a pull before it changes anything;
+  - `--fail-on-skip` fails the push instead (exit 1, `skipped` listed, nothing uploaded); so does any skip with
+    `--keep-both` or in a sub-path folder;
+  - a kept file the backup would read after all (`--hash`, or one HEAD recorded within 2 s of its own push: racy)
+    fails the push, reported `too-large` in `unreadable`.
+  The limit is checked by a metadata-only walk before the backup; a file that grows past it after that walk is
+  backed up whole. A kept file removed after that walk still keeps HEAD's version (the push reports it kept; the
+  next push records the removal); if its folder was removed too, or is no longer a folder (a link, say), the push
+  fails (`vanished`) and writes no snapshot. A kept file replaced by a folder, a link or anything else but a regular
+  file fails the push (`not-a-file`), so the replacement is never committed as if HEAD's version were kept.
+  A sub-path pull whose snapshot's record left out kept files (more than 100 skipped) adds `"stale_incomplete": true`,
+  since some of them may be under that path. `--skip-larger-than 0` skips every nonempty file. `sync` applies no limit.
+- **The folder must be a folder with a UTF-8 path:** a push (or sync or status) of a file given as DIR is refused, and
+  so is a push from, or a pull into, a folder whose path isn't valid UTF-8 (the backup would read, or the restore
+  write, the folder its lossy form names). Neither refusal changes anything.
+- **An empty volume is a usable one:** a push of an empty folder, or of one whose files are all skipped or all
+  removed while the push starts, publishes a snapshot with an empty `/volume`, which `ls` and `pull` read. Emptiness
+  is decided by what the backup's walk found, never by a look at the folder before it.
+- **Sparse files restore sparse:** a pull punches holes for zero ranges instead of writing them, so a large sparse
+  file takes about its data's space. On Linux a filesystem that can't punch holes fails the pull rather than writing
+  the zeros dense.
 - **A merge never overwrites what changed during it:** after committing a merge, `sync` and `--keep-both` compare the
   folder with the backup they merged. If anything changed meanwhile, the folder is left as it is (its base becomes
-  that backup) and the command says to run `sync` again.
+  that backup) and the command says to run `sync` again. A file over `--skip-larger-than` that appeared meanwhile is
+  such a change; any failure of that comparison says HEAD has the merge, and also makes that backup the base.
 - The plan line and `--json` (`files_rehashed`) say how many files were re-hashed.
 
 
@@ -195,7 +243,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **What it reads:** HEAD as raw bytes, so a broken one is reported rather than an error. The repository is read from
   the volume alone, with no local cache, and every index file is listed rather than taken from HEAD.
 - **If HEAD names a snapshot that verifies,** there is nothing to repair, and nothing is written.
-- **Otherwise it tries each snapshot, newest first,** and takes the first that verifies:
+- **Otherwise it tries each snapshot but the incomplete ones, newest first,** and takes the first that verifies:
   - `--verify=full` (the default) reads every object the snapshot uses, decrypts it and checks it against its id;
   - `--verify=index` (fast triage) reads and checks its trees, and checks that its blobs are in the index and its packs
     are present at the index's size.
@@ -215,7 +263,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
   lists every index file.
 - **`--json`:**
-  - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot` or `fails-verification`);
+  - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot`, `incomplete` or `fails-verification`);
+  - `incomplete_snapshots` (their ids);
   - `verify`;
   - `rejected` (each with its `problems`);
   - `chosen`;
@@ -223,7 +272,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   - `would_set` (a dry run) or `head` (applied);
   - `applied`.
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
-  base in `bases/`.
+  base in `bases/`. A folder whose base is an incomplete snapshot is different: with changes of its own, its push and sync
+  are refused, because it may lack the files that snapshot does.
 
 The hub's flow on exit 5 is `repair-head` (logged), then `repair-head --apply`.
 

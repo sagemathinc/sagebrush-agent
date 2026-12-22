@@ -37,3 +37,9 @@ sb-cloud sync .               # pull, push or merge; exit 0 = done
 - A push when HEAD moved since your last sync (exit 3), so you never overwrite someone's work unseen.
 - A pull onto a case-folding filesystem when the volume has paths that differ only in case.
 - A sync with real conflicts (exit 4). Changes to different files merge on their own.
+- A push or sync when some file or folder can't be read (exit 1): nothing is committed, and no snapshot is written.
+  `--json` lists them as `unreadable: [{path, class}]` (`permission`, `vanished`, `not-a-file`, `too-large`, `io`)
+  with `unreadable_total`. Fix the permissions or move the files out, then push again.
+- Files larger than `push --skip-larger-than SIZE` (default 1 TB on Linux) aren't read: the snapshot keeps HEAD's
+  version (`skipped: [{path, class: too-large, kept}]`), and a later pull lists those files as `stale`. They are
+  never dropped silently. Use `--fail-on-skip` to fail the push instead.

@@ -67,11 +67,53 @@ pub struct UploadPlan {
     /// The packs' bytes in flight at most (IN_FLIGHT_BYTES by default; a request may set 64 MiB to 1 GiB).
     pub max_bytes: u64,
     pub deadline: Option<Instant>,
+    /// Every write is create-only and nothing is ever removed: no client overwrites or deletes a repository object,
+    /// and a retry after a lost answer is safe. The same-size rule holds only where a name is a content hash (the
+    /// repository's packs, index files, snapshots and keys), never for the config. See [`write_new`].
+    pub create_only: bool,
 }
 
 impl Default for UploadPlan {
     fn default() -> Self {
-        Self { uploads: UPLOADS_DEFAULT, max_bytes: IN_FLIGHT_BYTES, deadline: None }
+        Self { uploads: UPLOADS_DEFAULT, max_bytes: IN_FLIGHT_BYTES, deadline: None, create_only: false }
+    }
+}
+
+/// A write that never replaces an object: `If-None-Match: *`. If it fails, for whatever reason (the key is taken: 412,
+/// or 409 under a bucket lock; or the request was stored but its answer lost), and `hashed` (its name is a content
+/// hash) and an object is already there with exactly these bytes' length, that object is this write's own earlier
+/// attempt (a PUT is stored whole or not at all): the write succeeded. Anything else (a name that isn't a content
+/// hash, no object, or one of another size) fails with the first error.
+async fn write_new(op: &opendal::Operator, path: &str, bytes: Vec<bytes::Bytes>, n: u64, hashed: bool) -> std::result::Result<u64, String> {
+    match op.write_with(path, bytes).if_not_exists(true).await {
+        Ok(_) => Ok(n),
+        Err(e) => after_failed_create(op, path, n, hashed, &e.kind().to_string()).await,
+    }
+}
+
+/// The decision after a create-only write failed (`why`): for a content-named file, an object of exactly `n` bytes
+/// at `path` is the write's own (see [`already_written`]); for any other (the config) the failure stands.
+async fn after_failed_create(op: &opendal::Operator, path: &str, n: u64, hashed: bool, why: &str) -> std::result::Result<u64, String> {
+    if hashed {
+        already_written(op, path, n, why).await
+    } else {
+        Err(format!("writing `{path}` failed in the S3 backend: {why}"))
+    }
+}
+
+/// Whether a file's name is a content hash (see [`write_new`]): every kind but the config, whose name is fixed.
+fn content_named(tpe: FileType) -> bool {
+    tpe != FileType::Config
+}
+
+/// After a create-only write failed (`why`): an object at `path` of exactly `n` bytes is the write's own (done); any
+/// other outcome is the failure.
+async fn already_written(op: &opendal::Operator, path: &str, n: u64, why: &str) -> std::result::Result<u64, String> {
+    match op.stat(path).await {
+        Ok(m) if m.content_length() == n => Ok(n),
+        Ok(m) => Err(format!("writing `{path}` failed in the S3 backend: an object of another size ({} bytes, not {n}) \
+                              is already there", m.content_length())),
+        Err(_) => Err(format!("writing `{path}` failed in the S3 backend: {why}")),
     }
 }
 
@@ -233,6 +275,8 @@ pub struct S3Backend {
     put: opendal::Operator,
     uploads: Arc<Uploads>,
     location: String,
+    /// Writes are create-only and removals refused (UploadPlan::create_only).
+    create_only: bool,
 }
 
 impl S3Backend {
@@ -266,7 +310,7 @@ impl S3Backend {
         let _guard = runtime().enter();
         let put = op.clone();
         let operator = Operator::new(op).map_err(|e| Fail::new("destination_refused", format!("couldn't open the S3 destination: {}", e.kind())))?;
-        Ok(Self { operator, put, uploads: Arc::new(Uploads::new(plan)), location: format!("s3:{}/{}", d.bucket, d.prefix) })
+        Ok(Self { operator, put, uploads: Arc::new(Uploads::new(plan)), location: format!("s3:{}/{}", d.bucket, d.prefix), create_only: plan.create_only })
     }
 
     fn path(tpe: FileType, id: &Id) -> String {
@@ -277,6 +321,16 @@ impl S3Backend {
             _ => format!("{}/{}", tpe.dirname(), &hex[..]),
         }
     }
+}
+
+/// The error code of a removal refused by create-only storage (see [`create_only_refusal`]): a caller that removes
+/// only as a nicety can tell this refusal from a removal that failed.
+pub const CREATE_ONLY_REFUSED: &str = "SB-CREATE-ONLY";
+
+/// A removal refused by create-only storage, without a request: nothing written is ever removed.
+pub fn create_only_refusal(path: &str) -> Box<RusticError> {
+    upload_err("Deleting", path, "refused: this repository's objects are never removed (create-only)".into())
+        .attach_error_code(CREATE_ONLY_REFUSED)
 }
 
 /// An earlier pack's upload failed (or the deadline passed): what's written after it never is.
@@ -366,7 +420,7 @@ impl WriteBackend for S3Backend {
             //  packer fills the next one)
             let bytes = content.into_vec();
             let n: u64 = bytes.iter().map(|b| b.len() as u64).sum();
-            let (op, p) = (self.put.clone(), path.clone());
+            let (op, p, create_only) = (self.put.clone(), path.clone(), self.create_only);
             #[cfg(feature = "test-upload-hooks")]
             let (fail, delay) = test_hooks::next_pack();
             return self
@@ -378,6 +432,13 @@ impl WriteBackend for S3Backend {
                         if fail {
                             return Err(format!("writing `{p}` failed in the S3 backend: SB_TEST_FAIL_PACK"));
                         }
+                        test_hooks::before_create(&op, &p).await;
+                    }
+                    if create_only {
+                        let r = write_new(&op, &p, bytes.clone(), n, true).await;
+                        #[cfg(feature = "test-upload-hooks")]
+                        let r = match r { Ok(_) => test_hooks::again(&op, &p, bytes, n, true).await, e => e };
+                        return r;
                     }
                     op.write(&p, bytes).await.map(|_| n).map_err(|e| format!("writing `{p}` failed in the S3 backend: {}", e.kind()))
                 })
@@ -386,6 +447,25 @@ impl WriteBackend for S3Backend {
         // (an index, a snapshot, a key or the config: only after every pack before it is stored, and like a pack never
         //  started or retried once the save's deadline has passed)
         self.uploads.drain().map_err(|why| upload_err("Writing", &path, why))?;
+        if self.create_only {
+            let bytes = content.into_vec();
+            let n: u64 = bytes.iter().map(|b| b.len() as u64).sum();
+            let (op, hashed, p) = (self.put.clone(), content_named(tpe), path.clone());
+            #[cfg(feature = "test-upload-hooks")]
+            let again = bytes.clone();
+            let write = async move {
+                let r = write_new(&op, &p, bytes, n, hashed).await;
+                #[cfg(feature = "test-upload-hooks")]
+                let r = match r { Ok(_) => test_hooks::again(&op, &p, again, n, hashed).await, e => e };
+                r
+            };
+            _ = self
+                .uploads
+                .now("a write", write)
+                .map_err(|why| upload_err("Writing", &path, why))?
+                .map_err(|why| upload_err("Writing", &path, why))?;
+            return Ok(());
+        }
         _ = self
             .uploads
             .now("a write", self.put.write(&path, content.into_vec()))
@@ -396,6 +476,10 @@ impl WriteBackend for S3Backend {
 
     fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
         let path = Self::path(tpe, id);
+        // (create-only storage: nothing written is ever removed, so no removal is attempted)
+        if self.create_only {
+            return Err(create_only_refusal(&path));
+        }
         self.uploads.drain().map_err(|why| upload_err("Deleting", &path, why))?;
         self.uploads
             .now("a delete", self.put.delete(&path))
@@ -421,15 +505,64 @@ mod test_hooks {
         let delay = std::env::var("SB_TEST_PUT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         (fail, Duration::from_millis(delay))
     }
+
+    /// SB_TEST_PACK_TAKEN=1: before a pack's create-only write, an object of another size is put at its key (as a
+    /// conflicting writer would): the write must fail, never replace it or take it for its own.
+    pub async fn before_create(op: &opendal::Operator, p: &str) {
+        if std::env::var_os("SB_TEST_PACK_TAKEN").is_some() {
+            let _ = op.write(p, vec![0u8]).await;
+        }
+    }
+
+    /// SB_TEST_PUT_TWICE=1: each create-only write is made a second time, as a retry after a lost answer would be: the
+    /// second finds the key taken (412, or 409 under a lock) and must take the object, of its size, as its own when its
+    /// name is a content hash (`hashed`), and fail when it isn't (the config).
+    /// SB_TEST_LOCKED_409=1: the second attempt is answered as a bucket lock answers it (409, not 412), without a
+    /// request: the same rule decides.
+    pub async fn again(op: &opendal::Operator, p: &str, bytes: Vec<bytes::Bytes>, n: u64, hashed: bool) -> std::result::Result<u64, String> {
+        if std::env::var_os("SB_TEST_LOCKED_409").is_some() {
+            return super::after_failed_create(op, p, n, hashed, "409 ObjectLockedByBucketPolicy").await;
+        }
+        if std::env::var_os("SB_TEST_PUT_TWICE").is_none() {
+            return Ok(n);
+        }
+        super::write_new(op, p, bytes, n, hashed).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_content_named_files_take_a_same_size_object_as_their_own() {
+        for tpe in [FileType::Pack, FileType::Index, FileType::Snapshot, FileType::Key] {
+            assert!(content_named(tpe), "{tpe:?}");
+        }
+        assert!(!content_named(FileType::Config));
+    }
+
+    #[test]
+    fn a_create_only_backend_never_removes() {
+        let d = Destination {
+            endpoint: "https://127.0.0.1:9".into(),
+            bucket: "b".into(),
+            prefix: "p".into(),
+            region: "auto".into(),
+            access_key_id: "k".into(),
+            secret_access_key: "s".into(),
+            session_token: None,
+            plain_http: false,
+        };
+        let be = S3Backend::new(&d, UploadPlan { create_only: true, ..UploadPlan::default() }).unwrap();
+        let e = be.remove(FileType::Pack, &Id::default(), false).unwrap_err();
+        assert!(e.to_string().contains("never removed"), "{e}");
+        assert!(e.is_code(CREATE_ONLY_REFUSED), "{e}");
+    }
     use std::sync::atomic::AtomicUsize;
 
     fn plan(uploads: usize, deadline_ms: Option<u64>) -> UploadPlan {
-        UploadPlan { uploads, max_bytes: IN_FLIGHT_BYTES, deadline: deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms)) }
+        UploadPlan { uploads, max_bytes: IN_FLIGHT_BYTES, deadline: deadline_ms.map(|ms| Instant::now() + Duration::from_millis(ms)), create_only: false }
     }
 
     /// A fake PUT: `n` bytes after `ms`, counting how many run at once.
@@ -498,7 +631,7 @@ mod tests {
     #[test]
     fn a_request_s_own_bytes_bound_holds() {
         const MIB: u64 = 1 << 20;
-        let up = Arc::new(Uploads::new(UploadPlan { uploads: 16, max_bytes: 64 * MIB, deadline: None }));
+        let up = Arc::new(Uploads::new(UploadPlan { uploads: 16, max_bytes: 64 * MIB, deadline: None, create_only: false }));
         let (live, most) = counters();
         for _ in 0..8 {
             up.start(30 * MIB, put(&live, &most, 30 * MIB, 20, false)).unwrap();

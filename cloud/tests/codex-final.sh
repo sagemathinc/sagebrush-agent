@@ -1840,6 +1840,64 @@ s = socketserver.TCPServer(("127.0.0.1", 0), H); print(s.server_address[1], flus
 PYR
   REFUSER=$!; local i; for i in $(seq 50); do [ -s refuser.port ] && break; sleep 0.1; done; }
 fakecreds() { printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=http://127.0.0.1:%s\nsession_token=FAKETOKEN3X\n' "$1" > fake.creds; chmod 600 fake.creds; }
+itempw1() { # a NEW volume's password is at least 8 bytes: init with a 7-byte one refuses and creates nothing
+            # (the same name then inits with a long one: "created"), never printing it; a volume made with a short one
+            # before the rule (hooks build: SBCLOUD_TEST_SHORT_PASSWORD) still opens with the release binary: init
+            # reports it there, and a push and a pull work
+  needhooks || return 1
+  local v1="$SBCLOUD_NAME-pw1" v2="$SBCLOUD_NAME-pw2" pw="sh0rt7x" rc
+  SBCLOUD_NAME=$v1 SBCLOUD_PASSWORD=$pw $B init > pw.out 2> pw.err; rc=$?
+  [ $rc != 0 ] && grep -q "at least 8 bytes" pw.err || { fail "(new, short) exit $rc: $(tail -n 2 pw.err | cut -c1-160)"; return 1; }
+  grep -q "$pw" pw.out pw.err && { fail "the password was printed"; return 1; }
+  SBCLOUD_NAME=$v1 SBCLOUD_PASSWORD=long-enough-pw expect 0 $B init || return 1
+  grep -q "repository created" out.txt || { fail "the refused init had created something: $(head -c 200 out.txt)"; return 1; }
+  SBCLOUD_NAME=$v2 SBCLOUD_PASSWORD=$pw SBCLOUD_TEST_SHORT_PASSWORD=1 expect 0 $SBH init || return 1
+  SBCLOUD_NAME=$v2 SBCLOUD_PASSWORD=$pw expect 0 $B init || return 1
+  grep -q "repository already there" out.txt || { fail "(existing, short) init: $(head -c 200 out.txt)"; return 1; }
+  SBCLOUD_NAME=$v2 SBCLOUD_PASSWORD=$pw expect 0 $B push A || return 1
+  SBCLOUD_NAME=$v2 SBCLOUD_PASSWORD=$pw expect 0 $B pull --to PW2 || return 1
+  [ "$(cat PW2/x)" = AAAA ] || { fail "the short-password volume's pull lost x"; return 1; }
+  echo "(pw1) a new volume refuses a 7-byte password (nothing created, nothing printed); one made with it still opens"
+}
+
+itempw2() { # (#1243 Codex) no race between the existence check and the create can make a volume with a short password:
+            # a volume made with one (hooks build: SBCLOUD_TEST_SHORT_PASSWORD), then init with it paused right after
+            # the check (SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK) while the row deletes the config: init writes nothing,
+            # says nothing was created, and the config stays gone
+  needhooks || return 1
+  local v3="$SBCLOUD_NAME-pw3" pw="sh0rt7x" rc pid
+  SBCLOUD_NAME=$v3 SBCLOUD_PASSWORD=$pw SBCLOUD_TEST_SHORT_PASSWORD=1 expect 0 $SBH init || return 1
+  SBCLOUD_NAME=$v3 s3 get repo/config > /dev/null || { fail "the short-password volume has no config"; return 1; }
+  rm -f pause.ready pause.go
+  SBCLOUD_NAME=$v3 SBCLOUD_PASSWORD=$pw SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK=$PWD/pause $SBH init > pw2.out 2> pw2.err & pid=$!
+  local i; for i in $(seq 1 300); do [ -e pause.ready ] && break; sleep 0.1; done
+  [ -e pause.ready ] || { kill $pid 2>/dev/null; fail "init never reached the pause"; return 1; }
+  SBCLOUD_NAME=$v3 s3 delete repo/config || { kill $pid 2>/dev/null; fail "deleting the config failed"; return 1; }
+  touch pause.go; wait $pid; rc=$?
+  # (the read saw the config: init reports the volume there, exit 0, and never reaches a create)
+  [ $rc = 0 ] && grep -q "repository already there" pw2.out || { fail "init after the race: exit $rc: $(cat pw2.out pw2.err | head -c 300)"; return 1; }
+  grep -q "repository created" pw2.out && { fail "init created a volume with the short password after the race"; return 1; }
+  # (absent exactly: s3 get exits 3 on a 404 only; any other failure is not taken for absence)
+  local grc; SBCLOUD_NAME=$v3 s3 get repo/config > /dev/null 2>&1; grc=$?
+  [ $grc = 3 ] || { fail "the config after the race: s3 get exit $grc, not 3 (not found)"; return 1; }
+  grep -q "$pw" pw2.out pw2.err && { fail "the password was printed"; return 1; }
+  echo "(pw2) the config deleted between the check and the create: init created nothing (exit $rc), the config stays gone"
+}
+
+itempw3() { # (#1258 Codex) no wording of a create's error makes init report a volume that isn't there: a fresh volume whose
+            # create fails (hooks build: SBCLOUD_TEST_INIT_FAIL) with a text quoting rustic's "Config file already exists":
+            # init exits non-zero with the error, never "already there", and no config is written
+  needhooks || return 1
+  local v="$SBCLOUD_NAME-pw4" rc grc
+  SBCLOUD_NAME=$v SBCLOUD_TEST_INIT_FAIL="backend diagnostic: Config file already exists for \`$v\`" $SBH init > pw3.out 2> pw3.err; rc=$?
+  [ $rc != 0 ] || { fail "init exited 0 after a failed create: $(cat pw3.out | head -c 200)"; return 1; }
+  grep -q "already there" pw3.out && { fail "init reported the volume there after a failed create"; return 1; }
+  grep -q "Config file already exists" pw3.err || { fail "the create's own error wasn't shown: $(head -c 200 pw3.err)"; return 1; }
+  SBCLOUD_NAME=$v s3 get repo/config > /dev/null 2>&1; grc=$?
+  [ $grc = 3 ] || { fail "a config is there (s3 get exit $grc, not 3)"; return 1; }
+  echo "(pw3) a create failing with a text that quotes rustic's: init exit $rc, its error shown, no 'already there', no config"
+}
+
 itemct1() { # (#1008) temporary credentials the endpoint refuses: one clear message per kind (expired or invalid; outside the
   # scope or revoked), exit 1, and none of the token, secret or key id in any output (stdout, stderr, --json, the trace) or
   # any file the run writes
@@ -3060,9 +3118,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7})"

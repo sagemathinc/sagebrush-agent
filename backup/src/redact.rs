@@ -143,11 +143,13 @@ mod scrub_or_tests {
     use super::*;
 
     /// Free: scrubbed as `scrub` would. Held by this very thread (a panic inside the scrubber): the fallback, at once
-    /// rather than a deadlock, and nothing of the text.
+    /// rather than a deadlock, and nothing of the text. (Other tests in this binary take the lock too, and a debug
+    /// build's long-secret test can hold it past scrub_or's wait: so the free case is asked until the lock is had.)
     #[test]
     fn scrub_or_scrubs_and_falls_back_when_this_thread_holds_the_lock() {
         register("HELDsecret-77q");
-        assert_eq!(scrub_or("a HELDsecret-77q b", "F"), "a [redacted] b");
+        let free = (0..100).map(|_| scrub_or("a HELDsecret-77q b", "F")).find(|s| s != "F");
+        assert_eq!(free.as_deref(), Some("a [redacted] b"));
         let t0 = std::time::Instant::now();
         let got = with_secrets_held(|| scrub_or("a HELDsecret-77q b", "FALLBACK"));
         assert_eq!(got, "FALLBACK");

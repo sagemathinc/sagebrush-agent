@@ -1874,8 +1874,12 @@ itempw2() { # (#1243 Codex) no race between the existence check and the create c
   [ -e pause.ready ] || { kill $pid 2>/dev/null; fail "init never reached the pause"; return 1; }
   SBCLOUD_NAME=$v3 s3 delete repo/config || { kill $pid 2>/dev/null; fail "deleting the config failed"; return 1; }
   touch pause.go; wait $pid; rc=$?
+  # (the read saw the config: init reports the volume there, exit 0, and never reaches a create)
+  [ $rc = 0 ] && grep -q "repository already there" pw2.out || { fail "init after the race: exit $rc: $(cat pw2.out pw2.err | head -c 300)"; return 1; }
   grep -q "repository created" pw2.out && { fail "init created a volume with the short password after the race"; return 1; }
-  SBCLOUD_NAME=$v3 s3 get repo/config > /dev/null 2>&1 && { fail "a config was written after the race (exit $rc)"; return 1; }
+  # (absent exactly: s3 get exits 3 on a 404 only; any other failure is not taken for absence)
+  local grc; SBCLOUD_NAME=$v3 s3 get repo/config > /dev/null 2>&1; grc=$?
+  [ $grc = 3 ] || { fail "the config after the race: s3 get exit $grc, not 3 (not found)"; return 1; }
   grep -q "$pw" pw2.out pw2.err && { fail "the password was printed"; return 1; }
   echo "(pw2) the config deleted between the check and the create: init created nothing (exit $rc), the config stays gone"
 }

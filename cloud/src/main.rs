@@ -2059,6 +2059,13 @@ fn init_action(found: Result<bool>, password: &str) -> Result<InitAction> {
     Ok(InitAction::Create)
 }
 
+/// Whether repo.init's error says the repository's config is already there: rustic_core reports that with
+/// ErrorKind::Configuration and the text "Config file already exists for `<name>`" (repository.rs, init), so the
+/// text is what tells it apart. Any other error, a "does not exist" among them, is init's error.
+fn is_config_already_there(error: &str) -> bool {
+    error.contains("Config file already exists")
+}
+
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
     let repo = s.c.repo()?;
@@ -2071,7 +2078,7 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
         InitAction::Create => match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
             Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
             // (another init created it first, between the check and this create: it's there)
-            Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
+            Err(e) if is_config_already_there(&e.to_string()) => out.say(format!("volume {:?}: repository already there", s.c.name)),
             Err(e) => bail!("init: {e}"),
         },
     }
@@ -6276,6 +6283,16 @@ mod new_volume_password_tests {
         let e = init_action(Ok(false), "sh0rt7x").unwrap_err().to_string();
         assert!(e.contains("at least 8 bytes"), "{e}");
         assert_eq!(init_action(Ok(false), "long-enough-pw").unwrap(), InitAction::Create);
+    }
+
+    /// Only rustic's own "already exists" error is read as "already there": a "does not exist" (a missing bucket, key
+    /// or path) is an error, never a volume reported as there.
+    #[test]
+    fn only_the_already_exists_error_reads_as_already_there() {
+        assert!(is_config_already_there("Config file already exists for `vol`. Please check the repository."));
+        for other in ["the bucket does not exist", "NoSuchKey: The specified key does not exist.", "path does not exist", "existing lock", "Config file is missing"] {
+            assert!(!is_config_already_there(other), "{other}");
+        }
     }
 
     #[test]

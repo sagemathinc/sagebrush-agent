@@ -2039,17 +2039,41 @@ fn new_volume_password_ok(password: &str) -> Result<()> {
     bail!("init: a new volume's password must be at least {MIN_NEW_PASSWORD} bytes (8 ASCII characters; SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE); nothing was created")
 }
 
+/// What init does, decided once from one read of whether the volume's config exists (`found`) and the password.
+#[derive(Debug, PartialEq)]
+enum InitAction {
+    /// The volume exists: report it; no create call at all, so a config that vanishes after the read can't lead to a
+    /// volume created here (with any password).
+    ReportExisting,
+    /// The volume doesn't exist and the password meets the new-volume minimum: create it.
+    Create,
+}
+
+/// The decision: a lookup that failed creates nothing (its error is init's); an existing volume is only reported; an
+/// absent one is checked against the minimum before anything is created.
+fn init_action(found: Result<bool>, password: &str) -> Result<InitAction> {
+    if found? {
+        return Ok(InitAction::ReportExisting);
+    }
+    new_volume_password_ok(password)?;
+    Ok(InitAction::Create)
+}
+
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
     let repo = s.c.repo()?;
-    // (only a volume that doesn't exist yet is held to the minimum; an existing one is reported as before)
-    if repo.config_id().map_err(|e| anyhow!("init: {e}"))?.is_none() {
-        new_volume_password_ok(&s.c.password)?;
-    }
-    match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
-        Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
-        Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
-        Err(e) => bail!("init: {e}"),
+    let found = repo.config_id().map(|c| c.is_some()).map_err(|e| anyhow!("init: {e}"));
+    // (hooks build only: a test removes the volume's config here, between the check and any create)
+    #[cfg(feature = "test-index-hooks")]
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK");
+    match init_action(found, &s.c.password)? {
+        InitAction::ReportExisting => out.say(format!("volume {:?}: repository already there", s.c.name)),
+        InitAction::Create => match repo.init(&s.c.creds(), &KeyOptions::default(), &ConfigOptions::default()) {
+            Ok(_) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
+            // (another init created it first, between the check and this create: it's there)
+            Err(e) if e.to_string().to_lowercase().contains("exist") => out.say(format!("volume {:?}: repository already there", s.c.name)),
+            Err(e) => bail!("init: {e}"),
+        },
     }
     let h = s.head()?;
     out.say(match &h.head {
@@ -6241,6 +6265,19 @@ mod new_volume_password_tests {
 
     /// A new volume needs a password of 8 bytes or more (UTF-8, String::len: the scrubber's registration threshold),
     /// on both sides of the boundary; the refusal names the rule, never the password.
+    /// The three ways init can go, each decided before any create: an existing volume is reported (no create call, a
+    /// short password or not); a failed lookup creates nothing; an absent volume is checked against the minimum first.
+    #[test]
+    fn init_creates_only_an_absent_volume_with_a_long_enough_password() {
+        assert_eq!(init_action(Ok(true), "sh0rt7x").unwrap(), InitAction::ReportExisting);
+        assert_eq!(init_action(Ok(true), "long-enough-pw").unwrap(), InitAction::ReportExisting);
+        assert!(init_action(Err(anyhow!("init: the store didn't answer")), "long-enough-pw").is_err());
+        assert!(init_action(Err(anyhow!("init: the store didn't answer")), "sh0rt7x").is_err());
+        let e = init_action(Ok(false), "sh0rt7x").unwrap_err().to_string();
+        assert!(e.contains("at least 8 bytes"), "{e}");
+        assert_eq!(init_action(Ok(false), "long-enough-pw").unwrap(), InitAction::Create);
+    }
+
     #[test]
     fn a_new_volume_password_is_at_least_8_bytes() {
         assert!(new_volume_password_ok("12345678").is_ok());

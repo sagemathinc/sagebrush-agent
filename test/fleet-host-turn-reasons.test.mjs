@@ -64,7 +64,7 @@ test("an agent's endpoint's reason: host-local, no HTTP status, as registered", 
 
 test("the device chain's reason for a newer client's entry: a service code, as registered", () => {
   assert.deepEqual(byName.get("unsupported_op"), { name: "unsupported_op", owner: "service", status: 400,
-    meaning: "a device-chain entry, signed by a key the chain names and in its place, has an op or a field this version doesn't know: a newer client wrote it, so update" });
+    meaning: "a device-chain entry, signed by a key the chain names and in its place, has an op, a field, a device tier or a key purpose this version doesn't know: a newer client wrote it, so update" });
 });
 
 test("the launcher's failure record maps to exactly one reason, and an unknown code to none", () => {

@@ -161,6 +161,22 @@ test("an entry a newer version wrote: the prefix before it is adopted, it is nev
   assert.deepEqual([sync.counts.unsupported_op, sync.counts.bad_entry, sync.counts.chain_fork], [2, 0, 0]);
 });
 
+test("an entry that doesn't follow the snapshot is chain_fork, never a bad or a newer entry: nothing is adopted and the pin stays", async () => {
+  const N = keyFromSeed(new Uint8Array(Buffer.from(F.keys["device-native"].seed, "hex")));
+  const entry = (seq, prev, op, extra = {}) => Buffer.from(seal("sb.device-chain.v1", { kind: "device", id: F.ids.device_native, alg: "ed25519", key: N.key },
+    { fleet: FLEET, aud: AUD, seq, prev, op, at_ms: NOW, auth_time_ms: NOW, ...extra }, N));
+  // (a chain rewritten at the pin's place, and served on from there: the entry after it names another head)
+  for (const [op, extra] of [["promote", {}], ["policy", { policy: { require_native_for_widening: true } }]]) {
+    const h = await pairedHost();
+    const { sync, commits } = syncFor(h, service(h, [...HONEST.slice(0, 6), entry(6, "A".repeat(43), op, extra)]).fetch);
+    assert.equal(sync.snapshot().seq, 5);
+    assert.equal((await sync.sync()).status, "chain_fork", op);
+    assert.deepEqual([sync.counts.chain_fork, sync.counts.bad_entry, sync.counts.unsupported_op], [1, 0, 0]);
+    assert.equal(sync.snapshot().seq, 5);
+    assert.equal(commits.length, 0);
+  }
+});
+
 test("one sync at a time: two calls share one fetch; a refused adoption changes nothing", async () => {
   const h = await pairedHost();
   const svc = service(h, LEASED);

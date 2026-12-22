@@ -829,6 +829,11 @@ struct FolderState {
     /// (a pull that didn't finish, or an older CLI's state): push, sync and status refuse, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_base: Option<String>,
+    /// When the last push that found the folder equal to `base`'s snapshot began its backup. That push read every file whose
+    /// mtime was too close to the snapshot's own backup to trust, so from then on only a later mtime is
+    /// (see `backup_at_in`): otherwise such a file, never committed again, would be read by every push that changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unchanged_at: Option<String>,
 }
 
 /// The folder state format written by this CLI (see [`FolderState::state_version`]).
@@ -1374,7 +1379,11 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
                 Some(jiff::Timestamp::MIN)
             } else {
                 // (2 s before the scan began: file timestamps come from a coarse kernel clock, up to a tick behind)
-                psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))
+                // (or before a later push's that found the folder equal to this snapshot: it read those files again)
+                let again = folder_state(s.c, dir).filter(|f| root == VOL && f.base == p)
+                    .and_then(|f| f.unchanged_at?.parse::<jiff::Timestamp>().ok());
+                psnap.summary.as_ref().map(|m| m.backup_start.timestamp().max(again.unwrap_or(jiff::Timestamp::MIN))
+                    - jiff::SignedDuration::from_secs(2))
             };
             if let Some(f) = folder_state(s.c, dir) {
                 // (a stamp only where pulls keep no local index (not unix), only from a state this CLI wrote (#804),
@@ -1429,6 +1438,10 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     if let (true, Some(p)) = (opts.parent_opts.skip_if_unchanged, parent) {
         opts.parent_opts.skip_if_unchanged = snapshot(repo, p)?.description == snap.description;
     }
+    // (a folder that is empty now has no file for the index to vouch for: the wrapper, whose snapshot has the volume's root.
+    //  Without this each push of an empty pulled folder left a snapshot without /volume on create-only storage, #1051 Codex.
+    //  Only a shortcut: a folder emptied from here on is still found by the walk, below)
+    let restored = restored.filter(|_| root != VOL || !std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none()));
     test_hook("after-skip-plan", dir, None);
     unit_hook("before-archive", dir);
     // (the backup through the wrapper (see KeepSkipped): the skipped files kept or left out, and, for a whole folder,
@@ -2226,7 +2239,8 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
             }
             // (every push registers its folder's base, the unchanged one too: set_base refreshes bases/<client>.json's
             //  time and writes it again if it is gone, so retention keeps an active folder's base, #1051 Codex)
-            set_base(s.c, &dir, hsnap)?;
+            let unchanged_at = snap.summary.as_ref().map(|m| m.backup_start.timestamp().to_string());
+            set_state(s.c, &dir, FolderState { base: hsnap.to_string(), unchanged_at, ..Default::default() })?;
             report_skips(out);
             out.say(format!("{} matches HEAD {} (generation {}): nothing to push", dir.display(), short(hsnap), hh.generation));
             out.put("unchanged", true);

@@ -82,6 +82,26 @@ pub(crate) fn has_snapshots(op: &opendal::Operator, repo_dir: &str) -> Result<bo
     })
 }
 
+/// [`key_files`] counts no further: one page of a listing, so many key files don't make `status` slow.
+pub(crate) const MOST_KEY_FILES: usize = 1000;
+
+/// How many key files the volume has, up to [`MOST_KEY_FILES`]. (Only names a key file can have: others are never tried)
+pub(crate) fn key_files(s: &Session) -> Result<usize> {
+    use futures_util::TryStreamExt;
+    let dir = format!("{}keys/", repo_dir(s.c));
+    let failed = |e: opendal::Error| anyhow!("listing key files: {}", e.kind());
+    rt().block_on(async {
+        let mut list = s.op.lister(&dir).await.map_err(failed)?;
+        let (mut n, mut seen) = (0, 0);
+        while seen < MOST_KEY_FILES {
+            let Some(e) = list.try_next().await.map_err(failed)? else { break };
+            seen += 1;
+            n += usize::from(e.name().len() == 64 && e.name().bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        Ok(n)
+    })
+}
+
 /// HEAD as it is on R2, a broken one included.
 enum RawHead {
     Missing,

@@ -3000,11 +3000,57 @@ open("costly.key", "wb").write(d); print(hashlib.sha256(d).hexdigest())' $n) && 
   done
   s3 delete "repo/keys/$own" || return 1
   mkdir -m 700 home-ic6 home-ic6b
-  HOME=$PWD/home-ic6 $B ls > ic.out 2> ic.err; rc=$?
+  HOME=$PWD/home-ic6 $B --json ls > ic.out 2> ic.err; rc=$?
+  [ "$(jget ic.out key_problem)" = not-all-tried ] || { fail "key_problem is '$(jget ic.out key_problem)', wanted not-all-tried"; return 1; }
   [ $rc = 1 ] && grep -q "2 key file(s) it doesn't open, 1 key file(s) that were not tried" ic.err && ! grep -q "seems to be incorrect" ic.err ||
     { grep -v '^ ' ic.err | sed 's#https\?://[^ ]*#<url>#g' | tail -n 3; fail "ls with a key file left untried exited $rc, wanted 1 and the counts"; return 1; }
   s3 put "repo/keys/$own" own.key && HOME=$PWD/home-ic6b expect 0 $B ls
 }
+
+itemic7() ( # SBCLOUD_KEY_FILE names the key file to try first: with it no other is read, however many are listed before it;
+            # one that isn't there costs only time, and --json gives the id that did open the volume. Each way an open
+            # fails has its key_problem. status counts the key files; a slow open says so
+  needhooks || return 1
+  local own n name bad rc
+  export SBCLOUD_NO_KEY_CACHE=1 SBCLOUD_NAME=$SBCLOUD_NAME-ic7
+  $B --json init > i.json && own=$(jget i.json key_file) && [ -n "$own" ] && s3 list repo/keys/ | grep -q "$own" || { fail "init --json doesn't give the key file's id"; return 1; }
+  expect 0 $B push A && s3 get "repo/keys/$own" > own.key || return 1
+  # (five that the password doesn't open, named to be listed before it, each four times as slow as it)
+  for n in 1 2 3 4 5; do
+    name=$(python3 -I -c 'import hashlib, json, sys
+k = json.load(open("own.key")); k["p"] = 4; d = json.dumps(k).encode(); own, n = sys.argv[1], int(sys.argv[2])
+while True:
+    d += b" "
+    if hashlib.sha256(d).hexdigest() < own:
+        n -= 1
+        if n == 0: break
+open("other.key", "wb").write(d); print(hashlib.sha256(d).hexdigest())' "$own" $n) && s3 put "repo/keys/$name" other.key || return 1
+  done
+  # (the slow note comes after 3 s here: the five others take longer to try, its own much less. Which files are read,
+  #  and in what order, is the library's own test)
+  export SBCLOUD_TEST_SLOW_OPEN_MS=3000
+  SBCLOUD_KEY_FILE=$own $SBH --json ls > l1.json 2> l1.err || { fail "ls with the key file named failed"; return 1; }
+  $SBH --json ls > l2.json 2> l2.err || { fail "ls with no key file named failed"; return 1; }
+  [ "$(jget l1.json key_file)" = "$own" ] && [ "$(jget l2.json key_file)" = "$own" ] || { fail "key_file isn't the one that opened the volume"; return 1; }
+  grep -q "still opening the volume" l2.err || { fail "a slow open didn't say so"; return 1; }
+  ! grep -q "still opening the volume" l1.err || { fail "with its own key file named, the others were tried first"; return 1; }
+  $SBH --json --progress ls 2> l4.err > /dev/null && grep -q '"phase": *"open"' l4.err && ! grep -q "still opening" l4.err || { fail "--progress doesn't give the slow open as a phase"; return 1; }
+  SBCLOUD_KEY_FILE=$(printf '0%.0s' $(seq 64)) $B --json ls > l3.json 2> l3.err && [ "$(jget l3.json key_file)" = "$own" ] || { tail -n 2 l3.err; fail "with a key file named that isn't there, ls failed or didn't give the right one"; return 1; }
+  $B --json status > st.json && [ "$(jget st.json key_files)" = 6 ] || { fail "status counts $(jget st.json key_files) key files, wanted 6"; return 1; }
+  for bad in "" xyz "${own%?}" "$(echo "$own" | tr a-f A-F)" "${own}0"; do
+    SBCLOUD_KEY_FILE=$bad $B ls > out.txt 2> err.txt; rc=$?
+    [ $rc = 2 ] && grep -q "SBCLOUD_KEY_FILE must be" err.txt || { fail "SBCLOUD_KEY_FILE='$bad' exited $rc, wanted 2 and the reason"; return 1; }
+  done
+  SBCLOUD_PASSWORD=not-the-password SBCLOUD_KEY_FILE=$own $B --json ls > w.json 2> /dev/null; rc=$?
+  [ $rc = 1 ] && [ "$(jget w.json key_problem)" = wrong-password ] || { fail "a wrong password exited $rc with key_problem '$(jget w.json key_problem)'"; return 1; }
+  # (one that is no key file among them: all were looked at, none opens it)
+  echo junk > junk.key && s3 put "repo/keys/$(sha256sum junk.key | cut -c1-64)" junk.key || return 1
+  SBCLOUD_PASSWORD=not-the-password $B --json ls > w2.json 2> /dev/null; rc=$?
+  [ $rc = 1 ] && [ "$(jget w2.json key_problem)" = none-opens ] || { fail "a wrong password with a junk key file exited $rc with key_problem '$(jget w2.json key_problem)'"; return 1; }
+  # (a cached master key: no key file is used)
+  unset SBCLOUD_NO_KEY_CACHE
+  SBCLOUD_KEY_FILE=$own expect 0 $B ls && $B --json ls > c.json 2> /dev/null && [ -z "$(jget c.json key_file)" ] || { fail "with a cached master key, ls failed or gave a key_file"; return 1; }
+)
 
 itemco1() { # (#1044) create-only writes: each pack written a second time (a retry after a lost answer), answered 412
             # (a taken key) and then, simulated, 409 (a bucket lock): both are taken as the write's own; the push commits
@@ -3158,9 +3204,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 ic6 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 ic6 ic7 co1 co2 co3 co4 co5 co6 co7 pk1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 ic6 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 ic6 ic7 co1 co2 co3 co4 co5 co6 co7 pk1})"

@@ -56,7 +56,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 single object) is unchanged:
 - A line starts each phase (`{"phase": ...}`). The phases are `plan` (a pull's plan), `restore` (file contents
   written), `metadata`, `upload` (a push or sync's backup), `commit` (moving HEAD), `verify` (`repair-head`'s checks)
-  and `read` (index and snapshot reads).
+  and `read` (index and snapshot reads). `open` comes only when opening the volume takes over 20 s; it has no end line.
 - Within a phase, at most about one line a second: `bytes_done` and `bytes_total` (or `files_done` and
   `files_total`), and a smoothed `bytes_per_second`. A total is left out until it is known.
 - Each phase ends with a line carrying `"end": true` and its final counts.
@@ -72,6 +72,12 @@ anything is read or written. The snapshots' own host stays `sbcloud`.
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have;
 `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+
+When no key file opens the volume (exit 1), `--json` has `key_problem`:
+- `wrong-password`: the password opens none, and nothing else was wrong (a volume with no key file at all gives it too);
+- `none-opens`: all were tried or passed over, and at least one couldn't be used, or its key isn't the volume's;
+- `not-all-tried`: some were left untried, so the password may be right. A new try helps if the storage failed, and doesn't
+  if there are too many costly key files, so bound the retries.
 
 Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the
 pull finished.
@@ -198,6 +204,17 @@ request). What makes it fast:
   opens.
 - **A cached master key** (`~/.cache/sb-cloud/<bucket>-<volume>.masterkey`, 0600) skips the key listing, the key file
   read and scrypt, about 0.5 s. `SBCLOUD_NO_KEY_CACHE=1` turns it off; a stale cache falls back to the password.
+- **`SBCLOUD_KEY_FILE=<id>`** names the key file to try first when the password is needed (no cached master key). With the right
+  one, no other key file is read or tried: more of them only make a listing longer (a request for each thousand). If it
+  is missing or doesn't open the volume, the others are tried as usual. A value that isn't 64 lowercase hex digits is
+  refused with exit 2. The id isn't a secret.
+- **Where the id comes from:** `--json` has `key_file`, the key file that opened the volume, whenever a command opened it
+  with the password, and `init` gives the one it made. Keep it, and replace it when a command gives another. It is
+  missing when a cached master key opened the volume, when the command didn't open it (`status` without a folder, `init`
+  of a volume that is there), and from `cat`, which has no `--json` object.
+- **An open that takes over 20 s says so** on stderr (with `--progress`: `{"phase": "open"}`). `status` says how many key files
+  there are (`--json`: `key_files`; it
+  counts to 1000).
 - **Snapshots are read by full id,** not found by listing.
 - **No listings on a warm command:** HEAD carries the ids of the repository's index files at its commit. The
   repository opens in parallel from the ids last seen here (`<volume>.index.json`), and reopens from HEAD's ids only

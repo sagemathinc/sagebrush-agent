@@ -322,7 +322,15 @@ impl Conf {
     }
     fn open_with_password(&self, r: Repository<()>) -> Result<Repository<rustic_core::OpenStatus>> {
         trace("repo: open with the password (config, keys, scrypt)");
-        let o = r.open(&self.creds()).map_err(|e| anyhow!("{e}"))?;
+        let said = say_when_slow();
+        // (an invalid SBCLOUD_KEY_FILE never gets here: main refuses it before any command runs)
+        // (a second open in the same command begins with the one that opened the first)
+        let first = OPENED_WITH.get().and_then(|id| id.parse().ok()).or(key_file_from_env().ok().flatten());
+        let o = r.open_beginning_with(&self.creds(), first.as_ref()).map_err(|e| KeyProblem::or_other(&e))?;
+        drop(said);
+        if let Some(id) = o.key_id() {
+            let _ = OPENED_WITH.set(id.to_hex().to_string());
+        }
         trace("repo: opened");
         if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() {
             let p = self.key_cache();
@@ -1030,6 +1038,69 @@ fn host() -> String {
         // (an invalid SBCLOUD_HOST never gets here: main refuses it before any command runs)
         _ => hostname::get().map(|h| h.to_string_lossy().to_string()).unwrap_or_else(|_| "?".into()),
     }
+}
+
+/// The key file the password opened the volume with, in this command (none when a cached master key did).
+static OPENED_WITH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `SBCLOUD_KEY_FILE`, checked: the id of the key file to try first, 64 lowercase hex digits. Unset: `None`. Anything else,
+/// empty included, is an error: a mistake in it would only make opens slow, which nobody would notice.
+fn key_file_from_env() -> Result<Option<rustic_core::repofile::KeyId>, String> {
+    let Some(v) = std::env::var_os("SBCLOUD_KEY_FILE") else { return Ok(None) };
+    v.to_str()
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .and_then(|v| v.parse().ok())
+        .map(Some)
+        .ok_or_else(|| "SBCLOUD_KEY_FILE must be a key file's id, 64 lowercase hex digits".to_string())
+}
+
+/// No key file opened the volume with the password, in one of the ways a caller needs to tell apart (`--json`:
+/// `key_problem`).
+#[derive(Debug)]
+struct KeyProblem {
+    kind: &'static str,
+    text: String,
+}
+
+impl std::fmt::Display for KeyProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for KeyProblem {}
+
+impl KeyProblem {
+    fn or_other(e: &rustic_core::RusticError) -> anyhow::Error {
+        let kind = if e.is_code("C002") {
+            "wrong-password"
+        } else if e.is_code("SB01") {
+            "not-all-tried"
+        } else if e.is_code("SB02") {
+            "none-opens"
+        } else {
+            return anyhow!("{e}");
+        };
+        KeyProblem { kind, text: e.to_string() }.into()
+    }
+}
+
+/// Says on stderr that opening the volume takes long, once 20 s have passed and unless what it returns is dropped before.
+fn say_when_slow() -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(not(feature = "test-index-hooks"))]
+    let ms = 20_000;
+    #[cfg(feature = "test-index-hooks")]
+    let ms = std::env::var("SBCLOUD_TEST_SLOW_OPEN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    std::thread::spawn(move || {
+        if rx.recv_timeout(std::time::Duration::from_millis(ms)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            progress::phase("open");
+            if !progress::on() {
+                eprintln!("sb-cloud: still opening the volume: it may have many key files, and each is tried with the password");
+            }
+        }
+    });
+    tx
 }
 
 /// `SBCLOUD_HOST`, checked: 1 to 64 characters of letters, digits, `.`, `_` and `-`, not starting with `.` (it becomes part
@@ -2114,10 +2185,14 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
             let forced: Option<String> = None;
             let created = match forced {
                 Some(text) => Err(anyhow!("{text}")),
-                None => create_volume(repo, &s.c.creds()).map(|_| ()).map_err(|e| anyhow!("init: {e}")),
+                None => create_volume(repo, &s.c.creds()).map(|r| r.key_id().map(|id| id.to_hex().to_string()))
+                    .map_err(|e| anyhow!("init: {e}")),
             };
             match created {
-                Ok(()) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
+                Ok(id) => {
+                    out.put("key_file", &id);
+                    out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix()));
+                }
                 Err(e) => {
                     // (another init may have created it first, between our read and this create: read the store again)
                     let found_now = s.c.repo().and_then(|r| r.config_id().map(|c| c.is_some()).map_err(|e| anyhow!("init: {e}")));
@@ -3143,6 +3218,14 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
         None => format!("volume {:?}  HEAD none", s.c.name),
     });
     out.put("head", &h);
+    // (more than one makes an open by password slower; that they can't be listed is no reason for status to fail)
+    if let Ok(n) = repair::key_files(s) {
+        out.put("key_files", n);
+        if n > 1 {
+            let more = if n == repair::MOST_KEY_FILES { " or more" } else { "" };
+            out.say(format!("{n}{more} key files (a volume is made with one): each can make opening it with the password slower"));
+        }
+    }
     if let Some(d) = dir {
         let d = std::fs::canonicalize(d)?;
         if let Some((prefix, pb)) = sparse_of(s.c, &d)? {
@@ -5148,7 +5231,7 @@ fn main() {
         eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
         std::process::exit(2);
     }
-    if let Err(why) = host_from_env() {
+    if let Err(why) = host_from_env().map(|_| ()).and_then(|_| key_file_from_env().map(|_| ())) {
         eprintln!("sb-cloud: {why}");
         std::process::exit(2);
     }
@@ -5254,11 +5337,18 @@ fn main() {
                 if let Some(why) = credential_refusal(&full) {
                     out.put("credentials_refused", why);
                 }
+                if let Some(p) = e.downcast_ref::<KeyProblem>() {
+                    out.put("key_problem", p.kind);
+                }
                 1
             }
         }
     };
     let mut code = code;
+    // (which key file opened it, so a caller can keep its id for SBCLOUD_KEY_FILE, or correct the one it keeps)
+    if let Some(id) = OPENED_WITH.get() {
+        out.put("key_file", id);
+    }
     // (--progress: the final line, with the HEAD the command ended with, before stdout's object is written)
     let head = out.obj.get("head").cloned();
     progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));

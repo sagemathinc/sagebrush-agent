@@ -12,7 +12,9 @@
 //! - **Three dictionaries**, one format, different keys:
 //!   - *content*: a folded trigram (3 bytes) -> text doc numbers;
 //!   - *blobs*: a blob id or a file content id (32 bytes) -> the row numbers of the files holding it;
-//!   - *names*: a folded trigram of a path (3 bytes) -> row numbers.
+//!   - *names*: a folded trigram of a path (3 bytes) -> row numbers;
+//!   - *docs*: the hash of a doc key (32 bytes, [`doc_key_hash`]) -> that doc's number: "is this doc indexed here?",
+//!     answered from dictionary pages, without reading the doc table.
 //!
 //!   Each has dictionary pages (a header locating the posting blocks the page's entries use, then the entries: key,
 //!   count, offset and length in that dictionary's posting stream, sorted by key) and posting blocks (the stream,
@@ -28,6 +30,18 @@ pub(crate) const MAGIC: &[u8; 4] = b"SBXS";
 pub(crate) const FORMAT_VERSION: u8 = 1;
 /// The tail a reader fetches first: normally the whole footer.
 pub(crate) const TAIL_FETCH: u64 = 16 * 1024;
+/// The largest plaintext a part may open to (a sealed part is at most about 64 KiB; zstd can't make an honest one
+/// expand 16 times). `Sealer::open` refuses more, so a decompression bomb is refused at this size.
+pub const PART_CAP: usize = 1 << 20;
+/// The same for a segment's footer, and for the manifest.
+pub const FOOTER_CAP: usize = 4 << 20;
+pub const MANIFEST_CAP: usize = 16 << 20;
+/// The smallest a doc record or a row can be (kind, class, a 1-byte length, a 32-byte id; op, a 1-byte path length,
+/// an empty path, a 32-byte content id): with [`PART_CAP`], it bounds how many records a block can really hold.
+pub(crate) const MIN_DOC_RECORD: usize = 35;
+pub(crate) const MIN_ROW_RECORD: usize = 34;
+/// The most doc records a doc block may claim (the builder writes 896).
+pub(crate) const MAX_DOCS_PER_BLOCK: u32 = (PART_CAP / MIN_DOC_RECORD) as u32;
 /// A row block closes before it would pass this many plaintext bytes.
 pub(crate) const ROW_BLOCK: usize = 60 * 1024;
 /// The longest path a row holds; a longer one isn't indexed (the builder says so, and the push records a gap).
@@ -37,7 +51,18 @@ pub const MAX_PATH: usize = 32 * 1024;
 pub(crate) const DICT_CONTENT: usize = 0;
 pub(crate) const DICT_BLOBS: usize = 1;
 pub(crate) const DICT_NAMES: usize = 2;
-pub(crate) const KEY_WIDTH: [usize; 3] = [3, 32, 3];
+pub(crate) const DICT_DOCS: usize = 3;
+pub(crate) const KEY_WIDTH: [usize; 4] = [3, 32, 3, 32];
+
+/// A doc key's fixed-width name in the docs dictionary: SHA-256 over the key's encoding (kind, ids, extractor and
+/// version), so a seam's 64 bytes and a derived doc's 36 fit one key width. Sealed with the rest; never in a name.
+pub fn doc_key_hash(key: &DocKey) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut enc = Vec::with_capacity(80);
+    put_doc(&mut enc, key, DocClass::Text, 0);
+    // (the class and length bytes are fixed above, so the hash depends on the key alone)
+    Sha256::digest(&enc).into()
+}
 
 /// Something in a segment doesn't add up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,14 +170,18 @@ pub(crate) struct Footer {
     pub n_rows: u32,
     /// Each row block's first row number, and where the block is.
     pub row_blocks: Vec<(u32, PartRef)>,
-    /// Content, blobs, names (see [`DICT_CONTENT`] and the others).
+    /// Content, blobs, names, docs (see [`DICT_CONTENT`] and the others).
     pub dicts: Vec<DictFooter>,
 }
 
 impl Footer {
     /// What posting lists in dictionary `d` may hold: doc numbers below n_text, or row numbers below n_rows.
     pub(crate) fn limit(&self, d: usize) -> u32 {
-        if d == DICT_CONTENT { self.n_text } else { self.n_rows }
+        match d {
+            DICT_CONTENT => self.n_text,
+            DICT_DOCS => self.n_docs,
+            _ => self.n_rows,
+        }
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -197,13 +226,22 @@ impl Footer {
             return Err(Corrupt("bad counts"));
         }
         let n = c.varint()? as usize;
-        if n != (n_docs as usize).div_ceil(docs_per_block as usize) {
+        // (every list below is bounded by the footer's own bytes before anything is allocated for it: a doc block's
+        // location takes at least 2 bytes, a row block's at least 3)
+        if n != (n_docs as usize).div_ceil(docs_per_block as usize) || n > b.len() / 2 {
             return Err(Corrupt("doc block count"));
         }
         let doc_blocks = (0..n).map(|_| get_part(&mut c, body_len)).collect::<Result<Vec<_>, _>>()?;
+        // counts must be backed by bytes. Two bounds, since production compresses (a key holder's identical ids cost
+        // almost no sealed bytes): a block opens to at most PART_CAP, so it holds at most PART_CAP / MIN_DOC_RECORD
+        // docs; and, the tighter bound for honest data (random 32-byte ids don't compress), no more docs than sealed
+        // bytes. Readers also never allocate from a count (they decode block by block); these refuse the lie early.
+        if docs_per_block > MAX_DOCS_PER_BLOCK || n_docs as u64 > doc_blocks.iter().map(|p| p.len).sum::<u64>() {
+            return Err(Corrupt("more docs than their blocks can hold"));
+        }
         let n_rows = c.varint_u32()?;
         let n = c.varint()? as usize;
-        if (n == 0) != (n_rows == 0) || n > n_rows as usize {
+        if (n == 0) != (n_rows == 0) || n > n_rows as usize || n > b.len() / 3 {
             return Err(Corrupt("row block count"));
         }
         let mut row_blocks: Vec<(u32, PartRef)> = Vec::with_capacity(n);
@@ -215,11 +253,16 @@ impl Footer {
             }
             row_blocks.push((first, get_part(&mut c, body_len)?));
         }
-        let mut dicts = Vec::with_capacity(3);
+        // (the same for rows)
+        if n_rows as u64 > row_blocks.iter().map(|(_, p)| p.len).sum::<u64>()
+            || n_rows as u64 > row_blocks.len() as u64 * (PART_CAP / MIN_ROW_RECORD) as u64 {
+            return Err(Corrupt("more rows than their blocks can hold"));
+        }
+        let mut dicts = Vec::with_capacity(KEY_WIDTH.len());
         for width in KEY_WIDTH {
             let posting_block = c.varint_u32()?;
             let posting_len = c.varint()?;
-            if posting_block == 0 {
+            if posting_block == 0 || posting_block as usize > PART_CAP {
                 return Err(Corrupt("bad posting block size"));
             }
             let n = c.varint()? as usize;
@@ -245,6 +288,37 @@ impl Footer {
         }
         Ok(Footer { n_text, n_docs, docs_per_block, doc_blocks, n_rows, row_blocks, dicts })
     }
+}
+
+/// Test-only structured mutation (gate 3's generator): a footer plaintext with its counts set huge but CONSISTENT
+/// with each other, so it passes the cheap cross-checks and reaches the bounds and the block decoders. `pick` chooses
+/// the lie. None if `plain` isn't a footer.
+#[cfg(any(test, feature = "test-sealer"))]
+pub fn forge_footer_counts(plain: &[u8], pick: u64) -> Option<Vec<u8>> {
+    let mut f = Footer::decode(plain, u64::MAX).ok()?;
+    let huge = (u32::MAX / 2) - (pick >> 8) as u32 % 1000;
+    match pick % 5 {
+        0 if !f.doc_blocks.is_empty() => {
+            // ~2^31 docs in one block
+            f.n_docs = huge;
+            f.n_text = huge;
+            f.docs_per_block = huge;
+            f.doc_blocks.truncate(1);
+        }
+        1 if !f.row_blocks.is_empty() => {
+            f.n_rows = huge;
+            f.row_blocks.truncate(1);
+        }
+        2 => f.dicts.iter_mut().for_each(|d| d.posting_len = u64::MAX / 4),
+        3 if !f.doc_blocks.is_empty() => {
+            // the most docs per block the cap allows, every block "full": consistent, and within the per-block cap
+            f.docs_per_block = MAX_DOCS_PER_BLOCK;
+            f.n_docs = MAX_DOCS_PER_BLOCK.saturating_mul(f.doc_blocks.len() as u32);
+            f.n_text = f.n_docs;
+        }
+        _ => f.n_text = f.n_docs,
+    }
+    Some(f.encode())
 }
 
 pub(crate) fn put_doc(out: &mut Vec<u8>, key: &DocKey, class: DocClass, len: u64) {
@@ -432,7 +506,8 @@ mod tests {
             row_blocks: vec![(0, part(30, 10)), (2, part(40, 10))],
             dicts: vec![dict(vec![(b"abc".to_vec(), part(50, 10)), (b"abd".to_vec(), part(60, 10))]),
                         dict(vec![(vec![1; 32], part(70, 10))]),
-                        dict(vec![(b"xyz".to_vec(), part(80, 10))])],
+                        dict(vec![(b"xyz".to_vec(), part(80, 10))]),
+                        dict(vec![(vec![2; 32], part(90, 10))])],
         }
     }
 
@@ -463,8 +538,33 @@ mod tests {
         bad(&|f| f.dicts[0].pages.swap(0, 1), "dictionary pages out of order");
         bad(&|f| f.dicts[0].pages[1].0 = b"abc".to_vec(), "dictionary pages out of order");
         bad(&|f| f.dicts[1].posting_block = 0, "bad posting block size");
+        bad(&|f| f.dicts[1].posting_block = PART_CAP as u32 + 1, "bad posting block size");
         bad(&|f| f.dicts[2].posting_len = 0, "dictionary without postings");
         bad(&|f| f.dicts[2].pages.clear(), "dictionary without postings");
+        bad(&|f| {
+            f.docs_per_block = MAX_DOCS_PER_BLOCK + 1;
+            f.doc_blocks = vec![part(0, 30)];
+        }, "more docs than their blocks can hold");
+        bad(&|f| {
+            f.n_docs = 31;
+            f.n_text = 31;
+            f.docs_per_block = 31;
+            f.doc_blocks = vec![part(0, 30)];
+        }, "more docs than their blocks can hold");
+        bad(&|f| {
+            f.n_rows = 21;
+            f.row_blocks = vec![(0, part(30, 20))];
+        }, "more rows than their blocks can hold");
+        bad(&|f| {
+            f.n_rows = (PART_CAP / MIN_ROW_RECORD) as u32 + 1;
+            f.row_blocks = vec![(0, part(0, 100))];
+            f.doc_blocks = vec![part(0, 10), part(10, 10), part(20, 10)];
+        }, "more rows than their blocks can hold");
+        // GB4 alone: enough sealed bytes for the rows, but more rows than one block can hold under PART_CAP
+        let mut f = good();
+        f.n_rows = (PART_CAP / MIN_ROW_RECORD) as u32 + 1;
+        f.row_blocks = vec![(0, part(0, 100_000))];
+        assert_eq!(Footer::decode(&f.encode(), 200_000).map_err(|e| e.0), Err("more rows than their blocks can hold"));
         let mut b = good().encode();
         b.push(0);
         assert_eq!(Footer::decode(&b, 100), Err(Corrupt("trailing bytes in the footer")));
@@ -474,7 +574,7 @@ mod tests {
         assert_eq!(Footer::decode(b"XXXX", 100), Err(Corrupt("not a search segment")));
         // a page count the footer's bytes can't hold is refused before allocating
         let mut f = good();
-        f.dicts.truncate(2);
+        f.dicts.truncate(3);
         let mut b = f.encode();
         for v in [16, 20, u32::MAX as u64] {
             put_varint(&mut b, v);

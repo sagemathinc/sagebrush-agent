@@ -41,20 +41,13 @@ pub enum Finding {
 pub fn verify_index(segs: &[SegmentReader], snap: &dyn SnapshotData, sample: &[Vec<u8>],
                     changed: &BTreeSet<Vec<u8>>) -> Vec<Finding> {
     let mut out = Vec::new();
-    let mut docs: HashMap<DocKey, (usize, DocInfo)> = HashMap::new();
-    let mut readable = Vec::new();
-    for (i, s) in segs.iter().enumerate() {
-        let all: Vec<u32> = (0..s.n_docs()).collect();
-        match s.docs(&all) {
-            Ok(ds) => {
-                for d in ds {
-                    docs.entry(d.key).or_insert((i, d));
-                }
-                readable.push(i);
-            }
-            Err(e) => out.push(Finding::Unreadable(i, e)),
-        }
+    // what every sampled file should have in the index, from its real bytes
+    struct Want {
+        path: Vec<u8>,
+        content_id: BlobId,
+        docs: BTreeMap<DocKey, (DocClass, Vec<u8>)>,
     }
+    let mut wants = Vec::new();
     for path in sample {
         if changed.contains(path) {
             continue;
@@ -64,16 +57,47 @@ pub fn verify_index(segs: &[SegmentReader], snap: &dyn SnapshotData, sample: &[V
             out.push(Finding::MissingBlob { path: path.clone() });
             continue;
         };
-        let mut expected: BTreeMap<DocKey, (DocClass, Vec<u8>)> = BTreeMap::new();
+        let mut docs: BTreeMap<DocKey, (DocClass, Vec<u8>)> = BTreeMap::new();
         for (id, b) in blobs.iter().zip(&bytes) {
             let class = if is_binary(b) { DocClass::Binary } else { DocClass::Text };
-            expected.insert(DocKey::Blob(*id), (class, b.clone()));
+            docs.insert(DocKey::Blob(*id), (class, b.clone()));
         }
         for i in 1..blobs.len() {
-            expected.insert(DocKey::Seam(blobs[i - 1], blobs[i]), seam(&bytes[i - 1], &bytes[i]));
+            docs.insert(DocKey::Seam(blobs[i - 1], blobs[i]), seam(&bytes[i - 1], &bytes[i]));
         }
-        for (key, (want, text)) in expected {
-            let Some((seg, info)) = docs.get(&key) else {
+        wants.push(Want { path: path.clone(), content_id, docs });
+    }
+    // where each wanted doc is: the docs dictionaries (pages and lists only), then just those doc records
+    let mut found: HashMap<DocKey, (usize, DocInfo)> = HashMap::new();
+    let mut readable = Vec::new();
+    let mut rest: BTreeSet<DocKey> = wants.iter().flat_map(|w| w.docs.keys().copied()).collect();
+    for (i, s) in segs.iter().enumerate() {
+        let located = s.holds_docs(&rest).and_then(|m| {
+            let nums: Vec<u32> = m.values().copied().collect();
+            s.docs(&nums).map(|infos| (m, infos))
+        });
+        match located {
+            Ok((m, infos)) => {
+                readable.push(i);
+                let by_num: HashMap<u32, DocInfo> = infos.into_iter().map(|d| (d.num, d)).collect();
+                for (key, num) in m {
+                    let d = by_num[&num];
+                    if d.key != key {
+                        // the docs dictionary points at another doc: the index lies about this one
+                        out.push(Finding::Unreadable(i, IndexError::Corrupt("docs dictionary points elsewhere")));
+                        continue;
+                    }
+                    found.insert(key, (i, d));
+                    rest.remove(&key);
+                }
+            }
+            Err(e) => out.push(Finding::Unreadable(i, e)),
+        }
+    }
+    for Want { path, content_id, docs } in wants {
+        let path = &path;
+        for (key, (want, text)) in docs {
+            let Some((seg, info)) = found.get(&key) else {
                 out.push(Finding::MissingDoc { path: path.clone(), key });
                 continue;
             };

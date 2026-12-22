@@ -1,5 +1,6 @@
 //! A search over a whole volume: the manifest's live segments, resolved against a snapshot, with coverage.
 
+use crate::docs::DocKey;
 use crate::manifest::{read_manifest, Manifest};
 use crate::plan::Query;
 use crate::resolve::{resolve_content, ContentPaths, Filter, Snapshot};
@@ -59,4 +60,20 @@ pub fn search_volume(store: &dyn Store, sealer: &dyn Sealer, q: &Query, filter: 
     let complete_per_index = unreadable_segments == 0 && gaps.is_empty() && paths.not_indexed.is_empty();
     Ok(VolumeSearch { coverage: Coverage { complete_per_index, covers_snapshot: m.covers_snapshot, unreadable_segments, gaps },
                       paths })
+}
+
+/// Which of `keys` some readable live segment already holds as a doc: what a push needn't index again. A segment that
+/// can't be read counts as holding nothing (so its docs are indexed again: wasteful, never a gap).
+pub fn indexed_docs(segs: &[SegmentReader], keys: &BTreeSet<DocKey>) -> BTreeSet<DocKey> {
+    let mut out = BTreeSet::new();
+    for s in segs {
+        let rest: BTreeSet<DocKey> = keys.difference(&out).copied().collect();
+        if rest.is_empty() {
+            break;
+        }
+        if let Ok(found) = s.holds_docs(&rest) {
+            out.extend(found.into_keys());
+        }
+    }
+    out
 }

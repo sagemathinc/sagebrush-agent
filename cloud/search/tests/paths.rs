@@ -205,22 +205,28 @@ fn n2_a_name_added_after_the_index_is_found() {
     assert_eq!(got, [b"new/brand_new.txt".to_vec()].into());
 }
 
+#[cfg(unix)]
 #[test]
 fn f1_globs_agree_with_rg_when_installed() {
     let Ok(rg) = which_rg() else {
         eprintln!("f1-rg: rg not installed; the glob table in resolve.rs pins rg's semantics instead");
         return;
     };
-    let paths = ["src/main.rs", "src/gen_a.rs", "src/sub/deep.rs", "README.md", "docs/a.md", "target/debug/x.rs",
-                 "lib/src/y.rs", "paper/a.tex", "notes/n.txt", "Data.TXT"];
+    use std::os::unix::ffi::OsStrExt;
+    let mut paths: Vec<&[u8]> = ["src/main.rs", "src/gen_a.rs", "src/sub/deep.rs", "README.md", "docs/a.md",
+                                 "target/debug/x.rs", "lib/src/y.rs", "paper/a.tex", "notes/n.txt", "Data.TXT"]
+        .iter().map(|p| p.as_bytes()).collect();
+    // #1046: names that aren't UTF-8 (rg matches the OS's bytes)
+    paths.extend([&b"x\xff.rs"[..], b"d\xff/a.rs", b"dd\xff/b.rs"]);
     let dir = std::env::temp_dir().join(format!("sbsearch-f1-{}", std::process::id()));
-    for p in paths {
-        let f = dir.join(p);
+    for p in &paths {
+        let f = dir.join(std::ffi::OsStr::from_bytes(p));
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(f, "x\n").unwrap();
     }
     let cases: &[&[&str]] = &[&["*.rs"], &["!*.md"], &["src/**"], &["!target/"], &["*.rs", "!gen_*.rs"],
-                              &["*.{tex,md}"], &["**/sub/*"], &["*.txt"], &["!src/"]];
+                              &["*.{tex,md}"], &["**/sub/*"], &["*.txt"], &["!src/"], &["x?.rs"], &["x??.rs"],
+                              &["!d?/"], &["d?/*"]];
     for globs in cases {
         let mut cmd = std::process::Command::new(&rg);
         cmd.current_dir(&dir).args(["--files", "--hidden", "--no-ignore"]);
@@ -228,10 +234,10 @@ fn f1_globs_agree_with_rg_when_installed() {
             cmd.args(["-g", g]);
         }
         let out = cmd.output().unwrap();
-        let want: BTreeSet<String> = String::from_utf8_lossy(&out.stdout).lines()
-            .map(|l| l.trim_start_matches("./").to_string()).collect();
+        let want: BTreeSet<Vec<u8>> = out.stdout.split(|&c| c == b'\n').filter(|l| !l.is_empty())
+            .map(|l| l.strip_prefix(b"./").unwrap_or(l).to_vec()).collect();
         let f = Filter::new(None, globs).unwrap();
-        let got: BTreeSet<String> = paths.iter().filter(|p| f.allows(p.as_bytes())).map(|p| p.to_string()).collect();
+        let got: BTreeSet<Vec<u8>> = paths.iter().filter(|p| f.allows(p)).map(|p| p.to_vec()).collect();
         assert_eq!(got, want, "globs {globs:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();

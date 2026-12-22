@@ -2076,3 +2076,46 @@ fn repo_fails_when_a_listed_snapshot_cant_be_read() {
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(code(&r), "list_failed", "{r}");
 }
+
+/// The real binary's panic line, by its own hook (main.rs; installed first): a panic whose message holds the secret key
+/// (test-upload-hooks: SB_TEST_PANIC, right after the destination's secrets are registered) prints "internal error",
+/// where it happened and the message, the key only as [redacted], on stderr; nothing on stdout. `held`: a panic while
+/// the scrubber's lock is held prints the fixed line without the message, promptly, rather than waiting for itself.
+#[cfg(feature = "test-upload-hooks")]
+#[test]
+fn a_panic_prints_its_message_and_where_scrubbed_and_never_hangs_on_the_scrubber() {
+    const SECRET: &str = "SECRETsk-panic-61";
+    for mode in ["message", "held"] {
+        let (port, _heads) = recording_endpoint();
+        let h = host_at(port, &format!("panic-{mode}"), &json!({ "access_key_id": "k", "secret_access_key": SECRET }).to_string());
+        let pid = std::process::id().to_string();
+        let mut c = Command::new(BIN)
+            .args(["--state", h.state.to_str().unwrap(), "--secrets", h.secrets.to_str().unwrap(), "--cache", h.cache.to_str().unwrap(), "--parent-pid", &pid])
+            .env("SB_TEST_PANIC", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(json!({ "op": "init" }).to_string().as_bytes()).unwrap();
+        let t0 = std::time::Instant::now();
+        while c.try_wait().unwrap().is_none() {
+            if t0.elapsed() > Duration::from_secs(30) {
+                let _ = c.kill();
+                panic!("{mode}: the binary hung after its panic");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let out = c.wait_with_output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "{mode}: a panic exits non-zero");
+        assert!(!stdout.contains(SECRET) && !stderr.contains(SECRET), "{mode}: the secret reached the output: {stdout} {stderr}");
+        if mode == "message" {
+            assert!(stderr.contains("internal error: panicked at") && stderr.contains("config.rs:"), "where it panicked: {stderr}");
+            assert!(stderr.contains("boom [redacted] boom"), "the message, its secret redacted: {stderr}");
+        } else {
+            assert!(stderr.contains("internal error (its message is withheld: the scrubber was busy)"), "the fixed line: {stderr}");
+            assert!(!stderr.contains("boom"), "no part of the message: {stderr}");
+        }
+    }
+}

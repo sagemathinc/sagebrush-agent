@@ -29,6 +29,32 @@ pub fn register(secret: &str) {
 /// in `xyxyx`).
 pub fn scrub(text: &str) -> String {
     let s = SECRETS.lock().unwrap_or_else(|e| e.into_inner());
+    scrub_with(&s, text)
+}
+
+/// `scrub(text)`, or `fallback` when the secrets can't be had: for a panic hook, which may run while this thread
+/// holds the lock (a panic inside `scrub` or `register`), where `scrub` would wait for itself forever. The lock is
+/// tried for a little while (another thread holding it lets go soon), then given up on; `fallback` is a constant
+/// that carries none of `text`.
+pub fn scrub_or(text: &str, fallback: &str) -> String {
+    for _ in 0..50 {
+        match SECRETS.try_lock() {
+            Ok(s) => return scrub_with(&s, text),
+            Err(std::sync::TryLockError::Poisoned(e)) => return scrub_with(&e.into_inner(), text),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(2)),
+        }
+    }
+    fallback.to_string()
+}
+
+/// Run `f` while holding the secrets' lock: the test hooks' way to panic inside the scrubber (a hooks build only).
+#[allow(dead_code)]
+pub fn with_secrets_held<R>(f: impl FnOnce() -> R) -> R {
+    let _held = SECRETS.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+fn scrub_with(s: &[String], text: &str) -> String {
     let t = text.as_bytes();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for i in 0..t.len() {
@@ -110,6 +136,23 @@ fn match_at(t: &[u8], secret: &[u8]) -> Option<usize> {
         at = next;
     }
     at.last().copied()
+}
+
+#[cfg(test)]
+mod scrub_or_tests {
+    use super::*;
+
+    /// Free: scrubbed as `scrub` would. Held by this very thread (a panic inside the scrubber): the fallback, at once
+    /// rather than a deadlock, and nothing of the text.
+    #[test]
+    fn scrub_or_scrubs_and_falls_back_when_this_thread_holds_the_lock() {
+        register("HELDsecret-77q");
+        assert_eq!(scrub_or("a HELDsecret-77q b", "F"), "a [redacted] b");
+        let t0 = std::time::Instant::now();
+        let got = with_secrets_held(|| scrub_or("a HELDsecret-77q b", "FALLBACK"));
+        assert_eq!(got, "FALLBACK");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "gave up promptly");
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 # build). `present`: the binary holds EVERY one (a build with those features: the check's positive control, so a
 # mistyped name or a wrong path can't pass silently).
 set -euo pipefail
-HOOKS=(SB_TEST_PAUSE_MS SB_TEST_SANITIZED_GATE SB_TEST_NONSTRICT SB_TEST_FAIL_PACK SB_TEST_PUT_DELAY_MS)
+HOOKS=(SB_TEST_PAUSE_MS SB_TEST_SANITIZED_GATE SB_TEST_NONSTRICT SB_TEST_FAIL_PACK SB_TEST_PUT_DELAY_MS SB_TEST_PANIC)
 [ $# -eq 2 ] && [ -f "$1" ] && { [ "$2" = absent ] || [ "$2" = present ]; } || { echo "usage: $0 <binary> absent|present" >&2; exit 2; }
 bad=0
 for h in "${HOOKS[@]}"; do

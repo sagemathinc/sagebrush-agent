@@ -91,10 +91,13 @@ fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
     format!("internal error: {info}")
 }
 
+/// The panic line when the scrubber can't be had (a panic while it was held): no message, so nothing unscrubbed.
+const PANIC_WITHHELD: &str = "internal error (its message is withheld: the scrubber was busy)";
+
 fn main() -> ExitCode {
     // (first, before anything can panic: a panic's message and where, through the scrubber like every other line)
     std::panic::set_hook(Box::new(|info| {
-        let _ = writeln!(std::io::stderr(), "{}", redact::scrub(&panic_text(info))); // scrub-gate: engine-panic
+        let _ = writeln!(std::io::stderr(), "{}", redact::scrub_or(&panic_text(info), PANIC_WITHHELD)); // scrub-gate: engine-panic
     }));
     logcap::init();
     let (out, code) = match main_inner() {
@@ -107,9 +110,9 @@ fn main() -> ExitCode {
         // (no destination secret in the message: redact.rs)
         Err(f) => (json!({ "ok": false, "error": { "code": f.code, "message": redact::scrub(&f.message) } }), ExitCode::FAILURE),
     };
-    let mut w = std::io::stdout().lock(); // scrub-gate: engine-result
-    let _ = writeln!(w, "{}", redact::scrub_json(&out));
-    let _ = w.flush();
+    let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: engine-result
+    let _ = writeln!(scrubbed_out, "{}", redact::scrub_json(&out));
+    let _ = scrubbed_out.flush();
     code
 }
 
@@ -118,14 +121,14 @@ mod panic_tests {
     use std::sync::Mutex;
 
     /// A panic's line carries its message and where it happened, and a registered secret in the message reaches stderr
-    /// only as `[redacted]`: the hook in `main` writes exactly `redact::scrub(&panic_text(info))`, which this hook
-    /// records instead (the scrub gate, scripts/scrub-gate.mjs, holds the hook's line to that form).
+    /// only as `[redacted]`: the hook in `main` writes exactly `redact::scrub_or(&panic_text(info), PANIC_WITHHELD)`,
+    /// which this hook records instead (the real binary's own hook: tests/s3.rs, `a_panic_*`).
     #[test]
     fn a_panic_line_carries_the_message_and_where_with_no_secret() {
         static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
         crate::redact::register("PANICsecret-41x");
         let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|info| SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(crate::redact::scrub(&super::panic_text(info)))));
+        std::panic::set_hook(Box::new(|info| SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(crate::redact::scrub_or(&super::panic_text(info), super::PANIC_WITHHELD))));
         let r = std::panic::catch_unwind(|| panic!("boom PANICsecret-41x boom"));
         std::panic::set_hook(prev);
         assert!(r.is_err());

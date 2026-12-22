@@ -21,9 +21,10 @@ const BASE = [site("say-err", "helper"), site("say-out", "helper")];
 const check = (src, sites = [], exists = () => true) => violations({ [F]: HELPERS + src }, { sites: [...BASE, ...sites] }, exists);
 const flags = (src, sites, what) => {
   const v = check(src, sites);
-  assert.ok(v.some((x) => what.test(x)), `not flagged (${what}): ${JSON.stringify(v)}`);
+  assert.ok(v.some((x) => what.test(x)), `not flagged (${what}) in:\n${src}\n${JSON.stringify(v)}`);
 };
-const passes = (src, sites) => assert.deepEqual(check(src, sites), []);
+const passes = (src, sites) => assert.deepEqual(check(src, sites), [], src);
+const S = (id = "s") => [site(id, "scrubbed")];
 
 test("the tree passes the gate, every .rs file under both roots read (subdirectories too)", () => {
   const { files, violations: v } = checkTree();
@@ -48,31 +49,46 @@ test("rustFiles recurses into subdirectories", () => {
   }
 });
 
-test("scrubbed writes, the helpers, a formatter's write and comments pass", () => {
+test("scrubbed writes (one line or wrapped by the formatter), the helpers, a formatter's write, use groups and comments pass", () => {
   const src = `
 use std::{
     io::{Read, Write},
 };
 fn stream(&mut self) {
-    let mut w = std::io::BufWriter::new(std::io::stdout().lock()); // scrub-gate: s
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock()); // scrub-gate: s
+    self.to(&mut out, "x")?;
+    out.flush()
 }
-fn to(w: &mut impl std::io::Write, x: &str) -> std::io::Result<()> { // scrub-gate: t
-    write!(w, "{{{}:[", redact::scrub(x))?;
-    w.write_all(b",")?;
-    w.write_all(redact::scrub(&x).as_bytes())?;
-    w.write_all(redact::scrub_json(&json(&item)).as_bytes())?;
-    writeln!(w, "{}", crate::redact::scrub_json(&v))?;
-    writeln!(w, "{}}}", redact::scrub(x))?;
-    writeln!(w, "{} and {}", redact::scrub(x), crate::redact::scrub(x))?;
-    w.flush()
+fn to(out: &mut impl std::io::Write, x: &str) -> std::io::Result<()> { // scrub-gate: t
+    write!(out, "{{{}:[", redact::scrub(x))?;
+    out.write_all(b",")?;
+    out.write_all(redact::scrub(&x).as_bytes())?;
+    out.write_all(redact::scrub_json(&json(&item)).as_bytes())?;
+    writeln!(out, "{}}}", redact::scrub(x))?;
+    writeln!(out, "{} and {}", redact::scrub(x), crate::redact::scrub_json(&v))?;
+    writeln!(
+        out,
+        "{}",
+        redact::scrub(&format!("a long line the formatter wrapped: {x}"))
+    )?;
+    out
+        .write_all(redact::scrub(x).as_bytes())?;
+    out.flush()
+}
+fn hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(std::io::stderr(), "{}", redact::scrub_or(&panic_text(info), WITHHELD)); // scrub-gate: h
+    }));
 }
 impl std::fmt::Display for X {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} {x}", self.0) }
 }
-    // eprintln!("a comment") and stdout() in a comment
+    // eprintln!("a comment") and stdout() in a comment; "// not a comment" below is a string
     /// dbg!(doc)
+    /* a block comment: std::io::stderr().write_all(raw) */
+fn s() -> &'static str { "http://x//y" }
 `;
-  passes(src, [site("s", "scrubbed"), site("t", "scrubbed")]);
+  passes(src, [site("s", "scrubbed"), site("t", "scrubbed"), site("h", "scrubbed")]);
 });
 
 test("a print macro anywhere but the two helpers, by its bare name", () => {
@@ -87,12 +103,12 @@ test("a print macro anywhere but the two helpers, by its bare name", () => {
     `use std::eprintln as say;`,
     `use std::eprintln as e;`,
     `macro_rules! p { ($x:expr) => { eprintln!("{}", $x) } }`,
-  ]) flags(`fn f() {\n${line}\n}\n`, [], /print macro outside the two helpers|no scrub-gate marker/);
+  ]) flags(`fn f() {\n${line}\n}\n`, [], /print macro outside the two helpers/);
   // (marked as scrubbed does not let a print macro through: only the helpers may print)
-  flags(`    eprintln!("{}", redact::scrub(x)); // scrub-gate: s\n`, [site("s", "scrubbed")], /print macro outside the two helpers/);
+  flags(`fn f() {\n    eprintln!("{}", redact::scrub(x)); // scrub-gate: s\n}\n`, S(), /print macro outside the two helpers/);
 });
 
-test("any mention of stdout or stderr with no marker: handles, locks, write_all, write_fmt, types, paths, file numbers", () => {
+test("any mention of stdout or stderr, a raw descriptor or a raw write, with no marker", () => {
   for (const line of [
     `    let _ = std::io::stderr().lock().write_all(line.as_bytes());`,
     `    std::io::stdout().write_all(&bytes)?;`,
@@ -102,9 +118,15 @@ test("any mention of stdout or stderr with no marker: handles, locks, write_all,
     `    use std::io::stderr as quiet;`,
     `    let f = std::fs::File::create("/dev/stderr")?;`,
     `    let f = std::fs::OpenOptions::new().write(true).open("/dev/tty")?;`,
+    `    let f = std::fs::OpenOptions::new().write(true).open("/proc/self/fd/2")?;`,
     `    unsafe { libc::write(2, p, n) };`,
+    `    unsafe { libc::dprintf(2, p) };`,
+    `    nix::unistd::write(fd, raw)?;`,
+    `    rustix::io::write(fd, raw)?;`,
     `    let fd = libc::STDERR_FILENO;`,
-    `    let f = unsafe { std::fs::File::from_raw_fd(2) };`,
+    `    let fd = 2 as RawFd;`,
+    `    let f = unsafe { std::fs::File::from_raw_fd(fd) };`,
+    `    let b = unsafe { BorrowedFd::borrow_raw(fd) };`,
     `    writeln!(stderr, "{}", x)?;`,
   ]) flags(`fn f() {\n${line}\n}\n`, [], /no scrub-gate marker/);
 });
@@ -112,54 +134,104 @@ test("any mention of stdout or stderr with no marker: handles, locks, write_all,
 test("a generic writer (the io::Write trait outside a use) with no marker", () => {
   flags(`fn to(out: &mut impl Write, x: &str) {}\n`, [], /no scrub-gate marker/);
   flags(`fn to<W: std::io::Write>(out: W) {}\n`, [], /no scrub-gate marker/);
-  flags(`    std::io::Write::write_all(&mut f, x)?;\n`, [], /no scrub-gate marker/);
+  flags(`fn f() {\n    std::io::Write::write_all(&mut f, x)?;\n}\n`, [], /no scrub-gate marker/);
 });
 
 test("a renamed binding: its writes are held to the rule wherever they are in the file", () => {
-  const s = [site("e", "scrubbed")];
-  const bind = `    let mut e = std::io::stderr().lock(); // scrub-gate: e\n`;
-  passes(`${bind}    writeln!(e, "{}", redact::scrub(x))?;\n`, s);
-  flags(`${bind}    writeln!(e, "{}", x)?;\n`, s, /unscrubbed write: an argument that isn't exactly redact::scrub/);
-  flags(`${bind}    e.write_all(x.as_bytes())?;\n`, s, /unscrubbed write: bytes that aren't/);
-  flags(`${bind}    std::io::Write::write_all(&mut e, x.as_bytes())?; // scrub-gate: e\n`, s, /unscrubbed write: bytes that aren't/);
+  const bind = `fn f() {\n    let mut e = std::io::stderr().lock(); // scrub-gate: s\n`;
+  passes(`${bind}    writeln!(e, "{}", redact::scrub(x))?;\n}\n`, S());
+  flags(`${bind}    writeln!(e, "{}", x)?;\n}\n`, S(), /unscrubbed write: an argument that isn't exactly/);
+  flags(`${bind}    e.write_all(x.as_bytes())?;\n}\n`, S(), /unscrubbed write: bytes that aren't/);
+  flags(`${bind}    std::io::Write::write_all(&mut e, x.as_bytes())?;\n}\n`, S(), /unscrubbed write: bytes that aren't/);
   // (a write above the binding's line is held to the rule too: the names are found first)
-  flags(`fn g() { e.write(x.as_bytes())?; }\n${bind}`, s, /unscrubbed write/);
+  flags(`fn g() { e.write(x.as_bytes())?; }\n${bind}}\n`, S(), /unscrubbed write/);
 });
 
-test("a writer parameter: its writes are held to the rule", () => {
-  const s = [site("t", "scrubbed")];
-  const sig = `fn to(out: &mut dyn std::io::Write, x: &str) -> std::io::Result<()> { // scrub-gate: t\n`;
-  passes(`${sig}    writeln!(out, "{}", redact::scrub(x))\n}\n`, s);
-  flags(`${sig}    writeln!(out, "{x}")\n}\n`, s, /a named or inline placeholder/);
-  flags(`${sig}    writeln!(out, "{:?}", redact::scrub(x))\n}\n`, s, /a named or inline placeholder/);
-  flags(`${sig}    out.write_fmt(format_args!("{}", redact::scrub(x)))\n}\n`, s, /write_fmt/);
+test("writer parameters of every form the gate follows: their writes are held to the rule", () => {
+  for (const sig of [
+    `fn to(out: &mut dyn std::io::Write, x: &str) -> std::io::Result<()> { // scrub-gate: s`,
+    `fn to(mut out: impl Write, x: &str) -> std::io::Result<()> { // scrub-gate: s`,
+    `fn to<W: Write>(out: &mut W, x: &str) -> std::io::Result<()> { // scrub-gate: s`,
+    `fn to<W: std::io::Write + Send>(mut out: W, x: &str) -> std::io::Result<()> { // scrub-gate: s`,
+    `fn to<W>(out: &mut W, x: &str) -> std::io::Result<()> where W: Write { // scrub-gate: s`,
+  ]) {
+    passes(`${sig}\n    writeln!(out, "{}", redact::scrub(x))\n}\n`, S());
+    flags(`${sig}\n    writeln!(out, "{x}")\n}\n`, S(), /a named or inline placeholder/);
+    flags(`${sig}\n    out.write_all(x.as_bytes())\n}\n`, S(), /bytes that aren't/);
+  }
+  flags(`fn to(out: &mut dyn Write) { // scrub-gate: s\n    writeln!(out, "{:?}", redact::scrub(x))\n}\n`, S(), /a named or inline placeholder/);
+  flags(`fn to(out: &mut dyn Write) { // scrub-gate: s\n    out.write_fmt(format_args!("{}", redact::scrub(x)))\n}\n`, S(), /write_fmt/);
+});
+
+test("a scrubbed-marked site the gate can't follow fails: fields, tuples, closures, a handle passed on, io::copy, and more", () => {
+  for (const src of [
+    // (a field assigned a handle, written elsewhere)
+    `fn f(&mut self) {\n    self.out = Box::new(std::io::stdout()); // scrub-gate: s\n    self.out.write_all(raw)?;\n}\n`,
+    // (a tuple let)
+    `fn f() {\n    let (n, mut e) = (1, std::io::stderr()); // scrub-gate: s\n    e.write_all(raw)?;\n}\n`,
+    // (io::copy to a handle)
+    `fn f() {\n    std::io::copy(&mut r, &mut std::io::stdout())?; // scrub-gate: s\n}\n`,
+    // (a handle passed to a function)
+    `fn f() {\n    emit(std::io::stdout().lock(), raw); // scrub-gate: s\n}\n`,
+    // (a closure taking a writer)
+    `fn f() {\n    let w = |o: &mut dyn Write| writeln!(o, "{raw}"); // scrub-gate: s\n}\n`,
+    // (a binding to something other than a handle)
+    `fn f() {\n    let mut e = make_writer(std::io::stderr()); // scrub-gate: s\n}\n`,
+    // (a boxed writer parameter, and a writer returned)
+    `fn f(out: Box<dyn Write>) { // scrub-gate: s\n}\n`,
+    `fn f(x: &str) -> impl Write { // scrub-gate: s\n    std::io::stdout()\n}\n`,
+    // (a writer parameter beside an untracked one)
+    `fn f(out: &mut impl Write, (a, b): (&mut dyn Write, u8)) { // scrub-gate: s\n}\n`,
+    // (two writes in one statement)
+    `fn f() {\n    let _ = (writeln!(std::io::stderr(), "{}", redact::scrub(a)), writeln!(std::io::stderr(), "{}", b)); // scrub-gate: s\n}\n`,
+    // (a write to something that isn't a handle)
+    `fn f() {\n    writeln!(get_out(), "{}", redact::scrub(a))?; // scrub-gate: s\n}\n`,
+  ]) flags(src, S(), /can't follow|unscrubbed write/);
+});
+
+test("a tracked writer used any other way fails: copied into, moved, or passed to a function that isn't a marked one", () => {
+  const bind = `fn f() {\n    let mut out = std::io::stdout().lock(); // scrub-gate: s\n`;
+  flags(`${bind}    std::io::copy(&mut r, &mut out)?;\n}\n`, S(), /tracked writer out used where the gate can't follow/);
+  flags(`${bind}    let other = out;\n}\n`, S(), /tracked writer out used where the gate can't follow/);
+  flags(`${bind}    emit(&mut out, raw);\n}\n`, S(), /tracked writer out used where the gate can't follow/);
+  // (passed to this file's marked function: followed)
+  passes(`${bind}    emit(&mut out, "x")?;\n    out.flush()\n}\nfn emit(out: &mut impl Write, x: &str) -> std::io::Result<()> { // scrub-gate: t\n    writeln!(out, "{}", redact::scrub(x))\n}\n`, [site("s", "scrubbed"), site("t", "scrubbed")]);
+});
+
+test("a write the formatter wrapped across lines is read whole: unscrubbed fails, scrubbed passes", () => {
+  const sig = `fn to(out: &mut impl Write, raw: &str) -> std::io::Result<()> { // scrub-gate: s\n`;
+  flags(`${sig}    writeln!(\n        out,\n        "{}",\n        raw\n    )\n}\n`, S(), /unscrubbed write: an argument that isn't exactly/);
+  flags(`${sig}    writeln!(out,\n        "{} {}", redact::scrub(a),\n        raw)\n}\n`, S(), /unscrubbed write: an argument that isn't exactly/);
+  flags(`${sig}    out\n        .write_all(raw.as_bytes())\n}\n`, S(), /unscrubbed write: bytes that aren't/);
+  flags(`${sig}    writeln!(\n        out, "{raw}")\n}\n`, S(), /a named or inline placeholder/);
+  passes(`${sig}    writeln!(\n        out,\n        "{}",\n        redact::scrub(raw)\n    )?;\n    out\n        .write_all(redact::scrub(raw).as_bytes())\n}\n`, S());
 });
 
 test("a partly scrubbed write: an extra argument, one unscrubbed, a scrub with more after it, a non-literal format", () => {
-  const s = [site("t", "scrubbed")];
-  const sig = `fn to(w: &mut impl Write, a: &str, b: &str) -> std::io::Result<()> { // scrub-gate: t\n`;
-  flags(`${sig}    writeln!(w, "{} {}", redact::scrub(a), b)\n}\n`, s, /an argument that isn't exactly redact::scrub/);
-  flags(`${sig}    writeln!(w, "{}", redact::scrub(a), b)\n}\n`, s, /argument count/);
-  flags(`${sig}    writeln!(w, "{}", redact::scrub(a) + b)\n}\n`, s, /an argument that isn't exactly redact::scrub/);
-  flags(`${sig}    w.write_all(redact::scrub(a).as_bytes().to_vec().as_slice())\n}\n`, s, /bytes that aren't/);
-  flags(`${sig}    writeln!(w, concat!("{}", "{}"), redact::scrub(a), redact::scrub(b))\n}\n`, s, /one plain string literal/);
-  flags(`${sig}    writeln!(w,\n        "{}", redact::scrub(a))\n}\n`, s, /split across lines/);
+  const sig = `fn to(w: &mut impl Write, a: &str, b: &str) -> std::io::Result<()> { // scrub-gate: s\n`;
+  flags(`${sig}    writeln!(w, "{} {}", redact::scrub(a), b)\n}\n`, S(), /an argument that isn't exactly/);
+  flags(`${sig}    writeln!(w, "{}", redact::scrub(a), b)\n}\n`, S(), /argument count/);
+  flags(`${sig}    writeln!(w, "{}", redact::scrub(a) + b)\n}\n`, S(), /an argument that isn't exactly/);
+  flags(`${sig}    w.write_all(redact::scrub(a).as_bytes().to_vec().as_slice())\n}\n`, S(), /bytes that aren't/);
+  flags(`${sig}    writeln!(w, concat!("{}", "{}"), redact::scrub(a), redact::scrub(b))\n}\n`, S(), /one plain string literal/);
+  // (scrub_or's fallback must be a constant: a variable could carry the text)
+  flags(`${sig}    writeln!(w, "{}", redact::scrub_or(a, b))\n}\n`, S(), /an argument that isn't exactly/);
 });
 
 test("a streamed JSON item: unscrubbed, or scrubbed as text, fails; through redact::scrub_json passes", () => {
-  const s = [site("t", "scrubbed")];
-  const sig = `fn stream_to<I>(&mut self, w: &mut impl std::io::Write, json: impl Fn(&I) -> Value) -> Result<u64> { // scrub-gate: t\n`;
-  flags(`${sig}    w.write_all(json(&item).to_string().as_bytes())?;\n}\n`, s, /bytes that aren't/);
-  flags(`${sig}    w.write_all(redact::scrub(&json(&item).to_string()).as_bytes())?;\n}\n`, s, /JSON text scrubbed whole/);
-  flags(`${sig}    writeln!(w, "{}", redact::scrub(&v.to_string()))?;\n}\n`, s, /JSON text scrubbed whole/);
-  flags(`${sig}    std::io::Write::write_all(&mut w, redact::scrub(&json(&item).to_string()).as_bytes())?; // scrub-gate: t\n}\n`, s, /JSON text scrubbed whole/);
-  passes(`${sig}    w.write_all(redact::scrub_json(&json(&item)).as_bytes())?;\n}\n`, s);
+  const sig = `fn stream_to<I>(&mut self, w: &mut impl std::io::Write, json: impl Fn(&I) -> Value) -> Result<u64> { // scrub-gate: s\n`;
+  flags(`${sig}    w.write_all(json(&item).to_string().as_bytes())?;\n}\n`, S(), /bytes that aren't/);
+  flags(`${sig}    w.write_all(redact::scrub(&json(&item).to_string()).as_bytes())?;\n}\n`, S(), /JSON text scrubbed whole/);
+  flags(`${sig}    writeln!(w, "{}", redact::scrub(&v.to_string()))?;\n}\n`, S(), /JSON text scrubbed whole/);
+  flags(`${sig}    std::io::Write::write_all(&mut w, redact::scrub(&json(&item).to_string()).as_bytes())?;\n}\n`, S(), /JSON text scrubbed whole/);
+  passes(`${sig}    w.write_all(redact::scrub_json(&json(&item)).as_bytes())?;\n}\n`, S());
 });
 
-test("a line marked scrubbed: every write on it, to any target, is held to the rule", () => {
-  flags(`    let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), redact::scrub(&t)); // scrub-gate: s\n`, [site("s", "scrubbed")], /an argument that isn't exactly/);
-  flags(`    let _ = std::io::stderr().lock().write_all(line.as_bytes()); // scrub-gate: s\n`, [site("s", "scrubbed")], /bytes that aren't/);
-  passes(`    let _ = writeln!(std::io::stderr(), "{}", redact::scrub(&format!("[{}] {}", r.level(), t))); // scrub-gate: s\n`, [site("s", "scrubbed")]);
+test("a single scrubbed-marked write to a handle is held to the rule", () => {
+  flags(`fn f() {\n    let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), redact::scrub(&t)); // scrub-gate: s\n}\n`, S(), /an argument that isn't exactly/);
+  flags(`fn f() {\n    let _ = std::io::stderr().lock().write_all(line.as_bytes()); // scrub-gate: s\n}\n`, S(), /bytes that aren't/);
+  passes(`fn f() {\n    let _ = writeln!(std::io::stderr(), "{}", redact::scrub(&format!("[{}] {}", r.level(), t))); // scrub-gate: s\n}\n`, S());
+  passes(`fn f() {\n    let _ = std::io::stderr().lock().write_all(redact::scrub(&t).as_bytes()); // scrub-gate: s\n}\n`, S());
 });
 
 test("the helpers: exactly two, each exactly the scrubbed form", () => {
@@ -170,23 +242,41 @@ test("the helpers: exactly two, each exactly the scrubbed form", () => {
   assert.ok(violations(one, { sites: BASE }).some((x) => /not exactly two/.test(x)));
 });
 
-test("markers: unknown, another file's, on a line with nothing to mark, or not in the one form", () => {
-  flags(`    std::io::stdout().write_all(&b)?; // scrub-gate: nope\n`, [], /isn't in the inventory/);
-  const other = { id: "o", file: "backup/src/b.rs", treatment: "bytes", why: "a reviewed reason here", coverage: ["row:x"] };
-  const v = violations({ [F]: HELPERS + `    std::io::stdout().write_all(&b)?; // scrub-gate: o\n`, "backup/src/b.rs": "" }, { sites: [...BASE, other] });
+test("markers: unknown, another file's, nothing to mark, not in the one form, not where the statement begins", () => {
+  flags(`fn f() {\n    std::io::stdout().write_all(&b)?; // scrub-gate: nope\n}\n`, [], /isn't in the inventory/);
+  const other = { id: "o", file: "backup/src/b.rs", treatment: "bytes", why: "a reviewed reason here", coverage: ["row:x"], code: "x" };
+  const v = violations({ [F]: HELPERS + `fn f() {\n    std::io::stdout().write_all(&b)?; // scrub-gate: o\n}\n`, "backup/src/b.rs": "" }, { sites: [...BASE, other] });
   assert.ok(v.some((x) => /belongs to backup\/src\/b.rs/.test(x)), JSON.stringify(v));
-  flags(`    let x = 1; // scrub-gate: s\n`, [site("s", "scrubbed")], /nothing to mark/);
-  flags(`    std::io::stdout().write_all(&b)?; // scrub-gate: the file's own bytes\n`, [site("the", "bytes")], /isn't `\/\/ scrub-gate: <id>`/);
+  flags(`fn f() {\n    let x = 1; // scrub-gate: s\n}\n`, S(), /nothing to mark/);
+  flags(`fn f() {\n    std::io::stdout().write_all(&b)?; // scrub-gate: the file's own bytes\n}\n`, [site("the", "bytes", { code: "x" })], /isn't `\/\/ scrub-gate: <id>`/);
+  flags(`fn f() {\n    let _ = writeln!(\n        std::io::stderr(), "{}", redact::scrub(x)); // scrub-gate: s\n}\n`, S(), /not on the line its statement begins/);
+  flags(`fn f() {\n    // scrub-gate: s\n    std::io::stdout().write_all(&b)?;\n}\n`, S(), /a marker on a line with no code/);
+});
+
+test("one reviewed site per id, and a raw site bound to its exact code", () => {
+  const cat = `    std::io::stdout().write_all(&bytes)?; // scrub-gate: b\n`;
+  const B = [site("b", "bytes", { code: "std::io::stdout().write_all(&bytes)?;" })];
+  passes(`fn f() {\n${cat}}\n`, B);
+  // (a duplicate marker: the second site was never reviewed)
+  flags(`fn f() {\n${cat}${cat}}\n`, B, /marks 2 statements/);
+  // (the raw site changed, the inventory not)
+  flags(`fn f() {\n    std::io::stdout().write_all(&secret_bytes)?; // scrub-gate: b\n}\n`, B, /isn't the code the inventory allows/);
+  // (another statement on the exception's line is read like any other)
+  flags(`fn f() {\n    std::io::stdout().write_all(&bytes)?; eprintln!("{s}"); // scrub-gate: b\n}\n`, B, /print macro outside the two helpers/);
+  // (a not-output site naming a handle)
+  flags(`fn f() {\n    let mut f = std::io::stdout(); // scrub-gate: n\n}\n`, [site("n", "not-output", { code: "let mut f = std::io::stdout();" })], /a not-output site that names stdout/);
+  flags(`fn f() {\n${cat}}\n`, [site("b", "bytes")], /without the code it allows/);
 });
 
 test("the inventory: every entry used, a known treatment, a reason, coverage that exists", () => {
-  flags(``, [site("unused", "scrubbed")], /unused marks no line/);
-  flags(`    std::io::stdout().write_all(&b)?; // scrub-gate: b\n`, [site("b", "raw")], /treatment raw/);
-  flags(`    std::io::stdout().write_all(&b)?; // scrub-gate: b\n`, [site("b", "bytes", { why: "" })], /no reason/);
-  flags(`    std::io::stdout().write_all(&b)?; // scrub-gate: b\n`, [site("b", "bytes", { coverage: [] })], /no coverage/);
-  const v = check(`    std::io::stdout().write_all(&b)?; // scrub-gate: b\n`, [site("b", "bytes")], (ref) => ref !== "row:x");
+  flags(``, [site("unused", "scrubbed")], /unused marks no statement/);
+  const raw = `fn f() {\n    std::io::stdout().write_all(&b)?; // scrub-gate: b\n}\n`;
+  const code = "std::io::stdout().write_all(&b)?;";
+  flags(raw, [site("b", "raw", { code })], /treatment raw/);
+  flags(raw, [site("b", "bytes", { why: "", code })], /no reason/);
+  flags(raw, [site("b", "bytes", { coverage: [], code })], /no coverage/);
+  const v = check(raw, [site("b", "bytes", { code })], (ref) => ref !== "row:x");
   assert.ok(v.some((x) => /coverage row:x not found/.test(x)), JSON.stringify(v));
   flags(``, [site("say-err", "helper")], /a missing or repeated id/);
-  // (bytes and not-output lines may write raw, which is what the reason is for)
-  passes(`    std::io::stdout().write_all(&bytes)?; // scrub-gate: b\n`, [site("b", "bytes")]);
+  passes(raw, [site("b", "bytes", { code })]);
 });

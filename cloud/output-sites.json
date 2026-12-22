@@ -1,20 +1,188 @@
 {
-  "about": "Every place sb-cloud (cloud/src) or the backup engine (backup/src) can write to stdout or stderr, reviewed. Each line that can is marked `// scrub-gate: <id>` with one of these ids; scripts/scrub-gate.mjs holds the tree to this list (test/scrub-gate.test.mjs, on every pull request). Treatments: helper (one of the two print helpers, which scrub), scrubbed (every write scrubs every argument; a writer bound here is tracked), bytes (raw by design), not-output (a file or a hasher). Coverage: a row of cloud/tests/codex-final.sh (row:<name>) or a Rust test (test:<fn>) that shows the site's output scrubbed, or its bytes kept.",
+  "about": "Every place sb-cloud (cloud/src) or the backup engine (backup/src) can write to stdout or stderr, reviewed. Each statement that can is marked `// scrub-gate: <id>` with one of these ids, exactly one statement per id; a bytes or not-output entry carries the exact `code` it allows; scripts/scrub-gate.mjs holds the tree to this list (test/scrub-gate.test.mjs, on every pull request). Treatments: helper (one of the two print helpers, which scrub), scrubbed (every write scrubs every argument; a writer bound here is tracked), bytes (raw by design), not-output (a file or a hasher). Coverage: a row of cloud/tests/codex-final.sh (row:<name>) or a Rust test (test:<fn>) that shows the site's output scrubbed, or its bytes kept.",
   "sites": [
-    { "id": "say-err", "file": "cloud/src/main.rs", "treatment": "helper", "why": "sb-cloud's one stderr line writer (say_err): every message, error, trace, log line and panic line comes through it", "coverage": ["row:sr1", "row:sr2"] },
-    { "id": "say-out", "file": "cloud/src/main.rs", "treatment": "helper", "why": "sb-cloud's one plain stdout line writer (say_out, Out::say)", "coverage": ["row:sr3"] },
-    { "id": "list-stream", "file": "cloud/src/main.rs", "treatment": "scrubbed", "why": "a streamed listing's stdout (Out::stream): the writer handed to list-writer", "coverage": ["row:sr3"] },
-    { "id": "list-writer", "file": "cloud/src/main.rs", "treatment": "scrubbed", "why": "a streamed listing (Out::stream_to): each plain line scrubbed, each JSON item through redact::scrub_json; the JSON punctuation constant", "coverage": ["row:sr3"] },
-    { "id": "result-stream", "file": "cloud/src/main.rs", "treatment": "scrubbed", "why": "the --json result's stdout (Out::done): the writer handed to result-writer", "coverage": ["row:sr1", "row:sr3"] },
-    { "id": "result-writer", "file": "cloud/src/main.rs", "treatment": "scrubbed", "why": "the --json result object (Out::done_to): every key and string through redact::scrub_json, numbers kept", "coverage": ["row:sr1", "row:sr3"] },
-    { "id": "cat-bytes", "file": "cloud/src/main.rs", "treatment": "bytes", "why": "cat: the stored file's own bytes, exactly; scrubbing would change a user's data, and the bytes are the user's own file", "coverage": ["row:3"] },
-    { "id": "probe-file", "file": "cloud/src/main.rs", "treatment": "not-output", "why": "a write to the clock probe file the function just created, not to stdout or stderr" },
-    { "id": "state-file", "file": "cloud/src/main.rs", "treatment": "not-output", "why": "a write to a state file opened by openat in the state directory, not to stdout or stderr" },
-    { "id": "progress", "file": "cloud/src/progress.rs", "treatment": "scrubbed", "why": "--progress: one JSON line per event on stderr, its strings scrubbed and its numbers kept (redact::scrub_json)", "coverage": ["row:sr4", "row:pg1"] },
-    { "id": "engine-panic", "file": "backup/src/main.rs", "treatment": "scrubbed", "why": "the backup engine's panic hook, installed first in main: the panic's message and where, scrubbed", "coverage": ["test:a_panic_line_carries_the_message_and_where_with_no_secret"] },
-    { "id": "engine-result", "file": "backup/src/main.rs", "treatment": "scrubbed", "why": "the backup engine's one result object on stdout, through redact::scrub_json", "coverage": ["test:an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr"] },
-    { "id": "engine-log", "file": "backup/src/logcap.rs", "treatment": "scrubbed", "why": "the backup engine's captured library log lines on stderr (line_of scrubs before the cut; the whole line is scrubbed again as written)", "coverage": ["test:a_log_line_holds_no_destination_secret_even_where_the_cut_falls_inside_one", "test:an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr"] },
-    { "id": "engine-progress", "file": "backup/src/ops.rs", "treatment": "scrubbed", "why": "the backup engine's progress line on stderr: a constant with one number, passed through redact::scrub_json (kept as a number; the host matches the line exactly)", "coverage": ["test:progress_lines", "test:scrub_json_scrubs_strings_and_keys_and_keeps_numbers"] },
-    { "id": "hash-writer", "file": "backup/src/ops.rs", "treatment": "not-output", "why": "an io::Write implementation that hashes what passes through it, not stdout or stderr" }
+    {
+      "id": "say-err",
+      "file": "cloud/src/main.rs",
+      "treatment": "helper",
+      "why": "sb-cloud's one stderr line writer (say_err): every message, error, trace, log line and panic line comes through it",
+      "coverage": [
+        "row:sr1",
+        "row:sr2"
+      ]
+    },
+    {
+      "id": "say-out",
+      "file": "cloud/src/main.rs",
+      "treatment": "helper",
+      "why": "sb-cloud's one plain stdout line writer (say_out, Out::say)",
+      "coverage": [
+        "row:sr3"
+      ]
+    },
+    {
+      "id": "panic-hook",
+      "file": "cloud/src/main.rs",
+      "treatment": "scrubbed",
+      "why": "sb-cloud's panic hook, installed first in main: the panic's message and where, through redact::scrub_or (a fixed line if the scrubber is held)",
+      "coverage": [
+        "row:sr2",
+        "row:sr5"
+      ]
+    },
+    {
+      "id": "list-stream",
+      "file": "cloud/src/main.rs",
+      "treatment": "scrubbed",
+      "why": "a streamed listing's stdout (Out::stream): the writer handed to list-writer",
+      "coverage": [
+        "row:sr3"
+      ]
+    },
+    {
+      "id": "list-writer",
+      "file": "cloud/src/main.rs",
+      "treatment": "scrubbed",
+      "why": "a streamed listing (Out::stream_to): each plain line scrubbed, each JSON item through redact::scrub_json; the JSON punctuation constant",
+      "coverage": [
+        "row:sr3"
+      ]
+    },
+    {
+      "id": "result-stream",
+      "file": "cloud/src/main.rs",
+      "treatment": "scrubbed",
+      "why": "the --json result's stdout (Out::done): the writer handed to result-writer",
+      "coverage": [
+        "row:sr1",
+        "row:sr3"
+      ]
+    },
+    {
+      "id": "result-writer",
+      "file": "cloud/src/main.rs",
+      "treatment": "scrubbed",
+      "why": "the --json result object (Out::done_to): every key and string through redact::scrub_json, numbers kept",
+      "coverage": [
+        "row:sr1",
+        "row:sr3"
+      ]
+    },
+    {
+      "id": "cat-bytes",
+      "file": "cloud/src/main.rs",
+      "treatment": "bytes",
+      "why": "cat: the stored file's own bytes, exactly; scrubbing would change a user's data, and the bytes are the user's own file",
+      "coverage": [
+        "row:3"
+      ],
+      "code": "std::io::stdout().write_all(&bytes)?;"
+    },
+    {
+      "id": "probe-file",
+      "file": "cloud/src/main.rs",
+      "treatment": "not-output",
+      "why": "a write to the clock probe file the function just created, not to stdout or stderr",
+      "code": "std::io::Write::write_all(&mut f, secret.as_bytes())?;"
+    },
+    {
+      "id": "state-file",
+      "file": "cloud/src/main.rs",
+      "treatment": "not-output",
+      "why": "a write to a state file opened by openat in the state directory, not to stdout or stderr",
+      "code": "std::io::Write::write_all(&mut f, bytes)"
+    },
+    {
+      "id": "fd-probe-dir",
+      "file": "cloud/src/main.rs",
+      "treatment": "not-output",
+      "why": "a directory descriptor this code just opened with openat, owned here; not stdout or stderr",
+      "code": "let dir = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });"
+    },
+    {
+      "id": "fd-probe-read",
+      "file": "cloud/src/main.rs",
+      "treatment": "not-output",
+      "why": "a file descriptor this code just opened with openat, owned here; not stdout or stderr",
+      "code": "let f = unsafe { std::fs::File::from_raw_fd(fd) };"
+    },
+    {
+      "id": "fd-probe-write",
+      "file": "cloud/src/main.rs",
+      "treatment": "not-output",
+      "why": "a file descriptor this code just opened with openat, owned here; not stdout or stderr",
+      "code": "let mut f = unsafe { std::fs::File::from_raw_fd(fd) };"
+    },
+    {
+      "id": "fd-parent-dir",
+      "file": "cloud/src/main.rs",
+      "treatment": "not-output",
+      "why": "a directory descriptor this code just opened with open, owned here; not stdout or stderr",
+      "code": "let dir = unsafe { OwnedFd::from_raw_fd(dfd) };"
+    },
+    {
+      "id": "fd-entry",
+      "file": "cloud/src/main.rs",
+      "treatment": "not-output",
+      "why": "a file descriptor this code just opened with openat, owned here; not stdout or stderr",
+      "code": "let f = unsafe { std::fs::File::from_raw_fd(fd) };"
+    },
+    {
+      "id": "progress",
+      "file": "cloud/src/progress.rs",
+      "treatment": "scrubbed",
+      "why": "--progress: one JSON line per event on stderr, its strings scrubbed and its numbers kept (redact::scrub_json)",
+      "coverage": [
+        "row:sr4",
+        "row:pg1"
+      ]
+    },
+    {
+      "id": "engine-panic",
+      "file": "backup/src/main.rs",
+      "treatment": "scrubbed",
+      "why": "the backup engine's panic hook, installed first in main: the panic's message and where, through redact::scrub_or (a fixed line if the scrubber is held)",
+      "coverage": [
+        "test:a_panic_prints_its_message_and_where_scrubbed_and_never_hangs_on_the_scrubber",
+        "test:a_panic_line_carries_the_message_and_where_with_no_secret",
+        "test:scrub_or_scrubs_and_falls_back_when_this_thread_holds_the_lock"
+      ]
+    },
+    {
+      "id": "engine-result",
+      "file": "backup/src/main.rs",
+      "treatment": "scrubbed",
+      "why": "the backup engine's one result object on stdout, through redact::scrub_json",
+      "coverage": [
+        "test:an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr"
+      ]
+    },
+    {
+      "id": "engine-log",
+      "file": "backup/src/logcap.rs",
+      "treatment": "scrubbed",
+      "why": "the backup engine's captured library log lines on stderr (line_of scrubs before the cut; the whole line is scrubbed again as written)",
+      "coverage": [
+        "test:a_log_line_holds_no_destination_secret_even_where_the_cut_falls_inside_one",
+        "test:an_error_body_echoing_the_request_leaves_no_secret_in_the_result_or_on_stderr"
+      ]
+    },
+    {
+      "id": "engine-progress",
+      "file": "backup/src/ops.rs",
+      "treatment": "scrubbed",
+      "why": "the backup engine's progress line on stderr: a constant with one number, passed through redact::scrub_json (kept as a number; the host matches the line exactly)",
+      "coverage": [
+        "test:progress_lines",
+        "test:scrub_json_scrubs_strings_and_keys_and_keeps_numbers"
+      ]
+    },
+    {
+      "id": "hash-writer",
+      "file": "backup/src/ops.rs",
+      "treatment": "not-output",
+      "why": "an io::Write implementation that hashes what passes through it, not stdout or stderr",
+      "code": "impl std::io::Write for HashWriter {"
+    }
   ]
 }

@@ -121,7 +121,8 @@ enum Cmd {
     Log { path: Option<String>, #[arg(short, default_value_t = 20)] n: usize },
     /// List HEAD's tree at PATH
     Ls { path: Option<String>, #[arg(short, long)] recursive: bool, #[arg(long)] rev: Option<String> },
-    /// Print a file (or a byte range a:b) from HEAD
+    /// Print a file (or a byte range a:b) from HEAD: the stored file's own bytes, raw (the one output not passed
+    /// through the scrubber, since it is your data exactly)
     Cat { path: String, #[arg(long)] range: Option<String>, #[arg(long)] rev: Option<String> },
     /// Remove PATH from HEAD into the Trash (a new snapshot without it; nothing is deleted)
     Rm { path: String, #[arg(long)] plan: bool },
@@ -300,8 +301,15 @@ fn parse_creds(text: &str) -> Result<BTreeMap<String, String>> {
         if let Some((k, v)) = line.split_once(['=', ':']) {
             let k = k.trim().to_string();
             let v = v.trim().trim_matches(['"', '\'']).to_string();
+            // (each value kept out of the output as soon as it is read, before anything can fail or panic with it;
+            //  conf registers the three again, which is harmless)
+            if ["secret_access_key", "session_token", "access_key_id"].contains(&k.as_str()) {
+                redact::register(&v);
+            }
             if v.chars().any(|c| c.is_control() || !(c.is_ascii_graphic() || c == ' ')) {
-                bail!("the credential file's {k} holds a control character or a non-printable byte; nothing was sent");
+                // (a key name the file shouldn't have isn't repeated: a malformed line could hold a secret there)
+                let name = if ["access_key_id", "secret_access_key", "session_token", "s3_endpoint"].contains(&k.as_str()) { k.as_str() } else { "a line" };
+                bail!("the credential file's {name} holds a control character or a non-printable byte; nothing was sent");
             }
             if k == "session_token" && v.is_empty() {
                 continue;
@@ -365,6 +373,10 @@ fn conf() -> Result<Conf> {
     }
     // (hooks build only: SBCLOUD_TEST_PANIC=<text> panics with that text here, after the marker is registered, so a
     //  test can check that a panic's message is scrubbed)
+    #[cfg(feature = "test-index-hooks")]
+    if let Ok(t) = std::env::var("SBCLOUD_TEST_PANIC_HELD") {
+        redact::with_secrets_held(|| panic!("{t}"));
+    }
     #[cfg(feature = "test-index-hooks")]
     if let Ok(t) = std::env::var("SBCLOUD_TEST_PANIC") {
         panic!("{t}");
@@ -1735,11 +1747,14 @@ pub(crate) fn say_err(line: &str) {
     eprintln!("{}", redact::scrub(line)); // scrub-gate: say-err
 }
 
-/// The line a panic prints: its message and where, scrubbed like every other line (the hook that prints it is the
-/// first thing `main` installs).
-pub(crate) fn panic_line(info: &std::panic::PanicHookInfo<'_>) -> String {
-    redact::scrub(&format!("sb-cloud: internal error: {info}"))
+/// What a panic prints, before the scrubber: its message and where (the hook that prints it, scrubbed, is the first
+/// thing `main` installs).
+pub(crate) fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    format!("sb-cloud: internal error: {info}")
 }
+
+/// The panic line when the scrubber can't be had (a panic while it was held): no message, so nothing unscrubbed.
+const PANIC_WITHHELD: &str = "sb-cloud: internal error (its message is withheld: the scrubber was busy)";
 
 /// Every plain line the binary writes to stdout goes through here, scrubbed as `say_err` is.
 pub(crate) fn say_out(line: &str) {
@@ -1761,13 +1776,13 @@ impl Out {
     /// and marked incomplete (the JSON array closed and `"incomplete": true`; a last plain line saying so) and the
     /// error returned, so the command exits non-zero with its JSON still one valid object.
     fn stream<I>(&mut self, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
-        let mut w = std::io::BufWriter::new(std::io::stdout().lock()); // scrub-gate: list-stream
-        self.stream_to(&mut w, key, items, line, json)
+        let mut scrubbed_out = std::io::BufWriter::new(std::io::stdout().lock()); // scrub-gate: list-stream
+        self.stream_to(&mut scrubbed_out, key, items, line, json)
     }
-    fn stream_to<I>(&mut self, w: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> { // scrub-gate: list-writer
+    fn stream_to<I>(&mut self, scrubbed_out: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> { // scrub-gate: list-writer
         let mut n = 0u64;
         if self.json {
-            write!(w, "{{{}:[", redact::scrub_json(&serde_json::Value::String(key.into())))?;
+            write!(scrubbed_out, "{{{}:[", redact::scrub_json(&serde_json::Value::String(key.into())))?;
             self.opened = true;
         }
         let mut failed = None;
@@ -1781,25 +1796,25 @@ impl Out {
             };
             if self.json {
                 if n > 0 {
-                    w.write_all(b",")?;
+                    scrubbed_out.write_all(b",")?;
                 }
-                w.write_all(redact::scrub_json(&json(&item)).as_bytes())?;
+                scrubbed_out.write_all(redact::scrub_json(&json(&item)).as_bytes())?;
             } else {
-                writeln!(w, "{}", redact::scrub(&line(&item)))?;
+                writeln!(scrubbed_out, "{}", redact::scrub(&line(&item)))?;
             }
             n += 1;
         }
         if self.json {
-            w.write_all(b"]")?;
+            scrubbed_out.write_all(b"]")?;
         }
         if let Some(e) = &failed {
             if self.json {
                 self.put("incomplete", true);
             } else {
-                writeln!(w, "{}", redact::scrub(&format!("(incomplete: the listing failed after {n} entries: {e})")))?;
+                writeln!(scrubbed_out, "{}", redact::scrub(&format!("(incomplete: the listing failed after {n} entries: {e})")))?;
             }
         }
-        w.flush()?;
+        scrubbed_out.flush()?;
         match failed {
             Some(e) => Err(e),
             None => Ok(n),
@@ -1807,20 +1822,20 @@ impl Out {
     }
     /// Write the rest of the output and flush it; a failure here (a full disk, a closed pipe) is the caller's error.
     fn done(self) -> std::io::Result<()> {
-        let mut w = std::io::stdout().lock(); // scrub-gate: result-stream
-        self.done_to(&mut w)?;
-        w.flush()
+        let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: result-stream
+        self.done_to(&mut scrubbed_out)?;
+        scrubbed_out.flush()
     }
-    fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> { // scrub-gate: result-writer
+    fn done_to(self, scrubbed_out: &mut impl std::io::Write) -> std::io::Result<()> { // scrub-gate: result-writer
         if self.json {
             // (every key and string value through the credentials' redaction, #1009; numbers kept as numbers)
             if self.opened {
                 for (k, v) in &self.obj {
-                    write!(w, ",{}:{}", redact::scrub_json(&serde_json::Value::String(k.clone())), redact::scrub_json(v))?;
+                    write!(scrubbed_out, ",{}:{}", redact::scrub_json(&serde_json::Value::String(k.clone())), redact::scrub_json(v))?;
                 }
-                writeln!(w, "}}")?;
+                writeln!(scrubbed_out, "}}")?;
             } else {
-                writeln!(w, "{}", redact::scrub_json(&serde_json::Value::Object(self.obj)))?;
+                writeln!(scrubbed_out, "{}", redact::scrub_json(&serde_json::Value::Object(self.obj)))?;
             }
         }
         Ok(())
@@ -5450,7 +5465,7 @@ impl ProbeDir {
             return None;
         }
         // SAFETY: `fd` was just opened here.
-        let dir = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let dir = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }); // scrub-gate: fd-probe-dir
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a valid descriptor and a stat buffer of the right type.
         let ok = unsafe { libc::fstat(dir.0.as_raw_fd(), &mut st) } == 0
@@ -5476,7 +5491,7 @@ impl ProbeDir {
             return None;
         }
         // SAFETY: `fd` was just opened here.
-        let f = unsafe { std::fs::File::from_raw_fd(fd) };
+        let f = unsafe { std::fs::File::from_raw_fd(fd) }; // scrub-gate: fd-probe-read
         if !f.metadata().is_ok_and(|m| m.is_file()) {
             return None;
         }
@@ -5495,7 +5510,7 @@ impl ProbeDir {
             return Err(std::io::Error::last_os_error());
         }
         // SAFETY: `fd` was just opened here.
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) }; // scrub-gate: fd-probe-write
         std::io::Write::write_all(&mut f, bytes) // scrub-gate: state-file
     }
     fn unlink(&self, name: &std::ffi::CStr) {
@@ -5562,7 +5577,7 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
         return;
     }
     // SAFETY: `dfd` is a descriptor this function just opened.
-    let dir = unsafe { OwnedFd::from_raw_fd(dfd) };
+    let dir = unsafe { OwnedFd::from_raw_fd(dfd) }; // scrub-gate: fd-parent-dir
     // (the entry itself, not followed: a regular file with the recorded device and inode)
     let same = |dir: &OwnedFd| -> bool {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -5581,7 +5596,7 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
         return;
     }
     // SAFETY: `fd` was just opened here.
-    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    let f = unsafe { std::fs::File::from_raw_fd(fd) }; // scrub-gate: fd-entry
     {
         use std::os::unix::fs::MetadataExt;
         if !f.metadata().is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
@@ -5895,8 +5910,11 @@ impl log::Log for ScrubLogger {
 }
 
 fn main() {
-    // (a panic's message goes through the scrubber too)
-    std::panic::set_hook(Box::new(|info| say_err(&panic_line(info))));
+    // (first, before anything can panic: a panic's message and where, through the scrubber like every other line; if
+    //  the scrubber is held, by a panic inside it, a fixed line without the message rather than a deadlock)
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(std::io::stderr(), "{}", redact::scrub_or(&panic_text(info), PANIC_WITHHELD)); // scrub-gate: panic-hook
+    }));
     trace("start");
     if let Ok(level) = std::env::var("SBCLOUD_LOG") {
         // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,

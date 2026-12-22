@@ -121,7 +121,8 @@ enum Cmd {
     Log { path: Option<String>, #[arg(short, default_value_t = 20)] n: usize },
     /// List HEAD's tree at PATH
     Ls { path: Option<String>, #[arg(short, long)] recursive: bool, #[arg(long)] rev: Option<String> },
-    /// Print a file (or a byte range a:b) from HEAD
+    /// Print a file (or a byte range a:b) from HEAD: the stored file's own bytes, raw (the one output not passed
+    /// through the scrubber, since it is your data exactly)
     Cat { path: String, #[arg(long)] range: Option<String>, #[arg(long)] rev: Option<String> },
     /// Remove PATH from HEAD into the Trash (a new snapshot without it; nothing is deleted)
     Rm { path: String, #[arg(long)] plan: bool },
@@ -300,8 +301,15 @@ fn parse_creds(text: &str) -> Result<BTreeMap<String, String>> {
         if let Some((k, v)) = line.split_once(['=', ':']) {
             let k = k.trim().to_string();
             let v = v.trim().trim_matches(['"', '\'']).to_string();
+            // (each value kept out of the output as soon as it is read, before anything can fail or panic with it;
+            //  conf registers the three again, which is harmless)
+            if ["secret_access_key", "session_token", "access_key_id"].contains(&k.as_str()) {
+                redact::register(&v);
+            }
             if v.chars().any(|c| c.is_control() || !(c.is_ascii_graphic() || c == ' ')) {
-                bail!("the credential file's {k} holds a control character or a non-printable byte; nothing was sent");
+                // (a key name the file shouldn't have isn't repeated: a malformed line could hold a secret there)
+                let name = if ["access_key_id", "secret_access_key", "session_token", "s3_endpoint"].contains(&k.as_str()) { k.as_str() } else { "a line" };
+                bail!("the credential file's {name} holds a control character or a non-printable byte; nothing was sent");
             }
             if k == "session_token" && v.is_empty() {
                 continue;
@@ -323,7 +331,7 @@ fn warn_if_shared(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
-            eprintln!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display());
+            say_err(&format!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display()));
         }
     }
     #[cfg(not(unix))]
@@ -363,6 +371,16 @@ fn conf() -> Result<Conf> {
             redact::register(&m);
         }
     }
+    // (hooks build only: SBCLOUD_TEST_PANIC=<text> panics with that text here, after the marker is registered, so a
+    //  test can check that a panic's message is scrubbed)
+    #[cfg(feature = "test-index-hooks")]
+    if let Ok(t) = std::env::var("SBCLOUD_TEST_PANIC_HELD") {
+        redact::with_secrets_held(|| panic!("{t}"));
+    }
+    #[cfg(feature = "test-index-hooks")]
+    if let Ok(t) = std::env::var("SBCLOUD_TEST_PANIC") {
+        panic!("{t}");
+    }
     let password = match std::env::var("SBCLOUD_PASSWORD") {
         Ok(p) if !p.is_empty() => p,
         _ => match std::env::var("SBCLOUD_PASSWORD_FILE") {
@@ -370,6 +388,11 @@ fn conf() -> Result<Conf> {
             Err(_) => bail!("set SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE"),
         },
     };
+    // (kept out of the output from here on, like the credentials; a password under 8 bytes isn't, since every
+    //  copy of so short a text in a line would be replaced too)
+    if password.len() >= 8 {
+        redact::register(&password);
+    }
     // (any SBCLOUD_VID that is set must be a volume id: an empty or malformed one never falls back to a named,
     //  writable volume (#921 Codex item 1))
     let vid = match std::env::var_os("SBCLOUD_VID") {
@@ -747,7 +770,7 @@ pub(crate) fn trace(what: &str) {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     let t0 = T0.get_or_init(std::time::Instant::now);
     if std::env::var_os("SBCLOUD_TRACE").is_some() {
-        eprintln!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), redact::scrub(what));
+        say_err(&format!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), what));
     }
 }
 
@@ -1635,8 +1658,8 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
             }
         };
         if let Some(why) = why {
-            eprintln!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so its next sync \
-                       merges two-way", short(&base));
+            say_err(&format!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so its next sync \
+                       merges two-way", short(&base)));
             if is_partial(&f) {
                 f.prefix_base = None;
             } else {
@@ -1722,10 +1745,45 @@ struct Out {
     opened: bool,
 }
 
+/// Every line the binary writes to stderr goes through here, scrubbed of every registered secret (redact.rs). The scrub
+/// gate (scripts/scrub-gate.mjs, against the inventory cloud/output-sites.json) fails on any other stderr or stdout
+/// writer.
+pub(crate) fn say_err(line: &str) {
+    eprintln!("{}", redact::scrub(line)); // scrub-gate: say-err
+}
+
+/// What a panic prints, before the scrubber: its message and where (the hook that prints it, scrubbed, is the first
+/// thing `main` installs).
+pub(crate) fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    format!("sb-cloud: internal error: {info}")
+}
+
+/// Own a descriptor this code just opened (open or openat). Never 0, 1 or 2: those are stdin's, stdout's and stderr's
+/// numbers, which an open returns only when the process started with one of them closed. Such a descriptor is closed
+/// again and refused (None), so no file write here can ever go through a standard stream's number.
+fn own_opened_fd(fd: libc::c_int) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: a descriptor above 2 that the caller just opened, owned from here on.
+    let owned = (fd > 2).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }); // scrub-gate: fd-owned
+    if owned.is_none() && fd >= 0 {
+        // SAFETY: closes a descriptor the caller opened and nothing else owns.
+        unsafe { libc::close(fd) };
+    }
+    owned
+}
+
+/// The panic line when the scrubber can't be had (a panic while it was held): no message, so nothing unscrubbed.
+const PANIC_WITHHELD: &str = "sb-cloud: internal error (its message is withheld: the scrubber was busy)";
+
+/// Every plain line the binary writes to stdout goes through here, scrubbed as `say_err` is.
+pub(crate) fn say_out(line: &str) {
+    println!("{}", redact::scrub(line)); // scrub-gate: say-out
+}
+
 impl Out {
     fn say(&mut self, line: impl AsRef<str>) {
         if !self.json {
-            println!("{}", redact::scrub(line.as_ref()));
+            say_out(line.as_ref());
         }
     }
     fn put(&mut self, k: &str, v: impl Serialize) {
@@ -1737,14 +1795,13 @@ impl Out {
     /// and marked incomplete (the JSON array closed and `"incomplete": true`; a last plain line saying so) and the
     /// error returned, so the command exits non-zero with its JSON still one valid object.
     fn stream<I>(&mut self, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
-        let stdout = std::io::stdout();
-        let mut w = std::io::BufWriter::new(stdout.lock());
-        self.stream_to(&mut w, key, items, line, json)
+        let mut scrubbed_out = std::io::BufWriter::new(std::io::stdout().lock()); // scrub-gate: list-stream
+        self.stream_to(&mut scrubbed_out, key, items, line, json)
     }
-    fn stream_to<I>(&mut self, w: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
+    fn stream_to<I>(&mut self, scrubbed_out: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> { // scrub-gate: list-writer
         let mut n = 0u64;
         if self.json {
-            write!(w, "{{{}:[", serde_json::Value::String(key.into()))?;
+            write!(scrubbed_out, "{{{}:[", redact::scrub_json(&serde_json::Value::String(key.into())))?;
             self.opened = true;
         }
         let mut failed = None;
@@ -1758,25 +1815,25 @@ impl Out {
             };
             if self.json {
                 if n > 0 {
-                    w.write_all(b",")?;
+                    scrubbed_out.write_all(b",")?;
                 }
-                serde_json::to_writer(&mut *w, &json(&item))?;
+                scrubbed_out.write_all(redact::scrub_json(&json(&item)).as_bytes())?;
             } else {
-                writeln!(w, "{}", line(&item))?;
+                writeln!(scrubbed_out, "{}", redact::scrub(&line(&item)))?;
             }
             n += 1;
         }
         if self.json {
-            w.write_all(b"]")?;
+            scrubbed_out.write_all(b"]")?;
         }
         if let Some(e) = &failed {
             if self.json {
                 self.put("incomplete", true);
             } else {
-                writeln!(w, "{}", redact::scrub(&format!("(incomplete: the listing failed after {n} entries: {e})")))?;
+                writeln!(scrubbed_out, "{}", redact::scrub(&format!("(incomplete: the listing failed after {n} entries: {e})")))?;
             }
         }
-        w.flush()?;
+        scrubbed_out.flush()?;
         match failed {
             Some(e) => Err(e),
             None => Ok(n),
@@ -1784,22 +1841,20 @@ impl Out {
     }
     /// Write the rest of the output and flush it; a failure here (a full disk, a closed pipe) is the caller's error.
     fn done(self) -> std::io::Result<()> {
-        let stdout = std::io::stdout();
-        let mut w = stdout.lock();
-        self.done_to(&mut w)?;
-        w.flush()
+        let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: result-stream
+        self.done_to(&mut scrubbed_out)?;
+        scrubbed_out.flush()
     }
-    fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+    fn done_to(self, scrubbed_out: &mut impl std::io::Write) -> std::io::Result<()> { // scrub-gate: result-writer
         if self.json {
+            // (every key and string value through the credentials' redaction, #1009; numbers kept as numbers)
             if self.opened {
-                let mut rest = String::new();
                 for (k, v) in &self.obj {
-                    rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
+                    write!(scrubbed_out, ",{}:{}", redact::scrub_json(&serde_json::Value::String(k.clone())), redact::scrub_json(v))?;
                 }
-                // (every value through the credentials' redaction, #1009)
-                writeln!(w, "{}}}", redact::scrub(&rest))?;
+                writeln!(scrubbed_out, "}}")?;
             } else {
-                writeln!(w, "{}", redact::scrub(&serde_json::Value::Object(self.obj).to_string()))?;
+                writeln!(scrubbed_out, "{}", redact::scrub_json(&serde_json::Value::Object(self.obj)))?;
             }
         }
         Ok(())
@@ -3357,8 +3412,8 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     };
     let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
     if let Some((false, _, _)) = theirs {
-        eprintln!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
-                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display());
+        say_err(&format!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
+                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display()));
         out.put("error", "not-a-directory");
         out.put("prefix", prefix);
         out.put("base", pb);
@@ -4217,7 +4272,7 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
     // (only the chunks under [lo, hi) are fetched: a range read, not the whole file)
     if hi > lo {
         let bytes = repo.read_file_at(&f, lo, hi - lo).map_err(|e| anyhow!("{e}"))?;
-        std::io::stdout().write_all(&bytes)?;
+        std::io::stdout().write_all(&bytes)?; // scrub-gate: cat-bytes
     }
     Ok(())
 }
@@ -5397,7 +5452,7 @@ fn probe_clock(_: &Path, _: &Path) -> Option<(i64, u64)> {
 fn make_probe(p: &Path, list: &ProbeDir, entry: &std::ffi::CStr, secret: &str) -> std::io::Result<std::fs::Metadata> {
     use std::os::unix::fs::MetadataExt;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p)?;
-    std::io::Write::write_all(&mut f, secret.as_bytes())?;
+    std::io::Write::write_all(&mut f, secret.as_bytes())?; // scrub-gate: probe-file
     let m = f.metadata()?;
     let _ = list.write(entry, &probe_record(p, Some((m.dev(), m.ino(), secret))));
     Ok(m)
@@ -5414,7 +5469,7 @@ impl ProbeDir {
     /// `state_dir`'s probes/, made first (0700) with `create`. None if it is missing, isn't a directory, is a symlink,
     /// belongs to someone else, or others can write to it (group or other write bit).
     fn open(state_dir: &Path, create: bool) -> Option<Self> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         use std::os::unix::ffi::OsStrExt;
         let path = state_dir.join("probes");
         if create {
@@ -5428,8 +5483,7 @@ impl ProbeDir {
         if fd < 0 {
             return None;
         }
-        // SAFETY: `fd` was just opened here.
-        let dir = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let dir = Self(own_opened_fd(fd)?);
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a valid descriptor and a stat buffer of the right type.
         let ok = unsafe { libc::fstat(dir.0.as_raw_fd(), &mut st) } == 0
@@ -5448,14 +5502,13 @@ impl ProbeDir {
     }
     /// Up to `max` bytes of the regular file `name` (never followed, never blocking on a FIFO).
     fn read(&self, name: &std::ffi::CStr, max: u64) -> Option<Vec<u8>> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         // SAFETY: as above; the descriptor is owned by the File below.
         let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if fd < 0 {
             return None;
         }
-        // SAFETY: `fd` was just opened here.
-        let f = unsafe { std::fs::File::from_raw_fd(fd) };
+        let f = std::fs::File::from(own_opened_fd(fd)?);
         if !f.metadata().is_ok_and(|m| m.is_file()) {
             return None;
         }
@@ -5465,7 +5518,7 @@ impl ProbeDir {
     }
     /// Write `bytes` as the whole of `name` (created 0600 if missing; a symlink there fails).
     fn write(&self, name: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         // SAFETY: as above; the descriptor is owned by the File below.
         let fd = unsafe {
             libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint)
@@ -5473,9 +5526,8 @@ impl ProbeDir {
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: `fd` was just opened here.
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        std::io::Write::write_all(&mut f, bytes)
+        let mut f = std::fs::File::from(own_opened_fd(fd).ok_or_else(|| std::io::Error::other("openat returned a standard stream's descriptor number"))?);
+        std::io::Write::write_all(&mut f, bytes) // scrub-gate: state-file
     }
     fn unlink(&self, name: &std::ffi::CStr) {
         use std::os::fd::AsRawFd;
@@ -5531,7 +5583,7 @@ fn probe_record(p: &Path, id: Option<(u64, u64, &str)>) -> Vec<u8> {
 /// again right before the unlink.
 #[cfg(unix)]
 fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
     let (Ok(cparent), Ok(cname)) = (std::ffi::CString::new(parent.as_os_str().as_bytes()), std::ffi::CString::new(name.as_bytes())) else { return };
@@ -5540,8 +5592,7 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
     if dfd < 0 {
         return;
     }
-    // SAFETY: `dfd` is a descriptor this function just opened.
-    let dir = unsafe { OwnedFd::from_raw_fd(dfd) };
+    let Some(dir) = own_opened_fd(dfd) else { return };
     // (the entry itself, not followed: a regular file with the recorded device and inode)
     let same = |dir: &OwnedFd| -> bool {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -5559,8 +5610,7 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
     if fd < 0 {
         return;
     }
-    // SAFETY: `fd` was just opened here.
-    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    let Some(f) = own_opened_fd(fd).map(std::fs::File::from) else { return };
     {
         use std::os::unix::fs::MetadataExt;
         if !f.metadata().is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
@@ -5867,13 +5917,18 @@ impl log::Log for ScrubLogger {
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
             let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
-            eprintln!("{line}");
+            say_err(&format!("{line}"));
         }
     }
     fn flush(&self) {}
 }
 
 fn main() {
+    // (first, before anything can panic: a panic's message and where, through the scrubber like every other line; if
+    //  the scrubber is held, by a panic inside it, a fixed line without the message rather than a deadlock)
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(std::io::stderr(), "{}", redact::scrub_or(&panic_text(info), PANIC_WITHHELD)); // scrub-gate: panic-hook
+    }));
     trace("start");
     if let Ok(level) = std::env::var("SBCLOUD_LOG") {
         // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
@@ -5889,16 +5944,16 @@ fn main() {
     let fast = match fast_pull_on(cli.fast_pull, cli.no_fast_pull, std::env::var("SBCLOUD_FAST_PULL").ok().as_deref()) {
         Ok(f) => f,
         Err(why) => {
-            eprintln!("sb-cloud: {why}");
+            say_err(&format!("sb-cloud: {why}"));
             std::process::exit(2);
         }
     };
     if cli.fast_sync && !cfg!(unix) {
-        eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
+        say_err(&format!("sb-cloud: --fast-sync needs unix (its local index)"));
         std::process::exit(2);
     }
     if let Err(why) = host_from_env() {
-        eprintln!("sb-cloud: {why}");
+        say_err(&format!("sb-cloud: {why}"));
         std::process::exit(2);
     }
     FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
@@ -6015,16 +6070,16 @@ fn main() {
             Cmd::Init => { init(c, &mut out)?; 0 }
             Cmd::Push { dir, plan, force: _, hash, keep_both: true, .. } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, *plan, *force, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Pull { path, to, delete, plan, rev } => { pull(c, path.as_deref(), to.as_deref(), *delete, *plan, rev.as_deref(), &mut out)?; 0 }
             Cmd::Sync { dir, plan, hash } => match sync(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
+                Err(Both(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "both-changed"); 4 }
             },
             Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
             Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
@@ -6033,13 +6088,13 @@ fn main() {
             Cmd::Cat { path, range, rev } => { cat(c, path, range.as_deref(), rev.as_deref())?; 0 }
             Cmd::Rm { path, plan } => match rm(c, path, *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Bases => { bases(c, &mut out)?; 0 }
             Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
             Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::RepairHead { .. } | Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. } => unreachable!("handled above"),
         }) })();
@@ -6065,8 +6120,8 @@ fn main() {
             // (every message through the redaction of the credentials, #1008)
             let full = redact::scrub(&format!("{e:#}"));
             match credential_refusal(&full) {
-                Some(why) => eprintln!("sb-cloud: {why}\nsb-cloud: {full}"),
-                None => eprintln!("sb-cloud: {full}"),
+                Some(why) => say_err(&format!("sb-cloud: {why}\nsb-cloud: {full}")),
+                None => say_err(&format!("sb-cloud: {full}")),
             }
             if let Some(r) = e.downcast_ref::<FileReport>() {
                 // (the files: only on stdout, the list or the plain summary; the message above names none)
@@ -6101,7 +6156,7 @@ fn main() {
     progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     if !is_cat {
         if let Err(e) = out.done() {
-            eprintln!("sb-cloud: writing the output failed: {e}");
+            say_err(&format!("sb-cloud: writing the output failed: {e}"));
             if code == 0 { code = 1; }
         }
     }

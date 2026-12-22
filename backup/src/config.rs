@@ -109,6 +109,15 @@ impl State {
         if let Some(t) = &s.session_token {
             crate::redact::register(t);
         }
+        // (test builds only: SB_TEST_PANIC panics here, its message holding the secret key, so a test can see the real
+        //  binary's panic line scrubbed; "held" panics inside the scrubber's lock, for the hook's fallback)
+        #[cfg(feature = "test-upload-hooks")]
+        if let Ok(m) = std::env::var("SB_TEST_PANIC") {
+            if m == "held" {
+                crate::redact::with_secrets_held(|| panic!("boom {} boom", s.secret_access_key));
+            }
+            panic!("boom {} boom", s.secret_access_key);
+        }
         Ok(Destination {
             endpoint: d.endpoint,
             bucket: d.bucket,

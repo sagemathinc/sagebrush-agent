@@ -1,8 +1,10 @@
 //! The integration tests' directories: all of one test process's under one root in the system temp dir
 //! (`sbb-run-<pid>`), removed when the process exits (an atexit handler: the harness ends through `exit`, by returning
 //! from main or by `std::process::exit`). A root left by a run that died before its handler ran (its process gone) is
-//! removed by the next run's first call. Nothing else in the temp dir is touched, and a root whose process is alive
-//! (or can't be checked) is kept.
+//! removed by the next run's first call, and only a root this code made: its name exactly `sbb-run-` and a pid in
+//! canonical decimal (no sign, no leading zero), a directory itself (never a symlink, never followed), holding the
+//! ownership marker this code writes into every root. Anything else in the temp dir is never touched, and a root
+//! whose process is alive (or can't be checked) is kept.
 
 use std::{
     fs,
@@ -12,6 +14,8 @@ use std::{
 };
 
 const PREFIX: &str = "sbb-run-";
+/// The marker file in every root, with its exact contents (the root's own name): proof this code made the directory.
+const MARKER: &str = ".sbb-test-root";
 static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 extern "C" fn remove_root() {
@@ -22,34 +26,57 @@ extern "C" fn remove_root() {
 
 fn root() -> &'static Path {
     ROOT.get_or_init(|| {
-        sweep_dead_roots();
-        let r = std::env::temp_dir().join(format!("{PREFIX}{}", std::process::id()));
+        sweep_dead_roots(&std::env::temp_dir());
+        let name = format!("{PREFIX}{}", std::process::id());
+        let r = std::env::temp_dir().join(&name);
         fs::create_dir_all(&r).unwrap();
+        fs::write(r.join(MARKER), &name).unwrap();
         // SAFETY: registers a plain function of no arguments, run once at exit; it only removes this process's root.
         unsafe { libc::atexit(remove_root) };
         r
     })
 }
 
-/// Remove every `sbb-run-<pid>` root whose process is gone.
-fn sweep_dead_roots() {
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else { return };
+/// The pid in `name` if it is exactly `sbb-run-<pid>` with the pid in canonical decimal (what `root` makes), else None.
+pub fn root_pid(name: &str) -> Option<i32> {
+    let digits = name.strip_prefix(PREFIX)?;
+    let pid = digits.parse::<i32>().ok().filter(|&p| p > 0)?;
+    (pid.to_string() == digits).then_some(pid)
+}
+
+/// Remove every root under `base` that this code made and whose process is gone (see the module's doc).
+pub fn sweep_dead_roots(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else { return };
     for e in entries.flatten() {
         let name = e.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(PREFIX)).and_then(|p| p.parse::<i32>().ok()) else { continue };
-        if pid <= 0 || pid as u32 == std::process::id() {
+        let Some(name) = name.to_str() else { continue };
+        let Some(pid) = root_pid(name) else { continue };
+        if pid as u32 == std::process::id() {
+            continue;
+        }
+        let path = e.path();
+        // (lstat: a symlink, or anything but a real directory, is never followed or removed)
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        // (the marker, read without following a link either: a file this code wrote, holding the root's own name)
+        let marker = path.join(MARKER);
+        let owned = fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_file())
+            && fs::read_to_string(&marker).is_ok_and(|t| t == name);
+        if !owned {
             continue;
         }
         // SAFETY: signal 0 sends nothing; it only asks whether the process exists.
         let alive = unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        let is_dir = e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false);
-        if !alive && is_dir {
-            let _ = fs::remove_dir_all(e.path());
+        if !alive {
+            let _ = fs::remove_dir_all(&path);
         }
     }
 }
 
 /// A new directory for one test, `<root>/<tag>-<count>-<nanoseconds>`.
+#[allow(dead_code)]
 pub fn tmpdir(tag: &str) -> PathBuf {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let c = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

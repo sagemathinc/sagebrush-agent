@@ -4990,11 +4990,12 @@ itemrcc() { # (#1211) a folder registers s2 as its base, then HEAD is moved back
 itemrc19() { # (#1211) packs the reclaim planned are adopted while it runs: the stopped push's own client pushes again at the
              # reclaim's pack pause (its index file is deleted by then, so its index repair writes a new one naming those
              # packs) and stops before HEAD moves; the reclaim keeps every one of them, the push then publishes, and HEAD
-             # verifies in full and pulls byte for byte
+             # verifies in full and pulls byte for byte. (With the reduced wait, as rc6: otherwise the prune's own
+             # rewrite names those packs, and the reclaim plans none)
   needhooks || return 1
   local hq="$PWD/pause-rc19" hp="$PWD/pause-rc19p" pq pp o; o=$(orphan_push) || return 1
   rm -f "$hq".* "$hp".*
-  SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_PACKS="$hq" aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply > rc.json 2> rc.err & pq=$!
+  SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_PACKS="$hq" aged 4d $SBH --json prune "$SBCLOUD_NAME" --reclaim --apply --immediate --no-push-in-flight > rc.json 2> rc.err & pq=$!
   waitpause "$hq" $pq || { kill $pq 2>/dev/null; wait $pq; fail "the reclaim never reached its packs"; return 1; }
   s3 list repo/index/ | grep -q "$o" && { touch "$hq.go"; wait $pq; fail "the stopped push's index file wasn't deleted: nothing to adopt"; return 1; }
   HOME=$PWD/hl/home SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hp" $SBH push OL --force > op2.out 2>&1 & pp=$!
@@ -5002,7 +5003,8 @@ itemrc19() { # (#1211) packs the reclaim planned are adopted while it runs: the 
   touch "$hq.go"; wait $pq
   [ -z "$(comm -23 orphan-packs.txt <(packs))" ] || { touch "$hp.go"; wait $pp; fail "the reclaim deleted a pack an index file written since its plan names"; return 1; }
   touch "$hp.go"; wait $pp || { fail "the push failed: $(tail -n 2 op2.out)"; return 1; }
-  [ "$(jget rc.json reclaim.index_files_deleted)" -ge 1 ] || { fail "the reclaim deleted no index file: $(jget rc.json reclaim)"; return 1; }
+  [ "$(jget rc.json reclaim.index_files_deleted)" -ge 1 ] && [ "$(jget rc.json reclaim.packs)" -ge "$(wc -l < orphan-packs.txt)" ] \
+    || { fail "the reclaim didn't plan the stopped push's files: $(jget rc.json reclaim)"; return 1; }
   verified OL
 }
 

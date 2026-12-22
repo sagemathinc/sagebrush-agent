@@ -38,12 +38,8 @@ fn weed() -> Option<PathBuf> {
     }
 }
 
-fn tmpdir(tag: &str) -> PathBuf {
-    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let d = std::env::temp_dir().join(format!("sbb-{tag}-{}-{n}", std::process::id()));
-    fs::create_dir_all(&d).unwrap();
-    d
-}
+mod common;
+use common::tmpdir;
 
 /// A restore's place, as the launcher lays out an attempt: `<attempt>/data` to restore into, and the digest list's
 /// `<attempt>/digests.json` beside it (launcher contract A2 r3.8.2).

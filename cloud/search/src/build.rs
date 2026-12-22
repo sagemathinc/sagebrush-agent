@@ -1,10 +1,10 @@
 //! Building a segment: documents and file rows in, one sealed object out.
 
 use crate::docs::{is_binary, seam, BlobId, DocClass, DocKey, Extractor};
-use crate::format::{put_doc, put_entry, put_part, put_postings, put_row, put_varint, DictFooter, Entry, Footer,
-                    PartRef, Row, RowOp, MAX_PATH, ROW_BLOCK};
+use crate::format::{doc_key_hash, put_doc, put_entry, put_part, put_postings, put_row, put_varint, DictFooter, Entry,
+                    Footer, PartRef, Row, RowOp, MAX_PATH, ROW_BLOCK};
 use crate::plan::fold;
-use crate::seal::Sealer;
+use crate::seal::{SealContext, Sealer};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +47,8 @@ pub struct SegmentBuilder {
     rows: Vec<Row>,
     blobs: HashMap<BlobId, Vec<u32>>,
     names: HashMap<u32, Vec<u32>>,
+    /// (test-only forgeries of the docs dictionary)
+    aliases: Vec<(DocKey, DocKey)>,
 }
 
 pub(crate) fn pack(t: &[u8]) -> u32 {
@@ -139,6 +141,13 @@ impl SegmentBuilder {
         self.rows.push(row);
     }
 
+    /// Test-only forgery: make the docs dictionary say `alias` is the doc `target` (a hostile writer holding the key
+    /// could), for the `verify_index` rows.
+    #[cfg(any(test, feature = "test-sealer"))]
+    pub fn forge_doc_alias(&mut self, alias: DocKey, target: DocKey) {
+        self.aliases.push((alias, target));
+    }
+
     /// Test-only forgery: drop every posting of one trigram, as a hostile writer holding the key could (for the
     /// `--verify-index` rows).
     #[cfg(any(test, feature = "test-sealer"))]
@@ -193,9 +202,17 @@ impl SegmentBuilder {
     /// Seals the segment. `random_id` makes the object's name; the caller draws it from a CSPRNG.
     pub fn finish(self, sealer: &dyn Sealer, random_id: [u8; 16]) -> Built {
         let p = self.params;
+        // (the name first: every part is sealed under its segment's name and its own offset, the footer under the
+        //  name, so a part opens only where it was written)
+        let mac = sealer.name_mac("search-segment", &random_id);
+        let mut name = String::from("seg/");
+        for b in mac {
+            name.push_str(&format!("{b:02x}"));
+        }
         let mut obj = Vec::new();
         let part = |obj: &mut Vec<u8>, plain: &[u8]| {
-            let sealed = sealer.seal(plain);
+            let ctx = SealContext::part(&name, obj.len() as u64).expect("a name this builder made");
+            let sealed = sealer.seal(&ctx, plain);
             let r = PartRef { offset: obj.len() as u64, len: sealed.len() as u64 };
             obj.extend_from_slice(&sealed);
             r
@@ -234,18 +251,21 @@ impl SegmentBuilder {
         let content = self.content.into_iter().map(|(t, l)| (unpack(t), l)).collect();
         let blobs = self.blobs.into_iter().map(|(k, l)| (k.to_vec(), l)).collect();
         let names = self.names.into_iter().map(|(t, l)| (unpack(t), l)).collect();
-        let dicts = [content, blobs, names].into_iter().map(|lists| write_dict(&mut obj, &part, lists, &p)).collect();
+        // every doc, by its key's hash, to its number (text docs first, as numbered above)
+        let mut docs_by_key: Vec<(Vec<u8>, Vec<u32>)> =
+            docs.iter().enumerate().map(|(n, (k, _, _))| (doc_key_hash(k).to_vec(), vec![n as u32])).collect();
+        for (alias, target) in &self.aliases {
+            if let Some(n) = docs.iter().position(|(k, _, _)| k == target) {
+                docs_by_key.push((doc_key_hash(alias).to_vec(), vec![n as u32]));
+            }
+        }
+        let dicts = [content, blobs, names, docs_by_key].into_iter()
+            .map(|lists| write_dict(&mut obj, &part, lists, &p)).collect();
 
         let footer = Footer { n_text, n_docs, docs_per_block: p.docs_per_block, doc_blocks, n_rows, row_blocks, dicts };
-        let sealed = sealer.seal(&footer.encode());
+        let sealed = sealer.seal(&SealContext::footer(&name).expect("a name this builder made"), &footer.encode());
         obj.extend_from_slice(&sealed);
         obj.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
-
-        let mac = sealer.name_mac("search-segment", &random_id);
-        let mut name = String::from("seg/");
-        for b in mac {
-            name.push_str(&format!("{b:02x}"));
-        }
         Built { name, bytes: obj, n_text, n_docs, n_rows }
     }
 }

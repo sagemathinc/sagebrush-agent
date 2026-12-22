@@ -250,6 +250,19 @@ test("a child process (it inherits stdout and stderr) and a scrubber defined any
   flags(`fn scrub_json(v: &Value) -> String { v.to_string() }\n`, [], /a scrubber defined outside backup\/src\/redact.rs/);
 });
 
+test("the redact module: sb-cloud's carries exactly the backup crate's path, the backup binary's none, no other file declares one", () => {
+  const H = HELPERS;
+  const at = (path, src) => violations({ [F]: H, [path]: src }, { sites: BASE });
+  assert.deepEqual(at("cloud/src/main.rs", `#[path = "../../backup/src/redact.rs"]\n#[allow(dead_code)]\nmod redact;\n`), []);
+  assert.deepEqual(at("backup/src/main.rs", `mod redact;\n`), []);
+  for (const [path, src, what] of [
+    ["cloud/src/main.rs", `#[path = "../../backup/src/redact_passthrough.rs"]\nmod redact;\n`, /isn't exactly/],
+    ["cloud/src/main.rs", `mod redact;\n`, /isn't exactly/],
+    ["backup/src/main.rs", `#[path = "elsewhere.rs"]\nmod redact;\n`, /no #\[path\]/],
+    ["cloud/src/prune.rs", `#[path = "../../backup/src/redact.rs"]\nmod redact;\n`, /declared outside the two binaries/],
+  ]) assert.ok(at(path, src).some((x) => what.test(x)), `${path}: ${src}`);
+});
+
 test("a single scrubbed-marked write to a handle is held to the rule", () => {
   flags(`fn f() {\n    let _ = writeln!(std::io::stderr(), "[{}] {}", r.level(), redact::scrub(&t)); // scrub-gate: s\n}\n`, S(), /an argument that isn't exactly/);
   flags(`fn f() {\n    let _ = std::io::stderr().lock().write_all(line.as_bytes()); // scrub-gate: s\n}\n`, S(), /bytes that aren't/);

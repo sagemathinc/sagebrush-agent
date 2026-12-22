@@ -388,7 +388,7 @@ fn conf() -> Result<Conf> {
             Err(_) => bail!("set SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE"),
         },
     };
-    // (kept out of the output from here on, like the credentials; a password under 8 characters isn't, since every
+    // (kept out of the output from here on, like the credentials; a password under 8 bytes isn't, since every
     //  copy of so short a text in a line would be replaced too)
     if password.len() >= 8 {
         redact::register(&password);

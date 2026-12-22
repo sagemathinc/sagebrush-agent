@@ -33,7 +33,9 @@
 //       not-output  not stdout or stderr (a file, a hasher, a descriptor this code just opened); bound to its `code`
 //                   the same way, and with no stdout, stderr or print macro in it.
 //   - a child process (Command::, Stdio::: it inherits stdout and stderr), and a scrubber defined anywhere but
-//     backup/src/redact.rs (an inline `mod redact { .. }`, a `fn scrub..`, or another module imported as `redact`).
+//     backup/src/redact.rs (an inline `mod redact { .. }`, a `fn scrub..`, or another module imported as `redact`);
+//     sb-cloud's `mod redact;` must carry exactly `#[path = "../../backup/src/redact.rs"]`, the backup binary's none,
+//     and no other file may declare one.
 //   - a scrubbed write's own arguments that name a sink (a block, closure or match arm inside the scrub call that
 //     writes elsewhere).
 //   - a TRACKED writer used anywhere in its file but in a scrubbed write, `.flush()`, its own declaration, or passed
@@ -62,6 +64,8 @@ const PRINT = /\b(?:eprintln|println|eprint|print|dbg)\b/;
 const STD = /\b(?:stdout|stderr|Stdout|Stderr|StdoutLock|StderrLock)\b|\/dev\/(?:stdout|stderr|tty|fd\/[12])\b|\/proc\/self\/fd\/[12]\b|\b(?:STDOUT_FILENO|STDERR_FILENO)\b|\b[12]\s*as\s+(?:[\w:]*::)?RawFd\b/;
 const RAW = /\b(?:Command|Stdio)\s*::|\bfrom_raw_fd\b|\bborrow_raw\b|\blibc::(?:write|writev|dprintf|printf|puts|fputs|fwrite)\b|\b(?:nix|rustix)::[\w:]*\b(?:write\w*|stdout|stderr)\b/;
 const WRITE_TRAIT = /\bWrite\b/;
+// sb-cloud's one way to the scrubber: the backup crate's file, by this exact attribute
+const REDACT_PATH = '#[path = "../../backup/src/redact.rs"]';
 const MARKER = /^\/\/\s*scrub-gate:\s*([A-Za-z0-9_-]+)\s*$/;
 const HELPER = /^e?println!\("\{\}", redact::scrub\([a-z_]+\)\);$/;
 // a handle: stdout() or stderr(), any path to it, maybe locked
@@ -515,8 +519,19 @@ export function violations(files, inventory, exists = () => true) {
         }
       }
     });
-    // (the scrubber is backup/src/redact.rs and nothing else: no inline redact module, no other fn scrub.., no other
-    //  module imported under its name)
+    // (the scrubber is backup/src/redact.rs and nothing else: sb-cloud declares it with exactly REDACT_PATH, the
+    //  backup binary as its own plain module, and no other file declares a redact module)
+    for (const m of code.matchAll(/((?:#\[[^\]]*\]\s*)*)\bmod\s+redact\s*;/g)) {
+      const attrs = m[1].match(/#\[[^\]]*\]/g) ?? [];
+      const paths = attrs.filter((a) => /^#\[\s*path\b/.test(a));
+      const at = `${path}:${lineOf(m.index + m[1].length) + 1}`;
+      if (path === "cloud/src/main.rs") {
+        if (paths.length !== 1 || paths[0].replace(/\s+/g, " ") !== REDACT_PATH) out.push(`${at}: sb-cloud's redact module isn't exactly ${REDACT_PATH}`);
+      } else if (path === "backup/src/main.rs") {
+        if (paths.length) out.push(`${at}: the backup binary's redact module must be its own backup/src/redact.rs (no #[path])`);
+      } else out.push(`${at}: a redact module declared outside the two binaries' main.rs`);
+    }
+    // (no inline redact module, no other fn scrub.., no other module imported under its name)
     if (path !== "backup/src/redact.rs") {
       for (const m of code.matchAll(/\bmod\s+redact\s*\{|\bfn\s+scrub\w*\s*[<(]|\bas\s+redact\b/g)) out.push(`${path}:${lineOf(m.index) + 1}: a scrubber defined outside backup/src/redact.rs`);
     }

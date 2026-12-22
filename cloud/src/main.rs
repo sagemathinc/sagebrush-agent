@@ -1505,11 +1505,11 @@ fn refuse_incomplete(s: &Session, snap: &SnapshotFile) -> Result<()> {
         return Ok(());
     }
     let id = snap.id.to_hex().to_string();
-    let what = format!("snapshot {} is from a push that failed (files it couldn't read are missing from it)", short(&id));
+    let why = "from a push that failed (files it couldn't read are missing from it)";
     if s.head().ok().and_then(|h| h.head.as_ref()).is_some_and(|h| h.snapshot == id) {
-        return Err(HeadProblem(format!("HEAD names {what}")).into());
+        return Err(HeadProblem(format!("HEAD names snapshot {}, which is {why}", short(&id))).into());
     }
-    bail!("{what}; it was never committed")
+    bail!("snapshot {} is {why}; it was never committed", short(&id))
 }
 
 /// [`refuse_incomplete`] for HEAD's snapshot, then for a folder's base (a sub-path folder's sentinel aside): a folder
@@ -1535,26 +1535,44 @@ fn refuse_incomplete_ids(s: &Session, head: Option<&str>, base: Option<&str>) ->
 /// whole but can't be read is an error, never "none": a check that a passing network failure turns off is no check.
 fn snapshot_if_readable(s: &Session, id: &str) -> Result<Option<SnapshotFile>> {
     let couldnt = |e: String| anyhow!("couldn't read snapshot {} to check it: {e}; nothing was changed", short(id));
-    // (hooks build only: reading a snapshot whose id begins with the value fails)
+    // (hooks build only: SBCLOUD_TEST_SNAPSHOT_READ_FAIL=STEP:ID makes the first read of that snapshot fail, then STEP,
+    //  which is `fetch` or `again`)
     #[cfg(feature = "test-index-hooks")]
-    let fails = std::env::var("SBCLOUD_TEST_SNAPSHOT_READ_FAIL").is_ok_and(|v| id.starts_with(&v));
+    let fails = |step: &str| std::env::var("SBCLOUD_TEST_SNAPSHOT_READ_FAIL").ok()
+        .and_then(|v| v.split_once(':').map(|(s, i)| i == id && (step == "first" || step == s))).unwrap_or(false);
     #[cfg(not(feature = "test-index-hooks"))]
-    let fails = false;
-    if !fails {
-        if let Ok(snap) = with_ids!(s, r => snapshot(r, id)) {
-            return Ok(Some(snap));
+    let fails = |_: &str| false;
+    // (a repository that doesn't open, with a wrong password say, is its own error)
+    s.at_least(Level::Ids)?;
+    let first = || -> Result<SnapshotFile> {
+        if fails("first") {
+            bail!("the first read failed (test hook)");
         }
+        with_ids!(s, r => snapshot(r, id))
+    };
+    // (past the local cache, whose copy may be the damaged one)
+    let again = || -> Result<SnapshotFile> {
+        if fails("again") {
+            bail!("the second read failed (test hook)");
+        }
+        snapshot(&s.c.open_uncached()?, id)
+    };
+    if let Ok(snap) = first() {
+        return Ok(Some(snap));
     }
     let file = format!("{}snapshots/{id}", repair::repo_dir(s.c));
-    match rt().block_on(async { s.op.read(&file).await }) {
+    let fetched = if fails("fetch") {
+        Err(opendal::Error::new(opendal::ErrorKind::PermissionDenied, "test hook"))
+    } else {
+        rt().block_on(async { s.op.read(&file).await })
+    };
+    match fetched {
         // (only a full id names a file)
         Err(e) if e.kind() == opendal::ErrorKind::NotFound && id.len() == 64 => Ok(None),
         Err(e) => Err(couldnt(e.kind().to_string())),
         Ok(data) if !named_by_content(id, &data.to_vec()) => Ok(None),
-        Ok(_) if fails => Err(couldnt("the read failed (test hook)".into())),
-        // (the file is whole, so the first read failed for another reason: once more, past the local cache, whose copy may
-        //  be the damaged one; and now its error counts)
-        Ok(_) => s.c.open_uncached().and_then(|r| snapshot(&r, id)).map(Some).map_err(|e| couldnt(format!("{e:#}"))),
+        // (the file is whole, so the first read failed for another reason: once more, and now its error counts)
+        Ok(_) => again().map(Some).map_err(|e| couldnt(format!("{e:#}"))),
     }
 }
 
@@ -3021,7 +3039,11 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     // (the version restored: HEAD's, or with --rev an older one, which becomes the folder's base; `h` stays HEAD, as
     //  reported (#928))
     let version = match rev {
-        Some(r) => resolve_rev(s, r)?,
+        Some(r) => {
+            // (exit 5 changes nothing: an older version isn't restored either while HEAD names a failed push's snapshot)
+            refuse_incomplete_ids(s, Some(&h.snapshot), None)?;
+            resolve_rev(s, r)?
+        }
         None => h.snapshot.clone(),
     };
     let rel = norm_rel(path.unwrap_or(""))?;
@@ -3204,8 +3226,21 @@ fn deleted_since_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &st
     Ok(before > kept)
 }
 
+fn absent_snapshot(h: &Head) -> HeadProblem {
+    HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)))
+}
+
 fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
     writable()?;
+    if !dir.exists() {
+        // (a HEAD that is refused (exit 5) is so before the folder is made)
+        if let Some(head) = &s.head()?.head {
+            refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
+            if !repair::snapshot_exists(s, &head.snapshot)? {
+                return Err(absent_snapshot(head).into());
+            }
+        }
+    }
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
@@ -5365,8 +5400,7 @@ fn main() {
         if check {
             if let Ok(HeadRef { head: Some(h), .. }) = c.head() {
                 if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
-                    return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume",
-                        h.generation, short(&h.snapshot))).into());
+                    return Err(absent_snapshot(&h).into());
                 }
             }
         }

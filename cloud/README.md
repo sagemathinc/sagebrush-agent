@@ -309,7 +309,21 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   base in `bases/`. A folder whose base is an incomplete snapshot is different: with changes of its own, its push and sync
   are refused, because it may lack the files that snapshot does.
 
-The hub's flow on exit 5 is `repair-head` (logged), then `repair-head --apply`.
+The hub's flow on exit 5 is `repair-head` (logged), then `repair-head --apply`. Have a person decide on the second step:
+don't automate `--apply` until the case below has its own way out.
+
+**If HEAD names an incomplete snapshot and the volume has no complete one** (its first push failed, and an older
+`repair-head --apply` then took what it left), `push`, `push --force`, `pull` and `sync` exit 5 and `repair-head` has nothing
+to choose. The way out is by hand:
+
+1. Stop every other client of the volume, and check that `repair-head` still reports no snapshot but incomplete ones.
+2. Keep a copy of the volume's `HEAD` object and of the local folder.
+3. Delete the `HEAD` object. The volume then counts as fresh, and its generations start at 1 again.
+4. At once, `push` the folder whose push failed. That is the volume's first version.
+
+Don't use a folder that was pulled from the incomplete snapshot: it lacks the files the failed push couldn't read, so its
+push is refused. If it is all that is left, copy its files to a new folder and push that, knowing that files are missing.
+(Row of13 does all this.)
 
 ## Interrupted pushes resume
 

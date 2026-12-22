@@ -5,7 +5,7 @@
 use std::{fs, os::unix::fs::symlink, path::Path, process::Command};
 
 mod common;
-use common::{root_pid, sweep_dead_roots, tmpdir};
+use common::{make_root, root_pid, sweep_dead_roots, tmpdir};
 
 /// A pid that was just used and is gone (a child run to completion).
 fn dead_pid() -> u32 {
@@ -65,4 +65,28 @@ fn the_sweep_removes_only_a_dead_root_it_made() {
     }
     assert!(fs::symlink_metadata(base.join(&linked)).unwrap().file_type().is_symlink(), "the symlink was removed");
     assert!(target.join(".sbb-test-root").exists(), "the symlink was followed");
+}
+
+/// A root is always made new: one already there is refused, so its marker is never written through a link someone left
+/// in it (symbolic or hard) to an unrelated file, whose contents stay as they were.
+#[test]
+fn a_root_is_made_new_and_its_marker_never_written_through_a_link() {
+    let base = tmpdir("make");
+    let r = make_root(&base, "sbb-run-777").unwrap();
+    assert_eq!(fs::read_to_string(r.join(".sbb-test-root")).unwrap(), "sbb-run-777");
+    assert!(make_root(&base, "sbb-run-777").is_err(), "an existing root is refused");
+    let victim = base.join("victim");
+    for (name, link) in [("sbb-run-778", "symlink"), ("sbb-run-779", "hardlink")] {
+        fs::write(&victim, b"unrelated").unwrap();
+        fs::create_dir(base.join(name)).unwrap();
+        if link == "symlink" {
+            symlink(&victim, base.join(name).join(".sbb-test-root")).unwrap();
+        } else {
+            fs::hard_link(&victim, base.join(name).join(".sbb-test-root")).unwrap();
+        }
+        assert!(make_root(&base, name).is_err(), "{link}: a pre-existing root was accepted");
+        assert_eq!(fs::read(&victim).unwrap(), b"unrelated", "{link}: the marker was written through the link");
+        fs::remove_file(base.join(name).join(".sbb-test-root")).unwrap();
+        fs::remove_file(&victim).unwrap();
+    }
 }

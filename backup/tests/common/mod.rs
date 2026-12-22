@@ -8,6 +8,8 @@
 
 use std::{
     fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
@@ -26,15 +28,41 @@ extern "C" fn remove_root() {
 
 fn root() -> &'static Path {
     ROOT.get_or_init(|| {
-        sweep_dead_roots(&std::env::temp_dir());
+        let base = std::env::temp_dir();
+        sweep_dead_roots(&base);
         let name = format!("{PREFIX}{}", std::process::id());
-        let r = std::env::temp_dir().join(&name);
-        fs::create_dir_all(&r).unwrap();
-        fs::write(r.join(MARKER), &name).unwrap();
+        // (a root with this process's name already there is a leftover of an earlier process with the same pid: one
+        //  this code made is removed and made again; anything else stops the run rather than being written into)
+        let r = match make_root(&base, &name) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && owned_root(&base.join(&name), &name) => {
+                fs::remove_dir_all(base.join(&name)).unwrap();
+                make_root(&base, &name)
+            }
+            other => other,
+        }
+        .unwrap_or_else(|e| panic!("can't make the test root {}: {e} (remove it if it's a leftover)", base.join(&name).display()));
         // SAFETY: registers a plain function of no arguments, run once at exit; it only removes this process's root.
         unsafe { libc::atexit(remove_root) };
         r
     })
+}
+
+/// Make the root `base/name`: a NEW directory (create_dir: one already there, of any kind, is refused), and in it the
+/// marker, created new and never through a link (create_new, O_NOFOLLOW), holding the root's name.
+pub fn make_root(base: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let r = base.join(name);
+    fs::create_dir(&r)?;
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(r.join(MARKER))?;
+    f.write_all(name.as_bytes())?;
+    Ok(r)
+}
+
+/// Whether `path` is a root this code made under `name`: a real directory (lstat), holding the marker as a regular
+/// file (lstat) whose contents are exactly `name`.
+fn owned_root(path: &Path, name: &str) -> bool {
+    let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir());
+    let marker = path.join(MARKER);
+    is_dir && fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_file()) && fs::read_to_string(&marker).is_ok_and(|t| t == name)
 }
 
 /// The pid in `name` if it is exactly `sbb-run-<pid>` with the pid in canonical decimal (what `root` makes), else None.
@@ -55,16 +83,9 @@ pub fn sweep_dead_roots(base: &Path) {
             continue;
         }
         let path = e.path();
-        // (lstat: a symlink, or anything but a real directory, is never followed or removed)
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if !meta.file_type().is_dir() {
-            continue;
-        }
-        // (the marker, read without following a link either: a file this code wrote, holding the root's own name)
-        let marker = path.join(MARKER);
-        let owned = fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_file())
-            && fs::read_to_string(&marker).is_ok_and(|t| t == name);
-        if !owned {
+        // (lstat on the root and its marker: a symlink, or anything but a real directory holding the marker this code
+        //  wrote with the root's own name, is never followed or removed)
+        if !owned_root(&path, name) {
             continue;
         }
         // SAFETY: signal 0 sends nothing; it only asks whether the process exists.

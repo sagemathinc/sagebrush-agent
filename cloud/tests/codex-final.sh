@@ -1898,6 +1898,26 @@ itempw3() { # (#1258 Codex) no wording of a create's error makes init report a v
   echo "(pw3) a create failing with a text that quotes rustic's: init exit $rc, its error shown, no 'already there', no config"
 }
 
+itempw4() { # (#1258 Codex backlog) another init wins the race: init reads "absent" and is paused right before its create (hooks
+            # build: SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK) while a second init creates the volume; the first one's create
+            # then fails, its re-read of the store finds the config, and it says "already there", exit 0; the config is
+            # the second init's, byte for byte, and a push works
+  needhooks || return 1
+  local v="$SBCLOUD_NAME-pw5" rc pid i
+  rm -f race.ready race.go
+  SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK=$PWD/race $SBH init > pw4.out 2> pw4.err & pid=$!
+  for i in $(seq 1 300); do [ -e race.ready ] && break; sleep 0.1; done
+  [ -e race.ready ] || { kill $pid 2>/dev/null; fail "init never reached the pause"; return 1; }
+  SBCLOUD_NAME=$v expect 0 $B init && grep -q "repository created" out.txt || { touch race.go; wait $pid; fail "the second init didn't create the volume"; return 1; }
+  SBCLOUD_NAME=$v s3 get repo/config > config.second || { touch race.go; wait $pid; fail "no config after the second init"; return 1; }
+  touch race.go; wait $pid; rc=$?
+  [ $rc = 0 ] && grep -q "repository already there" pw4.out || { fail "the init that lost the race: exit $rc: $(cat pw4.out pw4.err | head -c 300)"; return 1; }
+  grep -q "repository created" pw4.out && { fail "both inits said they created the volume"; return 1; }
+  SBCLOUD_NAME=$v s3 get repo/config > config.after && cmp -s config.second config.after || { fail "the config changed after the race"; return 1; }
+  SBCLOUD_NAME=$v expect 0 $B push A || return 1
+  echo "(pw4) another init won the race: 'already there', exit 0, its config unchanged, a push works"
+}
+
 itemct1() { # (#1008) temporary credentials the endpoint refuses: one clear message per kind (expired or invalid; outside the
   # scope or revoked), exit 1, and none of the token, secret or key id in any output (stdout, stderr, --json, the trace) or
   # any file the run writes
@@ -2626,6 +2646,20 @@ itemrh3() { # HEAD deleted while the volume has snapshots: a push exits 5 instea
 
 # (the packs a push adds: data/ before and after)
 packs() { s3 list repo/data/ | sort; }
+# (interrupt a push of A at the upload of its tree pack, until it has left new packs beyond pb.txt; landed.txt lists
+#  them. $1: the tree pack's place among the uploads, which must not depend on where the chunks fall (#1235): 4 after
+#  new99 (a data pack ends at 34 to 43 MB, so its 99 MB are always exactly 3 data packs), 2 for up to 30 MB of new data.
+#  The tree pack's failure doesn't cancel the data packs in flight before it in every case: up to 5 tries)
+new99() { local i; for i in 1 2 3 4 5 6; do head -c 16500000 /dev/urandom > "A/$1$i"; done; packs > pb.txt; }
+interrupted() {
+  local t
+  for t in 1 2 3 4 5; do
+    SB_TEST_FAIL_PACK=$1 $SBH push A > out.txt 2> err.txt && { fail "a push whose upload $1 failed succeeded"; return 1; }
+    sleep 2; comm -13 pb.txt <(packs) > landed.txt
+    [ -s landed.txt ] && { echo "(interrupted push) try $t left $(awk '{printf "%s ", $2}' landed.txt)bytes"; return 0; }
+  done
+  fail "5 interrupted pushes stored no pack"; return 1
+}
 itemrh4() { # the newest snapshot's packs gone: it is rejected (both verify levels), and HEAD goes to the one before
   local s1; s1=$(headsnap) || { fail "status failed"; return 1; }
   packs > p0.txt || { fail "listing packs failed"; return 1; }
@@ -2994,18 +3028,14 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
             # the whole folder), and the resumed push commits every byte
   needhooks || return 1
   local g k n; g=$(gen)
-  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
-  packs > pb.txt || { fail "listing packs failed"; return 1; }
-  SB_TEST_FAIL_PACK=2 $SBH push A > out.txt 2> err.txt && { fail "a push whose second pack failed succeeded"; return 1; }
+  new99 big && interrupted 4 || return 1
   packs > p0.txt || { fail "listing packs failed"; return 1; }
-  # (what the failed push stored before it stopped: the resume must adopt it, not upload it again)
-  local landed; landed=$(comm -13 pb.txt p0.txt | awk '{s+=$2} END {print s+0}')
-  [ "$landed" -gt 0 ] || { fail "the failed push stored no pack: nothing to adopt"; return 1; }
+  local landed; landed=$(awk '{s+=$2} END {print s+0}' landed.txt)
   s3 list repo/index/ | sort > i0.txt || { fail "listing index files failed"; return 1; }
   [ -s i0.txt ] || { fail "no index file before the resume"; return 1; }
   : > i0.sha; while read -r k n; do s3 get "$k" | sha256sum | sed "s#-#$k#" >> i0.sha || return 1; done < i0.txt
   expect 0 $B --json push A || return 1
-  [ "$(jget out.txt summary.data_added)" -le $((36000000 - landed + 2000000)) ] \
+  [ "$(jget out.txt summary.data_added)" -le $((99000000 - landed + 2000000)) ] \
     || { fail "the resumed push added $(jget out.txt summary.data_added) bytes, though $landed were stored before: not adopted"; return 1; }
   s3 list repo/index/ | sort > i1.txt
   [ -n "$(comm -13 i0.txt i1.txt)" ] || { fail "the resume added no index file"; return 1; }
@@ -3015,7 +3045,7 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
   packs > p1.txt; [ -z "$(comm -23 p0.txt p1.txt)" ] || { fail "a pack uploaded before the resume is gone or changed"; return 1; }
   [ "$(gen)" -gt "$g" ] || { fail "the resumed push didn't commit"; return 1; }
   expect 0 $B pull --to P || return 1
-  for i in 1 2 3; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
+  for i in 1 2 3 4 5 6; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
 }
 
 itemco4() { # (#1044 with #1093) a pulled folder emptied, then pushed: the walk finds nothing, and the snapshot made
@@ -3043,13 +3073,16 @@ sys.exit(0 if (j.get("chosen") or {}).get("snapshot") == sys.argv[2] and j.get("
 
 itemco5() { # (#1044) the config's name isn't a content hash, so the same-size rule doesn't apply to it: a second
             # create-only write of the config, at a key that already holds a same-size config, is refused (412, and a
-            # simulated 409), never taken as done; init exits non-zero
+            # simulated 409), never taken as done: init doesn't say it created the volume. It then reads the store again
+            # (#1258), finds the volume, says "already there", exit 0; the volume is whole: a push to it works
   needhooks || return 1
   local mode v rc
   for mode in SB_TEST_PUT_TWICE SB_TEST_LOCKED_409; do
     v=$SBCLOUD_NAME-$mode
     SBCLOUD_NAME=$v env $mode=1 $SBH init > out.txt 2> err.txt; rc=$?
-    [ $rc != 0 ] && grep -q 'config' err.txt || { fail "init with $mode: a second config write was taken as done (exit $rc)"; return 1; }
+    ! grep -q "repository created" out.txt || { fail "init with $mode: a second config write was taken as done"; return 1; }
+    [ $rc = 0 ] && grep -q "repository already there" out.txt || { fail "init with $mode: exit $rc, wanted 0 and 'already there': $(head -c 200 err.txt)"; return 1; }
+    SBCLOUD_NAME=$v expect 0 $B push A || return 1
   done
 }
 
@@ -3101,9 +3134,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7})"

@@ -1,0 +1,486 @@
+//! `repair-head` (#1011): re-point a broken HEAD at the newest snapshot that verifies, and exit 5 for a HEAD problem.
+//!
+//! - **A HEAD problem** (exit 5 from any command): HEAD missing while the volume has snapshots, HEAD that doesn't
+//!   parse, or HEAD naming a snapshot the volume doesn't have.
+//! - **`repair-head`** is a dry run unless `--apply`. It reads HEAD as raw bytes (so a broken one is reported, not an
+//!   error), opens the repository without a local cache and with every index file listed (HEAD's own index list
+//!   can't be trusted), and lists every snapshot. If HEAD names a snapshot that verifies, there is nothing to repair.
+//!   Otherwise the candidates are tried newest first, each verified (`--verify=full`, the default: every object the
+//!   snapshot uses read, decrypted and checked against its id; `--verify=index`: its trees read and checked, its
+//!   blobs in the index, its packs present at the index's size). A snapshot that fails is skipped for the next one,
+//!   and the output says why each was rejected. `--apply` moves HEAD to the chosen one by the same conditional PUT
+//!   as a push. Nothing is ever deleted or rewritten.
+//! - **Newest** is by position in history, not by clock: every HEAD move makes a child of the HEAD before it, so a
+//!   snapshot's depth along its parents is the generation it was committed at. Among snapshots of one depth, one
+//!   with children (it was HEAD: later commits were made on it) comes first, then one a folder registered as its
+//!   base (it was HEAD: a folder records its base only after its push moved HEAD, or after pulling it), then the
+//!   later time. A push that lost the race for HEAD leaves a snapshot that was never HEAD: it has no children and no
+//!   folder registered it. When the chosen snapshot is such a leaf and another leaf of the same depth also
+//!   verifies, the two can't be told apart, and `--apply` refuses unless `--snapshot` names one.
+//! - **The new generation** is one more than the largest of HEAD's own (when it can be read), and the depth of
+//!   every snapshot, so it never goes back below what a folder saw before an earlier repair.
+
+use super::*;
+
+/// A HEAD problem: exit 5, which the hub keys on to run `repair-head`.
+#[derive(Debug)]
+pub(crate) struct HeadProblem(pub String);
+
+impl std::fmt::Display for HeadProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. `sb-cloud repair-head` finds the newest snapshot that verifies (a dry run); \
+                   `sb-cloud repair-head --apply` moves HEAD to it", self.0)
+    }
+}
+
+impl std::error::Error for HeadProblem {}
+
+/// How much of a candidate snapshot is checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+pub(crate) enum Verify {
+    /// Every object the snapshot uses read, decrypted and checked against its id.
+    Full,
+    /// Its trees read and checked, its blobs in the index, its packs present at the index's size (fast triage).
+    Index,
+}
+
+impl Verify {
+    fn name(self) -> &'static str {
+        match self { Verify::Full => "full", Verify::Index => "index" }
+    }
+}
+
+/// The repository's directory under the operator's root (the volume's prefix).
+fn repo_dir(c: &Conf) -> &'static str {
+    if c.vid.is_some() { "" } else { "repo/" }
+}
+
+/// Whether snapshot `id` is in the volume (a stat of its file).
+pub(crate) fn snapshot_exists(s: &Session, id: &str) -> Result<bool> {
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let key = format!("{}snapshots/{id}", repo_dir(s.c));
+    rt().block_on(async {
+        match s.op.stat(&key).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("snapshot {}: {e}", short(id))),
+        }
+    })
+}
+
+/// Whether the volume has any snapshot (for a missing HEAD: a fresh volume has none).
+pub(crate) fn has_snapshots(op: &opendal::Operator, repo_dir: &str) -> Result<bool> {
+    let dir = format!("{repo_dir}snapshots/");
+    rt().block_on(async {
+        match op.list(&dir).await {
+            Ok(list) => Ok(list.iter().any(|e| e.path() != dir && !e.path().ends_with('/'))),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("listing snapshots: {e}")),
+        }
+    })
+}
+
+/// HEAD as it is on R2, a broken one included.
+enum RawHead {
+    Missing,
+    /// It doesn't parse: why, and the generation it gives if one can be read from it.
+    Broken { etag: String, why: String, generation: Option<u64> },
+    Parsed { etag: String, head: Head },
+}
+
+fn read_raw_head(op: &opendal::Operator) -> Result<RawHead> {
+    rt().block_on(async {
+        for _ in 0..5 {
+            let meta = match op.stat("HEAD").await {
+                Ok(m) => m,
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(RawHead::Missing),
+                Err(e) => return Err(anyhow!("HEAD: {e}")),
+            };
+            let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("HEAD has no etag"))?;
+            match op.read_with("HEAD").if_match(&etag).await {
+                Ok(buf) => {
+                    let b = buf.to_vec();
+                    return Ok(match parse_head(&b) {
+                        Ok(head) => RawHead::Parsed { etag, head },
+                        Err(e) => RawHead::Broken {
+                            etag,
+                            why: format!("{e:#}"),
+                            generation: serde_json::from_slice::<serde_json::Value>(&b).ok()
+                                .and_then(|v| v.get("generation").and_then(|g| g.as_u64())),
+                        },
+                    });
+                }
+                Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
+                Err(e) => return Err(anyhow!("HEAD: {e}")),
+            }
+        }
+        Err(anyhow!("HEAD kept changing while read"))
+    })
+}
+
+/// One snapshot of the volume, as a candidate for HEAD.
+#[derive(Clone, Debug)]
+struct Cand {
+    id: String,
+    tree: rustic_core::TreeId,
+    parent: Option<String>,
+    time: i64,
+    host: String,
+    /// Its position in history: 1 for a first commit, its parent's plus one after that.
+    depth: u64,
+    /// Some snapshot names it as parent: it was HEAD.
+    has_children: bool,
+    /// A folder registered it as its base: it was HEAD.
+    registered: bool,
+}
+
+/// Depth along parents for every snapshot (a parent the volume doesn't have counts as depth 0; a loop, which content
+/// addressing rules out, is cut).
+fn depths(parents: &BTreeMap<String, Option<String>>) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for start in parents.keys() {
+        let mut chain = vec![];
+        let mut cur = Some(start.clone());
+        let mut on_chain = std::collections::BTreeSet::new();
+        let mut base = 0;
+        while let Some(id) = cur {
+            if let Some(&d) = out.get(&id) {
+                base = d;
+                break;
+            }
+            if !parents.contains_key(&id) || !on_chain.insert(id.clone()) {
+                break;
+            }
+            chain.push(id.clone());
+            cur = parents[&id].clone();
+        }
+        for id in chain.into_iter().rev() {
+            base += 1;
+            out.insert(id, base);
+        }
+    }
+    out
+}
+
+/// The order candidates are tried in: deepest first; then one that has children, then one a folder registered,
+/// then the later time; then by id, so the order is total.
+fn rank(c: &mut [Cand]) {
+    c.sort_by(|a, b| b.depth.cmp(&a.depth)
+        .then(b.has_children.cmp(&a.has_children))
+        .then(b.registered.cmp(&a.registered))
+        .then(b.time.cmp(&a.time))
+        .then(a.id.cmp(&b.id)));
+}
+
+/// The snapshots folders registered as their bases (bases/*.json); a record that can't be read is skipped.
+fn registered_bases(op: &opendal::Operator) -> std::collections::BTreeSet<String> {
+    rt().block_on(async {
+        let mut out = std::collections::BTreeSet::new();
+        let Ok(list) = op.list("bases/").await else { return out };
+        for e in list.iter().filter(|e| e.path().ends_with(".json")) {
+            if let Ok(b) = op.read(e.path()).await {
+                if let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()
+                    .and_then(|v| v.get("base").and_then(|x| x.as_str()).map(str::to_string)) {
+                    out.insert(base);
+                }
+            }
+        }
+        out
+    })
+}
+
+fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify) -> Result<rustic_core::SnapshotVerification> {
+    repo.verify_snapshot(c.tree, verify == Verify::Full).map_err(|e| anyhow!("verifying {}: {e}", short(&c.id)))
+}
+
+fn cand_json(c: &Cand, v: Option<&rustic_core::SnapshotVerification>) -> serde_json::Value {
+    let mut j = serde_json::json!({
+        "snapshot": c.id, "parent": c.parent, "depth": c.depth, "time": c.time, "host": c.host,
+        "has_children": c.has_children, "registered": c.registered,
+    });
+    if let Some(v) = v {
+        j["verified"] = serde_json::json!(v.problem_count == 0);
+        j["trees"] = serde_json::json!(v.trees);
+        j["packs"] = serde_json::json!(v.packs);
+        j["pack_bytes"] = serde_json::json!(v.pack_bytes);
+        if v.problem_count > 0 {
+            j["problems"] = serde_json::json!(v.problems);
+            j["problem_count"] = serde_json::json!(v.problem_count);
+        }
+    }
+    j
+}
+
+fn why(v: &rustic_core::SnapshotVerification) -> String {
+    let first = v.problems.first().map(String::as_str).unwrap_or("?");
+    if v.problem_count > 1 { format!("{first} (and {} more)", v.problem_count - 1) } else { first.to_string() }
+}
+
+pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, out: &mut Out) -> Result<i32> {
+    writable()?;
+    let raw = read_raw_head(&s.op)?;
+    // (everything from the volume: no local cache, and every index file listed, not HEAD's list)
+    let repo = s.c.open_uncached()?;
+    out.put("verify", verify.name());
+
+    // (every snapshot: all at once, else one by one, so one that can't be read is reported, not fatal)
+    let ids: Vec<String> = repo.list::<rustic_core::repofile::SnapshotId>().map_err(|e| anyhow!("listing snapshots: {e}"))?
+        .map(|i| i.to_hex().to_string()).collect();
+    let mut unreadable = vec![];
+    let snaps: Vec<SnapshotFile> = match repo.get_all_snapshots() {
+        Ok(v) => v,
+        Err(_) => ids.iter().filter_map(|id| match repo.get_snapshots(&[id.as_str()]) {
+            Ok(mut v) => v.pop(),
+            Err(e) => { unreadable.push(serde_json::json!({"snapshot": id, "error": e.to_string()})); None }
+        }).collect(),
+    };
+    for u in &unreadable {
+        out.say(format!("snapshot {} can't be read: {}", short(u["snapshot"].as_str().unwrap_or("")), u["error"].as_str().unwrap_or("")));
+    }
+    out.put("unreadable_snapshots", &unreadable);
+    let bases = registered_bases(&s.op);
+    let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
+    let depth = depths(&parents);
+    let with_children: std::collections::BTreeSet<String> = parents.values().flatten().cloned().collect();
+    // (a snapshot is chosen only once its root is read and shown to hold /volume: a push that found its folder empty
+    //  makes a first snapshot without one, then the volume's real snapshot; on create-only storage the first is left,
+    //  named by nothing (#1044 with #1093). One shown to hold none is skipped; one whose root can't be read (or every
+    //  one, when the index can't be read) is unconfirmed: never chosen, so the check fails closed, #1172 Codex)
+    let mut no_volume = std::collections::BTreeSet::new();
+    let mut unconfirmed = std::collections::BTreeSet::new();
+    match s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))) {
+        Ok(ix) => {
+            for x in &snaps {
+                let id = x.id.to_hex().to_string();
+                match ix.get_tree(&x.tree) {
+                    Ok(t) if t.nodes.iter().any(|n| n.is_dir() && *n.name() == *std::ffi::OsStr::new(&crate::VOL[1..])) => {}
+                    Ok(_) => { no_volume.insert(id); }
+                    Err(_) => { unconfirmed.insert(id); }
+                }
+            }
+        }
+        Err(e) => {
+            out.say(format!("the index can't be read ({e}): no snapshot can be shown to hold /volume, so none is chosen"));
+            unconfirmed.extend(snaps.iter().map(|x| x.id.to_hex().to_string()));
+        }
+    }
+    for id in &no_volume {
+        out.say(format!("skipped {}: it holds no /volume (a push's first try at an empty folder)", short(id)));
+    }
+    for id in &unconfirmed {
+        out.say(format!("unconfirmed {}: its root can't be read to show it holds /volume; never chosen", short(id)));
+    }
+    out.put("skipped_no_volume", &no_volume);
+    out.put("unconfirmed_volume", &unconfirmed);
+    let mut cands: Vec<Cand> = snaps.iter().filter(|x| !no_volume.contains(&x.id.to_hex().to_string())).map(|x| {
+        let id = x.id.to_hex().to_string();
+        Cand {
+            tree: x.tree, parent: x.parent.map(|p| p.to_hex().to_string()), time: x.time.timestamp().as_second(),
+            host: x.hostname.clone(), depth: depth.get(&id).copied().unwrap_or(1),
+            has_children: with_children.contains(&id), registered: bases.contains(&id), id,
+        }
+    }).collect();
+    rank(&mut cands);
+    let max_depth = cands.iter().map(|c| c.depth).max().unwrap_or(0);
+
+    // (HEAD as found)
+    let (etag, old_generation, head_snapshot) = match &raw {
+        RawHead::Missing => {
+            out.say("HEAD: missing");
+            out.put("head_found", serde_json::json!({"state": "missing"}));
+            (None, None, None)
+        }
+        RawHead::Broken { etag, why, generation } => {
+            out.say(format!("HEAD: can't be read ({why})"));
+            out.put("head_found", serde_json::json!({"state": "unreadable", "reason": why, "generation": generation}));
+            (Some(etag.clone()), *generation, None)
+        }
+        RawHead::Parsed { etag, head } => (Some(etag.clone()), Some(head.generation), Some(head.clone())),
+    };
+    let mut tried: BTreeMap<String, rustic_core::SnapshotVerification> = BTreeMap::new();
+    if let Some(h) = &head_snapshot {
+        match cands.iter().find(|c| c.id == h.snapshot) {
+            None => {
+                out.say(format!("HEAD: generation {}, names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)));
+                out.put("head_found", serde_json::json!({"state": "absent-snapshot", "snapshot": h.snapshot, "generation": h.generation}));
+            }
+            Some(c) => {
+                let v = verified(&repo, c, verify)?;
+                if v.problem_count == 0 && pick.is_none() {
+                    out.say(format!("HEAD: generation {}, snapshot {}, verifies ({} verify): nothing to repair", h.generation, short(&h.snapshot), verify.name()));
+                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation}));
+                    out.put("applied", false);
+                    return Ok(0);
+                }
+                if v.problem_count == 0 {
+                    out.say(format!("HEAD: generation {}, snapshot {}, verifies ({} verify)", h.generation, short(&h.snapshot), verify.name()));
+                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation}));
+                } else {
+                    out.say(format!("HEAD: generation {}, snapshot {}, fails verification: {}", h.generation, short(&h.snapshot), why(&v)));
+                    out.put("head_found", serde_json::json!({"state": "fails-verification", "snapshot": h.snapshot, "generation": h.generation, "problems": v.problems}));
+                }
+                tried.insert(c.id.clone(), v);
+            }
+        }
+    }
+
+    // (the choice: the named snapshot, or the first candidate that verifies)
+    let mut rejected = vec![];
+    let mut chosen: Option<Cand> = None;
+    let mut ambiguous = vec![];
+    if let Some(p) = pick {
+        let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
+        let c = match matching.as_slice() {
+            [c] => (*c).clone(),
+            [] => bail!("no snapshot {p} in the volume"),
+            _ => bail!("{p} names {} snapshots; give more of the id", matching.len()),
+        };
+        if unconfirmed.contains(&c.id) {
+            bail!("snapshot {} can't be shown to hold /volume (its root can't be read): HEAD is left as it is", short(&c.id));
+        }
+        let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, &c, verify)? };
+        if v.problem_count > 0 {
+            out.put("rejected", vec![cand_json(&c, Some(&v))]);
+            bail!("snapshot {} fails verification ({} verify): {}", short(&c.id), verify.name(), why(&v));
+        }
+        tried.insert(c.id.clone(), v);
+        chosen = Some(c);
+    } else {
+        for c in &cands {
+            let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, c, verify)? };
+            if unconfirmed.contains(&c.id) {
+                // (verified for the report, never chosen: it can't be shown to hold /volume)
+                let mut j = cand_json(c, Some(&v));
+                j["unconfirmed_volume"] = serde_json::json!(true);
+                let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(&v) };
+                out.say(format!("rejected {} (depth {}, from {}): {reason}", short(&c.id), c.depth, c.host));
+                rejected.push(j);
+                continue;
+            }
+            if v.problem_count == 0 {
+                tried.insert(c.id.clone(), v);
+                chosen = Some(c.clone());
+                break;
+            }
+            out.say(format!("rejected {} (depth {}, from {}): {}", short(&c.id), c.depth, c.host, why(&v)));
+            rejected.push(cand_json(c, Some(&v)));
+        }
+        // (a leaf nobody registered may be a push that lost the race for HEAD: another such leaf of the same depth
+        //  that also verifies makes the choice a guess)
+        if let Some(c) = chosen.as_ref().filter(|c| !c.has_children && !c.registered) {
+            // (an unconfirmed leaf is left out on purpose: it can never be chosen, so it can't make the choice a guess)
+            for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered && !unconfirmed.contains(&o.id)) {
+                let v = verified(&repo, o, verify)?;
+                if v.problem_count == 0 {
+                    ambiguous.push(cand_json(o, Some(&v)));
+                }
+            }
+        }
+    }
+    out.put("rejected", &rejected);
+
+    let Some(c) = chosen else {
+        out.put("applied", false);
+        bail!("no snapshot verifies ({} verify, {} tried): HEAD is left as it is", verify.name(), rejected.len());
+    };
+    let generation = old_generation.unwrap_or(0).max(max_depth).checked_add(1)
+        .ok_or_else(|| anyhow!("HEAD's generation can't go higher"))?;
+    let index = repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))?;
+    let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index };
+    let v = &tried[&c.id];
+    out.say(format!("chosen: {} (depth {}, from {}, t={}): verifies ({} verify: {} trees, {} packs, {})",
+        short(&c.id), c.depth, c.host, c.time, verify.name(), v.trees, v.packs, human(v.pack_bytes)));
+    out.put("chosen", cand_json(&c, Some(v)));
+    if !ambiguous.is_empty() {
+        // (every candidate named in full, the chosen one first, so the operator can pass one to --snapshot as it is)
+        let mut all = vec![c.id.clone()];
+        all.extend(ambiguous.iter().filter_map(|a| a["snapshot"].as_str().map(str::to_string)));
+        let named = all.join(", ");
+        out.say(format!("ambiguous: {named} all verify at depth {}, and none is known to have been HEAD (one may be a \
+                         push that lost the race for HEAD)", c.depth));
+        out.put("ambiguous", &ambiguous);
+        out.put("applied", false);
+        bail!("the newest snapshot is ambiguous: {named} all verify at depth {}, and none is known to have been HEAD; \
+               choose one with `sb-cloud repair-head --apply --snapshot <id>`", c.depth);
+    }
+    if !apply {
+        out.say(format!("dry run: --apply would set HEAD to {} (generation {})", short(&c.id), generation));
+        out.put("would_set", &new);
+        out.put("applied", false);
+        return Ok(0);
+    }
+    // (the id HEAD will name is the snapshot file's own: a HEAD naming anything else would be a new HEAD problem)
+    if !snapshot_exists(s, &new.snapshot)? {
+        bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
+    }
+    race_head(&s.op);
+    if !cas_head(&s.op, &new, etag.as_deref())? {
+        out.put("applied", false);
+        out.put("error", "stale");
+        eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
+        return Ok(3);
+    }
+    s.c.save_index_cache(&new.index);
+    out.say(format!("HEAD set to {} (generation {})", short(&c.id), generation));
+    out.put("applied", true);
+    out.put("head", &new);
+    Ok(0)
+}
+
+/// Test hook (hooks build only): `SBCLOUD_TEST_HOOK=repair-before-cas:FILE` writes FILE's bytes to HEAD just before
+/// the repair's conditional write, as another writer moving HEAD meanwhile would (#1039).
+#[cfg(feature = "test-index-hooks")]
+fn race_head(op: &opendal::Operator) {
+    let Ok(spec) = std::env::var("SBCLOUD_TEST_HOOK") else { return };
+    let Some(f) = spec.strip_prefix("repair-before-cas:") else { return };
+    if let Ok(b) = std::fs::read(f) {
+        let _ = rt().block_on(op.write("HEAD", b));
+    }
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn race_head(_: &opendal::Operator) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(pairs: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
+        pairs.iter().map(|(a, b)| (a.to_string(), b.map(str::to_string))).collect()
+    }
+
+    #[test]
+    fn depth_is_the_position_in_history() {
+        let d = depths(&p(&[("a", None), ("b", Some("a")), ("c", Some("b")), ("l", Some("b")), ("x", Some("gone"))]));
+        assert_eq!((d["a"], d["b"], d["c"], d["l"]), (1, 2, 3, 3));
+        assert_eq!(d["x"], 1, "a parent the volume doesn't have counts as depth 0");
+        let d = depths(&p(&[("a", Some("b")), ("b", Some("a"))]));
+        assert!(d["a"] <= 2 && d["b"] <= 2, "a loop is cut");
+    }
+
+    fn cand(id: &str, depth: u64, has_children: bool, registered: bool, time: i64) -> Cand {
+        Cand { id: id.into(), tree: Default::default(), parent: None, time, host: String::new(), depth, has_children, registered }
+    }
+
+    #[test]
+    fn candidates_are_tried_deepest_then_heads_first_and_not_by_clock() {
+        let mut c = vec![
+            cand("old-but-late-clock", 2, true, true, 9_999),
+            cand("loser", 3, false, false, 500),
+            cand("winner", 3, false, true, 400),
+            cand("deep", 4, false, false, 1),
+        ];
+        rank(&mut c);
+        let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["deep", "winner", "loser", "old-but-late-clock"]);
+    }
+
+    #[test]
+    fn a_head_problem_says_what_to_run() {
+        let e: anyhow::Error = HeadProblem("HEAD is missing".into()).into();
+        let e = e.context("push");
+        assert!(e.downcast_ref::<HeadProblem>().is_some());
+        assert!(HeadProblem("x".into()).to_string().contains("repair-head --apply"));
+    }
+}

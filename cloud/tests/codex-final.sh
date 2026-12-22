@@ -3088,7 +3088,7 @@ itemof13() { # (#1094 ops) the manual way out the README gives when the failed p
     $B $cmd > of.out 2> of.err; rc=$?
     [ $rc = 1 ] && grep -q "from a push that failed" of.err && ! s3 get HEAD > /dev/null 2>&1 || { tail -n 2 of.err; fail "with HEAD removed, $cmd (pulled from the failed push's snapshot) exited $rc, wanted 1 and no HEAD"; return 1; }
   done
-  expect 0 $B push N && expect 0 $B pull --to Q && diff -r N Q > /dev/null || { fail "with HEAD removed the volume doesn't take a first push and give it back"; return 1; }
+  expect 0 $B push N --fail-on-skip && expect 0 $B pull --to Q && diff -r N Q > /dev/null || { fail "with HEAD removed the volume doesn't take a first push and give it back"; return 1; }
 }
 
 # ---------- the per-file push report (#1082 PR i) ----------

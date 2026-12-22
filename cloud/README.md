@@ -314,16 +314,19 @@ don't automate `--apply` until the case below has its own way out.
 
 **If HEAD names an incomplete snapshot and the volume has no complete one** (its first push failed, and an older
 `repair-head --apply` then took what it left), `push`, `push --force`, `pull` and `sync` exit 5 and `repair-head` has nothing
-to choose. The way out is by hand:
+to choose. The way out is by hand. It deletes the `HEAD` object, so on storage that refuses deletes (create-only or locked)
+it doesn't exist.
 
-1. Stop every other client of the volume, and check that `repair-head` still reports no snapshot but incomplete ones.
+1. Stop every other client of the volume, and check that `repair-head` still reports no snapshot but incomplete ones. If
+   it reports one that can't be read, see to that first: it may be a complete one.
 2. Keep a copy of the volume's `HEAD` object and of the local folder.
 3. Delete the `HEAD` object. The volume then counts as fresh, and its generations start at 1 again.
-4. At once, `push` the folder whose push failed. That is the volume's first version.
+4. At once, `push --fail-on-skip` the folder whose push failed. That is the volume's first version.
+5. Before anyone resumes, `pull --to` a new folder and compare the two with `diff -r`.
 
 Don't use a folder that was pulled from the incomplete snapshot: it lacks the files the failed push couldn't read, so its
 push is refused. If it is all that is left, copy its files to a new folder and push that, knowing that files are missing.
-(Row of13 does all this.)
+(Row of13 deletes such a HEAD, pushes, pulls and compares; and checks that a folder pulled from the snapshot is refused.)
 
 ## Interrupted pushes resume
 

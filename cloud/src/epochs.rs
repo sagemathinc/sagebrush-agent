@@ -313,6 +313,14 @@ mod tests {
         let hash = b64(&sha256(&forged.bytes));
         assert_eq!(*open_ring(&secret, state.account(), &forged, &hash).unwrap(), [9; 32]);
         assert_eq!(code(open_ring(&secret, state.account(), &forged, &state.epoch().keyring.clone().unwrap())), Err("bad_keyring"), "not the one the chain names");
+        // (one of a later epoch that names no hash for the keyring before it: it opens, but the site takes none like it)
+        for (prev_ring, ok) in [(b64(&[1; 32]), true), ("x".into(), false), (String::new(), false)] {
+            let meta = json!({ "v": 2, "account": state.account(), "generation": forged.generation, "epoch": 2, "suite": 1, "prev": forged.prev, "prev_ring": prev_ring });
+            let key = derive(&secret, "sagebrush.keyring.v1", state.account(), 2);
+            let ct = Aes256Gcm::new_from_slice(&*key).unwrap().encrypt(Nonce::from_slice(&[1; 12]), Payload { msg: &[9; 32], aad: format!("sagebrush.keyring.v1\n{}", canon(&meta).unwrap()).as_bytes() }).unwrap();
+            let r = Ring { epoch: 2, prev_ring, bytes: [&[1; 12][..], &ct].concat(), ..forged.clone() };
+            assert_eq!(open_ring(&secret, state.account(), &r, &b64(&sha256(&r.bytes))).is_ok(), ok, "{}", r.prev_ring);
+        }
         let named = state.with_keyring(hash);
         assert_eq!(code(walk_back(&named, &secret, 0, |_| Some(forged.clone()))), Err("bad_keyring"));
     }

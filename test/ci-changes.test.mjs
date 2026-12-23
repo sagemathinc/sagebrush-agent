@@ -50,10 +50,12 @@ test("fleet-node22: the data its tests read and the modules they import run it",
   assert.equal(decide("scripts/seccomp-policy.mjs").fleet, true);
 });
 
-test("the binutils pin (scripts/pin-binutils.sh) runs backup and launcher, whose steps install it", () => {
-  const r = decide("scripts/pin-binutils.sh");
-  assert.equal(r.backup, true);
-  assert.equal(r.launcher, true);
+test("the binutils and gcc pins (scripts/pin-*.sh) run backup and launcher, whose steps install them", () => {
+  for (const f of ["pin-binutils", "pin-gcc", "pin-debs"]) {
+    const r = decide(`scripts/${f}.sh`);
+    assert.equal(r.backup, true, f);
+    assert.equal(r.launcher, true, f);
+  }
 });
 
 test("a rename is a delete and an add: out of backup/ runs backup and launcher; out of .github/ runs everything", () => {

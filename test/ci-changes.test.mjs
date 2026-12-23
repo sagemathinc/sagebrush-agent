@@ -96,6 +96,11 @@ test("each job's own files, and a test module none imports", () => {
   assert.deepEqual(decide("lib/claude-pin.json"), only("backup", "launcher", "seccomp", "fleet"));
   assert.deepEqual(decide("test/agent-log.test.mjs"), only("fleet")); // (fleet-node22 counts everything but the top-level docs)
   assert.deepEqual(decide("test/fleet-new.test.mjs"), only("fleet"));
+  // (sb-cloud: its crate, and the backup sources it builds in; a change to cloud/ runs no other job but fleet-node22)
+  assert.deepEqual(decide("cloud/src/main.rs"), only("cloud", "fleet"));
+  assert.deepEqual(decide("cloud/tests/ci.sh"), only("cloud", "fleet"));
+  assert.deepEqual(decide("backup/src/s3.rs"), only("backup", "launcher", "fleet", "cloud"));
+  assert.deepEqual(decide("scripts/fetch-test-s3.sh"), only("backup", "fleet", "cloud"));
 });
 
 test("the closure lexer: comments and strings aren't imports; a non-literal import() is", () => {
@@ -169,7 +174,7 @@ test("CLI: a push, a git failure, or a missing commit runs everything", () => {
 });
 
 /** Every job the change gate can skip, and the output it is gated on: ONE map, for every row below that reads test.yml. */
-const GATED_JOBS = Object.freeze({ backup: "backup", "backup-release": "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python" });
+const GATED_JOBS = Object.freeze({ backup: "backup", "backup-release": "backup", launcher: "launcher", "seccomp-policy": "seccomp", "fleet-node22": "fleet", "fleet-python": "python", cloud: "cloud" });
 /** A test.yml line without its comment: a whole-line comment, or a ` #` comment after the value. */
 const uncommented = (line) => (/^\s*#/.test(line) ? "" : line.replace(/\s+#.*$/, ""));
 /** The output a test.yml line gates on, in any spelling (needs.changes.outputs.X, needs.changes.outputs['X'],

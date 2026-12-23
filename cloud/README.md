@@ -38,9 +38,9 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | | |
 |---|---|
 | `init` | create the repository (idempotent) |
-| `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it; unreadable and too-large files are listed (see below) |
+| `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip] [--fail-on-empty]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it. When DIR's tree and its record of too-large files equal HEAD's, nothing is committed: no snapshot, HEAD unchanged, exit 0, `--json` `unchanged: true` (a folder just restored from HEAD still differs in its ctimes and inodes, so its first push commits once). Unreadable and too-large files are listed (see below) |
 | `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
-| `sync DIR [--plan] [--hash]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
+| `sync DIR [--plan] [--hash] [--delete-gone] [--fail-on-empty]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
 | `log [PATH] [-n N]` | HEAD's history along the snapshot parents, each with its kind; with PATH, only the versions where that file changed (a file's history) |
 | `ls [PATH] [-r] [--rev REV]` | list HEAD's tree (or an older version's) |
@@ -72,10 +72,70 @@ VM's, in place of the machine's hostname, which is what is recorded when it is u
 letters, digits, `.`, `_` and `-`, not starting with `.`. Any other value, empty included, is refused with exit 2 before
 anything is read or written. The snapshots' own host stays `sbcloud`.
 
-Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first; for forget, prune and squash: HEAD moved
-while they ran), 4 both changed, 5 a HEAD problem (HEAD
-missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have;
-`--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first; for forget, prune and squash: HEAD moved while they
+ran), 4 both changed, 5 a HEAD problem (HEAD
+missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have or an
+incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+
+**A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
+is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
+folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes them from the volume (exit 4, nothing
+removed, when one of them changed there since). `push` of a
+folder that isn't there always fails. One that is removed while it is read is refused, except when it was listed whole before that
+and every file could still be read: the version is complete then, and can be pushed.
+
+`sync --plan`, `pull --plan`, and a `sync` or `pull` that fails before it writes a file, remove the folders they made: each only while it
+is still empty and still the one they made, and none if another `sb-cloud` command is working on the folder. Each of these is a look and
+then a step by the folder's path: an empty folder that another program puts there in the moment between them is removed too (on Windows,
+one put there at any time).
+
+A `pull` that stops after it began to write, killed too, leaves no folder whose missing files a later `sync` would take as deleted if the
+folder was gone or empty, or was at HEAD's version, or with `--rev`. A folder of the whole volume is then as one never synced here: `sync`
+merges it with HEAD, or stops (exit 4) at a file or folder that wasn't finished. One of a sub-path is refused until it is pulled again. If
+the folder had files and HEAD has moved since it was last synced, files that were missing before still count as deleted: run the `pull`
+again before a `sync`. A `pull` that fails before it writes leaves the folder as it was, its missing files too. Neither `pull` nor `sync`
+makes a folder inside one of the same volume that is gone and had files, since that would make the gone one too (exit 1, `folder-gone`): pull
+into another place, or get that one back. While a pull writes there is no protection against other programs: don't change files in a folder
+that a pull is writing.
+
+**A folder that is replaced while a command works on it**, by a rename or a mount say, isn't recorded as synced (on Windows this can't be
+told). The command stops (exit 1), and it says the same when something else stops it, such as a file that can't be read, and another folder
+is there by then (`--json`: `stopped_by`). If that is seen before HEAD moves, nothing is pushed and a merge isn't committed; after that,
+HEAD has the version, and the message of a merge says so. Only a `push` whose folder is replaced once HEAD has it ends as done (exit 0,
+`--json`: `replaced`). The other folder is then as one never synced here (one of a sub-path: refused until it is pulled again), so nothing
+missing in it is taken as deleted. Look at it, then pull again. When a plan, or a pull that is refused, finds another folder in the place it
+looked at, that is left the same way, and the command says so (exit 1); a plan leaves it alone if another command recorded another version for it
+meanwhile, or is at work in it. A folder that is *removed* while it is pushed or merged keeps its record, and the next `sync` refuses it as gone.
+
+**The command looks when it ends:** if the disk goes away later, or the command is killed or crashes, the record stays, and the next `sync`
+of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. HEAD and the record are written one after the other,
+too: a push or merge that is killed between the two leaves the record of the version before. So a program that syncs a disk that can go away
+should always pass `--fail-on-empty`.
+A `pull` of the whole volume into a folder with files reads the folder's record just before it opens the folder: if the folder is
+replaced between the two and that pull then stops part-way, the old record can stay on the other folder.
+
+A disk that goes away often leaves an empty folder in its place. If that happens while a command works on it, then with `--fail-on-empty`
+the empty folder isn't filled, and the record stays for the disk (exit 1, `refused` is `empty-folder`; a `push` that HEAD has already: exit
+0, `replaced`). Mount the disk, then `sync`. (A folder of part of the volume whose disk goes away just when a pull has filled it says that the
+pull didn't finish: run that `pull` again.) Before that, keep `--fail-on-empty`: a `sync` without it takes every file as deleted. To have
+the files in the empty folder instead, use `sb-cloud pull --to` it.
+**When the command had no `--fail-on-empty`, or the folder there has any file, the next `sync` of a whole-volume folder fills it and records it. When the
+disk is mounted there again, files that it lacks count as deleted.** `pull` into it before a `sync` then: that brings those files back, but
+replaces files that were edited on the disk and never pushed, so save a copy of them first.
+
+A `sync` that makes a gone folder again looks at it before it writes the first file: one that was replaced, or has files, is synced as it
+is, not filled (on Windows it always is).
+
+An **empty** folder is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
+`--fail-on-empty`, `push` and `sync` don't make a version from it that deletes files (exit 1, `refused` is `empty-folder`), also
+when it becomes empty while it is read: use that where an empty folder can be a disk that isn't mounted. A folder with
+anything in it, one stray file too, isn't empty; and a folder that had no files
+when it was last synced, or whose files are gone from HEAD too, deletes nothing and syncs as usual. The versions before keep their files either way.
+
+An **incomplete snapshot** is what a push by an older client left when it failed because it couldn't read some files: they
+are missing from it. No command restores one, builds on one or commits one, and it doesn't count as the volume having a
+snapshot. A HEAD that names one (an older `repair-head` could do that) gives exit 5 from `push`, `pull`, `sync`, `rm` and
+`restore`; `status`, `log`, `ls` and `cat` still show it as it is.
 
 Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the
 pull finished.
@@ -107,8 +167,9 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
 - **Permissions:** a change of permission bits alone counts as a local change, so `sync` pushes it (or merges it).
 - **Racy files (git's rule):** a file whose recorded mtime is within 2 s of, or after, the start of the scan that
   recorded it might have been written again in the same timestamp tick, with the same size and mtime. Such files are
-  always re-read and hashed, and count as changed only if their content differs. This costs almost nothing, because
-  only files written just before a push are racy.
+  re-read and hashed, and count as changed only if their content differs. This costs almost nothing, because
+  only files written just before a push are racy, and a push that finds nothing changed, begun more than 2 s after
+  the file was written, has re-read it: later pushes trust it.
 - **`--hash`** re-reads and hashes every file, for when you don't trust the metadata at all.
 - **A no-op `sync` skips the backup when it can prove nothing changed** (opt-in with `--fast-sync`; by default every sync runs the backup, until the shortcut also checks device boundaries and the index's contents, #736). One single-threaded walk beside the
   base snapshot's listing checks that every entry exists with the same type, mode and symlink target. Every file
@@ -230,6 +291,40 @@ and `rt13` ages packs.
 - a CAS race between two pushes, where exactly one wins;
 - racy files.
 
+## Measuring (`tests/measure.sh`)
+
+For the GPU `/home` pilot's measurements: `tests/measure.sh` generates a `/home`-like tree and times each step against
+a bucket. The tree has `FILES` files, 150k by default; most are small and lognormal around 4 KiB, a few are large, and
+they come to `MB` in total. The contents are seeded and pseudo-random, so neither compression nor dedup flatters them,
+and the same settings give the same tree.
+
+With `SHAPE=gpu-home`, the tree is instead `CKPTS` checkpoints of `CKPT_MB` each (3 × 8 GB by default) plus `FILES`
+small files coming to `SMALL_MB` (a venv: mostly `.py`, `.pyc` and `.so`). `COMPRESSIBLE=1` makes the small files
+text-like, compressing about 2× (zlib; real code often compresses more). All volumes push the one tree, with a `HOME` of their own each;
+`COPIES=1` gives each volume a copy instead. `PULLS=n` limits the pulls to the first n volumes, to save disk.
+
+The steps, on `CONCURRENT` independent volumes at once:
+- **`push0`:** the first push;
+- **`push_same`:** a push with no change;
+- **`sync_same`:** `--fast-sync sync` with no change;
+- **`push_small`:** 100 files edited, 10 added and 10 removed;
+- **`push_ckpt`:** one new checkpoint of `CKPT_MB` added, as after a training save;
+- **`pull_cold`:** a pull into an empty folder, as on a VM's start;
+- **`pull_same`:** a pull with no change;
+- **`repair_index` and `repair_full`:** `repair-head` dry runs, at both verify levels.
+
+Each step is one JSON line: its wall time, the peak RSS, the exit code, and the `--progress` final line's bytes and
+HEAD. Bucket request counts per class are added once the CLI reports them (#1053). The first line describes the host and the settings, and a table is printed at the end. The output holds no
+credential, bucket name or local path.
+
+    SBCLOUD_CREDS=... SBCLOUD_BUCKET=... SB=target/release/sb-cloud FILES=150000 MB=30000 CONCURRENT=4 \
+      tests/measure.sh out.jsonl
+
+It needs about (1 + `PULLS`) × the tree's size of free space, plus `CKPT_MB` for `push_ckpt`. The run makes its own new directory inside `WORK` (default
+`TMPDIR`) and removes only that one at the end. Volumes are named `measure-<time>-<n>`, and nothing is deleted from the
+bucket. **Never point it at a bucket that holds real volumes:** use a test bucket, or credentials scoped to a test
+prefix.
+
 ## Case-folding filesystems
 
 Before a pull restores a directory, it probes whether the target filesystem folds case, as macOS and Windows do. It
@@ -253,7 +348,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **What it reads:** HEAD as raw bytes, so a broken one is reported rather than an error. The repository is read from
   the volume alone, with no local cache, and every index file is listed rather than taken from HEAD.
 - **If HEAD names a snapshot that verifies,** there is nothing to repair, and nothing is written.
-- **Otherwise it tries each snapshot, newest first,** and takes the first that verifies:
+- **Otherwise it tries each snapshot but the incomplete ones, newest first,** and takes the first that verifies:
   - `--verify=full` (the default) reads every object the snapshot uses, decrypts it and checks it against its id;
   - `--verify=index` (fast triage) reads and checks its trees, and checks that its blobs are in the index and its packs
     are present at the index's size.
@@ -300,8 +395,9 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   run's `covering_id`, and if the set rebuilt before the write differs, it exits 3 with `error` `plan_changed`,
   nothing written.
 - **`--json`:**
-  - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot` or `fails-verification`);
+  - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot`, `incomplete` or `fails-verification`);
   - `head_validator`;
+  - `incomplete_snapshots` (their ids);
   - `verify`;
   - `rejected` (each with its `problems`);
   - `chosen`;
@@ -326,9 +422,29 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   A hub or service treats it as a failed save to show the user, never one to retry, and never runs `--force` on its
   own.
 
+A folder whose base is an incomplete snapshot is different: with changes of its own, its push and sync
+  are refused, because it may lack the files that snapshot does.
+
 The hub's flow on exit 5 is `repair-head --json` (logged and reviewed), then
 `repair-head --apply --expect-head <its head_validator> --expect-covering-id <its covering_id> --snapshot <its chosen
-snapshot>`.
+snapshot>`. Have a person decide on the second step: don't
+automate `--apply` until the case below has its own way out.
+
+**If HEAD names an incomplete snapshot and the volume has no complete one** (its first push failed, and an older
+`repair-head --apply` then took what it left), `push`, `push --force`, `pull` and `sync` exit 5 and `repair-head` has nothing
+to choose. The way out is by hand. It deletes the `HEAD` object, so on storage that refuses deletes (create-only or locked)
+it doesn't exist.
+
+1. Stop every other client of the volume, and check that `repair-head` still reports no snapshot but incomplete ones. If
+   it reports one that can't be read, see to that first: it may be a complete one.
+2. Keep a copy of the volume's `HEAD` object and of the local folder.
+3. Delete the `HEAD` object. The volume then counts as fresh, and its generations start at 1 again.
+4. At once, `push --fail-on-skip` the folder whose push failed. That is the volume's first version.
+5. Before anyone resumes, `pull --to` a new folder and compare the two with `diff -r`.
+
+Don't use a folder that was pulled from the incomplete snapshot: it lacks the files the failed push couldn't read, so its
+push is refused. If it is all that is left, copy its files to a new folder and push that, knowing that files are missing.
+(Row of13 deletes such a HEAD, pushes, pulls and compares; and checks that a folder pulled from the snapshot is refused.)
 
 ## Retention: forget, prune and squash
 
@@ -624,3 +740,22 @@ three-way against the folder's base:
 
 `cargo build --release`. rustic_core comes from sagemathinc/rustic_core, branch `sbcloud` (pinned by rev): racy
 parents, tree edits, the three-way merge with rename following, tree diff, and loading the index from given ids.
+
+**A static Linux build:** `scripts/backup-build.sh OUT cloud` makes one program that needs no system libraries. It is meant to give the same
+bytes for the same commit everywhere, since it takes only one version each of Rust, gcc, musl and binutils. So far this is shown for
+different directories, and for two virtual machines of the same kind. On Ubuntu 24.04 (x86-64), from the repository's root:
+
+    rustup toolchain install 1.99.0 --profile minimal && rustup target add --toolchain 1.99.0 x86_64-unknown-linux-musl
+    sudo scripts/apt-install.sh musl-tools
+    sudo scripts/pin-binutils.sh   # replaces the system's binutils by the pinned version and holds it: use a container or a throwaway VM
+    cargo fetch --locked --manifest-path cloud/Cargo.toml
+    scripts/backup-build.sh OUT cloud
+
+The versions of gcc-13 and musl-dev are checked, but no copy of these packages is kept here. Ubuntu has had a newer gcc-13 (`~24.04.2`) since
+9 December 2026, which the script refuses: until its version is changed, install the packages of `~24.04.1`, for example from Ubuntu's snapshot
+service (`snapshot.ubuntu.com`, `20261125T000000Z`).
+
+The workflow `cloud-release` does this twice for a commit of `main`, compares the two, and gives the program with its SHA-256. The program is kept
+for 7 days only. For a commit that others are to use, add its line to `cloud/static-sha256` (a PR), which stays: that is what a rebuild is
+compared with. The static program uses mimalloc, since musl's allocator makes a push much slower. It needs more memory than the normal
+build: about 0.8 GB at most for a push and 1.0 GB for a pull of 20,000 small files and 600 MB, instead of 0.5 and 0.7 GB.

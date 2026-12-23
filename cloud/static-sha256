@@ -1,0 +1,2 @@
+# The static Linux builds of sb-cloud (scripts/backup-build.sh OUT cloud) that others use: the commit of main, and the SHA-256
+# that the workflow cloud-release gave for it. One line each, added by a PR after the run: <commit> <sha256>

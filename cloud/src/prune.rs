@@ -761,7 +761,7 @@ fn head_index_missing(op: &opendal::Operator, head: &Head) -> Result<Option<Stri
 fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mut Out) -> Result<i32> {
     let now = clock.now();
     let bound = (crate::retention::GRACE_DEFAULT - crate::PUBLISH_AGE_MARGIN) + o.ages.grace.max(crate::retention::GRACE_DEFAULT);
-    let HeadRef { head, .. } = read_head(&s.op, "repo/")?;
+    let HeadRef { head, .. } = read_head(&s.op, "repo/", || Ok(true))?;
     let head = head.ok_or_else(|| stop("nothing-pushed", "nothing pushed yet: nothing to reclaim"))?;
     if crate::legacy_head(&head) {
         return Err(stop("head-without-index-list", "HEAD names no index list: run `sb-cloud repair-head --apply` first; nothing was reclaimed"));
@@ -886,7 +886,7 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_INDEX");
     // (HEAD read again right before the first index delete: one that now names a planned file (adopted since the
     //  plan), or can't be read, deletes nothing, exit 3)
-    match read_head(&s.op, "repo/") {
+    match read_head(&s.op, "repo/", || Ok(true)) {
         Ok(HeadRef { head: Some(h), .. }) if !crate::legacy_head(&h) => {
             if let Some(f) = h.index.iter().find(|f| plan.index.contains(*f)) {
                 inconclusive = Some(format!("HEAD now names index file {}", short(f)));
@@ -919,7 +919,7 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
     //  keeps every pack, exit 3)
     let mut keep: BTreeSet<String> = refused_packs;
     if !lost && inconclusive.is_none() {
-        match (list_meta(&s.op, "repo/index/"), read_head(&s.op, "repo/")) {
+        match (list_meta(&s.op, "repo/index/"), read_head(&s.op, "repo/", || Ok(true))) {
             (Ok(now_listed), Ok(HeadRef { head: Some(h), .. })) if !crate::legacy_head(&h) => {
                 let ids: Vec<String> = now_listed.iter().filter_map(|(k, _, _)| k.rsplit('/').next().map(str::to_string)).collect();
                 let (k, why) = relist_decision(&h.index, &plan.index, &files, &ids, &|id| read_packs(id));
@@ -1363,7 +1363,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     out.put("server_time", now.to_string());
     out.put("applied", false);
     // (HEAD missing while the volume has snapshots, or unreadable: a HEAD problem, exit 5, and nothing is planned)
-    let HeadRef { head, etag } = read_head(&s.op, "repo/")?;
+    let HeadRef { head, etag } = read_head(&s.op, "repo/", || Ok(true))?;
     let head = head.ok_or_else(|| stop("nothing-pushed", "nothing pushed yet: nothing to forget or prune"))?;
     let head_etag = etag.ok_or_else(|| anyhow!("HEAD has no ETag"))?;
     // (a prune never starts from a listing: a HEAD with no index list (an older client's) is refused until

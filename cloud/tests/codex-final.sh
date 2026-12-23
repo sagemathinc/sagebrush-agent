@@ -2831,7 +2831,7 @@ itempr4() { # no --json object of a failed push uses a path as a key (the #1081 
   expect 0 $B --json pull --to P || return 1
   cp out.txt pl.json; [ "$(jget pl.json stale_total)" -gt 0 ] || { fail "the pull reported no stale files"; return 1; }
   keys_only pl.json head restore_bytes restore_files restored stale stale_total path class generation host index snapshot time \
-    modify restore unchanged verified > bad.txt || fail "pull: keys that aren't field names: $(cat bad.txt)"
+    modify restore unchanged verified declared_bytes declared_files > bad.txt || fail "pull: keys that aren't field names: $(cat bad.txt)"
 }
 itempr5() { # --skip-larger-than: a file over the limit that HEAD has keeps HEAD's version in the new snapshot (never a
             # deletion), a new one is left out; both are reported (`skipped`, too-large, kept true/false), the snapshot
@@ -3146,6 +3146,9 @@ itemht1() { # HEAD declares what it holds after each command that moves it: push
   mkdir -p A/t/u && head -c 5000 /dev/urandom > A/t/u/f && head -c 70000 /dev/urandom > A/t/g && : > A/zero || return 1
   ln -s some/long/target A/t/link && ln A/t/g A/hard && python3 -c 'open("A/sparse","wb").truncate(3000000)' || return 1
   expect 0 $B push A && totalsok "a push" || return 1
+  # (the next push reads the files written just before the last one again, and a file it must read can't be kept: that is
+  #  over with once a push began 2 s after they were written)
+  sleep 2.2; expect 0 $B push A || return 1
   head -c 90000 /dev/urandom > A/t/g; echo small > A/s
   expect 0 $B push A --skip-larger-than 60000 && totalsok "a push that keeps HEAD's version of a skipped file" || return 1
   rm A/t/g; echo grown >> A/t/u/f; expect 0 $B push A && totalsok "a push that removes and grows files" || return 1

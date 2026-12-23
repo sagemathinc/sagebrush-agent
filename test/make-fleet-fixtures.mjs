@@ -123,6 +123,70 @@ export async function build() {
   ];
   // (a skipped seq: an entry signed for seq + 1)
   { const save = seq; seq = save + 1; chain.push({ name: "a skipped seq", entries: honest, append: next(N, nId, "policy", { policy: { require_native_for_widening: true } }), expect: "chain_fork" }); seq = save; }
+  // (what only a newer client writes: unsupported_op once its signer, signature and place are checked, else as any entry)
+  {
+    const own = { policy: { require_native_for_widening: true } };
+    const forged = (t) => { const e = JSON.parse(t); e.sig = b64(new Uint8Array(64)); return canonText(e); };
+    const add = (name, append, expect) => chain.push({ name, entries: honest, append, expect });
+    add("an unknown op by a current device", next(N, nId, "promote", { level: 1 }), "unsupported_op");
+    add("an unknown op by the recovery key", next(R2, null, "promote", {}, "recovery"), "unsupported_op");
+    add("an unknown op by the spent recovery key", next(R, null, "promote", {}, "recovery"), "recovery_key_mismatch");
+    add("an unknown op by a device not in the chain", next(H, id(26), "promote", {}), "device_unknown");
+    add("an unknown op with a bad signature", forged(next(N, nId, "promote", {})), "bad_signature");
+    add("an unknown op on another predecessor", next(N, nId, "promote", { prev: "A".repeat(43) }), "chain_fork");
+    add("an unknown op named like an object's own property", next(N, nId, "constructor", {}), "unsupported_op");
+    add("an op that couldn't be one", next(N, nId, "__proto__", {}), "bad_form");
+    add("an op that isn't a string", next(N, nId, ["policy"], own), "bad_form");
+    add("an unknown op without a sign-in time", next(N, nId, "promote", { auth_time_ms: null }), "bad_form");
+    add("an unknown field on a known op", next(N, nId, "policy", { ...own, why: 1 }), "unsupported_op");
+    add("an unknown field on a known op, its own field missing", next(N, nId, "policy", { why: 1 }), "bad_form");
+    add("another op's field on a known op", next(N, nId, "policy", { ...own, remove: bId }), "bad_form");
+    add("an unknown field on a device's op, by the recovery key", next(R2, null, "policy", { ...own, why: 1 }, "recovery"), "device_unknown");
+    add("an unknown field on an add the new device didn't countersign", txt(sealAdd(signer(N, nId), body("add", { device: dev(keyFromSeed(seed(27)), id(27), "native"), why: 1 }), N, N2)), "bad_signature");
+    // (a device tier this version doesn't know, in the three ops that enroll a device)
+    const K = keyFromSeed(seed(28)), of = (tier, more = {}) => ({ device: { ...dev(K, id(28), "native"), tier, ...more } }), rk = { recovery_key: { alg: "ed25519", key: b64(keyFromSeed(seed(29)).raw) } };
+    const adds = (by, byId, extra, co = K) => txt(sealAdd(signer(by, byId), body("add", extra), by, co));
+    add("an add of an unknown device tier", adds(N, nId, of("mobile")), "unsupported_op");
+    add("an add of an unknown device tier, by a browser device", adds(B, bId, of("mobile")), "unsupported_op");
+    add("an add of an unknown device tier the new device didn't countersign", adds(N, nId, of("mobile"), N2), "bad_signature");
+    add("an add of an unknown device tier, by the recovery key", txt(sealAdd({ kind: "recovery", id: fleet, alg: "ed25519", key: R2.key }, body("add", of("mobile")), R2, K)), "device_unknown");
+    add("a recovery to an unknown device tier", next(R2, null, "recover", { ...of("mobile"), ...rk }, "recovery"), "unsupported_op");
+    add("a device tier named like an object's own property", adds(N, nId, of("constructor")), "unsupported_op");
+    for (const [what, tier] of [["in capitals", "Native"], ["empty", ""], ["a number", 2], ["null", null], ["a list", ["native"]], ["__proto__", "__proto__"]]) add(`a device tier that couldn't be one: ${what}`, adds(N, nId, of(tier)), "bad_form");
+    add("an unknown device tier beside an unknown field of the device", adds(N, nId, of("mobile", { why: 1 })), "bad_form");
+    add("an unknown device tier beside a malformed name", adds(N, nId, of("mobile", { name: "" })), "bad_form");
+  }
+  // (the pin comes first: unsupported_op only when the pinned entry is on the chain shown, else the fork or rollback it is)
+  {
+    const hashOf = (t) => sha256b64(signedBytes("sb.device-chain.v1", JSON.parse(t).signer, JSON.parse(t).body));
+    const at = (s, h, by, byId, op, extra) => { const save = [seq, head]; [seq, head] = [s, h]; const t = next(by, byId, op, extra); [seq, head] = save; return t; };
+    const hashes = honest.map(hashOf), n = honest.length, other = "A".repeat(43), on = { require_native_for_widening: true };
+    const newer = next(N, nId, "promote", {}), after = at(n + 1, hashOf(newer), N, nId, "policy", { policy: on });
+    const early = at(3, hashes[2], N, nId, "promote", {}), spoiled = honest[n - 1] + " ";
+    const X = keyFromSeed(seed(30)), xId = id(30), xg = (extra) => at(0, "", X, xId, "genesis", { device: dev(X, xId, "native"), recovery_key: { alg: "ed25519", key: b64(X.raw) }, ...extra });
+    const own = xg({}), ownNewer = at(1, hashOf(own), X, xId, "promote", {}), tiered = xg({ device: dev(X, xId, "mobile") });
+    const pin = (s, h) => ({ fleet, aud: AUD, seq: s, hash: h }), top = pin(n - 1, hashes[n - 1]);
+    const add = (name, es, p, expect) => chain.push({ name: `pin: ${name}`, entries: es, ...(p ? { pin: p } : {}), expect });
+    add("a newer entry after the pinned head", [...honest, newer], top, "unsupported_op");
+    add("a newer entry after an earlier pin", [...honest, newer], pin(2, hashes[2]), "unsupported_op");
+    add("a newer entry after a fork", [...honest, newer], pin(n - 1, other), "chain_fork");
+    add("a newer entry after an earlier fork", [...honest, newer], pin(2, other), "chain_fork");
+    add("a malformed entry after a fork", [...honest.slice(0, n - 1), spoiled], pin(2, other), "chain_fork");
+    add("a malformed entry after the pin", [...honest.slice(0, n - 1), spoiled], pin(2, hashes[2]), "bad_form");
+    add("a rollback with a newer entry before the pin", [...honest.slice(0, 3), early], top, "chain_fork");
+    add("a rollback with a newer entry, filled up with the pinned entries", [...honest.slice(0, 3), early, ...honest.slice(4)], top, "chain_fork");
+    add("on a newer entry (a newer version verified it)", [...honest, newer], pin(n, hashOf(newer)), "unsupported_op");
+    add("on a newer entry, another one shown there", [...honest, newer], pin(n, other), "chain_fork");
+    add("past a newer entry", [...honest, newer, after], pin(n + 1, hashOf(after)), "unsupported_op");
+    add("past a newer entry, another hash there", [...honest, newer, after], pin(n + 1, hashOf(newer)), "chain_fork");
+    add("past a newer entry, a chain that stops short", [...honest, newer], pin(n + 1, hashOf(after)), "chain_fork");
+    add("a chain of the server's own making with its own newer entry", [own, ownNewer], pin(0, hashes[0]), "chain_fork");
+    add("a chain of the server's own making with its own newer entry, shorter than the pin", [own, ownNewer], top, "chain_fork");
+    add("a chain of the server's own making with its own newer entry, with no pin to tell", [own, ownNewer], null, "unsupported_op");
+    add("a genesis of the server's own of a newer tier", [tiered], pin(0, hashes[0]), "chain_fork");
+    add("a genesis of the server's own of a newer tier, under a later pin", [tiered], top, "chain_fork");
+    add("a genesis of the server's own of a newer tier, with no pin to tell", [tiered], null, "unsupported_op");
+  }
 
   // ---- 5. service keys over half-open intervals (§1.7)
   const sv = (sid, k) => ({ kind: "service", id: sid, alg: "ed25519", key: k.key });
@@ -673,14 +737,18 @@ export async function build() {
     onHonest("bind: one key for e2e-sign and e2e-kem in one entry", N, nId, "bind", bindAt(nId, b1, [ES(E3), EK(b64(E3.raw))], { account }), "bad_form"),
     onHonest("bind: a small-order channel-sign key", N, nId, "bind", bindAt(nId, b1, [{ ...CS(C), key: ident32 }]), "bad_signature"),
     onHonest("bind: an e2e-kem key of zero", N, nId, "bind", bindAt(nId, b1, [CS(C), EK(b64(new Uint8Array(32)))], { account }), "bad_form"),
-    onHonest("bind: an unknown purpose", N, nId, "bind", bindAt(nId, b1, [CS(C), { purpose: "approve", alg: "ed25519", key: b64(C5.raw) }]), "bad_form"),
+    onHonest("bind: an unknown purpose", N, nId, "bind", bindAt(nId, b1, [CS(C), { purpose: "approve", alg: "ed25519", key: b64(C5.raw) }]), "unsupported_op"),
+    onHonest("bind: a purpose that couldn't be one", N, nId, "bind", bindAt(nId, b1, [CS(C), { purpose: "Approve", alg: "ed25519", key: b64(C5.raw) }]), "bad_form"),
+    onHonest("bind: an unknown purpose of an unknown alg", N, nId, "bind", bindAt(nId, b1, [CS(C), { purpose: "approve", alg: "p256", key: b64(C5.raw) }]), "bad_form"),
+    onHonest("bind: an unknown purpose beside a malformed key", N, nId, "bind", bindAt(nId, b1, [{ ...CS(C), key: "x" }, { purpose: "approve", alg: "ed25519", key: b64(C5.raw) }]), "bad_form"),
+    onHonest("bind: an unknown purpose, by the recovery key", R2, null, "bind", bindAt(nId, b1, [{ ...CS(C), purpose: "approve" }]), "device_unknown", "recovery"),
     onHonest("bind: not_after_ms exactly 30 days after at_ms", N, nId, "bind", bindAt(nId, b1, [CS(C)], { not_after_ms: NOW - DAY + 30 * DAY }), "ok"),
     onHonest("bind: not_after_ms past 30 days after at_ms", N, nId, "bind", bindAt(nId, b1, [CS(C)], { not_after_ms: NOW - DAY + 30 * DAY + 1 }), "bad_form"),
     onHonest("bind: not_after_ms at at_ms (an empty lifetime)", N, nId, "bind", bindAt(nId, b1, [CS(C)], { not_after_ms: NOW - DAY }), "bad_form"),
     onHonest("bind: an e2e purpose without the account", N, nId, "bind", bindAt(nId, b1, [CS(C), ES(E3)]), "bad_form"),
     onHonest("bind: the account without an e2e purpose", N, nId, "bind", bindAt(nId, b1, [CS(C)], { account }), "bad_form"),
     onHonest("bind: no request digest", N, nId, "bind", bindAt(nId, b1, [CS(C)], { request: undefined }), "bad_form"),
-    onHonest("bind: d1.1's chain_seq and chain_hash (removed forms)", N, nId, "bind", bindAt(nId, b1, [CS(C)], { chain_seq: headAt.seq, chain_hash: headAt.hash }), "bad_form"),
+    onHonest("bind: d1.1's chain_seq and chain_hash (removed forms)", N, nId, "bind", bindAt(nId, b1, [CS(C)], { chain_seq: headAt.seq, chain_hash: headAt.hash }), "unsupported_op"),
   );
   // (the removed device on the transfers' removed chain: the browser device removed at the honest chain's next seq)
   push(enc(removedChain[removedChain.length - 1]));
@@ -747,7 +815,7 @@ export async function build() {
     onRepo("repo: a repo id in upper-case hex", N, nId, { ...repoAt("machine-c", 4, fpA), repo_id: repoId(4).toUpperCase() }, "bad_form"),
     onRepo("repo: a repo id of 63 hex digits", N, nId, { ...repoAt("machine-c", 4, fpA), repo_id: repoId(4).slice(1) }, "bad_form"),
     onRepo("repo: a key_fp that isn't 32 bytes", N, nId, { ...repoAt("machine-c", 4, fpA), key_fp: fpA.slice(1) }, "bad_form"),
-    onRepo("repo: an extra field", N, nId, repoAt("machine-c", 4, fpA, { key: b64(repoKeyBytes(34)) }), "bad_form"),
+    onRepo("repo: an extra field", N, nId, repoAt("machine-c", 4, fpA, { key: b64(repoKeyBytes(34)) }), "unsupported_op"),
     // (the control plane's case: a service key signs no chain entry, so it can neither set nor replace a binding)
     { name: "repo: signed with a service key", entries: repoChain, append: rawSeal("sb.device-chain.v1", { kind: "service", id: s1Id, alg: "ed25519", key: S1.key },
       body("repo", repoAt(RM1, 6, repoFp(RP, RM1, repoKeyBytes(36)), { replaces: seqA2 })), S1), expect: "bad_signature" },

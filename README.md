@@ -120,6 +120,7 @@ The package also installs a second command, `sb-msg`, for agents in a network to
 - `sagebrush-agent host run | pair | backup ... | restore ...` is for a Linux server with systemd, run as root.
 - `sagebrush-agent host --user run | pair | send | save | revoke` runs without root or systemd. Each agent's turns run as child processes with the pinned Claude Code, Codex or OpenCode, fetched on first use and checked like the agent's other pinned tools.
 - A paired host serves kernels, terminals and files to its fleet over an encrypted channel. It listens only on the loopback address unless set up otherwise.
+- Don't downgrade a paired host. If a newer version recorded a change to your fleet that the older one doesn't know, the older one refuses to start with `identity_broken`. Upgrade it again and it starts as before; don't run `reset-identity`, which deletes a pairing that is whole.
 - `sagebrush-agent host --help` and `host --user --help` list the commands. Each release also attaches host bundles built in CI from its tag; `scripts/user-install.sh` (in the package) installs one from local files whose sha256 you give.
 - `sagebrush-agent fleet dev-init | dev-add-device` are development fixtures for dev.sagebrush.space only; they run only with `SB_FLEET_DEV=1` set.
 

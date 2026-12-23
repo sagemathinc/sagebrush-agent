@@ -628,6 +628,15 @@ async function longerChain() {
 }
 const pinOf = (h) => JSON.parse(readFileSync(join(h.p.identity, "pin"), "utf8"));
 
+test("a chain a newer client wrote to: pairing refuses it as unsupported_op (update), never as damage, and writes nothing", async () => {
+  const st = await replayChain(ENTRIES, { aud: AUD, fleet: FLEET });
+  const newer = seal("sb.device-chain.v1", { kind: "device", id: F.ids.device_native, alg: "ed25519", key: N.key },
+    { fleet: FLEET, aud: AUD, seq: 6, prev: st.head, op: "promote", at_ms: T0, auth_time_ms: T0 }, N);
+  const h = setup({ entries: [...ENTRIES, newer] });
+  assert.deepEqual((await h.run(undefined, { onSleep: approveSoon(h) })).line, { v: 1, refused: "unsupported_op" });
+  assert.equal(await h.state(), "FRESH", "no pin, no certificate");
+});
+
 test("d3r6: a crash at every boundary of the identity's write: never BROKEN, and the next run completes the same attempt", async () => {
   let paired = false;
   for (let k = 1; !paired; k++) {

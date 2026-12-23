@@ -5,8 +5,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field, replace
 
-from .core import b64, check_public_key, concat, is_id, key_id, refuse, sha256, sha256b64, unb64, verify_strict
-from .envelope import body_validator, open_envelope
+from .core import FleetError, b64, check_public_key, concat, is_id, key_id, refuse, sha256, sha256b64, unb64, verify_strict
+from .envelope import body_validator, open_envelope, parse_envelope, schemas
 
 RANK = {"browser": 1, "native": 2}
 # (a signed write's sign-in: at most 15 minutes old and at most the 5-minute clock skew ahead, as lib/fleet/core's
@@ -17,6 +17,8 @@ DAY = 24 * 3600_000
 # (each purpose's one alg, device-binding-and-browser-channel-d1.md §2: an e2e-kem key is X25519, so it never signs)
 PURPOSE_ALG = {"channel-sign": "ed25519", "e2e-sign": "ed25519", "e2e-kem": "x25519"}
 SAFE = 2**53 - 1
+# (a name a newer client's op, device tier or key purpose could have; the rule for adding one is in chain.mjs, at its WORD)
+WORD = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 
 def _safe_int(v) -> bool:
@@ -104,6 +106,40 @@ def tier_of(state: ChainState, signer) -> str:
     return "native" if signer["kind"] == "recovery" else state.devices[signer["id"]].tier
 
 
+def _check_body(body):
+    """None when this version knows all of the body, else what only a newer client writes: "an op", or on a known op "a
+    field", "a device tier" or "a key purpose" (the rest checked on a copy with a known one in its place, then dropped)."""
+    fields = {s["properties"]["op"]["const"]: set(s["properties"]) for s in schemas().fleet["$defs"]["device-chain"]["oneOf"]}
+    op = body.get("op")
+    if not isinstance(op, str) or op not in fields:
+        if not isinstance(op, str) or not WORD.fullmatch(op):
+            refuse("bad_form", "not an op")
+        body_validator("count")(body.get("seq"))
+        if not isinstance(body.get("prev"), str):
+            refuse("bad_form", "no prev")
+        body_validator("ms")(body.get("at_ms"))
+        body_validator("ms")(body.get("auth_time_ms"))
+        return "an op"
+    used = set().union(*fields.values())  # (another op's field is misplaced here, not new: the schema refuses it)
+    part = {k: v for k, v in body.items() if k in used}
+    newer = "a field" if len(part) < len(body) else None
+
+    def is_new(v, known):
+        return isinstance(v, str) and WORD.fullmatch(v) is not None and v not in known
+
+    dev = part.get("device")
+    if isinstance(dev, dict) and is_new(dev.get("tier"), RANK):
+        part["device"] = {**dev, "tier": "browser"}
+        newer = "a device tier"
+    if isinstance(part.get("bound"), list):
+        new = [isinstance(k, dict) and is_new(k.get("purpose"), PURPOSE_ALG) for k in part["bound"]]
+        part["bound"] = [{**k, "purpose": "channel-sign"} if n else k for k, n in zip(part["bound"], new)]
+        if any(new):
+            newer = "a key purpose"
+    body_validator("device-chain")(part)
+    return newer
+
+
 def apply(state: ChainState | None, data: bytes, ctx):
     """One entry's bytes against `state` (None before genesis). ctx: { aud, fleet, now?, check_auth_time? }."""
     if state is not None and state.aud != ctx["aud"]:
@@ -118,7 +154,7 @@ def apply(state: ChainState | None, data: bytes, ctx):
             dev = body.get("device")
             if body.get("op") != "genesis" or signer["kind"] != "device" or not isinstance(dev, dict) or signer["id"] != dev.get("id"):
                 refuse("bad_form", "a chain starts with genesis")
-            body_validator("device-chain")(body)
+            _check_body(body)
             raw = raw_key(dev)
             if key_id("ed25519", raw) != signer["key"]:
                 refuse("bad_signature")
@@ -136,7 +172,7 @@ def apply(state: ChainState | None, data: bytes, ctx):
 
     env = open_envelope(data, {"aud": ctx["aud"], "fleet": ctx["fleet"], "resolve_key": resolve_key})
     body, signer = env["body"], env["signer"]
-    body_validator("device-chain")(body)
+    newer = _check_body(body)
     if ctx.get("check_auth_time"):
         now = ctx["now"]
         if not (now - body["auth_time_ms"] <= AUTH_MAX_AGE_MS and body["auth_time_ms"] <= now + AUTH_SKEW_MS):
@@ -147,6 +183,14 @@ def apply(state: ChainState | None, data: bytes, ctx):
         refuse("bad_form", "one genesis")
     if body.get("seq") != seq or not _safe_int(body.get("seq")) or body.get("prev") != (state.head if state is not None else ""):
         refuse("chain_fork", "not the next entry")
+    if newer and newer != "an op":
+        # (a known op's signer kind, and an add's second signature, hold whatever else the entry carries)
+        if (body["op"] == "recover") != (signer["kind"] == "recovery"):
+            refuse("recovery_key_mismatch" if body["op"] == "recover" else "device_unknown")
+        if body["op"] == "add" and not verify_strict(raw_key(body["device"]), env["signed"], env["sig2"]):
+            refuse("bad_signature", "the new device's countersignature")
+    if newer:
+        refuse("unsupported_op", f"{newer} this version doesn't know: update Sagebrush")
 
     devices = dict(state.devices) if state is not None else {}
     recovery = state.recovery if state is not None else None
@@ -320,17 +364,42 @@ def apply(state: ChainState | None, data: bytes, ctx):
 
 
 def replay(entries, ctx, pin=None) -> ChainState:
-    """A whole chain from genesis; a pin ({fleet?, aud?, seq, hash}) must be on it, else chain_fork (§2.4)."""
+    """A whole chain from genesis; a pin ({fleet?, aud?, seq, hash}) must be on it, else chain_fork (§2.4), checked as soon
+    as its seq is reached: so unsupported_op means the pin is on the chain shown."""
     if pin and (("fleet" in pin and pin["fleet"] != ctx["fleet"]) or ("aud" in pin and pin["aud"] != ctx["aud"])):
         refuse("chain_fork", "a pin of another chain")
     state = None
     for data in entries:
-        state = apply(state, data, ctx)[0]
+        try:
+            state = apply(state, data, ctx)[0]
+        except FleetError as e:
+            if e.code == "unsupported_op" and pin and not _on_pin(state, pin):
+                _pin_beyond(state, entries, ctx, pin)
+            raise
+        if pin and state.seq == pin["seq"] and not _on_pin(state, pin):
+            refuse("chain_fork", "not the pinned chain")
     if state is None:
         refuse("bad_form", "an empty chain")
-    if pin and (pin["seq"] > state.seq or pin["seq"] < 0 or state.hashes[pin["seq"]] != pin["hash"]):
+    if pin and not _on_pin(state, pin):
         refuse("chain_fork")
     return state
+
+
+def _on_pin(state, pin) -> bool:
+    return state is not None and 0 <= pin["seq"] <= state.seq and state.hashes[pin["seq"]] == pin["hash"]
+
+
+def _pin_beyond(state, entries, ctx, pin):
+    """Refuse a chain whose entry after `state` a newer client wrote, unless the pin, at that entry or later, is on it."""
+    seq, head = (state.seq, state.head) if state is not None else (-1, "")
+    for data in entries[seq + 1 : pin["seq"] + 1]:
+        p = parse_envelope(data, ctx)
+        if p.env["body"].get("prev") != head:
+            refuse("chain_fork", "not the next entry")
+        head = sha256b64(p.signed)
+        seq += 1
+    if seq != pin["seq"] or head != pin["hash"]:
+        refuse("chain_fork", "not the pinned chain")
 
 
 def device_key(state: ChainState, signer, chain_seq) -> Device:

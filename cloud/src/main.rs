@@ -3451,6 +3451,10 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     if path.exists() {
         return sync_there(s, &path, plan, hash, out);
     }
+    // (a sub-path folder whose state doesn't say which sub-path (an older client's): refused, with --plan too)
+    if load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).is_some_and(|f| f.prefix.is_none()) {
+        whole_folder(s.c, &path)?;
+    }
     // (a HEAD that is refused (exit 5) is so before the folder is made)
     let head = s.head()?.head.clone();
     if let Some(head) = &head {

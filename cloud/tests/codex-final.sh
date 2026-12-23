@@ -3359,6 +3359,15 @@ itemem1() { # (#1271) sync of a synced folder that is gone makes no version with
   rm -rf O/d S && expect 0 $B push O && g=$(gen) || return 1
   $B --json sync S --plan > e.json 2> e.err; [ "$(jget e.json refused)" != folder-gone ] || { fail "a gone sub-path folder that HEAD doesn't have is refused"; return 1; }
   expect 0 $B pull --to A && diff -r O A > /dev/null || { fail "a pull into a new folder didn't bring the files back"; return 1; }
+  # (a state that says it is a sub-path's folder but not which: no whole volume in its place, nor a plan of it)
+  mkdir -p O/d && echo 1 > O/d/one && expect 0 $B push O && expect 0 $B pull d --to S && rm -rf S && g=$(gen) || return 1
+  python3 - "$PWD/S" "$HOME/.sb-cloud/$SBCLOUD_NAME.json" <<'PY' || return 1
+import json, sys
+p = sys.argv[2]; st = json.load(open(p)); del st[sys.argv[1]]["prefix"]; json.dump(st, open(p, "w"))
+PY
+  for cmd in "sync S" "sync S --plan" "sync S --delete-gone --plan"; do
+    expect 1 $B $cmd && [ ! -e S ] && [ "$(gen)" = "$g" ] && grep -q "holds only a sub-path of the volume" err.txt || { fail "$cmd, its state without the sub-path, isn't refused as such"; return 1; }
+  done
   # (someone changed a file the gone folder had: nothing is removed, and the advice fits a folder that isn't there)
   rm -rf A && echo new >> O/more && expect 0 $B push O && g=$(gen) || return 1
   $B sync A --delete-gone > /dev/null 2> s.err; rc=$?

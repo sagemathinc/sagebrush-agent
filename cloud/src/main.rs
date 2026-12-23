@@ -17,6 +17,7 @@ mod progress;
 mod keyring;
 mod chain;
 mod epochs;
+mod join;
 // (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
 //  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
 #[path = "../../backup/src/config.rs"]

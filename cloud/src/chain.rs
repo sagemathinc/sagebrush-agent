@@ -413,6 +413,10 @@ fn device(v: &Value, by_add: bool) -> Res<Enrolled> {
     }
     Ok(Enrolled { id, name, kind, sign: check_sign_key(unb64n(&d["sign"])?)?, kem: check_kem_key(unb64n(&d["kem"])?)? })
 }
+/// Whether `v` is a device's record that an add may have.
+pub fn check_device(v: &Value) -> Res<()> {
+    device(v, true).map(|_| ())
+}
 fn recovery(v: &Value) -> Res<([u8; 32], [u8; 32])> {
     let r = exact(v, &["sign", "kem"], "a bad recovery key")?;
     Ok((check_sign_key(unb64n(&r["sign"])?)?, check_kem_key(unb64n(&r["kem"])?)?))

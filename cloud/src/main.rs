@@ -1455,10 +1455,9 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     progress::collect_start(dir);
     let r = match (&skips, restored) {
         (Some(k), _) => wrapped(snap, k)?,
-        // (a whole folder without the local index's trust: the wrapper, so the volume's root is always there. It is
-        //  the same backup otherwise)
-        (None, None) if root == VOL => wrapped(snap, &Skips::default())?,
-        (None, None) => repo.backup(&opts, &source, snap),
+        // (without the local index's trust: the wrapper, so a whole folder's volume root is always there, and the end of
+        //  the walk is checked before the snapshot is saved. It is the same backup otherwise)
+        (None, None) => wrapped(snap, &Skips::default())?,
         (None, Some(f)) => {
             let again = snap.clone();
             match repo.backup_with_restored(&opts, &source, snap, f) {
@@ -2927,6 +2926,10 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
         return Ok(Ok(()));
     }
     let ours = backup_at(s, dir, &root, Some(pb), false, hash)?;
+    if let Some(lost) = lost(dir, false) {
+        // (gone since its walk: its own mode and time, which the version needs, can't be read any more)
+        return Err(lost.into());
+    }
     check_empty(s, dir, Some(&head.snapshot), &root, Some(&ours), out)?;
     // (our backup's trees aren't in the index this session loaded: open the repository again, once)
     let fresh = s.c.indexed()?;
@@ -3162,10 +3165,28 @@ fn make_dirs(target: &Path) -> std::io::Result<Vec<MadeDir>> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => {
                 foreign |= !made.is_empty();
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // (a level below couldn't be made: those above it aren't left behind)
+                remove_made_dirs(&made);
+                return Err(e);
+            }
         }
     }
     Ok(made)
+}
+
+/// The directories one command made for a folder, removed again ([`remove_made_dirs`]) however it ends, unless `keep`.
+struct MadeDirs {
+    dirs: Vec<MadeDir>,
+    keep: bool,
+}
+
+impl Drop for MadeDirs {
+    fn drop(&mut self) {
+        if !self.keep {
+            remove_made_dirs(&self.dirs);
+        }
+    }
 }
 
 /// The directory at `p` opened (read-only, not following a symlink at its last name), or None.
@@ -3238,7 +3259,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     let rel = norm_rel(path.unwrap_or(""))?;
     let rel = rel.as_str();
-    let target = match to {
+    let mut target = match to {
         Some(t) => t.to_path_buf(),
         None if rel.is_empty() => PathBuf::from("."),
         None => PathBuf::from(rel.rsplit('/').next().unwrap_or(rel)),
@@ -3264,19 +3285,22 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     //  item 4))
     // (made one level at a time: a directory is this pull's only if its own mkdir made it, so one another process makes
     //  or renames into place meanwhile is never taken for this pull's and removed, #1000 item 1)
-    let mut made: Vec<MadeDir> = vec![];
+    let mut made = MadeDirs { dirs: vec![], keep: false };
     if node.is_dir() {
         if target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-            std::fs::create_dir_all(&target)?;
-        } else {
-            made = make_dirs(&target)?;
+            // (`..` after a folder that isn't there: the folder it means, so nothing is made on the way)
+            target = path_to_be(&target)?;
         }
+        made.dirs = make_dirs(&target)?;
         check_case_collisions(repo, &node, &target, !plan)?;
     }
     // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
     //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
     //  It records no base, so push, sync and status refuse it instead of taking it for the whole volume. A single file
     //  or symlink pulled alone marks nothing: its target isn't a folder (#913 Codex item 4))
+    // (from here on a folder that a real pull made stays, unless the pull is refused before it changed anything: one that
+    //  can't be locked is in use by the command that has the lock)
+    made.keep = !plan;
     // (the folder is this command's until it returns: see FolderLock)
     let _held = match (plan, node.is_dir()) {
         (false, true) => Some(lock_folder(s.c, &std::fs::canonicalize(&target)?)?),
@@ -3337,7 +3361,9 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
     }
-    let refused = matches!(&restored, Err(e) if e.downcast_ref::<NothingChanged>().is_some());
+    // (a folder this pull made that is still empty: whatever failed, nothing was written)
+    let untouched = made.dirs.last().is_some_and(|d| d.path == target) && is_empty(&target);
+    let refused = matches!(&restored, Err(e) if untouched || e.downcast_ref::<NothingChanged>().is_some());
     if refused {
         match before_mark {
             Some(prev) => set_state(s.c, &std::fs::canonicalize(&target)?, prev)?,
@@ -3346,10 +3372,9 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
             None => {}
         }
     }
-    if refused || (plan && restored.is_ok()) {
-        // (only the directories this pull's own mkdir made, each still the same one and empty)
-        remove_made_dirs(&made);
-    }
+    // (only the directories this pull's own mkdir made, each still the same one and empty)
+    made.keep &= !refused;
+    drop(made); // (while the folder is locked)
     let (counts, bytes, stamp) = restored?;
     out.put("restore_files", counts);
     out.say(format!("plan: {} to restore", human(bytes)));
@@ -3439,23 +3464,39 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     if let Some(gone) = gone.filter(|_| !delete_gone) {
         return Err(gone.into());
     }
+    // (a sub-path folder that isn't there and had no files: HEAD's is pulled, below. Made here and synced, its own mode and
+    //  time would count as local changes)
+    let sub = load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).filter(|f| is_partial(f)).and_then(|f| f.prefix.clone());
+    if let (false, Some(h), Some(p)) = (deletes, &head, &sub) {
+        if !with_trees!(s, r => subtree_at(r, &h.snapshot, &format!("{VOL}/{p}"))?).is_some_and(|t| t.0) {
+            return Ok(Err(Both(format!("{} is gone, and HEAD {} (generation {}) has no folder /{p}: there is nothing to sync, \
+                and nothing was changed.", path.display(), short(&h.snapshot), h.generation))));
+        }
+    }
     if plan {
         // (a dry run leaves no folder: an empty one would be taken for an edit by the next sync)
         if deletes {
             out.say(format!("plan: {} is gone: the files it had would be taken as deleted, unless HEAD's changed since", path.display()));
-        } else if head.is_some() && !load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).is_some_and(is_partial) {
-            pull(s, None, Some(&path), true, true, None, out)?;
+        } else if head.is_some() {
+            pull(s, sub.as_deref(), Some(&path), false, true, None, out)?;
         } else {
             out.say(format!("plan: {} would be made and synced", path.display()));
         }
         return Ok(Ok(()));
     }
-    // (what this makes is removed again when the sync fails, as long as it is empty, for the same reason)
-    let made = make_dirs(&path)?;
-    let done = sync_there(s, &path, plan, hash, out);
-    if !matches!(done, Ok(Ok(()))) {
-        remove_made_dirs(&made);
-    }
+    // (what this makes is removed again when the sync fails, as long as it is empty, for the same reason; but not when
+    //  another command took it meanwhile)
+    let mut made = MadeDirs { dirs: make_dirs(&path)?, keep: true };
+    let _held = lock_folder(s.c, &path)?;
+    made.keep = false;
+    // (a folder that someone else put there meanwhile, a disk mounted again say, is synced as any other)
+    let ours = made.dirs.last().is_some_and(|d| d.path == path);
+    let done = match &sub {
+        Some(p) if ours && !deletes && head.is_some() => pull(s, Some(p), Some(&path), false, false, None, out).map(Ok),
+        _ => sync_there(s, &path, plan, hash, out),
+    };
+    made.keep = matches!(done, Ok(Ok(())));
+    drop(made);
     match done {
         // (the usual advice, to push the folder, doesn't fit one that isn't there)
         Ok(Err(Both(_))) if deletes && !path.exists() => Ok(Err(Both(format!("{} is gone, and HEAD's files there have changed since it was last \

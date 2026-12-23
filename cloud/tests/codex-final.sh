@@ -3340,6 +3340,18 @@ itemem1() { # (#1271) sync of a synced folder that is gone makes no version with
   head -c 3000000 /dev/urandom > O/large && expect 0 $B push O && g=$(gen) || return 1
   SBCLOUD_TEST_FREE_BYTES=1000000 $SBH sync neversynced/x > /dev/null 2> s.err && { fail "a sync of 3 MB into 1 MB succeeded"; return 1; }
   [ ! -e neversynced ] && [ "$(gen)" = "$g" ] || { tail -n 2 s.err; fail "a failed sync left the folder it made, or moved HEAD"; return 1; }
+  # (nor one that fails before that: at a name that is too long, at two names that this disk can't tell apart)
+  for cmd in "sync neversynced/$(printf 'n%.0s' $(seq 300))" "pull --to neversynced/$(printf 'n%.0s' $(seq 300))"; do
+    $B $cmd > /dev/null 2>&1 && { fail "${cmd:0:30}... succeeded"; return 1; }
+    $B $cmd --plan > /dev/null 2>&1 && { fail "${cmd:0:30}... --plan succeeded"; return 1; }
+    [ ! -e neversynced ] || { fail "${cmd:0:30}... left a folder"; return 1; }
+  done
+  echo 1 > O/SAME && echo 2 > O/same && expect 0 $B push O && g=$(gen) || return 1
+  for cmd in "sync neversynced/x --plan" "sync neversynced/x" "pull --to neversynced/x --plan" "pull --to neversynced/x" "pull --to nowhere/../neversynced/x --plan" "pull --to nowhere/../neversynced/x"; do
+    SBCLOUD_TEST_CASEFOLD=1 $SBH $cmd > /dev/null 2> s.err && { fail "$cmd of names that differ in case only succeeded"; return 1; }
+    [ ! -e neversynced ] && [ ! -e nowhere ] && [ "$(gen)" = "$g" ] || { tail -n 2 s.err; fail "$cmd, failed, left a folder"; return 1; }
+  done
+  rm O/SAME O/same && expect 0 $B push O && g=$(gen) || return 1
   expect 0 $B sync neversynced/x && diff -r O neversynced/x > /dev/null && [ "$(gen)" = "$g" ] || { fail "sync of a folder never synced here didn't pull"; return 1; }
   # (one that is there is not gone, by whatever path)
   expect 0 $B sync nowhere/../O && [ ! -e nowhere ] || { fail "sync by a path through a missing folder failed"; return 1; }
@@ -3356,7 +3368,16 @@ itemem1() { # (#1271) sync of a synced folder that is gone makes no version with
   # (one this machine never synced is made and pulled into, as before; once HEAD has no files a gone one is no loss)
   rmdir A && expect 0 $B sync A && expect 0 $B sync never || return 1
   # (one that had no files when it was last synced: nothing of it can go missing, so HEAD's new files are pulled)
-  rmdir A && expect 0 $B sync O && echo again > O/again && expect 0 $B push O && expect 0 $B sync A && [ "$(ls A)" = again ] || fail "sync of a gone folder that had no files didn't pull"
+  rmdir A && expect 0 $B sync O && echo again > O/again && expect 0 $B push O && expect 0 $B sync A && [ "$(ls A)" = again ] || { fail "sync of a gone folder that had no files didn't pull"; return 1; }
+  # (and a sub-path folder that had none: its own mode and time, made anew, are no local change)
+  mkdir O/e && chmod 750 O/e && touch -d 2001-01-01 O/e && expect 0 $B push O && expect 0 $B pull e --to E && expect 0 $B pull e --to E2 && g=$(gen) && rmdir E E2 || return 1
+  expect 0 $B sync E2 && [ "$(gen)" = "$g" ] && [ "$(stat -c '%a %Y' E2)" = "750 $(date -d 2001-01-01 +%s)" ] || { fail "sync of a gone, empty sub-path folder pushed one, or didn't bring it back as it was"; return 1; }
+  echo new > O/e/new && expect 0 $B push O && g=$(gen) && expect 0 $B sync E --plan && [ ! -e E ] || { fail "sync --plan of a gone, empty sub-path folder failed or made it"; return 1; }
+  # (one that someone makes again meanwhile isn't this sync's to fill or to remove: it is synced as it is)
+  SBCLOUD_TEST_MKDIR_RACE=before:$PWD/E expect 4 $SBH sync E && [ -d E ] && [ "$(gen)" = "$g" ] && rmdir E || { fail "a folder made meanwhile was filled, pushed or removed"; return 1; }
+  expect 0 $B sync E && [ "$(cat E/new)" = new ] && [ "$(gen)" = "$g" ] || { fail "sync of a gone sub-path folder that had no files didn't pull"; return 1; }
+  # (HEAD has no such folder any more: a stop, not a plan to make one)
+  rm -r O/e E && expect 0 $B push O && expect 4 $B sync E2 && rmdir E2 && expect 4 $B sync E2 --plan && expect 4 $B sync E2 && [ ! -e E2 ] || fail "sync of an empty folder that HEAD doesn't have didn't stop"
 }
 
 itemem2() { # (#1271) an empty folder is an edit: pushed and synced, saying so (emptied), --plan too, a sub-path folder and a
@@ -3371,6 +3392,10 @@ itemem2() { # (#1271) an empty folder is an edit: pushed and synced, saying so (
   emptied() { # CMD: takes an empty folder and says so
     $B --json $1 > p.json 2> p.err; rc=$?; [ $rc = 0 ] && [ "$(jget p.json emptied)" = True ] || { tail -n 2 p.err; fail "$1 of an empty folder exited $rc, emptied '$(jget p.json emptied)'"; return 1; }; }
   emptied "push S --plan" && emptied "sync A --plan" && [ "$(gen)" = "$g" ] && emptied "sync S" && [ "$(gen)" = $((g + 1)) ] || return 1
+  # (HEAD's /d changed too: a stop as for any folder where both changed, exit 4, with or without the option)
+  expect 0 $B pull d --to S2 && echo 1 > S2/one && expect 0 $B push S2 && expect 0 $B pull d --to S3 && echo 2 > S2/two && expect 0 $B push S2 && g=$(gen) || return 1
+  find S3 -mindepth 1 -delete; expect 4 $B sync S3 && expect 4 $B sync S3 --fail-on-empty && [ "$(gen)" = "$g" ] || return 1
+  rm S2/one S2/two && expect 0 $B push S2 || return 1
   # (HEAD moved: a merge removes what the others left unchanged)
   expect 0 $B sync O && echo more > O/more && expect 0 $B push O && g=$(gen) || return 1
   for cmd in "sync A" "sync A --plan"; do
@@ -3400,7 +3425,8 @@ itemem3() { # (#1271) a disk that goes away while a push or sync reads the folde
       headsnap > hs && s3 get HEAD > head.good && sethead garbage && $B --json repair-head > rh.json 2> rh.err && s3 put HEAD head.good || { tail -n 2 rh.err; fail "the repair's dry run failed"; return 1; }
       [ "$(jget rh.json chosen.snapshot)" = "$(cat hs)" ] || { fail "repair-head would choose $(jget rh.json chosen.snapshot), not HEAD's $(cat hs)"; return 1; }
     fi
-    set -- $cmd; echo "x$RANDOM$RANDOM" > $2/more; rm -f pause.*; snapids > n0
+    # (S without a pull's local index: P is the folder with one)
+    set -- $cmd; [ $2 != S ] || rm -f ~/.sb-cloud/index/"$SBCLOUD_NAME"-*; echo "x$RANDOM$RANDOM" > $2/more; rm -f pause.*; snapids > n0
     SBCLOUD_TEST_PAUSE_BEFORE_BACKUP=$PWD/pause $SBH --json $cmd > e.json 2> e.err & pid=$!
     for i in $(seq 1 300); do [ -e pause.ready ] && break; sleep 0.1; done
     [ -e pause.ready ] || { kill $pid 2>/dev/null; tail -n 2 e.err; fail "$cmd never reached the pause"; return 1; }
@@ -3418,6 +3444,7 @@ itemem3() { # (#1271) a disk that goes away while a push or sync reads the folde
 emptied empty-folder push A --fail-on-empty
 emptied empty-folder sync A --fail-on-empty
 emptied empty-folder sync P --fail-on-empty
+emptied empty-folder push S --fail-on-empty
 removed folder-gone push A
 removed folder-gone sync P
 removed folder-gone push S

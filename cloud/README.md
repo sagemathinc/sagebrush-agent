@@ -76,9 +76,10 @@ incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repai
 **A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
 is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
 folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes them from the volume (exit 4, nothing
-removed, when one of them changed there since). (`push` of a
-folder that isn't there always fails, and so does a push of one that is removed while it is read.) `sync --plan` leaves
-no folder.
+removed, when one of them changed there since). `push` of a
+folder that isn't there always fails. One that is removed while it is read is refused, except when it was listed whole before that
+and every file could still be read: the version is complete then, and can be pushed. `sync --plan` and `pull --plan` leave no
+folder behind.
 
 An **empty** folder is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
 `--fail-on-empty`, `push` and `sync` don't make a version from it that deletes files (exit 1, `refused` is `empty-folder`), also

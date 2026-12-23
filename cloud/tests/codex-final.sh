@@ -2523,6 +2523,79 @@ itemlv1() { # each command opens the index once, at its level (SBCLOUD_TRACE)
   [ -z "$bad" ] || fail "levels:$bad"
 }
 
+itemnc1() { # (#1050) a push with no change commits nothing: exit 0, unchanged in --json, HEAD's generation and the
+            # snapshot count as they were; a change still commits; --force with no change commits nothing either
+  local g n0; g=$(gen)
+  n0=$($B --json log -n 1000 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["log"]))') || { fail "log failed"; return 1; }
+  $B --json push A > nc.json 2> nc.err || { tail -n 3 nc.err; fail "a push with no change failed"; return 1; }
+  python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("unchanged") is True else 1)' nc.json \
+    || { fail "no unchanged:true in --json: $(head -c 300 nc.json)"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "a push with no change moved HEAD ($g -> $(gen))"; return 1; }
+  expect 0 $B push A --force || return 1
+  [ "$(gen)" = "$g" ] || { fail "push --force with no change moved HEAD"; return 1; }
+  [ "$($B --json log -n 1000 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["log"]))')" = "$n0" ] || { fail "the history grew"; return 1; }
+  # (a file that can't be read is no "nothing changed", though it is all that changed: a new one, and one HEAD has)
+  if [ "$(id -u)" != 0 ]; then
+    local f; echo s > A/secret
+    for f in secret x; do
+      chmod 000 A/$f; $B --json push A > nc.json 2> nc.err; local rc=$?; chmod 644 A/$f
+      [ $rc = 1 ] && [ "$(report_rows nc.json unreadable)" = "$f permission" ] && ! grep -q '"unchanged"' nc.json && [ "$(gen)" = "$g" ] || { fail "a push with only $f unreadable exited $rc: $(head -c 300 nc.json)"; return 1; }
+      rm -f A/secret
+    done
+  fi
+  echo y >> A/x && expect 0 $B push A || return 1
+  [ "$(gen)" -gt "$g" ] || fail "a push with a change didn't commit"
+}
+
+itemnc2() { # (#1051 Codex) a push with no change that races another client's commit: HEAD moved while it checked, so
+            # it is stale (exit 3, not unchanged), and HEAD is the other client's
+  needhooks || return 1
+  mkdir B && expect 0 $B pull --to B || return 1
+  local g; g=$(gen)
+  # (A's no-change push pauses after its backup found nothing changed; B commits meanwhile)
+  SBCLOUD_TEST_HOOK=push-unchanged:no-such-file SBCLOUD_TEST_HOOK_SLEEP_MS=6000 $SBH --json push A > nc.json 2> nc.err &
+  local ap=$! rc
+  sleep 2; echo b > B/b && expect 0 $B push B || { wait $ap; return 1; }
+  wait $ap; rc=$?
+  [ $rc = 3 ] || { tail -n 3 nc.err; fail "the racing no-change push exited $rc, wanted 3 ($(head -c 200 nc.json))"; return 1; }
+  [ "$(gen)" = $((g + 1)) ] || fail "HEAD isn't B's commit"
+}
+
+itemnc4() { # a file newly over the size limit changes HEAD's record, not its tree (HEAD's version is kept): the push commits,
+            # and HEAD says so; the same push again commits nothing (unchanged) and still reports the file
+  local g; head -c 300000 /dev/urandom > A/big; backdate A/big; expect 0 $B push A || return 1; g=$(gen)
+  expect 0 $B push A || return 1; [ "$(gen)" = "$g" ] || { fail "a push with no change moved HEAD"; return 1; }
+  $B --json push A --skip-larger-than 256K > nc.json 2> nc.err || { tail -n 3 nc.err; fail "the skipping push failed"; return 1; }
+  [ "$(gen)" = $((g + 1)) ] || { fail "a push whose skipped files changed committed nothing"; return 1; }
+  $B --json push A --skip-larger-than 256K > nc.json 2> nc.err || { tail -n 3 nc.err; fail "the second skipping push failed"; return 1; }
+  [ "$(gen)" = $((g + 1)) ] || { fail "the same push again moved HEAD"; return 1; }
+  python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(0 if v.get("unchanged") is True and v.get("skipped_total") == 1 else 1)' nc.json \
+    || { fail "the unchanged push doesn't report the file it skipped: $(head -c 300 nc.json)"; return 1; }
+}
+
+itemnc3() { # (#1051 Codex) a push with no change still registers its folder's base (the time refreshed, the record
+            # written again if gone), and one whose HEAD names a snapshot no longer in the volume is a HEAD problem
+            # (exit 5), even with the local cache still holding that snapshot
+  local reg t0 t1 snap rc
+  reg=$(s3 list bases/ | awk '{print $1}' | head -n 1)
+  [ -n "$reg" ] || { fail "no base registered after the setup's push"; return 1; }
+  t0=$(s3 get "$reg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["time"])')
+  sleep 2
+  expect 0 $B push A || return 1
+  t1=$(s3 get "$reg" | python3 -c 'import json,sys; print(json.load(sys.stdin)["time"])')
+  [ "$t1" -gt "$t0" ] || { fail "an unchanged push left the base registration's time at $t0"; return 1; }
+  s3 delete "$reg" || return 1
+  expect 0 $B push A || return 1
+  s3 get "$reg" > /dev/null || { fail "an unchanged push didn't register its base again after it was removed"; return 1; }
+  # (HEAD's snapshot removed from the volume after a log filled the local cache)
+  expect 0 $B log || return 1
+  snap=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  s3 delete "repo/snapshots/$snap" || return 1
+  $B --json push A > nc.json 2> nc.err; rc=$?
+  [ $rc = 5 ] || { tail -n 3 nc.err; fail "an unchanged push with HEAD's snapshot gone exited $rc, wanted 5: $(head -c 200 nc.json)"; return 1; }
+  grep -q '"error": *"head"' nc.json || { fail "no error \"head\": $(head -c 200 nc.json)"; return 1; }
+}
+
 # ---------- repair-head and exit 5 (#1011) ----------
 # (a minimal S3 client for the volume's own objects: get, put, delete and list one key or prefix under the volume,
 #  credentials read from the file, never printed; plain HTTP only for a loopback endpoint)
@@ -3906,6 +3979,35 @@ EOF
   done
 }
 
+itemic5() { # a volume holding a second key file: one the password also opens (a concurrent-init race left it), then one
+            # that isn't a key file. It opens with the key its config was sealed with, the other listed first or last,
+            # from a fresh HOME (no cached key); the other is removed whatever the outcome, since later rows use the volume
+  local v=$SBCLOUD_NAME-ic5 k own other at name home rc bad=
+  SBCLOUD_NAME=$v expect 0 $B init || return 1
+  k=$(SBCLOUD_NAME=$v s3 list repo/keys/ | awk '{print $1}' | sed 's|.*/||' | head -n 1)
+  own=$(s3 list repo/keys/ | awk '{print $1}' | sed 's|.*/||' | head -n 1)
+  [ -n "$k" ] && [ -n "$own" ] || { fail "a volume has no key"; return 1; }
+  SBCLOUD_NAME=$v s3 get "repo/keys/$k" > stray.src || return 1
+  echo 'not a key file' > broken.src
+  for other in stray broken; do for at in first last; do
+    # (a key file is named by its content's hash, or it isn't tried: spaces are added, which JSON allows, until the name
+    #  sorts before the volume's own key, or after it)
+    name=$(python3 -I -c 'import hashlib, sys
+d, own, at = open(sys.argv[1], "rb").read(), sys.argv[2], sys.argv[3]
+while (hashlib.sha256(d).hexdigest() < own) != (at == "first"): d += b" "
+open(sys.argv[4], "wb").write(d); print(hashlib.sha256(d).hexdigest())' $other.src "$own" $at $other.key) || return 1
+    home=$PWD/fresh-$other-$at
+    s3 put "repo/keys/$name" $other.key || return 1
+    mkdir -p "$home" && chmod 700 "$home"
+    HOME=$home $B ls > ic.out 2> ic.err; rc=$?
+    s3 delete "repo/keys/$name" || return 1
+    [ $rc = 0 ] || { grep -v '^ ' ic.err | sed 's#https\?://[^ ]*#<url>#g' | tail -n 1; bad="$bad, with a $other key listed $at ls exited $rc"; continue; }
+    grep -q x ic.out || bad="$bad, ls with a $other key listed $at lists nothing"
+  done; done
+  [ -z "$bad" ] || fail "${bad#, }"
+}
+
+
 itemco1() { # (#1044) create-only writes: each pack written a second time (a retry after a lost answer), answered 412
             # (a taken key) and then, simulated, 409 (a bucket lock): both are taken as the write's own; the push commits
   needhooks || return 1
@@ -3962,17 +4064,19 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
   for i in 1 2 3 4 5 6; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
 }
 
-itemco4() { # (#1044 with #1093) a pulled folder emptied, then pushed: the walk finds nothing, and the snapshot made
+itemco4() { # (#1044 with #1093) a pulled folder emptied while its push starts: the walk finds nothing, and the snapshot made
             # without /volume can't be removed on create-only storage: it is left (named by nothing) and the push
             # commits an empty volume. With HEAD then unreadable, repair-head refuses the leftover when it is named,
             # skips exactly it, and re-points HEAD at the empty volume's snapshot
-  local g s1 se left rc; g=$(gen); s1=$(headsnap) || return 1
+  needhooks || return 1
+  local g s0 s1 se left rc
+  s0=$(headsnap) && rm -rf A/* && echo only > A/x && expect 0 $B push A && s1=$(headsnap) && g=$(gen) || return 1
   expect 0 $B pull --to P || return 1
-  rm -rf P/* && expect 0 $B push P || return 1
+  SBCLOUD_TEST_HOOK=after-skip-plan:x SBCLOUD_TEST_HOOK_REMOVE=1 $SBH push P > out.txt 2> err.txt || { tail -n 2 err.txt; fail "the push of a folder emptied meanwhile failed"; return 1; }
   [ "$(gen)" -gt "$g" ] || { fail "the push of the emptied folder didn't commit"; return 1; }
   se=$(headsnap) || return 1
   rm -rf Q && expect 0 $B pull --to Q && [ -z "$(ls -A Q)" ] || { fail "the empty volume doesn't pull as empty"; return 1; }
-  left=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's#.*/##' | grep -vx -e "$s1" -e "$se")
+  left=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's#.*/##' | grep -vx -e "$s0" -e "$s1" -e "$se")
   [ "$(printf '%s\n' "$left" | grep -c .)" = 1 ] || { fail "not exactly one snapshot without /volume was left: the row didn't reach the empty walk"; return 1; }
   printf 'not a head' > badhead && s3 put HEAD badhead || return 1
   $B --json repair-head --apply --snapshot "$left" > rh.json 2>/dev/null && { fail "repair-head re-pointed HEAD at the snapshot without /volume"; return 1; }
@@ -3983,6 +4087,64 @@ j=json.load(open(sys.argv[1]))
 sys.exit(0 if (j.get("chosen") or {}).get("snapshot") == sys.argv[2] and j.get("skipped_no_volume") == [sys.argv[3]] else 1)' rh.json "$se" "$left" \
     && [ $rc = 0 ] || { fail "repair-head (exit $rc) didn't choose the empty volume's snapshot, skipping exactly the leftover"; return 1; }
   [ "$(headsnap)" = "$se" ] || { fail "HEAD isn't the empty volume's snapshot after the repair"; return 1; }
+}
+
+itemnc5() { # (#1051 Codex) unchanged pushes store no snapshot for an empty folder either: one whose files are deleted
+            # after a pull (that push commits, once) and one pulled from an empty volume, with --force too; nor for a
+            # folder with files
+  local n g c
+  # (nsame N CMD...: each command says unchanged and leaves N snapshots)
+  nsame() { local n=$1 c; shift; for c in "$@"; do
+    expect 0 $B --json $c || return 1
+    python3 -c 'import json,sys; sys.exit(json.load(open("out.txt")).get("unchanged") is not True)' || { fail "$c isn't unchanged: $(head -c 300 out.txt)"; return 1; }
+    [ "$(nsnaps)" = "$n" ] || { fail "after $c the volume holds $(nsnaps) snapshots, not $n"; return 1; }
+  done; }
+  expect 0 $B pull --to P || return 1
+  # (the first push of a pulled folder can commit: its files have other inodes and times of change than HEAD records)
+  expect 0 $B push P && n=$(nsnaps) && nsame "$n" "push P" "push P --force" || return 1
+  g=$(gen); rm -rf P/* && expect 0 $B push P || return 1
+  [ "$(gen)" = $((g + 1)) ] && [ "$(nsnaps)" = $((n + 1)) ] || { fail "deleting every file: generation $(gen) and $(nsnaps) snapshots, wanted $((g + 1)) and $((n + 1))"; return 1; }
+  nsame $((n + 1)) "push P" "push P" "push P --force" || return 1
+  expect 0 $B pull --to Q && nsame $((n + 1)) "push Q" "push Q" "push Q --force" || return 1
+}
+
+itemnc6() { # (#1051 TESTS) a file written just before the push that stores it can't be told unchanged by its times, so the
+            # next push reads it again: once, not on every push that changes nothing. From then on an edit that keeps its
+            # size and mtime is still found, and the size limit keeps HEAD's version of such a file
+  local t
+  # (settled FILE: written, pushed, and pushed again with no change until it is no longer read)
+  settled() {
+    local f=$1 i n try
+    for try in 1 2 3 4 5; do
+      head -c 300000 /dev/urandom > "$f"; expect 0 $B push A && rehashed || return 1
+      [ "$n" = 0 ] || break # (0: over 2 s between the write and the start of the push that stored it, so once more)
+    done
+    case "$n" in [1-9]*) ;; *) fail "the push after the one that stored $f re-read: $n"; return 1;; esac
+    sleep 2.2; rehashed || return 1 # (this one begins over 2 s after the file was written)
+    [ "$n" != "a commit" ] && rehashed && [ "$n" = 0 ] || { fail "a later push that changes nothing re-read: $n"; return 1; }
+  }
+  rehashed() { expect 0 $B --json push A || return 1
+    n=$(python3 -c 'import json; j=json.load(open("out.txt")); print(j["summary"].get("files_rehashed", 0) if j.get("unchanged") is True else "a commit")'); }
+  settled A/big || return 1
+  t=$(python3 -c 'import os; print(os.stat("A/big").st_mtime_ns)')
+  python3 -c 'import os,sys; t=int(sys.argv[1]); f=open("A/big","r+b"); f.write(b"edit"); f.close(); os.utime("A/big",ns=(t,t))' "$t" || return 1
+  expect 0 $B push A && expect 0 $B pull --to Q && cmp -s A/big Q/big || { fail "an edit that kept the size and mtime wasn't pushed"; return 1; }
+  settled A/big2 && expect 0 $B push A --skip-larger-than 100000 || return 1
+  rm -rf Q && expect 0 $B pull --to Q && cmp -s A/big Q/big && cmp -s A/big2 Q/big2 || fail "a push with a size limit lost HEAD's version of a larger file"
+}
+itemnc7() { # (#1051 with #1271) a push that finds nothing changed, and whose folder is replaced meanwhile, records nothing for the other
+            # one: the next sync takes nothing in it as deleted. With --fail-on-empty the record stays for the disk
+  local how flag g i; needhooks || return 1
+  for how in read pushed "pushed --fail-on-empty"; do
+    set -- $how; flag=${2:-}
+    # (the first push of a folder just pulled commits)
+    rm -rf C C.moved && expect 0 $B pull --to C && expect 0 $B push C && expect 0 $B --json push C && [ "$(jget out.txt unchanged)" = True ] && g=$(gen) || return 1
+    SBCLOUD_TEST_MKDIR_RACE=$1:$PWD/C $SBH --json push C $flag > out.txt 2> err.txt; i=$?
+    [ -d C.moved ] && [ -z "$(ls -A C)" ] && [ "$(gen)" = "$g" ] && if [ $1 = read ]; then [ $i = 1 ] && grep -q "was replaced meanwhile" err.txt; else [ $i = 0 ] && [ "$(jget out.txt unchanged) $(jget out.txt replaced)" = "True True" ]; fi \
+      || { fail "an unchanged push whose folder was replaced ($how) exited $i: $(cat out.txt err.txt)"; return 1; }
+    [ -z "$flag" ] || { rmdir C && mv C.moved C || return 1; }
+    expect 0 $B sync C $flag && [ "$(gen)" = "$g" ] && [ "$(cat C/x)" = AAAA ] || { fail "a sync after an unchanged push whose folder was replaced ($how) took files as deleted: $(cat err.txt)"; return 1; }
+  done
 }
 
 itemco5() { # (#1044) the config's name isn't a content hash, so the same-size rule doesn't apply to it: a second
@@ -4028,12 +4190,15 @@ itemco6() { # (#1172 Codex) a resumed push whose index names a pack that is gone
 
 itemco7() { # (#1172 Codex) repair-head fails closed: with an index file that can't be read, no snapshot can be shown to hold
             # /volume, so none is chosen (automatically or by name) and HEAD is left as it is
-  local s1 se left; s1=$(headsnap) || return 1
+  # (the leftover is made as in co4: the folder is emptied while its push starts)
+  needhooks || return 1
+  local s0 s1 se left
+  s0=$(headsnap) && rm -rf A/* && echo only > A/x && expect 0 $B push A && s1=$(headsnap) || return 1
   expect 0 $B pull --to P || return 1
-  rm -rf P/* && expect 0 $B push P || return 1
+  SBCLOUD_TEST_HOOK=after-skip-plan:x SBCLOUD_TEST_HOOK_REMOVE=1 $SBH push P > out.txt 2> err.txt || { tail -n 2 err.txt; fail "the push of a folder emptied meanwhile failed"; return 1; }
   se=$(headsnap) || return 1
-  left=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's#.*/##' | grep -vx -e "$s1" -e "$se")
-  [ -n "$left" ] || { fail "no leftover snapshot: the row didn't reach the empty walk"; return 1; }
+  left=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's#.*/##' | grep -vx -e "$s0" -e "$s1" -e "$se")
+  [ "$(printf '%s\n' "$left" | grep -c .)" = 1 ] || { fail "no leftover snapshot: the row didn't reach the empty walk"; return 1; }
   printf 'not an index file' > badindex && s3 put repo/index/0000000000000000000000000000000000000000000000000000000000000000 badindex || return 1
   printf 'not a head' > badhead && s3 put HEAD badhead || return 1
   $B --json repair-head --apply > rh.json 2>/dev/null && { fail "repair-head chose a snapshot it couldn't show holds /volume"; return 1; }
@@ -4057,9 +4222,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1})"

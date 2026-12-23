@@ -1385,7 +1385,8 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     match parent {
         Some(p) => {
             opts.parent_opts.parents = vec![p.to_string()];
-            opts.parent_opts.skip_if_unchanged = skip_unchanged && !plan;
+            // (an older client stored a snapshot in any case)
+            opts.parent_opts.skip_if_unchanged = skip_unchanged && !plan && !old_client();
             let psnap = snapshot(repo, p)?;
             opts.parent_opts.racy_since = if hash {
                 // (the earliest time, not the Unix epoch: a file can carry an mtime before 1970)

@@ -2534,6 +2534,15 @@ itemnc1() { # (#1050) a push with no change commits nothing: exit 0, unchanged i
   expect 0 $B push A --force || return 1
   [ "$(gen)" = "$g" ] || { fail "push --force with no change moved HEAD"; return 1; }
   [ "$($B --json log -n 1000 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["log"]))')" = "$n0" ] || { fail "the history grew"; return 1; }
+  # (a file that can't be read is no "nothing changed", though it is all that changed: a new one, and one HEAD has)
+  if [ "$(id -u)" != 0 ]; then
+    local f; echo s > A/secret
+    for f in secret x; do
+      chmod 000 A/$f; $B --json push A > nc.json 2> nc.err; local rc=$?; chmod 644 A/$f
+      [ $rc = 1 ] && [ "$(report_rows nc.json unreadable)" = "$f permission" ] && ! grep -q '"unchanged"' nc.json && [ "$(gen)" = "$g" ] || { fail "a push with only $f unreadable exited $rc: $(head -c 300 nc.json)"; return 1; }
+      rm -f A/secret
+    done
+  fi
   echo y >> A/x && expect 0 $B push A || return 1
   [ "$(gen)" -gt "$g" ] || fail "a push with a change didn't commit"
 }

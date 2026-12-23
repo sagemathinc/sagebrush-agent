@@ -321,6 +321,7 @@ overwrite the other. (In a build with the tests' switches, `--features test-inde
 
 A three-way merge needs the folder's base snapshot. Each folder therefore registers its base on every push or pull:
 `vols/<name>/bases/<client>.json` = `{base, host, time, head}`, with `head` = `{snapshot, generation}` of HEAD at that time, where `<client>` is a random id per folder (no local paths).
+(A record with `next` and `passed_over` isn't a folder's: it is a repair's, see below, and says what `LAST_EDIT` can't.)
 `sb-cloud bases` lists the registry. Retention (slice 3) must keep every base registered by a folder seen within its
 window. A folder whose base was dropped anyway falls back to a two-way merge, where every difference is a conflict
 and both versions are kept, so nothing is lost silently.
@@ -343,11 +344,11 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **The records:** each folder's in `bases/` (see below), and `LAST_EDIT` for the last `rm`, `restore`, merge or
   `repair-head`. They say which snapshot HEAD named, and at which generation, and are written after HEAD moved. The highest
   generation is the last version. If it fails verification, the snapshots it was made from are tried, one after the other.
-- **When a person has to choose:** a snapshot made on top of the last recorded version is either a version without a record (an
+- **When a person has to choose:** a snapshot made on top of the last recorded version (or on one whose file is gone) is either a version without a record (an
   older `sb-cloud`'s), or one that HEAD never named. A push that was refused or killed after its snapshot was saved, or that
   lost the race for HEAD, leaves one, and it can lack files. The two can't be told apart, so `repair-head` stops (exit 1, with
   or without `--apply`) and lists both with their time, host, number of files and bytes. `--apply --snapshot ID` takes the one
-  you name, after checking it as `--verify` says. It stops in the same way when a record can't be read, when two disagree, or when a
+  you name, after checking it as `--verify` says. It stops in the same way when a record can't be read or a part of it is missing, when two disagree, or when a
   later version is recorded that the volume doesn't have or that can't be read, when HEAD's generation is later than
   every record or earlier than one, when an earlier repair was stopped at the moment it moved HEAD,
   or when the version that a repair chose is gone. What you didn't choose isn't asked about again. A HEAD
@@ -355,19 +356,22 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **Never chosen:** incomplete snapshots, and a sub-path folder's own backup, which holds only that part of the volume (each
   sub-path push leaves one; it is marked with the tag `part`).
 - **In a volume without such records** (only older versions of `sb-cloud` wrote to it), the newest is the one latest in history:
-  each HEAD move makes a child of the previous HEAD, so a snapshot's depth along its parents is its place. It is taken if it is a
-  folder's base and the only one at that depth; otherwise a person has to choose, as above. (An older `sb-cloud`'s own
-  `repair-head` left no trace: if it went back to an earlier version, look at the times before you use `--apply`.)
+  each HEAD move makes a child of the previous HEAD, so a snapshot's depth along its parents is its place. That doesn't show that HEAD
+  named it, and neither does a folder's record that has it as its base (`pull --rev` makes a base of any snapshot). So a person has
+  to choose, as above; the newest is listed first, then those before it.
+- **An older `sb-cloud`'s own `repair-head` left no record.** If it went back to an earlier version and HEAD broke before the next push,
+  pull or edit, the later version looks like the last one: look at the times before you use `--apply`.
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
-  generation is one more than HEAD's own (when it can be read), every recorded one and the depth of every snapshot. The new HEAD
-  lists every index file.
+  generation is one more than HEAD's own (when it can be read), every recorded one (also one that can still be read in a damaged
+  record) and the depth of every snapshot. The new HEAD
+  lists every index file. If the storage refuses to write `LAST_EDIT`, the repair has a record of its own in `bases/`.
 - **`--json`:**
   - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot`, `incomplete` or `fails-verification`);
   - `incomplete_snapshots` (their ids);
   - `verify`;
   - `rejected` (each with its `problems`);
   - `chosen`;
-  - `choose_from` when a person has to choose (the newest first, each with `files`, `bytes`, `time`, `checked` (`full` or
+  - `choose_from` when a person has to choose (those that may be the last version first, each with `files`, `bytes`, `time`, `checked` (`full` or
     `index`) and `generation`, which is null if no record says that HEAD named it), `ambiguous` (the same without the first) and
     `choose_more` (up to 100 others, not checked, of `choose_more_total`);
     `chosen` isn't there then;

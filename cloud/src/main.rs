@@ -147,14 +147,13 @@ enum Cmd {
     /// compare-and-swap. A dry run by default; nothing is ever deleted or rewritten
     ///
     /// Folders record in bases/ which version HEAD named, with its generation, at each pull and push; rm, restore and
-    /// repair-head do in LAST_EDIT. The one with the highest generation is chosen or, when it fails verification, the
+    /// repair-head do in LAST_EDIT (a repair in bases/ too, if LAST_EDIT can't be written). The one with the highest generation is chosen or, when it fails verification, the
     /// newest before it that verifies. The output says why any was rejected.
     ///
     /// A snapshot made on top of that one may be a version whose record is missing, or one HEAD never named: a push that
     /// was refused, killed or lost the race for HEAD leaves one. They are listed then (time, files, bytes), and nothing is
-    /// done (exit 1) until --snapshot chooses one. So too when the records don't show what HEAD named last. In a volume
-    /// with no such records (an older sb-cloud's), the newest by position in history is chosen if it is some folder's
-    /// base and alone at its position, and listed for a person to choose if not.
+    /// done (exit 1) until --snapshot chooses one. So too when the records don't show what HEAD named last: one is damaged,
+    /// or there are none (only an older sb-cloud wrote to the volume).
     ///
     /// The new HEAD's generation is one more than the broken HEAD's (when readable), every recorded one and the deepest
     /// snapshot's depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or a person has to choose, 3 HEAD changed
@@ -511,9 +510,16 @@ fn writable() -> Result<()> {
     Ok(())
 }
 
+/// A HEAD of this generation or a later one is damaged: no volume gets there, and none is written.
+const HEAD_GENERATIONS: u64 = 1 << 53;
+
 fn parse_head(b: &[u8]) -> Result<Head> {
     if !browser_layout() {
-        return serde_json::from_slice(b).context("HEAD is not valid JSON");
+        let h: Head = serde_json::from_slice(b).context("HEAD is not valid JSON")?;
+        if !repair::is_id(&h.snapshot) || h.generation >= HEAD_GENERATIONS {
+            bail!("HEAD's snapshot isn't a snapshot id, or its generation is no volume's");
+        }
+        return Ok(h);
     }
     let h: BrowserHead = serde_json::from_slice(b).context("HEAD is not a browser volume's HEAD")?;
     if h.v != 1 {
@@ -810,6 +816,9 @@ fn saw_head(h: &Head) {
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
     progress::phase("commit");
     writable()?;
+    if new.generation >= HEAD_GENERATIONS {
+        bail!("HEAD's generation can't go higher than {}: nothing was written", new.generation);
+    }
     let body = serde_json::to_vec(new)?;
     rt().block_on(async {
         let w = op.write_with("HEAD", body);
@@ -1217,7 +1226,7 @@ fn human(n: u64) -> String {
 }
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    id.char_indices().nth(8).map_or(id, |(n, _)| &id[..n])
 }
 
 struct Out {
@@ -4777,7 +4786,8 @@ fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
 
 // ---------- step 2: tree edits (no data re-read, every blob reused) ----------
 
-/// Changes the volume's `LAST_EDIT` to what `change` makes of it (null when it is missing or damaged; None: leave it).
+/// Changes the volume's `LAST_EDIT` to what `change` makes of it (null when it is missing; [`repair::mark_damaged`]
+/// when it is damaged; None: leave it).
 pub(crate) fn edit_record(op: &opendal::Operator, change: impl Fn(&serde_json::Value) -> Option<serde_json::Value>) -> Result<()> {
     let read = || rt().block_on(async {
         let etag = match op.stat("LAST_EDIT").await {
@@ -4787,7 +4797,7 @@ pub(crate) fn edit_record(op: &opendal::Operator, change: impl Fn(&serde_json::V
         };
         let read = op.read_with("LAST_EDIT");
         let b = match &etag { Some(e) => read.if_match(e).await, None => read.await }?;
-        Ok((serde_json::from_slice(&b.to_vec()).unwrap_or_default(), etag))
+        Ok((repair::mark_damaged(&b.to_vec()), etag))
     });
     let mut last = anyhow!("it kept changing");
     for n in 0..5 {
@@ -4802,6 +4812,7 @@ pub(crate) fn edit_record(op: &opendal::Operator, change: impl Fn(&serde_json::V
         match done {
             Ok(true) => return Ok(()),
             Ok(false) => {}
+            Err(e) if e.is::<Refused>() => return Err(e),
             Err(e) => last = e,
         }
     }
@@ -4811,24 +4822,30 @@ pub(crate) fn edit_record(op: &opendal::Operator, change: impl Fn(&serde_json::V
 /// Records in the volume's `LAST_EDIT` that HEAD was moved to `new` by something that leaves no folder's record there (rm,
 /// restore, repair-head), or before one does (a merge): `repair-head` goes by it (#1272). Written after HEAD moved, and
 /// never over the record of a later move. `passed_over`: what `repair-head` left aside when it moved HEAD (None: not a repair).
-pub(crate) fn record_edit(op: &opendal::Operator, new: &Head, passed_over: Option<Vec<String>>, out: &mut Out) {
+pub(crate) fn record_edit(op: &opendal::Operator, new: &Head, passed_over: Option<Vec<String>>) -> Result<()> {
     #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECORD");
-    let done = edit_record(op, |old| {
-        if old["generation"].as_u64().is_some_and(|g| g >= new.generation) {
+    edit_record(op, |old| {
+        // (nor over a damaged one that has a later generation anywhere: repair-head asks about it)
+        if match repair::Edit::of(old) {
+            Some(_) => old["generation"].as_u64().is_some_and(|g| g >= new.generation),
+            None => repair::readable_generation(old.to_string().as_bytes()).is_some_and(|g| g > new.generation),
+        } {
             return None;
         }
         // (what earlier repairs left aside, and a later one that is about to move HEAD, stay)
-        let next: Vec<_> = old["next"].as_array().into_iter().flatten().filter(|n| n["generation"].as_u64().is_some_and(|g| g > new.generation)).collect();
+        let next: Vec<_> = old["next"].as_array().into_iter().flatten().filter(|n| repair::named(n).is_some_and(|(_, g)| g > new.generation)).collect();
         Some(serde_json::json!({
             "snapshot": new.snapshot, "generation": new.generation, "host": new.host, "time": new.time, "repair": passed_over.is_some(),
             "passed_over": passed_over.clone().unwrap_or_else(|| repair::strings(&old["passed_over"])), "next": next,
         }))
-    });
-    if let Err(e) = done {
-        out.say(format!("(HEAD moved, but LAST_EDIT, which says so to repair-head, couldn't be written: {})", redact::scrub(&format!("{e:#}"))));
-        out.put("unrecorded", true);
-    }
+    })
+}
+
+/// Says that the record ([`record_edit`]) wasn't written.
+pub(crate) fn unrecorded(e: &anyhow::Error, out: &mut Out) {
+    out.say(format!("(HEAD moved, but the record that says so to repair-head couldn't be written: {})", redact::scrub(&format!("{e:#}"))));
+    out.put("unrecorded", true);
 }
 
 /// A new snapshot of `tree`, child of HEAD (its metadata copied, the summary dropped), committed by CAS.
@@ -4854,7 +4871,9 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     }
     // (a sub-path push records its folder's base next)
     if tag != "push-subtree" {
-        record_edit(&s.op, &new, None, out);
+        if let Err(e) = record_edit(&s.op, &new, None) {
+            unrecorded(&e, out);
+        }
     }
     out.say(format!("HEAD {} -> {} (generation {})", short(&head.snapshot), short(&id), new.generation));
     out.put("head", &new);
@@ -4913,10 +4932,27 @@ fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, na
     })
 }
 
+/// The storage doesn't allow the write (403): trying again doesn't help.
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option<&str>) -> Result<bool> {
     writable()?;
     if trash_test(name, "fail") {
         return Ok(false);
+    }
+    // (as a storage that refuses this write)
+    #[cfg(feature = "test-index-hooks")]
+    if name == "LAST_EDIT" && etag.is_some() && std::env::var_os("SBCLOUD_TEST_RECORD_REFUSED").is_some() {
+        return Err(Refused(format!("{name}: 403 (test)")).into());
     }
     let body = serde_json::to_vec(v)?;
     rt().block_on(async {
@@ -4925,6 +4961,7 @@ fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option
         match r {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
+            Err(e) if e.kind() == opendal::ErrorKind::PermissionDenied => Err(Refused(format!("{name}: {e}")).into()),
             Err(e) => Err(anyhow!("{name}: {e}")),
         }
     })

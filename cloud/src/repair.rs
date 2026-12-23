@@ -25,8 +25,10 @@
 //!   (A sub-path folder's own backup is marked as such: never a candidate.)
 //! - **A volume without such records** (only older clients wrote it): the deepest snapshot along the parents, since every HEAD
 //!   move makes a child of the HEAD before it; among those of one depth one with children first, then a folder's base, then
-//!   the later time. It is chosen only if it is a folder's base and alone at its depth; else a person
-//!   chooses, as above.
+//!   the later time. That is only the order in which they are listed: a person chooses, as above. A folder's base doesn't
+//!   show that HEAD named it: `pull --rev` makes one of any snapshot, what a killed push left included.
+//! - **A record is read whole or counts as damaged** ([`Edit::of`]): a part of one can name an earlier version, or hide that a
+//!   repair moved HEAD. The generation that can still be read in it holds: the new one is higher.
 //! - **The new generation** is one more than the largest of HEAD's own (when it can be read), every recorded one, and the
 //!   depth of every snapshot, so it never goes back below what a folder or a record saw.
 
@@ -118,8 +120,7 @@ fn read_raw_head(op: &opendal::Operator) -> Result<RawHead> {
                         Err(e) => RawHead::Broken {
                             etag,
                             why: format!("{e:#}"),
-                            generation: serde_json::from_slice::<serde_json::Value>(&b).ok()
-                                .and_then(|v| v.get("generation").and_then(|g| g.as_u64())),
+                            generation: readable_generation(&b),
                         },
                     });
                 }
@@ -145,7 +146,7 @@ struct Cand {
     has_children: bool,
     /// The highest generation at which a record says HEAD named it.
     generation: Option<u64>,
-    /// A folder's base, in a record of an older client: most likely it was HEAD (it can be a `pull --rev`'s).
+    /// A folder's base, in a record of an older client: HEAD may have named it, or not (a `pull --rev`'s).
     registered: bool,
 }
 
@@ -181,14 +182,14 @@ fn depths(parents: &BTreeMap<String, Option<String>>) -> BTreeMap<String, u64> {
 fn rank(c: &mut [Cand]) {
     c.sort_by(|a, b| b.depth.cmp(&a.depth)
         .then(b.has_children.cmp(&a.has_children))
-        .then(b.known().cmp(&a.known()))
+        .then(b.in_records().cmp(&a.in_records()))
         .then(b.time.cmp(&a.time))
         .then(a.id.cmp(&b.id)));
 }
 
 impl Cand {
-    /// Whether a record says that it was HEAD.
-    fn known(&self) -> bool {
+    /// Whether a record has it: as what HEAD named, or as a folder's base, which doesn't show that it was HEAD.
+    fn in_records(&self) -> bool {
         self.generation.is_some() || self.registered
     }
 }
@@ -212,6 +213,8 @@ struct Recorded {
     head: Option<u64>,
     /// Records that are there and damaged.
     unread: Vec<String>,
+    /// The highest generation that can be read in those.
+    floor: Option<u64>,
     /// Snapshots that are there and can't be read.
     lost: Vec<String>,
 }
@@ -222,9 +225,87 @@ impl Recorded {
         *g = generation.max(*g);
     }
 
+    /// Record `key`, whose bytes are `b`, is damaged.
+    fn damaged(&mut self, key: String, b: &[u8]) {
+        self.unread.push(key);
+        self.floor = self.floor.max(readable_generation(b));
+    }
+
     /// The highest generation in any record.
     fn last(&self) -> u64 {
-        self.at.values().copied().chain(self.next.iter().map(|n| n.1)).chain(self.head).max().unwrap_or(0)
+        self.at.values().copied().chain(self.next.iter().map(|n| n.1)).chain(self.head).chain(self.floor).max().unwrap_or(0)
+    }
+}
+
+/// The snapshot and the generation that `v` gives, when it has both.
+pub(crate) fn named(v: &serde_json::Value) -> Option<(String, u64)> {
+    Some((v["snapshot"].as_str().filter(|id| is_id(id))?.to_string(), v["generation"].as_u64().filter(|g| *g < GENERATIONS)?))
+}
+
+pub(crate) fn is_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// No volume gets to this generation: one that a record gives is damage. (Far below HEAD's own limit, so that a HEAD after it can
+/// be written.)
+const GENERATIONS: u64 = 1 << 52;
+
+/// The highest generation in the bytes of a damaged record or HEAD, which needn't be JSON (one that was cut short, say).
+pub(crate) fn readable_generation(b: &[u8]) -> Option<u64> {
+    let b = String::from_utf8_lossy(b);
+    b.split("\"generation\"").skip(1).filter_map(|t| {
+        let t = t.trim_start().strip_prefix(':')?.trim_start();
+        t[..t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len())].parse().ok()
+    }).filter(|g| *g < GENERATIONS).max()
+}
+
+/// What `LAST_EDIT` says.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Edit {
+    /// The snapshot HEAD was moved to and its generation; None while a volume's first record only has `next`.
+    last: Option<(String, u64)>,
+    repair: bool,
+    passed: Vec<String>,
+    next: Vec<(String, u64)>,
+}
+
+const DAMAGED: &str = "damaged";
+
+/// `LAST_EDIT` as an object to be changed. A damaged one is marked, with the generation that can be read in it, so that it doesn't
+/// become a whole one by the `next` that a repair adds and takes back: only the record of a later move replaces it.
+pub(crate) fn mark_damaged(b: &[u8]) -> serde_json::Value {
+    let v: serde_json::Value = serde_json::from_slice(b).unwrap_or_default();
+    if Edit::of(&v).is_some() {
+        return v;
+    }
+    let mut v = if v.is_object() { v } else { serde_json::json!({}) };
+    v[DAMAGED] = serde_json::json!({"generation": readable_generation(b)});
+    v
+}
+
+impl Edit {
+    /// None: damaged, or marked as that ([`mark_damaged`]). Each part is there and whole ([`record_edit`] writes them all), or
+    /// `next` is alone: what a repair writes before it moves HEAD where no record was, and with no entry left once it took its
+    /// own back.
+    pub(crate) fn of(v: &serde_json::Value) -> Option<Edit> {
+        let o = v.as_object()?;
+        if o.contains_key(DAMAGED) {
+            return None;
+        }
+        let next = o.get("next")?.as_array()?.iter().map(named).collect::<Option<Vec<_>>>()?;
+        if o.len() == 1 {
+            return Some(Edit { last: None, repair: false, passed: vec![], next });
+        }
+        let passed = o.get("passed_over")?.as_array()?.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()?;
+        Some(Edit { last: Some(named(v)?), repair: o.get("repair")?.as_bool()?, passed, next })
+    }
+
+    /// The same of a repair's own record in `bases/` ([`record_beside`]).
+    fn beside(v: &serde_json::Value) -> Option<Edit> {
+        let (head, next) = (&v["head"], &v["next"]);
+        Edit::of(&if head.is_null() { serde_json::json!({"next": next}) } else {
+            serde_json::json!({"snapshot": head["snapshot"], "generation": head["generation"], "repair": true, "passed_over": v["passed_over"], "next": next})
+        })
     }
 }
 
@@ -236,10 +317,9 @@ pub(crate) fn strings(v: &serde_json::Value) -> Vec<String> {
 /// a record that wasn't read says would be ignored.
 fn recorded(op: &opendal::Operator) -> Result<Recorded> {
     const TRIES: u64 = 4;
-    let head = |v: &serde_json::Value| Some((v["snapshot"].as_str()?.to_string(), v["generation"].as_u64()?));
     let failed = |key: &str, e: opendal::Error| anyhow!("{key} can't be read now: {e}. HEAD is left as it is; run this again");
-    // (None: it isn't there; Err: it is, and is damaged)
-    let read = |keys: &[String]| -> Result<Vec<(String, Result<Option<serde_json::Value>, ()>)>> {
+    // (None: it isn't there)
+    let read = |keys: &[String]| -> Result<Vec<(String, Option<Vec<u8>>)>> {
         rt().block_on(async {
             let mut out = vec![];
             for some in keys.chunks(32) {
@@ -248,8 +328,8 @@ fn recorded(op: &opendal::Operator) -> Result<Recorded> {
                     tokio::spawn(async move {
                         for n in 1.. {
                             match test_storage_error().map_or(op.read(&key).await, Err) {
-                                Ok(b) => return Ok(serde_json::from_slice(&b.to_vec()).map(Some).map_err(|_| ())),
-                                Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(Ok(None)),
+                                Ok(b) => return Ok(Some(b.to_vec())),
+                                Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(None),
                                 Err(e) if n == TRIES => return Err(e),
                                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200 * n)).await,
                             }
@@ -265,17 +345,31 @@ fn recorded(op: &opendal::Operator) -> Result<Recorded> {
         })
     };
     let mut out = Recorded::default();
-    for (key, v) in read(&["LAST_EDIT".to_string()])? {
-        let Ok(v) = v else { out.unread.push(key); continue };
-        let Some(v) = v else { continue };
-        out.next = v["next"].as_array().into_iter().flatten().filter_map(head).collect();
-        out.passed = strings(&v["passed_over"]);
-        if let Some((snap, g)) = head(&v) {
-            out.add(&snap, g);
-            out.repair = (v["repair"] == true).then_some((snap, g));
-        } else if !v.is_object() || !v["snapshot"].is_null() {
-            out.unread.push(key);
+    // (what was passed over is told by the last of the repairs' records)
+    let mut told = 0;
+    let mut take = |out: &mut Recorded, e: Edit| {
+        out.next.extend(e.next);
+        let Some((snap, g)) = e.last else { return };
+        out.add(&snap, g);
+        if g >= told {
+            told = g;
+            out.repair = e.repair.then_some((snap, g));
+            out.passed = e.passed;
         }
+    };
+    for (key, b) in read(&["LAST_EDIT".to_string()])? {
+        let Some(b) = b else { continue };
+        let v = serde_json::from_slice(&b).unwrap_or_default();
+        if let Some(e) = Edit::of(&v) {
+            take(&mut out, e);
+            continue;
+        }
+        // (what is whole in it is for the list a person chooses from: they are asked, unless HEAD can be read and is later)
+        out.next = v["next"].as_array().into_iter().flatten().filter_map(named).collect();
+        if let Some((snap, g)) = named(&v) {
+            out.add(&snap, g);
+        }
+        out.damaged(key, &b);
     }
     let mut n = 0;
     let keys: Vec<String> = loop {
@@ -287,13 +381,17 @@ fn recorded(op: &opendal::Operator) -> Result<Recorded> {
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(200 * n)),
         }
     };
-    for (key, v) in read(&keys)? {
-        let Ok(v) = v else { out.unread.push(key); continue };
-        let Some(v) = v else { continue };
-        match (head(&v["head"]), v["base"].as_str()) {
+    for (key, b) in read(&keys)? {
+        let Some(b) = b else { continue };
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        if v.get("next").is_some() {
+            match Edit::beside(&v) { Some(e) => take(&mut out, e), None => out.damaged(key, &b) }
+            continue;
+        }
+        match (named(&v["head"]), v["base"].as_str()) {
             (Some((snap, g)), _) => out.add(&snap, g),
-            (None, Some(base)) if v["head"].is_null() => { out.old.insert(base.to_string()); }
-            _ => out.unread.push(key),
+            (None, Some(base)) if v["head"].is_null() && is_id(base) => { out.old.insert(base.to_string()); }
+            _ => out.damaged(key, &b),
         }
     }
     Ok(out)
@@ -337,15 +435,23 @@ fn above<'a>(parents: &'a BTreeMap<String, Option<String>>, from: impl IntoItera
     out
 }
 
+/// The snapshots off the line of `id` that were made from one that is gone, and not from the one that this line ends at: that one can
+/// have been made on top of `id`, and so [`above`] them, all of these too.
+fn cut_off<'a>(parents: &'a BTreeMap<String, Option<String>>, id: &str) -> Vec<&'a str> {
+    // (its line has the one that is gone as its last)
+    let end = line(parents, id).pop().filter(|x| !parents.contains_key(x));
+    parents.iter().filter(|(_, p)| p.as_ref().is_some_and(|p| !parents.contains_key(p) && Some(p) != end.as_ref())).map(|(x, _)| x.as_str()).collect()
+}
+
 /// The candidates by what the records say of them (indexes into the ranked list).
 #[derive(Debug, Default, PartialEq)]
 struct Order {
-    /// They may have been HEAD after the recorded version: made on top of it, an older client's base beside it, or
-    /// recorded at the same generation.
+    /// They may have been HEAD after the recorded version: made on top of it, or on one that is gone, an older client's base
+    /// beside it, or recorded at the same generation.
     newer: Vec<usize>,
     /// The recorded version, then those it was made from.
     sure: Vec<usize>,
-    /// Every other one; all of them when nothing is recorded.
+    /// Every other one; all of them when nothing is recorded. None is chosen by itself.
     rest: Vec<usize>,
     /// Something is recorded.
     recorded: bool,
@@ -361,7 +467,7 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
     let at = top.map(|t| *t.1).or_else(|| cands.iter().map(|c| c.depth).max()).unwrap_or(0);
     let seen = rec.at.values().copied().max().unwrap_or(0);
     // (HEAD can be read, and no record is later: it says itself what was HEAD last, and nothing else here was)
-    let head_says = rec.now.as_ref().is_some_and(|n| n.1 >= seen);
+    let head_says = rec.now.as_ref().is_some_and(|n| n.1 >= seen && Some(n.1) >= rec.floor);
     let mut doubts = vec![
         rec.at.iter().any(|(id, g)| top.is_some_and(|t| *g == at && id != t.0)).then(|| format!("two versions are recorded for generation {at}")),
         // (a snapshot that can't be read could be a later version, unless it is recorded as an earlier one)
@@ -383,7 +489,9 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
         // (one more: the version here is the one that the missing one was made from)
         (seen > 0 && if top.is_some() { seen > at + 1 } else { seen != at + 1 })
             .then(|| format!("HEAD named a version at generation {seen} that isn't in the volume, and the last one known that is was HEAD at generation {at}")),
-        rec.unread.iter().find(|key| !head_says && !rec.passed.contains(key)).map(|key| format!("a record of what HEAD named can't be read ({key})")),
+        rec.unread.iter().find(|key| !head_says && !rec.passed.contains(key)).map(|key| format!("a record of what HEAD named can't be read ({})", key.escape_debug())),
+        // (a record that a repair left aside, written again since and damaged again)
+        rec.floor.filter(|g| !head_says && *g > seen).map(|g| format!("a damaged record has the later generation {g}")),
     ];
     o.doubt = doubts.iter_mut().find_map(Option::take);
     let Some((top, _)) = top else {
@@ -407,9 +515,12 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
     let passed: Vec<&str> = rec.passed.iter().map(String::as_str).filter(|id| !place.contains_key(*id)).collect();
     earlier.extend(above(parents, passed.iter().copied(), &BTreeSet::new()));
     earlier.extend(passed.into_iter().map(str::to_string));
-    let above = above(parents, [top.as_str()], &earlier);
+    let above = self::above(parents, [top.as_str()], &earlier);
+    let gone = cut_off(parents, top);
+    let mut cut_off = self::above(parents, gone.iter().copied(), &earlier);
+    cut_off.extend(gone.into_iter().map(str::to_string));
     for (i, c) in cands.iter().enumerate().filter(|(_, c)| !place.contains_key(&c.id)) {
-        let later = above.contains(&c.id) || (c.registered && !earlier.contains(&c.id)) || c.generation == Some(at);
+        let later = above.contains(&c.id) || ((c.registered || cut_off.contains(&c.id)) && !earlier.contains(&c.id)) || c.generation == Some(at);
         if later && !(head_says && o.doubt.is_none()) { o.newer.push(i) } else { o.rest.push(i) }
     }
     o.sure = (0..cands.len()).filter(|i| place.contains_key(&cands[*i].id)).collect();
@@ -424,7 +535,7 @@ fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify
 fn cand_json(c: &Cand, v: Option<&rustic_core::SnapshotVerification>) -> serde_json::Value {
     let mut j = serde_json::json!({
         "snapshot": c.id, "parent": c.parent, "depth": c.depth, "time": c.time, "host": c.host,
-        "has_children": c.has_children, "registered": c.known(),
+        "has_children": c.has_children, "registered": c.in_records(),
     });
     if let Some(v) = v {
         j["verified"] = serde_json::json!(v.problem_count == 0);
@@ -667,21 +778,23 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         let ask = match (&o.doubt, newer, rest) {
             (Some(d), _, _) => Some(d.as_str()),
             (None, Some(_), _) => Some(unnamed),
-            // (of two at one depth, no older record tells which was HEAD: one can be a version, the other a push that failed)
-            (None, None, Some(i)) if o.recorded || !cands[i].known() || o.rest.iter().any(|j| *j != i && cands[*j].depth == cands[i].depth) => Some(unnamed),
-            _ => None,
+            // (with no record of what HEAD named too: a folder's base alone at its depth can be what a killed push left, pulled
+            //  with --rev)
+            (None, None, Some(_)) => Some(unnamed),
+            (None, None, None) => None,
         };
         let at = newer.or(sure).or(rest);
         chosen = at.map(|i| cands[i].clone());
         if let (Some(ask), Some(at)) = (ask, at) {
             why_ask = ask.to_string();
             // (beside it: the others that may be later or, without records, those at its depth; the version before, which is
-            //  the recorded one or, without records, the newest that another was made from; and, when the records are in
+            //  the recorded one or, without records, those that another was made from or a folder has, as any of them can be what
+            //  HEAD named; and, when the records are in
             //  doubt, those before that one, the one a repair was about to take and the newest known one off that line.
             //  Checked by the index only, so that listing them doesn't read the volume again for each: --snapshot checks
             //  the one it is given as --verify says)
             let after = |of: &[usize]| of.iter().copied().skip_while(|i| *i != at).skip(1).collect::<Vec<_>>();
-            let known = |i: &usize| cands[*i].has_children || cands[*i].known();
+            let known = |i: &usize| cands[*i].has_children || cands[*i].in_records();
             let next = cands.iter().enumerate().filter(|(_, c)| records.next.iter().any(|n| n.0 == c.id)).map(|(i, _)| i).collect();
             let mut beside = if newer.is_some() { after(&o.newer) } else { after(&o.rest).into_iter().filter(|i| cands[*i].depth == cands[at].depth).collect() };
             if beside.len() > CHECKED {
@@ -690,10 +803,13 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             let doubt = o.doubt.is_some();
             let lists: [(Vec<usize>, usize); 4] = [
                 (beside, CHECKED),
-                (if o.recorded { o.sure.clone() } else { after(&o.rest).into_iter().filter(known).collect() }, if doubt { CHECKED } else { 1 }),
+                (if o.recorded { o.sure.clone() } else { after(&o.rest).into_iter().filter(known).collect() }, if doubt || !o.recorded { CHECKED } else { 1 }),
                 (if doubt { next } else { vec![] }, CHECKED),
                 (if o.recorded && doubt { o.rest.iter().copied().filter(known).collect() } else { vec![] }, 1),
             ];
+            // (then none is left out unnamed: HEAD can have named one that nothing was made from)
+            let all = if doubt || !o.recorded { (0..cands.len()).collect::<Vec<_>>() } else { vec![] };
+            let mut failed: BTreeSet<String> = tried.iter().filter(|(_, v)| v.problem_count > 0).map(|(id, _)| id.clone()).collect();
             choose.push((cands[at].clone(), tried[&cands[at].id].clone(), verify));
             for (list, most) in lists {
                 let mut n = 0;
@@ -712,9 +828,14 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                     if v.problem_count == 0 {
                         choose.push((c.clone(), v, how));
                         n += 1;
+                    } else {
+                        failed.insert(c.id.clone());
                     }
                 }
             }
+            let mut seen: BTreeSet<String> = choose.iter().map(|x| x.0.id.clone()).chain(unconfirmed.iter().cloned()).chain(failed).collect();
+            more.extend(all.into_iter().map(|i| cands[i].clone()));
+            more.retain(|c| seen.insert(c.id.clone()));
         }
     }
     out.put("rejected", &rejected);
@@ -779,17 +900,18 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
     }
-    // (what this leaves aside: what was made from the chosen one, older clients' bases beside it, and what can't be read)
+    // (what this leaves aside: what was made from the chosen one or from one that is gone, older clients' bases beside it, and
+    //  what can't be read)
     let on: BTreeSet<String> = line(&all_parents, &c.id).into_iter().collect();
     let made_from_it = all_parents.iter().filter(|(_, p)| p.as_ref() == Some(&c.id)).map(|(id, _)| id);
     let passed: BTreeSet<String> = records.passed.iter().chain(made_from_it).chain(&records.old).chain(&records.lost).chain(&records.unread)
-        .filter(|id| !on.contains(*id)).cloned().collect();
+        .map(String::as_str).chain(cut_off(&all_parents, &c.id)).filter(|id| !on.contains(*id)).map(str::to_string).collect();
     // (said before HEAD moves: a repair that goes back to an earlier version and stops before it records that would be undone
     //  by the next one)
     //  (told apart from another run's of the same repair: the one that loses the race takes back its own only)
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.subsec_nanos());
     let next = serde_json::json!({"snapshot": new.snapshot, "generation": new.generation, "by": format!("{}.{}.{}.{nanos}", new.host, std::process::id(), new.time)});
-    edit_record(&s.op, |old| {
+    let intent = edit_record(&s.op, |old| {
         let mut v = if old.is_object() { old.clone() } else { serde_json::json!({}) };
         let mut all = v["next"].as_array().cloned().unwrap_or_default();
         if !all.contains(&next) {
@@ -797,25 +919,60 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         }
         v["next"] = all.into();
         Some(v)
-    }).context("LAST_EDIT couldn't be written; HEAD is left as it is")?;
+    });
+    // (where the storage refuses LAST_EDIT, the repair has a record of its own in bases/)
+    let mut b = [0u8; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut b)?;
+    let key = format!("bases/{}.json", b.iter().map(|x| format!("{x:02x}")).collect::<String>());
+    let beside = match intent {
+        Ok(()) => false,
+        Err(e) if e.is::<Refused>() => {
+            out.say(format!("(LAST_EDIT couldn't be written, so the repair is recorded in bases/: {})", redact::scrub(&format!("{e:#}"))));
+            record_beside(&s.op, &key, &new, false, &[&next], &passed).context("no record of the repair could be written; HEAD is left as it is")?;
+            true
+        }
+        Err(e) => return Err(e.context("LAST_EDIT couldn't be written; HEAD is left as it is")),
+    };
     race_head(&s.op);
     if !cas_head(&s.op, &new, etag.as_deref())? {
-        let _ = edit_record(&s.op, |old| {
-            let mut v = old.clone();
-            v["next"].as_array_mut()?.retain(|n| *n != next);
-            Some(v)
-        });
+        let _ = match beside {
+            true => record_beside(&s.op, &key, &new, false, &[], &passed),
+            false => edit_record(&s.op, |old| {
+                let mut v = old.clone();
+                v["next"].as_array_mut()?.retain(|n| *n != next);
+                Some(v)
+            }),
+        };
         out.put("applied", false);
         out.put("error", "stale");
         eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
         return Ok(3);
     }
-    record_edit(&s.op, &new, Some(passed.into_iter().collect()), out);
+    #[cfg(feature = "test-index-hooks")]
+    if beside {
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECORD");
+    }
+    // (also where LAST_EDIT could be created before HEAD moved, and can't be replaced now)
+    let done = if beside { Ok(()) } else { record_edit(&s.op, &new, Some(passed.iter().cloned().collect())) };
+    let refused = done.as_ref().is_err_and(|e| e.is::<Refused>());
+    let done = if beside || refused { record_beside(&s.op, &key, &new, true, &[], &passed) } else { done };
+    if let Err(e) = done {
+        unrecorded(&e, out);
+    }
     s.c.save_index_cache(&new.index);
     out.say(format!("HEAD set to {} (generation {})", short(&c.id), generation));
     out.put("applied", true);
     out.put("head", &new);
     Ok(0)
+}
+
+/// A repair's record where the storage refuses `LAST_EDIT`: in `bases/`, as a folder's (its `base` keeps the version), with what
+/// `LAST_EDIT` would say. Written before HEAD moves (`next`), and again after it (`moved`) or once the repair lost the race.
+fn record_beside(op: &opendal::Operator, key: &str, new: &Head, moved: bool, next: &[&serde_json::Value], passed: &BTreeSet<String>) -> Result<()> {
+    let head = moved.then(|| serde_json::json!({"snapshot": new.snapshot, "generation": new.generation}));
+    let rec = serde_json::json!({"base": new.snapshot, "host": new.host, "time": new.time, "head": head, "next": next, "passed_over": passed});
+    rt().block_on(async { op.write(key, serde_json::to_vec(&rec)?).await.map_err(|e| anyhow!("{key}: {e}")) })?;
+    Ok(())
 }
 
 /// Test hook (hooks build only): `SBCLOUD_TEST_HOOK=repair-before-cas:FILE` writes FILE's bytes to HEAD just before
@@ -926,6 +1083,11 @@ mod tests {
         // (HEAD moved back to a; what was then left on c, a folder's merge that failed say, wasn't HEAD later)
         assert_eq!(ordered(&with(&[("x", Some("c"))]), &[("a", 4), ("c", 3)], None, &[]), "|a|xcb");
         assert_eq!(ordered(&with(&[("x", Some("c"))]), &[], Some(("a", 4, &["b"])), &[]), "|a|xcb");
+        // (made from one that is gone: that one can have been made on top of the last version, not when its line ends there too)
+        assert_eq!(ordered(&with(&[("y", Some("gone")), ("z", Some("y"))]), &[("c", 3)], None, &[]), "zy|cba|");
+        assert_eq!(ordered(&with(&[("y", Some("gone"))]), &[("c", 3), ("y", 2)], None, &[]), "|cba|y");
+        assert_eq!(ordered(&with(&[("y", Some("gone"))]), &[], Some(("c", 3, &["y"])), &[]), "|cba|y");
+        assert_eq!(ordered(&[("b", Some("gone")), ("c", Some("b")), ("y", Some("gone"))], &[("c", 3)], None, &[]), "|cb|y");
         // (above the last version at any depth)
         assert_eq!(ordered(&with(&[("x", Some("c"))]), &[("b", 2)], None, &[]), "xc|ba|");
     }
@@ -966,9 +1128,72 @@ mod tests {
         let now = |s: &str, n, more: Recorded| ordered_with(&abc, &[], None, &["c"], Recorded { now: id(s, n), ..more });
         assert_eq!(now("b", 2, unread()), "|ba|c");
         assert_eq!(now("b", 2, lost(&[])), "|ba|c");
+        // (not one with an earlier generation than can be read in a damaged record, left aside before or not)
+        let floor = |g| Recorded { floor: Some(g), ..unread() };
+        assert_eq!((now("b", 2, floor(2)).as_str(), now("b", 2, floor(3)).as_str()), ("|ba|c", "c|ba|?"));
+        assert!(doubt(&["bases/k.json"], floor(4)) && !doubt(&["bases/k.json"], floor(3)));
         assert_eq!(now("l", 3, lost(&[("b", 2)])), "c|ba|?");
         assert_eq!(now("gone", 3, lost(&[("b", 2)])), "|ba|c");
         assert_eq!(Recorded { next: vec![("a".into(), 9)], head: Some(4), ..Default::default() }.last(), 9);
+    }
+
+    #[test]
+    fn a_damaged_record_is_not_taken_for_a_whole_one_and_its_generation_holds() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let whole = serde_json::json!({"snapshot": a, "generation": 7, "host": "h", "time": 1, "repair": true, "passed_over": [b, "bases/k.json"],
+            "next": [{"snapshot": b, "generation": 8, "by": "x"}]});
+        let e = Edit::of(&whole).unwrap();
+        assert_eq!((e.last, e.repair, e.passed.len(), e.next), (Some((a.clone(), 7)), true, 2, vec![(b.clone(), 8)]));
+        // (a repair's, before it moves HEAD where no record was, and what is left when it took its entry back)
+        assert_eq!(Edit::of(&serde_json::json!({"next": [{"snapshot": b, "generation": 8}]})).unwrap().next.len(), 1);
+        assert_eq!(Edit::of(&serde_json::json!({"next": []})), Some(Edit { last: None, repair: false, passed: vec![], next: vec![] }));
+        for key in ["snapshot", "generation", "repair", "passed_over", "next"] {
+            for bad in [None, Some(serde_json::json!(null)), Some(serde_json::json!("x")), Some(serde_json::json!([5])), Some(serde_json::json!(-1))] {
+                let mut v = whole.clone();
+                match &bad { None => { v.as_object_mut().unwrap().remove(key); } Some(x) => v[key] = x.clone() }
+                assert_eq!(Edit::of(&v), None, "{key}: {bad:?}");
+                let g = if matches!((key, &bad), ("next", _)) { 7 } else { 8 };
+                assert_eq!(readable_generation(v.to_string().as_bytes()), Some(g), "{key}: {bad:?}");
+            }
+        }
+        for key in ["snapshot", "generation"] {
+            let mut v = whole.clone();
+            v["next"][0].as_object_mut().unwrap().remove(key);
+            assert_eq!(Edit::of(&v), None, "an entry of next without its {key}");
+            assert_eq!(Edit::of(&serde_json::json!({"next": v["next"]})), None, "the same, alone");
+        }
+        let id = |s: &str, g: u64| named(&serde_json::json!({"snapshot": s, "generation": g}));
+        assert!(id(&a, GENERATIONS - 1).is_some() && GENERATIONS < HEAD_GENERATIONS && id(&a, GENERATIONS).is_none() && id(&a, u64::MAX).is_none());
+        assert!(id(&"A".repeat(64), 1).is_none() && id(&a[1..], 1).is_none() && id(&format!("aaaaaaaé{}", &a[..55]), 1).is_none());
+        for v in ["{}", "null", "[]", "5", r#"{"generation":9}"#] {
+            assert_eq!(Edit::of(&serde_json::from_str(v).unwrap()), None, "{v}");
+        }
+        let g = |s: &str| readable_generation(s.as_bytes());
+        assert_eq!((g(r#"{"generation":12,"host":"#), g(r#"{"generation" : 3, "x": {"generation":5}"#)), (Some(12), Some(5)));
+        assert_eq!((g(r#"{"generation":"#), g(r#"{"generation":null}"#), g(r#"{"generation":99999999999999999999}"#), g("")), (None, None, None, None));
+        assert_eq!(g(&format!(r#"{{"generation":{}}}"#, u64::MAX)), None, "one more than it has to be possible");
+        // (a damaged one stays one, and its generation in it, whatever a repair adds to it and takes back)
+        let mut null = whole.clone();
+        null["next"] = serde_json::json!(null);
+        for (b, g) in [(null.to_string(), Some(7)), (r#"{"next":{"generation":9}}"#.into(), Some(9)), ("{}".into(), None), (r#"{"snap"#.into(), None), (r#"{"generation":4,"#.into(), Some(4))] {
+            let mut v = mark_damaged(b.as_bytes());
+            v["next"] = serde_json::json!([]);
+            assert_eq!((Edit::of(&v), readable_generation(v.to_string().as_bytes())), (None, g), "{b}");
+            assert_eq!(mark_damaged(v.to_string().as_bytes()), v, "marked twice");
+        }
+        assert_eq!(mark_damaged(whole.to_string().as_bytes()), whole);
+        // (a repair's own in bases/, before HEAD moved, after it, when it lost the race, and damaged)
+        let b2 = |head, next, passed| Edit::beside(&serde_json::json!({"base": a, "head": head, "next": next, "passed_over": passed}));
+        let (none, n, h) = (serde_json::json!(null), serde_json::json!([{"snapshot": a, "generation": 5}]), serde_json::json!({"snapshot": a, "generation": 5}));
+        assert_eq!(b2(none.clone(), n.clone(), serde_json::json!([])).unwrap().next, vec![(a.clone(), 5)]);
+        let e = b2(h.clone(), serde_json::json!([]), serde_json::json!(["x"])).unwrap();
+        assert_eq!((e.last, e.repair, e.passed), (Some((a.clone(), 5)), true, vec!["x".to_string()]));
+        assert!(b2(none.clone(), serde_json::json!([]), none.clone()).is_some_and(|e| e.last.is_none()));
+        assert!(b2(h.clone(), none.clone(), serde_json::json!([])).is_none() && b2(h, serde_json::json!([]), none).is_none() && b2(serde_json::json!({}), n, serde_json::json!([])).is_none());
+        let mut r = Recorded::default();
+        r.damaged("LAST_EDIT".into(), br#"{"generation":9}"#);
+        r.damaged("bases/k.json".into(), br#"{"head":{"generation":4}}"#);
+        assert_eq!((r.last(), r.unread.len()), (9, 2));
     }
 
     /// 20,000 versions, one repaired back to every 100th: no time to speak of.

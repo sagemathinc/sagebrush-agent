@@ -6,7 +6,7 @@ with HEAD as its parent, then a swap of HEAD. If anyone pushed first, the push s
 Data stays readable by stock restic/rustic with the password: there is no lock-in.
 
 Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/HEAD`, `vols/<name>/TRASH` and
-`vols/<name>/bases/`.
+`vols/<name>/bases/`, and `vols/<name>/LAST_EDIT`.
 
 ## Setup
 
@@ -49,7 +49,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `diff [FROM] [TO]` | files changed between two versions (`HEAD`, `HEAD~N`, `base:DIR`, a snapshot id); default `base:.` to `HEAD`, i.e. what the others changed since this folder last synced; renames shown as `R from -> to` |
 | `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
-| `repair-head [--apply] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply`, move HEAD to it by CAS (see below) |
+| `repair-head [--apply] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the last version that verifies; with `--apply`, move HEAD to it by CAS, or list the versions when a person has to choose (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 
 `--progress` (any command) writes progress as JSON lines on stderr, one object per line, while stdout (and `--json`'s
@@ -320,7 +320,7 @@ overwrite the other. (In a build with the tests' switches, `--features test-inde
 ## The base registry (for retention)
 
 A three-way merge needs the folder's base snapshot. Each folder therefore registers its base on every push or pull:
-`vols/<name>/bases/<client>.json` = `{base, host, time}`, where `<client>` is a random id per folder (no local paths).
+`vols/<name>/bases/<client>.json` = `{base, host, time, head}`, with `head` = `{snapshot, generation}` of HEAD at that time, where `<client>` is a random id per folder (no local paths).
 `sb-cloud bases` lists the registry. Retention (slice 3) must keep every base registered by a folder seen within its
 window. A folder whose base was dropped anyway falls back to a two-way merge, where every difference is a conflict
 and both versions are kept, so nothing is lost silently.
@@ -333,24 +333,33 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **What it reads:** HEAD as raw bytes, so a broken one is reported rather than an error. The repository is read from
   the volume alone, with no local cache, and every index file is listed rather than taken from HEAD.
 - **If HEAD names a snapshot that verifies,** there is nothing to repair, and nothing is written.
-- **Otherwise it tries each snapshot but the incomplete ones, newest first,** and takes the first that verifies:
+- **Otherwise it takes the version that HEAD named last,** as far as records show it, or the newest one before it that
+  verifies:
   - `--verify=full` (the default) reads every object the snapshot uses, decrypts it and checks it against its id;
   - `--verify=index` (fast triage) reads and checks its trees, and checks that its blobs are in the index and its packs
     are present at the index's size.
   A snapshot that fails is skipped for the next one, and the output says why each was rejected. Problems in other
   snapshots' packs don't count against it.
-- **Newest means latest in history, not by clock.** Each HEAD move makes a child of the previous HEAD, so a
-  snapshot's depth along its parents is the generation it was committed at. Among snapshots of the same depth, it
-  prefers, in order:
-  1. one with children (it was HEAD);
-  2. one a folder registered as its base (it was HEAD);
-  3. the later time.
-
-  A push that lost the race for HEAD leaves a snapshot that never was HEAD: one with no children that no folder
-  registered. If the chosen snapshot looks like that, and another such snapshot of the same depth also verifies,
-  the choice would be a guess. `--apply` then refuses (exit 1) until `--snapshot` names one.
+- **The records:** each folder's in `bases/` (see below), and `LAST_EDIT` for the last `rm`, `restore`, merge or
+  `repair-head`. They say which snapshot HEAD named, and at which generation, and are written after HEAD moved. The highest
+  generation is the last version. If it fails verification, the snapshots it was made from are tried, one after the other.
+- **When a person has to choose:** a snapshot made on top of the last recorded version is either a version without a record (an
+  older `sb-cloud`'s), or one that HEAD never named. A push that was refused or killed after its snapshot was saved, or that
+  lost the race for HEAD, leaves one, and it can lack files. The two can't be told apart, so `repair-head` stops (exit 1, with
+  or without `--apply`) and lists both with their time, host, number of files and bytes. `--apply --snapshot ID` takes the one
+  you name, after checking it as `--verify` says. It stops in the same way when a record can't be read, when two disagree, or when a
+  later version is recorded that the volume doesn't have or that can't be read, when HEAD's generation is later than
+  every record or earlier than one, when an earlier repair was stopped at the moment it moved HEAD,
+  or when the version that a repair chose is gone. What you didn't choose isn't asked about again. A HEAD
+  that can be read settles it: what else is in the volume wasn't HEAD later.
+- **Never chosen:** incomplete snapshots, and a sub-path folder's own backup, which holds only that part of the volume (each
+  sub-path push leaves one; it is marked with the tag `part`).
+- **In a volume without such records** (only older versions of `sb-cloud` wrote to it), the newest is the one latest in history:
+  each HEAD move makes a child of the previous HEAD, so a snapshot's depth along its parents is its place. It is taken if it is a
+  folder's base and the only one at that depth; otherwise a person has to choose, as above. (An older `sb-cloud`'s own
+  `repair-head` left no trace: if it went back to an earlier version, look at the times before you use `--apply`.)
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
-  generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
+  generation is one more than HEAD's own (when it can be read), every recorded one and the depth of every snapshot. The new HEAD
   lists every index file.
 - **`--json`:**
   - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot`, `incomplete` or `fails-verification`);
@@ -358,7 +367,11 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   - `verify`;
   - `rejected` (each with its `problems`);
   - `chosen`;
-  - `ambiguous`;
+  - `choose_from` when a person has to choose (the newest first, each with `files`, `bytes`, `time`, `checked` (`full` or
+    `index`) and `generation`, which is null if no record says that HEAD named it), `ambiguous` (the same without the first) and
+    `choose_more` (up to 100 others, not checked, of `choose_more_total`);
+    `chosen` isn't there then;
+  - `part_snapshots` (how many there are);
   - `would_set` (a dry run) or `head` (applied);
   - `applied`.
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their

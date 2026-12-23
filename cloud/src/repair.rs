@@ -1,4 +1,4 @@
-//! `repair-head` (#1011): re-point a broken HEAD at the newest snapshot that verifies, and exit 5 for a HEAD problem.
+//! `repair-head` (#1011): re-point a broken HEAD at the last version that verifies, and exit 5 for a HEAD problem.
 //!
 //! - **A HEAD problem** (exit 5 from any command): HEAD missing while the volume has snapshots, HEAD that doesn't
 //!   parse, or HEAD naming a snapshot the volume doesn't have, or one from a push that failed ("incomplete": files it
@@ -11,17 +11,27 @@
 //!   blobs in the index, its packs present at the index's size). A snapshot that fails is skipped for the next one,
 //!   and the output says why each was rejected. `--apply` moves HEAD to the chosen one by the same conditional PUT
 //!   as a push. Nothing is ever deleted or rewritten.
-//! - **Newest** is by position in history, not by clock: every HEAD move makes a child of the HEAD before it, so a
-//!   snapshot's depth along its parents is the generation it was committed at. Among snapshots of one depth, one
-//!   with children (it was HEAD: later commits were made on it) comes first, then one a folder registered as its
-//!   base (it was HEAD: a folder records its base only after its push moved HEAD, or after pulling it), then the
-//!   later time. A push that lost the race for HEAD leaves a snapshot that was never HEAD: it has no children and no
-//!   folder registered it. When the chosen snapshot is such a leaf and another leaf of the same depth also
-//!   verifies, the two can't be told apart, and `--apply` refuses unless `--snapshot` names one.
-//! - **The new generation** is one more than the largest of HEAD's own (when it can be read), and the depth of
-//!   every snapshot, so it never goes back below what a folder saw before an earlier repair.
+//! - **Which one:** the version HEAD named last, as far as records show it (`Recorded`). A folder's record in `bases/` says
+//!   which snapshot HEAD named, and at which generation, when the folder was last pulled or pushed; `LAST_EDIT` says it of
+//!   the last rm, restore, merge or repair. The highest generation wins. If that snapshot fails verification, those it was
+//!   made from are tried, one after the other.
+//! - **When a person has to choose** (#1272): a snapshot made on top of the recorded one is either a version whose record
+//!   is missing (an older client's, or the record's write failed) or one that HEAD never named. A push that was refused or
+//!   killed once its snapshot was saved, or that lost the race for HEAD, leaves one, and it can lack files. The two can't
+//!   be told apart, so nothing is done: they are listed, and `--snapshot` names one. So too when a record can't be
+//!   read, two disagree, a later version than the newest one here is recorded and its place in history isn't known, the
+//!   damaged HEAD has a later generation than all of them, or an earlier repair was stopped as it moved HEAD (it says so in
+//!   `LAST_EDIT` first). What a person passed over isn't asked about again.
+//!   (A sub-path folder's own backup is marked as such: never a candidate.)
+//! - **A volume without such records** (only older clients wrote it): the deepest snapshot along the parents, since every HEAD
+//!   move makes a child of the HEAD before it; among those of one depth one with children first, then a folder's base, then
+//!   the later time. It is chosen only if it is a folder's base and alone at its depth; else a person
+//!   chooses, as above.
+//! - **The new generation** is one more than the largest of HEAD's own (when it can be read), every recorded one, and the
+//!   depth of every snapshot, so it never goes back below what a folder or a record saw.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// A HEAD problem: exit 5, which the hub keys on to run `repair-head`.
 #[derive(Debug)]
@@ -29,8 +39,8 @@ pub(crate) struct HeadProblem(pub String);
 
 impl std::fmt::Display for HeadProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}. `sb-cloud repair-head` finds the newest snapshot that verifies (a dry run); \
-                   `sb-cloud repair-head --apply` moves HEAD to it", self.0)
+        write!(f, "{}. `sb-cloud repair-head` finds the last version, and checks it (a dry run); \
+                   `sb-cloud repair-head --apply` moves HEAD to it. When a person has to choose the version, both list them", self.0)
     }
 }
 
@@ -131,9 +141,11 @@ struct Cand {
     host: String,
     /// Its position in history: 1 for a first commit, its parent's plus one after that.
     depth: u64,
-    /// Some snapshot names it as parent: it was HEAD.
+    /// Some snapshot was made from it.
     has_children: bool,
-    /// A folder registered it as its base: it was HEAD.
+    /// The highest generation at which a record says HEAD named it.
+    generation: Option<u64>,
+    /// A folder's base, in a record of an older client: most likely it was HEAD (it can be a `pull --rev`'s).
     registered: bool,
 }
 
@@ -144,7 +156,7 @@ fn depths(parents: &BTreeMap<String, Option<String>>) -> BTreeMap<String, u64> {
     for start in parents.keys() {
         let mut chain = vec![];
         let mut cur = Some(start.clone());
-        let mut on_chain = std::collections::BTreeSet::new();
+        let mut on_chain = BTreeSet::new();
         let mut base = 0;
         while let Some(id) = cur {
             if let Some(&d) = out.get(&id) {
@@ -165,31 +177,244 @@ fn depths(parents: &BTreeMap<String, Option<String>>) -> BTreeMap<String, u64> {
     out
 }
 
-/// The order candidates are tried in: deepest first; then one that has children, then one a folder registered,
-/// then the later time; then by id, so the order is total.
+/// Deepest first; then one that has children, then one that is recorded, then the later time; then by id, so the order is total.
 fn rank(c: &mut [Cand]) {
     c.sort_by(|a, b| b.depth.cmp(&a.depth)
         .then(b.has_children.cmp(&a.has_children))
-        .then(b.registered.cmp(&a.registered))
+        .then(b.known().cmp(&a.known()))
         .then(b.time.cmp(&a.time))
         .then(a.id.cmp(&b.id)));
 }
 
-/// The snapshots folders registered as their bases (bases/*.json); a record that can't be read is skipped.
-fn registered_bases(op: &opendal::Operator) -> std::collections::BTreeSet<String> {
-    rt().block_on(async {
-        let mut out = std::collections::BTreeSet::new();
-        let Ok(list) = op.list("bases/").await else { return out };
-        for e in list.iter().filter(|e| e.path().ends_with(".json")) {
-            if let Ok(b) = op.read(e.path()).await {
-                if let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()
-                    .and_then(|v| v.get("base").and_then(|x| x.as_str()).map(str::to_string)) {
-                    out.insert(base);
+impl Cand {
+    /// Whether a record says that it was HEAD.
+    fn known(&self) -> bool {
+        self.generation.is_some() || self.registered
+    }
+}
+
+/// What the volume's records say HEAD named: from `bases/*.json`, `LAST_EDIT` ([`record_edit`]) and the HEAD found.
+#[derive(Default)]
+struct Recorded {
+    /// Snapshot -> the highest generation at which HEAD named it.
+    at: BTreeMap<String, u64>,
+    /// The bases in records that don't say what HEAD was (an older client's).
+    old: BTreeSet<String>,
+    /// The version `repair-head` moved HEAD to last, when nothing after it is in `LAST_EDIT`.
+    repair: Option<(String, u64)>,
+    /// What repairs left aside: snapshots (and so all that is made from them), and records that can't be read.
+    passed: Vec<String>,
+    /// Repairs that were about to move HEAD: to this snapshot, at this generation. They may have.
+    next: Vec<(String, u64)>,
+    /// The HEAD found, when it can be read.
+    now: Option<(String, u64)>,
+    /// The generation of a HEAD whose snapshot can't be read.
+    head: Option<u64>,
+    /// Records that are there and damaged.
+    unread: Vec<String>,
+    /// Snapshots that are there and can't be read.
+    lost: Vec<String>,
+}
+
+impl Recorded {
+    fn add(&mut self, snapshot: &str, generation: u64) {
+        let g = self.at.entry(snapshot.to_string()).or_default();
+        *g = generation.max(*g);
+    }
+
+    /// The highest generation in any record.
+    fn last(&self) -> u64 {
+        self.at.values().copied().chain(self.next.iter().map(|n| n.1)).chain(self.head).max().unwrap_or(0)
+    }
+}
+
+pub(crate) fn strings(v: &serde_json::Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()
+}
+
+/// The volume's records. An error of the storage is no damaged record: tried again, and then the repair stops, since what
+/// a record that wasn't read says would be ignored.
+fn recorded(op: &opendal::Operator) -> Result<Recorded> {
+    const TRIES: u64 = 4;
+    let head = |v: &serde_json::Value| Some((v["snapshot"].as_str()?.to_string(), v["generation"].as_u64()?));
+    let failed = |key: &str, e: opendal::Error| anyhow!("{key} can't be read now: {e}. HEAD is left as it is; run this again");
+    // (None: it isn't there; Err: it is, and is damaged)
+    let read = |keys: &[String]| -> Result<Vec<(String, Result<Option<serde_json::Value>, ()>)>> {
+        rt().block_on(async {
+            let mut out = vec![];
+            for some in keys.chunks(32) {
+                let reads: Vec<_> = some.iter().map(|key| {
+                    let (op, key) = (op.clone(), key.clone());
+                    tokio::spawn(async move {
+                        for n in 1.. {
+                            match test_storage_error().map_or(op.read(&key).await, Err) {
+                                Ok(b) => return Ok(serde_json::from_slice(&b.to_vec()).map(Some).map_err(|_| ())),
+                                Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(Ok(None)),
+                                Err(e) if n == TRIES => return Err(e),
+                                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200 * n)).await,
+                            }
+                        }
+                        unreachable!("it returns at the last try")
+                    })
+                }).collect();
+                for (key, r) in some.iter().zip(reads) {
+                    out.push((key.clone(), r.await?.map_err(|e| failed(key, e))?));
                 }
             }
+            Ok(out)
+        })
+    };
+    let mut out = Recorded::default();
+    for (key, v) in read(&["LAST_EDIT".to_string()])? {
+        let Ok(v) = v else { out.unread.push(key); continue };
+        let Some(v) = v else { continue };
+        out.next = v["next"].as_array().into_iter().flatten().filter_map(head).collect();
+        out.passed = strings(&v["passed_over"]);
+        if let Some((snap, g)) = head(&v) {
+            out.add(&snap, g);
+            out.repair = (v["repair"] == true).then_some((snap, g));
+        } else if !v.is_object() || !v["snapshot"].is_null() {
+            out.unread.push(key);
         }
-        out
-    })
+    }
+    let mut n = 0;
+    let keys: Vec<String> = loop {
+        n += 1;
+        match rt().block_on(op.list("bases/")) {
+            Ok(l) => break l.iter().map(|e| e.path().to_string()).filter(|p| p.ends_with(".json")).collect(),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => break vec![],
+            Err(e) if n == TRIES => return Err(failed("bases/", e)),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200 * n)),
+        }
+    };
+    for (key, v) in read(&keys)? {
+        let Ok(v) = v else { out.unread.push(key); continue };
+        let Some(v) = v else { continue };
+        match (head(&v["head"]), v["base"].as_str()) {
+            (Some((snap, g)), _) => out.add(&snap, g),
+            (None, Some(base)) if v["head"].is_null() => { out.old.insert(base.to_string()); }
+            _ => out.unread.push(key),
+        }
+    }
+    Ok(out)
+}
+
+/// With the test hooks built in, `SBCLOUD_TEST_RECORD_READ_ERRORS=n` makes the first n reads of a record fail as when the storage
+/// is overloaded.
+#[cfg(not(feature = "test-index-hooks"))]
+fn test_storage_error() -> Option<opendal::Error> {
+    None
+}
+#[cfg(feature = "test-index-hooks")]
+fn test_storage_error() -> Option<opendal::Error> {
+    static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n: u64 = std::env::var("SBCLOUD_TEST_RECORD_READ_ERRORS").ok()?.parse().ok()?;
+    (DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < n).then(|| opendal::Error::new(opendal::ErrorKind::Unexpected, "503 (test)"))
+}
+
+/// Snapshot `id`, then those it was made from, one after the other.
+fn line(parents: &BTreeMap<String, Option<String>>, id: &str) -> Vec<String> {
+    let (mut on, mut seen) = (vec![id.to_string()], BTreeSet::from([id]));
+    while let Some(Some(p)) = parents.get(on.last().expect("not empty")) {
+        if !seen.insert(p) {
+            break;
+        }
+        on.push(p.clone());
+    }
+    on
+}
+
+/// The snapshots made from those of `from`, from those, and so on; not those in `except`, nor what was made from them.
+fn above<'a>(parents: &'a BTreeMap<String, Option<String>>, from: impl IntoIterator<Item = &'a str>, except: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut children: BTreeMap<&str, Vec<&'a str>> = BTreeMap::new();
+    for (c, p) in parents.iter().filter_map(|(c, p)| Some((c, p.as_ref()?))) {
+        children.entry(p).or_default().push(c);
+    }
+    let (mut out, mut todo) = (BTreeSet::new(), from.into_iter().collect::<Vec<_>>());
+    while let Some(id) = todo.pop() {
+        todo.extend(children.get(id).into_iter().flatten().copied().filter(|c| !except.contains(*c) && out.insert(c.to_string())));
+    }
+    out
+}
+
+/// The candidates by what the records say of them (indexes into the ranked list).
+#[derive(Debug, Default, PartialEq)]
+struct Order {
+    /// They may have been HEAD after the recorded version: made on top of it, an older client's base beside it, or
+    /// recorded at the same generation.
+    newer: Vec<usize>,
+    /// The recorded version, then those it was made from.
+    sure: Vec<usize>,
+    /// Every other one; all of them when nothing is recorded.
+    rest: Vec<usize>,
+    /// Something is recorded.
+    recorded: bool,
+    /// Why the records don't show which version was HEAD last, if so.
+    doubt: Option<String>,
+}
+
+/// `parents` holds every snapshot of the volume, those that are no candidate included.
+fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recorded) -> Order {
+    let mut o = Order::default();
+    let top = rec.at.iter().filter(|(id, _)| parents.contains_key(*id)).max_by_key(|(_, g)| **g);
+    // (with nothing recorded of what is here, a version's generation is its place in history)
+    let at = top.map(|t| *t.1).or_else(|| cands.iter().map(|c| c.depth).max()).unwrap_or(0);
+    let seen = rec.at.values().copied().max().unwrap_or(0);
+    // (HEAD can be read, and no record is later: it says itself what was HEAD last, and nothing else here was)
+    let head_says = rec.now.as_ref().is_some_and(|n| n.1 >= seen);
+    let mut doubts = vec![
+        rec.at.iter().any(|(id, g)| top.is_some_and(|t| *g == at && id != t.0)).then(|| format!("two versions are recorded for generation {at}")),
+        // (a snapshot that can't be read could be a later version, unless it is recorded as an earlier one)
+        rec.lost.iter().find(|id| !rec.passed.contains(id) && rec.at.get(*id).map_or(!head_says, |g| *g >= at))
+            .map(|id| format!("snapshot {} can't be read, and it may be a later version", short(id))),
+        // (a repair can have gone back to it from any other)
+        rec.repair.as_ref().filter(|(id, g)| *g == seen && !parents.contains_key(id))
+            .map(|(id, g)| format!("a repair moved HEAD to {} (generation {g}), which isn't in the volume any more", short(id))),
+        // (a generation never goes down: an older client's repair, say, that didn't look at the records)
+        rec.now.as_ref().map(|n| n.1).or(rec.head).filter(|g| *g < seen)
+            .map(|g| format!("HEAD has generation {g}, and a version is recorded for the later generation {seen}")),
+        // (a repair can have gone back to it from any other, and it is gone)
+        rec.next.iter().find(|(id, g)| *g >= seen && !parents.contains_key(id) && rec.now.as_ref().is_none_or(|n| n.0 == *id))
+            .map(|(id, g)| format!("a repair was about to move HEAD to {} (generation {g}), which isn't in the volume any more", short(id))),
+        // (a repair says so before it moves HEAD, and a HEAD that can be read shows that it didn't)
+        rec.next.iter().find(|(id, g)| rec.now.is_none() && *g > seen && top.is_none_or(|t| t.0 != id))
+            .map(|(id, g)| format!("a repair was about to move HEAD to {} (generation {g}), and nothing shows whether it did", short(id))),
+        rec.head.filter(|g| *g > seen.max(at)).map(|g| format!("the damaged HEAD has generation {g}, and the last version known was HEAD at generation {at}")),
+        // (one more: the version here is the one that the missing one was made from)
+        (seen > 0 && if top.is_some() { seen > at + 1 } else { seen != at + 1 })
+            .then(|| format!("HEAD named a version at generation {seen} that isn't in the volume, and the last one known that is was HEAD at generation {at}")),
+        rec.unread.iter().find(|key| !head_says && !rec.passed.contains(key)).map(|key| format!("a record of what HEAD named can't be read ({key})")),
+    ];
+    o.doubt = doubts.iter_mut().find_map(Option::take);
+    let Some((top, _)) = top else {
+        o.rest = (0..cands.len()).collect();
+        return o;
+    };
+    o.recorded = true;
+    let place: BTreeMap<String, usize> = line(parents, top).into_iter().enumerate().map(|(n, id)| (id, n)).collect();
+    // (what was HEAD earlier than the last version, and what that was made from: a repair moved HEAD back from those that are
+    //  above it, so whatever was made on top of them wasn't HEAD later either)
+    let mut earlier: BTreeSet<String> = rec.at.iter().filter(|(_, g)| **g < at).map(|(id, _)| id.clone()).collect();
+    for id in earlier.clone() {
+        let mut id = &id;
+        while let Some(Some(p)) = parents.get(id) {
+            if !earlier.insert(p.clone()) {
+                break;
+            }
+            id = p;
+        }
+    }
+    let passed: Vec<&str> = rec.passed.iter().map(String::as_str).filter(|id| !place.contains_key(*id)).collect();
+    earlier.extend(above(parents, passed.iter().copied(), &BTreeSet::new()));
+    earlier.extend(passed.into_iter().map(str::to_string));
+    let above = above(parents, [top.as_str()], &earlier);
+    for (i, c) in cands.iter().enumerate().filter(|(_, c)| !place.contains_key(&c.id)) {
+        let later = above.contains(&c.id) || (c.registered && !earlier.contains(&c.id)) || c.generation == Some(at);
+        if later && !(head_says && o.doubt.is_none()) { o.newer.push(i) } else { o.rest.push(i) }
+    }
+    o.sure = (0..cands.len()).filter(|i| place.contains_key(&cands[*i].id)).collect();
+    o.sure.sort_by_key(|i| place[&cands[*i].id]);
+    o
 }
 
 fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify) -> Result<rustic_core::SnapshotVerification> {
@@ -199,7 +424,7 @@ fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify
 fn cand_json(c: &Cand, v: Option<&rustic_core::SnapshotVerification>) -> serde_json::Value {
     let mut j = serde_json::json!({
         "snapshot": c.id, "parent": c.parent, "depth": c.depth, "time": c.time, "host": c.host,
-        "has_children": c.has_children, "registered": c.registered,
+        "has_children": c.has_children, "registered": c.known(),
     });
     if let Some(v) = v {
         j["verified"] = serde_json::json!(v.problem_count == 0);
@@ -212,6 +437,23 @@ fn cand_json(c: &Cand, v: Option<&rustic_core::SnapshotVerification>) -> serde_j
         }
     }
     j
+}
+
+/// The files snapshot `c` holds and their bytes: what a person choosing between two goes by.
+fn holds<S: rustic_core::IndexedTree>(repo: &Repository<S>, c: &Cand) -> Result<(u64, u64)> {
+    let mut root = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(""), rustic_core::repofile::NodeType::Dir, Default::default());
+    root.subtree = Some(c.tree);
+    let mut o = LsOptions::default();
+    o.recursive = true;
+    let (mut files, mut bytes) = (0, 0);
+    for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
+        let (_, n) = item.map_err(|e| anyhow!("{e}"))?;
+        if !n.is_dir() {
+            files += 1;
+            bytes += n.meta.size;
+        }
+    }
+    Ok((files, bytes))
 }
 
 fn why(v: &rustic_core::SnapshotVerification) -> String {
@@ -254,15 +496,30 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.say(format!("snapshot {} is from a push that failed (files it couldn't read are missing): not a candidate", short(&x.id.to_hex())));
     }
     out.put("incomplete_snapshots", incomplete.iter().map(|x| x.id.to_hex().to_string()).collect::<Vec<_>>());
-    let bases = registered_bases(&s.op);
+    // (a sub-path folder's own backup: only its part of the volume, grafted into the version its push made. Never HEAD)
+    let (parts, snaps): (Vec<SnapshotFile>, Vec<SnapshotFile>) = snaps.into_iter().partition(|x| x.tags.contains("part"));
+    if !parts.is_empty() {
+        out.say(format!("{} snapshot(s) are sub-path folders' own backups, with only that part of the volume: not candidates", parts.len()));
+    }
+    out.put("part_snapshots", parts.len());
+    let mut records = recorded(&s.op)?;
+    match &raw {
+        RawHead::Parsed { head, .. } => {
+            records.add(&head.snapshot, head.generation);
+            records.now = Some((head.snapshot.clone(), head.generation));
+        }
+        RawHead::Broken { generation, .. } => records.head = *generation,
+        RawHead::Missing => {}
+    }
+    records.lost = unreadable.iter().filter_map(|u| u["snapshot"].as_str().map(str::to_string)).collect();
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
-    let with_children: std::collections::BTreeSet<String> = parents.values().flatten().cloned().collect();
+    let with_children: BTreeSet<String> = parents.values().flatten().cloned().collect();
     // (a snapshot is chosen only once its root is read and shown to hold /volume: a push that found its folder empty
     //  makes a first snapshot without one, then the volume's real snapshot; on create-only storage the first is left,
     //  named by nothing (#1044 with #1093). One shown to hold none is skipped; one whose root can't be read (or every
     //  one, when the index can't be read) is unconfirmed: never chosen, so the check fails closed, #1172 Codex)
-    let mut no_volume = std::collections::BTreeSet::new();
-    let mut unconfirmed = std::collections::BTreeSet::new();
+    let mut no_volume = BTreeSet::new();
+    let mut unconfirmed = BTreeSet::new();
     match s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))) {
         Ok(ix) => {
             for x in &snaps {
@@ -292,7 +549,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         Cand {
             tree: x.tree, parent: x.parent.map(|p| p.to_hex().to_string()), time: x.time.timestamp().as_second(),
             host: x.hostname.clone(), depth: depth.get(&id).copied().unwrap_or(1),
-            has_children: with_children.contains(&id), registered: bases.contains(&id), id,
+            has_children: with_children.contains(&id), generation: records.at.get(&id).copied(), registered: records.old.contains(&id), id,
         }
     }).collect();
     rank(&mut cands);
@@ -346,17 +603,26 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
 
     // (the choice: the named snapshot, or the first candidate that verifies)
     let mut rejected = vec![];
-    let mut chosen: Option<Cand> = None;
-    let mut ambiguous = vec![];
+    let chosen: Option<Cand>;
+    // (what a person chooses from, the newest first: empty when the choice is known to have been HEAD last, or is named)
+    let mut choose: Vec<(Cand, rustic_core::SnapshotVerification, Verify)> = vec![];
+    // (so many of each kind are checked and their files counted; the others are only named)
+    const CHECKED: usize = 20;
+    // (and so many are named, so that a long history doesn't make the output longer than a caller keeps)
+    const MORE: usize = 100;
+    let mut more: Vec<Cand> = vec![];
+    let mut why_ask = String::new();
     if let Some(p) = pick {
         // (the prefix is matched against every snapshot, a failed push's included: one it also names makes it ambiguous,
         //  and one that names only such a snapshot is refused, #1094 Codex)
         let named = cands.iter().filter(|c| c.id.starts_with(p)).count()
-            + incomplete.iter().filter(|x| x.id.to_hex().to_string().starts_with(p)).count();
+            + incomplete.iter().chain(&parts).filter(|x| x.id.to_hex().to_string().starts_with(p)).count();
         let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
         let c = match (named, matching.as_slice()) {
             (1, [c]) => (*c).clone(),
             (0, _) => bail!("no snapshot {p} in the volume"),
+            (1, []) if parts.iter().any(|x| x.id.to_hex().to_string().starts_with(p)) => bail!("snapshot {p} is a sub-path folder's own \
+                backup, with only that part of the volume: it can't be HEAD"),
             (1, []) => bail!("snapshot {p} is from a push that failed (files it couldn't read are missing from it): it can't be HEAD"),
             (n, _) => bail!("{p} names {n} snapshots; give more of the id"),
         };
@@ -371,33 +637,82 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         tried.insert(c.id.clone(), v);
         chosen = Some(c);
     } else {
-        for c in &cands {
-            let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, c, verify)? };
-            if unconfirmed.contains(&c.id) {
+        let mut first = |of: &[usize], tried: &mut BTreeMap<String, rustic_core::SnapshotVerification>, out: &mut Out| -> Result<Option<usize>> {
+            for &i in of {
+                let c = &cands[i];
+                if !tried.contains_key(&c.id) {
+                    tried.insert(c.id.clone(), verified(&repo, c, verify)?);
+                }
+                let v = &tried[&c.id];
+                if v.problem_count == 0 && !unconfirmed.contains(&c.id) {
+                    return Ok(Some(i));
+                }
+                let mut j = cand_json(c, Some(v));
                 // (verified for the report, never chosen: it can't be shown to hold /volume)
-                let mut j = cand_json(c, Some(&v));
-                j["unconfirmed_volume"] = serde_json::json!(true);
-                let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(&v) };
+                let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(v) };
+                if unconfirmed.contains(&c.id) {
+                    j["unconfirmed_volume"] = serde_json::json!(true);
+                }
                 out.say(format!("rejected {} (depth {}, from {}): {reason}", short(&c.id), c.depth, c.host));
                 rejected.push(j);
-                continue;
             }
-            if v.problem_count == 0 {
-                tried.insert(c.id.clone(), v);
-                chosen = Some(c.clone());
-                break;
+            Ok(None)
+        };
+        let o = order(&cands, &all_parents, &records);
+        let unnamed = "nothing shows that HEAD named the newest snapshot. It can be a version made by an older sb-cloud, or a \
+                       push that was refused, stopped or lost the race for HEAD; it may lack files then";
+        let newer = first(&o.newer, &mut tried, out)?;
+        let sure = if newer.is_none() { first(&o.sure, &mut tried, out)? } else { None };
+        let rest = if newer.is_none() && sure.is_none() { first(&o.rest, &mut tried, out)? } else { None };
+        let ask = match (&o.doubt, newer, rest) {
+            (Some(d), _, _) => Some(d.as_str()),
+            (None, Some(_), _) => Some(unnamed),
+            // (of two at one depth, no older record tells which was HEAD: one can be a version, the other a push that failed)
+            (None, None, Some(i)) if o.recorded || !cands[i].known() || o.rest.iter().any(|j| *j != i && cands[*j].depth == cands[i].depth) => Some(unnamed),
+            _ => None,
+        };
+        let at = newer.or(sure).or(rest);
+        chosen = at.map(|i| cands[i].clone());
+        if let (Some(ask), Some(at)) = (ask, at) {
+            why_ask = ask.to_string();
+            // (beside it: the others that may be later or, without records, those at its depth; the version before, which is
+            //  the recorded one or, without records, the newest that another was made from; and, when the records are in
+            //  doubt, those before that one, the one a repair was about to take and the newest known one off that line.
+            //  Checked by the index only, so that listing them doesn't read the volume again for each: --snapshot checks
+            //  the one it is given as --verify says)
+            let after = |of: &[usize]| of.iter().copied().skip_while(|i| *i != at).skip(1).collect::<Vec<_>>();
+            let known = |i: &usize| cands[*i].has_children || cands[*i].known();
+            let next = cands.iter().enumerate().filter(|(_, c)| records.next.iter().any(|n| n.0 == c.id)).map(|(i, _)| i).collect();
+            let mut beside = if newer.is_some() { after(&o.newer) } else { after(&o.rest).into_iter().filter(|i| cands[*i].depth == cands[at].depth).collect() };
+            if beside.len() > CHECKED {
+                beside.sort_by_key(|i| !known(i));
             }
-            out.say(format!("rejected {} (depth {}, from {}): {}", short(&c.id), c.depth, c.host, why(&v)));
-            rejected.push(cand_json(c, Some(&v)));
-        }
-        // (a leaf nobody registered may be a push that lost the race for HEAD: another such leaf of the same depth
-        //  that also verifies makes the choice a guess)
-        if let Some(c) = chosen.as_ref().filter(|c| !c.has_children && !c.registered) {
-            // (an unconfirmed leaf is left out on purpose: it can never be chosen, so it can't make the choice a guess)
-            for o in cands.iter().filter(|o| o.id != c.id && o.depth == c.depth && !o.has_children && !o.registered && !unconfirmed.contains(&o.id)) {
-                let v = verified(&repo, o, verify)?;
-                if v.problem_count == 0 {
-                    ambiguous.push(cand_json(o, Some(&v)));
+            let doubt = o.doubt.is_some();
+            let lists: [(Vec<usize>, usize); 4] = [
+                (beside, CHECKED),
+                (if o.recorded { o.sure.clone() } else { after(&o.rest).into_iter().filter(known).collect() }, if doubt { CHECKED } else { 1 }),
+                (if doubt { next } else { vec![] }, CHECKED),
+                (if o.recorded && doubt { o.rest.iter().copied().filter(known).collect() } else { vec![] }, 1),
+            ];
+            choose.push((cands[at].clone(), tried[&cands[at].id].clone(), verify));
+            for (list, most) in lists {
+                let mut n = 0;
+                for c in list.into_iter().map(|i| &cands[i]) {
+                    if unconfirmed.contains(&c.id) || choose.iter().any(|x| x.0.id == c.id) {
+                        continue;
+                    }
+                    if n == most {
+                        if most == 1 {
+                            break;
+                        }
+                        more.push(c.clone());
+                        continue;
+                    }
+                    let (v, how) = match tried.get(&c.id) { Some(v) => (v.clone(), verify), None => (verified(&repo, c, Verify::Index)?, Verify::Index) };
+                    if v.problem_count == 0 {
+                        choose.push((c.clone(), v, how));
+                        n += 1;
+                    }
                 }
             }
         }
@@ -408,26 +723,52 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.put("applied", false);
         bail!("no snapshot verifies ({} verify, {} tried): HEAD is left as it is", verify.name(), rejected.len());
     };
-    let generation = old_generation.unwrap_or(0).max(max_depth).checked_add(1)
+    let generation = old_generation.unwrap_or(0).max(max_depth).max(records.last()).checked_add(1)
         .ok_or_else(|| anyhow!("HEAD's generation can't go higher"))?;
     let index = repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))?;
     let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index };
+    if !choose.is_empty() {
+        // (their trees through the local cache: it fetches each pack of trees once, where the uncached repository fetches
+        //  each tree. The numbers only inform)
+        let ix = s.c.open()?.to_indexed_ids().map_err(|e| anyhow!("{e}"))?;
+        // (each named in full, the newest first, so that one can be passed to --snapshot as it is)
+        out.say(format!("a person has to choose: {why_ask}."));
+        let mut list = vec![];
+        for (o, v, how) in &choose {
+            let mut j = cand_json(o, Some(v));
+            let held = holds(&ix, o);
+            let time = jiff::Timestamp::from_second(o.time).map(|t| t.to_string()).unwrap_or_default();
+            out.say(format!("  {}  {time}  from {}  {}  ({})", o.id, o.host,
+                match &held { Ok((n, b)) => format!("{n} file(s), {}", human(*b)), Err(e) => format!("its files can't be listed: {e}") },
+                match o.generation {
+                    Some(g) => format!("HEAD named it, generation {g}"),
+                    None if o.registered => "a folder's record by an older sb-cloud has it".to_string(),
+                    None if o.has_children => "other snapshots were made from it".to_string(),
+                    None => "not known to have been HEAD".to_string(),
+                }));
+            j["checked"] = serde_json::json!(how.name());
+            j["generation"] = serde_json::json!(o.generation);
+            j["files"] = serde_json::json!(held.as_ref().ok().map(|h| h.0));
+            j["bytes"] = serde_json::json!(held.as_ref().ok().map(|h| h.1));
+            list.push(j);
+        }
+        if !more.is_empty() {
+            out.say(format!("  and {} more, not checked: {}{}", more.len(), more.iter().take(MORE).map(|c| c.id.as_str()).collect::<Vec<_>>().join(", "),
+                if more.len() > MORE { ", ..." } else { "" }));
+        }
+        out.put("choose_more_total", more.len());
+        out.put("choose_more", more.iter().take(MORE).map(|c| cand_json(c, None)).collect::<Vec<_>>());
+        let named = list.iter().filter_map(|j| j["snapshot"].as_str()).collect::<Vec<_>>().join(", ");
+        out.put("choose_from", &list);
+        out.put("ambiguous", &list[1..]);
+        out.put("applied", false);
+        bail!("the choice is ambiguous: {why_ask}. HEAD is left as it is; choose \
+               one of {named} with `sb-cloud repair-head --apply --snapshot <id>`");
+    }
     let v = &tried[&c.id];
     out.say(format!("chosen: {} (depth {}, from {}, t={}): verifies ({} verify: {} trees, {} packs, {})",
         short(&c.id), c.depth, c.host, c.time, verify.name(), v.trees, v.packs, human(v.pack_bytes)));
     out.put("chosen", cand_json(&c, Some(v)));
-    if !ambiguous.is_empty() {
-        // (every candidate named in full, the chosen one first, so the operator can pass one to --snapshot as it is)
-        let mut all = vec![c.id.clone()];
-        all.extend(ambiguous.iter().filter_map(|a| a["snapshot"].as_str().map(str::to_string)));
-        let named = all.join(", ");
-        out.say(format!("ambiguous: {named} all verify at depth {}, and none is known to have been HEAD (one may be a \
-                         push that lost the race for HEAD)", c.depth));
-        out.put("ambiguous", &ambiguous);
-        out.put("applied", false);
-        bail!("the newest snapshot is ambiguous: {named} all verify at depth {}, and none is known to have been HEAD; \
-               choose one with `sb-cloud repair-head --apply --snapshot <id>`", c.depth);
-    }
     if !apply {
         out.say(format!("dry run: --apply would set HEAD to {} (generation {})", short(&c.id), generation));
         out.put("would_set", &new);
@@ -438,13 +779,38 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
     }
+    // (what this leaves aside: what was made from the chosen one, older clients' bases beside it, and what can't be read)
+    let on: BTreeSet<String> = line(&all_parents, &c.id).into_iter().collect();
+    let made_from_it = all_parents.iter().filter(|(_, p)| p.as_ref() == Some(&c.id)).map(|(id, _)| id);
+    let passed: BTreeSet<String> = records.passed.iter().chain(made_from_it).chain(&records.old).chain(&records.lost).chain(&records.unread)
+        .filter(|id| !on.contains(*id)).cloned().collect();
+    // (said before HEAD moves: a repair that goes back to an earlier version and stops before it records that would be undone
+    //  by the next one)
+    //  (told apart from another run's of the same repair: the one that loses the race takes back its own only)
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.subsec_nanos());
+    let next = serde_json::json!({"snapshot": new.snapshot, "generation": new.generation, "by": format!("{}.{}.{}.{nanos}", new.host, std::process::id(), new.time)});
+    edit_record(&s.op, |old| {
+        let mut v = if old.is_object() { old.clone() } else { serde_json::json!({}) };
+        let mut all = v["next"].as_array().cloned().unwrap_or_default();
+        if !all.contains(&next) {
+            all.push(next.clone());
+        }
+        v["next"] = all.into();
+        Some(v)
+    }).context("LAST_EDIT couldn't be written; HEAD is left as it is")?;
     race_head(&s.op);
     if !cas_head(&s.op, &new, etag.as_deref())? {
+        let _ = edit_record(&s.op, |old| {
+            let mut v = old.clone();
+            v["next"].as_array_mut()?.retain(|n| *n != next);
+            Some(v)
+        });
         out.put("applied", false);
         out.put("error", "stale");
         eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
         return Ok(3);
     }
+    record_edit(&s.op, &new, Some(passed.into_iter().collect()), out);
     s.c.save_index_cache(&new.index);
     out.say(format!("HEAD set to {} (generation {})", short(&c.id), generation));
     out.put("applied", true);
@@ -483,7 +849,7 @@ mod tests {
     }
 
     fn cand(id: &str, depth: u64, has_children: bool, registered: bool, time: i64) -> Cand {
-        Cand { id: id.into(), tree: Default::default(), parent: None, time, host: String::new(), depth, has_children, registered }
+        Cand { id: id.into(), tree: Default::default(), parent: None, time, host: String::new(), depth, has_children, generation: None, registered }
     }
 
     #[test]
@@ -497,6 +863,130 @@ mod tests {
         rank(&mut c);
         let ids: Vec<&str> = c.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["deep", "winner", "loser", "old-but-late-clock"]);
+    }
+
+    /// Snapshots as (id, parent), what is recorded as (id, generation), the last repair as (id, generation, passed over),
+    /// older clients' bases, and what `order` makes of them: newer | sure | rest, and `?` when the records are in doubt.
+    fn ordered(all: &[(&str, Option<&str>)], at: &[(&str, u64)], edit: Option<(&str, u64, &[&str])>, old: &[&str]) -> String {
+        ordered_with(all, at, edit, old, Recorded::default())
+    }
+
+    fn ordered_with(all: &[(&str, Option<&str>)], at: &[(&str, u64)], edit: Option<(&str, u64, &[&str])>, old: &[&str], more: Recorded) -> String {
+        let parents = p(all);
+        let d = depths(&parents);
+        let mut rec = Recorded { old: old.iter().map(|s| s.to_string()).collect(), ..more };
+        for (id, g) in at {
+            rec.add(id, *g);
+        }
+        if let Some((id, g, passed)) = edit {
+            rec.add(id, g);
+            rec.repair = Some((id.to_string(), g));
+            rec.passed = passed.iter().map(|s| s.to_string()).collect();
+        }
+        if let Some((id, g)) = rec.now.clone() {
+            rec.add(&id, g);
+        }
+        let mut c: Vec<Cand> = all.iter().map(|(id, _)| Cand {
+            generation: rec.at.get(*id).copied(), ..cand(id, d[*id], parents.values().flatten().any(|x| x == id), rec.old.contains(*id), 0)
+        }).collect();
+        rank(&mut c);
+        let o = order(&c, &parents, &rec);
+        let ids = |v: &[usize]| v.iter().map(|i| c[*i].id.as_str()).collect::<String>();
+        format!("{}|{}|{}{}", ids(&o.newer), ids(&o.sure), ids(&o.rest), if o.doubt.is_some() { "?" } else { "" })
+    }
+
+    #[test]
+    fn the_highest_recorded_generation_comes_first_and_what_was_made_on_top_of_it_is_doubtful() {
+        let abc = [("a", None), ("b", Some("a")), ("c", Some("b"))];
+        let with = |more: &[(&'static str, Option<&'static str>)]| [&abc[..], more].concat();
+        assert_eq!(ordered(&abc, &[("b", 2), ("c", 3)], None, &[]), "|cba|");
+        // (a leftover on top of the last version, and one beside it)
+        assert_eq!(ordered(&with(&[("x", Some("c")), ("y", Some("b"))]), &[("c", 3)], None, &[]), "x|cba|y");
+        // (HEAD moved back to a, then an rm: deeper versions from before don't count, recorded or under one that is)
+        assert_eq!(ordered(&with(&[("m", Some("a"))]), &[("c", 3), ("m", 5)], None, &[]), "|ma|cb");
+        assert_eq!(ordered(&abc, &[("a", 4), ("c", 3)], None, &[]), "|a|cb");
+        // (moved back with nothing recorded of the later ones: doubtful, unless that repair saw them)
+        assert_eq!(ordered(&abc, &[("a", 4)], None, &[]), "cb|a|");
+        assert_eq!(ordered(&abc, &[], Some(("a", 4, &["b"])), &[]), "|a|cb");
+        assert_eq!(ordered(&with(&[("m", Some("a"))]), &[], Some(("a", 4, &["b"])), &[]), "m|a|cb");
+        // (what it left aside stays aside once HEAD moved on, but what is made from the last version is never aside)
+        assert_eq!(ordered(&with(&[("m", Some("a")), ("n", Some("m"))]), &[("m", 5)], Some(("a", 4, &["b"])), &[]), "n|ma|cb");
+        assert_eq!(ordered(&abc, &[("b", 5)], Some(("a", 4, &["b"])), &[]), "c|ba|");
+        // (two at one generation, one made from the other or not)
+        assert_eq!(ordered(&with(&[("z", Some("a"))]), &[("b", 2), ("z", 2)], None, &[]).chars().last(), Some('?'));
+        assert_eq!(ordered(&abc, &[("b", 5), ("c", 5)], None, &[]).chars().last(), Some('?'));
+        // (a later version that is gone: the one before it is known only when no generation is missing between them)
+        assert_eq!(ordered(&abc, &[("c", 3), ("gone", 4)], None, &[]), "|cba|");
+        assert_eq!(ordered(&abc, &[("c", 3), ("gone", 5)], None, &[]), "|cba|?");
+        // (an older client's base: on the line it says nothing new, off it it may be later)
+        assert_eq!(ordered(&with(&[("y", Some("a"))]), &[("c", 3)], None, &["a", "y"]), "y|cba|");
+        // (nothing recorded; a parent that is gone)
+        assert_eq!(ordered(&abc, &[], None, &["c"]), "||cba");
+        assert_eq!(ordered(&[("b", Some("gone"))], &[("b", 2)], None, &[]), "|b|");
+        // (HEAD moved back to a; what was then left on c, a folder's merge that failed say, wasn't HEAD later)
+        assert_eq!(ordered(&with(&[("x", Some("c"))]), &[("a", 4), ("c", 3)], None, &[]), "|a|xcb");
+        assert_eq!(ordered(&with(&[("x", Some("c"))]), &[], Some(("a", 4, &["b"])), &[]), "|a|xcb");
+        // (above the last version at any depth)
+        assert_eq!(ordered(&with(&[("x", Some("c"))]), &[("b", 2)], None, &[]), "xc|ba|");
+    }
+
+    #[test]
+    fn what_cannot_be_known_is_in_doubt_until_a_person_chose() {
+        let abc = [("a", None), ("b", Some("a")), ("c", Some("b"))];
+        let id = |s: &str, n| Some((s.to_string(), n));
+        let doubt = |passed: &[&str], more: Recorded| ordered_with(&abc, &[], Some(("c", 3, passed)), &[], more).ends_with('?');
+        assert!(!doubt(&[], Recorded::default()));
+        // (a repair that may have moved HEAD: back, to the same one, or before the last record)
+        let next = |s: &str, n| Recorded { next: vec![(s.to_string(), n)], ..Default::default() };
+        assert!(doubt(&[], next("a", 4)) && !doubt(&[], next("c", 4)) && !doubt(&[], next("a", 3)));
+        // (the HEAD found shows that it didn't)
+        assert!(!doubt(&[], Recorded { now: id("c", 3), ..next("a", 4) }));
+        // (the generation of a damaged HEAD)
+        assert!(doubt(&[], Recorded { head: Some(4), ..Default::default() }));
+        assert!(!doubt(&[], Recorded { head: Some(3), ..Default::default() }));
+        // (it may have, and its version is gone: HEAD says so, or a folder recorded it)
+        assert!(doubt(&[], Recorded { now: id("gone", 4), ..next("gone", 4) }));
+        assert_eq!(ordered_with(&abc, &[("c", 3), ("gone", 4)], None, &[], next("gone", 4)), "|cba|?");
+        assert_eq!(ordered_with(&abc, &[("c", 3), ("gone", 4)], None, &[], next("a", 2)), "|cba|");
+        // (a HEAD with a generation below a recorded one, readable or not)
+        assert!(doubt(&[], Recorded { now: id("b", 2), ..Default::default() }) && doubt(&[], Recorded { head: Some(2), ..Default::default() }));
+        // (the version a repair went back to is gone: the last one here is what a person passed over)
+        assert_eq!(ordered(&abc, &[("c", 3)], Some(("gone", 4, &["c"])), &[]), "|cba|?");
+        // (the same in a volume with no records of what is in it)
+        let none = |more: Recorded| ordered_with(&abc, &[], None, &["c"], more).ends_with('?');
+        assert!(!none(Recorded::default()) && none(next("a", 4)));
+        assert!(none(Recorded { now: id("gone", 7), ..Default::default() }) && !none(Recorded { now: id("gone", 4), ..Default::default() }));
+        assert!(none(Recorded { head: Some(4), ..Default::default() }) && !none(Recorded { head: Some(3), ..Default::default() }));
+        // (records and snapshots that can't be read)
+        let unread = || Recorded { unread: vec!["bases/k.json".into()], ..Default::default() };
+        assert!(doubt(&[], unread()) && !doubt(&["bases/k.json"], unread()));
+        let lost = |at: &[(&str, u64)]| { let mut r = Recorded { lost: vec!["l".into()], ..Default::default() }; for (i, g) in at { r.add(i, *g) } r };
+        assert!(doubt(&[], lost(&[])) && doubt(&[], lost(&[("l", 4)])) && !doubt(&[], lost(&[("l", 2)])) && !doubt(&["l"], lost(&[])));
+        // (a HEAD that can be read says itself what was last: what else is there wasn't, but for its own snapshot unread)
+        let now = |s: &str, n, more: Recorded| ordered_with(&abc, &[], None, &["c"], Recorded { now: id(s, n), ..more });
+        assert_eq!(now("b", 2, unread()), "|ba|c");
+        assert_eq!(now("b", 2, lost(&[])), "|ba|c");
+        assert_eq!(now("l", 3, lost(&[("b", 2)])), "c|ba|?");
+        assert_eq!(now("gone", 3, lost(&[("b", 2)])), "|ba|c");
+        assert_eq!(Recorded { next: vec![("a".into(), 9)], head: Some(4), ..Default::default() }.last(), 9);
+    }
+
+    /// 20,000 versions, one repaired back to every 100th: no time to speak of.
+    #[test]
+    fn a_long_history_is_put_in_order_quickly() {
+        let id = |n: u64| format!("{n:064}");
+        let parents: BTreeMap<String, Option<String>> = (1..=20_000).map(|n| (id(n), (n > 1).then(|| id(n - 1)))).collect();
+        let mut rec = Recorded::default();
+        for n in (100..=20_000).step_by(100) {
+            rec.add(&id(n), n);
+        }
+        rec.add(&id(50), 20_001);
+        let mut c: Vec<Cand> = (1..=20_000).map(|n| cand(&id(n), n, n < 20_000, false, 0)).collect();
+        rank(&mut c);
+        let t = std::time::Instant::now();
+        let o = order(&c, &parents, &rec);
+        assert_eq!((o.newer.len(), o.sure.len(), o.rest.len()), (0, 50, 19_950));
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
     }
 
     #[test]

@@ -2753,7 +2753,7 @@ s3() { python3 -I "$ROOT/s3.py" "$@"; }
 headsnap() { $B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])'; }
 jget() { python3 -c 'import json,sys
 v=json.load(open(sys.argv[1]))
-for k in sys.argv[2].split("."): v=v.get(k) if isinstance(v,dict) else None
+for k in sys.argv[2].split("."): v=v.get(k) if isinstance(v,dict) else v[int(k)] if isinstance(v,list) and k.isdigit() and int(k)<len(v) else None
 print("" if v is None else v)' "$@"; }
 sethead() { printf '%s' "$1" > head.new && s3 put HEAD head.new; }
 # (HEAD's bytes are what they were: a dry run, a refusal or an exit 5 wrote nothing)
@@ -2796,15 +2796,19 @@ itemrh1() { # a HEAD of garbage: every command exits 5; repair-head is a dry run
   grep -q "nothing to repair" out.txt && same_head head.ok || fail "a repair of a good HEAD wrote it"
 }
 
-itemrh2() { # HEAD naming a snapshot the volume doesn't have: exit 5; the repair's generation is above the broken one's
+itemrh2() { # HEAD naming a snapshot the volume doesn't have: exit 5; the repair's generation is above the broken one's. The
+            # version before it is taken if no generation is missing between them; else a person chooses (#1272)
   echo two > A/two && expect 0 $B push A || return 1
   local s2; s2=$(headsnap) || { fail "status failed"; return 1; }
-  sethead "{\"snapshot\":\"$(printf 'f%.0s' $(seq 64))\",\"generation\":7,\"host\":\"x\",\"time\":1}" || { fail "writing HEAD failed"; return 1; }
+  sethead "{\"snapshot\":\"$(printf 'f%.0s' $(seq 64))\",\"generation\":3,\"host\":\"x\",\"time\":1}" || { fail "writing HEAD failed"; return 1; }
   all_exit5 "a HEAD naming an absent snapshot" || return 1
   expect 0 $B --json repair-head || return 1
   [ "$(jget out.txt head_found.state)" = absent-snapshot ] || { fail "the dry run says HEAD is $(jget out.txt head_found.state)"; return 1; }
   expect 0 $B repair-head --apply || return 1
-  [ "$(headsnap)" = "$s2" ] && [ "$(gen)" = 8 ] || fail "after the repair HEAD is $(headsnap) generation $(gen), wanted $s2 generation 8"
+  [ "$(headsnap)" = "$s2" ] && [ "$(gen)" = 4 ] || { fail "after the repair HEAD is $(headsnap) generation $(gen), wanted $s2 generation 4"; return 1; }
+  sethead "{\"snapshot\":\"$(printf 'f%.0s' $(seq 64))\",\"generation\":7,\"host\":\"x\",\"time\":1}" && cp head.new head.bad || return 1
+  expect 1 $B --json repair-head --apply && same_head head.bad && [ "$(jget out.txt choose_from.0.snapshot)" = "$s2" ] && grep -q "generation 7" err.txt || { fail "with versions missing before HEAD's, the repair wrote HEAD or doesn't say why it stopped"; return 1; }
+  expect 0 $B repair-head --apply --snapshot "$s2" && [ "$(headsnap)" = "$s2" ] && [ "$(gen)" = 8 ] || fail "after --snapshot HEAD is $(headsnap) generation $(gen), wanted $s2 generation 8"
 }
 
 itemrh3() { # HEAD deleted while the volume has snapshots: a push exits 5 instead of starting a new history
@@ -2921,7 +2925,172 @@ itemrh7() { # HEAD moved by another writer between repair-head's read and its wr
     [ $rc = 3 ] || { tail -n 3 rh.err; fail "with HEAD $how and moved meanwhile, --apply exited $rc, wanted 3"; return 1; }
     [ "$(jget rh.json applied)" = False ] && [ "$(jget rh.json error)" = stale ] || { fail "with HEAD $how: $(head -c 300 rh.json)"; return 1; }
     same_head racer.head || { fail "with HEAD $how, the repair overwrote the other writer's HEAD"; return 1; }
+    # (nothing says that this repair may have moved HEAD: the next one doesn't ask about it, #1272)
+    s3 get LAST_EDIT | python3 -c 'import json,sys; sys.exit(bool(json.load(sys.stdin).get("next")))' || { fail "with HEAD $how, the repair that didn't move HEAD left its intent"; return 1; }
   done
+}
+
+itemrn1() { # (#1272) the version of an rm, a restore or a repair is known to have been HEAD: repair-head takes it. With no
+            # record of it (an older client's rm) it can't be told from a push that never became HEAD: --apply and the
+            # dry run stop, HEAD as it was, and list it and the version before with their files and bytes; --snapshot
+            # takes either
+  local s1 s2 v c rc; echo two > A/two && expect 0 $B push A || return 1; s1=$(headsnap)
+  for v in "rm two" "restore two"; do
+    expect 0 $B $v && s2=$(headsnap) && sethead garbage || return 1
+    expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s2" ] || { fail "the repair after $v didn't take its version"; return 1; }
+  done
+  expect 0 $B sync A && s1=$(headsnap) && expect 0 $B rm two && s2=$(headsnap) && s3 delete LAST_EDIT && sethead garbage && cp head.new head.bad || return 1
+  for c in "repair-head" "repair-head --apply" "repair-head --verify=index"; do
+    $B --json $c > rh.json 2> rh.err; rc=$?
+    [ $rc = 1 ] && same_head head.bad || { fail "$c with no record of the rm exited $rc, or wrote HEAD"; return 1; }
+    python3 - "$s2" "$s1" rh.json $(find A ! -type d | wc -l) $(find A -type f -printf '%s\n' | paste -sd+ | bc) <<'PY' || { head -c 900 rh.json; fail "$c doesn't list the two versions"; return 1; }
+import json,sys
+v=json.load(open(sys.argv[3])); a,b=v["choose_from"]
+assert [a["snapshot"],b["snapshot"]]==sys.argv[1:3] and a["generation"] is None and b["generation"]>1
+files,size=map(int,sys.argv[4:])
+assert (b["files"],b["bytes"],a["files"],a["bytes"])==(files,size,files-1,size-4) and a["time"]>0 and v["applied"] is False, (a,b)
+assert v["ambiguous"]==[b] and not v.get("chosen"), v
+PY
+  done
+  $B repair-head > rh.txt 2> rh.err; grep "$s1" rh.txt | grep -q "file(s).*HEAD named it, generation" && grep "$s2" rh.txt | grep -q "not known" && grep -q -- "--snapshot" rh.err \
+    || { cat rh.txt; fail "the text doesn't list both, or doesn't name --snapshot"; return 1; }
+  expect 0 $B repair-head --apply --snapshot "$s2" && [ "$(headsnap)" = "$s2" ] || { fail "--snapshot didn't take the newest"; return 1; }
+  # (what a person chose is known from then on: a HEAD that breaks again right after)
+  sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s2" ] || { fail "a second repair didn't take the version chosen before"; return 1; }
+  expect 0 $B repair-head --apply --snapshot "$s1" && [ "$(headsnap)" = "$s1" ] \
+    || { fail "--snapshot doesn't take the one it names"; return 1; }
+  # (a record that can't be read may name a later version)
+  echo '{"snap' > rec && s3 put LAST_EDIT rec && sethead garbage && cp head.new head.bad || return 1
+  expect 1 $B repair-head --apply && same_head head.bad && grep -q "can't be read" err.txt || { fail "with a damaged record, the repair wrote HEAD or doesn't say why it stopped"; return 1; }
+  expect 0 $B repair-head --apply --snapshot "$s1" && sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s1" ] || fail "the choice didn't replace the damaged record"
+}
+
+# (a push of folder $1 killed when its snapshot is saved and HEAD isn't moved: $left)
+leftover() {
+  local pid i; snapids > n0; rm -f pause.*
+  SBCLOUD_TEST_PAUSE_AFTER_BACKUP=$PWD/pause $SBH push "$1" > /dev/null 2>&1 & pid=$!
+  for i in $(seq 1 300); do [ -e pause.ready ] && break; sleep 0.1; done
+  kill -9 $pid; wait $pid 2> /dev/null; [ -e pause.ready ] || { fail "the push of $1 never reached the pause"; return 1; }
+  left=$(snapids | comm -13 n0 -); [ -n "$left" ] || { fail "the killed push of $1 left no snapshot"; return 1; }
+}
+itemrn2() { # (#1272) what a push killed after its backup leaves, one deeper than HEAD. A sub-path folder's has only that
+            # folder's files: never chosen, nor taken when named. A whole folder's can't be told from a version whose record
+            # is missing: a person chooses, and isn't asked about the same one again
+  needhooks || return 1
+  local s1 left; expect 0 $B pull d --to S && s1=$(headsnap) || return 1
+  echo more > S/more; leftover S && [ "$(headsnap)" = "$s1" ] && sethead garbage && cp head.new head.bad || return 1
+  expect 1 $B repair-head --apply --snapshot "$left" && same_head head.bad && grep -q "sub-path folder's own backup" err.txt || { fail "a sub-path folder's backup was taken as HEAD"; return 1; }
+  $B --json repair-head --apply > rh.json 2> rh.err && [ "$(headsnap)" = "$s1" ] && [ "$(jget rh.json part_snapshots)" = 1 ] || { tail -n 3 rh.err; fail "after a killed sub-path push the repair didn't take HEAD's version"; return 1; }
+  expect 0 $B push S && expect 0 $B pull --to P && cmp -s P/x A/x && [ "$(cat P/d/more)" = more ] && s1=$(headsnap) || { fail "after the repair the volume isn't whole"; return 1; }
+  # (that push saved the sub-path's own backup and then the version made of it: HEAD's is the second)
+  sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s1" ] || { fail "after a sub-path push the repair didn't take its version"; return 1; }
+  rm P/x; leftover P && [ "$(headsnap)" = "$s1" ] && sethead garbage && cp head.new head.bad || return 1
+  $B --json repair-head --apply > rh.json 2> rh.err && { fail "repair-head took $(jget rh.json chosen.snapshot), HEAD was $s1"; return 1; }
+  same_head head.bad && python3 -c 'import json,sys
+a,b=json.load(open(sys.argv[1]))["choose_from"]
+sys.exit(not (a["snapshot"]==sys.argv[2] and b["snapshot"]==sys.argv[3] and a["files"]==b["files"]-1))' rh.json "$left" "$s1" || { head -c 900 rh.json; fail "the refusal wrote HEAD, or doesn't list both"; return 1; }
+  expect 0 $B repair-head --apply --snapshot "$s1" && sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s1" ] || { fail "a second repair didn't take the version chosen before"; return 1; }
+  expect 0 $B push P && expect 1 $B cat x || fail "the push after the repair didn't reach HEAD"
+}
+
+itemrn3() { # (#1272) records name the version HEAD named last: after a repair to an older version, that one or the rm made on it,
+             # not the deeper ones from before; after a merge, the merge, though no folder's record is left. A pull --rev of
+             # what a killed push left doesn't make it one; an older client's records (no head) still count
+  needhooks || return 1
+  local s1 s2 left i k; s1=$(headsnap); expect 0 $B pull d --to S || return 1
+  for i in 2 3; do echo $i > A/f$i && expect 0 $B push A || return 1; done
+  takes() { # WHAT: with HEAD broken, --apply takes the snapshot it named
+    s2=$(headsnap); sethead garbage && $B repair-head --apply > rh.txt 2> rh.err && [ "$(headsnap)" = "$s2" ] || { tail -n 3 rh.err; fail "after $1, the repair didn't take HEAD's version"; return 1; }; }
+  takes "a push" && expect 0 $B repair-head --apply --snapshot "$s1" && [ "$(headsnap)" = "$s1" ] && takes "a repair to an older version" && expect 0 $B rm x && takes "an rm on it" || return 1
+  expect 0 $B pull --to C && expect 0 $B pull --to D && echo c > C/c && echo d > D/d2 && expect 0 $B push C && expect 0 $B sync D || return 1
+  for k in $(s3 list bases/ | cut -d' ' -f1); do s3 delete "$k" || return 1; done
+  takes "a merge" && expect 0 $B sync D && expect 0 $B pull d --to S && s2=$(headsnap) || return 1
+  echo more > D/more; leftover D || return 1
+  # (HEAD's list of index files doesn't have the killed push's: a repair's lists them all, and the pull can read it then)
+  sethead garbage && expect 0 $B repair-head --apply --snapshot "$s2" && expect 0 $B pull --rev "$left" --to look && takes "a pull --rev of what a killed push left" || return 1
+  s3 delete LAST_EDIT && sethead garbage && cp head.new head.bad || return 1
+  $B --json repair-head --apply > rh.json 2> /dev/null && { fail "repair-head took what a killed push left"; return 1; }
+  same_head head.bad && grep -q "$left" rh.json && expect 0 $B repair-head --apply --snapshot "$s2" || { fail "the refusal wrote HEAD, or doesn't name both"; return 1; }
+  s3 delete LAST_EDIT && expect 0 $B sync D && echo e > D/e && expect 0 $B push D || return 1
+  for k in $(s3 list bases/ | cut -d' ' -f1); do
+    s3 get "$k" | python3 -c 'import json,sys; v=json.load(sys.stdin); del v["head"]; print(json.dumps(v))' > rec && s3 put "$k" rec || { fail "a record without a head field"; return 1; }
+  done
+  takes "a push by an older client"
+}
+
+itemrn4() { # (#1272) what a repair can't know it asks about, HEAD as it was, and once a person chose it doesn't ask again:
+             # a repair to an older version that was killed before it recorded that; a damaged HEAD with a later generation;
+             # a folder's record or a snapshot that can't be read. Every snapshot above the last recorded version is listed
+  needhooks || return 1
+  local s1 s2 s3 left pid i k; s1=$(headsnap)
+  for i in 2 3; do echo $i > A/f$i && expect 0 $B push A || return 1; done; s2=$(headsnap)
+  asks() { # WHY: says so, lists HEAD's version $s2 too, and takes it when named; then a second break is repaired without asking
+    cp head.new head.bad; $B --json repair-head --apply > rh.json 2> rh.err && { fail "repair-head took $(jget rh.json chosen.snapshot) by itself: $1"; return 1; }
+    same_head head.bad && grep -q "$1" rh.err && grep -q "$s2" rh.err || { tail -n 3 rh.err; fail "the refusal wrote HEAD, or doesn't say '$1' and name $s2"; return 1; }
+    expect 0 $B repair-head --apply --snapshot "$s2" && sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s2" ] || { fail "asked again after a choice, or took another: $1"; return 1; }; }
+  sethead garbage; SBCLOUD_TEST_PAUSE_BEFORE_RECORD=$PWD/pause $SBH repair-head --apply --snapshot "$s1" > /dev/null 2>&1 & pid=$!
+  for i in $(seq 1 300); do [ -e pause.ready ] && break; sleep 0.1; done
+  kill -9 $pid; wait $pid 2> /dev/null; [ "$(headsnap)" = "$s1" ] || { fail "the repair never reached the pause"; return 1; }
+  sethead garbage && $B repair-head > rh.txt 2> /dev/null; grep -q "$s1.*file(s)" rh.txt || { fail "HEAD's version, which a repair went back to, isn't listed"; return 1; }
+  asks "a repair was about to move HEAD to ${s1:0:8}" || return 1
+  # (records that can't be read for a moment are read again; when that doesn't help, the repair stops, also with --snapshot)
+  sethead garbage && cp head.new head.bad || return 1
+  for k in "" "--snapshot $s1"; do
+    SBCLOUD_TEST_RECORD_READ_ERRORS=99 expect 1 $SBH repair-head --apply $k && same_head head.bad && grep -q "can't be read now" err.txt || { fail "with the records unread, repair-head --apply $k wrote HEAD or gave no reason"; return 1; }
+  done
+  SBCLOUD_TEST_RECORD_READ_ERRORS=2 expect 0 $SBH repair-head --apply && [ "$(headsnap)" = "$s2" ] || { fail "a record read at the second try didn't count"; return 1; }
+  # (that repair was recorded, and its record is damaged: any version down the line can have been HEAD last)
+  expect 0 $B repair-head --apply --snapshot "$s1" && echo '{"snap' > rec && s3 put LAST_EDIT rec && sethead garbage || return 1
+  $B repair-head > rh.txt 2> /dev/null; grep -q "$s1.*file(s)" rh.txt || { fail "a version two before the last recorded one isn't listed"; return 1; }
+  asks "can't be read (LAST_EDIT)" || return 1
+  i=$(gen); sethead "{\"snapshot\":5,\"generation\":$((i + 40))}" && asks "the damaged HEAD has generation $((i + 40))" && [ "$(gen)" -gt $((i + 40)) ] || { fail "the generation went back to $(gen)"; return 1; }
+  echo '{"base' > rec && s3 put bases/k.json rec && sethead garbage && asks "can't be read (bases/k.json)" && s3 delete bases/k.json || return 1
+  # (a version without a record, and what a killed push left on top of it: both, and the recorded one)
+  s3 get LAST_EDIT > edit && expect 0 $B rm x && s3=$(headsnap) && s3 put LAST_EDIT edit && expect 0 $B pull --to P && s3 delete bases/$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["client"])' "$HOME/.sb-cloud/$SBCLOUD_NAME.json" "$PWD/P").json || return 1
+  echo p > P/p && leftover P && sethead garbage || return 1
+  $B --json repair-head > rh.json 2> /dev/null; [ "$(for i in 0 1 2 3; do jget rh.json choose_from.$i.snapshot; done | xargs)" = "$left $s3 $s2" ] || { fail "the list isn't the killed push's, the rm's and the recorded one: $(head -c 600 rh.json)"; return 1; }
+  asks "nothing shows that HEAD named the newest" || return 1
+  # (a later version whose snapshot file is damaged)
+  k=$(s3 list repo/snapshots/ | awk '{print $1}' | grep "$s3") && s3 put "$k" rec && expect 0 $B sync A && sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s2" ] || { fail "a snapshot passed over before, damaged since, isn't passed over"; return 1; }
+  expect 0 $B rm f2 && k=repo/snapshots/$(headsnap) && s3 put "$k" rec && sethead garbage && asks "can't be read, and it may be a later version"
+}
+
+itemrn5() { # (#1272) a volume that only older clients wrote: its newest snapshot is taken when it is a folder's base and alone at
+             # its depth, else a person chooses; so too after a repair of it that was killed. A HEAD that can be read settles
+             # it. A command that records late doesn't write over a later one's record
+  needhooks || return 1
+  local s1 s2 left pid i k; s1=$(headsnap)
+  for i in 2 3; do echo $i > A/f$i && expect 0 $B push A || return 1; done; s2=$(headsnap)
+  older() { # the volume's records as an older client's
+    s3 delete LAST_EDIT > /dev/null 2>&1
+    for k in $(s3 list bases/ | cut -d' ' -f1); do
+      s3 get "$k" | python3 -c 'import json,sys; v=json.load(sys.stdin); v.pop("head", 0); print(json.dumps(v))' > rec && s3 put "$k" rec || return 1
+    done; }
+  asked() { # WHY ID...: stops, naming the ids
+    local why=$1 id; shift; cp head.new head.bad
+    $B repair-head --apply > rh.txt 2> rh.err && { fail "repair-head took $(headsnap) by itself: $why"; return 1; }
+    same_head head.bad && grep -q "$why" rh.err || { tail -n 3 rh.err; fail "the refusal wrote HEAD, or doesn't say '$why'"; return 1; }
+    for id in "$@"; do grep -q "$id" rh.txt || { fail "$id isn't listed: $why"; return 1; }; done; }
+  older && sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s2" ] || { fail "a folder's base alone at its depth wasn't taken"; return 1; }
+  older && sethead garbage; rm -f pause.*
+  SBCLOUD_TEST_PAUSE_BEFORE_RECORD=$PWD/pause $SBH repair-head --apply --snapshot "$s1" > /dev/null 2>&1 & pid=$!
+  for i in $(seq 1 300); do [ -e pause.ready ] && break; sleep 0.1; done
+  kill -9 $pid; wait $pid 2> /dev/null; [ "$(headsnap)" = "$s1" ] || { fail "the repair never reached the pause"; return 1; }
+  sethead garbage && asked "a repair was about to move HEAD" "$s1" "$s2" && expect 0 $B repair-head --apply --snapshot "$s2" || return 1
+  echo x > A/more; leftover A && older && sethead garbage && asked "nothing shows that HEAD named the newest" "$left" "$s2" && expect 0 $B repair-head --apply --snapshot "$s2" || return 1
+  # (two at one depth: that one, some folder's base after a pull --rev, and an rm)
+  expect 0 $B pull --rev "$left" --to look && expect 0 $B rm x && s1=$(headsnap) && older && sethead garbage && asked "nothing shows that HEAD named the newest" "$left" "$s1" "$s2" || return 1
+  # (HEAD can be read: the snapshot it names is gone, and what killed pushes left, one of them damaged, isn't asked about)
+  expect 0 $B repair-head --apply --snapshot "$s1" && rm -rf A && expect 0 $B pull --to A && echo y > A/more && leftover A && s3 put "repo/snapshots/$left" rec && leftover A || return 1
+  i=$(gen); s3 get HEAD | sed "s/$s1/$(printf 'f%.0s' $(seq 64))/; s/\"generation\": *$i/\"generation\":$((i + 1))/" > head.new && s3 put HEAD head.new && s3 delete "bases/none.json" > /dev/null 2>&1
+  expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s1" ] || { fail "a HEAD that can be read didn't settle it"; return 1; }
+  # (an rm that records after a later rm)
+  echo a > A/a1 && echo b > A/a2 && rm A/more && expect 0 $B sync A || return 1; rm -f pause.*
+  SBCLOUD_TEST_PAUSE_BEFORE_RECORD=$PWD/pause $SBH rm a1 > /dev/null 2>&1 & pid=$!
+  for i in $(seq 1 300); do [ -e pause.ready ] && break; sleep 0.1; done
+  expect 0 $B rm a2 && s2=$(headsnap) && touch pause.go && wait $pid && s3 get LAST_EDIT | grep -q "$s2" || { fail "an earlier rm's record replaced a later one's"; return 1; }
+  # (and what was left aside by the repairs above, an older client's base and a damaged snapshot, stays so after an rm)
+  sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$s2" ] || fail "after an rm it was asked again about what a repair had left aside"
 }
 
 itemhs1() { # (#1041) SBCLOUD_HOST is the host id in HEAD, the bases/ record and a keep-both conflict name; an invalid
@@ -4403,9 +4572,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5})"

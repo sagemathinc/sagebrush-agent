@@ -143,28 +143,28 @@ enum Cmd {
     /// Files changed between two versions: REV is HEAD, HEAD~N, a snapshot id, or base:DIR (what DIR last matched).
     /// Default: base:. (or HEAD~1) to HEAD — "what did the others change since I last synced"
     Diff { from: Option<String>, to: Option<String> },
-    /// For a broken HEAD (exit 5): find the newest snapshot that verifies and, with --apply, move HEAD to it by
+    /// For a broken HEAD (exit 5): find the version that HEAD named last and, with --apply, move HEAD to it by
     /// compare-and-swap. A dry run by default; nothing is ever deleted or rewritten
     ///
-    /// "Newest" is by position in history, not by clock: a snapshot's depth along its parents is the generation it
-    /// was committed at, since every HEAD move makes a child of the HEAD before it. Candidates are tried deepest
-    /// first; at equal depth, one with children (it was HEAD) comes first, then one a folder registered as its base
-    /// in bases/ (it was HEAD), then the later time. A candidate that fails verification is skipped for the next, and
-    /// the output says why.
+    /// Folders record in bases/ which version HEAD named, with its generation, at each pull and push; rm, restore and
+    /// repair-head do in LAST_EDIT. The one with the highest generation is chosen or, when it fails verification, the
+    /// newest before it that verifies. The output says why any was rejected.
     ///
-    /// A snapshot with no children that no folder registered may be from a push that lost the race for HEAD. If the
-    /// chosen snapshot is one of those and another of the same depth also verifies, both are named and --apply
-    /// refuses (exit 1) until --snapshot chooses one.
+    /// A snapshot made on top of that one may be a version whose record is missing, or one HEAD never named: a push that
+    /// was refused, killed or lost the race for HEAD leaves one. They are listed then (time, files, bytes), and nothing is
+    /// done (exit 1) until --snapshot chooses one. So too when the records don't show what HEAD named last. In a volume
+    /// with no such records (an older sb-cloud's), the newest by position in history is chosen if it is some folder's
+    /// base and alone at its position, and listed for a person to choose if not.
     ///
-    /// The new HEAD's generation is one more than both the broken HEAD's (when readable) and the deepest snapshot's
-    /// depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or the choice is ambiguous, 3 HEAD changed
+    /// The new HEAD's generation is one more than the broken HEAD's (when readable), every recorded one and the deepest
+    /// snapshot's depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or a person has to choose, 3 HEAD changed
     /// meanwhile.
     RepairHead {
         /// Move HEAD (without it, only say what would be done)
         #[arg(long)] apply: bool,
         /// full: every object a snapshot uses read and checked; index: its trees, and its packs present at their size
         #[arg(long, value_enum, default_value = "full")] verify: repair::Verify,
-        /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the newest that verifies
+        /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the last version that verifies
         #[arg(long)] snapshot: Option<String>,
     },
 }
@@ -774,6 +774,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
             match reread(meta.content_length(), || async { op.read_with("HEAD").if_match(&etag).await }).await {
                 Ok(buf) => {
                     let head = parse_head(&buf.to_vec()).map_err(|e| HeadProblem(format!("HEAD can't be read: {e:#}")))?;
+                    saw_head(&head);
                     return Ok(HeadRef { head: Some(head), etag: Some(etag) });
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
@@ -795,6 +796,16 @@ fn head_is(op: &opendal::Operator, etag: Option<&str>) -> Result<bool> {
     })
 }
 
+/// The newest HEAD this process saw (read, or moved to): what its records in `bases/` say of HEAD (#1272).
+static HEAD_SEEN: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
+
+fn saw_head(h: &Head) {
+    let mut seen = HEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.as_ref().is_none_or(|(g, _)| *g < h.generation) {
+        *seen = Some((h.generation, h.snapshot.clone()));
+    }
+}
+
 /// Ok(false): someone moved HEAD first (412).
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
     progress::phase("commit");
@@ -807,7 +818,10 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
             None => w.if_not_exists(true).await,
         };
         match r {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                saw_head(new);
+                Ok(true)
+            }
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
             Err(e) => Err(anyhow!("HEAD write: {e}")),
         }
@@ -1052,7 +1066,7 @@ impl std::fmt::Display for Busy {
 impl std::error::Error for Busy {}
 
 /// Records the folder's new base locally, and in the volume's base registry: `bases/<client>.json` = {base, host,
-/// time}.  Retention (slice 3) must keep every registered base (of folders seen recently), since a three-way merge
+/// time, head}.  Retention (slice 3) must keep every registered base (of folders seen recently), since a three-way merge
 /// needs it; a folder whose base is gone falls back to a two-way merge, where every difference is a conflict.  The
 /// registry holds no local paths.
 fn set_state(c: &Conf, dir: &Path, f: FolderState) -> Result<()> {
@@ -1078,7 +1092,10 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     //  lock is taken, so no network call holds it)
     let registered = if is_partial(&f) { f.prefix_base.clone() } else { Some(f.base.clone()) };
     if let (Ok(op), Some(base), false) = (c.op(), registered, browser_layout()) {
-        let mut rec = serde_json::json!({"base": base, "host": host(), "time": now()});
+        // (and HEAD as this process saw it last, which `repair-head` goes by (#1272). The base doesn't say it: it can be a
+        //  version HEAD never named, from a pull --rev, or this folder's own backup in a merge)
+        let head = HEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(g, snap)| serde_json::json!({"snapshot": snap, "generation": g}));
+        let mut rec = serde_json::json!({"base": base, "host": host(), "time": now(), "head": head});
         if let (true, Some(p)) = (is_partial(&f), &f.prefix) {
             rec["prefix"] = serde_json::Value::String(p.clone());
         }
@@ -1554,7 +1571,8 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         None => opts.parent_opts.force = true,
     }
     let source = PathList::from_string(source_root(dir)?).map_err(|e| anyhow!("{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
-    let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
+    // (a sub-path folder's backup holds only its part of the volume and is never a version: marked so)
+    let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags(if root == VOL { "sbcloud" } else { "sbcloud,part" }).map_err(|e| anyhow!("{e}"))?
         .to_snapshot().map_err(|e| anyhow!("{e}"))?;
     trace(if plan { "backup: dry run" } else { "backup" });
     // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone: the
@@ -2547,6 +2565,8 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         }
     };
     let _ = std::fs::remove_file(&marker);
+    #[cfg(feature = "test-index-hooks")]
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
     // (refused as empty first, which changes no state; said to be emptied only when it is still the folder that was read)
     if fail_on_empty() {
         check_empty(s, dir, hs.as_deref(), VOL, Some(&snap), out)?;
@@ -3155,6 +3175,8 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         return Ok(Ok(()));
     }
     let ours = backup_at(s, dir, &root, Some(pb), false, hash)?;
+    #[cfg(feature = "test-index-hooks")]
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
     if let Some(lost) = lost(dir, false) {
         // (gone since its walk: its own mode and time, which the version needs, can't be read any more)
         return Err(lost.into());
@@ -4755,6 +4777,60 @@ fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
 
 // ---------- step 2: tree edits (no data re-read, every blob reused) ----------
 
+/// Changes the volume's `LAST_EDIT` to what `change` makes of it (null when it is missing or damaged; None: leave it).
+pub(crate) fn edit_record(op: &opendal::Operator, change: impl Fn(&serde_json::Value) -> Option<serde_json::Value>) -> Result<()> {
+    let read = || rt().block_on(async {
+        let etag = match op.stat("LAST_EDIT").await {
+            Ok(m) => m.etag().map(str::to_string),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok((serde_json::Value::Null, None)),
+            Err(e) => return Err(e),
+        };
+        let read = op.read_with("LAST_EDIT");
+        let b = match &etag { Some(e) => read.if_match(e).await, None => read.await }?;
+        Ok((serde_json::from_slice(&b.to_vec()).unwrap_or_default(), etag))
+    });
+    let mut last = anyhow!("it kept changing");
+    for n in 0..5 {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100 * n));
+        }
+        // (an error can be another command's write between the two requests: read again, never written over)
+        let done = read().map_err(anyhow::Error::from).and_then(|(old, etag)| match change(&old) {
+            Some(new) => cas_obj(op, "LAST_EDIT", &new, etag.as_deref()),
+            None => Ok(true),
+        });
+        match done {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Records in the volume's `LAST_EDIT` that HEAD was moved to `new` by something that leaves no folder's record there (rm,
+/// restore, repair-head), or before one does (a merge): `repair-head` goes by it (#1272). Written after HEAD moved, and
+/// never over the record of a later move. `passed_over`: what `repair-head` left aside when it moved HEAD (None: not a repair).
+pub(crate) fn record_edit(op: &opendal::Operator, new: &Head, passed_over: Option<Vec<String>>, out: &mut Out) {
+    #[cfg(feature = "test-index-hooks")]
+    test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECORD");
+    let done = edit_record(op, |old| {
+        if old["generation"].as_u64().is_some_and(|g| g >= new.generation) {
+            return None;
+        }
+        // (what earlier repairs left aside, and a later one that is about to move HEAD, stay)
+        let next: Vec<_> = old["next"].as_array().into_iter().flatten().filter(|n| n["generation"].as_u64().is_some_and(|g| g > new.generation)).collect();
+        Some(serde_json::json!({
+            "snapshot": new.snapshot, "generation": new.generation, "host": new.host, "time": new.time, "repair": passed_over.is_some(),
+            "passed_over": passed_over.clone().unwrap_or_else(|| repair::strings(&old["passed_over"])), "next": next,
+        }))
+    });
+    if let Err(e) = done {
+        out.say(format!("(HEAD moved, but LAST_EDIT, which says so to repair-head, couldn't be written: {})", redact::scrub(&format!("{e:#}"))));
+        out.put("unrecorded", true);
+    }
+}
+
 /// A new snapshot of `tree`, child of HEAD (its metadata copied, the summary dropped), committed by CAS.
 fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, tree: rustic_core::TreeId, tag: &str, out: &mut Out) -> Result<Result<Head, Stale>> {
     let h = s.head()?;
@@ -4775,6 +4851,10 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index };
     if !cas_head(&s.op, &new, h.etag.as_deref())? {
         return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id)))));
+    }
+    // (a sub-path push records its folder's base next)
+    if tag != "push-subtree" {
+        record_edit(&s.op, &new, None, out);
     }
     out.say(format!("HEAD {} -> {} (generation {})", short(&head.snapshot), short(&id), new.generation));
     out.put("head", &new);

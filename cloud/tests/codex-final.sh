@@ -3316,7 +3316,7 @@ itempr11() { # backlog of #1093: --skip-larger-than 0 counts every nonempty file
 itemem1() { # (#1271) sync of a synced folder that is gone makes no version without files, and no folder: exit 1, refused:
             # folder-gone, by a path through a link too, HEAD moved meanwhile or not; --delete-gone does it. The pull
             # that the message names brings the files back. A gone sub-path folder is the same. sync --plan makes no folder
-  local g cmd rc; expect 0 $B push A && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1; g=$(gen)
+  local g cmd rc i; expect 0 $B push A && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1; g=$(gen)
   mv A away && mv S sway && ln -s . here || return 1
   refused() { # WHAT CMD
     $B --json $2 > e.json 2> e.err; rc=$?
@@ -3384,6 +3384,40 @@ PY
   echo new > O/e/new && expect 0 $B push O && g=$(gen) && expect 0 $B sync E --plan && [ ! -e E ] || { fail "sync --plan of a gone, empty sub-path folder failed or made it"; return 1; }
   # (one that someone makes again meanwhile isn't this sync's to fill or to remove: it is synced as it is)
   SBCLOUD_TEST_MKDIR_RACE=before:$PWD/E expect 4 $SBH sync E && [ -d E ] && [ "$(gen)" = "$g" ] && rmdir E || { fail "a folder made meanwhile was filled, pushed or removed"; return 1; }
+  SBCLOUD_TEST_MKDIR_RACE=after:$PWD/E expect 4 $SBH sync E && [ -d E ] && [ -z "$(ls -A E)" ] && [ "$(gen)" = "$g" ] && rmdir E || { fail "a folder put in place of the one made was filled, pushed or removed"; return 1; }
+  SBCLOUD_TEST_MKDIR_RACE=edit:$PWD/E expect 4 $SBH sync E && [ "$(ls -A E)" = theirs ] && [ "$(gen)" = "$g" ] && rm -r E || { fail "a folder that got a file meanwhile was filled, pushed or removed"; return 1; }
+  # (a pull or sync that fails before it writes, on a damaged folder state or a lock that can't be made, leaves no folder.
+  #  In a home of its own: the real one's locks and states are other commands' too)
+  local st=$HOME/.sb-cloud/$SBCLOUD_NAME.json h=$PWD/home2; cp "$st" st.good && mkdir -p "$h/.sb-cloud" && chmod 700 "$h" "$h/.sb-cloud" && cp st.good "$h/.sb-cloud/$SBCLOUD_NAME.json" && touch "$h/.sb-cloud/locks" || return 1
+  for cmd in "pull e --to fresh/child" "pull --to fresh/child" "sync E" "sync fresh/child"; do
+    HOME=$h $B $cmd > /dev/null 2> s.err && { fail "$cmd without a folder lock succeeded"; return 1; }
+    [ ! -e fresh ] && [ ! -e E ] || { tail -n 2 s.err; fail "$cmd, failed at the lock, left a folder"; return 1; }
+  done
+  rm "$h/.sb-cloud/locks" && echo '{"x' > "$h/.sb-cloud/$SBCLOUD_NAME.json" || return 1
+  for cmd in "pull e --to fresh/child" "pull --to fresh/child" "sync fresh/child"; do
+    HOME=$h $B $cmd > /dev/null 2> s.err && { fail "$cmd with a damaged folder state succeeded"; return 1; }
+    [ ! -e fresh ] || { tail -n 2 s.err; fail "$cmd, failed at the folder state, left a folder"; return 1; }
+  done
+  # (nor one that fails after it marked the folder: the state is as it was, so the next sync works)
+  for cmd in "pull e --to fresh/child" "pull --to fresh/child" "sync E" "sync fresh/child"; do
+    SBCLOUD_TEST_FAIL_RESTORE=1 $SBH $cmd > /dev/null 2> s.err && { fail "$cmd succeeded, though its restore failed"; return 1; }
+    [ ! -e fresh ] && [ ! -e E ] || { tail -n 2 s.err; fail "$cmd, its restore failed, left a folder"; return 1; }
+    python3 -c 'import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); sys.exit(a != b)' "$st" st.good || { fail "$cmd, its restore failed, left another folder state"; return 1; }
+  done
+  # (one that crashes while files may be in the folder leaves it marked: a sync would take it for the whole volume)
+  expect 0 $B pull --to W || return 1; SBCLOUD_TEST_FAIL_RESTORE=panic $SBH pull e --to W > /dev/null 2> s.err; grep -q panicked s.err || { fail "the pull didn't crash"; return 1; }
+  $B sync W > /dev/null 2> s.err; [ $? = 1 ] && [ "$(gen)" = "$g" ] && grep -q "didn't finish\|holds only" s.err || { tail -n 2 s.err; fail "a folder that a pull of a part crashed in is synced as the whole volume"; return 1; }
+  # (one that another command has locked is in use, and stays)
+  python3 - "$PWD/fresh/child" "$HOME/.sb-cloud/locks" <<'PY' & local pid=$!
+import fcntl, hashlib, sys, time
+f = open("%s/%s.lock" % (sys.argv[2], hashlib.sha256(sys.argv[1].encode()).digest()[:16].hex()), "w"); fcntl.flock(f, fcntl.LOCK_EX); open("locked", "w").close(); time.sleep(60)
+PY
+  for i in $(seq 1 100); do [ -e locked ] && break; sleep 0.1; done
+  for cmd in "pull e --to fresh/child" "sync fresh/child"; do
+    $B $cmd > /dev/null 2> s.err && { fail "$cmd of a locked folder succeeded"; return 1; }
+    grep -q "another sb-cloud command" s.err && [ -d fresh/child ] && rm -r fresh || { tail -n 2 s.err; fail "$cmd removed a folder that another command has locked"; return 1; }
+  done
+  kill $pid; wait $pid 2> /dev/null
   expect 0 $B sync E && [ "$(cat E/new)" = new ] && [ "$(gen)" = "$g" ] || { fail "sync of a gone sub-path folder that had no files didn't pull"; return 1; }
   # (HEAD has no such folder any more: a stop, not a plan to make one)
   rm -r O/e E && expect 0 $B push O && expect 4 $B sync E2 && rmdir E2 && expect 4 $B sync E2 --plan && expect 4 $B sync E2 && [ ! -e E2 ] || fail "sync of an empty folder that HEAD doesn't have didn't stop"
@@ -3407,9 +3441,12 @@ itemem2() { # (#1271) an empty folder is an edit: pushed and synced, saying so (
   rm S2/one S2/two && expect 0 $B push S2 || return 1
   # (HEAD moved: a merge removes what the others left unchanged)
   expect 0 $B sync O && echo more > O/more && expect 0 $B push O && g=$(gen) || return 1
-  for cmd in "sync A" "sync A --plan"; do
+  snapids > n0
+  for cmd in "sync A" "sync A --plan" "sync M" "push M --keep-both"; do
     $B --json $cmd --fail-on-empty > e.json 2> e.err; rc=$?
     [ $rc = 1 ] && [ "$(jget e.json refused)" = empty-folder ] && [ "$(gen)" = "$g" ] || { fail "$cmd --fail-on-empty with HEAD moved exited $rc"; return 1; }
+    # (M has a pull's local index: a backup by it would save a first snapshot before it finds the folder empty)
+    snapids | cmp -s - n0 || { fail "$cmd --fail-on-empty with HEAD moved left a snapshot"; return 1; }
   done
   emptied "sync M" && [ "$(find M -type f)" = M/more ] && [ "$(gen)" = $((g + 1)) ] || { fail "the merge of an empty folder isn't what the others added"; return 1; }
   expect 0 $B sync O && find O -mindepth 1 -delete && g=$(gen) && emptied "push O --plan" && [ "$(gen)" = "$g" ] || return 1

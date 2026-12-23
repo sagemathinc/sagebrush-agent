@@ -78,8 +78,11 @@ is `folder-gone`) when HEAD has files there: no version is made and no folder. `
 folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes them from the volume (exit 4, nothing
 removed, when one of them changed there since). `push` of a
 folder that isn't there always fails. One that is removed while it is read is refused, except when it was listed whole before that
-and every file could still be read: the version is complete then, and can be pushed. `sync --plan` and `pull --plan` leave no
-folder behind.
+and every file could still be read: the version is complete then, and can be pushed.
+
+`sync --plan`, `pull --plan`, and a `sync` or `pull` that fails before it writes a file, remove the folders they made, as long as each is
+still empty and still the one they made (one that another `sb-cloud` command is working on stays). That is on Linux and macOS; on Windows an empty folder can stay. The look and the
+removal are two steps: an empty folder that another program puts there between them is removed too.
 
 An **empty** folder is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
 `--fail-on-empty`, `push` and `sync` don't make a version from it that deletes files (exit 1, `refused` is `empty-folder`), also

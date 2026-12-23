@@ -974,8 +974,8 @@ fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
         let e = std::io::Error::last_os_error();
         if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
             let who = std::fs::read_to_string(&l).ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
-            bail!("another sb-cloud command{} is working on {}; wait for it to finish, then run this again",
-                who.map(|p| format!(" (process {p})")).unwrap_or_default(), dir.display());
+            return Err(Busy(format!("another sb-cloud command{} is working on {}; wait for it to finish, then run this again",
+                who.map(|p| format!(" (process {p})")).unwrap_or_default(), dir.display())).into());
         }
         bail!("can't lock {}: {e}", l.display());
     }
@@ -988,6 +988,18 @@ fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
 fn lock_folder(_: &Conf, dir: &Path) -> Result<FolderLock> {
     Ok(FolderLock { file: None, dir: dir.to_path_buf() })
 }
+
+/// A folder that another command has locked ([`lock_folder`]).
+#[derive(Debug)]
+struct Busy(String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
 
 /// Records the folder's new base locally, and in the volume's base registry: `bases/<client>.json` = {base, host,
 /// time}.  Retention (slice 3) must keep every registered base (of folders seen recently), since a three-way merge
@@ -3181,6 +3193,18 @@ struct MadeDirs {
     keep: bool,
 }
 
+impl MadeDirs {
+    /// `lock_folder` of the one made last. One that another command locked first is in use: it stays.
+    fn lock(&mut self, c: &Conf, dir: &Path) -> Result<FolderLock> {
+        lock_folder(c, dir).inspect_err(|e| self.keep = e.is::<Busy>())
+    }
+
+    /// Whether `target` was made here, is still that directory, and is empty.
+    fn untouched(&self, target: &Path) -> bool {
+        self.dirs.last().is_some_and(|d| d.path == target && same_dir(d)) && is_empty(target)
+    }
+}
+
 impl Drop for MadeDirs {
     fn drop(&mut self) {
         if !self.keep {
@@ -3203,29 +3227,70 @@ fn open_dir_nofollow(p: &Path) -> Option<std::fs::File> {
     }
 }
 
-/// Remove the directories `made` lists, innermost first, each only if what is at its path is still the directory held
-/// open since its mkdir (same device and inode, and not removed meanwhile) and empty (`rmdir`): one put in its place,
-/// or one that has gained an entry, stays. One that couldn't be held open is left.
+/// Whether what is at `d`'s path is still the directory held open since its mkdir (same device and inode, and not removed
+/// meanwhile). False if it couldn't be held open. Not on unix: nothing is held, and whether a directory is there is all
+/// that is known.
+fn same_dir(d: &MadeDir) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Some(held), Ok(now)) = (d.held.as_ref().and_then(|f| f.metadata().ok()), std::fs::symlink_metadata(&d.path)) else { return false };
+        now.is_dir() && held.nlink() > 0 && (held.dev(), held.ino()) == (now.dev(), now.ino())
+    }
+    #[cfg(not(unix))]
+    d.path.is_dir()
+}
+
+/// Remove the directories `made` lists, innermost first, each only if it is still the [`same_dir`] and empty (`rmdir`): one
+/// put in its place, or one that has gained an entry, stays. One that couldn't be held open is left, and all of them are
+/// where directories can't be held (not on unix). The look and the rmdir are two steps: an empty directory put there
+/// between them is removed.
 fn remove_made_dirs(made: &[MadeDir]) {
     #[cfg(unix)]
-    for d in made.iter().rev() {
-        use std::os::unix::fs::MetadataExt;
-        let (Some(held), Ok(now)) = (d.held.as_ref().and_then(|f| f.metadata().ok()), std::fs::symlink_metadata(&d.path)) else { continue };
-        if now.is_dir() && held.nlink() > 0 && (held.dev(), held.ino()) == (now.dev(), now.ino()) {
-            let _ = std::fs::remove_dir(&d.path);
-        }
+    for d in made.iter().rev().filter(|d| same_dir(d)) {
+        let _ = std::fs::remove_dir(&d.path);
     }
     #[cfg(not(unix))]
     let _ = made;
 }
 
+/// A sub-path folder's mark in the folder state, taken back however the pull ends unless `keep`.
+struct Marked<'a> {
+    c: &'a Conf,
+    dir: PathBuf,
+    /// What the state had for the folder.
+    before: Option<FolderState>,
+    keep: bool,
+}
+
+impl Marked<'_> {
+    fn undo(&mut self) -> Result<()> {
+        self.keep = true;
+        match self.before.take() {
+            Some(f) => set_state(self.c, &self.dir, f),
+            None => drop_state(self.c, &self.dir),
+        }
+    }
+}
+
+impl Drop for Marked<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = self.undo();
+        }
+    }
+}
+
 /// With the test hooks built in, `SBCLOUD_TEST_MKDIR_RACE=<when>:<path>` plays another process at `make_dirs`: `before`
 /// makes `<path>` (with a user attribute) just before this pull's own mkdir of it, so that mkdir finds it there;
-/// `after` replaces `<path>` with a new directory just after this pull made it.
+/// `after` replaces `<path>` with a new directory just after this pull made it; `edit` writes a file into it then.
 #[cfg(feature = "test-index-hooks")]
 fn mkdir_race_hook(when: &str, p: &Path) {
     let Ok(spec) = std::env::var("SBCLOUD_TEST_MKDIR_RACE") else { return };
     let Some((w, target)) = spec.split_once(':') else { return };
+    if (w, when) == ("edit", "after") && p == Path::new(target) {
+        let _ = std::fs::write(p.join("theirs"), b"theirs");
+    }
     if w != when || p != Path::new(target) {
         return;
     }
@@ -3244,6 +3309,15 @@ fn mkdir_race_hook(when: &str, p: &Path) {
 }
 #[cfg(not(feature = "test-index-hooks"))]
 fn mkdir_race_hook(_: &str, _: &Path) {}
+
+/// With the test hooks built in, the error (or, `=panic`, the panic) that the environment variable `name` asks for.
+fn test_fail(name: &str) -> Option<anyhow::Error> {
+    let what = std::env::var_os(name).filter(|_| cfg!(feature = "test-index-hooks"))?;
+    if what == "panic" {
+        panic!("{name}");
+    }
+    Some(anyhow!("{name}"))
+}
 
 fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
@@ -3285,11 +3359,18 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     //  item 4))
     // (made one level at a time: a directory is this pull's only if its own mkdir made it, so one another process makes
     //  or renames into place meanwhile is never taken for this pull's and removed, #1000 item 1)
+    // (removed again however the pull fails, as long as they are empty, and before the folder's lock is let go: `_held` is
+    //  declared first)
+    let _held: Option<FolderLock>;
     let mut made = MadeDirs { dirs: vec![], keep: false };
     if node.is_dir() {
         if target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
             // (`..` after a folder that isn't there: the folder it means, so nothing is made on the way)
             target = path_to_be(&target)?;
+        }
+        // (read now, so that a damaged one refuses the pull before anything is made or written, not when it is saved)
+        if !plan {
+            load_state_checked(s.c)?;
         }
         made.dirs = make_dirs(&target)?;
         check_case_collisions(repo, &node, &target, !plan)?;
@@ -3298,14 +3379,12 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
     //  It records no base, so push, sync and status refuse it instead of taking it for the whole volume. A single file
     //  or symlink pulled alone marks nothing: its target isn't a folder (#913 Codex item 4))
-    // (from here on a folder that a real pull made stays, unless the pull is refused before it changed anything: one that
-    //  can't be locked is in use by the command that has the lock)
-    made.keep = !plan;
     // (the folder is this command's until it returns: see FolderLock)
-    let _held = match (plan, node.is_dir()) {
-        (false, true) => Some(lock_folder(s.c, &std::fs::canonicalize(&target)?)?),
+    _held = match (plan, node.is_dir()) {
+        (false, true) => Some(made.lock(s.c, &std::fs::canonicalize(&target)?)?),
         _ => None,
     };
+    let dest = LocalDestination::new(dest_root(&target)?, true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     // (what this folder last matched of /<rel>, if it is a sub-path folder of that same path: a fast pull's trust rule
     //  diffs HEAD's subtree there against it, as a whole folder's diffs HEAD against its base. Read before the mark
     //  below clears it)
@@ -3316,11 +3395,14 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     // (the folder's state before the mark: put back if the pull is refused before changing anything, so a refused pull
     //  leaves a sub-path folder as synced as it was, #987)
-    let mut before_mark: Option<FolderState> = None;
+    // (empty now, under the lock: if it still is when the restore fails, nothing was written, whoever made it)
+    let was_empty = !plan && node.is_dir() && is_empty(&target);
+    let mut mark: Option<Marked> = None;
     if !plan && !rel.is_empty() && node.is_dir() {
         let canon = std::fs::canonicalize(&target)?;
-        before_mark = load_state_checked(s.c)?.get(&canon.to_string_lossy().to_string()).cloned();
+        let before = load_state_checked(s.c)?.get(&canon.to_string_lossy().to_string()).cloned();
         set_state(s.c, &canon, FolderState { base: NO_BASE.into(), prefix: Some(rel.to_string()), ..Default::default() })?;
+        mark = Some(Marked { c: s.c, dir: canon, before, keep: false });
     }
     // (a sub-path folder takes /<prefix>'s own mode at the end of its pull (`restore_prefix_meta`), which may lack owner
     //  write (0555): owner-writable while the restore writes into it, that mode set again afterwards)
@@ -3336,7 +3418,6 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
             writable_from = Some(now);
         }
     }
-    let dest = LocalDestination::new(dest_root(&target)?, true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = delete;
     // (a file with the same size and mtime can still hold other bytes. By default every existing file is read; with
@@ -3355,26 +3436,25 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     let sub = (!rel.is_empty()).then(|| (rel, sub_base.as_deref()));
     // (a sub-path folder's own mode is applied by restore_prefix_meta, outside the listing: counted with it)
     let prefix_setid = usize::from(!rel.is_empty() && node.is_dir() && node.meta.mode.is_some_and(|m| m & GO_MODE_SETID != 0));
-    let restored = restore_folder(s, repo, whole.as_deref(), sub, &space_at, &snap, ls, &dest, &mut ropts, plan, prefix_setid, out);
+    // (files may be in it from here on: only a refusal that wrote nothing takes the mark back, never a panic)
+    if let Some(mark) = &mut mark {
+        mark.keep = true;
+    }
+    let restored = match test_fail("SBCLOUD_TEST_FAIL_RESTORE") {
+        Some(e) => Err(e),
+        None => restore_folder(s, repo, whole.as_deref(), sub, &space_at, &snap, ls, &dest, &mut ropts, plan, prefix_setid, out),
+    };
     #[cfg(unix)]
     if let (Err(_), Some(mode)) = (&restored, writable_from) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
     }
-    // (a folder this pull made that is still empty: whatever failed, nothing was written)
-    let untouched = made.dirs.last().is_some_and(|d| d.path == target) && is_empty(&target);
+    // (a folder this pull made, or found empty, that is still empty: whatever failed, nothing was written)
+    let untouched = made.untouched(&target) || (was_empty && is_empty(&target));
     let refused = matches!(&restored, Err(e) if untouched || e.downcast_ref::<NothingChanged>().is_some());
-    if refused {
-        match before_mark {
-            Some(prev) => set_state(s.c, &std::fs::canonicalize(&target)?, prev)?,
-            // (the mark was this folder's first state: forgotten again)
-            None if !plan && !rel.is_empty() && node.is_dir() => drop_state(s.c, &std::fs::canonicalize(&target)?)?,
-            None => {}
-        }
+    if let Some(mark) = mark.as_mut().filter(|_| refused) {
+        mark.undo()?;
     }
-    // (only the directories this pull's own mkdir made, each still the same one and empty)
-    made.keep &= !refused;
-    drop(made); // (while the folder is locked)
     let (counts, bytes, stamp) = restored?;
     out.put("restore_files", counts);
     out.say(format!("plan: {} to restore", human(bytes)));
@@ -3383,6 +3463,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     if plan {
         return Ok(());
     }
+    made.keep = true;
     if !rel.is_empty() && node.is_dir() {
         restore_prefix_meta(&target, &node)?;
         set_prefix_base(s.c, &std::fs::canonicalize(&target)?, rel, &version)?;
@@ -3488,13 +3569,13 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
         }
         return Ok(Ok(()));
     }
-    // (what this makes is removed again when the sync fails, as long as it is empty, for the same reason; but not when
-    //  another command took it meanwhile)
-    let mut made = MadeDirs { dirs: make_dirs(&path)?, keep: true };
-    let _held = lock_folder(s.c, &path)?;
-    made.keep = false;
-    // (a folder that someone else put there meanwhile, a disk mounted again say, is synced as any other)
-    let ours = made.dirs.last().is_some_and(|d| d.path == path);
+    // (what this makes is removed again when the sync fails, as long as it is empty, for the same reason, and before the
+    //  lock is let go; but not when another command took it meanwhile)
+    let _held;
+    let mut made = MadeDirs { dirs: make_dirs(&path)?, keep: false };
+    _held = made.lock(s.c, &path)?;
+    // (a folder that someone else put there meanwhile, a disk mounted again say, or put a file into, is synced as any other)
+    let ours = made.untouched(&path);
     let done = match &sub {
         Some(p) if ours && !deletes && head.is_some() => pull(s, Some(p), Some(&path), false, false, None, out).map(Ok),
         _ => sync_there(s, &path, plan, hash, out),

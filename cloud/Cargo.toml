@@ -29,6 +29,10 @@ hkdf = "0.12"
 sha2 = "0.10"
 aes-gcm = "0.10"
 hex = "0.4"
+# (the account's key chain: Ed25519 by the library that TLS already uses; X25519 with a stored key, which that one doesn't offer)
+ring = "0.17"
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = "1"
 # (the pack-size limit given to a new repository's config, in rustic_core's own type)
 bytesize = "2.7"
 # (the local file index: SQLite, bundled so that no system library is needed; SQLite is public domain)

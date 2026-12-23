@@ -1,7 +1,8 @@
 //! Step 4 (docs/keyring-plan.md): a volume's key as the site stores it, sealed for an epoch of the account's key chain. The
 //! format and the refusals are those of the web client (sagebrush: web/workspace/e2e/volume-key.mjs and volume-wrap.ts,
-//! host/src/protocol.ts), pinned by vectors/volume-key.json, a copy of the file that the page and the host pin too. Not
-//! wired into the CLI yet (needs the sign-in).
+//! host/src/protocol.ts), pinned by vectors/volume-key.json, a copy of the file that the page and the host pin too. In one
+//! thing this is stricter: a row that isn't in the known format refuses the whole answer, also when it is another epoch's,
+//! which the page passes over. Not wired into the CLI yet (needs the sign-in).
 #![allow(dead_code)]
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -234,6 +235,7 @@ mod tests {
             ("another epoch's key", at(7, 7, &k0), vid, &both[..], None, Err(Why::WontOpen)),
             ("another key than the one seen first", at(7, 7, &k7), vid, &both[..], Some(other.as_str()), Err(Why::OtherCommitment)),
             ("a second key generation, in the other row", at(7, 7, &k7), vid, &[r7.clone(), Row { key_gen: 2, ..r0.clone() }], None, Err(Why::OtherGeneration)),
+            ("a generation that only ends in ours", at(7, 7, &k7), vid, &[edit(&|r| r.key_gen = 257)], None, Err(Why::OtherGeneration)),
             ("two keys in one answer", at(7, 7, &k7), vid, &[r7.clone(), Row { commitment: other.clone(), ..r0.clone() }], None, Err(Why::OtherCommitment)),
             ("a commitment that isn't the key's", at(7, 7, &k7), vid, &[edit(&|r| r.commitment = other.clone())], None, Err(Why::WrongKey)),
             ("another key under the first one's commitment", at(7, 7, &k7), vid, &[resealed(&[9; 64])], seen, Err(Why::WrongKey)),

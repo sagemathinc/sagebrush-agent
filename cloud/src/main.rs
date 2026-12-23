@@ -48,6 +48,10 @@ struct Cli {
     /// Machine-readable output (one JSON object per command)
     #[arg(long, global = true)]
     json: bool,
+    /// With --json: give the number of index files in `head` (`index_files`) instead of their ids (`index`), a list that
+    /// grows with the volume
+    #[arg(long, global = true)]
+    no_index_list: bool,
     /// A pull into a synced folder trusts the files its local index vouches for and HEAD didn't change, instead of
     /// reading every existing file. On by default on unix; this flag is kept for scripts that pass it
     #[arg(long, global = true)]
@@ -990,7 +994,11 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
             rec["prefix"] = serde_json::Value::String(p.clone());
         }
         let name = format!("bases/{}.json", f.client);
-        let _ = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await });
+        // (credentials that only read, say: the folder is synced all the same, and the result says so, #1274)
+        let wrote = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await }).is_ok();
+        if !wrote || test_fail("SBCLOUD_TEST_FAIL_BASES").is_some() {
+            BASE_UNREGISTERED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     // (read, change and write back under the lock: the state as it is now, not as it was before the registry write)
     let _lock = state_lock(&p)?;
@@ -1002,6 +1010,9 @@ fn set_state(c: &Conf, dir: &Path, mut f: FolderState) -> Result<()> {
     std::fs::rename(tmp, p)?;
     Ok(())
 }
+
+/// Whether a folder's base couldn't be written to the volume's registry ([`set_state`], [`Out::finish`]).
+static BASE_UNREGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Forget the folder `dir` (its entry in the state file), as if it had never been pulled or synced here.
 fn drop_state(c: &Conf, dir: &Path) -> Result<()> {
@@ -1070,6 +1081,12 @@ struct Out {
     opened: bool,
 }
 
+/// The fields of a result that say that something was left out, when they aren't 0, false or empty ([`Out::finish`]): files
+/// that a push didn't take, entries that a pull couldn't restore as they are, a plan of a pull that wouldn't fit, records or
+/// snapshots that couldn't be read, and a list that isn't whole.
+const LEFT_OUT: [&str; 7] = ["skipped_total", "unreadable_total", "restore_problems_total", "too_big", "unreadable_snapshots",
+    "unconfirmed_volume", "incomplete"];
+
 impl Out {
     fn say(&mut self, line: impl AsRef<str>) {
         if !self.json {
@@ -1078,6 +1095,30 @@ impl Out {
     }
     fn put(&mut self, k: &str, v: impl Serialize) {
         self.obj.insert(k.into(), serde_json::to_value(v).unwrap());
+    }
+    /// The last step before `done`, for every command: `ok`, whether the command did all that it was asked. That is exit
+    /// code 0 and nothing left out ([`LEFT_OUT`]), so a program needn't know the name of every field that can mean a failure (#1274).
+    /// With `count_index`, each HEAD in the result has the number of its index files instead of their ids.
+    fn finish(&mut self, code: i32, count_index: bool) {
+        let left_out = LEFT_OUT.iter().any(|k| self.obj.get(*k).is_some_and(|v| match v {
+            serde_json::Value::Null => false,
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::Number(n) => n.as_u64() != Some(0),
+            serde_json::Value::String(s) => !s.is_empty(),
+            serde_json::Value::Array(a) => !a.is_empty(),
+            serde_json::Value::Object(_) => true,
+        }));
+        self.put("ok", code == 0 && !left_out);
+        if BASE_UNREGISTERED.load(std::sync::atomic::Ordering::Relaxed) {
+            self.put("base_unregistered", true);
+        }
+        for k in ["head", "would_set"].iter().filter(|_| count_index) {
+            if let Some(head) = self.obj.get_mut(*k).and_then(|h| h.as_object_mut()) {
+                if let Some(ids) = head.remove("index") {
+                    head.insert("index_files".into(), ids.as_array().map_or(0, |a| a.len()).into());
+                }
+            }
+        }
     }
     /// Write a list of any length without holding it: each item as it comes, `line` for the plain output and
     /// `json` as the array `key` for --json (the object's first key; the rest follow in `done`). Nothing per item
@@ -1157,6 +1198,45 @@ impl Out {
 #[cfg(test)]
 mod out_tests {
     use super::*;
+
+    #[test]
+    fn ok_is_exit_code_0_with_nothing_left_out() {
+        let ok = |code: i32, k: &str, v: serde_json::Value| {
+            let mut out = Out { json: true, obj: Default::default(), opened: false };
+            out.put(k, v);
+            out.finish(code, false);
+            out.obj["ok"].clone()
+        };
+        assert_eq!(ok(0, "x", 1.into()), true);
+        assert_eq!(ok(0, "skipped_total", 0.into()), true);
+        for code in [1, 3, 4, 5] {
+            assert_eq!(ok(code, "x", 1.into()), false);
+        }
+        for k in LEFT_OUT {
+            for v in [serde_json::json!(2), true.into(), "why".into(), serde_json::json!(["id"])] {
+                assert_eq!(ok(0, k, v), false, "{k}");
+            }
+            for v in [serde_json::json!(0), false.into(), "".into(), serde_json::json!([]), serde_json::Value::Null] {
+                assert_eq!(ok(0, k, v), true, "{k}");
+            }
+        }
+    }
+
+    #[test]
+    fn index_ids_can_be_counted_instead() {
+        let head = serde_json::json!({"snapshot": "s", "generation": 3, "index": ["a", "b"]});
+        for (count, want) in [(false, head.clone()), (true, serde_json::json!({"snapshot": "s", "generation": 3, "index_files": 2}))] {
+            let mut out = Out { json: true, obj: Default::default(), opened: false };
+            out.put("head", &head);
+            out.put("would_set", &head);
+            out.finish(0, count);
+            assert_eq!((&out.obj["head"], &out.obj["would_set"]), (&want, &want));
+        }
+        let mut out = Out { json: true, obj: Default::default(), opened: false };
+        out.put("head", serde_json::Value::Null);
+        out.finish(0, true);
+        assert!(out.obj["head"].is_null(), "a volume with no HEAD yet");
+    }
 
     fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {
         (0..5u32).map(move |i| match fail_after {
@@ -1864,6 +1944,13 @@ fn report_skips(out: &mut Out) {
 /// too-large}, the first REPORT_CAP) and `stale_total`, or a plain summary. Nothing when there are none.
 fn report_stale(snap: &SnapshotFile, rel: &str, out: &mut Out) -> Result<()> {
     let Some(r) = skip_record(snap)? else { return Ok(()) };
+    // (files the push left out that HEAD had no version of: this snapshot, and so this folder, doesn't have them. All of
+    //  them are counted for a whole pull only: the record lists just the first)
+    let absent = r.count.saturating_sub(r.kept_count);
+    if rel.is_empty() && absent > 0 && snap.summary.is_some() {
+        out.put("absent_total", absent);
+        out.say(format!("{absent} file(s) aren't in this snapshot: they were larger than the push's --skip-larger-than"));
+    }
     let under = |p: &str| rel.is_empty() || p == rel || p.strip_prefix(rel).is_some_and(|t| t.starts_with('/'));
     let listed: Vec<&SkipRecordFile> = r.files.iter().filter(|f| f.kept && under(&f.path)).collect();
     // (the record lists the first files only: a whole pull counts them all; a sub-path pull, those listed, marked
@@ -2240,6 +2327,38 @@ fn sparse_of(c: &Conf, dir: &Path) -> Result<Option<(String, String)>> {
     }
 }
 
+/// With the test hooks built in, the error (or, `=panic`, the panic) that the environment variable `name` asks for.
+#[cfg(not(feature = "test-index-hooks"))]
+fn test_fail(_: &str) -> Option<anyhow::Error> {
+    None
+}
+#[cfg(feature = "test-index-hooks")]
+fn test_fail(name: &str) -> Option<anyhow::Error> {
+    let what = std::env::var_os(name)?;
+    if what == "panic" {
+        panic!("{name}");
+    }
+    Some(anyhow!("{name}"))
+}
+
+/// The entry at volume path `path` of the snapshot `sn`; None: it has none. One that can't be read (a tree object that is missing
+/// or damaged, a network error) is an error: taken for missing, a folder would count as unchanged, or a file as deleted.
+fn node_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, sn: &SnapshotFile, path: &str) -> Result<Option<rustic_core::repofile::Node>> {
+    if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_NODE_AT") {
+        return Err(e);
+    }
+    match repo.node_from_snapshot_and_path(sn, path) {
+        Ok(n) => Ok(Some(n)),
+        Err(e) if no_such_node(&e.to_string()) => Ok(None),
+        Err(e) => Err(anyhow!("can't read {path} in snapshot {}: {e}", short(&sn.id.to_hex()))),
+    }
+}
+
+/// Whether this is rustic_core's error for a path that a snapshot doesn't have (they have no kind of their own).
+fn no_such_node(e: &str) -> bool {
+    e.contains("not found in tree.") || e.contains("is not a directory.")
+}
+
 /// What snapshot `snap` holds at volume path `root`: None if nothing; else whether it is a directory, its tree, and
 /// what a push records of the entry itself (`entry_key`: its mode, mtime and extended attributes, say), so that a
 /// change to the prefix directory's own metadata counts as a change there too.
@@ -2248,7 +2367,7 @@ fn subtree_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, roo
     let sn = snapshot(repo, snap)?;
     // (the prefix directory itself compared on what a sub-path folder syncs of it: its user attributes, not ACLs or
     //  labels (#987))
-    Ok(repo.node_from_snapshot_and_path(&sn, root).ok().map(|n| (n.is_dir(), n.subtree, folder_key(&n))))
+    Ok(node_at(repo, &sn, root)?.map(|n| (n.is_dir(), n.subtree, folder_key(&n))))
 }
 
 /// Whether the folder's own mode, mtime or extended attributes differ from the directory node `n` it stands for.
@@ -2349,10 +2468,11 @@ fn set_prefix_base(c: &Conf, dir: &Path, prefix: &str, snap: &str) -> Result<()>
 /// folder's backup holds no path at all (its root tree is empty): /<prefix> becomes an empty directory, that tree.
 fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, dir: &Path) -> Result<rustic_core::TreeId> {
     let hsnap = snapshot(repo, head)?;
-    if repo.node_from_snapshot_and_path(ours, VOL).is_err() {
-        let parent = prefix.rsplit_once('/').map(|(p, _)| p);
-        if let Some(p) = parent.filter(|p| !repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{p}")).is_ok_and(|n| n.is_dir())) {
-            bail!("/{p} is gone from HEAD (or isn't a directory there), and the folder is empty: there is nothing to put back; nothing was changed");
+    if node_at(repo, ours, VOL)?.is_none() {
+        if let Some((p, _)) = prefix.rsplit_once('/') {
+            if node_at(repo, &hsnap, &format!("{VOL}/{p}"))?.is_some_and(|n| n.is_dir()) {
+                // (there to put it in)
+            } else { bail!("/{p} is gone from HEAD (or isn't a directory there), and the folder is empty: there is nothing to put back; nothing was changed"); }
         }
         let node = prefix_node(repo, &hsnap, prefix, ours, dir)?;
         let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{prefix}", &VOL[1..])), node: Some(node) };
@@ -2362,12 +2482,12 @@ fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, d
     for i in 1..=names.len() {
         let at = names[..i].join("/");
         let path = format!("{VOL}/{at}");
-        match repo.node_from_snapshot_and_path(&hsnap, &path) {
-            Ok(n) if i < names.len() && !n.is_dir() => {
+        match node_at(repo, &hsnap, &path)? {
+            Some(n) if i < names.len() && !n.is_dir() => {
                 bail!("/{at} is not a directory in HEAD (someone replaced it), so /{prefix} can't go there; nothing was changed. \
                        Take HEAD's version with `sb-cloud pull {prefix} --to DIR --delete`, or move it aside first")
             }
-            Ok(_) if i < names.len() => continue,
+            Some(_) if i < names.len() => continue,
             _ => {
                 // (at the prefix itself, the folder's own node; higher up (a directory HEAD lacks), the backup's chain,
                 //  with the folder's node at its end)
@@ -2394,10 +2514,10 @@ fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, d
 /// ctime, inode), is HEAD's when HEAD has a directory there.
 fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &SnapshotFile, prefix: &str, ours: &SnapshotFile, dir: &Path) -> Result<rustic_core::repofile::Node> {
     let root = format!("{VOL}/{prefix}");
-    let subtree = repo.node_from_snapshot_and_path(ours, &root).ok().and_then(|n| n.subtree).unwrap_or(ours.tree);
+    let subtree = node_at(repo, ours, &root)?.and_then(|n| n.subtree).unwrap_or(ours.tree);
     let name = prefix.rsplit('/').next().unwrap_or(prefix);
     let mut node = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(name), rustic_core::repofile::NodeType::Dir, Default::default());
-    if let Some(h) = repo.node_from_snapshot_and_path(hsnap, &root).ok().filter(|h| h.is_dir()) {
+    if let Some(h) = node_at(repo, hsnap, &root)?.filter(|h| h.is_dir()) {
         node.meta = h.meta;
     }
     let md = std::fs::metadata(dir)?;
@@ -2523,8 +2643,10 @@ fn utime_parts(t: jiff::Timestamp) -> libc::timespec {
 /// Done on the folder's resolved path (a `--to` that is a symlink: the directory it leads to, as the restore did),
 /// owner-writable while its extended attributes change (a read-only directory keeps its tags too), tags HEAD's node
 /// lacks removed, the mtime set by path (no open, so a mode without owner read doesn't stop it), and the mode last.
-fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Result<()> {
+fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Result<Option<String>> {
     let target = std::fs::canonicalize(target)?;
+    #[allow(unused_mut)] // (set on Linux only)
+    let mut failed = None;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2543,12 +2665,16 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
         for (name, _) in have.iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)).cloned() {
             let Ok(n) = std::ffi::CString::new(name) else { continue };
             // SAFETY: NUL-terminated path and name.
-            let _ = unsafe { libc::lremovexattr(p.as_ptr(), n.as_ptr()) };
+            if unsafe { libc::lremovexattr(p.as_ptr(), n.as_ptr()) } != 0 {
+                failed.get_or_insert(format!("set extended attributes: {} stays: {}", n.to_string_lossy(), std::io::Error::last_os_error()));
+            }
         }
         for (name, v) in want.iter().filter(|w| !have.contains(w)) {
             let Ok(n) = std::ffi::CString::new(name.as_bytes()) else { continue };
             // SAFETY: NUL-terminated path and name, and a buffer of the given length, all owned here.
-            let _ = unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+            if unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) } != 0 {
+                failed.get_or_insert(format!("set extended attributes: {name}: {}", std::io::Error::last_os_error()));
+            }
         }
     }
     #[cfg(unix)]
@@ -2582,7 +2708,7 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(want))?;
         }
     }
-    Ok(())
+    Ok(failed)
 }
 
 /// push of a sub-path folder: back it up as `/volume/<prefix>` against the subtree it last matched, graft that
@@ -2621,7 +2747,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     // (the prefix directory's own node too: a chmod, a new mtime or a tag on the folder itself is a change)
     let hsnap = snapshot(&fresh, &head.snapshot)?;
     let our_node = prefix_node(&fresh, &hsnap, prefix, &ours, dir)?;
-    let same = match (theirs, fresh.node_from_snapshot_and_path(&hsnap, &root).ok()) {
+    let same = match (theirs, node_at(&fresh, &hsnap, &root)?) {
         (Some((true, Some(t), _)), Some(h)) => {
             folder_key(&h) == folder_key(&our_node) && same_entries(&fresh, t, our_node.subtree.unwrap_or(ours.tree))?
         }
@@ -2674,8 +2800,8 @@ fn sparse_changed(s: &Session, dir: &Path, root: &str, pb: &str, hash: bool) -> 
     // (the folder's own mode, mtime and extended attributes too, against /<prefix>'s own node in `pb`)
     let own = with_trees!(s, r => {
         let sn = snapshot(r, pb)?;
-        match r.node_from_snapshot_and_path(&sn, root) {
-            Ok(n) if n.is_dir() => folder_meta_differs(dir, &n)?,
+        match node_at(r, &sn, root)? {
+            Some(n) if n.is_dir() => folder_meta_differs(dir, &n)?,
             _ => false,
         }
     });
@@ -2927,8 +3053,7 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     //  after the restore (#1093). The stale report below reads it again)
     skip_record(&snap)?;
     dest_root(&target)?;
-    let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
-        .map_err(|e| anyhow!("no /{rel} in {}: {e}", rev.unwrap_or("HEAD")))?;
+    let node = node_at(repo, &snap, format!("{VOL}/{rel}").trim_end_matches('/'))?.ok_or_else(|| anyhow!("no /{rel} in {}", rev.unwrap_or("HEAD")))?;
     if !node.is_dir() {
         single_file_target_ok(s.c, rel, &target)?;
     }
@@ -3034,8 +3159,11 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     if plan {
         return Ok(());
     }
+    let own = if !rel.is_empty() && node.is_dir() { restore_prefix_meta(&target, &node)? } else { None };
+    // (a single file is listed by its own name, so it is below its folder)
+    let below = if node.is_dir() { rel } else { rel.rsplit_once('/').map_or("", |(dir, _)| dir) };
+    report_restore_problems(&dest.restore_problems(), below, own, out);
     if !rel.is_empty() && node.is_dir() {
-        restore_prefix_meta(&target, &node)?;
         set_prefix_base(s.c, &std::fs::canonicalize(&target)?, rel, &version)?;
     }
     if rel.is_empty() {
@@ -3075,7 +3203,7 @@ fn deleted_since_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &st
     let before = match snap.summary.as_ref().filter(|_| root == VOL) {
         Some(m) => m.total_files_processed,
         None => {
-            let Ok(node) = repo.node_from_snapshot_and_path(&snap, root) else { return Ok(false) }; // (nothing there)
+            let Some(node) = node_at(repo, &snap, root)? else { return Ok(false) }; // (nothing there)
             let mut o = LsOptions::default();
             o.recursive = true;
             let mut n = 0;
@@ -3195,7 +3323,7 @@ fn mode_changed_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
 fn mode_changed_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, snap: &str, root: &str) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let sn = snapshot(repo, snap)?;
-    let Ok(node) = repo.node_from_snapshot_and_path(&sn, root) else { return Ok(false) }; // (nothing there to compare)
+    let Some(node) = node_at(repo, &sn, root)? else { return Ok(false) }; // (nothing there to compare)
     let mut o = LsOptions::default();
     o.recursive = true;
     for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
@@ -3339,7 +3467,7 @@ fn paths_differ_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
     let kind = |is_dir: bool, is_link: bool| if is_dir { 'd' } else if is_link { 'l' } else { 'f' };
     let mut remote = std::collections::BTreeSet::new();
     let sn = snapshot(repo, snap)?;
-    if let Ok(node) = repo.node_from_snapshot_and_path(&sn, root) {
+    if let Some(node) = node_at(repo, &sn, root)? {
         let mut o = LsOptions::default();
         o.recursive = true;
         for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
@@ -3373,7 +3501,7 @@ fn local_changes(s: &Session, dir: &Path, snap: &str) -> Result<Vec<(char, Strin
 fn local_changes_at(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<Vec<(char, String)>> {
     with_trees!(s, repo => {
     let sn = snapshot(repo, snap)?;
-    let node = repo.node_from_snapshot_and_path(&sn, root).ok();
+    let node = node_at(repo, &sn, root)?;
     let mut o = LsOptions::default();
     o.recursive = true;
     let mut remote: BTreeMap<String, (u64, Option<jiff::Timestamp>)> = BTreeMap::new();
@@ -3424,18 +3552,18 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     with_trees!(s, repo => {
     let rel = norm_rel(path)?;
     let rel = rel.as_str();
-    let content = |snap: &SnapshotFile| -> Option<(Option<Vec<String>>, u64)> {
-        repo.node_from_snapshot_and_path(snap, &format!("{VOL}/{rel}")).ok().map(|n| {
+    let content = |snap: &SnapshotFile| -> Result<Option<(Option<Vec<String>>, u64)>> {
+        Ok(node_at(repo, snap, &format!("{VOL}/{rel}"))?.map(|n| {
             (n.content.as_ref().map(|c| c.iter().map(|i| i.to_hex().to_string()).collect()), n.meta.size)
-        })
+        }))
     };
     let mut cur = snapshot(repo, &h.snapshot)?;
     let mut rows = vec![];
     let mut walked = 0;
     loop {
-        let here = content(&cur);
+        let here = content(&cur)?;
         let parent = match cur.parent { Some(p) => Some(snapshot(repo, &p.to_hex().to_string())?), None => None };
-        let before = parent.as_ref().and_then(|p| content(p));
+        let before = parent.as_ref().map_or(Ok(None), content)?;
         if here.as_ref().map(|x| &x.0) != before.as_ref().map(|x| &x.0) || (parent.is_none() && here.is_some()) {
             let what = match (&before, &here) {
                 (None, Some((_, sz))) => format!("added ({})", human(*sz)),
@@ -3451,7 +3579,12 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
         walked += 1;
         match parent {
             Some(p) if walked < 10_000 => cur = p,
-            _ => break,
+            Some(_) => {
+                out.put("incomplete", true);
+                out.say("(only HEAD's last 10000 snapshots were looked at)");
+                break;
+            }
+            None => break,
         }
     }
     if rows.is_empty() { out.say(format!("/{rel}: no versions in HEAD's history")); }
@@ -3492,8 +3625,7 @@ fn ls(s: &Session, path: Option<&str>, recursive: bool, rev: Option<&str>, out: 
     with_trees!(s, repo => {
     let snap = snapshot(repo, &h.snapshot)?;
     let rel = norm_rel(path.unwrap_or(""))?;
-    let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
-        .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
+    let node = node_at(repo, &snap, format!("{VOL}/{rel}").trim_end_matches('/'))?.ok_or_else(|| anyhow!("no /{rel} in HEAD"))?;
     let mut o = LsOptions::default();
     o.recursive = recursive;
     let items = repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))?.map(|i| i.map_err(|e| anyhow!("{e}")));
@@ -3514,8 +3646,7 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
     let snap = snapshot(repo, &h.snapshot)?;
     let rel = norm_rel(path)?;
     if rel.is_empty() { bail!("cat needs a file path"); }
-    let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}"))
-        .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
+    let node = node_at(repo, &snap, &format!("{VOL}/{rel}"))?.ok_or_else(|| anyhow!("no /{rel} in HEAD"))?;
     let size = node.meta.size as usize;
     let (lo, hi) = match range {
         Some(r) => {
@@ -3651,7 +3782,7 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     with_trees!(s, repo => {
     let snap = snapshot(repo, &head.snapshot)?;
-    let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}")).map_err(|_| anyhow!("no /{rel} in HEAD"))?;
+    let node = node_at(repo, &snap, &format!("{VOL}/{rel}"))?.ok_or_else(|| anyhow!("no /{rel} in HEAD"))?;
     let size = node_size(repo, &node)?;
     out.say(format!("plan: move /{rel} ({}) to the Trash", human(size)));
     out.put("bytes", size);
@@ -3661,7 +3792,7 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     // (the Trash entry first, then HEAD: if the Trash can't be read or written, nothing is removed. If HEAD then
     //  doesn't move, the entry is taken out again; one left behind is harmless, since restore refuses a path HEAD has)
     let entry = TrashEntry { path: rel.clone(), snapshot: head.snapshot.clone(), time: now(), host: host() };
-    trash_update(&s.op, |t| t.push(entry.clone()))?;
+    trash_update(&s.op, |t| t.push(entry.clone())).map_err(|e| anyhow!("{e:#}; nothing was removed"))?;
     let r = commit_tree(s, repo, tree, "rm", out)?;
     match &r {
         Ok(_) => out.say(format!("in the Trash: /{rel} (sb-cloud restore {rel})")),
@@ -3675,6 +3806,9 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
 
 /// Change the Trash list by CAS, retried on lost races; an unreadable list or five lost races is an error.
 fn trash_update(op: &opendal::Operator, f: impl Fn(&mut Vec<TrashEntry>)) -> Result<()> {
+    if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_TRASH") {
+        return Err(e);
+    }
     for _ in 0..5 {
         let (mut trash, etag): (Vec<TrashEntry>, _) = read_obj(op, "TRASH")?;
         f(&mut trash);
@@ -3682,14 +3816,14 @@ fn trash_update(op: &opendal::Operator, f: impl Fn(&mut Vec<TrashEntry>)) -> Res
             return Ok(());
         }
     }
-    bail!("the Trash list kept changing under us (5 tries); nothing was removed")
+    bail!("the Trash list kept changing under us (5 tries)")
 }
 
 fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     if path.is_some() {
         writable()?;
     }
-    let (mut trash, etag): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
+    let (trash, _): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
     let Some(path) = path else {
         for t in &trash { out.say(format!("/{}  (removed t={} from {} on {})", t.path, t.time, short(&t.snapshot), t.host)); }
         if trash.is_empty() { out.say("the Trash is empty"); }
@@ -3706,7 +3840,7 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     if !plan { s.repo()?; }
     with_trees!(s, repo => {
     let hsnap = snapshot(repo, &head.snapshot)?;
-    if repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{rel}")).is_ok() {
+    if node_at(repo, &hsnap, &format!("{VOL}/{rel}"))?.is_some() {
         bail!("/{rel} exists in HEAD; move it aside first");
     }
     let from = snapshot(repo, &entry.snapshot)?;
@@ -3717,8 +3851,12 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     let tree = repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"))?;
     let r = commit_tree(s, repo, tree, "restore", out)?;
     if r.is_ok() {
-        trash.remove(i);
-        let _ = cas_obj(&s.op, "TRASH", &trash, etag.as_deref())?;
+        // (the path is back: an entry that stays is harmless, and said)
+        let gone = |e: &TrashEntry| e.path == entry.path && e.snapshot == entry.snapshot && e.time == entry.time && e.host == entry.host;
+        if let Err(e) = trash_update(&s.op, |t| if let Some(i) = t.iter().rposition(gone) { t.remove(i); }) {
+            out.put("trash_kept", true);
+            out.say(format!("/{rel} is back, but is still listed in the Trash: {e:#}"));
+        }
     }
     Ok(r.map(|_| ()))
     })
@@ -3848,9 +3986,13 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
              Run `sb-cloud sync {}` again to merge the rest.", short(&new.snapshot), new.generation, dir.display(), dir.display()))));
     }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
-    let mut o2 = Out { json: true, obj: Default::default(), opened: false };
-    s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2)).with_context(|| format!(
-        "HEAD has the merge ({}, generation {}), but restoring it into {} failed; run `sb-cloud sync {}`",
+    // (what the pull reports is the merge's to say too: files at an older version, entries it couldn't restore)
+    let mut o2 = Out { json: out.json, obj: Default::default(), opened: false };
+    let restored = s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, &dir, &mut o2));
+    for (k, v) in o2.obj.into_iter().filter(|(k, _)| k != "pulled" && k != "restore_files") {
+        out.put(&k, v);
+    }
+    restored.with_context(|| format!("HEAD has the merge ({}, generation {}), but restoring it into {} failed; run `sb-cloud sync {}`",
         short(&new.snapshot), new.generation, dir.display(), dir.display()))?;
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
     out.say(format!("merged into HEAD {}; {} now matches it ({} conflict(s))", short(&new.snapshot), dir.display(), n));
@@ -4164,8 +4306,10 @@ fn changed_since_subtree(repo: &Repo, prefix: &str, pb: Option<&str>, target: &S
     let Some(pb) = pb else { return Ok(None) };
     let Ok(bsnap) = snapshot(repo, pb) else { return Ok(None) };
     let root = format!("{VOL}/{prefix}");
-    let sub = |sn: &SnapshotFile| repo.node_from_snapshot_and_path(sn, &root).ok().filter(|n| n.is_dir()).and_then(|n| n.subtree);
-    let (Some(b), Some(t)) = (sub(&bsnap), sub(target)) else { return Ok(None) };
+    let sub = |sn: &SnapshotFile| -> Result<_> { Ok(node_at(repo, sn, &root)?.filter(|n| n.is_dir()).and_then(|n| n.subtree)) };
+    // (a base that can't be read vouches for nothing: every file is read)
+    let base = test_fail("SBCLOUD_TEST_FAIL_BASE_NODE").map_or_else(|| sub(&bsnap), Err);
+    let (Some(b), Some(t)) = (base.ok().flatten(), sub(target)?) else { return Ok(None) };
     let (mut changed, mut gone) = (std::collections::BTreeSet::new(), vec![]);
     for c in repo.diff_trees(Some(b), t).map_err(|e| anyhow!("{e}"))? {
         match c {
@@ -4257,6 +4401,34 @@ impl std::fmt::Display for NothingChanged {
     }
 }
 impl std::error::Error for NothingChanged {}
+
+/// What a finished restore couldn't restore as it is in the volume (a symlink or device it couldn't make, attributes, modes and
+/// times it couldn't set): their number, and the first of them, below `rel` in the volume. `own`: the same of the folder `rel`
+/// itself.
+fn report_restore_problems(problems: &rustic_core::RestoreProblems, rel: &str, own: Option<String>, out: &mut Out) {
+    let total = problems.total + u64::from(own.is_some());
+    if total == 0 {
+        return;
+    }
+    let mut list: Vec<(String, String)> = problems.first.iter().map(|p| {
+        let why: Vec<String> = p.failed.iter().map(|(what, e)| format!("{what}: {e}")).collect();
+        // (named as in the volume, like `stale`: a sub-path pull's entries under its path; a single file's is the path)
+        let p = p.path.to_string_lossy();
+        (if rel.is_empty() { p.to_string() } else { format!("{rel}/{p}") }, why.join("; "))
+    }).collect();
+    list.sort();
+    list.splice(0..0, own.map(|why| (rel.to_string(), why)));
+    out.put("restore_problems_total", total);
+    out.put("restore_problems", list.iter().take(progress::REPORT_CAP)
+        .map(|(p, why)| serde_json::json!({ "path": redact::scrub(p), "error": redact::scrub(why) })).collect::<Vec<_>>());
+    out.say(format!("{total} entr{} couldn't be restored as in the volume:", if total == 1 { "y" } else { "ies" }));
+    for (p, why) in list.iter().take(SUMMARY_CAP) {
+        out.say(format!("  {} ({})", plain_path(p), plain_path(why)));
+    }
+    if total > SUMMARY_CAP as u64 {
+        out.say(format!("  ... and {} more", total - SUMMARY_CAP as u64));
+    }
+}
 
 fn space_or_refuse(at: &Path, need: u64, dry: bool, out: &mut Out) -> Result<()> {
     match fits(at, need) {
@@ -5024,6 +5196,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, dir: &Path, out: &mut Out) 
     let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, 0, out)?;
     out.put("restore_files", counts);
     report_stale(&snap, "", out)?;
+    report_restore_problems(&dest.restore_problems(), "", None, out);
     set_state(s.c, dir, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), ..Default::default() })?;
     out.put("pulled", id);
     Ok(())
@@ -5084,23 +5257,34 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
 }
 
 fn bases(s: &Session, out: &mut Out) -> Result<()> {
-    let rows: Vec<serde_json::Value> = rt().block_on(async {
-        let mut rows = vec![];
+    let (rows, unread): (Vec<serde_json::Value>, u64) = rt().block_on(async {
+        let (mut rows, mut unread) = (vec![], 0);
         let list = s.op.list("bases/").await.map_err(|e| anyhow!("{e}"))?;
         for e in list {
             if !e.path().ends_with(".json") { continue; }
-            if let Ok(b) = s.op.read(e.path()).await {
-                if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {
+            let b = match s.op.read(e.path()).await {
+                Ok(b) => b,
+                // (removed since the listing: no record any more)
+                Err(e) if e.kind() == opendal::ErrorKind::NotFound => continue,
+                Err(_) => { unread += 1; continue }
+            };
+            match serde_json::from_slice::<serde_json::Value>(&b.to_vec()) {
+                Ok(mut v) if v.is_object() => {
                     v["client"] = serde_json::Value::String(e.name().trim_end_matches(".json").to_string());
                     rows.push(v);
                 }
+                _ => unread += 1,
             }
         }
-        Ok::<_, anyhow::Error>(rows)
+        Ok::<_, anyhow::Error>((rows, unread))
     })?;
     for r in &rows {
         out.say(format!("{}  base {}  {}  t={}", &r["client"].as_str().unwrap_or("?")[..8.min(r["client"].as_str().unwrap_or("?").len())],
             short(r["base"].as_str().unwrap_or("?")), r["host"].as_str().unwrap_or("?"), r["time"]));
+    }
+    if unread > 0 {
+        out.say(format!("{unread} record(s) couldn't be read"));
+        out.put("incomplete", true);
     }
     out.put("bases", rows);
     Ok(())
@@ -5263,6 +5447,7 @@ fn main() {
     let head = out.obj.get("head").cloned();
     progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     if !is_cat {
+        out.finish(code, cli.no_index_list);
         if let Err(e) = out.done() {
             eprintln!("sb-cloud: writing the output failed: {e}");
             if code == 0 { code = 1; }
@@ -5273,6 +5458,11 @@ fn main() {
 
 #[cfg(test)]
 mod path_tests {
+    #[test]
+    fn a_missing_node_is_told_from_an_unreadable_one() {
+        assert!(super::no_such_node("Node `a` not found in tree.") && super::no_such_node("Node `f` is not a directory."));
+        assert!(!super::no_such_node("Blob `0123` not found in index") && !super::no_such_node("connection reset"));
+    }
     #[test]
     fn plain_paths_escape_control_characters() {
         assert_eq!(super::plain_path("a/b c.txt"), "a/b c.txt");
@@ -5651,6 +5841,7 @@ mod report_tests {
 
     fn snap_with(description: Option<String>) -> SnapshotFile {
         let mut s = SnapshotFile::default();
+        s.summary = Some(Default::default()); // (a backup's; a merge's or an edit's has none)
         s.description = description;
         s
     }
@@ -5702,7 +5893,13 @@ mod report_tests {
         keys(&v, &mut ks);
         ks.sort();
         ks.dedup();
-        assert_eq!(ks, ["class", "path", "stale", "stale_total"]);
+        assert_eq!(ks, ["absent_total", "class", "path", "stale", "stale_total"]);
+        // (d/f0001 and d/f0003 aren't in the snapshot)
+        assert_eq!(v["absent_total"], 2);
+        // (a snapshot without a backup's summary, a merge say: files left out then may be in it now)
+        let mut merged = snap.clone();
+        merged.summary = None;
+        assert_eq!((stale_out(&merged, "").get("absent_total"), &stale_out(&merged, "")["stale_total"]), (None, &v["stale_total"]));
         // (a sub-path pull: only the files under it; none: nothing at all)
         assert_eq!(stale_out(&snap, "d/f0002")["stale_total"], 1);
         assert_eq!(stale_out(&snap, "d")["stale_total"], 3);
@@ -5724,6 +5921,7 @@ mod report_tests {
         let whole = stale_out(&snap, "");
         assert_eq!(whole["stale_total"], 52);
         assert_eq!(whole.get("stale_incomplete"), None);
+        assert_eq!(whole["absent_total"], 51);
         // (a record that lists every kept file: never incomplete, even when it leaves out files that weren't kept)
         let mut k = skips(SKIP_RECORD_CAP + 2);
         k.files[SKIP_RECORD_CAP].head = None;

@@ -1967,6 +1967,91 @@ itemct4() { # (#1009 Codex) with the library logs on (SBCLOUD_LOG=debug, then tr
   grep -q . ct.err || { kill $REFUSER; fail "the logs wrote nothing (is SBCLOUD_LOG still read?)"; return 1; }
   kill $REFUSER; wait $REFUSER 2>/dev/null; rm -rf hc R refuser.seen
 }
+itemjs1() { # (#1274) "ok" in every --json result: true for exit 0 with no file left out, else false; --no-index-list gives the
+            # number of index files in HEAD instead of their ids
+  local k rc
+  ok() { # WANT RC CMD...: the exit code and "ok", exactly true or false
+    local want=$1 code=$2; shift 2; $B --json "$@" > js.json 2> js.err; rc=$?
+    k=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("ok")))' js.json)
+    [ $rc = "$code" ] && [ "$k" = "$want" ] || { tail -n 2 js.err; fail "$*: exit $rc, ok $k; wanted $code, $want"; return 1; }; }
+  ok true 0 init && ok true 0 push A && ok true 0 pull --to C && ok true 0 pull --to C2 && ok true 0 status && ok true 0 status A && ok true 0 sync A && ok true 0 ls && ok true 0 log || return 1
+  $B --json status > a.json && $B --json --no-index-list status > b.json && python3 - a.json b.json <<'PY' || { fail "--no-index-list: $(head -c 300 b.json)"; return 1; }
+import json, sys
+a, b = (json.load(open(p))["head"] for p in sys.argv[1:])
+n = len(a.pop("index")); assert n > 0 and b.pop("index_files") == n and a == b, (n, b)
+PY
+  head -c 3000 /dev/urandom > A/big
+  ok false 0 push A --skip-larger-than 1K && ok false 1 push A --skip-larger-than 1K --fail-on-skip && echo 1 > A/one && ok true 0 push A --no-index-list || return 1
+  python3 -c 'import json; h=json.load(open("js.json"))["head"]; assert "index" not in h and h["index_files"] > 0' || { fail "push --no-index-list gave $(head -c 300 js.json)"; return 1; }
+  echo 2 > C/one && ok false 3 push C && ok false 4 sync C && ok false 1 pull nothere --to N || return 1
+  chmod 0 A/one; [ "$(id -u)" = 0 ] || ok false 1 push A || { chmod 600 A/one; return 1; }; chmod 600 A/one
+  sethead garbage && ok false 5 status && ok false 5 push C2 && ok true 0 repair-head && ok true 0 repair-head --apply && ok true 0 status
+}
+itemjs2() { # (#1274) a pull that couldn't restore an entry exits 0, as before, but says which one and "ok": false; so do a merge's
+            # own pull report, and a base record that can't be read
+  local n
+  mkdir -p A/d && ln -s x A/link && ln -s y A/d/link && expect 0 $B push A || return 1
+  mkdir -p E E2 && echo mine > E/link && echo mine > E2/link
+  # (a file is where a symlink goes; without --delete it stays)
+  expect 0 $B --json pull --to E && [ "$(cat E/link)" = mine ] || return 1; cp out.txt js.json
+  python3 - js.json link <<'PY' || { fail "the pull's report: $(head -c 400 js.json)"; return 1; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+(p,) = d["restore_problems"]
+assert d["ok"] is False and d["restore_problems_total"] == 1 and p["path"] == sys.argv[2] and p["error"].startswith("create special file: "), d
+PY
+  expect 0 $B --json pull d --to E2 || return 1; cp out.txt js.json
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["ok"] is False and [p["path"] for p in d["restore_problems"]] == ["d/link"], d' js.json \
+    || { fail "the sub-path pull's report: $(head -c 400 js.json)"; return 1; }
+  expect 0 $B pull --to E && grep -q "1 entry couldn't be restored as in the volume" out.txt && grep -q "^  link (create special file" out.txt || { fail "the plain pull doesn't name it"; return 1; }
+  expect 0 $B --json pull --to E --delete && [ "$(jget out.txt ok)" = True ] && [ -z "$(jget out.txt restore_problems_total)" ] && [ "$(readlink E/link)" = x ] || { fail "the pull with --delete: $(head -c 400 out.txt)"; return 1; }
+  # (a merge restores the merged tree with a pull of its own: what that says is in the result)
+  mkdir -p H/real && mkdir H/home && ln -s ../real H/home/.sb-cloud || return 1
+  HOME=$PWD/H/home expect 0 $B pull --to M && echo 1 > A/one && expect 0 $B push A && echo 2 > M/two || return 1
+  HOME=$PWD/H/home expect 0 $B --json push M --keep-both && [ -f M/one ] && [ -n "$(jget out.txt index_unusable)" ] && [ "$(jget out.txt ok)" = True ] && [ -z "$(jget out.txt restore_files)" ] \
+    || { fail "the merge's result: $(head -c 600 out.txt)"; return 1; }
+  expect 0 $B --json bases && [ "$(jget out.txt ok)" = True ] || { fail "bases: $(head -c 300 out.txt)"; return 1; }
+  n=$(python3 -c 'import json; print(len(json.load(open("out.txt"))["bases"]))')
+  echo '{"base": ' > bad.json && s3 put bases/bad.json bad.json && expect 0 $B --json bases || return 1
+  [ "$(jget out.txt ok)" = False ] && [ "$(jget out.txt incomplete)" = True ] && [ "$(python3 -c 'import json; print(len(json.load(open("out.txt"))["bases"]))')" = "$n" ] \
+    || { fail "bases with a record that isn't one: $(head -c 300 out.txt)"; return 1; }
+}
+itemjs4() { # (#1274) an entry of a snapshot that can't be read is an error, not one that is missing: nothing is pushed, removed or taken as
+            # unchanged for it. A restored path whose Trash entry can't be taken out is back, and says so
+  needhooks || return 1
+  local cmd g; mkdir -p A/d && echo 1 > A/d/a && echo 1 > A/f && expect 0 $B push A && expect 0 $B pull d --to S && expect 0 $B push A && rm S/a && echo 2 > A/d/b || return 1; g=$(gen)
+  for cmd in "push S" "push S --force" "sync S" "status S" "log f" "rm f" "status A" "ls d" "cat f" "pull d --to N"; do
+    SBCLOUD_TEST_FAIL_NODE_AT=1 expect 1 $SBH $cmd && grep -q SBCLOUD_TEST_FAIL_NODE_AT err.txt && [ "$(gen)" = "$g" ] && [ ! -e S/a ] || { fail "$cmd with an entry that can't be read: $(cat out.txt err.txt)"; return 1; }
+  done
+  expect 0 $B sync S && [ "$($B ls d)" != "" ] && ! $B cat d/a > /dev/null 2>&1 && expect 1 $B rm nothere && grep -q "no /nothere in HEAD" err.txt && expect 0 $B log nothere || return 1
+  # (a part's base that can't be read vouches for nothing: every file is read)
+  rm -rf N && expect 0 $B pull d --to N && expect 0 $B pull --to O && echo 3 > O/d/c && expect 0 $B push O && SBCLOUD_TEST_FAIL_BASE_NODE=1 expect 0 $SBH $FAST pull d --to N && [ "$(cat N/c)" = 3 ] || { fail "a pull whose base can't be read: $(cat err.txt)"; return 1; }
+  # (the list of bases can't be written: said, and nothing is left out)
+  echo 4 > A/f4 && expect 0 $B sync A && SBCLOUD_TEST_FAIL_BASES=1 expect 0 $SBH --json pull --to A && [ "$(jget out.txt base_unregistered)" = True ] && [ "$(jget out.txt ok)" = True ] && expect 0 $B --json pull --to A && [ -z "$(jget out.txt base_unregistered)" ] || { fail "a base that isn't registered: $(head -c 400 out.txt)"; return 1; }
+  # (the Trash can't be written once HEAD has the file again)
+  expect 0 $B rm f && SBCLOUD_TEST_FAIL_TRASH=1 expect 0 $SBH --json restore f && [ "$(jget out.txt trash_kept)" = True ] && [ "$(jget out.txt ok)" = True ] && [ "$($B cat f)" = 1 ] || { fail "a restore whose Trash entry stays: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B restore && grep -q "^/f " out.txt && expect 1 $B restore f && grep -q "exists in HEAD" err.txt && expect 0 $B rm f && expect 0 $B restore f || return 1
+  [ "$($B restore | grep -c '^/f ')" = 1 ] || fail "a restore takes out more than its own Trash entry: $($B restore)"
+}
+itemjs3() { # (#1274) an extended attribute that the target's filesystem doesn't take (one of 10 KB: tmpfs has room, ext4 doesn't): named, on a
+            # file, on the folder of a sub-path pull, and by a merge's own pull
+  local S big='import os,sys
+for p in sys.argv[1:]: os.setxattr(p, "user.big", b"x" * 10000)'
+  S=$(mktemp -d /dev/shm/sbcloud-js3-XXXX 2>/dev/null) && mkdir -p S1/f && ! python3 -c "$big" S1/f 2>/dev/null && $B pull --to "$S/A" >out.txt 2>err.txt && mkdir "$S/A/xd" && echo 1 > "$S/A/xd/f" && echo 1 > "$S/A/xg" \
+    && python3 -c "$big" "$S/A/xd" "$S/A/xg" 2>/dev/null || { [ -z "$S" ] || rm -rf "$S"; echo "(js3) skipped: needs a filesystem with room for the attribute and one without"; return 0; }
+  js3 "$S"; local rc=$?; rm -rf "$S"; return $rc
+}
+js3() {
+  names() { python3 -c 'import json,sys; d=json.load(open("out.txt")); print(d["ok"], d.get("restore_problems_total"), *sorted(p["path"] for p in d.get("restore_problems", []) if p["error"].startswith("set extended attributes: ")))'; }
+  expect 0 $B push "$1/A" && expect 0 $B --json pull --to E || return 1
+  [ "$(names)" = "False 2 xd xg" ] || { fail "the pull says $(names)"; return 1; }
+  expect 0 $B --json pull xd --to E2 && [ "$(names)" = "False 1 xd" ] || { fail "the sub-path pull says $(names)"; return 1; }
+  # (a merge into a folder on the filesystem without room: HEAD's new file has the attribute)
+  rm -rf E && expect 0 $B pull --to E || return 1
+  echo 2 > "$1/A/h" && python3 -c 'import os,sys; os.setxattr(sys.argv[1], "user.big", b"x" * 10000)' "$1/A/h" && expect 0 $B push "$1/A" && echo 3 > E/i || return 1
+  expect 0 $B --json push E --keep-both && [ -f E/h ] || return 1
+  names | grep -q "^False .* h" || fail "the merge says $(names): $(head -c 500 out.txt)"
+}
 itempg1() { # (#1007) --progress: JSON lines on stderr (each line one object); a pull's phases include plan and restore, a
   # push's upload and commit; the final line has the exit code, the bytes, and the HEAD it ended with (the new one after a
   # push, the one found on a refusal, exit 3); --json's stdout stays one object; without --progress, no such line
@@ -2815,22 +2900,22 @@ itempr4() { # no --json object of a failed push uses a path as a key (the #1081 
   chmod 755 A/path; chmod 644 A/error/class A/unreadable_total
   [ $rc = 1 ] || { fail "the push exited $rc, wanted 1"; return 1; }
   [ "$(jget pr.json unreadable_total)" = 3 ] || { fail "unreadable_total: $(jget pr.json unreadable_total)"; return 1; }
-  keys_only pr.json error unreadable unreadable_total path class > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
+  keys_only pr.json ok error unreadable unreadable_total path class > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
   $B --json push A --skip-larger-than 2 --fail-on-skip > ps.json 2> ps.err; rc=$?
   [ $rc = 1 ] || { fail "the --fail-on-skip push exited $rc, wanted 1"; return 1; }
-  keys_only ps.json error skipped skipped_total path class > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
+  keys_only ps.json ok error skipped skipped_total path class > bad.txt || { fail "keys that aren't field names: $(cat bad.txt)"; return 1; }
   # (a push that keeps HEAD's versions, and a pull that reports them stale)
   rm -rf A/error A/path A/unreadable_total
   head -c 3000 /dev/urandom > A/old && backdate A/old && expect 0 $B push A || return 1
   head -c 4000 /dev/urandom > A/old
   expect 0 $B --json push A --skip-larger-than 1K || return 1
   cp out.txt ps.json; [ "$(jget ps.json skipped_total)" -gt 0 ] || { fail "no skipped files reported"; return 1; }
-  keys_only ps.json head summary skipped skipped_total path class kept generation host index snapshot time \
+  keys_only ps.json ok head summary skipped skipped_total path class kept generation host index snapshot time \
     $(python3 -c 'import json,sys; print(" ".join((json.load(open(sys.argv[1])).get("summary") or {}).keys()))' ps.json) > bad.txt \
     || { fail "push: keys that aren't field names: $(cat bad.txt)"; return 1; }
   expect 0 $B --json pull --to P || return 1
   cp out.txt pl.json; [ "$(jget pl.json stale_total)" -gt 0 ] || { fail "the pull reported no stale files"; return 1; }
-  keys_only pl.json head restore_bytes restore_files restored stale stale_total path class generation host index snapshot time \
+  keys_only pl.json ok head restore_bytes restore_files restored stale stale_total path class generation host index snapshot time \
     modify restore unchanged verified > bad.txt || fail "pull: keys that aren't field names: $(cat bad.txt)"
 }
 itempr5() { # --skip-larger-than: a file over the limit that HEAD has keeps HEAD's version in the new snapshot (never a
@@ -2848,14 +2933,14 @@ itempr5() { # --skip-larger-than: a file over the limit that HEAD has keeps HEAD
   $B --json pull --to P > pl.json 2> pl.err || { tail -n 3 pl.err; fail "the pull failed"; return 1; }
   cmp -s P/big big.old || { fail "the skipped file doesn't restore with its old bytes"; return 1; }
   [ ! -e P/new ] && [ "$(cat P/small)" = new ] || { fail "new was committed, or small wasn't"; return 1; }
-  [ "$(report_rows pl.json stale)" = "big too-large" ] && [ "$(jget pl.json stale_total)" = 1 ] \
+  [ "$(report_rows pl.json stale)" = "big too-large" ] && [ "$(jget pl.json stale_total)" = 1 ] && [ "$(jget pl.json absent_total)" = 1 ] \
     || { fail "the pull's stale list: $(report_rows pl.json stale)"; return 1; }
   rm -rf P && expect 0 $B pull --to P || return 1
   grep -q "1 file(s) restored at an older version.*big (too-large)" out.txt || { fail "the plain pull doesn't say big is stale"; return 1; }
   # (pushed under a limit it fits: committed whole, and no longer stale)
   expect 0 $B push A --skip-larger-than 1M || return 1
   rm -rf P && expect 0 $B --json pull --to P && cmp -s P/big A/big && cmp -s P/new A/new || { fail "the push under the limit didn't commit big and new"; return 1; }
-  [ -z "$(jget out.txt stale_total)" ] || fail "still stale after a full push"
+  [ -z "$(jget out.txt stale_total)$(jget out.txt absent_total)" ] || fail "still stale after a full push"
 }
 itempr6() { # --fail-on-skip (and --keep-both): a file over the limit fails the push before anything is uploaded, with the
             # `skipped` list; a kept file that the backup would read after all (--hash) fails it as too-large. No
@@ -3110,9 +3195,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 js1 js2 js3 js4 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 js1 js2 js3 js4 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"

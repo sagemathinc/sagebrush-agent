@@ -52,6 +52,34 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `repair-head [--apply] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply`, move HEAD to it by CAS (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 
+**`"ok"` in `--json`:** every result has it. It is `true` only when the exit code is 0 and nothing was left out, so a program can go by it
+without knowing the names of all fields that mean a failure. These make it `false` with exit code 0:
+- `skipped_total`, `unreadable_total`: files that a push didn't take;
+- `restore_problems_total`: entries that a pull couldn't restore as they are in the volume, as when a symlink can't be made because, without
+  `--delete`, a file is in its place, or the filesystem takes no extended attributes. `restore_problems` lists the first 100 (`{"path",
+  "error"}`, the path in the volume). A push of that folder would record those entries as they are in the folder;
+- `too_big`: a `--plan` of a pull that wouldn't fit;
+- `incomplete`: a list that isn't whole (in `bases`, a record that couldn't be read; in `log PATH`, more than 10,000 snapshots to look at);
+- `unreadable_snapshots`, `unconfirmed_volume`: snapshots that `repair-head` couldn't read or be sure of.
+
+Some fields only inform, and `ok` stays `true`: `stale` and `absent_total` (a pull restores the version it is asked for, in which a push had
+kept older copies of files that were too large, or had none), `setid_cleared` (a pull as root never restores those bits), `conflicts` (of a
+merge that kept both versions), `index_unusable`, `index_dropped` and `verify_all` (the pull read every file instead of trusting its index),
+`stale_incomplete` (more files under the pulled path may be older copies than are listed), `trash_kept` (a restored path that is still listed
+in the Trash), and `base_unregistered` (the volume's list of the versions that folders last matched, see `bases`, couldn't be written: with
+credentials that only read, always). Attributes of the system, `security.*` and `trusted.*`, that couldn't be set are only logged.
+`repair-head` without `--apply` changes nothing, and `ok` then says that a version was found or that HEAD is fine: `head_found.state` says
+which.
+
+With `--plan`, `ok` is about the plan: nothing was done, and what the run itself would find isn't known. A plan of a `sync` or merge doesn't
+look for conflicts. `cat` writes the file itself, and no result. Nor does a run that is stopped, or that is refused for its options (exit 2).
+
+After a pull with `restore_problems_total`, don't push or sync that folder automatically: the entries as they are there would replace the
+volume's. Pull again once the cause is gone.
+
+**`--no-index-list`:** with `--json`, `head` has the number of index files (`index_files`) instead of their ids (`index`, 67 bytes each),
+a list that grows with the volume. For a caller that keeps a limited amount of output.
+
 `--progress` (any command) writes progress as JSON lines on stderr, one object per line, while stdout (and `--json`'s
 single object) is unchanged:
 - A line starts each phase (`{"phase": ...}`). The phases are `plan` (a pull's plan), `restore` (file contents
@@ -160,7 +188,8 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
     (first 100), or a plain summary;
   - the snapshot's description records them (`SBCLOUD_SKIPPED_FILES {"max_file_bytes", "count", "kept_count",
     "files": [{"path", "size", "kept"}]}`, the first 100), and a pull of that snapshot reports each kept one:
-    `"stale": [{"path", "class": "too-large"}], "stale_total"` (plain: "N file(s) restored at an older version").
+    `"stale": [{"path", "class": "too-large"}], "stale_total"` (plain: "N file(s) restored at an older version"). A
+    pull of the whole volume also gives the number of files left out: `"absent_total"`;
     A malformed record is an error, never "nothing skipped", and refuses a pull before it changes anything;
   - `--fail-on-skip` fails the push instead (exit 1, `skipped` listed, nothing uploaded); so does any skip with
     `--keep-both` or in a sub-path folder;

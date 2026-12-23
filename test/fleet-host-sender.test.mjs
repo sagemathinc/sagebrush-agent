@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "./host-linux-only.mjs";
 import fs, { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join, sep } from "node:path";
 import { FleetError, enc, newId, unb64, MESSAGE_LIFE_MS, MESSAGE_TEXT_MAX } from "../lib/fleet/index.mjs";
 import { frameReader } from "../lib/fleet/host/peer-messages.mjs";
@@ -70,6 +71,18 @@ function rig({ resolve = async () => null, dial = null, grant = { gen: 2, digest
   const answer = async (s, f, status, extra = {}) => { snd.onReceipt(s, { v: 1, op: "receipt", id: f.id, status, ...extra }); await settle(); };
   return { dir, outbox, sessions, hub, timers, events, snd, body, answer, grantsSent, advance: (ms) => { t += ms; }, now };
 }
+/**
+ * fill(), a synchronous run of thousands of messages whose own durability no row asks about, without its fsyncs: with
+ * them this file made about 103,000, and a disk that takes 10 ms for each held it for 17 minutes. What a row is about
+ * stays outside fill, with the real fsync. An fsx that wraps fsyncSync calls fs.fsyncSync as it is then (realFs).
+ */
+function unsynced(fill) {
+  const real = fs.fsyncSync;
+  fs.fsyncSync = () => {};
+  syncBuiltinESMExports();
+  try { return fill(); } finally { fs.fsyncSync = real; syncBuiltinESMExports(); }
+}
+const realFs = { ...fs, fsyncSync: (fd) => fs.fsyncSync(fd) };
 const put = (r, to_host, extra = {}) => r.outbox.enqueue({ from_agent: newId(), to_host, to_agent: newId(), text: "the lattice run finished", ...extra });
 
 test("the sender carries a host's messages one at a time, oldest first, each signed for the session it travels on; delivered finishes it", async () => {
@@ -268,7 +281,7 @@ test("the outbox: durable across a reopen; an outcome recorded before a crash re
   assert.throws(() => re2.finish(m3.id, "refused", "Not A Code"), (e) => e.code === "bad_form");
   // (an agent's share)
   const b = newId();
-  for (let i = 0; i < PENDING_PER_AGENT; i++) re2.enqueue({ from_agent: b, to_host: H, to_agent: newId(), text: `${i}` });
+  unsynced(() => { for (let i = 0; i < PENDING_PER_AGENT; i++) re2.enqueue({ from_agent: b, to_host: H, to_agent: newId(), text: `${i}` }); });
   assert.throws(() => re2.enqueue({ from_agent: b, to_host: H, to_agent: newId(), text: "over" }), (e) => e.code === "limit");
   // (only the newest DONE_KEEP outcomes survive a reopen; a temporary in done is removed)
   writeFileSync(join(dir, "outbox", "done", ".x.json.1.tmp"), "half", { mode: 0o600 });
@@ -345,11 +358,13 @@ test("the outbox keeps any text it accepted across a reopen, even control charac
   let t = 0;
   const ob2 = new Outbox(dirFor(), { self: SELF.host, now: () => ++t });
   const ids = [];
-  for (let i = 0; i < DONE_KEEP + 3; i++) {
-    const x = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" });
-    ob2.finish(x.id, "delivered");
-    ids.push(x.id);
-  }
+  unsynced(() => {
+    for (let i = 0; i < DONE_KEEP + 3; i++) {
+      const x = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" });
+      ob2.finish(x.id, "delivered");
+      ids.push(x.id);
+    }
+  });
   assert.equal(readdirSync(ob2.doneDir).length, DONE_KEEP);
   assert.equal(ob2.outcome(ids[0]), null, "the oldest went");
   assert.equal(ob2.outcome(ids.at(-1)).status, "delivered", "the newest kept");
@@ -528,14 +543,14 @@ test("the outbox on reload: a pending file it can't read (an I/O error) is kept 
   assert.deepEqual(new Outbox(dir, { self: SELF.host }).pending().map((x) => x.id), [m.id], "and a healthy load has it");
   // (an answered message whose pending file couldn't be removed, then DONE_KEEP more outcomes, then a reload)
   let t = 0, stuck = null;
-  const fsx2 = { ...fs, unlinkSync: (p) => { if (stuck && String(p).endsWith(`pending${sep}${stuck}.json`)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fs.unlinkSync(p); } };
+  const fsx2 = { ...realFs, unlinkSync: (p) => { if (stuck && String(p).endsWith(`pending${sep}${stuck}.json`)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fs.unlinkSync(p); } };
   const dir2 = dirFor();
   const ob2 = new Outbox(dir2, { self: SELF.host, now: () => ++t, fsx: fsx2 });
   const a = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "answered" });
   stuck = a.id;
   ob2.finish(a.id, "delivered");
   assert.equal(existsSync(join(dir2, "outbox", "pending", `${a.id}.json`)), true, "its pending file is left over");
-  for (let i = 0; i < DONE_KEEP; i++) { const x = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob2.finish(x.id, "delivered"); }
+  unsynced(() => { for (let i = 0; i < DONE_KEEP; i++) { const x = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob2.finish(x.id, "delivered"); } });
   assert.equal(ob2.outcome(a.id).status, "delivered", "its outcome isn't pruned while the leftover is there");
   const re = new Outbox(dir2, { self: SELF.host, fsx: fsx2 });
   assert.equal(re.pending().some((x) => x.id === a.id), false, "never pending again");
@@ -550,7 +565,7 @@ test("the outbox when an outcome can't be read or a leftover's presence can't be
   // (an answered message whose pending file was left behind, then a load where only its outcome can't be read)
   const dir = dirFor();
   let t = 0, stuck = null;
-  const unlinkFails = { ...fs, unlinkSync: (p) => { if (stuck && String(p).endsWith(`pending${sep}${stuck}.json`)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fs.unlinkSync(p); } };
+  const unlinkFails = { ...realFs, unlinkSync: (p) => { if (stuck && String(p).endsWith(`pending${sep}${stuck}.json`)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fs.unlinkSync(p); } };
   const ob = new Outbox(dir, { self: SELF.host, now: () => ++t, fsx: unlinkFails });
   const a = ob.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "answered" });
   stuck = a.id;
@@ -561,7 +576,7 @@ test("the outbox when an outcome can't be read or a leftover's presence can't be
   // (pruning when the leftover's presence can't be told: its outcome is kept)
   const lstatFails = { ...unlinkFails, lstatSync: (p, ...x) => { if (String(p).endsWith(`pending${sep}${a.id}.json`)) throw Object.assign(new Error("EIO"), { code: "EIO" }); return fs.lstatSync(p, ...x); } };
   const ob2 = new Outbox(dir, { self: SELF.host, now: () => ++t, fsx: lstatFails });
-  for (let i = 0; i < DONE_KEEP; i++) { const x = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob2.finish(x.id, "delivered"); }
+  unsynced(() => { for (let i = 0; i < DONE_KEEP; i++) { const x = ob2.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob2.finish(x.id, "delivered"); } });
   assert.equal(existsSync(join(dir, "outbox", "done", `${a.id}.json`)), true, "the protecting outcome is kept");
   stuck = null;
   assert.equal(new Outbox(dir, { self: SELF.host }).pending().some((x) => x.id === a.id), false, "and a healthy load never revives it");
@@ -570,10 +585,10 @@ test("the outbox when an outcome can't be read or a leftover's presence can't be
 test("a failed removal while pruning is tried again at the next completion: the outcomes come back to the bound", async () => {
   const dir = dirFor(), H = newId();
   let t = 0, failOnce = false;
-  const fsx = { ...fs, unlinkSync: (p) => { if (failOnce && String(p).includes(`${sep}done${sep}`)) { failOnce = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); } return fs.unlinkSync(p); } };
+  const fsx = { ...realFs, unlinkSync: (p) => { if (failOnce && String(p).includes(`${sep}done${sep}`)) { failOnce = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); } return fs.unlinkSync(p); } };
   const ob = new Outbox(dir, { self: SELF.host, now: () => ++t, fsx });
   const done = () => { const x = ob.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob.finish(x.id, "delivered"); };
-  for (let i = 0; i < DONE_KEEP; i++) done();
+  unsynced(() => { for (let i = 0; i < DONE_KEEP; i++) done(); });
   failOnce = true;
   done();
   assert.equal(readdirSync(ob.doneDir).length, DONE_KEEP + 1, "the failed removal left one over");
@@ -631,6 +646,6 @@ test("pruning never removes an outcome before its leftover pending file's remova
   ob.finish(a.id, "delivered");
   stuck = null; // (the leftover can be removed now, but the sync after its removal fails: the removal isn't durable)
   leftover = a.id;
-  for (let i = 0; i < DONE_KEEP; i++) { const x = ob.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob.finish(x.id, "delivered"); }
+  unsynced(() => { for (let i = 0; i < DONE_KEEP; i++) { const x = ob.enqueue({ from_agent: newId(), to_host: H, to_agent: newId(), text: "x" }); ob.finish(x.id, "delivered"); } });
   assert.equal(existsSync(join(dir, "outbox", "done", `${a.id}.json`)), true, "the outcome is kept while the removal isn't durable");
 });

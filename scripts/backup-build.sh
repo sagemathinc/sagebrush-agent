@@ -5,8 +5,9 @@
 #
 #   scripts/backup-build.sh <out> [backup|cloud]
 #
-# With `cloud`, the same recipe builds sb-cloud (cloud/), which uses backup/ too. That one has no pin in the repository:
-# the cloud-release workflow builds it twice at a given commit and publishes the sha256.
+# With `cloud`, the same recipe builds sb-cloud (cloud/), which uses backup/ too. That one has no pin that a
+# build must match: the cloud-release workflow builds it twice at a given commit and says the sha256, and the commits
+# that others are to use are listed in cloud/static-sha256.
 #
 # The launcher's recipe (scripts/launcher-build.sh): rust 1.99.0, target x86_64-unknown-linux-musl (static), --locked
 # --offline --release; the source, the target directory and cargo's home remapped to fixed names; SOURCE_DATE_EPOCH=0;
@@ -84,6 +85,7 @@ done
 
 maps="-ffile-prefix-map=$root=/sagebrush -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$work=/build"
 cd "$root"
+# (SOURCE_DATE_EPOCH: gcc takes __DATE__ and __TIME__ from it, and mimalloc, in sb-cloud, has both in the program)
 clean \
   RUSTC="$RUSTC" \
   SOURCE_DATE_EPOCH=0 \

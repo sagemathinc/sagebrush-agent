@@ -540,6 +540,12 @@ impl State {
         self.epochs.last_mut().expect("a chain has an epoch").keyring = Some(hash);
         self
     }
+    /// The same account in a later epoch, with none of those before it on the chain, as when it begins at a reset.
+    #[cfg(test)]
+    pub fn in_epoch(mut self, n: u64, commit: String, keyring: String) -> State {
+        self.epochs = vec![Epoch { n, suite: 1, commit, keyring: Some(keyring), seq: self.seq }];
+        self
+    }
     pub fn pin(&self) -> Pin {
         Pin { seq: self.seq, hash: self.head.clone(), generation: Some(self.generation.clone()) }
     }

@@ -297,6 +297,31 @@ mod tests {
     }
 
     #[test]
+    fn one_walk_opens_4096_keyrings_and_no_more() {
+        let all = vectors();
+        let state = chain(&all, &all, 2);
+        let secret = |n: u64| { let mut s = [7; 32]; s[..8].copy_from_slice(&n.to_be_bytes()); s };
+        const LAST: u64 = 4097;
+        let (mut rings, mut before): (Vec<Ring>, String) = (vec![], String::new());
+        for n in 1..=LAST {
+            let meta = json!({ "v": 2, "account": state.account(), "generation": "g", "epoch": n, "suite": 1, "prev": "p", "prev_ring": before });
+            let key = derive(&secret(n), "sagebrush.keyring.v1", state.account(), n);
+            let aad = format!("sagebrush.keyring.v1\n{}", canon(&meta).unwrap());
+            let ct = Aes256Gcm::new_from_slice(&*key).unwrap().encrypt(Nonce::from_slice(&[1; 12]), Payload { msg: &secret(n - 1), aad: aad.as_bytes() }).unwrap();
+            let bytes = [&[1; 12][..], &ct].concat();
+            let hash = b64(&sha256(&bytes));
+            rings.push(Ring { epoch: n, generation: "g".into(), suite: 1, prev: "p".into(), prev_ring: std::mem::replace(&mut before, hash), bytes });
+        }
+        let commit = epoch_commit(&secret(LAST), state.account(), LAST);
+        let state = state.in_epoch(LAST, commit, before);
+        let mut asked = 0;
+        let got = walk_back(&state, &secret(LAST), 1, |n| { asked += 1; rings.get(n as usize - 1).cloned() }).unwrap();
+        assert_eq!((*got, asked), (secret(1), 4096));
+        // (one more is refused before any keyring is asked for)
+        assert_eq!(code(walk_back(&state, &secret(LAST), 0, |_| panic!("a keyring was asked for"))), Err("limit"));
+    }
+
+    #[test]
     fn a_secret_that_isnt_the_chains() {
         // (a chain whose epoch 1 has another commitment than what keyring 2 gives: made of the second chain's rings)
         let all = vectors();

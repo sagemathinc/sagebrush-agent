@@ -1,11 +1,12 @@
 //! `repair-head` (#1011): re-point a broken HEAD at the newest snapshot that verifies, and exit 5 for a HEAD problem.
 //!
 //! - **A HEAD problem** (exit 5 from any command): HEAD missing while the volume has snapshots, HEAD that doesn't
-//!   parse, or HEAD naming a snapshot the volume doesn't have.
+//!   parse, or HEAD naming a snapshot the volume doesn't have, or one from a push that failed ("incomplete": files it
+//!   couldn't read are missing from it, #1094). Incomplete snapshots don't count as the volume having any.
 //! - **`repair-head`** is a dry run unless `--apply`. It reads HEAD as raw bytes (so a broken one is reported, not an
 //!   error), opens the repository without a local cache and with every index file listed (HEAD's own index list
 //!   can't be trusted), and lists every snapshot. If HEAD names a snapshot that verifies, there is nothing to repair.
-//!   Otherwise the candidates are tried newest first, each verified (`--verify=full`, the default: every object the
+//!   Otherwise the candidates (every snapshot but the incomplete ones) are tried newest first, each verified (`--verify=full`, the default: every object the
 //!   snapshot uses read, decrypted and checked against its id; `--verify=index`: its trees read and checked, its
 //!   blobs in the index, its packs present at the index's size). A snapshot that fails is skipped for the next one,
 //!   and the output says why each was rejected. `--apply` moves HEAD to the chosen one by the same conditional PUT
@@ -51,7 +52,7 @@ impl Verify {
 }
 
 /// The repository's directory under the operator's root (the volume's prefix).
-fn repo_dir(c: &Conf) -> &'static str {
+pub(crate) fn repo_dir(c: &Conf) -> &'static str {
     if c.vid.is_some() { "" } else { "repo/" }
 }
 
@@ -240,9 +241,21 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.say(format!("snapshot {} can't be read: {}", short(u["snapshot"].as_str().unwrap_or("")), u["error"].as_str().unwrap_or("")));
     }
     out.put("unreadable_snapshots", &unreadable);
+    // (an older client's push that couldn't read some files failed without moving HEAD, but stored its snapshot (#1082),
+    //  with those files missing: it was never committed, and choosing it would delete them for everyone. Such a
+    //  snapshot is no candidate, and it doesn't count as anyone's parent: the snapshot it was taken on top of is still
+    //  a head)
+    // (depth comes from every snapshot, these included: a commit made on top of one still has its place in history, so
+    //  skipping it must not reset its descendants' depth, #1094 Codex)
+    let all_parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
+    let depth = depths(&all_parents);
+    let (snaps, incomplete): (Vec<SnapshotFile>, Vec<SnapshotFile>) = snaps.into_iter().partition(|x| !crate::incomplete(x));
+    for x in &incomplete {
+        out.say(format!("snapshot {} is from a push that failed (files it couldn't read are missing): not a candidate", short(&x.id.to_hex())));
+    }
+    out.put("incomplete_snapshots", incomplete.iter().map(|x| x.id.to_hex().to_string()).collect::<Vec<_>>());
     let bases = registered_bases(&s.op);
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
-    let depth = depths(&parents);
     let with_children: std::collections::BTreeSet<String> = parents.values().flatten().cloned().collect();
     // (a snapshot is chosen only once its root is read and shown to hold /volume: a push that found its folder empty
     //  makes a first snapshot without one, then the volume's real snapshot; on create-only storage the first is left,
@@ -283,7 +296,8 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         }
     }).collect();
     rank(&mut cands);
-    let max_depth = cands.iter().map(|c| c.depth).max().unwrap_or(0);
+    // (of every snapshot, those that are no candidate included: a folder may have seen a HEAD at that generation)
+    let max_depth = depth.values().copied().max().unwrap_or(0);
 
     // (HEAD as found)
     let (etag, old_generation, head_snapshot) = match &raw {
@@ -302,6 +316,10 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let mut tried: BTreeMap<String, rustic_core::SnapshotVerification> = BTreeMap::new();
     if let Some(h) = &head_snapshot {
         match cands.iter().find(|c| c.id == h.snapshot) {
+            None if incomplete.iter().any(|x| x.id.to_hex().to_string() == h.snapshot) => {
+                out.say(format!("HEAD: generation {}, names snapshot {}, from a push that failed (files it couldn't read are missing)", h.generation, short(&h.snapshot)));
+                out.put("head_found", serde_json::json!({"state": "incomplete", "snapshot": h.snapshot, "generation": h.generation}));
+            }
             None => {
                 out.say(format!("HEAD: generation {}, names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)));
                 out.put("head_found", serde_json::json!({"state": "absent-snapshot", "snapshot": h.snapshot, "generation": h.generation}));
@@ -331,11 +349,16 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let mut chosen: Option<Cand> = None;
     let mut ambiguous = vec![];
     if let Some(p) = pick {
+        // (the prefix is matched against every snapshot, a failed push's included: one it also names makes it ambiguous,
+        //  and one that names only such a snapshot is refused, #1094 Codex)
+        let named = cands.iter().filter(|c| c.id.starts_with(p)).count()
+            + incomplete.iter().filter(|x| x.id.to_hex().to_string().starts_with(p)).count();
         let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
-        let c = match matching.as_slice() {
-            [c] => (*c).clone(),
-            [] => bail!("no snapshot {p} in the volume"),
-            _ => bail!("{p} names {} snapshots; give more of the id", matching.len()),
+        let c = match (named, matching.as_slice()) {
+            (1, [c]) => (*c).clone(),
+            (0, _) => bail!("no snapshot {p} in the volume"),
+            (1, []) => bail!("snapshot {p} is from a push that failed (files it couldn't read are missing from it): it can't be HEAD"),
+            (n, _) => bail!("{p} names {n} snapshots; give more of the id"),
         };
         if unconfirmed.contains(&c.id) {
             bail!("snapshot {} can't be shown to hold /volume (its root can't be read): HEAD is left as it is", short(&c.id));

@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CI_ITEMS="md1 ct1 ct2 ct3 ct4"
-CI_SLOW="em6 em7 em8" # (minutes each, mostly waiting: run at the same time, after the others)
+CI_SLOW="em6 em7 em8 em9 em10 em11" # (minutes each, mostly waiting: run at the same time, after the others)
 WEED=${WEED:?set WEED to the pinned weed binary (scripts/fetch-test-s3.sh)}
 die() { echo "cloud ci: $*" >&2; exit 1; }
 

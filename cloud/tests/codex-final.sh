@@ -3693,6 +3693,86 @@ itemem8() { # (#1271) a disk often goes away as a file that can't be read, or no
   mv C C.orig && mkdir C; touch pause.go; wait $pid; i=$?
   [ $i = 1 ] && [ "$(gen)" = "$g" ] && grep -q "was replaced meanwhile" s.err && expect 0 $B sync C && [ "$(gen)" = "$g" ] && [ "$(cat C/x)" = AAAA ] || { fail "a push whose disk went away while it was read exited $i: $(cat s.err)"; return 1; }
 }
+itemem9() { # (#1275 Codex) a path through a file is refused; a pull and a plan too refuse a folder that goes away, or is emptied, at once
+  local how cmd dir g; needhooks || return 1
+  # (`file/../D` is no path to the system, and isn't D: what is there stays. One through a folder that isn't there is made, as before)
+  mkdir D && echo keep > D/mine && echo x > file && ln -s file tofile && g=$(gen) || return 1
+  for dir in file/../D tofile/../D file/D; do
+    for cmd in "pull --delete --to" "pull --to" "pull --delete --plan --to" "pull d --delete --to" "sync" "sync --plan" "sync --delete-gone"; do
+      expect 1 $B $cmd $dir && [ "$(ls D) $(cat D/mine) $(cat file)" = "mine keep x" ] && [ "$(gen)" = "$g" ] || { fail "$cmd $dir went through a file: $(ls D)"; return 1; }
+    done
+  done
+  expect 0 $B pull --to missing/../D2 && [ "$(cat D2/x)" = AAAA ] || { fail "a pull to missing/../D2"; return 1; }
+  # (one replaced before a sync's pull has looked at anything is refused as such, not only as another folder)
+  for dir in C S; do
+    rm -rf C S O C.moved S.moved; expect 0 $B pull --to C && expect 0 $B pull d --to S && expect 0 $B pull --to O && echo $dir > O/d/new && expect 0 $B push O || return 1
+    SBCLOUD_TEST_MKDIR_RACE=held:$PWD/$dir expect 1 $SBH --json sync $dir --fail-on-empty && [ "$(jget out.txt refused)" = empty-folder ] && [ -d $dir.moved ] && [ -z "$(ls -A $dir)" ] && rmdir $dir && mv $dir.moved $dir && expect 0 $B sync $dir --fail-on-empty || { fail "a sync whose folder was replaced as its pull began ($dir): $(cat out.txt err.txt)"; return 1; }
+  done
+  # (a plan reads the folder too: one emptied before that is refused, or said, as a push would)
+  for dir in C S; do
+    rm -rf C S; expect 0 $B pull --to C && expect 0 $B pull d --to S && g=$(gen) || return 1
+    SBCLOUD_TEST_MKDIR_RACE=empty-to-plan:$PWD/$dir expect 1 $SBH --json push $dir --plan --fail-on-empty && [ "$(jget out.txt refused)" = empty-folder ] || { fail "a plan of a folder ($dir) that was emptied meanwhile isn't refused: $(cat out.txt)"; return 1; }
+    rm -rf $dir; expect 0 $B pull $([ $dir = C ] || echo d) --to $dir && SBCLOUD_TEST_MKDIR_RACE=empty-to-plan:$PWD/$dir expect 0 $SBH --json push $dir --plan && [ "$(jget out.txt emptied)" = True ] && [ "$(gen)" = "$g" ] || { fail "a plan of a folder ($dir) that was emptied meanwhile doesn't say so: $(cat out.txt)"; return 1; }
+  done
+}
+itemem10() { # (#1275 Codex) a plan whose folder is replaced meanwhile fails, and leaves the other one no base, unless that is another
+             # command's own
+  local how cmd dir want g i pid other st=$HOME/.sb-cloud/$SBCLOUD_NAME.json; needhooks || return 1
+  # (a plan, its folder replaced by an empty one: what the state had isn't that one's, so the next sync deletes nothing. With
+  #  --fail-on-empty it is the place of a disk that went away, whose record stays)
+  for how in "C sync --plan" "C push --plan" "C push --keep-both --plan" "moved C push --keep-both --plan" "S sync --plan" "S push --plan" "C pull --plan --to" "S pull d --plan --to"; do
+    set -- $how; i=; [ $1 != moved ] || { i=1; shift; }; dir=$1; shift; cmd="$*"
+    for want in "" --fail-on-empty; do
+      case "$cmd $want" in pull*--fail*) continue;; esac
+      rm -rf C S O C.moved S.moved && expect 0 $B pull --to C && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1
+      # (HEAD moved: a plan of a merge)
+      [ -z "$i" ] || { echo "$want." > O/theirs && expect 0 $B push O || return 1; }; g=$(gen)
+      SBCLOUD_TEST_MKDIR_RACE=stopped:$PWD/$dir expect 1 $SBH --json $cmd $dir $want && [ -d $dir.moved ] && [ -z "$(ls -A $dir)" ] && [ "$(gen)" = "$g" ] || { fail "$cmd $want of a folder ($dir) that was replaced: $(cat out.txt err.txt)"; return 1; }
+      if [ -n "$want" ]; then
+        [ "$(jget out.txt refused)" = empty-folder ] && rmdir $dir && mv $dir.moved $dir && echo more > $dir/more && rm $dir/$([ $dir = C ] && echo z || echo k) && expect 0 $B sync $dir && [ "$(gen)" = $((g + 1)) ] || { fail "$cmd $want: the disk's record is gone"; return 1; }
+        rm $dir/more; expect 0 $B sync $dir && echo z > O.z && if [ $dir = C ]; then mv O.z C/z; else echo keep > S/k; fi && expect 0 $B sync $dir || return 1
+        continue
+      fi
+      grep -q "was replaced meanwhile" err.txt || { fail "$cmd doesn't say that $dir was replaced: $(cat err.txt)"; return 1; }
+      if [ $dir = C ]; then expect 0 $B sync C && [ "$(cat C/x)" = AAAA ]; else expect 1 $B sync S && grep -q "didn't finish" err.txt; fi && [ "$(gen)" = "$g" ] || { fail "after $cmd of a folder that was replaced, a sync deleted what the other one lacks: $(cat out.txt err.txt)"; return 1; }
+    done
+  done
+  # (one never synced here has no record: refused in the same way)
+  rm -rf N N.moved && mkdir N && echo n > N/n && SBCLOUD_TEST_MKDIR_RACE=stopped:$PWD/N expect 1 $SBH --json sync N --plan --fail-on-empty && [ "$(jget out.txt refused)" = empty-folder ] || { fail "a plan of a folder never synced here that was replaced: $(cat out.txt err.txt)"; return 1; }
+  # (one that is gone: the state stays. And one that another command has made and recorded meanwhile, or that
+  #  another command has locked, keeps what that one recorded)
+  rm -rf C C.moved && expect 0 $B pull --to C && cp "$st" st.good || return 1
+  SBCLOUD_TEST_MKDIR_RACE=gone-stopped:$PWD/C expect 0 $SBH sync C --plan && [ ! -e C ] && cmp "$st" st.good && mv C.moved C || { fail "a plan of a folder that is gone changed the state"; return 1; }
+  for how in recorded locked; do
+    rm -rf C C.moved pause.* locked && expect 0 $B pull --to C || return 1
+    SBCLOUD_TEST_PAUSE_PLANNED="$PWD/pause" $SBH sync C --plan > s.out 2> s.err & pid=$!
+    for i in $(seq 3000); do [ -e pause.ready ] && break; sleep 0.1; done
+    [ -e pause.ready ] || { kill $pid 2> /dev/null; fail "the plan never got to its end: $(cat s.out s.err)"; return 1; }
+    other=; mv C C.moved && mkdir C && if [ $how = recorded ]; then expect 0 $B pull z --to F1 && expect 0 $B pull --to C --rev HEAD~1; else
+      python3 - "$PWD/C" "$HOME/.sb-cloud/locks" <<'PY' &
+import fcntl, hashlib, sys, time
+f = open("%s/%s.lock" % (sys.argv[2], hashlib.sha256(sys.argv[1].encode()).digest()[:16].hex()), "w"); fcntl.flock(f, fcntl.LOCK_EX); open("locked", "w").close(); time.sleep(600)
+PY
+      other=$!; for i in $(seq 600); do [ -e locked ] && break; sleep 0.1; done; [ -e locked ]; fi && cp "$st" st.good || { kill $pid $other 2> /dev/null; fail "the other command ($how)"; return 1; }
+    touch pause.go; wait $pid; i=$?; [ -z "$other" ] || { kill $other; wait $other 2> /dev/null; }
+    [ $i = 1 ] && grep -q "was replaced meanwhile" s.err && cmp "$st" st.good || { fail "a plan changed what another command has for the folder ($how), or exited $i: $(cat s.err)"; return 1; }
+  done
+}
+itemem11() { # (#1275 Codex) a disk that goes away just when a pull has filled it: nothing counts as deleted once it is back. A part's folder
+             # may be marked as not finished then, which a pull ends
+  local how dir want g; needhooks || return 1
+  for how in "S restored" "S filled" "S recorded" "C filled" "C recorded" "S gone-restored" "S gone-filled" "S gone-recorded" "C gone-filled" "C gone-recorded"; do
+    set -- $how; dir=$1; rm -rf C S O C.moved S.moved; expect 0 $B pull --to C && expect 0 $B pull d --to S && expect 0 $B pull --to O && echo "$how" > O/d/new && expect 0 $B push O && $B ls -r > ls.good && g=$(gen) || return 1
+    SBCLOUD_TEST_MKDIR_RACE=$2:$PWD/$dir expect 1 $SBH sync $dir --fail-on-empty && [ -d $dir.moved ] && [ -z "$(ls -A $dir 2> /dev/null)" ] || { fail "a sync whose disk went away ($how): $(cat out.txt err.txt)"; return 1; }
+    # (its place isn't filled, nor taken as emptied)
+    expect 1 $B sync $dir --fail-on-empty && [ "$(gen)" = "$g" ] && [ -z "$(ls -A $dir 2> /dev/null)" ] || { fail "the place of a disk that went away ($how) was used: $(cat out.txt err.txt)"; return 1; }
+    case $2 in gone*) [ ! -e $dir ];; *) rmdir $dir;; esac && mv $dir.moved $dir || return 1
+    case $how in *recorded | C*) ;; *) expect 1 $B sync $dir --fail-on-empty && grep -q "didn't finish" err.txt && expect 0 $B pull d --to S || { fail "a part's disk that came back ($how): $(cat out.txt err.txt)"; return 1; };; esac
+    want=O; [ $dir = C ] || want=O/d
+    # (the whole volume's may merge: a version without changes)
+    expect 0 $B sync $dir --fail-on-empty && { [ $dir = C ] || [ "$(gen)" = "$g" ]; } && $B ls -r | cmp - ls.good && diff -r $want $dir || { fail "a disk that came back ($how) isn't at the version pulled: $(cat out.txt err.txt)"; return 1; }
+  done
+}
 itemem5() { # (#1271) a folder replaced while a merge or a push works on it gets no base: the next sync deletes nothing. A plan
             # writes no base record and leaves an entry of an older format as it is; one whose state can't be put back fails
   local g how id pid i f st=$HOME/.sb-cloud/$SBCLOUD_NAME.json; needhooks || return 1
@@ -3884,10 +3964,11 @@ itemem2() { # (#1271) an empty folder is an edit: pushed and synced, saying so (
             # merge too; with --fail-on-empty push, --force, --keep-both and sync refuse it. One stray file is no empty
             # folder, a new volume takes an empty one, and an empty folder that never had files pulls HEAD's
   local g rc cmd; expect 0 $B push A && expect 0 $B pull --to O && expect 0 $B pull --to M && expect 0 $B pull --to Q && expect 0 $B pull d --to S && mkdir N || return 1; g=$(gen)
-  find A S M Q -mindepth 1 -delete || return 1
+  find A S M Q -mindepth 1 -delete && snapids > n0 || return 1
   for cmd in "push A" "push A --plan" "push A --force" "push A --keep-both" "sync A" "sync A --plan" "push S" "push S --force" "sync S"; do
     $B --json $cmd --fail-on-empty > e.json 2> e.err; rc=$?
     [ $rc = 1 ] && [ "$(jget e.json refused)" = empty-folder ] && [ "$(gen)" = "$g" ] || { tail -n 2 e.err; fail "$cmd --fail-on-empty exited $rc with refused '$(jget e.json refused)'"; return 1; }
+    snapids | cmp -s - n0 || { fail "$cmd --fail-on-empty left a snapshot"; return 1; }
   done
   emptied() { # CMD: takes an empty folder and says so
     $B --json $1 > p.json 2> p.err; rc=$?; [ $rc = 0 ] && [ "$(jget p.json emptied)" = True ] || { tail -n 2 p.err; fail "$1 of an empty folder exited $rc, emptied '$(jget p.json emptied)'"; return 1; }; }
@@ -4222,9 +4303,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1})"

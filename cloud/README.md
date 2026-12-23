@@ -100,8 +100,8 @@ is there by then (`--json`: `stopped_by`). If that is seen before HEAD moves, no
 HEAD has the version, and the message of a merge says so. Only a `push` whose folder is replaced once HEAD has it ends as done (exit 0,
 `--json`: `replaced`). The other folder is then as one never synced here (one of a sub-path: refused until it is pulled again), so nothing
 missing in it is taken as deleted. Look at it, then pull again. When a plan, or a pull that is refused, finds another folder in the place it
-looked at, that is left the same way, and the command says so (exit 1). A folder that is *removed* while it is pushed or merged keeps its
-record, and the next `sync` refuses it as gone.
+looked at, that is left the same way, and the command says so (exit 1); a plan leaves it alone if another command recorded another version for it
+meanwhile, or is at work in it. A folder that is *removed* while it is pushed or merged keeps its record, and the next `sync` refuses it as gone.
 
 **The command looks when it ends:** if the disk goes away later, or the command is killed or crashes, the record stays, and the next `sync`
 of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. HEAD and the record are written one after the other,
@@ -112,7 +112,8 @@ replaced between the two and that pull then stops part-way, the old record can s
 
 A disk that goes away often leaves an empty folder in its place. If that happens while a command works on it, then with `--fail-on-empty`
 the empty folder isn't filled, and the record stays for the disk (exit 1, `refused` is `empty-folder`; a `push` that HEAD has already: exit
-0, `replaced`). Mount the disk, then `sync`. Before that, keep `--fail-on-empty`: a `sync` without it takes every file as deleted. To have
+0, `replaced`). Mount the disk, then `sync`. (A folder of part of the volume whose disk goes away just when a pull has filled it says that the
+pull didn't finish: run that `pull` again.) Before that, keep `--fail-on-empty`: a `sync` without it takes every file as deleted. To have
 the files in the empty folder instead, use `sb-cloud pull --to` it.
 **When the command had no `--fail-on-empty`, or the folder there has any file, the next `sync` of a whole-volume folder fills it and records it. When the
 disk is mounted there again, files that it lacks count as deleted.** `pull` into it before a `sync` then: that brings those files back, but

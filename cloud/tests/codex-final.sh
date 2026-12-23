@@ -3737,6 +3737,8 @@ itemem10() { # (#1275 Codex) a plan whose folder is replaced meanwhile fails, an
       if [ $dir = C ]; then expect 0 $B sync C && [ "$(cat C/x)" = AAAA ]; else expect 1 $B sync S && grep -q "didn't finish" err.txt; fi && [ "$(gen)" = "$g" ] || { fail "after $cmd of a folder that was replaced, a sync deleted what the other one lacks: $(cat out.txt err.txt)"; return 1; }
     done
   done
+  # (a plan leaves the folder's own mode, a pull that writes changes it meanwhile)
+  rm -rf S S.moved && expect 0 $B pull d --to S && chmod 550 S && expect 0 $B pull d --plan --to S && [ "$(stat -c %a S)" = 550 ] && chmod 750 S || { chmod 750 S; fail "a plan changed the mode of the folder"; return 1; }
   # (one never synced here has no record: refused in the same way)
   rm -rf N N.moved && mkdir N && echo n > N/n && SBCLOUD_TEST_MKDIR_RACE=stopped:$PWD/N expect 1 $SBH --json sync N --plan --fail-on-empty && [ "$(jget out.txt refused)" = empty-folder ] || { fail "a plan of a folder never synced here that was replaced: $(cat out.txt err.txt)"; return 1; }
   # (one that is gone: the state stays. And one that another command has made and recorded meanwhile, or that

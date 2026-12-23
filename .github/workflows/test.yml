@@ -74,7 +74,9 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: npm ci --ignore-scripts --prefix msg/worker
       # (and no test leaves its temporary directories behind: scripts/tmp-guard.mjs)
-      - run: node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs"
+      # (a test that waits forever fails by name after 10 minutes, instead of the whole job without one: the slowest takes
+      #  about 2. One blocked in a synchronous child process, and a file that hangs outside its tests, aren't ended by this)
+      - run: node scripts/tmp-guard.mjs -- node --test --test-force-exit --test-timeout=600000 "test/*.test.mjs"
         env:
           # (the installer's root rows: on ubuntu, whose runner has passwordless sudo)
           SB_TEST_SUDO: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}

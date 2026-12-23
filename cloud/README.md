@@ -95,7 +95,8 @@ into another place, or get that one back. While a pull writes there is no protec
 that a pull is writing.
 
 **A folder that is replaced while a command works on it**, by a rename or a mount say, isn't recorded as synced (on Windows this can't be
-told). The command stops (exit 1). If that is seen before HEAD moves, nothing is pushed and a merge isn't committed; after that, HEAD has the
+told). The command stops (exit 1), and it says the same when something else stops it, such as a file that can't be read, and another folder is
+there by then. If that is seen before HEAD moves, nothing is pushed and a merge isn't committed; after that, HEAD has the
 version, and the message of a merge says so. Only a `push` whose folder is replaced once HEAD has it ends as done (exit 0, `--json`: `replaced`).
 The other folder is then as one never synced here (one of a sub-path: refused until it is pulled again), so nothing missing in it is taken as
 deleted. Look at it, then pull again. When a plan, or a pull that is refused, finds another folder in the place it looked at, that is left the

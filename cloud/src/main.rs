@@ -1326,6 +1326,14 @@ mod out_tests {
 struct Stale(String);
 struct Both(String);
 
+impl From<Stale> for String {
+    fn from(Stale(m): Stale) -> String { m }
+}
+
+impl From<Both> for String {
+    fn from(Both(m): Both) -> String { m }
+}
+
 /// A backup of `dir` (stored at VOL), with `parent` as its parent; dry when `plan`.
 /// Comparison with the parent (and git's "racy git" rule):
 /// - size and mtime, plus ctime and inode, as restic does;
@@ -2376,18 +2384,23 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
-fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     if let Some((prefix, pb)) = sparse_of(s.c, &dir)? {
-        return sparse_push(s, &dir, &prefix, &pb, plan, force, hash, out);
+        return sparse_push(s, &dir, seen, &prefix, &pb, plan, force, hash, out);
     }
     whole_folder(s.c, &dir)?;
-    let here = hold_dir(&dir).with_context(|| format!("can't open {}", dir.display()))?;
+    let here = hold_seen(s.c, &dir, "", seen)?;
+    stopped(s.c, &here, "", plan, push_held(s, &here, plan, force, hash, out))
+}
+
+fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    let dir = here.path.as_path();
     let h = s.head()?;
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
-    let base = base_of(s.c, &dir);
+    let base = base_of(s.c, dir);
     // (nothing is pushed on top of a failed push's snapshot, nor from a folder that last matched one (pulled from it):
     //  such a folder lacks the files that push couldn't read, and a push of it would commit them as deleted. --force
     //  too. Before anything is read or stored, #1094 Codex and SEC)
@@ -2401,10 +2414,10 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
             short(&hh.snapshot), hh.generation, hh.host, dir.display(), base.as_deref().map(short).unwrap_or("nothing"),
             dir.display()))));
     }
-    check_empty(s, &dir, hs.as_deref(), VOL, None, out)?;
+    check_empty(s, dir, hs.as_deref(), VOL, None, out)?;
     // (--plan: a dry run only. A real push reads the folder once, not twice: its own summary is the report)
     if plan {
-        let dry = backup(s, &dir, hs.as_deref(), true, hash)?;
+        let dry = backup(s, dir, hs.as_deref(), true, hash)?;
         out.say(format!("plan: {}", plan_line(&dry)));
         out.put("plan", &dry.summary);
         report_skips(out);
@@ -2430,14 +2443,14 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
                    needs an index repair that can rewrite index files");
         }
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
-        backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
+        backup_in(s, &fresh, dir, hs.as_deref(), false, hash)?
     } else {
         // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size
         //  limit with --fail-on-skip; the next push then needs no index repair)
-        source_root(&dir)?;
+        source_root(dir)?;
         if let Some(d) = marker.parent() { let _ = private_dir(d); }
         let _ = std::fs::write(&marker, b"");
-        match backup(s, &dir, hs.as_deref(), false, hash) {
+        match backup(s, dir, hs.as_deref(), false, hash) {
             Ok(snap) => snap,
             Err(e) => {
                 if e.downcast_ref::<FileReport>().is_some_and(|r| r.kind == ReportKind::Skipped) {
@@ -2450,10 +2463,10 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     let _ = std::fs::remove_file(&marker);
     // (refused as empty first, which changes no state; said to be emptied only when it is still the folder that was read)
     if fail_on_empty() {
-        check_empty(s, &dir, hs.as_deref(), VOL, Some(&snap), out)?;
+        check_empty(s, dir, hs.as_deref(), VOL, Some(&snap), out)?;
     }
-    still_read(s.c, &here, "")?;
-    check_empty(s, &dir, hs.as_deref(), VOL, Some(&snap), out)?;
+    still_read(s.c, here, "")?;
+    check_empty(s, dir, hs.as_deref(), VOL, Some(&snap), out)?;
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
     let index = repo_index_ids(s)?;
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
@@ -2461,7 +2474,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         return Ok(Err(Stale(format!(
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
     }
-    record_pushed(s.c, &here, "", FolderState { base: id.clone(), ..Default::default() }, out)?;
+    record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out)?;
     report_skips(out);
     out.say(format!("pushed: {}", plan_line(&snap)));
     out.put("summary", &snap.summary);
@@ -2983,9 +2996,15 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
 /// push of a sub-path folder: back it up as `/volume/<prefix>` against the subtree it last matched, graft that
 /// subtree into HEAD's tree (nothing else in HEAD changes), and commit by CAS. Stale when HEAD's subtree isn't the one
 /// the folder last matched (unless `force`); changes elsewhere in the volume never are.
-fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+fn sparse_push(s: &Session, dir: &Path, seen: Option<&MadeDir>, prefix: &str, pb: &str, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    let here = hold_seen(s.c, dir, prefix, seen)?;
+    stopped(s.c, &here, prefix, plan, sparse_push_held(s, &here, prefix, pb, plan, force, hash, out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
+    let dir = here.path.as_path();
     let root = format!("{VOL}/{prefix}");
-    let here = hold_dir(dir).with_context(|| format!("can't open {}", dir.display()))?;
     let h = s.head()?;
     let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (before the sub-path's backup stores anything, #1094 Codex)
@@ -3020,7 +3039,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     if fail_on_empty() {
         check_empty(s, dir, Some(&head.snapshot), &root, Some(&ours), out)?;
     }
-    still_read(s.c, &here, prefix)?;
+    still_read(s.c, here, prefix)?;
     check_empty(s, dir, Some(&head.snapshot), &root, Some(&ours), out)?;
     // (our backup's trees aren't in the index this session loaded: open the repository again, once)
     let fresh = s.c.indexed()?;
@@ -3039,7 +3058,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     };
     let tree = graft(s.c, &fresh, &head.snapshot, prefix, &ours, dir)?;
     if same {
-        if record_pushed(s.c, &here, prefix, prefix_state(prefix, &head.snapshot), out)? {
+        if record_pushed(s.c, here, prefix, prefix_state(prefix, &head.snapshot), out)? {
             out.say(format!("{} matches HEAD's /{prefix}: nothing to push (HEAD {}, generation {})", dir.display(), short(&head.snapshot), head.generation));
         }
         out.put("head", &head);
@@ -3049,7 +3068,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
         Ok(new) => new,
         Err(Stale(m)) => return Ok(Err(Stale(m))),
     };
-    record_pushed(s.c, &here, prefix, prefix_state(prefix, &new.snapshot), out)?;
+    record_pushed(s.c, here, prefix, prefix_state(prefix, &new.snapshot), out)?;
     out.say(format!("pushed: {}", plan_line(&ours)));
     out.put("summary", &ours.summary);
     out.put("prefix", prefix);
@@ -3100,8 +3119,13 @@ fn sparse_changed(s: &Session, dir: &Path, root: &str, pb: &str, hash: bool) -> 
 /// Neither: up to date (and HEAD, if it moved elsewhere, is what it now matches); only the folder: a sparse push; only
 /// HEAD's subtree: a pull of it with --delete; both: stop (a merge within the subtree is #899's part B).
 fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
-    let root = format!("{VOL}/{prefix}");
     let here = hold_dir(dir).with_context(|| format!("can't open {}", dir.display()))?;
+    stopped(s.c, &here, prefix, plan, sparse_sync_held(s, &here, prefix, pb, plan, hash, out))
+}
+
+fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
+    let dir = here.path.as_path();
+    let root = format!("{VOL}/{prefix}");
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (before it is compared with, or recorded as what the folder matches)
     refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
@@ -3116,19 +3140,19 @@ fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash
     let local = sparse_changed(s, dir, &root, pb, hash)?;
     if !plan {
         // (what was compared: another in its place would be pushed, or lose its files to a pull)
-        still_there(s.c, &here, prefix, None, "compared")?;
+        still_there(s.c, here, prefix, None, "compared")?;
     }
     out.put("prefix", prefix);
     match (local, theirs != mine) {
         (false, false) => {
-            if !plan && pb != head.snapshot && !record_pushed(s.c, &here, prefix, prefix_state(prefix, &head.snapshot), out)? {
+            if !plan && pb != head.snapshot && !record_pushed(s.c, here, prefix, prefix_state(prefix, &head.snapshot), out)? {
                 return Ok(Ok(()));
             }
             out.say(format!("up to date with /{prefix} in HEAD {} (generation {})", short(&head.snapshot), head.generation));
             Ok(Ok(()))
         }
         (true, false) => {
-            sparse_push(s, dir, prefix, pb, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+            sparse_push(s, dir, Some(here).filter(|_| !plan), prefix, pb, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
             Ok(Ok(()))
         }
         (false, true) => {
@@ -3138,7 +3162,7 @@ fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash
                      `sb-cloud push {} --force`, or remove the folder.", short(&head.snapshot), head.generation, dir.display(), dir.display()))));
             }
             out.say(format!("/{prefix} changed in HEAD {} (generation {}); no local changes: pulling", short(&head.snapshot), head.generation));
-            pull_fresh(s, Some(prefix), Some(dir), true, plan, None, None, Some(&here).filter(|_| !plan), out)?;
+            pull_fresh(s, Some(prefix), Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), out)?;
             Ok(Ok(()))
         }
         (true, true) => Ok(Err(Both(format!(
@@ -3335,8 +3359,9 @@ fn same_dir(d: &MadeDir) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
         let (Some(held), Ok(now)) = (d.held.as_ref().and_then(|f| f.metadata().ok()), std::fs::symlink_metadata(&d.path)) else { return false };
-        // (nlink: a filesystem that gives a removed directory's inode number away while that is held, NFS say)
-        now.is_dir() && held.nlink() > 0 && (held.dev(), held.ino()) == (now.dev(), now.ino())
+        // (nlink: a filesystem that gives a removed directory's inode number away while that is held, NFS say; not one that
+        //  gives every directory 0 links)
+        now.is_dir() && (held.nlink() > 0 || now.nlink() == 0) && (held.dev(), held.ino()) == (now.dev(), now.ino())
     }
     #[cfg(not(unix))]
     d.path.is_dir()
@@ -3359,6 +3384,33 @@ fn same_held(a: &MadeDir, b: &MadeDir) -> bool {
     {
         let _ = (a, b);
         true
+    }
+}
+
+/// Sets the mode of the directory held open, wherever it is now, never another's at its path.
+#[cfg(unix)]
+fn chmod_held(d: &MadeDir, mode: u32) -> std::io::Result<()> {
+    let mode: std::fs::Permissions = std::os::unix::fs::PermissionsExt::from_mode(mode);
+    // (on Linux it is held without access, which fchmod refuses)
+    #[cfg(target_os = "linux")]
+    let done = d.held.as_ref().is_some_and(|f| std::fs::set_permissions(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f)), mode.clone()).is_ok());
+    #[cfg(not(target_os = "linux"))]
+    let done = d.held.as_ref().is_some_and(|f| f.set_permissions(mode.clone()).is_ok());
+    if done || !same_dir(d) {
+        return if done { Ok(()) } else { Err(std::io::Error::other(format!("{} was replaced meanwhile", d.path.display()))) };
+    }
+    std::fs::set_permissions(&d.path, mode)
+}
+
+/// The folder at `dir`, held open; with `seen`, only that one, which the command that calls this has compared.
+fn hold_seen(c: &Conf, dir: &Path, rel: &str, seen: Option<&MadeDir>) -> Result<MadeDir> {
+    if seen.is_some() {
+        mkdir_race_hook("to-push", dir);
+    }
+    let here = hold_dir(dir).with_context(|| format!("can't open {}", dir.display()))?;
+    match seen {
+        Some(seen) if !same_held(seen, &here) => Err(replaced(c, seen, rel, None)),
+        _ => Ok(here),
     }
 }
 
@@ -3391,9 +3443,11 @@ impl Marked<'_> {
         self.keep = true;
         // (one that wasn't there and is now, or another in its place: with the state it had, a sync would take what is missing
         //  in it for an edit)
-        let other = !self.fresh && self.was.as_ref().map_or_else(|| self.dir.exists(), |was| !same_dir(was));
+        // (not one that is gone, nor, with --fail-on-empty, an empty one, the place of a disk that went away: its state is the
+        //  disk's, and a sync refuses either)
+        let other = !self.fresh && self.was.as_ref().map_or_else(|| self.dir.exists(), |was| other_there(was) && !(fail_on_empty() && is_empty(&self.dir)));
         if other && self.before.is_some() {
-            bail!("another folder is at {} now: it is as one never synced here", self.dir.display());
+            return Err(Another(format!("another folder is at {} now: it isn't recorded as synced", self.dir.display())).into());
         }
         put_state_back(self.c, &self.dir, self.before.take())
     }
@@ -3418,6 +3472,21 @@ fn forget(c: &Conf, dir: &Path, rel: &str, before: Option<&FolderState>) -> Resu
     }
     let prefix = if rel.is_empty() { part.and_then(|f| f.prefix.clone()) } else { Some(rel.to_string()) };
     set_state(c, dir, FolderState { base: NO_BASE.into(), prefix, ..Default::default() })
+}
+
+/// Records a version that has what was read from the folder: for one that is gone too, or can't be looked at, or, with
+/// --fail-on-empty, whose place is empty (it matches that version once it is back). Another in its place isn't recorded as synced.
+fn record_read(c: &Conf, here: &MadeDir, f: FolderState) -> Result<()> {
+    match set_state_of(c, &here.path, Some(here), f.clone()) {
+        Err(e) if e.is::<Other>() => {
+            let e = replaced(c, here, "", None);
+            if e.is::<NoFiles>() {
+                set_state(c, &here.path, f)?;
+            }
+            Err(e)
+        }
+        done => done,
+    }
 }
 
 /// Refuses when the folder a command works on isn't the same one any more: another in its place isn't recorded as synced. One that is
@@ -3472,6 +3541,41 @@ fn record_pushed(c: &Conf, here: &MadeDir, prefix: &str, f: FolderState, out: &m
     Ok(false)
 }
 
+/// [`replaced`] has said so, and the state is as it must be.
+#[derive(Debug)]
+struct Another(String);
+
+impl std::fmt::Display for Another {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Another {}
+
+/// What a command that works on the folder ends with: for one that stops, for any reason, and another folder is in its place
+/// now, that too ([`replaced`]). A disk that goes away often shows first as a file that can't be read, or no space for a pull; its
+/// record left as it is, the next sync would take what is missing in the mount point as deleted.
+fn stopped<E: Into<String>>(c: &Conf, here: &MadeDir, rel: &str, plan: bool, done: Result<Result<(), E>>) -> Result<Result<(), E>> {
+    let said = |e: &anyhow::Error| e.is::<Another>() || e.is::<Replaced>() || matches!(e.downcast_ref(), Some(NoFiles::Empty(_) | NoFiles::Swapped(_)));
+    if plan || matches!(&done, Ok(Ok(()))) || matches!(&done, Err(e) if said(e)) {
+        return done;
+    }
+    mkdir_race_hook("stopped", &here.path);
+    if !other_there(here) {
+        return done;
+    }
+    // (with what stopped it below: a report of its own, or that HEAD has the merge)
+    let e = match done {
+        Err(e) => e,
+        Ok(stop) => anyhow!(stop.err().map(Into::into).unwrap_or_default()),
+    };
+    Err(match replaced(c, here, rel, None).downcast::<NoFiles>() {
+        Ok(now) => e.context(now),
+        Err(now) => e.context(Another(format!("{now:#}"))),
+    })
+}
+
 /// Another folder is in the place of `here`: what the state had for it goes ([`forget`]), and the error that says so. Not when that one
 /// is empty with --fail-on-empty, the place of a disk that isn't mounted: as one never synced it would be filled, and the disk, once it is
 /// back, would have the state of what was filled in there, so that a sync takes what the disk doesn't have for deleted.
@@ -3479,11 +3583,12 @@ fn replaced(c: &Conf, here: &MadeDir, rel: &str, before: Option<&FolderState>) -
     if fail_on_empty() && is_empty(&here.path) {
         return NoFiles::Swapped(here.path.clone()).into();
     }
-    let e = anyhow!("{} was replaced meanwhile: it isn't recorded as synced. Look at it, then pull again", here.path.display());
+    let e = format!("{} was replaced meanwhile: it isn't recorded as synced. Look at it, then pull again", here.path.display());
     match forget(c, &here.path, rel, before) {
-        Ok(()) => e,
-        Err(u) => anyhow!("{e}. But its state couldn't be changed, so a sync before that could take what is missing as deleted: {u:#}"),
+        Ok(()) => Another(e),
+        Err(u) => Another(format!("{e}. But its state couldn't be changed, so a sync before that could take what is missing as deleted: {u:#}")),
     }
+    .into()
 }
 
 /// Refuses to make `path` when a folder that it is in, of the same volume, is gone, was synced here and had files that HEAD has ([`gone`]):
@@ -3533,7 +3638,8 @@ fn mkdir_race_hook(when: &str, p: &Path) -> bool {
         }
     }
     let gone = w.strip_prefix("gone-") == Some(when);
-    if w != when && !gone || when == "unheld" {
+    let own = w.strip_prefix("own-") == Some(when);
+    if w != when && !gone && !own || when == "unheld" {
         return w == when;
     }
     if when != "before" && std::fs::remove_dir(p).is_err() {
@@ -3543,6 +3649,9 @@ fn mkdir_race_hook(when: &str, p: &Path) -> bool {
         return true;
     }
     let _ = std::fs::create_dir(p);
+    if own {
+        let _ = std::fs::write(p.join("own"), b"mine");
+    }
     #[cfg(unix)]
     if when == "setup" || when == "after" {
         // (a mode that the pull would change)
@@ -3621,18 +3730,27 @@ fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, 
     let mut held: Option<FolderLock> = None;
     let mut mark: Option<Marked> = None;
     let mut made = MadeDirs { c: s.c, dirs: vec![], keep: false };
-    let done = pull_into(s, path, to, delete, plan, rev, fresh, seen, &mut held, &mut mark, &mut made, out);
+    // (the folder this fills: a pull that stops while another is there leaves no record on that one either. Where the state was
+    //  marked, see `Marked::undo`)
+    let mut here: Option<MadeDir> = None;
+    let mut done = pull_into(s, path, to, delete, plan, rev, fresh, seen, &mut held, &mut mark, &mut made, &mut here, out);
+    if let (Some(here), true) = (&here, mark.is_none()) {
+        done = stopped::<Stale>(s.c, here, "", plan, done.map(Ok)).map(|_| ());
+    }
     made.clean();
     match (done, mark.as_mut().filter(|mark| !mark.keep).map_or(Ok(()), |mark| mark.undo())) {
         (done, Ok(())) => done,
         (Ok(()), Err(u)) => Err(anyhow!("nothing was restored (a plan), but the folder's state couldn't be put back as it was: {u:#}")),
+        // (said once)
+        (Err(e), Err(u)) if u.is::<Another>() && e.is::<Another>() => Err(e),
+        (Err(e), Err(u)) if u.is::<Another>() => Err(Another(format!("{e:#}; and {u:#}")).into()),
         (Err(e), Err(u)) => Err(anyhow!("{e:#}; and the folder's state couldn't be put back as it was: {u:#}")),
     }
 }
 
 /// [`pull_fresh`], up to its cleanup.
 #[allow(clippy::too_many_arguments)]
-fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, fresh: Option<&MadeDirs<'_>>, seen: Option<&MadeDir>, held: &mut Option<FolderLock>, mark: &mut Option<Marked<'a>>, made: &mut MadeDirs<'a>, out: &mut Out) -> Result<()> {
+fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, fresh: Option<&MadeDirs<'_>>, seen: Option<&MadeDir>, held: &mut Option<FolderLock>, mark: &mut Option<Marked<'a>>, made: &mut MadeDirs<'a>, here: &mut Option<MadeDir>, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (the version restored: HEAD's, or with --rev an older one, which becomes the folder's base; `h` stays HEAD, as
     //  reported (#928))
@@ -3668,8 +3786,6 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     ls_opts.recursive = true;
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
     let mut before: Option<FolderState> = None;
-    // (the folder this fills)
-    let mut here: Option<MadeDir> = None;
     let mut was_empty = false;
     if node.is_dir() {
         if target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
@@ -3734,32 +3850,39 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             // (by its own path from here on: a link that named it may name another folder later)
             target = at.clone();
             was_empty = is_empty(&at);
-            here = Some(d);
+            *here = Some(d);
         }
         check_case_collisions(repo, &node, &target, !plan)?;
     }
+    let here = here.as_ref();
     let dest = LocalDestination::new(dest_root(&target)?, true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
     // (what this folder last matched of /<rel>, if it is a folder of that same path: a fast pull's trust rule diffs HEAD
     //  there against it)
     let last_base = before.as_ref().filter(|f| f.prefix.as_deref().unwrap_or("") == rel)
         .and_then(|f| if rel.is_empty() { Some(f.base.clone()).filter(|b| b != NO_BASE) } else { f.prefix_base.clone() });
     // (it was empty, under the lock: if it still is when the restore fails, nothing was written, whoever made it)
-    let untouched = || was_empty && here.as_ref().is_some_and(|d| same_dir(d) && is_empty(&d.path));
-    if fresh.is_none() && here.is_some() {
+    let untouched = || was_empty && here.is_some_and(|d| same_dir(d) && is_empty(&d.path));
+    // (the folder is looked at again here, and once everything is planned, just before the first write: with another in its
+    //  place, the disk it was on may have gone away, and files would go into its mount point)
+    let same_yet = |when: [&str; 2]| match (fresh, here) {
+        (None, Some(d)) => still_there(s.c, d, rel, before.as_ref(), when[0]),
+        _ => still_fresh(fresh, when[1]),
+    };
+    if fresh.is_some() {
         mkdir_race_hook("prepared", &target);
     }
-    still_fresh(fresh, "setup")?;
+    same_yet(["prepared", "setup"])?;
     // (a sub-path folder takes /<prefix>'s own mode at the end of its pull (`restore_prefix_meta`), which may lack owner
     //  write (0555): owner-writable while the restore writes into it, that mode set again afterwards)
     // (and put back as it was if the pull stops before then: a space check that refuses says nothing changed, #984)
     #[cfg(unix)]
     let mut writable_from: Option<u32> = None;
     #[cfg(unix)]
-    if !plan && !rel.is_empty() && node.is_dir() {
+    if let (Some(d), false) = (here, rel.is_empty()) {
         use std::os::unix::fs::PermissionsExt;
-        let now = std::fs::metadata(&target)?.permissions().mode() & 0o7777;
+        let now = d.held.as_ref().map(|f| f.metadata()).transpose()?.map_or(0o700, |m| m.permissions().mode() & 0o7777);
         if now & 0o700 != 0o700 {
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700))?;
+            chmod_held(d, now | 0o700)?;
             writable_from = Some(now);
         }
     }
@@ -3787,9 +3910,10 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     //  unchanged folder then merges three-way without conflicts. A file that was missing before the pull is still a deletion
     //  there)
     let late = !plan && rel.is_empty() && mark.is_none() && before.as_ref().is_some_and(|f| rev.is_some() || f.base == version);
+    let refused = std::cell::Cell::new(false);
     let first_write = || -> Result<()> {
-        still_fresh(fresh, "planned")?;
-        match &here {
+        same_yet(["planned", "planned"]).inspect_err(|_| refused.set(true))?;
+        match here {
             Some(d) if late => forget(s.c, &d.path, rel, before.as_ref()),
             _ => Ok(()),
         }
@@ -3803,14 +3927,11 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         None => restore_folder(s, repo, whole.as_deref(), sub, &space_at, &snap, ls, &dest, &mut ropts, plan, prefix_setid, &first_write, out),
     };
     #[cfg(unix)]
-    if let (Err(e), Some(mode)) = (&restored, writable_from) {
-        use std::os::unix::fs::PermissionsExt;
-        if !e.is::<Replaced>() {
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
-        }
+    if let (Err(_), Some(mode), Some(d)) = (&restored, writable_from, here) {
+        let _ = chmod_held(d, mode);
     }
     // (a folder this pull made, or found empty, that is still empty: whatever failed, nothing was written)
-    if matches!(&restored, Err(e) if untouched() || e.is::<NothingChanged>() || e.is::<Replaced>()) {
+    if matches!(&restored, Err(e) if refused.get() || untouched() || e.is::<NothingChanged>()) {
         if let Some(mark) = mark.as_mut() {
             mark.keep = false;
         }
@@ -3824,7 +3945,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if plan || (!node.is_dir() && !rel.is_empty()) {
             return Ok(());
         }
-        let Some(here) = &here else { return Ok(()) };
+        let Some(here) = here else { return Ok(()) };
         // (one put in its place meanwhile isn't recorded as synced, nor given /<prefix>'s mode)
         if !rel.is_empty() {
             still_there(s.c, here, rel, before.as_ref(), "restored")?;
@@ -3988,40 +4109,46 @@ fn sync_there(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) ->
     whole_folder(s.c, &dir)?;
     // (the folder this compares: another in its place would be pushed, or lose its files to a pull)
     let here = hold_dir(&dir).with_context(|| format!("can't open {}", dir.display()))?;
-    let compared = || if plan { Ok(()) } else { still_there(s.c, &here, "", None, "compared") };
+    stopped(s.c, &here, "", plan, sync_held(s, &here, plan, hash, out))
+}
+
+fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
+    let dir = here.path.as_path();
+    let compared = || if plan { Ok(()) } else { still_there(s.c, here, "", None, "compared") };
     let h = s.head()?;
     let Some(head) = h.head.clone() else {
         out.say("no HEAD yet: pushing");
-        push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+        push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
         return Ok(Ok(()));
     };
     // ("up to date" with a failed push's snapshot would be wrong: exit 5, as any other command on it)
     refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
-    let base = base_of(s.c, &dir);
+    let base = base_of(s.c, dir);
     if base.as_deref() == Some(head.snapshot.as_str()) {
-        if unchanged_since(s, &dir, &head.snapshot, hash, out)? {
+        let same = unchanged_since(s, dir, &head.snapshot, hash, out)?;
+        compared()?;
+        if same {
             out.say(format!("up to date with HEAD {} (generation {})", short(&head.snapshot), head.generation));
             return Ok(Ok(()));
         }
-        compared()?;
-        push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+        push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
         return Ok(Ok(()));
     }
-    let empty = std::fs::read_dir(&dir)?.next().is_none();
+    let empty = std::fs::read_dir(dir)?.next().is_none();
     let clean = match &base {
-        Some(b) => unchanged_since(s, &dir, b, hash, out)?,
+        Some(b) => unchanged_since(s, dir, b, hash, out)?,
         None => empty,
     };
     compared()?;
     if clean {
         out.say(format!("HEAD moved to {} (generation {}); no local changes: pulling", short(&head.snapshot), head.generation));
-        pull_fresh(s, None, Some(&dir), true, plan, None, None, Some(&here).filter(|_| !plan), out)?;
+        pull_fresh(s, None, Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), out)?;
         return Ok(Ok(()));
     }
     // (both changed: merge three-way when no path conflicts, as git's pull would; stop only on real conflicts)
     out.say(format!("both changed since {}: merging with HEAD {} (generation {})",
         base.as_deref().map(short).unwrap_or("never synced"), short(&head.snapshot), head.generation));
-    match merge_into_head(s, &dir, plan, hash, true, out)? {
+    match merge_into_head(s, dir, Some(here).filter(|_| !plan), plan, hash, true, out)? {
         Ok(()) => Ok(Ok(())),
         Err(MergeStop::Conflicts(m)) | Err(MergeStop::Stale(m)) => Ok(Err(Both(m))),
     }
@@ -4627,7 +4754,7 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
 /// HEAD three-way against the base, commit the merge, and bring the folder up to the merged tree.
 /// `require_clean` (sync): merge only if no path conflicts (checked by a dry run first); else stop with Both.
 fn keep_both(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
-    match merge_into_head(s, dir, plan, hash, false, out)? {
+    match merge_into_head(s, dir, None, plan, hash, false, out)? {
         Ok(()) => Ok(Ok(())),
         Err(MergeStop::Stale(m)) => Ok(Err(Stale(m))),
         Err(MergeStop::Conflicts(m)) => Ok(Err(Stale(m))),
@@ -4639,7 +4766,13 @@ enum MergeStop {
     Conflicts(String),
 }
 
-fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
+impl From<MergeStop> for String {
+    fn from(stop: MergeStop) -> String {
+        match stop { MergeStop::Stale(m) | MergeStop::Conflicts(m) => m }
+    }
+}
+
+fn merge_into_head(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
     writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
@@ -4649,13 +4782,18 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     }
     whole_folder(s.c, &dir)?;
     // (the folder this backs up, until the merge is in it and recorded)
-    let here = hold_dir(&dir).with_context(|| format!("can't open {}", dir.display()))?;
+    let here = hold_seen(s.c, &dir, "", seen)?;
+    stopped(s.c, &here, "", plan, merge_held(s, &here, plan, hash, require_clean, out))
+}
+
+fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
+    let dir = here.path.as_path();
     let head = s.head()?.head.clone();
-    let base = base_of(s.c, &dir);
-    let Some(head) = head else { return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m))); };
+    let base = base_of(s.c, dir);
+    let Some(head) = head else { return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m))); };
     if base.as_deref() == Some(head.snapshot.as_str()) {
         // (HEAD hasn't moved: a plain push)
-        return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
+        return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
     }
     // (HEAD's snapshot is theirs in the merge: a failed push's would count the files it couldn't read as deleted by
     //  them, and the merged commit would drop them for everyone. Refused before anything is read or written, #1094)
@@ -4663,9 +4801,9 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     //  take for deleted by us, #1094 Codex)
     refuse_incomplete_ids(s, Some(&head.snapshot), base.as_deref())?;
     // (against the base: files the folder never had aren't deleted by a merge)
-    check_empty(s, &dir, base.as_deref(), VOL, None, out)?;
-    let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
-    check_empty(s, &dir, base.as_deref(), VOL, Some(&ours), out)?;
+    check_empty(s, dir, base.as_deref(), VOL, None, out)?;
+    let ours = backup(s, dir, base.as_deref(), plan, hash)?;
+    check_empty(s, dir, base.as_deref(), VOL, Some(&ours), out)?;
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {
         out.say(format!("plan: merge with HEAD {} (generation {}) against base {}", short(&head.snapshot), head.generation,
@@ -4725,56 +4863,47 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     // (the merged trees were just written: a fresh open reads them)
     let fresh2 = s.c.indexed()?;
     // (a case-folding folder can't hold paths that differ only in case: refuse before HEAD moves, not after)
-    if case_insensitive(&dir, true) {
+    if case_insensitive(dir, true) {
         let mut root = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(""), rustic_core::repofile::NodeType::Dir, Default::default());
         root.subtree = Some(merged);
-        check_case_collisions(&fresh2, &root, &dir, true)?;
+        check_case_collisions(&fresh2, &root, dir, true)?;
     }
     // (another folder in its place since it was backed up, or before: what that one lacks isn't deleted)
-    still_there(s.c, &here, "", None, "merged").context("the merge isn't committed")?;
+    still_there(s.c, here, "", None, "merged").context("the merge isn't committed")?;
     let new = match commit_tree(s, repo, merged, if require_clean { "merge" } else { "keep-both" }, out)? {
         Ok(h) => h,
         Err(Stale(m)) => return Ok(Err(MergeStop::Stale(m))),
     };
+    // (HEAD has the merge from here on: a failure says so, never "nothing was committed", #1093)
+    let merged_yet = || format!("HEAD has the merge ({}, generation {})", short(&new.snapshot), new.generation);
+    // (and our backup is the folder's base before anything else is done with it, so that it is however the rest ends: with the
+    //  old base, a file deleted here and put back in HEAD since would be deleted there again. For a disk that went away too)
+    mkdir_race_hook("committed", dir);
+    let ours_id = ours.id.to_hex().to_string();
+    record_read(s.c, here, FolderState { base: ours_id.clone(), ..Default::default() }).with_context(merged_yet)?;
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
+    mkdir_race_hook("to-compare", dir);
     // (the folder may have changed since our backup read it: restoring the merge would overwrite or delete those
     //  changes. Compare it with our backup first (racy files re-read); if anything changed, leave the folder as it
-    //  is, with our backup as its base: the next sync merges the rest from there)
-    let ours_id = ours.id.to_hex().to_string();
-    // (HEAD has the merge from here on: a failure says so, and leaves our backup as the folder's base, never "nothing
-    //  was committed" with the folder still on its old base, #1093)
-    //  (the folder that was backed up: another in its place has none of it, and gets no base)
-    //  (or, with --fail-on-empty, an empty one: the place of the disk that has our backup, see `replaced`)
-    let mine = FolderState { base: ours_id.clone(), ..Default::default() };
-    let backed_up = || record_of(s.c, &here, "", None, mine.clone()).or_else(|e| {
-            if matches!(e.downcast_ref::<NoFiles>(), Some(NoFiles::Swapped(_))) {
-                set_state(s.c, &dir, mine.clone())?;
-            }
-            Err(e)
-        })
-        .with_context(|| format!("HEAD has the merge ({}, generation {})", short(&new.snapshot), new.generation));
-    let changed = match test_fail("SBCLOUD_TEST_FAIL_COMPARE").map_or_else(|| changed_since_backup(s, &fresh2, &dir, &ours_id), Err) {
+    //  is: the next sync merges the rest from there)
+    let changed = match test_fail("SBCLOUD_TEST_FAIL_COMPARE").map_or_else(|| changed_since_backup(s, &fresh2, dir, &ours_id), Err) {
         Ok(c) => c,
         Err(e) => {
-            if let Err(b) = backed_up() {
-                return Err(b.context(format!("the folder couldn't be compared with the merge ({e:#})")));
-            }
-            return Err(e.context(format!("HEAD has the merge ({}, generation {}), but {} couldn't be compared with it, so \
-                nothing in it was overwritten; its base is now your backup. Run `sb-cloud sync {}` to merge the rest",
-                short(&new.snapshot), new.generation, dir.display(), dir.display())));
+            still_there(s.c, here, "", None, "after-compare").with_context(|| format!("{}, but the folder couldn't be compared with it ({e:#})", merged_yet()))?;
+            return Err(e.context(format!("{}, but {} couldn't be compared with it, so nothing in it was overwritten; its base is \
+                now your backup. Run `sb-cloud sync {}` to merge the rest", merged_yet(), dir.display(), dir.display())));
         }
     };
     if changed {
-        backed_up()?;
+        still_there(s.c, here, "", None, "after-compare").with_context(merged_yet)?;
         return Ok(Err(MergeStop::Stale(format!(
-            "HEAD has the merge ({}, generation {}), but {} changed while it was merged, so nothing in it was overwritten. \
-             Run `sb-cloud sync {}` again to merge the rest.", short(&new.snapshot), new.generation, dir.display(), dir.display()))));
+            "{}, but {} changed while it was merged, so nothing in it was overwritten. \
+             Run `sb-cloud sync {}` again to merge the rest.", merged_yet(), dir.display(), dir.display()))));
     }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
     let mut o2 = Out { json: true, obj: Default::default(), opened: false };
-    s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, &here, &mut o2)).with_context(|| format!(
-        "HEAD has the merge ({}, generation {}), but restoring it into {} failed; run `sb-cloud sync {}`",
-        short(&new.snapshot), new.generation, dir.display(), dir.display()))?;
+    s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, here, &mut o2)).with_context(|| format!(
+        "{}, but restoring it into {} failed; run `sb-cloud sync {}`", merged_yet(), dir.display(), dir.display()))?;
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
     out.say(format!("merged into HEAD {}; {} now matches it ({} conflict(s))", short(&new.snapshot), dir.display(), n));
     Ok(Ok(()))
@@ -6142,7 +6271,7 @@ fn main() {
                 Ok(()) => 0,
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
-            Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, *plan, *force, *hash, &mut out)? {
+            Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, None, *plan, *force, *hash, &mut out)? {
                 Ok(()) => 0,
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
@@ -6196,9 +6325,9 @@ fn main() {
                 // (the files: only on stdout, the list or the plain summary; the message above names none)
                 r.put(&mut out);
             }
-            if e.downcast_ref::<HeadProblem>().is_some() {
+            if let Some(problem) = e.downcast_ref::<HeadProblem>() {
                 out.put("error", "head");
-                out.put("head_problem", redact::scrub(&e.to_string()));
+                out.put("head_problem", redact::scrub(&problem.to_string()));
                 5
             } else {
                 out.put("error", redact::scrub(&e.to_string()));
@@ -7335,7 +7464,7 @@ mod repo_tests {
         let _limit = Limit::set(4, true);
         let s = v.session(None, Some(v.repo()));
         let mut out = Out { json: true, obj: Default::default(), opened: false };
-        let e = push(&s, &dir, false, false, false, &mut out).err().expect("--fail-on-skip refuses");
+        let e = push(&s, &dir, None, false, false, false, &mut out).err().expect("--fail-on-skip refuses");
         let r = e.downcast_ref::<FileReport>().expect("a per-file report");
         assert_eq!(r.kind, ReportKind::Skipped);
         assert!(!e.to_string().contains(&*v.tmp.to_string_lossy()), "the message names no folder: {e}");

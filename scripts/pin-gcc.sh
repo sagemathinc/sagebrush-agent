@@ -5,7 +5,8 @@
 #
 #   sudo scripts/pin-gcc.sh
 #
-# Nothing to do while gcc-13 and every other installed package of Ubuntu's source package gcc-13 are at the pinned version.
+# Nothing to do while gcc-13 and every other installed package of Ubuntu's source package gcc-13 are at exactly the pinned
+# version. If the system's packages can't all be listed, nothing is done.
 # Else all of them are replaced by it, since they depend on each other at exactly one version. Each .deb is fetched
 # from the Ubuntu snapshot of 2026-11-25, the archive, the security pocket or Launchpad, and kept only if its sha256 is the
 # one below (scripts/pin-debs.sh). An installed one that isn't in the list below is refused, before anything is installed.
@@ -16,11 +17,17 @@ set -eu
 VER=13.3.0-6ubuntu2~24.04.1
 SNAP=https://snapshot.ubuntu.com/ubuntu/20261125T000000Z
 MIRROR=
-now() { dpkg-query -W -f '${Version}' gcc-13 2>/dev/null || :; }
-# (every package of the source that is on the system, with its state, one half installed too, and its version)
-installed=$(dpkg-query -W -f '${db:Status-Abbrev}|${source:Package}|${Package}|${Version}\n' |
-  awk -F'|' '$1 !~ /^.[nc]/ && $2 == "gcc-13" { print $3 "|" substr($1, 2, 1) "|" $4 }')
-if [ "$(now)" = "$VER" ] && ! printf '%s\n' "$installed" | grep -qvF "|i|$VER"; then echo "pin-gcc: gcc-13 $VER is installed already"; exit 0; fi
+# installed: every package of the source that is on the system, one half installed too, as NAME|STATE|VERSION. The query's own
+# exit status is checked before its output is used: a list cut short would replace only some of them
+list() {
+  installed=$(dpkg-query -W -f '${db:Status-Abbrev}|${source:Package}|${Package}|${Version}\n') ||
+    { echo "pin-gcc: dpkg-query couldn't list the installed packages" >&2; exit 1; }
+  installed=$(printf '%s\n' "$installed" | awk -F'|' '$1 !~ /^.[nc]/ && $2 == "gcc-13" { print $3 "|" substr($1, 2, 1) "|" $4 }')
+}
+# whether gcc-13 is among them, and all are fully installed at exactly VER
+pinned() { printf '%s\n' "$installed" | awk -F'|' -v ver="$VER" '$1 == "gcc-13" { gcc = 1 } $2 != "i" || $3 != ver { other = 1 } END { exit !gcc || other }'; }
+list
+if pinned; then echo "pin-gcc: gcc-13 $VER is installed already"; exit 0; fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # (its largest package has 21 MB. The jobs that call this end after 30 minutes)
@@ -66,5 +73,6 @@ control gcc-13-base
 
 DEBIAN_FRONTEND=noninteractive dpkg -i "$work"/*.deb
 apt-mark hold $want >/dev/null
-[ "$(now)" = "$VER" ] || { echo "pin-gcc: gcc-13 isn't $VER after the install" >&2; exit 1; }
+list
+pinned || { echo "pin-gcc: gcc-13 and its packages aren't all $VER after the install:" $installed >&2; exit 1; }
 echo "pin-gcc: gcc-13 $VER installed and held"

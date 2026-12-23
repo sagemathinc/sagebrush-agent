@@ -3599,9 +3599,10 @@ AAAA" ] || { fail "a folder put in place of the one pushed was taken as emptied"
     local f=$1 pid i; shift; rm -rf pause.* $f.orig; SBCLOUD_TEST_PAUSE_BEFORE_BACKUP="$PWD/pause" $SBH "$@" > s.out 2> s.err & pid=$!
     for i in $(seq 3000); do [ -e pause.ready ] && break; sleep 0.1; done
     [ -e pause.ready ] || { kill $pid 2> /dev/null; return 9; }
-    mv $f $f.orig && mkdir $f && echo mine > $f/own; touch pause.go; wait $pid
+    mv $f $f.orig && mkdir $f && { [ -n "${bare:-}" ] || echo mine > $f/own; }; touch pause.go; wait $pid
   }
-  for how in "C push C" "C sync C" "S push S" "S sync S"; do
+  # (with --fail-on-empty too: this one has a file, so it is no disk that went away)
+  for how in "C push C" "C sync C" "C sync C --fail-on-empty" "S push S" "S sync S"; do
     set -- $how; rm -rf C S; expect 0 $B pull --to C && expect 0 $B pull d --to S && echo "$how" > $1/edit && g=$(gen) || return 1
     swap "$@"; i=$?
     [ $i = 1 ] && [ "$(gen)" = "$g" ] && grep -q "nothing was pushed.*was replaced meanwhile" s.err && [ "$(ls $1)" = own ] || { fail "a $2 of a folder replaced before it was read exited $i: $(cat s.err)"; return 1; }
@@ -3642,6 +3643,11 @@ AAAA" ] && $B rm own > /dev/null; else expect 1 $B sync S && grep -q "didn't fin
     mv O/back back.keep && expect 0 $B sync O && mv back.keep O/back && expect 0 $B push O && rmdir C && mv C.moved C && expect 0 $B sync C --fail-on-empty && [ "$(cat C/back) $($B cat back)" = "$how $how" ] || { fail "a disk that came back after a $2 ($1) deleted a file that was put back in HEAD"; return 1; }
     [ $2 != merge ] || [ "$(cat C/theirs)" = "$how" ] || { fail "the merge isn't in the folder that came back"; return 1; }
   done
+  # (a folder whose files are gone from HEAD is made again; another put in its place doesn't get its record, by which files that come back to
+  #  HEAD would be deleted)
+  rm -rf C O C.moved keep; expect 0 $B pull --to C && expect 0 $B pull --to O && mkdir keep && mv O/* keep/ && expect 0 $B push O && rm -rf C || return 1
+  SBCLOUD_TEST_MKDIR_RACE=planned:$PWD/C $SBH sync C > out.txt 2> err.txt; [ -d C ] && [ -z "$(ls -A C)" ] && mv keep/* O/ && expect 0 $B push O && g=$(gen) || return 1
+  expect 0 $B sync C && [ "$(cat C/x)" = AAAA ] && [ "$(gen)" = "$g" ] || { fail "a folder put in place of one that a sync made again deleted files that came back: $(cat err.txt)"; return 1; }
   # (one that can't be looked at isn't another: it keeps its state, or gets the push's, so a file deleted there stays deleted)
   for how in compared read pushed; do
     rm -rf D O; mkdir D && expect 0 $B pull --to D/C && expect 0 $B pull --to O && echo "$how" > O/gone && expect 0 $B push O && expect 0 $B sync D/C && rm D/C/gone && g=$(gen) || return 1
@@ -3651,7 +3657,8 @@ AAAA" ] && $B rm own > /dev/null; else expect 1 $B sync S && grep -q "didn't fin
     expect 0 $B sync D/C && [ ! -e D/C/gone ] && [ -e D/C/x ] && ! $B cat gone > /dev/null 2>&1 || { fail "a folder that couldn't be looked at ($how) got a deleted file back"; return 1; }
   done; rm -rf D
   # (an empty folder in its place before a push: the push doesn't say that the files are deleted)
-  rm -rf C C.moved; expect 0 $B pull --to C && echo e > C/edit && SBCLOUD_TEST_MKDIR_RACE=read:$PWD/C expect 1 $SBH --json push C && [ "$(jget out.txt emptied 2> /dev/null)" != True ] || { fail "a push that stops says that the files are deleted: $(cat out.txt)"; return 1; }
+  rm -rf C C.moved; expect 0 $B pull --to C && echo e > C/edit && g=$(gen) || return 1; bare=1 swap C --json push C
+  [ $? = 1 ] && [ -z "$(ls -A C)" ] && [ "$(gen)" = "$g" ] && [ "$(jget s.out emptied 2> /dev/null)" != True ] || { fail "a push that stops says that the files are deleted: $(cat s.out)"; return 1; }
   # (emptied once a push has read it: the version has the files, and nothing says that they are deleted)
   rm -rf C; expect 0 $B pull --to C && echo read > C/edit && SBCLOUD_TEST_MKDIR_RACE=empty-read:$PWD/C expect 0 $SBH --json push C && [ -z "$(ls -A C)" ] && [ "$(jget out.txt emptied 2> /dev/null)" != True ] && [ "$($B cat edit)" = read ] || { fail "a push whose folder was emptied after it was read: $(cat out.txt err.txt)"; return 1; }
   rm -rf C

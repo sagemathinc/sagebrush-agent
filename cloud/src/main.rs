@@ -733,17 +733,45 @@ fn committed_snapshots(c: &Conf) -> Result<bool> {
     })
 }
 
+/// How long a request that reads HEAD may take before it is made again, when its answer has `bytes` bytes. HEAD lists the
+/// volume's index files, so it grows: a line of only 10 kB/s still gets it in one try.
+fn head_answer(bytes: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(30 + bytes / 10_000)
+}
+
+/// A request that reads HEAD, made again up to three times when its answer didn't come: the connection dropped, the answer
+/// (of `bytes` bytes) wasn't there within [`head_answer`], or the server said to come back later (500, 502, 503, 504, 429).
+/// Only for reads, which change nothing: a write of HEAD whose answer was lost may have moved it, so [`cas_head`] never
+/// repeats one (#1143).
+async fn reread<T, F: std::future::Future<Output = opendal::Result<T>>>(bytes: u64, ask: impl Fn() -> F) -> opendal::Result<T> {
+    let limit = head_answer(bytes);
+    let once = || async {
+        tokio::time::timeout(limit, ask()).await.unwrap_or_else(|_| {
+            let e = opendal::Error::new(opendal::ErrorKind::Unexpected, format!("no complete answer within {} s", limit.as_secs()));
+            Err(e.with_operation("read").set_temporary())
+        })
+    };
+    for wait in [200, 500, 1000] {
+        match once().await {
+            Err(e) if e.is_temporary() => trace("HEAD: no answer, reading it again"),
+            r => return r,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+    }
+    once().await.map_err(|e| if e.is_temporary() { e.with_context("tries", "4") } else { e })
+}
+
 fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
     rt().block_on(async {
         // (stat, then a read conditional on that etag: the etag we CAS against names exactly the bytes we read)
         for _ in 0..5 {
-            let meta = match op.stat("HEAD").await {
+            let meta = match reread(0, || op.stat("HEAD")).await {
                 Ok(m) => m,
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(HeadRef { head: None, etag: None }),
                 Err(e) => return Err(anyhow!("HEAD: {e}")),
             };
             let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("HEAD has no etag"))?;
-            match op.read_with("HEAD").if_match(&etag).await {
+            match reread(meta.content_length(), || async { op.read_with("HEAD").if_match(&etag).await }).await {
                 Ok(buf) => {
                     let head = parse_head(&buf.to_vec()).map_err(|e| HeadProblem(format!("HEAD can't be read: {e:#}")))?;
                     return Ok(HeadRef { head: Some(head), etag: Some(etag) });
@@ -759,7 +787,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
 /// Whether HEAD is still the object this command read (`etag`; `None`: no HEAD then).
 fn head_is(op: &opendal::Operator, etag: Option<&str>) -> Result<bool> {
     rt().block_on(async {
-        match op.stat("HEAD").await {
+        match reread(0, || op.stat("HEAD")).await {
             Ok(m) => Ok(etag.is_some() && m.etag() == etag),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(etag.is_none()),
             Err(e) => Err(anyhow!("HEAD: {e}")),
@@ -1270,6 +1298,12 @@ impl Out {
 #[cfg(test)]
 mod out_tests {
     use super::*;
+
+    #[test]
+    fn a_long_head_has_more_time() {
+        // (a version id with no body, a HEAD of a new volume, and one that lists 100,000 index files of 67 bytes each)
+        assert_eq!([0, 300, 6_700_000].map(|n| head_answer(n).as_secs()), [30, 30, 700]);
+    }
 
     fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {
         (0..5u32).map(move |i| match fail_after {
@@ -3425,7 +3459,7 @@ impl Drop for MadeDirs<'_> {
 /// directory itself. Not on unix: nothing is held.
 fn hold_dir(p: &Path) -> std::io::Result<MadeDir> {
     if mkdir_race_hook("unheld", p) {
-        return Err(std::io::Error::other("SBCLOUD_TEST_MKDIR_RACE=unheld"));
+        return Err(std::io::Error::other("a test hook: unheld"));
     }
     #[cfg(unix)]
     let held = {
@@ -4757,6 +4791,7 @@ struct TrashEntry {
 
 /// Tests only (tests/codex-final.sh): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s) for
 /// `<path>.go`, so a test can act at exactly this point.
+#[cfg(feature = "test-index-hooks")]
 fn test_pause(name: &str) {
     let Some(p) = std::env::var_os(name) else { return };
     let p = PathBuf::from(p);
@@ -4771,13 +4806,18 @@ fn test_pause(name: &str) {
 
 /// Tests only (tests/codex-final.sh): `SBCLOUD_TEST_TRASH=fail` makes every conditional write of the Trash lose,
 /// `=corrupt` makes reading it fail as malformed JSON would.
+#[cfg(feature = "test-index-hooks")]
 fn trash_test(name: &str, what: &str) -> bool {
     name == "TRASH" && std::env::var("SBCLOUD_TEST_TRASH").is_ok_and(|v| v == what)
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn trash_test(_: &str, _: &str) -> bool {
+    false
 }
 
 fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, name: &str) -> Result<(T, Option<String>)> {
     if trash_test(name, "corrupt") {
-        bail!("{name}: malformed (SBCLOUD_TEST_TRASH=corrupt)");
+        bail!("{name}: malformed (a test hook)");
     }
     rt().block_on(async {
         match op.stat(name).await {
@@ -5039,6 +5079,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     mkdir_race_hook("committed", dir);
     let ours_id = ours.id.to_hex().to_string();
     record_read(s.c, here, FolderState { base: ours_id.clone(), ..Default::default() }).with_context(merged_yet)?;
+    #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
     mkdir_race_hook("to-compare", dir);
     // (the folder may have changed since our backup read it: restoring the merge would overwrite or delete those
@@ -5141,6 +5182,7 @@ fn case_folds_readonly(dir: &Path) -> Option<bool> {
 /// `may_write`, a probe file: a fresh name, neither spelling present, created exclusively and removed, so no existing
 /// file is ever touched. A dry run passes `may_write = false` and changes nothing (not even the folder's mtime).
 fn case_insensitive(dir: &Path, may_write: bool) -> bool {
+    #[cfg(feature = "test-index-hooks")]
     if std::env::var_os("SBCLOUD_TEST_CASEFOLD").is_some_and(|v| !v.is_empty()) {
         return true; // (tests: no case-folding filesystem on Linux CI)
     }

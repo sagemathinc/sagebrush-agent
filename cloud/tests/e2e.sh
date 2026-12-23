@@ -1,6 +1,7 @@
 #!/bin/bash
 # End-to-end test against DEV R2: two "devices" (folders A and B) on one fresh volume. Exits non-zero on the first failure.
 # Needs SBCLOUD_PASSWORD (any value). Uses a fresh volume name each run (vols/e2e-<time>/).
+# SB is the binary, and SBH one built with --features test-index-hooks: without it one check is left out, and the end says so.
 set -u
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 export SBCLOUD_NAME=e2e-$(date +%s) SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
@@ -76,7 +77,9 @@ echo "B edit" > B/fv; expect 4 $B sync B; expect 0 $B push B --keep-both
 [ -f B/fv/inner ] && ls B/fv.conflict-* >/dev/null 2>&1 || fail "file vs dir: both not kept"
 # case collisions: on a case-folding filesystem (simulated), a pull refuses paths that differ only in case
 expect 0 $B sync A; echo a > A/Case.txt; echo b > A/case.txt; expect 0 $B push A
-SBCLOUD_TEST_CASEFOLD=1 expect 1 $B pull --to CF; grep -q "differ only in case" err.txt || fail "no case-collision refusal"
+if [ -n "${SBH:-}" ]; then
+  SBCLOUD_TEST_CASEFOLD=1 expect 1 $SBH pull --to CF; grep -q "differ only in case" err.txt || fail "no case-collision refusal"
+else NOT=", without the check of names that differ only in case: it needs SBH"; fi
 # diff: what the others changed since this folder last synced (base:DIR -> HEAD), renames included
 expect 0 $B sync A; expect 0 $B sync B
 mv A/n/x A/moved_x; echo dnew > A/dnew; expect 0 $B push A
@@ -93,4 +96,4 @@ assert want<=c, c' || fail "status did not list the local changes"
 expect 0 $B sync A; echo v1 > A/hist; expect 0 $B push A; echo v2 > A/hist; expect 0 $B push A
 expect 0 $B log hist; [ "$(grep -c "added\|changed" out.txt)" -ge 2 ] || fail "log PATH missed versions"
 [ "$($B cat hist --rev HEAD~1)" = v1 ] || fail "cat --rev HEAD~1"
-echo "PASS ($SBCLOUD_NAME)"
+echo "PASS ($SBCLOUD_NAME)${NOT:-}"

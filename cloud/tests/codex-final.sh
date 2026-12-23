@@ -2,7 +2,8 @@
 # The Codex final-round items on sagebrush-agent#570, one function each, against DEV R2. Every item runs on its own
 # fresh volume, so one item's failure can't hide or cause another's. Each is a reproduction of its item: it fails on
 # the head Codex reviewed (67ad802's code) and passes once the item is fixed.
-# Needs SBCLOUD_CREDS and SBCLOUD_BUCKET (DEV) like e2e.sh; SB is the binary.
+# Needs SBCLOUD_CREDS and SBCLOUD_BUCKET (DEV) like e2e.sh; SB is the binary, and SBH one
+# built with --features test-index-hooks, for the rows that need a test switch (they fail without it).
 #   ITEMS="1 7" tests/codex-final.sh     (a subset; default: all)
 #   KEEP_GOING=1 ...                     (run every item and report each failure, for a run against an old head)
 set -u
@@ -95,10 +96,12 @@ item10() { # keep-both published a copy name longer than filesystems allow: it f
 }
 
 item11() { # Trash failures came after the removal: with the Trash unwritable or unreadable, rm fails and HEAD stays
-  local g; g=$(gen)
-  SBCLOUD_TEST_TRASH=fail expect_fail $B rm z || return 1
+  needhooks || return 1; local g; g=$(gen)
+  SBCLOUD_TEST_TRASH=fail expect_fail $SBH rm z || return 1
+  grep -q "Trash list kept changing" err.txt || { tail -n 3 err.txt; fail "rm failed for another reason than the Trash's write"; return 1; }
   [ "$(gen)" = "$g" ] || { fail "rm moved HEAD while the Trash could not be written"; return 1; }
-  SBCLOUD_TEST_TRASH=corrupt expect_fail $B rm z || return 1
+  SBCLOUD_TEST_TRASH=corrupt expect_fail $SBH rm z || return 1
+  grep -q "TRASH: malformed" err.txt || { tail -n 3 err.txt; fail "rm failed for another reason than the Trash's read"; return 1; }
   [ "$(gen)" = "$g" ] || { fail "rm moved HEAD while the Trash could not be read"; return 1; }
   expect 0 $B rm z || return 1
   expect 0 $B restore || return 1; grep -q "/z" out.txt || fail "z is not in the Trash after rm"
@@ -119,11 +122,12 @@ item3() { # an edit right after a pull (same size and mtime) was overwritten whe
 }
 
 item4() { # edits made while a merge restored the folder were erased: they are kept (and synced by the next sync)
+  needhooks || return 1
   expect 0 $B pull --to C --delete || return 1
   echo theirs > A/y; expect 0 $B push A || return 1
   echo ours > C/w
   local hook="$PWD/pause"
-  SBCLOUD_TEST_PAUSE_BEFORE_RESTORE="$hook" $B sync C >sync.out 2>sync.err & local pid=$!
+  SBCLOUD_TEST_PAUSE_BEFORE_RESTORE="$hook" $SBH sync C >sync.out 2>sync.err & local pid=$!
   for _ in $(seq 600); do [ -e "$hook.ready" ] && break; sleep 0.1; done
   [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; fail "the merge never reached its restore"; return 1; }
   echo late > C/w; echo new > C/late-new
@@ -146,10 +150,11 @@ item5() { # a deletion after pulling a tree-edit snapshot was missed: it reaches
 }
 
 item9() { # a case collision was refused only after HEAD moved: it is refused before
+  needhooks || return 1
   expect 0 $B pull --to C --delete || return 1
   echo upper > A/CASE; expect 0 $B push A || return 1; local g; g=$(gen)
   echo lower > C/case
-  SBCLOUD_TEST_CASEFOLD=1 expect_fail $B sync C || return 1
+  SBCLOUD_TEST_CASEFOLD=1 expect_fail $SBH sync C || return 1
   grep -q "differ only in case" err.txt || { fail "no case-collision refusal"; return 1; }
   [ "$(gen)" = "$g" ] || fail "HEAD moved before the case collision was refused"
 }
@@ -1840,6 +1845,99 @@ s = socketserver.TCPServer(("127.0.0.1", 0), H); print(s.server_address[1], flus
 PYR
   REFUSER=$!; local i; for i in $(seq 50); do [ -s refuser.port ] && break; sleep 0.1; done; }
 fakecreds() { printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=http://127.0.0.1:%s\nsession_token=FAKETOKEN3X\n' "$1" > fake.creds; chmod 600 fake.creds; }
+# dropper N KIND [SKIP]: a relay in front of the S3 server (DROPPER, its port in dropper.port) that closes the connection on N
+# requests of KIND for the volume's HEAD (-1: all) once it has the request, unanswered; SKIP: after that many of them.
+# KIND: r (a read, S3's HEAD or GET), g (a GET), w (a write), s (a GET, but its answer stops one byte before the end and the
+# connection stays open).
+# dropper.seen has one line per request for HEAD: r, g or w (r: S3's HEAD), and "dropped" or "relayed"
+dropper() { rm -f dropper.port dropper.seen; touch dropper.seen; python3 - "$1" "$2" "${3:-0}" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > dropper.port 2>/dev/null <<'PYD' &
+import os, re, socket, sys, threading
+left, kind, skip, up = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4].strip("/").split(":")
+lock, parent = threading.Lock(), os.getppid()
+def end(*socks):
+    for x in socks:
+        try: x.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+def back(s, c, stop):
+    got = b""
+    try:
+        while (b := s.recv(65536)):
+            if stop.is_set(): # (what came so far, but never the last byte of the answer)
+                got += b; head, _, body = got.partition(b"\r\n\r\n")
+                size = re.search(rb"(?i)\r\ncontent-length: *(\d+)", head)
+                if body and size and len(body) >= int(size[1]): c.sendall(got[:-1]); return
+                continue
+            c.sendall(b)
+    except OSError: pass
+    end(s, c)
+def serve(c):
+    global left, skip
+    s = socket.create_connection((up[0], int(up[1])))
+    stop = threading.Event(); threading.Thread(target=back, args=(s, c, stop), daemon=True).start()
+    try:
+        while (b := c.recv(65536)):
+            # (HTTP/1.1: the next request comes only after the last answer, so a request starts what is read)
+            m = re.match(rb"(HEAD|GET|PUT) [^ ?]*/HEAD[ ?]", b)
+            if m:
+                k = {b"HEAD": "r", b"GET": "g", b"PUT": "w"}[m[1]]
+                with lock:
+                    drop = (k == kind or kind in "rs" and k == "g") and left != 0
+                    if drop and skip: skip -= 1; drop = False
+                    if drop: left -= 1
+                    with open("dropper.seen", "a") as f: f.write("%s %s\n" % (k, "dropped" if drop else "relayed"))
+                if drop and kind == "s": stop.set()
+                elif drop: break
+            s.sendall(b)
+    except OSError: pass
+    end(s, c)
+l = socket.create_server(("127.0.0.1", 0)); print(l.getsockname()[1], flush=True); l.settimeout(1)
+while os.getppid() == parent: # (and gone when the script is)
+    try: c = l.accept()[0]
+    except socket.timeout: continue
+    c.settimeout(None); threading.Thread(target=serve, args=(c,), daemon=True).start()
+PYD
+  DROPPER=$!; local i; for i in $(seq 300); do [ -s dropper.port ] && break; sleep 0.1; done; [ -s dropper.port ] || { kill $DROPPER; fail "the relay didn't start"; return 1; }
+  sed "s,^s3_endpoint=.*,s3_endpoint=http://127.0.0.1:$(cat dropper.port)," "$SBCLOUD_CREDS" > drop.creds; chmod 600 drop.creds; }
+# dropped N KIND SKIP RC COMMAND...: sb-cloud COMMAND through that relay must exit RC
+dropped() { local n=$1 k=$2 skip=$3 want=$4 ok=0; shift 4; dropper $n $k $skip || return 1
+  SBCLOUD_CREDS=$PWD/drop.creds expect $want $SBH "$@" || ok=1; kill $DROPPER; wait $DROPPER 2>/dev/null; return $ok; }
+itemhc1() { # (#1273) a read of HEAD whose connection drops, or that gets no answer, is made again: status, a push, a pull and
+            # repair-head work. One that always drops is an error, and a write of HEAD is never repeated: HEAD stays either way
+  needhooks || return 1
+  grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS" || { echo "(hc1) needs a local S3 server: skipped"; return 0; }
+  local cmd g n k
+  # (r: the first request, which asks for its version; g: the second, which reads it)
+  for k in r g; do
+    echo drop $k > A/drop; rm -rf R
+    for cmd in "status" "push A" "pull --to R" "repair-head"; do
+      dropped 2 $k 0 0 $cmd || return 1
+      [ "$(grep -c dropped dropper.seen)" = 2 ] && grep -q "$k relayed" dropper.seen || { fail "$cmd: not two reads of HEAD ($k) dropped and one answered: $(tr '\n' ' ' < dropper.seen)"; return 1; }
+    done
+    cmp A/drop R/drop || { fail "the pull with dropped reads differs"; return 1; }
+  done
+  # (a push that finds nothing changed asks once more whether HEAD is still the same: its third request)
+  dropped 2 r 2 0 push A || return 1
+  [ "$(tr '\n' ' ' < dropper.seen)" = "r relayed g relayed r dropped r dropped r relayed " ] || { fail "an unchanged push: $(tr '\n' ' ' < dropper.seen)"; return 1; }
+  # (an answer that stops halfway: read again after 30 s, not after the 10 minutes that a pack may take)
+  n=$SECONDS; dropped 1 s 0 0 status || return 1
+  n=$((SECONDS - n)); [ $n -ge 29 ] && [ $n -lt 120 ] && [ "$(tr '\n' ' ' < dropper.seen)" = "r relayed g dropped g relayed " ] || { fail "a read of HEAD whose answer stopped took $n s: $(tr '\n' ' ' < dropper.seen)"; return 1; }
+  g=$(gen); echo more >> A/drop
+  for cmd in "status" "push A" "repair-head"; do
+    dropped -1 r 0 1 $cmd || return 1
+    # (four tries; repair-head reads HEAD twice, at the same time, and may end before the second one has made its four)
+    k=4; [ $cmd = repair-head ] && k=8
+    n=$(grep -c dropped dropper.seen); [ "$n" -ge 4 ] && [ "$n" -le $k ] && ! grep -q "^w" dropper.seen || { fail "$cmd, no read of HEAD answered: $(tr '\n' ' ' < dropper.seen)"; return 1; }
+    grep -q "HEAD: .*tries: 4" err.txt || { tail -n 3 err.txt; fail "$cmd doesn't say that HEAD couldn't be read"; return 1; }
+  done
+  # (its version comes, what it holds never does: four tries of that too, and its version is asked for once)
+  dropped -1 g 0 1 status || return 1
+  [ "$(tr '\n' ' ' < dropper.seen)" = "r relayed g dropped g dropped g dropped g dropped " ] || { fail "status, HEAD's bytes never came: $(tr '\n' ' ' < dropper.seen)"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "HEAD moved though it couldn't be read"; return 1; }
+  dropped -1 w 0 1 push A || return 1
+  [ "$(grep -c "^w" dropper.seen)" = 1 ] || { fail "a write of HEAD was repeated: $(tr '\n' ' ' < dropper.seen)"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "HEAD moved by a write that never arrived"; return 1; }
+  expect 0 $B push A || return 1; [ "$(gen)" != "$g" ] || fail "the push after it didn't commit"
+}
 itempw1() { # a NEW volume's password is at least 8 bytes: init with a 7-byte one refuses and creates nothing
             # (the same name then inits with a long one: "created"), never printing it; a volume made with a short one
             # before the rule (hooks build: SBCLOUD_TEST_SHORT_PASSWORD) still opens with the release binary: init
@@ -4305,9 +4403,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 co1 co2 co3 co4 co5 co6 co7 pk1})"

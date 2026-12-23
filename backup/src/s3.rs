@@ -52,10 +52,17 @@ fn runtime() -> &'static Runtime {
 /// The HTTP client: no redirects (a redirect to another host is refused, design §2), https only unless the
 /// test-only loopback endpoint was accepted, and reqwest's verified TLS with system roots.
 pub fn http_client(plain_http: bool) -> Result<reqwest::Client> {
+    http_client_within(plain_http, TIMEOUT)
+}
+
+/// The same, for a caller whose requests may take up to `limit`, longer than TIMEOUT, while their answers keep coming: one that
+/// brings nothing for TIMEOUT ends as with [`http_client`].
+pub fn http_client_within(plain_http: bool, limit: Duration) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(!plain_http)
-        .timeout(TIMEOUT)
+        .timeout(limit)
+        .read_timeout(TIMEOUT.min(limit))
         .build()
         .map_err(|e| Fail::new("destination_refused", format!("couldn't build the HTTP client: {e}")))
 }

@@ -97,6 +97,9 @@ enum Cmd {
         /// version; nothing is uploaded
         #[arg(long)]
         fail_on_skip: bool,
+        /// An empty DIR fails the push when HEAD has files there (for a disk that may not be mounted)
+        #[arg(long)]
+        fail_on_empty: bool,
     },
     /// Restore HEAD's PATH (default: everything) into --to (default: .)
     Pull {
@@ -108,7 +111,15 @@ enum Cmd {
         #[arg(long)] rev: Option<String>,
     },
     /// Pull if only HEAD moved, push if only DIR changed, exit 4 if both
-    Sync { dir: PathBuf, #[arg(long)] plan: bool, #[arg(long)] hash: bool },
+    Sync {
+        dir: PathBuf,
+        #[arg(long)] plan: bool,
+        #[arg(long)] hash: bool,
+        /// DIR was synced before and is gone: remove its files from the volume (refused otherwise)
+        #[arg(long)] delete_gone: bool,
+        /// An empty DIR fails the sync when HEAD has files there (for a disk that may not be mounted)
+        #[arg(long, conflicts_with = "delete_gone")] fail_on_empty: bool,
+    },
     /// HEAD, and what DIR would push
     Status { dir: Option<PathBuf>, #[arg(long)] hash: bool },
     /// HEAD's history along parents
@@ -1337,6 +1348,8 @@ fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir:
 /// `backup_in`, with the folder stored at volume path `root` (`VOL`, or `VOL/<prefix>` for a sub-path folder): the
 /// parent's tree at that path is the comparison. A sub-path folder keeps no local index, so nothing is trusted by
 /// record there: every file that looks changed is read.
+/// A folder that is gone by the end of its walk is refused, and so is (--fail-on-empty) an empty one where a real backup
+/// would delete files: its disk went away meanwhile (#1271).
 fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
     // (a clock probe this CLI made and a crash left behind is never backed up as one of the person's files, nor counted
     //  as a change (#884): removed first, by its recorded name only, on every backup path, dry or resumed)
@@ -1413,6 +1426,13 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     if let Some(k) = &skips {
         snap.description = Some(k.description());
     }
+    let watch = match parent {
+        Some(p) if !plan && fail_on_empty() => deletes_files(s, repo, p, root)?,
+        _ => false,
+    };
+    if !plan {
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_BACKUP");
+    }
     test_hook("after-skip-plan", dir, None);
     unit_hook("before-archive", dir);
     // (the backup through the wrapper (see KeepSkipped): the skipped files kept or left out, and, for a whole folder,
@@ -1421,13 +1441,15 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     //  no /volume at all, a HEAD no command can read (#1093). No per-file trust from the local index on this path (the
     //  fork's archive takes none): files a pull wrote may be read again)
     let paths = source.paths();
+    let walk_checked = std::cell::Cell::new(false);
     let wrapped = |snap: SnapshotFile, keep: &Skips| -> Result<rustic_core::RusticResult<SnapshotFile>> {
+        walk_checked.set(true);
         let local = rustic_core::LocalSource::new(opts.ignore_save_opts, &opts.excludes, &opts.ignore_filter_opts, &paths)
             .map_err(|e| anyhow!("backup: {e}"))?;
         // (the same node the fork makes for the volume's root when an entry below needs it)
         let root_node = (root == VOL).then(|| rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(&VOL[1..]),
             rustic_core::repofile::NodeType::Dir, rustic_core::repofile::Metadata { mode: Some(0o755), ..Default::default() }));
-        let src = KeepSkipped { inner: local, root: paths[0].clone(), root_node, skip: std::sync::Arc::new(keep.by_source_path(&paths[0])) };
+        let src = KeepSkipped { inner: local, root: paths[0].clone(), root_node, watch, skip: std::sync::Arc::new(keep.by_source_path(&paths[0])) };
         Ok(repo.archive(&opts, &src, snap, &paths))
     };
     progress::collect_start(dir);
@@ -1462,6 +1484,17 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     };
     let failed = progress::collect_take();
     trace("backup: done");
+    // (the wrapper looks at the end of the walk, before the snapshot is saved: when that passed and every file was read,
+    //  the snapshot is whole, whatever became of the folder since. Else: here, and the snapshot of the path with the
+    //  local index is removed where storage allows, or left as that of a push that lost the race for HEAD is)
+    if r.is_err() || !walk_checked.get() {
+        if let Some(lost) = lost(dir, watch) {
+            if let (Ok(r), false) = (&r, plan) {
+                let _ = repo.delete_snapshots(&[r.id]);
+            }
+            return Err(lost.into());
+        }
+    }
     if failed.total > 0 {
         return Err(FileReport { kind: ReportKind::Unreadable, report: failed }.into());
     }
@@ -1626,6 +1659,8 @@ const DEFAULT_SKIP_LIMIT: u64 = 1_000_000_000_000;
 static SKIP_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 /// `push --fail-on-skip`: a file over the limit fails the push instead.
 static FAIL_ON_SKIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `push` and `sync --fail-on-empty`: an empty folder doesn't replace a version that has files.
+static FAIL_ON_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The skips of the last backup that saved a snapshot (or a plan): what `push` reports.
 static LAST_SKIPS: std::sync::Mutex<Option<Skips>> = std::sync::Mutex::new(None);
 /// The snapshot description's marker for the skipped-files record (one line: the marker, a space, JSON).
@@ -1792,6 +1827,8 @@ struct KeepSkipped {
     root: PathBuf,
     /// The volume root's node, yielded first (a whole folder only).
     root_node: Option<rustic_core::repofile::Node>,
+    /// See [`lost`].
+    watch: bool,
     skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
 }
 
@@ -1810,7 +1847,11 @@ impl<O: rustic_core::ReadSourceOpen> rustic_core::ReadSourceOpen for SkipOpen<O>
     }
     fn open_with_holes(self) -> rustic_core::RusticResult<rustic_core::SourceReader<Self::Reader>> {
         match self {
-            SkipOpen::Read(o) => o.open_with_holes(),
+            SkipOpen::Read(o) => {
+                let opened = o.open_with_holes();
+                test_pause("SBCLOUD_TEST_PAUSE_AFTER_OPEN");
+                opened
+            }
             SkipOpen::Refuse(p) => Err(refuse_kept(p)),
         }
     }
@@ -1841,6 +1882,8 @@ type SkipItem<O> = rustic_core::RusticResult<rustic_core::ReadSourceEntry<SkipOp
 
 struct SkipIter<O, I> {
     inner: I,
+    /// Asked once the walk has ended: why it can't be trusted, if so ([`lost`]).
+    lost: Box<dyn Fn() -> Option<NoFiles> + Send>,
     skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>,
     /// The kept files not yet met in the walk, in path order.
     pending: std::collections::VecDeque<(PathBuf, rustic_core::repofile::Node)>,
@@ -1855,13 +1898,13 @@ struct SkipIter<O, I> {
 }
 
 impl<O, I> SkipIter<O, I> {
-    fn new(inner: I, root: PathBuf, root_node: Option<rustic_core::repofile::Node>, skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>) -> Self {
+    fn new(inner: I, root: PathBuf, root_node: Option<rustic_core::repofile::Node>, lost: Box<dyn Fn() -> Option<NoFiles> + Send>, skip: std::sync::Arc<BTreeMap<PathBuf, Option<rustic_core::repofile::Node>>>) -> Self {
         let pending = skip.iter().filter_map(|(p, h)| Some((p.clone(), h.clone()?))).collect();
         let mut out = std::collections::VecDeque::new();
         if let Some(n) = root_node {
             out.push_back(Ok(rustic_core::ReadSourceEntry { path: root.clone(), node: n, open: None }));
         }
-        SkipIter { inner, skip, pending, open: root, dropping: None, out, done: false }
+        SkipIter { inner, lost, skip, pending, open: root, dropping: None, out, done: false }
     }
     /// Every kept file before `until` (all, at the end) that the walk didn't yield: HEAD's node in its place when its
     /// folder is open in the walk, else an error (its folder is gone, or no longer a folder: a path that only starts
@@ -1898,6 +1941,10 @@ impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntr
                 None => {
                     self.done = true;
                     self.place_missing(None);
+                    // (an error, so the strict backup refuses before it saves a snapshot without the files)
+                    if let Some(l) = (self.lost)() {
+                        self.out.push_back(Err(rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, l.to_string())));
+                    }
                     continue;
                 }
                 Some(Err(e)) => return Some(Err(e)),
@@ -1944,6 +1991,13 @@ impl<O, I: Iterator<Item = rustic_core::RusticResult<rustic_core::ReadSourceEntr
     }
 }
 
+impl KeepSkipped {
+    fn lost(&self) -> Box<dyn Fn() -> Option<NoFiles> + Send> {
+        let (root, watch) = (self.root.clone(), self.watch);
+        Box::new(move || lost(&root, watch))
+    }
+}
+
 impl rustic_core::ReadSource for KeepSkipped {
     type Open = SkipOpen<<rustic_core::LocalSource as rustic_core::ReadSource>::Open>;
     type Iter = SkipIter<<rustic_core::LocalSource as rustic_core::ReadSource>::Open, <rustic_core::LocalSource as rustic_core::ReadSource>::Iter>;
@@ -1951,10 +2005,10 @@ impl rustic_core::ReadSource for KeepSkipped {
         self.inner.size()
     }
     fn entries(&self) -> Self::Iter {
-        SkipIter::new(self.inner.entries(), self.root.clone(), self.root_node.clone(), self.skip.clone())
+        SkipIter::new(self.inner.entries(), self.root.clone(), self.root_node.clone(), self.lost(), self.skip.clone())
     }
     fn strict_entries(&self) -> Self::Iter {
-        SkipIter::new(self.inner.strict_entries(), self.root.clone(), self.root_node.clone(), self.skip.clone())
+        SkipIter::new(self.inner.strict_entries(), self.root.clone(), self.root_node.clone(), self.lost(), self.skip.clone())
     }
 }
 
@@ -2279,6 +2333,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
             short(&hh.snapshot), hh.generation, hh.host, dir.display(), base.as_deref().map(short).unwrap_or("nothing"),
             dir.display()))));
     }
+    check_empty(s, &dir, hs.as_deref(), VOL, None, out)?;
     // (--plan: a dry run only. A real push reads the folder once, not twice: its own summary is the report)
     if plan {
         let dry = backup(s, &dir, hs.as_deref(), true, hash)?;
@@ -2325,6 +2380,7 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         }
     };
     let _ = std::fs::remove_file(&marker);
+    check_empty(s, &dir, hs.as_deref(), VOL, Some(&snap), out)?;
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
     let index = repo_index_ids(s)?;
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
@@ -2339,6 +2395,138 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     out.say(format!("pushed {}: HEAD {} -> {} (generation {})", dir.display(), hs.as_deref().map(short).unwrap_or("none"), short(&id), new.generation));
     out.put("head", &new);
     Ok(Ok(()))
+}
+
+// ---------- a folder that is gone or empty, where HEAD has files (#1271) ----------
+
+/// A folder without files that doesn't replace a version with some: exit 1, `--json` `refused`.
+#[derive(Debug)]
+enum NoFiles {
+    /// `sync` of a synced folder that is gone (`from`: a sub-path folder's place in the volume)
+    Gone { dir: PathBuf, from: Option<String> },
+    /// A folder that was removed while a push read it
+    Removed(PathBuf),
+    /// An empty one, with --fail-on-empty
+    Empty(PathBuf),
+}
+
+impl NoFiles {
+    fn kind(&self) -> &'static str {
+        match self {
+            NoFiles::Gone { .. } | NoFiles::Removed(_) => "folder-gone",
+            NoFiles::Empty(_) => "empty-folder",
+        }
+    }
+}
+
+impl std::fmt::Display for NoFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoFiles::Gone { dir, from } => {
+                let (d, from) = (dir.display(), from.as_ref().map(|p| format!("/{p} ")).unwrap_or_default());
+                write!(f, "{d} was synced here before and is gone, and HEAD has files there: nothing was done. If its disk \
+                    isn't mounted, mount it. To get the files back: `sb-cloud pull {from}--to {d}`. To remove them from the \
+                    volume: `sb-cloud sync {d} --delete-gone`")
+            }
+            NoFiles::Removed(d) => write!(f, "{} was removed while it was read", d.display()),
+            NoFiles::Empty(d) => write!(f, "{} is empty, and the version it would replace has files: nothing was committed \
+                (--fail-on-empty). Is its disk mounted?", d.display()),
+        }
+    }
+}
+
+impl std::error::Error for NoFiles {}
+
+fn fail_on_empty() -> bool {
+    FAIL_ON_EMPTY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `dir` has no entry at all. (One that can't be read isn't empty: the backup says what is wrong with it)
+fn is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Why a backup of `dir` whose walk has ended must not be kept: the folder is gone, or empty with `watch`.
+fn lost(dir: &Path, watch: bool) -> Option<NoFiles> {
+    if std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Some(NoFiles::Removed(dir.to_path_buf()));
+    }
+    (watch && is_empty(dir)).then(|| NoFiles::Empty(dir.to_path_buf()))
+}
+
+/// Whether an empty folder in place of what snapshot `over` has at volume path `root` deletes files: `over` has some
+/// there, and HEAD (another snapshot when the folder is merged) still does.
+fn deletes_files<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, over: &str, root: &str) -> Result<bool> {
+    let head = s.head()?.head.as_ref().map(|h| h.snapshot.as_str()).filter(|h| *h != over);
+    Ok(has_entries(repo, over, root)? && head.map_or(Ok(true), |h| has_entries(repo, h, root))?)
+}
+
+/// When `dir` is empty and replaces files of snapshot `over` at volume path `root`: says that they are deleted (once), or
+/// refuses with --fail-on-empty. Called before the folder is read, and after it with the backup `read`.
+fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Option<&SnapshotFile>, out: &mut Out) -> Result<()> {
+    let some_read = read.and_then(|r| r.summary.as_ref()).is_some_and(|m| m.total_files_processed > 0);
+    let Some(over) = over.filter(|_| !some_read && !out.obj.contains_key("emptied") && is_empty(dir)) else { return Ok(()) };
+    if with_trees!(s, r => deletes_files(s, r, over, root))? {
+        if fail_on_empty() {
+            return Err(NoFiles::Empty(dir.to_path_buf()).into());
+        }
+        out.say(format!("{} is empty: every file it had is taken as deleted (the versions before keep them)", dir.display()));
+        out.put("emptied", true);
+    }
+    Ok(())
+}
+
+/// The path `dir`, which isn't there, would have (a folder's state is recorded under its canonical path): that of its
+/// nearest ancestor that exists, and the rest, where a link that leads nowhere is followed too, and `..` is the folder before.
+fn path_to_be(dir: &Path) -> Result<PathBuf> {
+    let mut path = std::path::absolute(dir)?;
+    'link: for _ in 0..40 {
+        let there = path.ancestors().find(|a| a.exists()).unwrap_or(Path::new("/"));
+        let mut real = std::fs::canonicalize(there)?;
+        let mut rest = path.strip_prefix(there).unwrap_or(Path::new("")).components();
+        while let Some(part) = rest.next() {
+            if part == std::path::Component::ParentDir {
+                real.pop();
+                continue;
+            }
+            real.push(part);
+            if let Ok(to) = std::fs::read_link(&real) {
+                real.pop();
+                path = real.join(to).join(rest.as_path());
+                continue 'link;
+            }
+        }
+        return Ok(real);
+    }
+    bail!("{}: too many links", dir.display())
+}
+
+/// What syncing `path`, a folder that isn't there, as an empty one would delete: files that it had when this machine last
+/// synced it, and that HEAD has. The refusal of it, or None (one that was never synced here, say, is made and pulled into).
+fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
+    let Some(f) = load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).cloned() else { return Ok(None) };
+    let Some(head) = &s.head()?.head else { return Ok(None) };
+    let root = f.prefix.as_ref().map_or_else(|| VOL.to_string(), |p| format!("{VOL}/{p}"));
+    // (a version it last matched that can't be read is taken to have had files)
+    let base = if f.prefix.is_some() { f.prefix_base.clone() } else { Some(f.base.clone()) };
+    let deletes = with_trees!(s, r => has_entries(r, &head.snapshot, &root)?
+        && base.is_none_or(|b| has_entries(r, &b, &root).unwrap_or(true)));
+    Ok(deletes.then(|| NoFiles::Gone { dir: path.to_path_buf(), from: f.prefix }))
+}
+
+/// Whether snapshot `snap` has any entry at volume path `root`. (Each tree on the way is read here: one that can't be read
+/// is an error, not "nothing there")
+fn has_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, root: &str) -> Result<bool> {
+    let nodes = |t: &rustic_core::TreeId| Ok::<_, anyhow::Error>(repo.get_tree(t).map_err(|e| anyhow!("couldn't read snapshot {}'s tree: {e}", short(snap)))?.nodes);
+    let mut tree = snapshot(repo, snap)?.tree;
+    for name in root.split('/').filter(|n| !n.is_empty()) {
+        match nodes(&tree)?.into_iter().find(|n| &*n.name() == std::ffi::OsStr::new(name)) {
+            Some(n) if n.is_dir() => match n.subtree { Some(t) => tree = t, None => return Ok(false) },
+            Some(_) => return Ok(true),
+            None => return Ok(false),
+        }
+    }
+    Ok(!nodes(&tree)?.is_empty())
 }
 
 // ---------- sub-path folders: push and sync as one subtree (#899 part 2) ----------
@@ -2730,6 +2918,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
                          the old /{prefix} stays in history", short(&head.snapshot), if plan { "a push would" } else { "this push" }));
         out.put("replaces_non_directory", true);
     }
+    check_empty(s, dir, Some(&head.snapshot), &root, None, out)?;
     if plan {
         let dry = backup_at(s, dir, &root, Some(pb), true, hash)?;
         out.say(format!("plan: {} into /{prefix}", plan_line(&dry)));
@@ -2738,6 +2927,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
         return Ok(Ok(()));
     }
     let ours = backup_at(s, dir, &root, Some(pb), false, hash)?;
+    check_empty(s, dir, Some(&head.snapshot), &root, Some(&ours), out)?;
     // (our backup's trees aren't in the index this session loaded: open the repository again, once)
     let fresh = s.c.indexed()?;
     // (nothing to push when the backup's /<prefix> holds the same entries, contents and modes as HEAD's: tree ids alone
@@ -3230,18 +3420,52 @@ fn absent_snapshot(h: &Head) -> HeadProblem {
     HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)))
 }
 
-fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
+fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out: &mut Out) -> Result<Result<(), Both>> {
     writable()?;
-    if !dir.exists() {
-        // (a HEAD that is refused (exit 5) is so before the folder is made)
-        if let Some(head) = &s.head()?.head {
-            refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
-            if !repair::snapshot_exists(s, &head.snapshot)? {
-                return Err(absent_snapshot(head).into());
-            }
+    let path = if dir.exists() { dir.to_path_buf() } else { path_to_be(dir)? };
+    if path.exists() {
+        return sync_there(s, &path, plan, hash, out);
+    }
+    // (a HEAD that is refused (exit 5) is so before the folder is made)
+    let head = s.head()?.head.clone();
+    if let Some(head) = &head {
+        refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
+        if !repair::snapshot_exists(s, &head.snapshot)? {
+            return Err(absent_snapshot(head).into());
         }
     }
-    std::fs::create_dir_all(dir)?;
+    let gone = gone(s, &path)?;
+    let deletes = gone.is_some();
+    if let Some(gone) = gone.filter(|_| !delete_gone) {
+        return Err(gone.into());
+    }
+    if plan {
+        // (a dry run leaves no folder: an empty one would be taken for an edit by the next sync)
+        if deletes {
+            out.say(format!("plan: {} is gone: the files it had would be taken as deleted, unless HEAD's changed since", path.display()));
+        } else if head.is_some() && !load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).is_some_and(is_partial) {
+            pull(s, None, Some(&path), true, true, None, out)?;
+        } else {
+            out.say(format!("plan: {} would be made and synced", path.display()));
+        }
+        return Ok(Ok(()));
+    }
+    // (what this makes is removed again when the sync fails, as long as it is empty, for the same reason)
+    let made = make_dirs(&path)?;
+    let done = sync_there(s, &path, plan, hash, out);
+    if !matches!(done, Ok(Ok(()))) {
+        remove_made_dirs(&made);
+    }
+    match done {
+        // (the usual advice, to push the folder, doesn't fit one that isn't there)
+        Ok(Err(Both(_))) if deletes && !path.exists() => Ok(Err(Both(format!("{} is gone, and HEAD's files there have changed since it was last \
+            synced: nothing was removed. Pull them (`sb-cloud pull --help`: PATH and --to), look at the changes, and delete \
+            the folder again if they can go", path.display())))),
+        done => done,
+    }
+}
+
+fn sync_there(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
     let dir = std::fs::canonicalize(dir)?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     if let Some((prefix, pb)) = sparse_of(s.c, &dir)? {
@@ -3917,7 +4141,10 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
     // (and the base: a folder that last matched a failed push's snapshot lacks its missing files, which the merge would
     //  take for deleted by us, #1094 Codex)
     refuse_incomplete_ids(s, Some(&head.snapshot), base.as_deref())?;
+    // (against the base: files the folder never had aren't deleted by a merge)
+    check_empty(s, &dir, base.as_deref(), VOL, None, out)?;
     let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
+    check_empty(s, &dir, base.as_deref(), VOL, Some(&ours), out)?;
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {
         out.say(format!("plan: merge with HEAD {} (generation {}) against base {}", short(&head.snapshot), head.generation,
@@ -4027,7 +4254,7 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
 fn changed_since_backup<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, ours_id: &str) -> Result<bool> {
     let check = match backup_in(s, repo, dir, Some(ours_id), true, false) {
         Ok(c) => c,
-        Err(e) if e.downcast_ref::<FileReport>().is_some() => return Ok(true),
+        Err(e) if e.downcast_ref::<FileReport>().is_some() || e.downcast_ref::<NoFiles>().is_some() => return Ok(true),
         Err(e) => return Err(e),
     };
     Ok(changes(&check) > 0
@@ -5359,6 +5586,9 @@ fn main() {
                 SKIP_LIMIT.store(skip_larger_than.unwrap_or(default), std::sync::atomic::Ordering::Relaxed);
                 FAIL_ON_SKIP.store(*fail_on_skip || *keep_both, std::sync::atomic::Ordering::Relaxed);
             }
+            if let Cmd::Push { fail_on_empty: true, .. } | Cmd::Sync { fail_on_empty: true, .. } = &cli.cmd {
+                FAIL_ON_EMPTY.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(match &cli.cmd {
             Cmd::Init => { init(c, &mut out)?; 0 }
             Cmd::Push { dir, plan, force: _, hash, keep_both: true, .. } => match keep_both(c, dir, *plan, *hash, &mut out)? {
@@ -5370,7 +5600,7 @@ fn main() {
                 Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
             },
             Cmd::Pull { path, to, delete, plan, rev } => { pull(c, path.as_deref(), to.as_deref(), *delete, *plan, rev.as_deref(), &mut out)?; 0 }
-            Cmd::Sync { dir, plan, hash } => match sync(c, dir, *plan, *hash, &mut out)? {
+            Cmd::Sync { dir, plan, hash, delete_gone, .. } => match sync(c, dir, *plan, *hash, *delete_gone, &mut out)? {
                 Ok(()) => 0,
                 Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
             },
@@ -5427,6 +5657,9 @@ fn main() {
                 out.put("error", redact::scrub(&e.to_string()));
                 if let Some(why) = credential_refusal(&full) {
                     out.put("credentials_refused", why);
+                }
+                if let Some(r) = e.downcast_ref::<NoFiles>() {
+                    out.put("refused", r.kind());
                 }
                 1
             }
@@ -5957,7 +6190,7 @@ mod skip_iter_tests {
             (PathBuf::from(p), kept.then(|| node(name, NodeType::File, 999)))
         }).collect();
         let rn = root_node.then(|| node("volume", NodeType::Dir, 0));
-        SkipIter::new(entries.into_iter(), PathBuf::from("/r"), rn, std::sync::Arc::new(skip)).map(|i| match i {
+        SkipIter::new(entries.into_iter(), PathBuf::from("/r"), rn, Box::new(|| None), std::sync::Arc::new(skip)).map(|i| match i {
             Ok(e) => {
                 let kind = match &e.open {
                     Some(SkipOpen::Refuse(_)) => { assert_eq!(e.node.meta.size, 999, "HEAD's node"); "kept" }

@@ -3313,6 +3313,130 @@ itempr11() { # backlog of #1093: --skip-larger-than 0 counts every nonempty file
   [ -z "$(ls P | grep '^odd')" ] || fail "the oversized odd-named file was uploaded and restored"
 }
 
+itemem1() { # (#1271) sync of a synced folder that is gone makes no version without files, and no folder: exit 1, refused:
+            # folder-gone, by a path through a link too, HEAD moved meanwhile or not; --delete-gone does it. The pull
+            # that the message names brings the files back. A gone sub-path folder is the same. sync --plan makes no folder
+  local g cmd rc; expect 0 $B push A && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1; g=$(gen)
+  mv A away && mv S sway && ln -s . here || return 1
+  refused() { # WHAT CMD
+    $B --json $2 > e.json 2> e.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget e.json refused)" = "$1" ] || { tail -n 2 e.err; fail "$2 exited $rc with refused '$(jget e.json refused)', wanted 1 and $1"; return 1; }
+    [ "$(gen)" = "$g" ] || { fail "$2 moved HEAD"; return 1; }; }
+  # (a link to a folder on a disk that is gone, too)
+  ln -s A to-A
+  for cmd in "sync A" "sync A --plan" "sync here/A" "sync nowhere/../A" "sync to-A" "sync to-A --plan" "sync S"; do
+    refused folder-gone "$cmd" || return 1
+    [ ! -e nowhere ] || { fail "$cmd left a folder"; return 1; }
+    grep -q -- "--delete-gone" e.err && [ ! -e A ] && [ ! -e S ] || { fail "$cmd: made the folder, or doesn't name the option"; return 1; }
+  done
+  for cmd in "push A" "push A --force"; do $B $cmd > /dev/null 2>&1; rc=$?; [ $rc = 1 ] && [ "$(gen)" = "$g" ] || { fail "$cmd of a folder that is gone exited $rc"; return 1; }; done
+  echo more > O/more && expect 0 $B push O && g=$(gen) && refused folder-gone "sync A" || return 1
+  # (what the message says to run)
+  $B sync S > /dev/null 2> s.err; grep -q "sb-cloud pull /d --to .*/S\`" s.err && expect 0 $B pull /d --to S && diff -r O/d S > /dev/null || { tail -n 2 s.err; fail "the way back given for a sub-path folder doesn't bring it back"; return 1; }
+  # (a dry run, and one that fails, leave no empty folder for the next sync to push)
+  expect 0 $B sync A --delete-gone --plan && [ ! -e A ] && [ "$(gen)" = "$g" ] || { fail "sync --delete-gone --plan made the folder or moved HEAD"; return 1; }
+  $B --json sync neversynced/x --plan > p.json && [ ! -e neversynced ] && jget p.json restore_files | grep -q "'restore': [1-9]" || { fail "sync --plan made a folder, or doesn't say what it would pull"; return 1; }
+  needhooks || return 1
+  head -c 3000000 /dev/urandom > O/large && expect 0 $B push O && g=$(gen) || return 1
+  SBCLOUD_TEST_FREE_BYTES=1000000 $SBH sync neversynced/x > /dev/null 2> s.err && { fail "a sync of 3 MB into 1 MB succeeded"; return 1; }
+  [ ! -e neversynced ] && [ "$(gen)" = "$g" ] || { tail -n 2 s.err; fail "a failed sync left the folder it made, or moved HEAD"; return 1; }
+  expect 0 $B sync neversynced/x && diff -r O neversynced/x > /dev/null && [ "$(gen)" = "$g" ] || { fail "sync of a folder never synced here didn't pull"; return 1; }
+  # (one that is there is not gone, by whatever path)
+  expect 0 $B sync nowhere/../O && [ ! -e nowhere ] || { fail "sync by a path through a missing folder failed"; return 1; }
+  # (gone, but HEAD has nothing at its place: no loss, so not refused as such)
+  rm -rf O/d S && expect 0 $B push O && g=$(gen) || return 1
+  $B --json sync S --plan > e.json 2> e.err; [ "$(jget e.json refused)" != folder-gone ] || { fail "a gone sub-path folder that HEAD doesn't have is refused"; return 1; }
+  expect 0 $B pull --to A && diff -r O A > /dev/null || { fail "a pull into a new folder didn't bring the files back"; return 1; }
+  # (someone changed a file the gone folder had: nothing is removed, and the advice fits a folder that isn't there)
+  rm -rf A && echo new >> O/more && expect 0 $B push O && g=$(gen) || return 1
+  $B sync A --delete-gone > /dev/null 2> s.err; rc=$?
+  [ $rc = 4 ] && [ ! -e A ] && [ "$(gen)" = "$g" ] && grep -q "is gone, and HEAD's files there have changed" s.err || { tail -n 2 s.err; fail "sync --delete-gone over a changed file exited $rc"; return 1; }
+  expect 0 $B pull --to A || return 1
+  rm -rf A && expect 0 $B sync A --delete-gone && [ "$(gen)" = $((g + 1)) ] && [ -d A ] && [ -z "$(ls -A A)" ] || { fail "sync --delete-gone didn't make the version without files"; return 1; }
+  # (one this machine never synced is made and pulled into, as before; once HEAD has no files a gone one is no loss)
+  rmdir A && expect 0 $B sync A && expect 0 $B sync never || return 1
+  # (one that had no files when it was last synced: nothing of it can go missing, so HEAD's new files are pulled)
+  rmdir A && expect 0 $B sync O && echo again > O/again && expect 0 $B push O && expect 0 $B sync A && [ "$(ls A)" = again ] || fail "sync of a gone folder that had no files didn't pull"
+}
+
+itemem2() { # (#1271) an empty folder is an edit: pushed and synced, saying so (emptied), --plan too, a sub-path folder and a
+            # merge too; with --fail-on-empty push, --force, --keep-both and sync refuse it. One stray file is no empty
+            # folder, a new volume takes an empty one, and an empty folder that never had files pulls HEAD's
+  local g rc cmd; expect 0 $B push A && expect 0 $B pull --to O && expect 0 $B pull --to M && expect 0 $B pull --to Q && expect 0 $B pull d --to S && mkdir N || return 1; g=$(gen)
+  find A S M Q -mindepth 1 -delete || return 1
+  for cmd in "push A" "push A --plan" "push A --force" "push A --keep-both" "sync A" "sync A --plan" "push S" "push S --force" "sync S"; do
+    $B --json $cmd --fail-on-empty > e.json 2> e.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget e.json refused)" = empty-folder ] && [ "$(gen)" = "$g" ] || { tail -n 2 e.err; fail "$cmd --fail-on-empty exited $rc with refused '$(jget e.json refused)'"; return 1; }
+  done
+  emptied() { # CMD: takes an empty folder and says so
+    $B --json $1 > p.json 2> p.err; rc=$?; [ $rc = 0 ] && [ "$(jget p.json emptied)" = True ] || { tail -n 2 p.err; fail "$1 of an empty folder exited $rc, emptied '$(jget p.json emptied)'"; return 1; }; }
+  emptied "push S --plan" && emptied "sync A --plan" && [ "$(gen)" = "$g" ] && emptied "sync S" && [ "$(gen)" = $((g + 1)) ] || return 1
+  # (HEAD moved: a merge removes what the others left unchanged)
+  expect 0 $B sync O && echo more > O/more && expect 0 $B push O && g=$(gen) || return 1
+  for cmd in "sync A" "sync A --plan"; do
+    $B --json $cmd --fail-on-empty > e.json 2> e.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget e.json refused)" = empty-folder ] && [ "$(gen)" = "$g" ] || { fail "$cmd --fail-on-empty with HEAD moved exited $rc"; return 1; }
+  done
+  emptied "sync M" && [ "$(find M -type f)" = M/more ] && [ "$(gen)" = $((g + 1)) ] || { fail "the merge of an empty folder isn't what the others added"; return 1; }
+  expect 0 $B sync O && find O -mindepth 1 -delete && g=$(gen) && emptied "push O --plan" && [ "$(gen)" = "$g" ] || return 1
+  $B push O > p.txt 2> /dev/null && grep -q "is empty: every file it had is taken as deleted" p.txt && [ "$(gen)" = $((g + 1)) ] || { fail "push of an empty folder failed or doesn't say what it does"; return 1; }
+  # (its files are gone from HEAD already: an empty folder deletes nothing, so nothing is refused)
+  find S -mindepth 1 -delete; expect 0 $B sync A && expect 0 $B sync N && expect 0 $B sync Q --fail-on-empty && expect 0 $B sync O && expect 0 $B push O --fail-on-empty && echo stray > O/stray && expect 0 $B push O --fail-on-empty && g=$(gen) || return 1
+  # (N was empty in the version it last matched: nothing went away, it takes HEAD's files; --force would delete them)
+  $B --json push N --force --fail-on-empty > e.json 2> e.err; rc=$?
+  [ $rc = 1 ] && [ "$(jget e.json refused)" = empty-folder ] || { fail "push --force --fail-on-empty of an empty folder over files exited $rc"; return 1; }
+  expect 0 $B sync N --fail-on-empty && [ "$(ls N)" = stray ] && [ "$(gen)" = "$g" ] || { fail "sync --fail-on-empty of a folder that was empty before didn't pull"; return 1; }
+  export SBCLOUD_NAME=$SBCLOUD_NAME-em2; expect 0 $B init && mkdir E && expect 0 $B push E --fail-on-empty && [ "$(gen)" = 1 ] || fail "the first push of an empty folder failed"
+}
+
+itemem3() { # (#1271) a disk that goes away while a push or sync reads the folder: emptied, it is refused with --fail-on-empty
+            # and said (emptied) without; removed, it is always refused. Nothing refused leaves a snapshot that
+            # repair-head could choose, nor moves HEAD
+  needhooks || return 1
+  local g rc cmd pid i how want; expect 0 $B push A && expect 0 $B pull --to K && expect 0 $B pull --to P && expect 0 $B pull d --to S || return 1; g=$(gen)
+  while read -r how want cmd; do
+    if [ $want = said ]; then
+      # (what the refused ones left is nothing that repair-head would choose over the version HEAD named)
+      headsnap > hs && s3 get HEAD > head.good && sethead garbage && $B --json repair-head > rh.json 2> rh.err && s3 put HEAD head.good || { tail -n 2 rh.err; fail "the repair's dry run failed"; return 1; }
+      [ "$(jget rh.json chosen.snapshot)" = "$(cat hs)" ] || { fail "repair-head would choose $(jget rh.json chosen.snapshot), not HEAD's $(cat hs)"; return 1; }
+    fi
+    set -- $cmd; echo "x$RANDOM$RANDOM" > $2/more; rm -f pause.*; snapids > n0
+    SBCLOUD_TEST_PAUSE_BEFORE_BACKUP=$PWD/pause $SBH --json $cmd > e.json 2> e.err & pid=$!
+    for i in $(seq 1 300); do [ -e pause.ready ] && break; sleep 0.1; done
+    [ -e pause.ready ] || { kill $pid 2>/dev/null; tail -n 2 e.err; fail "$cmd never reached the pause"; return 1; }
+    find $2 -mindepth 1 -delete; [ $how = emptied ] || rmdir $2; touch pause.go; wait $pid; rc=$?
+    if [ $want = said ]; then
+      [ $rc = 0 ] && [ "$(jget e.json emptied)" = True ] && [ "$(gen)" = $((g + 1)) ] || { tail -n 2 e.err; fail "$cmd of a folder emptied meanwhile exited $rc, emptied '$(jget e.json emptied)'"; return 1; }
+      g=$(gen)
+    else
+      [ $rc = 1 ] && [ "$(jget e.json refused)" = $want ] && [ "$(gen)" = "$g" ] || { tail -n 2 e.err; fail "$cmd of a folder $how meanwhile exited $rc, refused '$(jget e.json refused)'"; return 1; }
+      # (a folder with a pull's local index can leave the snapshot of a walk that found nothing: see below)
+      snapids | comm -13 n0 - > left; [ ! -s left ] || [ $2 = P ] || { fail "$cmd, refused, left a snapshot ($how)"; return 1; }
+    fi
+    mkdir -p $2; case $2 in S) cp -a K/d/. S;; *) cp -a K/. $2;; esac
+  done << 'EOF'
+emptied empty-folder push A --fail-on-empty
+emptied empty-folder sync A --fail-on-empty
+emptied empty-folder sync P --fail-on-empty
+removed folder-gone push A
+removed folder-gone sync P
+removed folder-gone push S
+emptied said push A
+EOF
+  # (the folder went away after its walk, while the only changed file was read: the version is whole, so it counts, and
+  #  no file is said to be deleted)
+  expect 0 $B push A && g=$(gen) || return 1
+  for how in emptied removed; do
+    echo "x$RANDOM$RANDOM" > A/more; cp A/more more; rm -f pause.*
+    SBCLOUD_TEST_PAUSE_AFTER_OPEN=$PWD/pause $SBH --json push A > e.json 2> e.err & pid=$!
+    for i in $(seq 1 300); do [ -e pause.ready ] && break; sleep 0.1; done
+    [ -e pause.ready ] || { kill $pid 2>/dev/null; tail -n 2 e.err; fail "a push never opened its file"; return 1; }
+    sleep 1; rm -rf W; mv A W; [ $how = removed ] || mkdir A; touch pause.go; wait $pid; rc=$?
+    [ $rc = 0 ] && ! grep -q emptied e.json && [ "$(gen)" = $((g + 1)) ] && $B cat more | cmp -s - more || { tail -n 2 e.err; fail "a push of a folder $how after its walk exited $rc: $(head -c 300 e.json)"; return 1; }
+    g=$(gen); rm -rf A; mv W A
+  done
+}
+
 itemco1() { # (#1044) create-only writes: each pack written a second time (a retry after a lost answer), answered 412
             # (a taken key) and then, simulated, 409 (a bucket lock): both are taken as the write's own; the push commits
   needhooks || return 1
@@ -3464,9 +3588,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"

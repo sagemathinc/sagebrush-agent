@@ -38,9 +38,9 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | | |
 |---|---|
 | `init` | create the repository (idempotent) |
-| `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it; unreadable and too-large files are listed (see below) |
+| `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip] [--fail-on-empty]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it; unreadable and too-large files are listed (see below) |
 | `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
-| `sync DIR [--plan] [--hash]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
+| `sync DIR [--plan] [--hash] [--delete-gone] [--fail-on-empty]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
 | `log [PATH] [-n N]` | HEAD's history along the snapshot parents, each with its kind; with PATH, only the versions where that file changed (a file's history) |
 | `ls [PATH] [-r] [--rev REV]` | list HEAD's tree (or an older version's) |
@@ -72,6 +72,19 @@ anything is read or written. The snapshots' own host stays `sbcloud`.
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have or an
 incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+
+**A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
+is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
+folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes them from the volume (exit 4, nothing
+removed, when one of them changed there since). (`push` of a
+folder that isn't there always fails, and so does a push of one that is removed while it is read.) `sync --plan` leaves
+no folder.
+
+An **empty** folder is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
+`--fail-on-empty`, `push` and `sync` don't make a version from it that deletes files (exit 1, `refused` is `empty-folder`), also
+when it becomes empty while it is read: use that where an empty folder can be a disk that isn't mounted. A folder with
+anything in it, one stray file too, isn't empty; and a folder that had no files
+when it was last synced, or whose files are gone from HEAD too, deletes nothing and syncs as usual. The versions before keep their files either way.
 
 An **incomplete snapshot** is what a push by an older client left when it failed because it couldn't read some files: they
 are missing from it. No command restores one, builds on one or commits one, and it doesn't count as the volume having a

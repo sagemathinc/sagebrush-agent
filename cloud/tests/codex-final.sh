@@ -3316,7 +3316,7 @@ itempr11() { # backlog of #1093: --skip-larger-than 0 counts every nonempty file
 itemem1() { # (#1271) sync of a synced folder that is gone makes no version without files, and no folder: exit 1, refused:
             # folder-gone, by a path through a link too, HEAD moved meanwhile or not; --delete-gone does it. The pull
             # that the message names brings the files back. A gone sub-path folder is the same. sync --plan makes no folder
-  local g cmd rc i; expect 0 $B push A && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1; g=$(gen)
+  local g cmd rc i how; expect 0 $B push A && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1; g=$(gen)
   mv A away && mv S sway && ln -s . here || return 1
   refused() { # WHAT CMD
     $B --json $2 > e.json 2> e.err; rc=$?
@@ -3378,17 +3378,47 @@ PY
   rmdir A && expect 0 $B sync A && expect 0 $B sync never || return 1
   # (one that had no files when it was last synced: nothing of it can go missing, so HEAD's new files are pulled)
   rmdir A && expect 0 $B sync O && echo again > O/again && expect 0 $B push O && expect 0 $B sync A && [ "$(ls A)" = again ] || { fail "sync of a gone folder that had no files didn't pull"; return 1; }
+  # (an empty version, and the pull can't record the folder: none is left, nor marked)
+  local h=$PWD/home2; mkdir -p O/z O/y && echo 1 > O/y/one && expect 0 $B push O || return 1
+  for cmd in "pull z --to fresh/child" "pull z --to fresh/child --plan"; do
+    rm -rf "$h"; mkdir -p "$h/.sb-cloud/$SBCLOUD_NAME.lock" && chmod 700 "$h" "$h/.sb-cloud" || return 1
+    case $cmd in *--plan) HOME=$h expect 0 $B $cmd || return 1;; *) HOME=$h $B $cmd > /dev/null 2> s.err && { fail "$cmd, its state not recorded, succeeded"; return 1; };; esac
+    [ ! -e fresh ] || { tail -n 2 s.err; fail "$cmd, its state not recorded, left a folder"; return 1; }
+  done
+  cp "$HOME/.sb-cloud/$SBCLOUD_NAME.json" st.good; mkdir there || return 1
+  for cmd in "pull z --to fresh/child" "pull z --to there"; do
+    SBCLOUD_TEST_FAIL_RECORD=1 $SBH $cmd > /dev/null 2> s.err && { fail "$cmd succeeded, though the folder wasn't recorded"; return 1; }
+    [ ! -e fresh ] && [ -d there ] && python3 -c 'import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); sys.exit(a != b)' "$HOME/.sb-cloud/$SBCLOUD_NAME.json" st.good || { tail -n 2 s.err; fail "$cmd, the folder not recorded, left it or its mark"; return 1; }
+  done
+  SBCLOUD_TEST_FAIL_RECORD=1 $SBH pull y --to there > /dev/null 2>&1; [ -n "$(ls there)" ] && expect 1 $B sync there && grep -q "didn't finish" err.txt && rm -r there || { fail "a filled folder that wasn't recorded lost its mark"; return 1; }
   # (and a sub-path folder that had none: its own mode and time, made anew, are no local change)
   mkdir O/e && chmod 750 O/e && touch -d 2001-01-01 O/e && expect 0 $B push O && expect 0 $B pull e --to E && expect 0 $B pull e --to E2 && g=$(gen) && rmdir E E2 || return 1
   expect 0 $B sync E2 && [ "$(gen)" = "$g" ] && [ "$(stat -c '%a %Y' E2)" = "750 $(date -d 2001-01-01 +%s)" ] || { fail "sync of a gone, empty sub-path folder pushed one, or didn't bring it back as it was"; return 1; }
   echo new > O/e/new && expect 0 $B push O && g=$(gen) && expect 0 $B sync E --plan && [ ! -e E ] || { fail "sync --plan of a gone, empty sub-path folder failed or made it"; return 1; }
   # (one that someone makes again meanwhile isn't this sync's to fill or to remove: it is synced as it is)
   SBCLOUD_TEST_MKDIR_RACE=before:$PWD/E expect 4 $SBH sync E && [ -d E ] && [ "$(gen)" = "$g" ] && rmdir E || { fail "a folder made meanwhile was filled, pushed or removed"; return 1; }
-  SBCLOUD_TEST_MKDIR_RACE=after:$PWD/E expect 4 $SBH sync E && [ -d E ] && [ -z "$(ls -A E)" ] && [ "$(gen)" = "$g" ] && rmdir E || { fail "a folder put in place of the one made was filled, pushed or removed"; return 1; }
-  SBCLOUD_TEST_MKDIR_RACE=edit:$PWD/E expect 4 $SBH sync E && [ "$(ls -A E)" = theirs ] && [ "$(gen)" = "$g" ] && rm -r E || { fail "a folder that got a file meanwhile was filled, pushed or removed"; return 1; }
+  for how in after setup planned; do
+    SBCLOUD_TEST_MKDIR_RACE=$how:$PWD/E expect 4 $SBH sync E && [ -d E ] && [ -z "$(ls -A E)" ] && [ "$(gen)" = "$g" ] && { [ $how != setup ] || [ "$(stat -c %a E)" = 500 ]; } && rmdir E || { fail "a folder put in place of the one made ($how) was filled, changed, pushed or removed"; return 1; }
+  done
+  # (nor one that changed later, while the sync waited for the folder state's lock: replaced, or given a file that HEAD has too)
+  for how in replaced edited; do
+    rm -f s.rc; ( SBCLOUD_TEST_HOOK=state-loaded:unused SBCLOUD_TEST_HOOK_SLEEP_MS=3000 $SBH sync E > /dev/null 2> s.err; echo $? > s.rc ) &
+    for i in $(seq 1 100); do [ -d E ] && break; sleep 0.05; done; sleep 0.7
+    case $how in replaced) mv E moved && mkdir E;; edited) echo mine > E/new;; esac
+    wait; [ "$(cat s.rc)" = 4 ] && [ "$(gen)" = "$g" ] && [ "$(cat E/new 2> /dev/null)" = "$([ $how = edited ] && echo mine)" ] || { tail -n 2 s.err; fail "a folder that was $how while the sync waited: exit $(cat s.rc), E has $(ls -A E), '$(cat E/new 2> /dev/null)'"; return 1; }
+    rm -rf E moved
+  done
+  SBCLOUD_TEST_MKDIR_RACE=edit-after:$PWD/E expect 4 $SBH sync E && [ "$(ls -A E)" = theirs ] && [ "$(gen)" = "$g" ] && rm -r E || { fail "a folder that got a file meanwhile was filled, pushed or removed"; return 1; }
+  # (one replaced once it was filled, or while that was recorded, isn't taken for a synced folder: its emptiness is no edit)
+  cp "$HOME/.sb-cloud/$SBCLOUD_NAME.json" st.good || return 1
+  for how in filled recorded; do
+    SBCLOUD_TEST_MKDIR_RACE=$how:$PWD/E expect 1 $SBH sync E && grep -q "was replaced while it was filled" err.txt && [ -z "$(ls -A E)" ] && [ "$(stat -c %a E)" != 750 ] && [ "$(cat E.moved/new)" = new ] || { fail "a folder replaced when $how was changed or recorded as synced"; return 1; }
+    expect 1 $B sync E && grep -q "didn't finish" err.txt && [ "$(gen)" = "$g" ] || { fail "a folder replaced when $how was pushed as emptied"; return 1; }
+    rm -r E E.moved && cp st.good "$HOME/.sb-cloud/$SBCLOUD_NAME.json" || return 1
+  done
   # (a pull or sync that fails before it writes, on a damaged folder state or a lock that can't be made, leaves no folder.
   #  In a home of its own: the real one's locks and states are other commands' too)
-  local st=$HOME/.sb-cloud/$SBCLOUD_NAME.json h=$PWD/home2; cp "$st" st.good && mkdir -p "$h/.sb-cloud" && chmod 700 "$h" "$h/.sb-cloud" && cp st.good "$h/.sb-cloud/$SBCLOUD_NAME.json" && touch "$h/.sb-cloud/locks" || return 1
+  local st=$HOME/.sb-cloud/$SBCLOUD_NAME.json; rm -rf "$h"; cp "$st" st.good && mkdir -p "$h/.sb-cloud" && chmod 700 "$h" "$h/.sb-cloud" && cp st.good "$h/.sb-cloud/$SBCLOUD_NAME.json" && touch "$h/.sb-cloud/locks" || return 1
   for cmd in "pull e --to fresh/child" "pull --to fresh/child" "sync E" "sync fresh/child"; do
     HOME=$h $B $cmd > /dev/null 2> s.err && { fail "$cmd without a folder lock succeeded"; return 1; }
     [ ! -e fresh ] && [ ! -e E ] || { tail -n 2 s.err; fail "$cmd, failed at the lock, left a folder"; return 1; }
@@ -3413,16 +3443,103 @@ import fcntl, hashlib, sys, time
 f = open("%s/%s.lock" % (sys.argv[2], hashlib.sha256(sys.argv[1].encode()).digest()[:16].hex()), "w"); fcntl.flock(f, fcntl.LOCK_EX); open("locked", "w").close(); time.sleep(60)
 PY
   for i in $(seq 1 100); do [ -e locked ] && break; sleep 0.1; done
+  for cmd in "pull e --to fresh/child --plan" "pull --to fresh/child --plan"; do
+    expect 0 $B $cmd && [ -d fresh/child ] && rm -r fresh || { fail "$cmd removed a folder that another command has locked"; return 1; }
+  done
+  expect 0 $B pull e --to fresh/child/below --plan && [ -d fresh/child ] && [ ! -e fresh/child/below ] && rm -r fresh || { fail "a plan below a folder that another command has locked removed it"; return 1; }
   for cmd in "pull e --to fresh/child" "sync fresh/child"; do
     $B $cmd > /dev/null 2> s.err && { fail "$cmd of a locked folder succeeded"; return 1; }
-    grep -q "another sb-cloud command" s.err && [ -d fresh/child ] && rm -r fresh || { tail -n 2 s.err; fail "$cmd removed a folder that another command has locked"; return 1; }
+    grep -q "another sb-cloud command" s.err && [ ! -e fresh ] || { tail -n 2 s.err; fail "$cmd made a folder that another command has locked"; return 1; }
+    mkdir -p fresh/child; $B $cmd > /dev/null 2>&1; [ -d fresh/child ] && rm -r fresh || { fail "$cmd removed a folder that another command has locked"; return 1; }
   done
-  kill $pid; wait $pid 2> /dev/null
+  kill $pid; wait $pid 2> /dev/null; rm locked
   expect 0 $B sync E && [ "$(cat E/new)" = new ] && [ "$(gen)" = "$g" ] || { fail "sync of a gone sub-path folder that had no files didn't pull"; return 1; }
   # (HEAD has no such folder any more: a stop, not a plan to make one)
   rm -r O/e E && expect 0 $B push O && expect 4 $B sync E2 && rmdir E2 && expect 4 $B sync E2 --plan && expect 4 $B sync E2 && [ ! -e E2 ] || fail "sync of an empty folder that HEAD doesn't have didn't stop"
 }
 
+itemem4() { # (#1271) a pull into a folder that is gone or empty, killed or not finished: the next sync takes nothing as deleted,
+            # and a refused one leaves the state as it was, through a link too; one replaced meanwhile isn't recorded, by any pull
+  local g how st=$HOME/.sb-cloud/$SBCLOUD_NAME.json; needhooks || return 1
+  mkdir A/none && echo whole > A/whole && expect 0 $B push A && expect 0 $B pull d --to S && expect 0 $B pull none --to Z && expect 0 $B pull --to O || return 1; g=$(gen); cp "$st" st.good
+  same() { python3 -c 'import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); sys.exit(a != b)' "$st" st.good; }
+  # (A is as O again, and HEAD has every file it had; merging a folder that has some of them makes a version without changes)
+  $B ls -r > ls.good || return 1
+  back() { expect 0 $B sync A && diff -r O A > /dev/null && $B ls -r | cmp - ls.good && g=$(gen) || { fail "after $1, sync didn't bring the files back, or removed some from HEAD"; return 1; }; }
+  rm -rf A; SBCLOUD_TEST_MKDIR_RACE=stop:$PWD/A $SBH pull --to A > /dev/null 2>&1; [ -d A ] && [ -z "$(ls -A A)" ] || { fail "the pull wasn't killed after its mkdir"; return 1; }
+  back "a pull that was killed" || return 1
+  for how in gone empty; do
+    rm -rf A; [ $how = gone ] || mkdir A
+    SBCLOUD_TEST_FAIL_RESTORE=panic $SBH pull --to A > /dev/null 2> s.err; grep -q panicked s.err || { fail "the pull didn't crash"; return 1; }
+    mkdir -p A && cp -a O/d A/ && back "a crashed pull into a folder that was $how" || return 1
+  done
+  rm -rf S; SBCLOUD_TEST_MKDIR_RACE=stop:$PWD/S $SBH pull d --to S > /dev/null 2>&1; [ -d S ] || { fail "the pull of a part wasn't killed after its mkdir"; return 1; }
+  expect 1 $B sync S && grep -q "didn't finish" err.txt && [ "$(gen)" = "$g" ] && expect 0 $B pull d --to S && diff -r O/d S > /dev/null || { fail "a pull of a part that was killed: sync pushed its emptiness"; return 1; }
+  # (a plan of one that is gone makes it for a while: the same when it is killed; one that isn't leaves no trace)
+  rm -rf A S; cp "$st" st.good
+  for how in "pull --to A" "pull d --to S"; do expect 0 $B $how --plan && [ ! -e A ] && [ ! -e S ] && same || { fail "$how --plan left a folder or another state"; return 1; }; done
+  SBCLOUD_TEST_MKDIR_RACE=stop:$PWD/A $SBH pull --to A --plan > /dev/null 2>&1; [ -d A ] && back "a plan that was killed" || return 1
+  SBCLOUD_TEST_MKDIR_RACE=stop:$PWD/S $SBH pull d --to S --plan > /dev/null 2>&1; [ -d S ] && expect 1 $B sync S && [ "$(gen)" = "$g" ] || { fail "a killed plan of a part: sync pushed its emptiness"; return 1; }
+  expect 0 $B pull d --to S || return 1
+  # (nothing is made in one that is gone: that would make it too, with its files missing)
+  rm -rf A
+  for how in "pull d --to A/x/y" "pull --to A/x" "sync A/x" "pull d --to A/x --plan" "sync A/x --plan"; do
+    $B --json $how > e.json 2> e.err; [ $? = 1 ] && [ "$(jget e.json refused)" = folder-gone ] && [ ! -e A ] && [ "$(gen)" = "$g" ] || { tail -n 2 e.err; fail "$how made a folder that is gone, or isn't refused as such"; return 1; }
+  done
+  # (a half-written file stops the sync, and the pull run again repairs it)
+  SBCLOUD_TEST_FAIL_RESTORE=panic $SBH pull --to A > /dev/null 2>&1; mkdir -p A && cp -a O/. A/ && : > A/whole || return 1
+  expect 4 $B sync A && [ "$(gen)" = "$g" ] && expect 0 $B pull --to A && diff -r O A > /dev/null && [ "$(gen)" = "$g" ] || { fail "a half-written file was pushed, or a pull didn't repair it"; return 1; }
+  # (an older version, and the whole volume in a part's folder, not finished: neither is pushed over HEAD)
+  expect 0 $B sync O && echo later > O/later && expect 0 $B push O && expect 0 $B sync A && g=$(gen) && $B ls -r > ls.good || return 1
+  SBCLOUD_TEST_FAIL_RECORD=1 $SBH pull --rev HEAD~1 --to A --delete > /dev/null 2>&1; [ ! -e A/later ] || { fail "the older version wasn't pulled"; return 1; }
+  back "a pull of an older version that didn't finish" || return 1
+  SBCLOUD_TEST_FAIL_RECORD=1 $SBH pull --to S --delete > /dev/null 2>&1; [ -e S/later ] || { fail "the whole volume wasn't pulled"; return 1; }
+  expect 1 $B sync S && grep -q "didn't finish" err.txt && $B ls -r | cmp - ls.good && [ "$(gen)" = "$g" ] || { fail "the whole volume in a part's folder was pushed as the part, or at the top"; return 1; }
+  rm -r S && expect 0 $B pull d --to S && SBCLOUD_TEST_FAIL_RESTORE=1 $SBH pull --to S > /dev/null 2>&1; expect 1 $B sync S && [ "$(gen)" = "$g" ] || { fail "a part's folder was pushed at the volume's top after a pull of the whole volume that failed"; return 1; }
+  # (one with files, at HEAD's version, that lost some: a pull that brings only part of them back is no edit; one that
+  #  fails before it writes leaves the base as it was)
+  cp "$st" st.good; SBCLOUD_TEST_FAIL_RESTORE=1 $SBH pull --rev HEAD~1 --to A > /dev/null 2>&1; same || { fail "a pull that failed before it wrote anything lost the folder's base"; return 1; }
+  find A -mindepth 1 ! -name whole -delete; SBCLOUD_TEST_FAIL_RECORD=1 $SBH pull --to A > /dev/null 2>&1; [ -e A/later ] && rm A/later && back "a pull into a folder with one file that didn't finish" || return 1
+  rm -r S && expect 0 $B pull d --to S || return 1
+  # (a merge's restore looks too)
+  for how in filled recorded; do
+    rm -rf A.moved; expect 0 $B sync O && expect 0 $B sync A && echo $how > O/theirs && expect 0 $B push O && echo $how > A/ours || return 1
+    SBCLOUD_TEST_MKDIR_RACE=$how:$PWD/A expect 1 $SBH sync A && grep -q "was replaced while it was filled" err.txt && [ -z "$(ls -A A)" ] && expect 0 $B sync O && [ "$(cat O/ours)" = $how ] || { fail "a folder replaced during a merge ($how) was recorded as synced"; return 1; }
+    $B ls -r > ls.good; back "a merge whose folder was replaced ($how)" || return 1
+  done
+  # (one replaced once it was filled, or while that was recorded)
+  for how in filled recorded; do
+    rm -rf A S A.moved S.moved
+    SBCLOUD_TEST_MKDIR_RACE=$how:$PWD/A expect 1 $SBH pull --to A && grep -q "was replaced while it was filled" err.txt && [ -z "$(ls -A A)" ] && diff -r O A.moved > /dev/null || { fail "a folder replaced when $how was recorded as synced"; return 1; }
+    back "a pull whose folder was replaced when $how" || return 1
+    # (one that had files, too)
+    rm -r A.moved; SBCLOUD_TEST_MKDIR_RACE=$how:$PWD/A expect 1 $SBH pull --to A && [ -z "$(ls -A A)" ] && back "a pull into a full folder that was replaced when $how" || return 1
+    SBCLOUD_TEST_MKDIR_RACE=$how:$PWD/S expect 1 $SBH pull d --to S && expect 1 $B sync S && grep -q "didn't finish" err.txt && [ "$(gen)" = "$g" ] || { fail "a part's folder replaced when $how was taken as emptied"; return 1; }
+    expect 0 $B pull d --to S || return 1
+  done
+  # (a refused pull: the state as it was, its base record in the volume the same one, for a folder that is gone, empty, or empty
+  #  and named by a link; and one that can't be opened after its mkdir is gone again)
+  cp "$st" st.good; ln -s Z link; rm -rf A S; mkdir empty && expect 0 $B pull none --to empty && cp "$st" st.good || return 1
+  for how in "pull --to A" "pull d --to S" "pull none --to empty" "pull none --to link" "pull --to never/x"; do
+    SBCLOUD_TEST_FAIL_RESTORE=1 $SBH $how > /dev/null 2> s.err && { fail "$how succeeded, though its restore failed"; return 1; }
+    [ ! -e A ] && [ ! -e S ] && [ ! -e never ] && [ -d empty ] && [ -d Z ] && same || { tail -n 2 s.err; fail "$how, refused, left a folder or another state"; return 1; }
+  done
+  # (one refused, and another folder in place of the one it made: that one is empty, and no edit)
+  SBCLOUD_TEST_MKDIR_RACE=after:$PWD/A SBCLOUD_TEST_FAIL_RESTORE=1 $SBH pull --to A > /dev/null 2>&1; [ -d A ] && [ -z "$(ls -A A)" ] && back "a refused pull whose folder was replaced" || return 1
+  cp st.good "$st" && rm -r A || return 1
+  rmdir Z; SBCLOUD_TEST_FAIL_RECORD=1 $SBH pull none --to Z > /dev/null 2>&1; [ ! -e Z ] && same || { fail "an empty version, not recorded, left its folder or another state"; return 1; }
+  for how in "A:pull --to A" "S:pull d --to S" "never/x:pull --to never/x" "never/x:sync never/x"; do
+    SBCLOUD_TEST_MKDIR_RACE=unheld:$PWD/${how%%:*} $SBH ${how#*:} > /dev/null 2> s.err && { fail "$how succeeded, though the folder couldn't be opened"; return 1; }
+    grep -q unheld s.err && [ ! -e A ] && [ ! -e S ] && [ ! -e never ] && same || { tail -n 2 s.err; fail "$how, its folder not opened, left it or another state"; return 1; }
+  done
+  expect 0 $B pull --to A && python3 - "$st" st.good "$PWD/A" <<'PY' || { fail "a pull that brought a folder back gave it another base record"; return 1; }
+import json, sys
+a, b = (json.load(open(p))[sys.argv[3]]["client"] for p in sys.argv[1:3]); sys.exit(a != b or not a)
+PY
+  # (a gone folder of the whole volume that had no files: one that gets a file while the sync plans is merged, nothing removed)
+  expect 0 $B sync O && rm -rf A O/* && expect 0 $B push O && expect 0 $B pull --to A && rmdir A && echo 1 > O/one && expect 0 $B push O || return 1
+  SBCLOUD_TEST_MKDIR_RACE=edit-planned:$PWD/A expect 0 $SBH sync A && [ "$(cat A/theirs)" = theirs ] && [ "$(cat A/one)" = 1 ] || fail "a file that came while a gone folder was synced was removed"
+}
 itemem2() { # (#1271) an empty folder is an edit: pushed and synced, saying so (emptied), --plan too, a sub-path folder and a
             # merge too; with --fail-on-empty push, --force, --keep-both and sync refuse it. One stray file is no empty
             # folder, a new volume takes an empty one, and an empty folder that never had files pulls HEAD's
@@ -3457,7 +3574,12 @@ itemem2() { # (#1271) an empty folder is an edit: pushed and synced, saying so (
   $B --json push N --force --fail-on-empty > e.json 2> e.err; rc=$?
   [ $rc = 1 ] && [ "$(jget e.json refused)" = empty-folder ] || { fail "push --force --fail-on-empty of an empty folder over files exited $rc"; return 1; }
   expect 0 $B sync N --fail-on-empty && [ "$(ls N)" = stray ] && [ "$(gen)" = "$g" ] || { fail "sync --fail-on-empty of a folder that was empty before didn't pull"; return 1; }
-  export SBCLOUD_NAME=$SBCLOUD_NAME-em2; expect 0 $B init && mkdir E && expect 0 $B push E --fail-on-empty && [ "$(gen)" = 1 ] || fail "the first push of an empty folder failed"
+  export SBCLOUD_NAME=$SBCLOUD_NAME-em2; expect 0 $B init && mkdir E && expect 0 $B push E --fail-on-empty && [ "$(gen)" = 1 ] || { fail "the first push of an empty folder failed"; return 1; }
+  # (that volume pulled, and the folder can't be recorded: none is left)
+  mkdir -p "$PWD/home2/.sb-cloud/$SBCLOUD_NAME.lock" && chmod 700 "$PWD/home2" "$PWD/home2/.sb-cloud" || return 1
+  HOME=$PWD/home2 $B pull --to fresh/child > /dev/null 2> s.err && { fail "a pull that can't record the folder succeeded"; return 1; }
+  [ ! -e fresh ] || { tail -n 2 s.err; fail "a pull of an empty version that can't record the folder left it"; return 1; }
+  expect 0 $B pull --to fresh/child && [ -d fresh/child ] || fail "a pull of an empty version left no folder"
 }
 
 itemem3() { # (#1271) a disk that goes away while a push or sync reads the folder: emptied, it is refused with --fail-on-empty
@@ -3661,9 +3783,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"

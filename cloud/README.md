@@ -80,9 +80,22 @@ removed, when one of them changed there since). `push` of a
 folder that isn't there always fails. One that is removed while it is read is refused, except when it was listed whole before that
 and every file could still be read: the version is complete then, and can be pushed.
 
-`sync --plan`, `pull --plan`, and a `sync` or `pull` that fails before it writes a file, remove the folders they made, as long as each is
-still empty and still the one they made (one that another `sb-cloud` command is working on stays). That is on Linux and macOS; on Windows an empty folder can stay. The look and the
-removal are two steps: an empty folder that another program puts there between them is removed too.
+`sync --plan`, `pull --plan`, and a `sync` or `pull` that fails before it writes a file, remove the folders they made: each only while it
+is still empty and still the one they made, and none if another `sb-cloud` command is working on the folder. Each of these is a look and
+then a step by the folder's path: an empty folder that another program puts there in the moment between them is removed too (on Windows,
+one put there at any time).
+
+A `pull` that stops after it began to write, killed too, leaves no folder whose missing files a later `sync` would take as deleted if the
+folder was gone or empty, or was at HEAD's version, or with `--rev`. A folder of the whole volume is then as one never synced here: `sync`
+merges it with HEAD, or stops (exit 4) at a file or folder that wasn't finished. One of a sub-path is refused until it is pulled again. If
+the folder had files and HEAD has moved since it was last synced, files that were missing before still count as deleted: run the `pull`
+again before a `sync`. A `pull` that fails before it writes leaves the folder as it was, its missing files too. Neither `pull` nor `sync` makes a folder inside one of the same volume that is gone and had files, since that would make the gone
+one too (exit 1, `folder-gone`): pull into another place, or get that one back. While a pull writes there is no protection against other programs: don't change files in a folder that a pull
+is writing. When it is done it looks whether the folder is still the same one, and doesn't record one that was replaced as synced (on
+Windows it can't tell).
+
+A `sync` that makes a gone folder again looks at it before it writes the first file: one that was replaced, or has files, is synced as it
+is, not filled (on Windows it always is).
 
 An **empty** folder is taken as it is, every file it had deleted, and the command says so (`--json`: `emptied`). With
 `--fail-on-empty`, `push` and `sync` don't make a version from it that deletes files (exit 1, `refused` is `empty-folder`), also

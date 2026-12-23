@@ -70,8 +70,13 @@ letters, digits, `.`, `_` and `-`, not starting with `.`. Any other value, empty
 anything is read or written. The snapshots' own host stays `sbcloud`.
 
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed, 5 a HEAD problem (HEAD
-missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have;
-`--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have or an
+incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+
+An **incomplete snapshot** is what a push by an older client left when it failed because it couldn't read some files: they
+are missing from it. No command restores one, builds on one or commits one, and it doesn't count as the volume having a
+snapshot. A HEAD that names one (an older `repair-head` could do that) gives exit 5 from `push`, `pull`, `sync`, `rm` and
+`restore`; `status`, `log`, `ls` and `cat` still show it as it is.
 
 Folder state: `~/.sb-cloud/<volume>.json` records, per folder, the HEAD it last matched and, after a pull, when the
 pull finished.
@@ -272,7 +277,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **What it reads:** HEAD as raw bytes, so a broken one is reported rather than an error. The repository is read from
   the volume alone, with no local cache, and every index file is listed rather than taken from HEAD.
 - **If HEAD names a snapshot that verifies,** there is nothing to repair, and nothing is written.
-- **Otherwise it tries each snapshot, newest first,** and takes the first that verifies:
+- **Otherwise it tries each snapshot but the incomplete ones, newest first,** and takes the first that verifies:
   - `--verify=full` (the default) reads every object the snapshot uses, decrypts it and checks it against its id;
   - `--verify=index` (fast triage) reads and checks its trees, and checks that its blobs are in the index and its packs
     are present at the index's size.
@@ -292,7 +297,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
   lists every index file.
 - **`--json`:**
-  - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot` or `fails-verification`);
+  - `head_found` (`state`: `ok`, `missing`, `unreadable`, `absent-snapshot`, `incomplete` or `fails-verification`);
+  - `incomplete_snapshots` (their ids);
   - `verify`;
   - `rejected` (each with its `problems`);
   - `chosen`;
@@ -300,9 +306,24 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   - `would_set` (a dry run) or `head` (applied);
   - `applied`.
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
-  base in `bases/`.
+  base in `bases/`. A folder whose base is an incomplete snapshot is different: with changes of its own, its push and sync
+  are refused, because it may lack the files that snapshot does.
 
-The hub's flow on exit 5 is `repair-head` (logged), then `repair-head --apply`.
+The hub's flow on exit 5 is `repair-head` (logged), then `repair-head --apply`. Have a person decide on the second step:
+don't automate `--apply` until the case below has its own way out.
+
+**If HEAD names an incomplete snapshot and the volume has no complete one** (its first push failed, and an older
+`repair-head --apply` then took what it left), `push`, `push --force`, `pull` and `sync` exit 5 and `repair-head` has nothing
+to choose. The way out is by hand:
+
+1. Stop every other client of the volume, and check that `repair-head` still reports no snapshot but incomplete ones.
+2. Keep a copy of the volume's `HEAD` object and of the local folder.
+3. Delete the `HEAD` object. The volume then counts as fresh, and its generations start at 1 again.
+4. At once, `push` the folder whose push failed. That is the volume's first version.
+
+Don't use a folder that was pulled from the incomplete snapshot: it lacks the files the failed push couldn't read, so its
+push is refused. If it is all that is left, copy its files to a new folder and push that, knowing that files are missing.
+(Row of13 does all this.)
 
 ## Interrupted pushes resume
 

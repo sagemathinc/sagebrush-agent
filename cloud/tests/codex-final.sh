@@ -1898,6 +1898,26 @@ itempw3() { # (#1258 Codex) no wording of a create's error makes init report a v
   echo "(pw3) a create failing with a text that quotes rustic's: init exit $rc, its error shown, no 'already there', no config"
 }
 
+itempw4() { # (#1258 Codex backlog) another init wins the race: init reads "absent" and is paused right before its create (hooks
+            # build: SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK) while a second init creates the volume; the first one's create
+            # then fails, its re-read of the store finds the config, and it says "already there", exit 0; the config is
+            # the second init's, byte for byte, and a push works
+  needhooks || return 1
+  local v="$SBCLOUD_NAME-pw5" rc pid i
+  rm -f race.ready race.go
+  SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK=$PWD/race $SBH init > pw4.out 2> pw4.err & pid=$!
+  for i in $(seq 1 300); do [ -e race.ready ] && break; sleep 0.1; done
+  [ -e race.ready ] || { kill $pid 2>/dev/null; fail "init never reached the pause"; return 1; }
+  SBCLOUD_NAME=$v expect 0 $B init && grep -q "repository created" out.txt || { touch race.go; wait $pid; fail "the second init didn't create the volume"; return 1; }
+  SBCLOUD_NAME=$v s3 get repo/config > config.second || { touch race.go; wait $pid; fail "no config after the second init"; return 1; }
+  touch race.go; wait $pid; rc=$?
+  [ $rc = 0 ] && grep -q "repository already there" pw4.out || { fail "the init that lost the race: exit $rc: $(cat pw4.out pw4.err | head -c 300)"; return 1; }
+  grep -q "repository created" pw4.out && { fail "both inits said they created the volume"; return 1; }
+  SBCLOUD_NAME=$v s3 get repo/config > config.after && cmp -s config.second config.after || { fail "the config changed after the race"; return 1; }
+  SBCLOUD_NAME=$v expect 0 $B push A || return 1
+  echo "(pw4) another init won the race: 'already there', exit 0, its config unchanged, a push works"
+}
+
 itemct1() { # (#1008) temporary credentials the endpoint refuses: one clear message per kind (expired or invalid; outside the
   # scope or revoked), exit 1, and none of the token, secret or key id in any output (stdout, stderr, --json, the trace) or
   # any file the run writes
@@ -2575,6 +2595,11 @@ all_exit5() {
     [ $rc = 5 ] || { tail -n 3 err.txt; fail "$c exited $rc on $1, wanted 5"; return 1; }
     grep -q "repair-head" err.txt || { fail "$c on $1 doesn't say what to run"; return 1; }
   done
+  # (a folder that isn't there isn't made)
+  for c in "sync new5/nested" "sync new5/nested --plan"; do
+    $B $c > out.txt 2> err.txt; local rc=$?
+    [ $rc = 5 ] && [ ! -e new5 ] || { tail -n 3 err.txt; fail "$c exited $rc on $1, wanted 5 and no folder made"; return 1; }
+  done
   $B --json ls > ls5.json 2>/dev/null
   [ "$(jget ls5.json error)" = head ] || { fail "--json ls on $1 lacks error: head"; return 1; }
 }
@@ -2626,6 +2651,20 @@ itemrh3() { # HEAD deleted while the volume has snapshots: a push exits 5 instea
 
 # (the packs a push adds: data/ before and after)
 packs() { s3 list repo/data/ | sort; }
+# (interrupt a push of A at the upload of its tree pack, until it has left new packs beyond pb.txt; landed.txt lists
+#  them. $1: the tree pack's place among the uploads, which must not depend on where the chunks fall (#1235): 4 after
+#  new99 (a data pack ends at 34 to 43 MB, so its 99 MB are always exactly 3 data packs), 2 for up to 30 MB of new data.
+#  The tree pack's failure doesn't cancel the data packs in flight before it in every case: up to 5 tries)
+new99() { local i; for i in 1 2 3 4 5 6; do head -c 16500000 /dev/urandom > "A/$1$i"; done; packs > pb.txt; }
+interrupted() {
+  local t
+  for t in 1 2 3 4 5; do
+    SB_TEST_FAIL_PACK=$1 $SBH push A > out.txt 2> err.txt && { fail "a push whose upload $1 failed succeeded"; return 1; }
+    sleep 2; comm -13 pb.txt <(packs) > landed.txt
+    [ -s landed.txt ] && { echo "(interrupted push) try $t left $(awk '{printf "%s ", $2}' landed.txt)bytes"; return 0; }
+  done
+  fail "5 interrupted pushes stored no pack"; return 1
+}
 itemrh4() { # the newest snapshot's packs gone: it is rejected (both verify levels), and HEAD goes to the one before
   local s1; s1=$(headsnap) || { fail "status failed"; return 1; }
   packs > p0.txt || { fail "listing packs failed"; return 1; }
@@ -2734,6 +2773,322 @@ itemhs1() { # (#1041) SBCLOUD_HOST is the host id in HEAD, the bases/ record and
   echo ours > B/x && expect 0 env SBCLOUD_HOST=vm-kb.test $B push B --keep-both || return 1
   expect 0 $B ls || return 1
   grep -q "x\.conflict-vm-kb-" out.txt || fail "the conflict copy isn't named with SBCLOUD_HOST: $(grep conflict out.txt | head -n 1)"
+}
+
+snapids() { s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep . | sort; }
+# (rows of1-of13: a failed push's snapshot, which only a client from before strict backups (#1082) leaves: the hooks build
+#  acts as one with SBCLOUD_TEST_OLD_CLIENT=1)
+itemof1() { # a push that fails on an unreadable file leaves no snapshot repair-head may choose: with HEAD damaged
+            # afterwards, repair-head proposes the last COMMITTED snapshot, never the failed push's partial one
+  [ "$(id -u)" != 0 ] || { echo "(of1) skipped as root"; return 0; }
+  needhooks || return 1
+  local good n0 n1 chosen
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  n0=$(s3 list repo/snapshots/ | wc -l)
+  echo s > A/secret && chmod 000 A/secret && echo more > A/more
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  n1=$(s3 list repo/snapshots/ | wc -l)
+  [ "$n1" = $((n0 + 1)) ] || { fail "the older client's failed push left $((n1 - n0)) snapshots, wanted 1"; return 1; }
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  $B --json repair-head > rh.json 2> rh.err
+  chosen=$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("chosen") or {}).get("snapshot", ""))' rh.json)
+  [ "$chosen" = "$good" ] || { fail "repair-head chose $chosen, not the last committed $good (failed push's snapshot?)"; return 1; }
+}
+
+itemof2() { # a fresh volume whose first push failed on an unreadable file: once the file is fixed, the next push
+            # commits (no HEAD problem: the failed push committed nothing)
+  [ "$(id -u)" != 0 ] || { echo "(of2) skipped as root"; return 0; }
+  needhooks || return 1
+  export SBCLOUD_NAME=$SBCLOUD_NAME-fresh
+  mkdir F && echo a > F/a && echo s > F/secret && chmod 000 F/secret
+  expect 0 $B init || return 1
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push F > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 F/secret
+  s3 list repo/snapshots/ | grep -q . || { fail "the older client's failed push left no snapshot"; return 1; }
+  $B push F > of.out 2> of.err; local rc=$?
+  [ $rc = 0 ] || { tail -n 2 of.err; fail "the push after the fix exited $rc"; return 1; }
+  $B status > /dev/null 2>&1 || { fail "status after the fix failed"; return 1; }
+}
+
+itemof3() { # a failed push's snapshot can't be pulled by id, and `latest` (rustic's newest by time, which would be it)
+            # isn't a revision: both refused, nothing written
+  [ "$(id -u)" != 0 ] || { echo "(of3) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad rc
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  echo s > A/secret && chmod 000 A/secret
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  [ -n "$bad" ] || { fail "the failed push left no snapshot: update of1-of3"; return 1; }
+  for rev in "$bad" "${bad:0:12}" latest; do
+    $B pull --rev "$rev" --to P > of.out 2> of.err; rc=$?
+    [ $rc = 1 ] || { fail "pull --rev ${rev:0:8} exited $rc, wanted 1"; return 1; }
+    [ ! -e P/x ] || { fail "pull --rev ${rev:0:8} wrote files"; return 1; }
+  done
+  grep -q "never committed\|bad revision" of.err || { fail "no reason given: $(head -c 200 of.err)"; return 1; }
+}
+
+itemof4() { # (#1094 Codex) a failed push's snapshot reached another way is refused before any restore: as HEAD (an older
+            # repair-head could commit one: pull exits 5, writes and deletes nothing, and repair-head names it
+            # incomplete and chooses the last complete snapshot), and as HEAD~1 under a later commit
+  [ "$(id -u)" != 0 ] || { echo "(of4) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc chosen rev
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  g=$(gen)
+  echo s > A/secret && chmod 000 A/secret
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  [ -n "$bad" ] || { fail "the failed push left no snapshot: update of1-of4"; return 1; }
+  # (HEAD as an older repair-head would have left it)
+  printf '{"snapshot":"%s","generation":%s,"host":"h","time":1}' "$bad" $((g + 1)) > bad.head && s3 put HEAD bad.head || return 1
+  $B pull --to P > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] || { tail -n 2 of.err; fail "pull of a HEAD naming a failed push's snapshot exited $rc, wanted 5"; return 1; }
+  [ ! -e P/x ] || { fail "that pull wrote files"; return 1; }
+  $B pull --to A --delete > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] && [ -e A/secret ] || { fail "pull --delete exited $rc, wanted 5, and must keep A/secret"; return 1; }
+  # (an older, complete version named with --rev neither: exit 5 changes nothing, the folder's state included)
+  for rev in HEAD~1 "$good"; do
+    cp ~/.sb-cloud/"$SBCLOUD_NAME".json st.json || return 1
+    $B pull --rev "$rev" --to A --delete > of.out 2> of.err; rc=$?
+    [ $rc = 5 ] && [ -e A/secret ] || { tail -n 2 of.err; fail "pull --rev ${rev%"${rev#????????}"} --delete under that HEAD exited $rc, wanted 5, and must keep A/secret"; return 1; }
+    cmp -s st.json ~/.sb-cloud/"$SBCLOUD_NAME".json || { fail "a refused pull --rev changed the folder's state"; return 1; }
+  done
+  $B --json repair-head > rh.json 2> rh.err
+  python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); sys.exit(0 if j["head_found"]["state"] == "incomplete" and j["chosen"]["snapshot"] == sys.argv[2] else 1)' rh.json "$good" \
+    || { fail "repair-head: $(head -c 300 rh.json)"; return 1; }
+  # (a push on top of it is refused, --force too; a client from before this check could make one: HEAD~1 is then
+  #  the failed push's snapshot)
+  $B push A --force > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] || { fail "push --force on top of a failed push's snapshot exited $rc, wanted 5"; return 1; }
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A --force > of.out 2> of.err || { tail -n 2 of.err; fail "an old client's push --force on top failed"; return 1; }
+  $B pull --rev HEAD~1 --to R > of.out 2> of.err; rc=$?
+  [ $rc = 1 ] && [ ! -e R/x ] || { fail "pull --rev HEAD~1 (the failed push's snapshot) exited $rc, wanted 1, writing nothing"; return 1; }
+}
+
+itemof5() { # (#1094 SEC) HEAD naming a failed push's snapshot (missing a file the base has) is never built on: sync with
+            # both sides changed and push --keep-both exit 5 without merging (the merge would take the missing file
+            # for deleted by theirs, and delete it from the folder), and rm exits 5; HEAD stays, the folder keeps the file
+  [ "$(id -u)" != 0 ] || { echo "(of5) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc
+  mkdir B && expect 0 $B pull --to B || return 1
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  g=$(gen)
+  # (A's x, already in HEAD, unreadable: the failed push's snapshot lacks it)
+  chmod 000 A/x
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { chmod 644 A/x; fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 644 A/x
+  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  [ -n "$bad" ] || { fail "the failed push left no snapshot: update of1-of5"; return 1; }
+  printf '{"snapshot":"%s","generation":%s,"host":"h","time":1}' "$bad" $((g + 1)) > bad.head && s3 put HEAD bad.head || return 1
+  echo b > B/b
+  $B sync B > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] || { tail -n 2 of.err; fail "sync with both sides changed against that HEAD exited $rc, wanted 5"; return 1; }
+  [ -e B/x ] || { fail "sync deleted B/x"; return 1; }
+  $B push B --keep-both > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] && [ -e B/x ] || { fail "push --keep-both exited $rc, wanted 5, keeping B/x"; return 1; }
+  $B rm z > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] || { tail -n 2 of.err; fail "rm on that HEAD exited $rc, wanted 5"; return 1; }
+  [ "$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')" = "$bad" ] || { fail "HEAD moved"; return 1; }
+}
+
+itemof6() { # (#1094 Codex) a commit made on top of a failed push's snapshot keeps its depth: with history S1 -> S2 -> F
+            # (failed push) -> C (a later commit adding a file) and HEAD damaged, repair-head chooses C, not S2 (which
+            # would make the next pull --delete remove C's file)
+  [ "$(id -u)" != 0 ] || { echo "(of6) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g c chosen
+  echo two > A/two && expect 0 $B push A || return 1
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  g=$(gen)
+  snapids > snaps0.txt; echo s > A/secret && chmod 000 A/secret
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  # (S1 is there too: the failed push's snapshot is the one that wasn't there before it)
+  bad=$(snapids | comm -13 snaps0.txt -); [ "$(echo "$bad" | grep -c .)" = 1 ] || { fail "the failed push left $(echo "$bad" | grep -c .) snapshots, wanted 1"; return 1; }
+  printf '{"snapshot":"%s","generation":%s,"host":"h","time":1}' "$bad" $((g + 1)) > bad.head && s3 put HEAD bad.head || return 1
+  echo new > A/cfile
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A --force > of.out 2> of.err || { tail -n 2 of.err; fail "an old client's push --force on top of it failed"; return 1; }
+  c=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  $B --json repair-head > rh.json 2> rh.err
+  chosen=$(python3 -c 'import json,sys; print((json.load(open(sys.argv[1])).get("chosen") or {}).get("snapshot", ""))' rh.json)
+  [ "$chosen" = "$c" ] || { fail "repair-head chose ${chosen:0:8}, not the newest commit ${c:0:8} (S2 was ${good:0:8})"; return 1; }
+}
+
+itemof7() { # (#1094 Codex) repair-head --snapshot counts a failed push's snapshot when matching a prefix: a prefix naming
+            # it and a complete one is ambiguous (exit 1, nothing applied), and one naming only it is refused
+  [ "$(id -u)" != 0 ] || { echo "(of7) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g n rc
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
+  g=$(gen)
+  echo s > A/secret && chmod 000 A/secret
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret
+  bad=$(s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep -v "^$good\$" | head -n 1)
+  # (the empty prefix names both of them; their real common prefix too, when they have one)
+  n=0; while [ "${good:$n:1}" = "${bad:$n:1}" ]; do n=$((n + 1)); done
+  for p in "" ${good:0:$n}; do
+    $B repair-head --apply --snapshot "$p" > of.out 2> of.err; rc=$?
+    [ $rc = 1 ] || { fail "repair-head --apply --snapshot '$p' (a prefix of both) exited $rc, wanted 1"; return 1; }
+  done
+  $B repair-head --apply --snapshot "$bad" > of.out 2> of.err; rc=$?
+  [ $rc = 1 ] || { fail "repair-head --apply --snapshot <the failed push's id> exited $rc, wanted 1"; return 1; }
+  [ "$(gen)" = "$g" ] || { fail "HEAD moved"; return 1; }
+}
+
+# (of8-of10: HEAD made to name a failed push's snapshot that lacks A/x, as an older repair-head could leave it)
+partial_head() { # -> sets $good, $bad, $g
+  good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])'); g=$(gen)
+  snapids > snaps0.txt; chmod 000 A/x
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { chmod 644 A/x; fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 644 A/x
+  bad=$(snapids | comm -13 snaps0.txt - | head -n 1)
+  [ -n "$bad" ] || { fail "the failed push left no snapshot"; return 1; }
+  # (the good HEAD's fields, with every index file listed: the failed push's trees are in an index file of its own)
+  s3 get HEAD > good.head || return 1
+  s3 list repo/index/ | awk '{print $1}' | sed 's|.*/||' > index.ids
+  python3 -I - good.head index.ids "$bad" $((g + 1)) > bad.head <<'PY' || return 1
+import json, sys
+h = json.load(open(sys.argv[1]))
+h.update(snapshot=sys.argv[3], generation=int(sys.argv[4]), index=[l.strip() for l in open(sys.argv[2]) if l.strip()])
+print(json.dumps(h))
+PY
+  s3 put HEAD bad.head
+}
+
+itemof8() { # (#1094 Codex) a folder that last matched a failed push's snapshot (pulled from it by an older client) lacks
+            # its missing file: once HEAD is repaired, sync with both sides changed, push --keep-both and push --force
+            # are refused (exit 1) and HEAD keeps the file
+  [ "$(id -u)" != 0 ] || { echo "(of8) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc cmd g2
+  partial_head || return 1
+  mkdir B && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to B > of.out 2> of.err || { tail -n 2 of.err; fail "the old client's pull failed"; return 1; }
+  [ ! -e B/x ] || { fail "the failed push's snapshot has x after all"; return 1; }
+  expect 0 $B repair-head --apply || return 1
+  g2=$(gen)
+  echo b > B/b
+  for cmd in "sync B" "push B --keep-both" "push B --force"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 1 ] || { tail -n 2 of.err; fail "$cmd from a folder pulled from the failed push's snapshot exited $rc, wanted 1"; return 1; }
+  done
+  [ "$(gen)" = "$g2" ] || { fail "HEAD moved"; return 1; }
+  mkdir C && expect 0 $B pull --to C && [ -e C/x ] || { fail "HEAD lost x"; return 1; }
+}
+
+itemof9() { # (#1094 Codex and SEC) a checkout pulled from a failed push's snapshot that is still HEAD (by an older client)
+            # can't push a child of it: push and push --force exit 5, HEAD doesn't move
+  [ "$(id -u)" != 0 ] || { echo "(of9) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc cmd
+  partial_head || return 1
+  mkdir C && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to C > of.out 2> of.err || { tail -n 2 of.err; fail "the old client's pull failed"; return 1; }
+  echo c > C/c
+  for cmd in "push C" "push C --force"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 5 ] || { tail -n 2 of.err; fail "$cmd on top of the failed push's snapshot exited $rc, wanted 5"; return 1; }
+  done
+  [ "$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')" = "$bad" ] || { fail "HEAD moved"; return 1; }
+}
+
+itemof10() { # (#1094 Codex) a sub-path push while HEAD names a failed push's snapshot is refused before its backup stores
+             # anything (exit 5, no new snapshot)
+  [ "$(id -u)" != 0 ] || { echo "(of10) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc n0
+  expect 0 $B pull d --to S || return 1
+  partial_head || return 1
+  n0=$(s3 list repo/snapshots/ | wc -l)
+  echo s > S/new
+  $B push S > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] || { tail -n 2 of.err; fail "the sub-path push exited $rc, wanted 5"; return 1; }
+  [ "$(s3 list repo/snapshots/ | wc -l)" = "$n0" ] || { fail "the refused sub-path push stored a snapshot"; return 1; }
+}
+
+itemof11() { # (#1094) a HEAD naming a failed push's snapshot, against folders that match it or could follow it: sync of a
+             # whole folder with that base and no changes, sync and pull of sub-path folders each exit 5 and change
+             # nothing; the sub-path folder still knows what it matched, and syncs once HEAD is repaired. And the
+             # repaired HEAD's generation is past the failed push's place in history, with HEAD unreadable too
+  [ "$(id -u)" != 0 ] || { echo "(of11) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc cmd
+  mkdir A/e && echo e > A/e/f && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S || return 1; expect 0 $B pull e --to T || return 1
+  # (the failed push also changes d, so S has something to follow; T's subtree is the same there, and must not record
+  #  that snapshot as what it matched)
+  echo more > A/d/of11 && partial_head || return 1
+  mkdir W && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to W > of.out 2> of.err || { tail -n 2 of.err; fail "the old client's pull failed"; return 1; }
+  for cmd in "sync W" "sync T" "sync S" "pull d --to S"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 5 ] || { tail -n 2 of.out of.err; fail "$cmd exited $rc, wanted 5"; return 1; }
+    [ ! -e S/of11 ] || { fail "$cmd changed the folder"; return 1; }
+  done
+  for cmd in "sync new/nested" "sync new/nested --plan"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 5 ] && [ ! -e new ] || { tail -n 2 of.err; fail "$cmd, a folder that isn't there, exited $rc, wanted 5 and no folder made"; return 1; }
+  done
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  expect 0 $B repair-head --apply || return 1
+  [ "$(gen)" -gt $((g + 1)) ] || { fail "the repaired HEAD has generation $(gen), which a folder may have seen for the failed push's"; return 1; }
+  echo mine > S/mine && expect 0 $B sync S || return 1
+  cp out.txt sync.out; expect 0 $B cat d/mine || { tail -n 4 sync.out; return 1; }
+  [ "$(cat out.txt)" = mine ] || { fail "HEAD has '$(head -c 80 out.txt)' as d/mine"; return 1; }
+}
+
+itemof12() { # (#1094 Codex, TESTS) a check that couldn't read the snapshot it checks refuses: a folder pulled from a failed
+             # push's snapshot by an older client isn't pushed when that snapshot is there but the storage refuses it, or its
+             # second read fails too: neither while HEAD names it, nor, with --force, once HEAD is the good one and only
+             # the folder's base is it
+  [ "$(id -u)" != 0 ] || { echo "(of12) skipped as root"; return 0; }
+  needhooks || return 1
+  local good bad g rc h f step
+  # (refused WHAT ARGS...: exit 1 with the reason, and HEAD stays)
+  refused() { local what=$1; shift
+    for step in fetch again; do
+      SBCLOUD_TEST_SNAPSHOT_READ_FAIL=$step:$bad $SBH push W "$@" > of.out 2> of.err; rc=$?
+      [ $rc = 1 ] && grep -q "couldn't read snapshot $(echo "$bad" | cut -c1-8)" of.err || { tail -n 2 of.err; fail "push $* with $what it couldn't read ($step) exited $rc, wanted 1 and the reason"; return 1; }
+      [ "$(s3 get HEAD)" = "$h" ] || { fail "push $* with $what it couldn't read ($step) moved HEAD"; return 1; }
+    done; }
+  expect 0 $B push A && partial_head || return 1
+  mkdir W && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to W > of.out 2> of.err || { tail -n 2 of.err; fail "the old client's pull failed"; return 1; }
+  h=$(s3 get HEAD) && echo edit > W/edit || return 1
+  refused "a HEAD" && refused "a HEAD" --force || return 1
+  $B push W > of.out 2> of.err; rc=$?
+  [ $rc = 5 ] || { tail -n 2 of.err; fail "push onto the failed push's snapshot exited $rc, wanted 5"; return 1; }
+  s3 put HEAD good.head && h=$(s3 get HEAD) && refused "a base" --force
+}
+
+itemof13() { # (#1094 ops) the manual way out the README gives when the failed push's snapshot is the volume's only one and
+             # HEAD names it: push (--force too), pull and sync exit 5 and repair-head has nothing to choose; with HEAD
+             # removed the volume is fresh, the next push of the folder whose push failed is its first, and another folder
+             # pulls every file. A folder an older client pulled from that HEAD lacks a file: it isn't that first push
+  [ "$(id -u)" != 0 ] || { echo "(of13) skipped as root"; return 0; }
+  needhooks || return 1
+  local bad rc cmd
+  export SBCLOUD_NAME=$SBCLOUD_NAME-only; expect 0 $B init || return 1
+  mkdir N && echo one > N/x && echo two > N/y && chmod 000 N/x
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push N > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 644 N/x; bad=$(snapids)
+  [ "$(echo "$bad" | grep -c .)" = 1 ] || { fail "not one snapshot after the failed push"; return 1; }
+  printf '{"snapshot":"%s","generation":1,"host":"h","time":1}' "$bad" > only.head && s3 put HEAD only.head || return 1
+  mkdir W && SBCLOUD_TEST_OLD_CLIENT=1 $SBH pull --to W > of.out 2> of.err && [ ! -e W/x ] || { tail -n 2 of.err; fail "the old client's pull failed, or gave the file that couldn't be read"; return 1; }
+  for cmd in "push N" "push N --force" "pull --to P13" "sync N" "repair-head --apply"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 5 ] || { [ "${cmd%% *}" = repair-head ] && [ $rc != 0 ]; } || { tail -n 2 of.err; fail "$cmd exited $rc, wanted 5"; return 1; }
+    s3 get HEAD | cmp -s - only.head || { fail "$cmd changed HEAD"; return 1; }
+  done
+  s3 delete HEAD || return 1
+  for cmd in "push W" "push W --force"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 1 ] && grep -q "from a push that failed" of.err && ! s3 get HEAD > /dev/null 2>&1 || { tail -n 2 of.err; fail "with HEAD removed, $cmd (pulled from the failed push's snapshot) exited $rc, wanted 1 and no HEAD"; return 1; }
+  done
+  expect 0 $B push N && expect 0 $B pull --to Q && diff -r N Q > /dev/null || { fail "with HEAD removed the volume doesn't take a first push and give it back"; return 1; }
 }
 
 # ---------- the per-file push report (#1082 PR i) ----------
@@ -2994,18 +3349,14 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
             # the whole folder), and the resumed push commits every byte
   needhooks || return 1
   local g k n; g=$(gen)
-  for i in 1 2 3; do head -c 12000000 /dev/urandom > A/big$i; done
-  packs > pb.txt || { fail "listing packs failed"; return 1; }
-  SB_TEST_FAIL_PACK=2 $SBH push A > out.txt 2> err.txt && { fail "a push whose second pack failed succeeded"; return 1; }
+  new99 big && interrupted 4 || return 1
   packs > p0.txt || { fail "listing packs failed"; return 1; }
-  # (what the failed push stored before it stopped: the resume must adopt it, not upload it again)
-  local landed; landed=$(comm -13 pb.txt p0.txt | awk '{s+=$2} END {print s+0}')
-  [ "$landed" -gt 0 ] || { fail "the failed push stored no pack: nothing to adopt"; return 1; }
+  local landed; landed=$(awk '{s+=$2} END {print s+0}' landed.txt)
   s3 list repo/index/ | sort > i0.txt || { fail "listing index files failed"; return 1; }
   [ -s i0.txt ] || { fail "no index file before the resume"; return 1; }
   : > i0.sha; while read -r k n; do s3 get "$k" | sha256sum | sed "s#-#$k#" >> i0.sha || return 1; done < i0.txt
   expect 0 $B --json push A || return 1
-  [ "$(jget out.txt summary.data_added)" -le $((36000000 - landed + 2000000)) ] \
+  [ "$(jget out.txt summary.data_added)" -le $((99000000 - landed + 2000000)) ] \
     || { fail "the resumed push added $(jget out.txt summary.data_added) bytes, though $landed were stored before: not adopted"; return 1; }
   s3 list repo/index/ | sort > i1.txt
   [ -n "$(comm -13 i0.txt i1.txt)" ] || { fail "the resume added no index file"; return 1; }
@@ -3015,7 +3366,7 @@ itemco3() { # (#1044) an interrupted push resumes by adding an index file: every
   packs > p1.txt; [ -z "$(comm -23 p0.txt p1.txt)" ] || { fail "a pack uploaded before the resume is gone or changed"; return 1; }
   [ "$(gen)" -gt "$g" ] || { fail "the resumed push didn't commit"; return 1; }
   expect 0 $B pull --to P || return 1
-  for i in 1 2 3; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
+  for i in 1 2 3 4 5 6; do cmp -s P/big$i A/big$i || { fail "big$i differs after the resumed push"; return 1; }; done
 }
 
 itemco4() { # (#1044 with #1093) a pulled folder emptied, then pushed: the walk finds nothing, and the snapshot made
@@ -3043,13 +3394,16 @@ sys.exit(0 if (j.get("chosen") or {}).get("snapshot") == sys.argv[2] and j.get("
 
 itemco5() { # (#1044) the config's name isn't a content hash, so the same-size rule doesn't apply to it: a second
             # create-only write of the config, at a key that already holds a same-size config, is refused (412, and a
-            # simulated 409), never taken as done; init exits non-zero
+            # simulated 409), never taken as done: init doesn't say it created the volume. It then reads the store again
+            # (#1258), finds the volume, says "already there", exit 0; the volume is whole: a push to it works
   needhooks || return 1
   local mode v rc
   for mode in SB_TEST_PUT_TWICE SB_TEST_LOCKED_409; do
     v=$SBCLOUD_NAME-$mode
     SBCLOUD_NAME=$v env $mode=1 $SBH init > out.txt 2> err.txt; rc=$?
-    [ $rc != 0 ] && grep -q 'config' err.txt || { fail "init with $mode: a second config write was taken as done (exit $rc)"; return 1; }
+    ! grep -q "repository created" out.txt || { fail "init with $mode: a second config write was taken as done"; return 1; }
+    [ $rc = 0 ] && grep -q "repository already there" out.txt || { fail "init with $mode: exit $rc, wanted 0 and 'already there': $(head -c 200 err.txt)"; return 1; }
+    SBCLOUD_NAME=$v expect 0 $B push A || return 1
   done
 }
 
@@ -3110,9 +3464,9 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1}; do
   if setup && "item$ITEM"; then echo "ok   ($ITEM)"; else FAILED="$FAILED $ITEM"; [ -n "${KEEP_GOING:-}" ] || break; fi
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rh7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 co1 co2 co3 co4 co5 co6 co7 pk1})"

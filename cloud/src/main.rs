@@ -3425,7 +3425,7 @@ impl Drop for MadeDirs<'_> {
 /// directory itself. Not on unix: nothing is held.
 fn hold_dir(p: &Path) -> std::io::Result<MadeDir> {
     if mkdir_race_hook("unheld", p) {
-        return Err(std::io::Error::other("SBCLOUD_TEST_MKDIR_RACE=unheld"));
+        return Err(std::io::Error::other("a test hook: unheld"));
     }
     #[cfg(unix)]
     let held = {
@@ -4757,6 +4757,7 @@ struct TrashEntry {
 
 /// Tests only (tests/codex-final.sh): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s) for
 /// `<path>.go`, so a test can act at exactly this point.
+#[cfg(feature = "test-index-hooks")]
 fn test_pause(name: &str) {
     let Some(p) = std::env::var_os(name) else { return };
     let p = PathBuf::from(p);
@@ -4771,13 +4772,18 @@ fn test_pause(name: &str) {
 
 /// Tests only (tests/codex-final.sh): `SBCLOUD_TEST_TRASH=fail` makes every conditional write of the Trash lose,
 /// `=corrupt` makes reading it fail as malformed JSON would.
+#[cfg(feature = "test-index-hooks")]
 fn trash_test(name: &str, what: &str) -> bool {
     name == "TRASH" && std::env::var("SBCLOUD_TEST_TRASH").is_ok_and(|v| v == what)
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn trash_test(_: &str, _: &str) -> bool {
+    false
 }
 
 fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, name: &str) -> Result<(T, Option<String>)> {
     if trash_test(name, "corrupt") {
-        bail!("{name}: malformed (SBCLOUD_TEST_TRASH=corrupt)");
+        bail!("{name}: malformed (a test hook)");
     }
     rt().block_on(async {
         match op.stat(name).await {
@@ -5039,6 +5045,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     mkdir_race_hook("committed", dir);
     let ours_id = ours.id.to_hex().to_string();
     record_read(s.c, here, FolderState { base: ours_id.clone(), ..Default::default() }).with_context(merged_yet)?;
+    #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
     mkdir_race_hook("to-compare", dir);
     // (the folder may have changed since our backup read it: restoring the merge would overwrite or delete those
@@ -5141,6 +5148,7 @@ fn case_folds_readonly(dir: &Path) -> Option<bool> {
 /// `may_write`, a probe file: a fresh name, neither spelling present, created exclusively and removed, so no existing
 /// file is ever touched. A dry run passes `may_write = false` and changes nothing (not even the folder's mtime).
 fn case_insensitive(dir: &Path, may_write: bool) -> bool {
+    #[cfg(feature = "test-index-hooks")]
     if std::env::var_os("SBCLOUD_TEST_CASEFOLD").is_some_and(|v| !v.is_empty()) {
         return true; // (tests: no case-folding filesystem on Linux CI)
     }

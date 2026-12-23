@@ -2,7 +2,8 @@
 # The Codex final-round items on sagebrush-agent#570, one function each, against DEV R2. Every item runs on its own
 # fresh volume, so one item's failure can't hide or cause another's. Each is a reproduction of its item: it fails on
 # the head Codex reviewed (67ad802's code) and passes once the item is fixed.
-# Needs SBCLOUD_CREDS and SBCLOUD_BUCKET (DEV) like e2e.sh; SB is the binary.
+# Needs SBCLOUD_CREDS and SBCLOUD_BUCKET (DEV) like e2e.sh; SB is the binary, and SBH one
+# built with --features test-index-hooks, for the rows that need a test switch (they fail without it).
 #   ITEMS="1 7" tests/codex-final.sh     (a subset; default: all)
 #   KEEP_GOING=1 ...                     (run every item and report each failure, for a run against an old head)
 set -u
@@ -95,10 +96,12 @@ item10() { # keep-both published a copy name longer than filesystems allow: it f
 }
 
 item11() { # Trash failures came after the removal: with the Trash unwritable or unreadable, rm fails and HEAD stays
-  local g; g=$(gen)
-  SBCLOUD_TEST_TRASH=fail expect_fail $B rm z || return 1
+  needhooks || return 1; local g; g=$(gen)
+  SBCLOUD_TEST_TRASH=fail expect_fail $SBH rm z || return 1
+  grep -q "Trash list kept changing" err.txt || { tail -n 3 err.txt; fail "rm failed for another reason than the Trash's write"; return 1; }
   [ "$(gen)" = "$g" ] || { fail "rm moved HEAD while the Trash could not be written"; return 1; }
-  SBCLOUD_TEST_TRASH=corrupt expect_fail $B rm z || return 1
+  SBCLOUD_TEST_TRASH=corrupt expect_fail $SBH rm z || return 1
+  grep -q "TRASH: malformed" err.txt || { tail -n 3 err.txt; fail "rm failed for another reason than the Trash's read"; return 1; }
   [ "$(gen)" = "$g" ] || { fail "rm moved HEAD while the Trash could not be read"; return 1; }
   expect 0 $B rm z || return 1
   expect 0 $B restore || return 1; grep -q "/z" out.txt || fail "z is not in the Trash after rm"
@@ -119,11 +122,12 @@ item3() { # an edit right after a pull (same size and mtime) was overwritten whe
 }
 
 item4() { # edits made while a merge restored the folder were erased: they are kept (and synced by the next sync)
+  needhooks || return 1
   expect 0 $B pull --to C --delete || return 1
   echo theirs > A/y; expect 0 $B push A || return 1
   echo ours > C/w
   local hook="$PWD/pause"
-  SBCLOUD_TEST_PAUSE_BEFORE_RESTORE="$hook" $B sync C >sync.out 2>sync.err & local pid=$!
+  SBCLOUD_TEST_PAUSE_BEFORE_RESTORE="$hook" $SBH sync C >sync.out 2>sync.err & local pid=$!
   for _ in $(seq 600); do [ -e "$hook.ready" ] && break; sleep 0.1; done
   [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; fail "the merge never reached its restore"; return 1; }
   echo late > C/w; echo new > C/late-new
@@ -146,10 +150,11 @@ item5() { # a deletion after pulling a tree-edit snapshot was missed: it reaches
 }
 
 item9() { # a case collision was refused only after HEAD moved: it is refused before
+  needhooks || return 1
   expect 0 $B pull --to C --delete || return 1
   echo upper > A/CASE; expect 0 $B push A || return 1; local g; g=$(gen)
   echo lower > C/case
-  SBCLOUD_TEST_CASEFOLD=1 expect_fail $B sync C || return 1
+  SBCLOUD_TEST_CASEFOLD=1 expect_fail $SBH sync C || return 1
   grep -q "differ only in case" err.txt || { fail "no case-collision refusal"; return 1; }
   [ "$(gen)" = "$g" ] || fail "HEAD moved before the case collision was refused"
 }

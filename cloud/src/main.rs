@@ -3748,6 +3748,8 @@ fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, 
     let mut done = pull_into(s, path, to, delete, plan, rev, fresh, seen, &mut held, &mut mark, &mut made, &mut here, out);
     if let (Some(here), true) = (&here, mark.is_none()) {
         done = stopped::<Stale>(s.c, here, "", plan, done.map(Ok)).map(|_| ());
+    } else if let (Some(here), Err(_)) = (&here, &done) {
+        mkdir_race_hook("stopped", &here.path);
     }
     made.clean();
     match (done, mark.as_mut().filter(|mark| !mark.keep).map_or(Ok(()), |mark| mark.undo())) {

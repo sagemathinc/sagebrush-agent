@@ -3373,9 +3373,11 @@ PY
   $B sync A --delete-gone > /dev/null 2> s.err; rc=$?
   [ $rc = 4 ] && [ ! -e A ] && [ "$(gen)" = "$g" ] && grep -q "is gone, and HEAD's files there have changed" s.err || { tail -n 2 s.err; fail "sync --delete-gone over a changed file exited $rc"; return 1; }
   expect 0 $B pull --to A || return 1
-  rm -rf A && expect 0 $B sync A --delete-gone && [ "$(gen)" = $((g + 1)) ] && [ -d A ] && [ -z "$(ls -A A)" ] || { fail "sync --delete-gone didn't make the version without files"; return 1; }
+  expect 0 $B pull --to had && rm -rf A && expect 0 $B sync A --delete-gone && [ "$(gen)" = $((g + 1)) ] && [ -d A ] && [ -z "$(ls -A A)" ] || { fail "sync --delete-gone didn't make the version without files"; return 1; }
   # (one this machine never synced is made and pulled into, as before; once HEAD has no files a gone one is no loss)
   rmdir A && expect 0 $B sync A && expect 0 $B sync never || return 1
+  # (another folder put there meanwhile isn't synced in place of one that had files)
+  rm -rf had; g=$(gen); SBCLOUD_TEST_MKDIR_RACE=setup:$PWD/had expect 1 $SBH sync had && grep -q "another folder is at" err.txt && [ -d had ] && [ "$(gen)" = "$g" ] && rmdir had || { fail "a folder put in place of a gone one that had files was synced: $(cat err.txt)"; return 1; }
   # (one that had no files when it was last synced: nothing of it can go missing, so HEAD's new files are pulled)
   rmdir A && expect 0 $B sync O && echo again > O/again && expect 0 $B push O && expect 0 $B sync A && [ "$(ls A)" = again ] || { fail "sync of a gone folder that had no files didn't pull"; return 1; }
   # (an empty version, and the pull can't record the folder: none is left, nor marked)
@@ -3593,12 +3595,12 @@ itemem8() { # (#1271) a disk often goes away as a file that can't be read, or no
   [ "$(id -u)" != 0 ] || { echo "(em8) skipped as root"; return 0; }
   local how flag g pid i; needhooks || return 1
   for flag in "" --fail-on-empty; do
-    for how in "C push unread" "C sync unread" "C keep unread" "S push unread" "S sync unread" "C sync both" "S sync both" "C sync space" "S sync space" "C pull space"; do
+    for how in "C push unread" "C sync unread" "C keep unread" "S push unread" "S sync unread" "C sync both" "S sync both" "C sync space" "S sync space" "C pull space" "S pull space"; do
       set -- $how; [ "$flag $2" != "--fail-on-empty pull" ] || continue
       chmod -R u+rwX C* S* 2> /dev/null; rm -rf C S O C.moved S.moved; expect 0 $B pull --to C && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1
       case $3 in both) echo mine > $1/$([ $1 = S ] || echo d/)k;; unread) echo "$how" > $1/edit; chmod 000 $1/edit;; esac
       [ "$3" = unread ] && [ $2 != keep ] || { echo "$how $flag" > O/d/k && expect 0 $B push O || return 1; }; g=$(gen)
-      case $2 in keep) set -- $1 "push --keep-both" $3;; pull) set -- $1 "pull --delete --to" $3;; esac
+      case $2 in keep) set -- $1 "push --keep-both" $3;; pull) set -- $1 "pull $([ $1 = C ] || echo d) --delete --to" $3;; esac
       SBCLOUD_TEST_FREE_BYTES=$([ $3 = space ] && echo 1) SBCLOUD_TEST_MKDIR_RACE=stopped:$PWD/$1 expect 1 $SBH --json $2 $1 $flag && [ -d $1.moved ] && [ -z "$(ls -A $1)" ] && [ "$(gen)" = "$g" ] || { fail "a command that stops once its disk went away ($how $flag): $(cat out.txt err.txt)"; return 1; }
       case $3 in unread) grep -q "edit" out.txt err.txt;; space) grep -q "space" out.txt err.txt;; both) grep -q "both changed" err.txt;; esac || { fail "it doesn't say what stopped it ($how $flag): $(cat out.txt err.txt)"; return 1; }
       [ -n "$(jget out.txt stopped_by)" ] && ! jget out.txt stopped_by | grep -q "replaced meanwhile\|another folder" || { fail "--json doesn't say what stopped it ($how $flag): $(cat out.txt)"; return 1; }

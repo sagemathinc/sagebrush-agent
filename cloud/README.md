@@ -89,10 +89,26 @@ A `pull` that stops after it began to write, killed too, leaves no folder whose 
 folder was gone or empty, or was at HEAD's version, or with `--rev`. A folder of the whole volume is then as one never synced here: `sync`
 merges it with HEAD, or stops (exit 4) at a file or folder that wasn't finished. One of a sub-path is refused until it is pulled again. If
 the folder had files and HEAD has moved since it was last synced, files that were missing before still count as deleted: run the `pull`
-again before a `sync`. A `pull` that fails before it writes leaves the folder as it was, its missing files too. Neither `pull` nor `sync` makes a folder inside one of the same volume that is gone and had files, since that would make the gone
-one too (exit 1, `folder-gone`): pull into another place, or get that one back. While a pull writes there is no protection against other programs: don't change files in a folder that a pull
-is writing. When it is done it looks whether the folder is still the same one, and doesn't record one that was replaced as synced (on
-Windows it can't tell).
+again before a `sync`. A `pull` that fails before it writes leaves the folder as it was, its missing files too. Neither `pull` nor `sync`
+makes a folder inside one of the same volume that is gone and had files, since that would make the gone one too (exit 1, `folder-gone`): pull
+into another place, or get that one back. While a pull writes there is no protection against other programs: don't change files in a folder
+that a pull is writing.
+
+**A folder that is replaced while a command works on it**, by a rename or a mount say, isn't recorded as synced (on Windows this can't be
+told). The command stops (exit 1). If that is seen before HEAD moves, nothing is pushed and a merge isn't committed; after that, HEAD has the
+version, and the message of a merge says so. Only a `push` whose folder is replaced once HEAD has it ends as done (exit 0, `--json`: `replaced`).
+The other folder is then as one never synced here (one of a sub-path: refused until it is pulled again), so nothing missing in it is taken as
+deleted. Look at it, then pull again. When a plan, or a pull that is refused, finds another folder in the place it looked at, that is left the
+same way, and the command says so (exit 1). A folder that is *removed* while it is pushed or merged keeps its record, and the next `sync`
+refuses it as gone.
+
+A disk that goes away often leaves an empty folder in its place. If that happens while a command works on it, then with `--fail-on-empty`
+the empty folder isn't filled, and the record stays for the disk (exit 1, `refused` is `empty-folder`; a `push` that HEAD has already: exit
+0, `replaced`). Mount the disk, then `sync`. Before that, keep `--fail-on-empty`: a `sync` without it takes every file as deleted. To have
+the files in the empty folder instead, use `sb-cloud pull --to` it.
+**When the command had no `--fail-on-empty`, or the folder there has any file, the next `sync` of a whole-volume folder fills it and records it. When the
+disk is mounted there again, files that it lacks count as deleted.** `pull` into it before a `sync` then: that brings those files back, but
+replaces files that were edited on the disk and never pushed, so save a copy of them first.
 
 A `sync` that makes a gone folder again looks at it before it writes the first file: one that was replaced, or has files, is synced as it
 is, not filled (on Windows it always is).

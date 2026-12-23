@@ -3391,7 +3391,8 @@ fn same_held(a: &MadeDir, b: &MadeDir) -> bool {
 #[cfg(unix)]
 fn chmod_held(d: &MadeDir, mode: u32) -> std::io::Result<()> {
     let mode: std::fs::Permissions = std::os::unix::fs::PermissionsExt::from_mode(mode);
-    // (on Linux it is held without access, which fchmod refuses)
+    // (on Linux it is held without access, which fchmod refuses. Without /proc its path is used, after a look: another put there
+    //  between the two gets the mode)
     #[cfg(target_os = "linux")]
     let done = d.held.as_ref().is_some_and(|f| std::fs::set_permissions(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(f)), mode.clone()).is_ok());
     #[cfg(not(target_os = "linux"))]
@@ -3552,6 +3553,17 @@ impl std::fmt::Display for Another {
 }
 
 impl std::error::Error for Another {}
+
+/// What had stopped the command when another folder was found in the place of the one it worked on, if anything (`--json`).
+fn stopped_by(e: &anyhow::Error) -> Option<String> {
+    let now = match (e.downcast_ref::<Another>(), e.downcast_ref::<NoFiles>()) {
+        (Some(now), _) => now.to_string(),
+        (_, Some(now @ NoFiles::Swapped(_))) => now.to_string(),
+        _ => return None,
+    };
+    let below: Vec<String> = e.chain().map(|e| e.to_string()).skip_while(|e| *e != now).skip(1).collect();
+    (!below.is_empty()).then(|| below.join(": "))
+}
 
 /// What a command that works on the folder ends with: for one that stops, for any reason, and another folder is in its place
 /// now, that too ([`replaced`]). A disk that goes away often shows first as a file that can't be read, or no space for a pull; its
@@ -3743,6 +3755,8 @@ fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, 
         (Ok(()), Err(u)) => Err(anyhow!("nothing was restored (a plan), but the folder's state couldn't be put back as it was: {u:#}")),
         // (said once)
         (Err(e), Err(u)) if u.is::<Another>() && e.is::<Another>() => Err(e),
+        (Err(e), Err(u)) if u.is::<Another>() && !e.is::<Replaced>() => Err(e.context(Another(format!("{u:#}")))),
+        // (no `Replaced`, after which a sync would go on with the other folder)
         (Err(e), Err(u)) if u.is::<Another>() => Err(Another(format!("{e:#}; and {u:#}")).into()),
         (Err(e), Err(u)) => Err(anyhow!("{e:#}; and the folder's state couldn't be put back as it was: {u:#}")),
     }
@@ -3837,20 +3851,31 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         }
         make_dirs(&target, &mut made.dirs)?;
         if !plan {
-            let d = hold_dir(&at).with_context(|| format!("can't open {}", at.display()))?;
+            mkdir_race_hook("reopened", &at);
+            // (kept from here on, so that a pull that stops in what follows leaves no record on another folder: see `stopped`)
+            let d = &*here.insert(hold_dir(&at).with_context(|| format!("can't open {}", at.display()))?);
+            mkdir_race_hook("held", &at);
+            #[cfg(feature = "test-index-hooks")]
+            test_pause("SBCLOUD_TEST_PAUSE_HELD");
             // (the one just made, if it was made here, and the one that was looked at)
-            let another = |made: Option<&MadeDir>| made.is_some_and(|m| !same_held(m, &d));
-            if std::fs::canonicalize(&target)? != at || !same_dir(&d) || another(made.dirs.last().filter(|m| m.path == target))
-                || another(mark.as_ref().and_then(|mark| mark.was.as_ref())) {
+            let another = |made: Option<&MadeDir>| made.is_some_and(|m| !same_held(m, d));
+            if std::fs::canonicalize(&target).with_context(|| format!("can't look at {}", target.display()))? != at || !same_dir(d)
+                || another(made.dirs.last().filter(|m| m.path == target)) || another(mark.as_ref().and_then(|mark| mark.was.as_ref())) {
+                // (a state that wasn't set aside doesn't stay on another folder. When only a link points elsewhere now, or the
+                //  folder is gone, it does)
+                if fresh.is_none() && mark.is_none() {
+                    still_there(s.c, d, rel, before.as_ref(), "refused")?;
+                }
                 return Err(Replaced.into());
             }
             if mark.is_none() && another(seen) {
-                return Err(replaced(s.c, &d, rel, before.as_ref()));
+                return Err(replaced(s.c, d, rel, before.as_ref()));
             }
+            #[cfg(feature = "test-index-hooks")]
+            test_pause("SBCLOUD_TEST_PAUSE_LOOKED");
             // (by its own path from here on: a link that named it may name another folder later)
             target = at.clone();
             was_empty = is_empty(&at);
-            *here = Some(d);
         }
         check_case_collisions(repo, &node, &target, !plan)?;
     }
@@ -6336,6 +6361,9 @@ fn main() {
                 }
                 if let Some(r) = e.downcast_ref::<NoFiles>() {
                     out.put("refused", r.kind());
+                }
+                if let Some(why) = stopped_by(&e) {
+                    out.put("stopped_by", redact::scrub(&why));
                 }
                 1
             }

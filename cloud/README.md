@@ -95,13 +95,18 @@ into another place, or get that one back. While a pull writes there is no protec
 that a pull is writing.
 
 **A folder that is replaced while a command works on it**, by a rename or a mount say, isn't recorded as synced (on Windows this can't be
-told). The command stops (exit 1), and it says the same when something else stops it, such as a file that can't be read, and another folder is
-there by then. If that is seen before HEAD moves, nothing is pushed and a merge isn't committed; after that, HEAD has the
-version, and the message of a merge says so. Only a `push` whose folder is replaced once HEAD has it ends as done (exit 0, `--json`: `replaced`).
-The other folder is then as one never synced here (one of a sub-path: refused until it is pulled again), so nothing missing in it is taken as
-deleted. Look at it, then pull again. When a plan, or a pull that is refused, finds another folder in the place it looked at, that is left the
-same way, and the command says so (exit 1). A folder that is *removed* while it is pushed or merged keeps its record, and the next `sync`
-refuses it as gone.
+told). The command stops (exit 1), and it says the same when something else stops it, such as a file that can't be read, and another folder
+is there by then (`--json`: `stopped_by`). If that is seen before HEAD moves, nothing is pushed and a merge isn't committed; after that,
+HEAD has the version, and the message of a merge says so. Only a `push` whose folder is replaced once HEAD has it ends as done (exit 0,
+`--json`: `replaced`). The other folder is then as one never synced here (one of a sub-path: refused until it is pulled again), so nothing
+missing in it is taken as deleted. Look at it, then pull again. When a plan, or a pull that is refused, finds another folder in the place it
+looked at, that is left the same way, and the command says so (exit 1). A folder that is *removed* while it is pushed or merged keeps its
+record, and the next `sync` refuses it as gone.
+
+**The command looks when it ends:** if the disk goes away later, or the command is killed or crashes, the record stays, and the next `sync`
+of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. HEAD and the record are written one after the other,
+too: a push or merge that is killed between the two leaves the record of the version before. So a program that syncs a disk that can go away
+should always pass `--fail-on-empty`.
 
 A disk that goes away often leaves an empty folder in its place. If that happens while a command works on it, then with `--fail-on-empty`
 the empty folder isn't filled, and the record stays for the disk (exit 1, `refused` is `empty-folder`; a `push` that HEAD has already: exit

@@ -11,7 +11,7 @@ exec python3 -I - "$@" <<'PY'
 import pathlib, re, sys
 REQUIRED = ["SB_TEST_FAIL_PACK", "SB_TEST_PUT_DELAY_MS", "SBCLOUD_TEST_MKDIR_RACE", "SBCLOUD_TEST_HOOK", "SBCLOUD_TEST_FREE_BYTES",
             "SBCLOUD_TEST_OLD_CLIENT", "SBCLOUD_TEST_SNAPSHOT_READ_FAIL",
-            "SBCLOUD_TEST_FAIL_RESTORE", "SBCLOUD_TEST_FAIL_RECORD"]
+            "SBCLOUD_TEST_FAIL_RESTORE", "SBCLOUD_TEST_FAIL_RECORD", "SBCLOUD_TEST_PAUSE_HELD", "SBCLOUD_TEST_PAUSE_LOOKED"]
 def die(why):
     print("hook-names: " + why, file=sys.stderr)
     sys.exit(1)

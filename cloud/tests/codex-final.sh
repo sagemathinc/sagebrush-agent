@@ -8,7 +8,7 @@
 set -u
 B=${SB:-$(cd "$(dirname "$0")/.." && pwd)/target/release/sb-cloud}
 export SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-e2e-pass}
-ROOT=$(mktemp -d); STAMP=$(date +%s)
+ROOT=$(mktemp -d); STAMP=$(date +%s)-$$ # (the process too: runs started in one second must not share names, nor remove each other's state)
 trap 'chmod -R u+rwX "$ROOT" 2>/dev/null; rm -rf "$ROOT"; rm -f ~/.sb-cloud/cf-$STAMP-*.json ~/.sb-cloud/cf-$STAMP-*.lock' EXIT
 # (the state directory must be private: with group or other write access, the local index is refused and rows about
 #  trust prove nothing (#821))
@@ -3593,7 +3593,7 @@ itemem8() { # (#1271) a disk often goes away as a file that can't be read, or no
   [ "$(id -u)" != 0 ] || { echo "(em8) skipped as root"; return 0; }
   local how flag g pid i; needhooks || return 1
   for flag in "" --fail-on-empty; do
-    for how in "C push unread" "C sync unread" "C keep unread" "S push unread" "S sync unread" "C sync both" "S sync both" "C sync space" "C pull space"; do
+    for how in "C push unread" "C sync unread" "C keep unread" "S push unread" "S sync unread" "C sync both" "S sync both" "C sync space" "S sync space" "C pull space"; do
       set -- $how; [ "$flag $2" != "--fail-on-empty pull" ] || continue
       chmod -R u+rwX C* S* 2> /dev/null; rm -rf C S O C.moved S.moved; expect 0 $B pull --to C && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1
       case $3 in both) echo mine > $1/$([ $1 = S ] || echo d/)k;; unread) echo "$how" > $1/edit; chmod 000 $1/edit;; esac
@@ -3601,8 +3601,9 @@ itemem8() { # (#1271) a disk often goes away as a file that can't be read, or no
       case $2 in keep) set -- $1 "push --keep-both" $3;; pull) set -- $1 "pull --delete --to" $3;; esac
       SBCLOUD_TEST_FREE_BYTES=$([ $3 = space ] && echo 1) SBCLOUD_TEST_MKDIR_RACE=stopped:$PWD/$1 expect 1 $SBH --json $2 $1 $flag && [ -d $1.moved ] && [ -z "$(ls -A $1)" ] && [ "$(gen)" = "$g" ] || { fail "a command that stops once its disk went away ($how $flag): $(cat out.txt err.txt)"; return 1; }
       case $3 in unread) grep -q "edit" out.txt err.txt;; space) grep -q "space" out.txt err.txt;; both) grep -q "both changed" err.txt;; esac || { fail "it doesn't say what stopped it ($how $flag): $(cat out.txt err.txt)"; return 1; }
+      [ -n "$(jget out.txt stopped_by)" ] && ! jget out.txt stopped_by | grep -q "replaced meanwhile\|another folder" || { fail "--json doesn't say what stopped it ($how $flag): $(cat out.txt)"; return 1; }
       if [ -z "$flag" ]; then
-        grep -q "was replaced meanwhile" err.txt && if [ $1 = C ]; then expect 0 $B sync C && [ "$(cat C/x)" = AAAA ]; else expect 1 $B sync S && grep -q "didn't finish" err.txt; fi && [ "$(gen)" = "$g" ] || { fail "a sync after a disk went away ($how) deleted what its mount point lacks: $(cat err.txt)"; return 1; }
+        [ "$(grep -o "was replaced meanwhile\|another folder is at" err.txt | wc -l)" = 1 ] && if [ $1 = C ]; then expect 0 $B sync C && [ "$(cat C/x)" = AAAA ]; else expect 1 $B sync S && grep -q "didn't finish" err.txt; fi && [ "$(gen)" = "$g" ] || { fail "a sync after a disk went away ($how) deleted what its mount point lacks: $(cat err.txt)"; return 1; }
         continue
       fi
       [ "$(jget out.txt refused)" = empty-folder ] && rmdir $1 && mv $1.moved $1 && { [ $3 != unread ] || chmod 600 $1/edit; } || { fail "a command whose disk went away ($how $flag): $(cat out.txt)"; return 1; }
@@ -3685,7 +3686,7 @@ AAAA" ] && $B rm own > /dev/null; else expect 1 $B sync S && grep -q "didn't fin
     set -- $how; rm -rf C S O C.moved S.moved; expect 0 $B pull --to C && expect 0 $B pull d --to S && expect 0 $B pull --to O || return 1
     case $3 in edit|both) echo "$how" > $1/edit;; esac
     case $3 in moved|both) echo "$how" > O/d/edit; expect 0 $B push O || return 1;; esac; g=$(gen)
-    SBCLOUD_TEST_MKDIR_RACE=$2:$PWD/$1 expect 1 $SBH sync $1 && [ "$(grep -o "was replaced meanwhile" err.txt | wc -l)" = 1 ] && [ -d $1.moved ] && [ -z "$(ls -A $1)" ] && [ "$(gen)" = "$g" ] || { fail "a sync whose folder was replaced ($how): $(cat err.txt)"; return 1; }
+    SBCLOUD_TEST_MKDIR_RACE=$2:$PWD/$1 expect 1 $SBH sync $1 && [ "$(grep -o "was replaced meanwhile\|another folder is at" err.txt | wc -l)" = 1 ] && [ -d $1.moved ] && [ -z "$(ls -A $1)" ] && [ "$(gen)" = "$g" ] || { fail "a sync whose folder was replaced ($how): $(cat err.txt)"; return 1; }
     if [ $1 = C ]; then expect 0 $B sync C && [ "$(gen)" = "$g" ] && [ -e C/x ]; else expect 1 $B sync S && grep -q "didn't finish" err.txt; fi || { fail "the folder put in place of the one synced ($how) was taken for it"; return 1; }
   done
   # (replaced after a merge looked at it, with nothing to merge, and before a first version)
@@ -3702,6 +3703,38 @@ AAAA" ] && $B rm own > /dev/null; else expect 1 $B sync S && grep -q "didn't fin
     SBCLOUD_TEST_MKDIR_RACE=gone-$2:$PWD/$1 expect 1 $SBH sync $1 && grep -q "was removed meanwhile" err.txt && [ ! -e $1 ] && expect 1 $B --json sync $1 && [ "$(jget out.txt refused)" = folder-gone ] && [ ! -e $1 ] && [ "$(gen)" = "$g" ] || { fail "a folder gone while a pull into it was planned ($how): $(cat out.txt err.txt)"; return 1; }
     mv $1.moved $1 && expect 0 $B sync $1 && [ "$($B cat d/edit) $(cat $([ $1 = C ] && echo C/d || echo S)/edit)" = "$how 2 $how 2" ] || { fail "a folder that came back after a pull ($how) lost files"; return 1; }
   done
+  # (a direct pull whose folder is replaced just before, or after, it is opened: nothing goes into the other one, and it doesn't get the record)
+  for how in "C held" "C own-held" "S own-reopened" "S held"; do
+    set -- $how; rm -rf C S O C.moved S.moved; expect 0 $B pull --to C && expect 0 $B pull d --to S && expect 0 $B pull --to O && g=$(gen) || return 1
+    [ $1 = C ] || { echo "$how" > O/d/edit && expect 0 $B push O && g=$(gen); } || return 1
+    SBCLOUD_TEST_MKDIR_RACE=$2:$PWD/$1 expect 1 $SBH pull $([ $1 = C ] || echo d) --delete --to $1 && grep -q "replaced\|another folder is at" err.txt && [ -d $1.moved ] || { fail "a pull whose folder was replaced ($how): $(cat out.txt err.txt)"; return 1; }
+    case $2 in own-*) [ "$(ls -A $1) $(cat $1/own)" = "own mine" ];; *) [ -z "$(ls -A $1)" ];; esac || { fail "a folder put in place of the one a pull opens ($how) was filled: $(ls -A $1)"; return 1; }
+    if [ $1 = C ]; then
+      expect 0 $B sync C && [ "$(cat C/x) $($B cat x)" = "AAAA AAAA" ] && case $2 in own-*) [ "$($B cat own)" = mine ] && $B rm own > /dev/null;; *) [ "$(gen)" = "$g" ];; esac
+    else expect 1 $B sync S && grep -q "didn't finish" err.txt && [ "$(gen)" = "$g" ]; fi || { fail "a sync after that ($how) took what is missing as deleted: $(cat err.txt)"; return 1; }
+  done
+  # (a link that names the folder is pointed elsewhere: before the pull has looked, it refuses, and changes neither folder nor the record; after,
+  #  it fills the one it looked at)
+  for how in HELD LOOKED; do
+    rm -rf A1 B1 O L pause.*; expect 0 $B pull --to A1 && expect 0 $B pull --to O && cp -a A1 B1 && echo own > B1/own && echo $how > O/link && expect 0 $B push O && ln -s A1 L && g=$(gen) || return 1
+    env SBCLOUD_TEST_PAUSE_$how="$PWD/pause" $SBH pull --delete --to L > s.out 2> s.err & pid=$!
+    for i in $(seq 3000); do [ -e pause.ready ] && break; sleep 0.1; done
+    [ -e pause.ready ] || { kill $pid 2> /dev/null; fail "a pull through a link never paused ($how): $(cat s.err)"; return 1; }
+    ln -sfn B1 L; touch pause.go; wait $pid; i=$?
+    [ ! -e B1/link ] && [ "$(cat B1/own)" = own ] || { fail "a pull through a link that was pointed elsewhere ($how) changed that folder: $(ls B1)"; return 1; }
+    if [ $how = HELD ]; then
+      [ $i = 1 ] && [ ! -e A1/link ] || { fail "a pull through a link that was pointed elsewhere exited $i: $(ls A1; cat s.err)"; return 1; }
+      # (its record is as it was: what is deleted there is deleted, not brought back)
+      expect 0 $B sync A1 && [ "$(cat A1/link)" = HELD ] && [ "$(gen)" = "$g" ] && rm A1/link && expect 0 $B sync A1 && ! $B cat link > /dev/null 2>&1 || { fail "the folder that a link had named lost its record: $(cat out.txt err.txt)"; return 1; }
+    else
+      [ $i = 0 ] && [ "$(cat A1/link)" = LOOKED ] && expect 0 $B sync A1 && [ "$(gen)" = "$g" ] || { fail "a pull through a link exited $i: $(ls A1; cat s.err)"; return 1; }
+    fi
+    $B rm link > /dev/null 2>&1
+  done; rm -rf A1 B1 L
+  # (a merge whose folder is replaced once HEAD has it, and that crashes right after: the other one doesn't get the record)
+  rm -rf C O C.moved; expect 0 $B pull --to C && expect 0 $B pull --to O && echo o > O/crash && expect 0 $B push O && echo c > C/crash2 || return 1
+  SBCLOUD_TEST_FAIL_COMPARE=panic SBCLOUD_TEST_MKDIR_RACE=own-committed:$PWD/C expect 1 $SBH sync C && grep -q "HEAD has the merge" err.txt && ! grep -q panicked err.txt && [ "$(ls -A C)" = own ] && expect 0 $B sync C && [ "$($B cat x) $($B cat crash) $($B cat crash2)" = "AAAA o c" ] || { fail "a merge whose folder was replaced went on with the other: $(cat err.txt)"; return 1; }
+  $B rm own > /dev/null; $B rm crash > /dev/null; $B rm crash2 > /dev/null; rm -rf C S O S.moved; expect 0 $B pull d --to S || return 1
   # (a part's folder without owner write gets its mode back, and the one in its place keeps its own)
   chmod 500 S && rm -rf S.moved && SBCLOUD_TEST_MKDIR_RACE=planned:$PWD/S expect 1 $SBH pull d --to S && [ "$(stat -c %a S S.moved | xargs)" = "755 500" ] || { fail "the modes of a replaced folder: $(stat -c %a S S.moved)"; return 1; }
   chmod 700 S.moved

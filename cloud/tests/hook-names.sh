@@ -9,7 +9,8 @@
 set -euo pipefail
 exec python3 -I - "$@" <<'PY'
 import pathlib, re, sys
-REQUIRED = ["SB_TEST_FAIL_PACK", "SB_TEST_PUT_DELAY_MS", "SBCLOUD_TEST_MKDIR_RACE", "SBCLOUD_TEST_HOOK", "SBCLOUD_TEST_FREE_BYTES"]
+REQUIRED = ["SB_TEST_FAIL_PACK", "SB_TEST_PUT_DELAY_MS", "SBCLOUD_TEST_MKDIR_RACE", "SBCLOUD_TEST_HOOK", "SBCLOUD_TEST_FREE_BYTES",
+            "SBCLOUD_TEST_OLD_CLIENT", "SBCLOUD_TEST_SNAPSHOT_READ_FAIL"]
 def die(why):
     print("hook-names: " + why, file=sys.stderr)
     sys.exit(1)

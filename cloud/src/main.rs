@@ -611,7 +611,8 @@ impl<'a> Session<'a> {
         let op = c.op()?;
         let op2 = op.clone();
         let dir = if c.vid.is_some() { "" } else { "repo/" };
-        let job = std::thread::spawn(move || read_head(&op2, dir));
+        let c3 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
+        let job = std::thread::spawn(move || read_head(&op2, dir, || committed_snapshots(&c3)));
         let repo_job = level.map(|level| {
             let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
             std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
@@ -690,18 +691,30 @@ impl<'a> Session<'a> {
     }
 }
 
-/// HEAD, or a [`HeadProblem`] (exit 5): one that doesn't parse, or none while the volume has snapshots (a fresh
-/// volume has none until its first push).
-fn read_head(op: &opendal::Operator, repo_dir: &str) -> Result<HeadRef> {
+/// HEAD, or a [`HeadProblem`] (exit 5): one that doesn't parse, or none while the volume has committed snapshots (a
+/// fresh volume has none until its first push succeeds: an older client's first push that failed leaves only an
+/// incomplete snapshot, and the next push is a first push again). `committed` opens the repository to tell, only when HEAD is missing and
+/// snapshots/ isn't empty.
+fn read_head(op: &opendal::Operator, repo_dir: &str, committed: impl FnOnce() -> Result<bool>) -> Result<HeadRef> {
     trace("HEAD: read start");
     let r = read_head_inner(op);
     trace("HEAD: read done");
     match r? {
-        HeadRef { head: None, .. } if repair::has_snapshots(op, repo_dir)? => {
+        HeadRef { head: None, .. } if repair::has_snapshots(op, repo_dir)? && committed()? => {
             Err(HeadProblem("HEAD is missing, but the volume has snapshots".into()).into())
         }
         r => Ok(r),
     }
+}
+
+/// Whether the volume holds a snapshot that isn't [`incomplete`]: one a push committed, or meant to. A snapshot that
+/// can't be read counts as one (the safe answer: HEAD is then a problem, and repair-head reports what it finds).
+fn committed_snapshots(c: &Conf) -> Result<bool> {
+    let repo = c.open()?;
+    Ok(match repo.get_all_snapshots() {
+        Ok(v) => v.iter().any(|x| !incomplete(x)),
+        Err(_) => true,
+    })
 }
 
 fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
@@ -1422,7 +1435,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     //  repository, named by no snapshot; that's safe, and `prune` collects them once past its grace window.
     //  Strict also makes an extended attribute that can't be read, and a parent tree that can't be read, a failure
     //  rather than a silent loss)
-    opts.strict = true;
+    opts.strict = !old_client();
     // (push --skip-larger-than (and its default ceiling): the files over the limit, found by a metadata-only walk
     //  first, recorded in the snapshot's description, and kept at HEAD's version (#1082))
     let mut snap = snap;
@@ -1503,6 +1516,112 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
                out of the folder");
     }
     Ok(r)
+}
+
+/// Hooks build only: SBCLOUD_TEST_OLD_CLIENT=1 acts as a client from before the checks on failed pushes' snapshots
+/// (#1094) and before strict backups (#1082), so the rows can make the snapshots and histories such clients leave.
+#[cfg(feature = "test-index-hooks")]
+fn old_client() -> bool {
+    std::env::var("SBCLOUD_TEST_OLD_CLIENT").is_ok_and(|v| v == "1")
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn old_client() -> bool {
+    false
+}
+
+/// A snapshot from an older client's push that failed: some files couldn't be read, so they are missing from it, and the push refused
+/// to commit it (see `backup_at_in`). A client from before strict
+/// backups (#1082) stored the snapshot all the same, so such snapshots exist beside the committed ones; nothing may take one for a version of the folder.
+pub(crate) fn incomplete(s: &SnapshotFile) -> bool {
+    s.summary.as_ref().is_some_and(|m| m.error_count > 0)
+}
+
+/// Refuses `snap` when it is [`incomplete`]: restoring it, or building on it, would drop the files its push couldn't
+/// read (a pull with --delete deletes them). When it is HEAD's own snapshot (an older repair-head could commit one),
+/// that is a HEAD problem (exit 5): repair-head chooses the newest complete snapshot instead.
+fn refuse_incomplete(s: &Session, snap: &SnapshotFile) -> Result<()> {
+    if !incomplete(snap) {
+        return Ok(());
+    }
+    if old_client() {
+        return Ok(());
+    }
+    let id = snap.id.to_hex().to_string();
+    let why = "from a push that failed (files it couldn't read are missing from it)";
+    if s.head().ok().and_then(|h| h.head.as_ref()).is_some_and(|h| h.snapshot == id) {
+        return Err(HeadProblem(format!("HEAD names snapshot {}, which is {why}", short(&id))).into());
+    }
+    bail!("snapshot {} is {why}; it was never committed", short(&id))
+}
+
+/// [`refuse_incomplete`] for HEAD's snapshot, then for a folder's base (a sub-path folder's sentinel aside): a folder
+/// that last matched a failed push's snapshot (pulled from it) may lack the files it couldn't read. A snapshot that is
+/// gone or damaged is left to the command's own handling of it; one that can't be fetched is an error.
+fn refuse_incomplete_ids(s: &Session, head: Option<&str>, base: Option<&str>) -> Result<()> {
+    if let Some(snap) = head.map(|h| snapshot_if_readable(s, h)).transpose()?.flatten() {
+        refuse_incomplete(s, &snap)?;
+    }
+    if let Some(b) = base.filter(|b| *b != NO_BASE && Some(*b) != head) {
+        if let Some(snap) = snapshot_if_readable(s, b)? {
+            if refuse_incomplete(s, &snap).is_err() {
+                bail!("this folder last matched snapshot {}, from a push that failed (files it couldn't read are missing \
+                       from it), so the folder may lack them too. Pull HEAD into a new folder and move your changes there",
+                      short(b));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot `id`; none when its file is gone, or damaged: its content no longer hashes to its name. One that is there and
+/// whole but can't be read is an error, never "none": a check that a passing network failure turns off is no check.
+fn snapshot_if_readable(s: &Session, id: &str) -> Result<Option<SnapshotFile>> {
+    let couldnt = |e: String| anyhow!("couldn't read snapshot {} to check it: {e}; nothing was changed", short(id));
+    // (hooks build only: SBCLOUD_TEST_SNAPSHOT_READ_FAIL=STEP:ID makes the first read of that snapshot fail, then STEP,
+    //  which is `fetch` or `again`)
+    #[cfg(feature = "test-index-hooks")]
+    let fails = |step: &str| std::env::var("SBCLOUD_TEST_SNAPSHOT_READ_FAIL").ok()
+        .and_then(|v| v.split_once(':').map(|(s, i)| i == id && (step == "first" || step == s))).unwrap_or(false);
+    #[cfg(not(feature = "test-index-hooks"))]
+    let fails = |_: &str| false;
+    // (a repository that doesn't open, with a wrong password say, is its own error)
+    s.at_least(Level::Ids)?;
+    let first = || -> Result<SnapshotFile> {
+        if fails("first") {
+            bail!("the first read failed (test hook)");
+        }
+        with_ids!(s, r => snapshot(r, id))
+    };
+    // (past the local cache, whose copy may be the damaged one)
+    let again = || -> Result<SnapshotFile> {
+        if fails("again") {
+            bail!("the second read failed (test hook)");
+        }
+        snapshot(&s.c.open_uncached()?, id)
+    };
+    if let Ok(snap) = first() {
+        return Ok(Some(snap));
+    }
+    let file = format!("{}snapshots/{id}", repair::repo_dir(s.c));
+    let fetched = if fails("fetch") {
+        Err(opendal::Error::new(opendal::ErrorKind::PermissionDenied, "test hook"))
+    } else {
+        rt().block_on(async { s.op.read(&file).await })
+    };
+    match fetched {
+        // (only a full id names a file)
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound && id.len() == 64 => Ok(None),
+        Err(e) => Err(couldnt(e.kind().to_string())),
+        Ok(data) if !named_by_content(id, &data.to_vec()) => Ok(None),
+        // (the file is whole, so the first read failed for another reason: once more, and now its error counts)
+        Ok(_) => again().map(Some).map_err(|e| couldnt(format!("{e:#}"))),
+    }
+}
+
+/// Whether `data` is what a repository file named `id` was written with: the name is its SHA-256.
+fn named_by_content(id: &str, data: &[u8]) -> bool {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>() == id
 }
 
 /// The folder a backup reads, as the source's path: refused unless it is a directory (a file given as the folder would
@@ -2189,6 +2308,10 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
     let h = s.head()?;
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
     let base = base_of(s.c, &dir);
+    // (nothing is pushed on top of a failed push's snapshot, nor from a folder that last matched one (pulled from it):
+    //  such a folder lacks the files that push couldn't read, and a push of it would commit them as deleted. --force
+    //  too. Before anything is read or stored, #1094 Codex and SEC)
+    refuse_incomplete_ids(s, hs.as_deref(), base.as_deref())?;
     if hs.is_some() && base != hs && !force {
         let hh = h.head.as_ref().unwrap();
         return Ok(Err(Stale(format!(
@@ -2665,6 +2788,8 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     let root = format!("{VOL}/{prefix}");
     let h = s.head()?;
     let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    // (before the sub-path's backup stores anything, #1094 Codex)
+    refuse_incomplete_ids(s, Some(&head.snapshot), Some(pb))?;
     let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
     if theirs != mine && !force {
         return Ok(Err(Stale(format!(
@@ -2693,6 +2818,7 @@ fn sparse_push(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, forc
     //  see `graft`)
     // (the prefix directory's own node too: a chmod, a new mtime or a tag on the folder itself is a change)
     let hsnap = snapshot(&fresh, &head.snapshot)?;
+    refuse_incomplete(s, &hsnap)?;
     let our_node = prefix_node(&fresh, &hsnap, prefix, &ours, dir)?;
     let same = match (theirs, fresh.node_from_snapshot_and_path(&hsnap, &root).ok()) {
         (Some((true, Some(t), _)), Some(h)) => {
@@ -2764,6 +2890,8 @@ fn sparse_changed(s: &Session, dir: &Path, root: &str, pb: &str, hash: bool) -> 
 fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
     let root = format!("{VOL}/{prefix}");
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    // (before it is compared with, or recorded as what the folder matches)
+    refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
     let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
     if let Some((false, _, _)) = theirs {
         return Ok(Err(Both(format!(
@@ -2984,7 +3112,11 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     // (the version restored: HEAD's, or with --rev an older one, which becomes the folder's base; `h` stays HEAD, as
     //  reported (#928))
     let version = match rev {
-        Some(r) => resolve_rev(s, r)?,
+        Some(r) => {
+            // (exit 5 changes nothing: an older version isn't restored either while HEAD names a failed push's snapshot)
+            refuse_incomplete_ids(s, Some(&h.snapshot), None)?;
+            resolve_rev(s, r)?
+        }
         None => h.snapshot.clone(),
     };
     let rel = norm_rel(path.unwrap_or(""))?;
@@ -2996,6 +3128,8 @@ fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: 
     };
     let repo = s.repo()?;
     let snap = snapshot(repo, &version)?;
+    // (before anything is changed: the restore checks it too, but by then a sub-path folder's state is marked)
+    refuse_incomplete(s, &snap)?;
     // (the snapshot's skipped-files record, read now: a malformed one refuses the pull before anything is changed, not
     //  after the restore (#1093). The stale report below reads it again)
     skip_record(&snap)?;
@@ -3165,8 +3299,21 @@ fn deleted_since_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &st
     Ok(before > kept)
 }
 
+fn absent_snapshot(h: &Head) -> HeadProblem {
+    HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)))
+}
+
 fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
     writable()?;
+    if !dir.exists() {
+        // (a HEAD that is refused (exit 5) is so before the folder is made)
+        if let Some(head) = &s.head()?.head {
+            refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
+            if !repair::snapshot_exists(s, &head.snapshot)? {
+                return Err(absent_snapshot(head).into());
+            }
+        }
+    }
     std::fs::create_dir_all(dir)?;
     let dir = std::fs::canonicalize(dir)?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
@@ -3180,6 +3327,8 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Resul
         push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
         return Ok(Ok(()));
     };
+    // ("up to date" with a failed push's snapshot would be wrong: exit 5, as any other command on it)
+    refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
     let base = base_of(s.c, &dir);
     if base.as_deref() == Some(head.snapshot.as_str()) {
         if unchanged_since(s, &dir, &head.snapshot, hash, out)? {
@@ -3622,6 +3771,9 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let h = s.head()?;
     let head = h.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let mut snap = snapshot(repo, &head.snapshot)?;
+    // (a commit on HEAD's tree (rm, restore, a sub-path push, a merge) would carry a failed push's missing files over
+    //  as deleted, and drop the summary that marks them: refused, #1094)
+    refuse_incomplete(s, &snap)?;
     snap.tree = tree;
     snap.parent = Some(head.snapshot.parse().map_err(|e| anyhow!("HEAD's snapshot id: {e:?}"))?);
     snap.time = jiff::Zoned::now();
@@ -3724,6 +3876,8 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     with_trees!(s, repo => {
     let snap = snapshot(repo, &head.snapshot)?;
+    // (before the Trash is written: a failed push's snapshot as HEAD is a HEAD problem, #1094)
+    refuse_incomplete(s, &snap)?;
     let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}")).map_err(|_| anyhow!("no /{rel} in HEAD"))?;
     let size = node_size(repo, &node)?;
     out.say(format!("plan: move /{rel} ({}) to the Trash", human(size)));
@@ -3779,10 +3933,12 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     if !plan { s.repo()?; }
     with_trees!(s, repo => {
     let hsnap = snapshot(repo, &head.snapshot)?;
+    refuse_incomplete(s, &hsnap)?;
     if repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{rel}")).is_ok() {
         bail!("/{rel} exists in HEAD; move it aside first");
     }
     let from = snapshot(repo, &entry.snapshot)?;
+    refuse_incomplete(s, &from)?;
     let node = repo.node_from_snapshot_and_path(&from, &format!("{VOL}/{rel}")).map_err(|e| anyhow!("{e}"))?;
     out.say(format!("plan: put /{rel} ({}) back from snapshot {}", human(node_size(repo, &node)?), short(&entry.snapshot)));
     if plan { return Ok(Ok(())); }
@@ -3829,6 +3985,11 @@ fn merge_into_head(s: &Session, dir: &Path, plan: bool, hash: bool, require_clea
         // (HEAD hasn't moved: a plain push)
         return Ok(push(s, &dir, plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
     }
+    // (HEAD's snapshot is theirs in the merge: a failed push's would count the files it couldn't read as deleted by
+    //  them, and the merged commit would drop them for everyone. Refused before anything is read or written, #1094)
+    // (and the base: a folder that last matched a failed push's snapshot lacks its missing files, which the merge would
+    //  take for deleted by us, #1094 Codex)
+    refuse_incomplete_ids(s, Some(&head.snapshot), base.as_deref())?;
     let ours = backup(s, &dir, base.as_deref(), plan, hash)?;
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {
@@ -4419,6 +4580,8 @@ fn running_as_root() -> bool {
 #[allow(clippy::too_many_arguments)]
 /// `sub`: for a sub-path pull, the path pulled and what the folder last matched of it (see `changed_since_base`).
 fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, extra_setid: usize, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+    // (every pull and sync restores through here: never a failed push's snapshot, whichever way it was reached)
+    refuse_incomplete(s, target)?;
     progress::phase("plan");
     // (#910: as root, no file is restored setuid or setgid: anyone who can write the volume (any of the account's
     //  devices, or a browser tab) could otherwise place a binary that root then restores with those bits. Cleared in the
@@ -5107,10 +5270,14 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     with_trees!(s, repo => {
     if let Some(d) = rev.strip_prefix("base:") {
         let d = std::fs::canonicalize(if d.is_empty() { "." } else { d })?;
-        if let Some((_, pb)) = sparse_of(s.c, &d)? {
-            return Ok(pb);
+        let id = match sparse_of(s.c, &d)? {
+            Some((_, pb)) => pb,
+            None => base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()))?,
+        };
+        if id != NO_BASE {
+            refuse_incomplete(s, &snapshot(repo, &id)?)?;
         }
-        return base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()));
+        return Ok(id);
     }
     let (head_part, back) = match rev.split_once('~') {
         Some((h, n)) => (h, n.parse::<usize>().map_err(|_| anyhow!("bad revision {rev}"))?),
@@ -5119,11 +5286,19 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     let mut id = if head_part == "HEAD" {
         s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?.snapshot
     } else {
+        // (a snapshot id or a prefix of one, in hex: rustic's other forms, `latest` among them, would pick by time
+        //  among every snapshot stored, a failed push's included)
+        if head_part.is_empty() || !head_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("bad revision {rev}: use HEAD, HEAD~N, base:DIR or a snapshot id");
+        }
         repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string()
     };
     for _ in 0..back {
         id = snapshot(repo, &id)?.parent.ok_or_else(|| anyhow!("{rev}: history is shorter"))?.to_hex().to_string();
     }
+    // (the snapshot the revision ends at, however it was reached (HEAD, ~N, an id, base:), must be a complete one,
+    //  #1094 Codex)
+    refuse_incomplete(s, &snapshot(repo, &id)?)?;
     Ok(id)
     })
 }
@@ -5298,8 +5473,7 @@ fn main() {
         if check {
             if let Ok(HeadRef { head: Some(h), .. }) = c.head() {
                 if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
-                    return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume",
-                        h.generation, short(&h.snapshot))).into());
+                    return Err(absent_snapshot(&h).into());
                 }
             }
         }
@@ -6069,6 +6243,32 @@ mod repo_tests {
         tmp: PathBuf,
     }
 
+    /// The error init's re-read is for, from rustic itself: a second create of a volume that is there fails, and the
+    /// store, read again, holds the config, so it's "already there"; the first create's config is untouched. On an
+    /// empty store there is none to find, and the same error stays an error.
+    #[test]
+    fn a_second_real_create_fails_and_the_store_shows_the_volume() {
+        fn open(be: &std::sync::Arc<Mem>) -> Repository<()> {
+            let backends = rustic_core::RepositoryBackends::new(be.clone(), None);
+            Repository::new_with_progress(&RepositoryOptions::default().no_cache(true), &backends, progress::JsonBars).unwrap()
+        }
+        let there = |be: &std::sync::Arc<Mem>| open(be).config_id().map(|c| c.is_some()).map_err(|e| anyhow!("{e}"));
+        let create = |be: &std::sync::Arc<Mem>| {
+            let key = Credentials::Masterkey(rustic_core::repofile::MasterKey::new());
+            open(be).init(&key, &rustic_core::KeyOptions::default(), &rustic_core::ConfigOptions::default()).map(|_| ()).map_err(|e| anyhow!("{e}"))
+        };
+        let be = std::sync::Arc::new(Mem::default());
+        assert!(!there(&be).unwrap(), "an empty store holds no config");
+        create(&be).unwrap();
+        let before = open(&be).config_id().unwrap().map(|c| format!("{c:?}"));
+        let second = create(&be).expect_err("rustic created a second repository over the first");
+        assert!(there(&be).unwrap());
+        assert!(failed_create(there(&be), second).is_ok(), "a volume that is there wasn't reported so");
+        assert_eq!(open(&be).config_id().unwrap().map(|c| format!("{c:?}")), before, "the first config was replaced");
+        let second = create(&be).unwrap_err();
+        assert!(failed_create(there(&std::sync::Arc::new(Mem::default())), second).is_err(), "an empty store was taken for a volume");
+    }
+
     /// push's size limit for one test, cleared again when it ends.
     struct Limit;
     impl Limit {
@@ -6463,7 +6663,16 @@ mod new_volume_password_tests {
         assert!(failed_create(Ok(true), anyhow!("the bucket does not exist")).is_ok());
         let e = failed_create(Ok(false), anyhow!("backend: Config file already exists for `x`")).unwrap_err().to_string();
         assert!(e.contains("Config file already exists"), "the create's own error: {e}");
-        assert!(failed_create(Err(anyhow!("init: the store didn't answer")), anyhow!("Config file already exists")).is_err());
+        // (the re-read fails too: init's error is the create's own, not the re-read's)
+        let e = failed_create(Err(anyhow!("the re-read's error")), anyhow!("the create's error")).unwrap_err().to_string();
+        assert_eq!(e, "the create's error");
+    }
+
+    #[test]
+    fn a_repository_file_is_named_by_its_content() {
+        let id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        assert!(named_by_content(id, b"test"));
+        assert!(!named_by_content(id, b"tesT") && !named_by_content(&id[..8], b"test"));
     }
 
     #[test]

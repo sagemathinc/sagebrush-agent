@@ -94,13 +94,13 @@ enum RawHead {
 fn read_raw_head(op: &opendal::Operator) -> Result<RawHead> {
     rt().block_on(async {
         for _ in 0..5 {
-            let meta = match op.stat("HEAD").await {
+            let meta = match reread(0, || op.stat("HEAD")).await {
                 Ok(m) => m,
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(RawHead::Missing),
                 Err(e) => return Err(anyhow!("HEAD: {e}")),
             };
             let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("HEAD has no etag"))?;
-            match op.read_with("HEAD").if_match(&etag).await {
+            match reread(meta.content_length(), || async { op.read_with("HEAD").if_match(&etag).await }).await {
                 Ok(buf) => {
                     let b = buf.to_vec();
                     return Ok(match parse_head(&b) {

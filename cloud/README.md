@@ -315,7 +315,7 @@ prefix.
 Before a pull restores a directory, it probes whether the target filesystem folds case, as macOS and Windows do. It
 writes a probe file and checks for the same name in the other case. If the filesystem folds case and HEAD holds paths
 that differ only in case (`Case.txt` and `case.txt`), the pull refuses and names each pair, rather than letting one
-overwrite the other. (`SBCLOUD_TEST_CASEFOLD=1` simulates a case-folding filesystem for tests.)
+overwrite the other. (In a build with the tests' switches, `--features test-index-hooks`, `SBCLOUD_TEST_CASEFOLD=1` simulates a case-folding filesystem.)
 
 ## The base registry (for retention)
 

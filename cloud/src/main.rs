@@ -7621,17 +7621,18 @@ mod path_tests {
 
     #[test]
     fn credential_files_parse_and_refuse_header_breaking_bytes() {
-        let base = "access_key_id=AK\nsecret_access_key=SK\ns3_endpoint=https://e.example\n";
+        // (no short values: they are redacted from here on in all of this process's output, other tests' too)
+        let base = "access_key_id=PARSEDKEYID01\nsecret_access_key=PARSEDSECRET01\ns3_endpoint=https://e.example\n";
         let c = parse_creds(base).unwrap();
         assert!(!c.contains_key("session_token"));
-        let c = parse_creds(&format!("{base}session_token = \"TOK\"\r\n")).unwrap();
-        assert_eq!(c["session_token"], "TOK");
+        let c = parse_creds(&format!("{base}session_token = \"PARSEDTOKEN01\"\r\n")).unwrap();
+        assert_eq!(c["session_token"], "PARSEDTOKEN01");
         assert!(!parse_creds(&format!("{base}session_token=\n")).unwrap().contains_key("session_token"));
         for bad in ["session_token=TO\rK", "session_token=TO\0K", "session_token=T\tOK", "secret_access_key=S\u{7f}K", "session_token=TÖK"] {
             let e = parse_creds(&format!("{base}{bad}\n")).expect_err(bad).to_string();
             assert!(e.contains("non-printable") && !e.contains("TO") && !e.contains("TÖK"), "{e}");
         }
-        assert!(parse_creds("access_key_id=AK\n").is_err());
+        assert!(parse_creds("access_key_id=PARSEDKEYID01\n").is_err());
     }
 
     #[test]

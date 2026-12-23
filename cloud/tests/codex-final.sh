@@ -2908,7 +2908,7 @@ snapids() { s3 list repo/snapshots/ | awk '{print $1}' | sed 's|.*/||' | grep . 
 #  acts as one with SBCLOUD_TEST_OLD_CLIENT=1)
 itemof1() { # a push that fails on an unreadable file leaves no snapshot repair-head may choose: with HEAD damaged
             # afterwards, repair-head proposes the last COMMITTED snapshot, never the failed push's partial one
-  [ "$(id -u)" != 0 ] || { echo "(of1) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of1) skipped as root"; return 77; }
   needhooks || return 1
   local good n0 n1 chosen
   good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
@@ -2926,7 +2926,7 @@ itemof1() { # a push that fails on an unreadable file leaves no snapshot repair-
 
 itemof2() { # a fresh volume whose first push failed on an unreadable file: once the file is fixed, the next push
             # commits (no HEAD problem: the failed push committed nothing)
-  [ "$(id -u)" != 0 ] || { echo "(of2) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of2) skipped as root"; return 77; }
   needhooks || return 1
   export SBCLOUD_NAME=$SBCLOUD_NAME-fresh
   mkdir F && echo a > F/a && echo s > F/secret && chmod 000 F/secret
@@ -2941,7 +2941,7 @@ itemof2() { # a fresh volume whose first push failed on an unreadable file: once
 
 itemof3() { # a failed push's snapshot can't be pulled by id, and `latest` (rustic's newest by time, which would be it)
             # isn't a revision: both refused, nothing written
-  [ "$(id -u)" != 0 ] || { echo "(of3) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of3) skipped as root"; return 77; }
   needhooks || return 1
   local good bad rc
   good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
@@ -2964,7 +2964,7 @@ print(json.dumps({"snapshot": sys.argv[1], "generation": int(sys.argv[2]), "host
 itemof4() { # (#1094 Codex) a failed push's snapshot reached another way is refused before any restore: as HEAD (an older
             # repair-head could commit one: pull exits 5, writes and deletes nothing, and repair-head names it
             # incomplete and chooses the last complete snapshot), and as HEAD~1 under a later commit
-  [ "$(id -u)" != 0 ] || { echo "(of4) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of4) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g rc chosen rev
   good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
@@ -3003,7 +3003,7 @@ itemof4() { # (#1094 Codex) a failed push's snapshot reached another way is refu
 itemof5() { # (#1094 SEC) HEAD naming a failed push's snapshot (missing a file the base has) is never built on: sync with
             # both sides changed and push --keep-both exit 5 without merging (the merge would take the missing file
             # for deleted by theirs, and delete it from the folder), and rm exits 5; HEAD stays, the folder keeps the file
-  [ "$(id -u)" != 0 ] || { echo "(of5) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of5) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g rc
   mkdir B && expect 0 $B pull --to B || return 1
@@ -3030,7 +3030,7 @@ itemof5() { # (#1094 SEC) HEAD naming a failed push's snapshot (missing a file t
 itemof6() { # (#1094 Codex) a commit made on top of a failed push's snapshot keeps its depth: with history S1 -> S2 -> F
             # (failed push) -> C (a later commit adding a file) and HEAD damaged, repair-head chooses C, not S2 (which
             # would make the next pull --delete remove C's file)
-  [ "$(id -u)" != 0 ] || { echo "(of6) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of6) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g c chosen
   echo two > A/two && expect 0 $B push A || return 1
@@ -3053,7 +3053,7 @@ itemof6() { # (#1094 Codex) a commit made on top of a failed push's snapshot kee
 
 itemof7() { # (#1094 Codex) repair-head --snapshot counts a failed push's snapshot when matching a prefix: a prefix naming
             # it and a complete one is ambiguous (exit 1, nothing applied), and one naming only it is refused
-  [ "$(id -u)" != 0 ] || { echo "(of7) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of7) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g n rc
   good=$(s3 get HEAD | python3 -c 'import json,sys; print(json.load(sys.stdin)["snapshot"])')
@@ -3096,7 +3096,7 @@ PY
 itemof8() { # (#1094 Codex) a folder that last matched a failed push's snapshot (pulled from it by an older client) lacks
             # its missing file: once HEAD is repaired, sync with both sides changed, push --keep-both and push --force
             # are refused (exit 1) and HEAD keeps the file
-  [ "$(id -u)" != 0 ] || { echo "(of8) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of8) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g rc cmd g2
   partial_head || return 1
@@ -3115,7 +3115,7 @@ itemof8() { # (#1094 Codex) a folder that last matched a failed push's snapshot 
 
 itemof9() { # (#1094 Codex and SEC) a checkout pulled from a failed push's snapshot that is still HEAD (by an older client)
             # can't push a child of it: push and push --force exit 5, HEAD doesn't move
-  [ "$(id -u)" != 0 ] || { echo "(of9) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of9) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g rc cmd
   partial_head || return 1
@@ -3130,7 +3130,7 @@ itemof9() { # (#1094 Codex and SEC) a checkout pulled from a failed push's snaps
 
 itemof10() { # (#1094 Codex) a sub-path push while HEAD names a failed push's snapshot is refused before its backup stores
              # anything (exit 5, no new snapshot)
-  [ "$(id -u)" != 0 ] || { echo "(of10) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of10) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g rc n0
   expect 0 $B pull d --to S || return 1
@@ -3146,7 +3146,7 @@ itemof11() { # (#1094) a HEAD naming a failed push's snapshot, against folders t
              # whole folder with that base and no changes, sync and pull of sub-path folders each exit 5 and change
              # nothing; the sub-path folder still knows what it matched, and syncs once HEAD is repaired. And the
              # repaired HEAD's generation is past the failed push's place in history, with HEAD unreadable too
-  [ "$(id -u)" != 0 ] || { echo "(of11) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of11) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g rc cmd
   mkdir A/e && echo e > A/e/f && expect 0 $B push A || return 1
@@ -3176,7 +3176,7 @@ itemof12() { # (#1094 Codex, TESTS) a check that couldn't read the snapshot it c
              # push's snapshot by an older client isn't pushed when that snapshot is there but the storage refuses it, or its
              # second read fails too: neither while HEAD names it, nor, with --force, once HEAD is the good one and only
              # the folder's base is it
-  [ "$(id -u)" != 0 ] || { echo "(of12) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of12) skipped as root"; return 77; }
   needhooks || return 1
   local good bad g rc h f step
   # (refused WHAT ARGS...: exit 1 with the reason, and HEAD stays)
@@ -3195,11 +3195,31 @@ itemof12() { # (#1094 Codex, TESTS) a check that couldn't read the snapshot it c
   s3 put HEAD good.head && h=$(s3 get HEAD) && refused "a base" --force
 }
 
+itemof14() { # a HEAD without an index list (an older client's) that names a failed push's snapshot: a writer says HEAD is the
+             # problem (exit 5), and repair-head puts no other snapshot in its place, dry run and --apply alike: a person decides
+  [ "$(id -u)" != 0 ] || { echo "(of14) skipped as root"; return 77; }
+  needhooks || return 1
+  local good bad rc cmd
+  good=$(snapids)
+  echo s > A/secret && chmod 000 A/secret
+  SBCLOUD_TEST_OLD_CLIENT=1 $SBH push A > of.out 2> of.err && { fail "the push with an unreadable file succeeded"; return 1; }
+  chmod 600 A/secret; bad=$(snapids | grep -v "^$good\$")
+  [ "$(echo "$bad" | grep -c .)" = 1 ] || { fail "not one more snapshot after the failed push"; return 1; }
+  sethead "{\"snapshot\": \"$bad\", \"generation\": 9, \"host\": \"h\", \"time\": 1}" || return 1
+  for cmd in "push A" "push A --force" "sync A" "rm x"; do
+    $B $cmd > of.out 2> of.err; rc=$?
+    [ $rc = 5 ] && same_head head.new || { tail -n 2 of.err; fail "$cmd exited $rc, wanted 5 and HEAD as it was"; return 1; }
+  done
+  for cmd in "repair-head" "repair-head --apply" "repair-head --apply --snapshot $good"; do
+    $B --json $cmd > rh.json 2> rh.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget rh.json error)" = head-without-index-list ] && same_head head.new || { tail -n 2 rh.err; fail "${cmd%% --snapshot*} exited $rc, error $(jget rh.json error): wanted 1, head-without-index-list and HEAD as it was"; return 1; }
+  done
+}
 itemof13() { # (#1094 ops) the manual way out the README gives when the failed push's snapshot is the volume's only one and
              # HEAD names it: push (--force too), pull and sync exit 5 and repair-head has nothing to choose; with HEAD
              # removed the volume is fresh, the next push of the folder whose push failed is its first, and another folder
              # pulls every file. A folder an older client pulled from that HEAD lacks a file: it isn't that first push
-  [ "$(id -u)" != 0 ] || { echo "(of13) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(of13) skipped as root"; return 77; }
   needhooks || return 1
   local bad rc cmd
   export SBCLOUD_NAME=$SBCLOUD_NAME-only; expect 0 $B init || return 1
@@ -3724,7 +3744,7 @@ itemem7() { # (#1271) what a push or a merge has put in HEAD is what a folder th
 }
 itemem8() { # (#1271) a disk often goes away as a file that can't be read, or no space: whatever stops a command, the next sync doesn't take
             # what is missing in its mount point as deleted
-  [ "$(id -u)" != 0 ] || { echo "(em8) skipped as root"; return 0; }
+  [ "$(id -u)" != 0 ] || { echo "(em8) skipped as root"; return 77; }
   local how flag g pid i; needhooks || return 1
   for flag in "" --fail-on-empty; do
     for how in "C push unread" "C sync unread" "C keep unread" "S push unread" "S sync unread" "C sync both" "S sync both" "C sync space" "S sync space" "C pull space" "S pull space"; do
@@ -5711,6 +5731,12 @@ itemnb2() { # a folder that records no base (its version was forgotten): gone, i
   expect 0 $B pull --to Q && cmp A/x Q/x && expect 0 $B status Q && nobase2 || { fail "a pull into a folder with files and no base"; return 1; }
   rm -rf Q; $B --json sync Q > nb.json 2> nb.err; rc=$?
   [ $rc = 1 ] && [ "$(jget nb.json refused)" = folder-gone ] && [ ! -e Q ] && [ "$(gen)" = "$g" ] || { tail -n 2 nb.err; fail "sync of a gone folder without a base exited $rc, refused $(jget nb.json refused), HEAD $g -> $(gen)"; return 1; }
+  # (--delete-gone neither: which files were its can't be told. It isn't offered)
+  ! grep -q -- "--delete-gone" nb.err || { fail "the refusal offers --delete-gone: $(cat nb.err)"; return 1; }
+  local c; for c in "sync Q --delete-gone" "sync Q --delete-gone --plan"; do
+    $B --json $c > nb.json 2> nb.err; rc=$?
+    [ $rc = 1 ] && [ "$(jget nb.json refused)" = folder-gone ] && [ ! -e Q ] && [ "$(gen)" = "$g" ] || { tail -n 2 nb.err; fail "$c without a base exited $rc, refused $(jget nb.json refused), HEAD $g -> $(gen)"; return 1; }
+  done
   expect 0 $B pull --plan --to Q && [ ! -e Q ] || { fail "a plan of its pull failed or made it"; return 1; }
   expect 0 $B pull --to Q && cmp A/x Q/x || { fail "the pull into it differs"; return 1; }
   nobase2 && echo mine > Q/mine && expect 0 $B sync Q || return 1
@@ -7211,6 +7237,19 @@ itemrt7() { # one prune per volume: a second --apply finds the lease held (exit 
   expect 0 $B pull --to P || return 1
 }
 
+itemrt26() { # a push with no change while a prune writes HEAD again with another index list: nobody committed, so it isn't stale
+             # (exit 0, unchanged), and its marker and its folder's record are as after any such push. (Another commit: nc2)
+  needhooks || return 1
+  pushes 2 || return 1
+  local g; g=$(gen)
+  SBCLOUD_TEST_HOOK=push-unchanged:no-such-file SBCLOUD_TEST_HOOK_SLEEP_MS=5000 $SBH --json push A > nc.json 2> nc.err &
+  local ap=$! rc
+  sleep 2; s3 get HEAD > head.old && python3 -I -c 'import json; h=json.load(open("head.old")); h["index"].reverse(); open("head.pruned","w").write(json.dumps(h,indent=1))' && s3 put HEAD head.pruned || { wait $ap; fail "writing HEAD again failed"; return 1; }
+  ! cmp -s head.old head.pruned || { wait $ap; fail "HEAD wasn't written as another object"; return 1; }
+  wait $ap; rc=$?
+  [ $rc = 0 ] && [ "$(jget nc.json unchanged)" = True ] || { tail -n 3 nc.err; fail "the no-change push exited $rc, wanted 0 ($(head -c 200 nc.json))"; return 1; }
+  same_head head.pruned && [ "$(gen)" = "$g" ] || fail "that push changed HEAD"
+}
 itemrt25() { # repair-head takes a snapshot's place in the history from what forget recorded, once the older ones' files are
              # gone: HEAD's own (the fifth) wins over a later push that lost HEAD long before it (the second)
   needhooks || return 1
@@ -7569,7 +7608,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rtm1 rtm2 rtm3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rtm1 rtm2 rtm3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -7581,4 +7620,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rtm1 rtm2 rtm3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rtm1 rtm2 rtm3})"

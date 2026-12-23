@@ -716,6 +716,12 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             None if incomplete.iter().any(|x| x.id.to_hex().to_string() == h.snapshot) => {
                 out.say(format!("HEAD: generation {}, names snapshot {}, from a push that failed (files it couldn't read are missing)", h.generation, short(&h.snapshot)));
                 out.put("head_found", serde_json::json!({"state": "incomplete", "snapshot": h.snapshot, "generation": h.generation}));
+                if h.index.is_empty() {
+                    out.put("applied", false);
+                    return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older \
+                        client) and a snapshot from a push that failed: it can't be migrated as it is, and no other \
+                        snapshot is published over it automatically. Nothing was written; a person decides"));
+                }
             }
             None => {
                 out.say(format!("HEAD: generation {}, names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)));

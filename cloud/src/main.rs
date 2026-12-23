@@ -1169,7 +1169,7 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         }
         let cur = read_head(&s.op, repair::repo_dir_of(s.c), || Ok(true))?;
         let Some(c) = cur.head.as_ref() else { return Ok(Published::Lost) };
-        if c.snapshot != b.snapshot || c.generation != b.generation || c.host != b.host || c.time != b.time {
+        if !same_version(c, b) {
             return Ok(Published::Lost);
         }
         if !repair::snapshot_exists(s, &b.snapshot)? || !repair::snapshot_exists(s, &new.snapshot)? {
@@ -1423,15 +1423,23 @@ fn index_only_rewrite_hook(op: &opendal::Operator, attempt: u32) {
 #[cfg(not(feature = "test-index-hooks"))]
 fn index_only_rewrite_hook(_: &opendal::Operator, _: u32) {}
 
-/// Whether HEAD is still the object this command read (`etag`; `None`: no HEAD then).
-fn head_is(op: &opendal::Operator, etag: Option<&str>) -> Result<bool> {
-    rt().block_on(async {
-        match op.stat("HEAD").await {
-            Ok(m) => Ok(etag.is_some() && m.etag() == etag),
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(etag.is_none()),
-            Err(e) => Err(anyhow!("HEAD: {e}")),
-        }
-    })
+/// The same version of the volume in both: a prune writes HEAD again with another index list, and nothing else of it changed.
+fn same_version(a: &Head, b: &Head) -> bool {
+    a.snapshot == b.snapshot && a.generation == b.generation && a.host == b.host && a.time == b.time
+}
+
+/// Whether HEAD still names the version this command read: the same object, or a prune wrote it again meanwhile, with
+/// another index list. (For a command that commits nothing: one that publishes looks at the list too, `publish_head`)
+fn head_is(op: &opendal::Operator, read: &HeadRef) -> Result<bool> {
+    let meta = rt().block_on(op.stat("HEAD"));
+    match meta {
+        Ok(m) if read.etag.is_some() && m.etag() == read.etag.as_deref() => Ok(true),
+        Err(e) if e.kind() != opendal::ErrorKind::NotFound => Err(anyhow!("HEAD: {e}")),
+        _ => Ok(match (read_head_inner(op)?.head, &read.head) {
+            (Some(now), Some(then)) => same_version(&now, then),
+            (now, then) => now.is_none() && then.is_none(),
+        }),
+    }
 }
 
 /// Ok(false): someone moved HEAD first (412).
@@ -3351,7 +3359,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             //  if another client committed since this push read it, the push is stale (exit 3), as a lost write is.
             //  Success would report a HEAD that is no longer HEAD, #1051 Codex)
             test_hook("push-unchanged", dir, None);
-            if !head_is(&s.op, h.etag.as_deref())? {
+            if !head_is(&s.op, h)? {
                 return Ok(Err(Stale(format!(
                     "someone pushed first (while we checked for changes): {} matches HEAD {} as it was, but HEAD has moved \
                      since. Run sync.", dir.display(), short(hsnap)))));
@@ -3410,6 +3418,8 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
 enum NoFiles {
     /// `sync` of a synced folder that is gone (`from`: a sub-path folder's place in the volume)
     Gone { dir: PathBuf, from: Option<String> },
+    /// The same, of one that records no version that it matched: what it had can't be told
+    GoneNoBase(PathBuf),
     /// A folder that was removed while a push read it
     Removed(PathBuf),
     /// An empty one, with --fail-on-empty
@@ -3421,7 +3431,7 @@ enum NoFiles {
 impl NoFiles {
     fn kind(&self) -> &'static str {
         match self {
-            NoFiles::Gone { .. } | NoFiles::Removed(_) => "folder-gone",
+            NoFiles::Gone { .. } | NoFiles::GoneNoBase(_) | NoFiles::Removed(_) => "folder-gone",
             NoFiles::Empty(_) | NoFiles::Swapped(_) => "empty-folder",
         }
     }
@@ -3436,6 +3446,10 @@ impl std::fmt::Display for NoFiles {
                     isn't mounted, mount it. To get the files back: `sb-cloud pull {from}--to {d}`. To remove them from the \
                     volume: `sb-cloud sync {d} --delete-gone`")
             }
+            NoFiles::GoneNoBase(d) => write!(f, "{0} was synced here before and is gone, and HEAD has files. The version it last \
+                matched isn't known any more (it was removed from the volume's history, say), so neither is which files were its: \
+                nothing was done. If its disk isn't mounted, mount it. To get the files back: `sb-cloud pull --to {0}`; then what \
+                isn't wanted can be deleted there, and the folder synced", d.display()),
             NoFiles::Removed(d) => write!(f, "{} was removed while it was read", d.display()),
             NoFiles::Empty(d) => write!(f, "{} is empty, and the version it would replace has files: nothing was committed \
                 (--fail-on-empty). Is its disk mounted?", d.display()),
@@ -3447,6 +3461,16 @@ impl std::fmt::Display for NoFiles {
 }
 
 impl std::error::Error for NoFiles {}
+
+/// `--json` of a command that failed: whether that was for a folder without its files, and what else stopped it.
+fn put_stopped(e: &anyhow::Error, out: &mut Out) {
+    if let Some(r) = e.downcast_ref::<NoFiles>() {
+        out.put("refused", r.kind());
+    }
+    if let Some(why) = stopped_by(e) {
+        out.put("stopped_by", redact::scrub(&why));
+    }
+}
 
 fn fail_on_empty() -> bool {
     FAIL_ON_EMPTY.load(std::sync::atomic::Ordering::Relaxed)
@@ -3525,7 +3549,8 @@ fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
     let Some(head) = &s.head()?.head else { return Ok(None) };
     let root = f.prefix.as_ref().map_or_else(|| VOL.to_string(), |p| format!("{VOL}/{p}"));
     let deletes = with_trees!(s, r => has_entries(r, &head.snapshot, &root)?) && had_files(s, &f)?;
-    Ok(deletes.then(|| NoFiles::Gone { dir: path.to_path_buf(), from: f.prefix }))
+    let no_base = f.prefix.is_none() && f.base.is_empty();
+    Ok(deletes.then(|| if no_base { NoFiles::GoneNoBase(path.to_path_buf()) } else { NoFiles::Gone { dir: path.to_path_buf(), from: f.prefix } }))
 }
 
 /// Whether the version that a folder with state `f` last matched has files for it (one that can't be read is taken to).
@@ -5075,7 +5100,8 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     }
     let gone = gone(s, &path)?;
     let deletes = gone.is_some();
-    if let Some(gone) = gone.filter(|_| !delete_gone) {
+    // (--delete-gone removes what the folder had: not known, for one that records no version)
+    if let Some(gone) = gone.filter(|g| !delete_gone || matches!(g, NoFiles::GoneNoBase(_))) {
         return Err(gone.into());
     }
     none_gone_above(s, &path)?;
@@ -7433,6 +7459,8 @@ fn main() {
                         return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume",
                             h.generation, short(&h.snapshot))).into());
                     }
+                    // (and so is one that names a failed push's snapshot)
+                    refuse_incomplete_ids(c, Some(&h.snapshot), None)?;
                     return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older client): \
                         nothing was written. The volume's owner or the hub migrates it with `sb-cloud repair-head --apply`, \
                         while no writer runs"));
@@ -7549,18 +7577,14 @@ fn main() {
                 // (another command stopped by the volume's lease or the server's clock, repair-head --apply's among
                 //  them: the same fixed class (lease-held, lease-refused, lease-lost, ...), the message on stderr)
                 out.put("error", st.class);
+                put_stopped(&e, &mut out);
                 1
             } else {
                 out.put("error", redact::scrub(&e.to_string()));
                 if let Some(why) = credential_refusal(&full) {
                     out.put("credentials_refused", why);
                 }
-                if let Some(r) = e.downcast_ref::<NoFiles>() {
-                    out.put("refused", r.kind());
-                }
-                if let Some(why) = stopped_by(&e) {
-                    out.put("stopped_by", redact::scrub(&why));
-                }
+                put_stopped(&e, &mut out);
                 1
             }
         }
@@ -7962,6 +7986,16 @@ mod report_tests {
         let mut s = SnapshotFile::default();
         s.description = description;
         s
+    }
+
+    #[test]
+    fn a_command_stopped_twice_says_both() {
+        // (a stop with a class of its own, and then the folder was replaced: --json has the class, `refused` and why it stopped)
+        let e = prune::stop_err("base-not-in-head", "the base isn't in HEAD").context(NoFiles::Swapped("/d".into()));
+        assert_eq!(e.downcast_ref::<prune::Stop>().map(|s| s.class), Some("base-not-in-head"));
+        let mut out = Out { json: true, obj: Default::default(), opened: false };
+        put_stopped(&e, &mut out);
+        assert_eq!((out.obj["refused"].as_str(), out.obj["stopped_by"].as_str()), (Some("empty-folder"), Some("the base isn't in HEAD")));
     }
 
     #[test]

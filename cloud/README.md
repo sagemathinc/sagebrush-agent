@@ -80,7 +80,8 @@ incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repai
 **A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
 is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
 folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes them from the volume (exit 4, nothing
-removed, when one of them changed there since). `push` of a
+removed, when one of them changed there since). When the version it last matched isn't known any more (`forget` removed it from the
+history, say), `--delete-gone` is refused in the same way: which files were its can't be told. `push` of a
 folder that isn't there always fails. One that is removed while it is read is refused, except when it was listed whole before that
 and every file could still be read: the version is complete then, and can be pushed.
 
@@ -377,7 +378,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   through the intact index files only (all their packs stored at their size), so a file naming a gone pack can't make a
   good snapshot fail (`index_not_intact` lists the others). With `--snapshot`, the snapshots newer than it that fail
   verification are left out of the list exactly as in the dry run. A HEAD with no list naming a snapshot the volume
-  doesn't have is refused (`head-without-index-list`) by the dry run and `--apply` alike. Before its write,
+  doesn't have, or an incomplete one, is refused (`head-without-index-list`) by the dry run and `--apply` alike. Before its write,
   `--apply` verifies the chosen snapshot in full against exactly that list, whatever `--verify` says (a dry run
   verifies at the level asked, so a dry run at `--verify=index` can pass where `--apply` then stops); a failure is
   `index-damaged`, nothing written. Where a blob or tree has two stored copies and one is corrupt, which copy a verify

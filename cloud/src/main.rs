@@ -740,6 +740,17 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
     })
 }
 
+/// Whether HEAD is still the object this command read (`etag`; `None`: no HEAD then).
+fn head_is(op: &opendal::Operator, etag: Option<&str>) -> Result<bool> {
+    rt().block_on(async {
+        match op.stat("HEAD").await {
+            Ok(m) => Ok(etag.is_some() && m.etag() == etag),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(etag.is_none()),
+            Err(e) => Err(anyhow!("HEAD: {e}")),
+        }
+    })
+}
+
 /// Ok(false): someone moved HEAD first (412).
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
     progress::phase("commit");
@@ -831,6 +842,11 @@ struct FolderState {
     /// (a pull that didn't finish, or an older CLI's state): push, sync and status refuse, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_base: Option<String>,
+    /// When the last push that found the folder equal to `base`'s snapshot began its backup. That push read every file whose
+    /// mtime was too close to the snapshot's own backup to trust, so from then on only a later mtime is
+    /// (see `backup_at_in`): otherwise such a file, never committed again, would be read by every push that changes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unchanged_at: Option<String>,
 }
 
 /// The folder state format written by this CLI (see [`FolderState::state_version`]).
@@ -1260,7 +1276,7 @@ fn backup(s: &Session, dir: &Path, parent: Option<&str>, plan: bool, hash: bool)
 
 /// A backup of `dir` stored at volume path `root` (a sub-path folder's `/volume/<prefix>`, #899 part 2).
 fn backup_at(s: &Session, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
-    with_ids!(s, r => backup_at_in(s, r, dir, root, parent, plan, hash))
+    with_ids!(s, r => backup_at_in(s, r, dir, root, parent, plan, hash, false))
 }
 
 /// How many packs the repository's index files name (not counting those marked for deletion, which no backup reuses)
@@ -1331,13 +1347,25 @@ fn has_fast_pull_state(s: &Session, dir: &Path) -> bool {
 }
 
 fn backup_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
-    backup_at_in(s, repo, dir, VOL, parent, plan, hash)
+    backup_at_in(s, repo, dir, VOL, parent, plan, hash, false)
+}
+
+/// A push's backup: as [`backup_in`], but a snapshot whose tree equals the parent's (HEAD's) isn't written (#1050). The
+/// returned snapshot then has no id ([`unchanged`]), and the push commits nothing.
+fn backup_in_unless_unchanged<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, parent: Option<&str>, hash: bool) -> Result<SnapshotFile> {
+    backup_at_in(s, repo, dir, VOL, parent, false, hash, true)
+}
+
+/// Whether a backup made with `skip_if_unchanged` found the tree equal to its parent's and wrote no snapshot.
+fn unchanged(snap: &SnapshotFile) -> bool {
+    snap.id == rustic_core::repofile::SnapshotId::default()
 }
 
 /// `backup_in`, with the folder stored at volume path `root` (`VOL`, or `VOL/<prefix>` for a sub-path folder): the
 /// parent's tree at that path is the comparison. A sub-path folder keeps no local index, so nothing is trusted by
 /// record there: every file that looks changed is read.
-fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool) -> Result<SnapshotFile> {
+#[allow(clippy::too_many_arguments)]
+fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, dir: &Path, root: &str, parent: Option<&str>, plan: bool, hash: bool, skip_unchanged: bool) -> Result<SnapshotFile> {
     // (a clock probe this CLI made and a crash left behind is never backed up as one of the person's files, nor counted
     //  as a change (#884): removed first, by its recorded name only, on every backup path, dry or resumed)
     #[cfg(unix)]
@@ -1357,13 +1385,19 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     match parent {
         Some(p) => {
             opts.parent_opts.parents = vec![p.to_string()];
+            // (an older client stored a snapshot in any case)
+            opts.parent_opts.skip_if_unchanged = skip_unchanged && !plan && !old_client();
             let psnap = snapshot(repo, p)?;
             opts.parent_opts.racy_since = if hash {
                 // (the earliest time, not the Unix epoch: a file can carry an mtime before 1970)
                 Some(jiff::Timestamp::MIN)
             } else {
                 // (2 s before the scan began: file timestamps come from a coarse kernel clock, up to a tick behind)
-                psnap.summary.as_ref().map(|m| m.backup_start.timestamp() - jiff::SignedDuration::from_secs(2))
+                // (or before a later push's that found the folder equal to this snapshot: it read those files again)
+                let again = folder_state(s.c, dir).filter(|f| root == VOL && f.base == p)
+                    .and_then(|f| f.unchanged_at?.parse::<jiff::Timestamp>().ok());
+                psnap.summary.as_ref().map(|m| m.backup_start.timestamp().max(again.unwrap_or(jiff::Timestamp::MIN))
+                    - jiff::SignedDuration::from_secs(2))
             };
             if let Some(f) = folder_state(s.c, dir) {
                 // (a stamp only where pulls keep no local index (not unix), only from a state this CLI wrote (#804),
@@ -1413,6 +1447,15 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     if let Some(k) = &skips {
         snap.description = Some(k.description());
     }
+    // (HEAD's record of the files it left out is part of what it says: a push whose record differs commits, though the
+    //  tree is the same (a file now over the limit is kept at HEAD's version, or wasn't in HEAD at all))
+    if let (true, Some(p)) = (opts.parent_opts.skip_if_unchanged, parent) {
+        opts.parent_opts.skip_if_unchanged = snapshot(repo, p)?.description == snap.description;
+    }
+    // (a folder that is empty now has no file for the index to vouch for: the wrapper, whose snapshot has the volume's root.
+    //  Without this each push of an empty pulled folder left a snapshot without /volume on create-only storage, #1051 Codex.
+    //  Only a shortcut: a folder emptied from here on is still found by the walk, below)
+    let restored = restored.filter(|_| root != VOL || !std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none()));
     test_hook("after-skip-plan", dir, None);
     unit_hook("before-archive", dir);
     // (the backup through the wrapper (see KeepSkipped): the skipped files kept or left out, and, for a whole folder,
@@ -2307,14 +2350,14 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
                    needs an index repair that can rewrite index files");
         }
         let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
-        backup_in(s, &fresh, &dir, hs.as_deref(), false, hash)?
+        backup_in_unless_unchanged(s, &fresh, &dir, hs.as_deref(), hash)?
     } else {
         // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size
         //  limit with --fail-on-skip; the next push then needs no index repair)
         source_root(&dir)?;
         if let Some(d) = marker.parent() { let _ = private_dir(d); }
         let _ = std::fs::write(&marker, b"");
-        match backup(s, &dir, hs.as_deref(), false, hash) {
+        match with_ids!(s, r => backup_in_unless_unchanged(s, r, &dir, hs.as_deref(), hash)) {
             Ok(snap) => snap,
             Err(e) => {
                 if e.downcast_ref::<FileReport>().is_some_and(|r| r.kind == ReportKind::Skipped) {
@@ -2325,6 +2368,37 @@ fn push(s: &Session, dir: &Path, plan: bool, force: bool, hash: bool, out: &mut 
         }
     };
     let _ = std::fs::remove_file(&marker);
+    // (nothing changed since HEAD: the backup wrote no snapshot, and HEAD stays as it is (#1050). The folder matches HEAD,
+    //  so it is recorded as its base, as a pull would: with --force from another base, the folder now equals HEAD)
+    if unchanged(&snap) {
+        if let (Some(hh), Some(hsnap)) = (h.head.as_ref(), hs.as_deref()) {
+            // (nothing is committed, so no conditional write says whether HEAD moved meanwhile: HEAD is read again, and
+            //  if another client committed since this push read it, the push is stale (exit 3), as a lost write is.
+            //  Success would report a HEAD that is no longer HEAD, #1051 Codex)
+            test_hook("push-unchanged", &dir, None);
+            if !head_is(&s.op, h.etag.as_deref())? {
+                return Ok(Err(Stale(format!(
+                    "someone pushed first (while we checked for changes): {} matches HEAD {} as it was, but HEAD has moved \
+                     since. Run sync.", dir.display(), short(hsnap)))));
+            }
+            // (the backup compared the folder with HEAD's snapshot as the local cache holds it: the snapshot itself
+            //  must still be in the volume, or HEAD names one that is gone, a HEAD problem (exit 5), as every command
+            //  reading it reports. Success here would hide it, #1051 Codex)
+            if !repair::snapshot_exists(s, hsnap)? {
+                return Err(HeadProblem(format!("HEAD names snapshot {}, which isn't in the volume", short(hsnap))).into());
+            }
+            // (every push registers its folder's base, the unchanged one too: set_state refreshes bases/<client>.json's
+            //  time and writes it again if it is gone, so retention keeps an active folder's base, #1051 Codex)
+            let unchanged_at = snap.summary.as_ref().map(|m| m.backup_start.timestamp().to_string());
+            set_state(s.c, &dir, FolderState { base: hsnap.to_string(), unchanged_at, ..Default::default() })?;
+            report_skips(out);
+            out.say(format!("{} matches HEAD {} (generation {}): nothing to push", dir.display(), short(hsnap), hh.generation));
+            out.put("unchanged", true);
+            out.put("summary", &snap.summary);
+            out.put("head", hh);
+            return Ok(Ok(()));
+        }
+    }
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
     let index = repo_index_ids(s)?;
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
@@ -6256,7 +6330,7 @@ mod repo_tests {
         fn backup(&self, dir: &Path, parent: Option<&str>) -> Result<SnapshotFile> {
             let repo = self.repo();
             let s = self.session(parent, None);
-            backup_at_in(&s, &repo, dir, VOL, parent, false, false)
+            backup_at_in(&s, &repo, dir, VOL, parent, false, false, false)
         }
         /// The snapshot's entries below /volume, as (path, "file" | "dir" | "link"), in order.
         fn entries(&self, id: &str) -> Vec<(String, &'static str)> {

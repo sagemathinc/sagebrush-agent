@@ -38,7 +38,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | | |
 |---|---|
 | `init` | create the repository (idempotent) |
-| `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it; unreadable and too-large files are listed (see below) |
+| `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it. When DIR's tree and its record of too-large files equal HEAD's, nothing is committed: no snapshot, HEAD unchanged, exit 0, `--json` `unchanged: true` (a folder just restored from HEAD still differs in its ctimes and inodes, so its first push commits once). Unreadable and too-large files are listed (see below) |
 | `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
 | `sync DIR [--plan] [--hash]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
@@ -108,8 +108,9 @@ A file is unchanged if its size, mtime, ctime and inode all match its node in HE
 - **Permissions:** a change of permission bits alone counts as a local change, so `sync` pushes it (or merges it).
 - **Racy files (git's rule):** a file whose recorded mtime is within 2 s of, or after, the start of the scan that
   recorded it might have been written again in the same timestamp tick, with the same size and mtime. Such files are
-  always re-read and hashed, and count as changed only if their content differs. This costs almost nothing, because
-  only files written just before a push are racy.
+  re-read and hashed, and count as changed only if their content differs. This costs almost nothing, because
+  only files written just before a push are racy, and a push that finds nothing changed, begun more than 2 s after
+  the file was written, has re-read it: later pushes trust it.
 - **`--hash`** re-reads and hashes every file, for when you don't trust the metadata at all.
 - **A no-op `sync` skips the backup when it can prove nothing changed** (opt-in with `--fast-sync`; by default every sync runs the backup, until the shortcut also checks device boundaries and the index's contents, #736). One single-threaded walk beside the
   base snapshot's listing checks that every entry exists with the same type, mode and symlink target. Every file

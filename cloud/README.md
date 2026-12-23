@@ -107,6 +107,8 @@ record, and the next `sync` refuses it as gone.
 of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. HEAD and the record are written one after the other,
 too: a push or merge that is killed between the two leaves the record of the version before. So a program that syncs a disk that can go away
 should always pass `--fail-on-empty`.
+A `pull` of the whole volume into a folder with files reads the folder's record just before it opens the folder: if the folder is
+replaced between the two and that pull then stops part-way, the old record can stay on the other folder.
 
 A disk that goes away often leaves an empty folder in its place. If that happens while a command works on it, then with `--fail-on-empty`
 the empty folder isn't filled, and the record stays for the disk (exit 1, `refused` is `empty-folder`; a `push` that HEAD has already: exit

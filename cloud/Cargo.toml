@@ -43,3 +43,7 @@ test-loopback-http = []
 test-upload-hooks = []
 # (the local index's fault hooks for its live tests; never in a release build)
 test-index-hooks = ["test-upload-hooks"]
+
+# (the static build's memory allocator, see src/main.rs)
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

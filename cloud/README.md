@@ -339,3 +339,16 @@ three-way against the folder's base:
 
 `cargo build --release`. rustic_core comes from sagemathinc/rustic_core, branch `sbcloud` (pinned by rev): racy
 parents, tree edits, the three-way merge with rename following, tree diff, and loading the index from given ids.
+
+**A static Linux build that anyone can check:** `scripts/backup-build.sh OUT cloud` makes one program that needs no system libraries. The same
+commit gives the same bytes in any directory, since Rust, gcc, musl and binutils are pinned. On Ubuntu 24.04 (x86-64), from the repository's
+root:
+
+    rustup toolchain install 1.99.0 --profile minimal && rustup target add --toolchain 1.99.0 x86_64-unknown-linux-musl
+    sudo scripts/apt-install.sh musl-tools
+    sudo scripts/pin-binutils.sh   # replaces the system's binutils by the pinned version and holds it: use a container or a throwaway VM
+    cargo fetch --locked --manifest-path cloud/Cargo.toml
+    scripts/backup-build.sh OUT cloud
+
+The workflow `cloud-release` does this twice for a commit of `main`, compares the two, and gives the program with its SHA-256 (kept 7 days). The
+static program uses mimalloc, since musl's allocator makes a push much slower.

@@ -7,6 +7,11 @@
 //! (required). SBCLOUD_VID (instead of SBCLOUD_NAME): a volume the browser wrote, at v/<vid>/, read-only (#900).
 //! Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first), 4 both changed.
 
+/// The static build's allocator: musl's own has one lock for all threads, and a push with it took about 1.4 times as long.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod index;
 mod progress;
 mod keyring;

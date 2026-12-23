@@ -124,3 +124,28 @@ test("a relative <out> is taken from the caller's directory, not the source root
   assert.equal(readFileSync(join(caller, "out/bin"), "utf8"), "built");
   assert.equal(existsSync(join(x.root, "out/bin")), false, "never in the source root");
 });
+
+test("the second argument chooses the crate: backup unless it says cloud, and nothing else", () => {
+  // A mock cargo that writes its arguments, and the binary that --bin names.
+  const mock = (x) => exe(join(x.cargoHome, "bin/cargo"), `printf '%s\n' "$@" > '${x.log}'
+while [ $# -gt 0 ]; do [ "$1" = --bin ] && bin=$2; shift; done
+mkdir -p "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release" && printf %s "$bin" > "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/$bin"`);
+  const run = (x, ...args) => spawnSync("sh", [join(x.root, "scripts/backup-build.sh"), ...args], {
+    env: { PATH: process.env.PATH, HOME: x.home, CARGO_HOME: x.cargoHome, RUSTUP_HOME: join(x.home, ".rustup") }, cwd: x.w, encoding: "utf8" });
+  for (const [args, crate, bin] of [[[], "backup", "sagebrush-agent-backup"], [["backup"], "backup", "sagebrush-agent-backup"], [["cloud"], "cloud", "sb-cloud"]]) {
+    const x = world();
+    mock(x);
+    const r = run(x, "out", ...args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(join(x.w, "out"), "utf8"), bin);
+    const a = readFileSync(x.log, "utf8").split("\n");
+    assert.equal(a[a.indexOf("--manifest-path") + 1], join(x.root, crate, "Cargo.toml"));
+    for (const flag of ["--locked", "--offline", "--release"]) assert.ok(a.includes(flag), flag);
+  }
+  for (const args of [[], ["out", "launcher"], ["out", ""], ["out", "cloud", "x"]]) {
+    const x = world();
+    mock(x);
+    assert.equal(run(x, ...args).status, 2, JSON.stringify(args));
+    assert.equal(existsSync(x.log), false, "cargo never ran");
+  }
+});

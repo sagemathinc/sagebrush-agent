@@ -2,11 +2,12 @@
 # CI for cloud/ (sb-cloud and cloud/search), with no R2 bucket and no secret: the unit tests, the release binary's hygiene, and the
 # codex-final rows that need no DEV bucket, against SeaweedFS on loopback with throwaway credentials (#1010).
 #   WEED=<path to the pinned weed, scripts/fetch-test-s3.sh> cloud/tests/ci.sh
-# Every row in CI_ITEMS must print "ok"; a row that skips, or is missing, fails the job. Rows that need R2 run on the
+# Every row in CI_ITEMS and CI_SLOW must print "ok"; a row that skips, or is missing, fails the job. Rows that need R2 run on the
 # review VMs and in the DEV suite (tests/codex-final.sh with SBCLOUD_CREDS for DEV).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CI_ITEMS="md1 ct1 ct2 ct3 ct4"
+CI_SLOW="em6 em7 em8 em9 em10 em11" # (minutes each, mostly waiting: run at the same time, after the others)
 WEED=${WEED:?set WEED to the pinned weed binary (scripts/fetch-test-s3.sh)}
 die() { echo "cloud ci: $*" >&2; exit 1; }
 
@@ -41,9 +42,13 @@ printf 'access_key_id=%s\nsecret_access_key=%s\ns3_endpoint=http://127.0.0.1:183
 chmod 600 "$W/creds"
 
 # (both binaries the hooks build: only it may use a plain-HTTP loopback endpoint)
-out=$(SBCLOUD_CREDS=$W/creds SBCLOUD_BUCKET=sbci SB=$H SBH=$H ITEMS="$CI_ITEMS" bash tests/codex-final.sh 2>&1) || { echo "$out"; die "codex-final failed"; }
-echo "$out"
-for i in $CI_ITEMS; do
+rows() { SBCLOUD_CREDS=$W/creds SBCLOUD_BUCKET=sbci SB=$H SBH=$H ITEMS="$1" bash tests/codex-final.sh > "$W/rows.$2" 2>&1; }
+rows "$CI_ITEMS" 0 || { cat "$W/rows.0"; die "codex-final failed"; }
+pids=; for i in $CI_SLOW; do rows "$i" "$i" & pids="$pids $!"; done
+bad=; for p in $pids; do wait "$p" || bad=1; done
+out=$(cat "$W"/rows.*); echo "$out"
+[ -z "$bad" ] || die "codex-final failed"
+for i in $CI_ITEMS $CI_SLOW; do
   grep -qx "ok   ($i)" <<<"$out" || die "row $i didn't run to ok (skipped or missing)"
   # (a row that skipped part of itself, saying so, and then printed ok, still skipped: any line saying "skip" that
   #  names the row as a word fails, in each form the rows use: "(v9) skipped: ...", "(dm1) as root: skipped",
@@ -51,4 +56,4 @@ for i in $CI_ITEMS; do
   skips=$(grep -i 'skip' <<<"$out" | grep -E "(^|[^A-Za-z0-9])$i([^A-Za-z0-9]|\$)" || true)
   [ -z "$skips" ] || die "row $i skipped: $(head -n 1 <<<"$skips")"
 done
-echo "cloud ci: PASS ($CI_ITEMS)"
+echo "cloud ci: PASS ($CI_ITEMS $CI_SLOW)"

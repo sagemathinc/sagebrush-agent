@@ -70,16 +70,19 @@ pub struct Code {
 }
 
 /// What a pasted code says. White space around it is dropped; what isn't exactly a code is refused, and none of it repeated.
+/// (Its secrets are overwritten when they are dropped, but not what HKDF and HMAC keep while they work, nor the text that the
+/// caller read.)
 pub fn read_code(text: &str) -> Res<Code> {
     let bad = "that isn't a whole Sagebrush code: copy it again from the browser";
-    let text = text.trim();
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
     let (prefix, rest) = match text.split_once('-') {
         Some((p @ ("sb1" | "sbdev1"), r)) if r.len() == 62 && r.is_ascii() => (p, r),
         _ => return no("bad_code", bad),
     };
     let (body, check) = rest.split_at(58);
     let Some(bytes) = unbase32(body, 36) else { return no("bad_code", bad) };
-    if base32(&sha256(format!("sagebrush.e2e.cli-code.v1\n{prefix}\n{body}").as_bytes()))[..4] != *check {
+    let checked = Zeroizing::new(format!("sagebrush.e2e.cli-code.v1\n{prefix}\n{body}"));
+    if base32(&sha256(checked.as_bytes()))[..4] != *check {
         return no("bad_code", bad);
     }
     let aud = AUDIENCES[usize::from(prefix == "sbdev1")];
@@ -140,7 +143,8 @@ impl Channel {
         self.took(&text)?;
         Ok(text)
     }
-    /// The browser's next message. One that is refused changes nothing: the true one still opens.
+    /// The browser's next message. (One that is refused changes nothing here. [`Asked`] and [`Shown`] are gone after one
+    /// all the same: the exchange ends, and a new code begins another.)
     fn open(&mut self, text: &str) -> Res<Value> {
         let bad = "not a message of this exchange";
         let n = self.n + 1;
@@ -243,20 +247,33 @@ pub struct Shown {
     keys: Keys,
     record: Value,
     aud: &'static str,
+    /// the account as the site and as its key chain names it
+    site_account: String,
     account: String,
     browser: Value,
     head: (u64, String),
     channel: Channel,
 }
-/// Everything is checked: the answer may go out, once the keys are safely stored.
+/// Everything is checked but one thing that only the person knows: that the account is theirs. (A code that somebody else sent
+/// them adds this device to the other one's account, and what they push goes there.)
 pub struct Ready {
-    /// message 5
-    pub answer: String,
+    /// the account that the code is for, by the site's own id. The person is shown it, with the e-mail address that the server
+    /// gives for it
+    pub site_account: String,
+    answer: String,
+    joining: Joining,
+}
+/// This device while its add isn't on the key chain yet. Every part of it is in the device's file before the answer goes out, so
+/// that another run can finish it: nothing else may use the file until [`Joining::joined`] said yes.
+pub struct Joining {
     pub keys: Keys,
-    record: Value,
-    aud: &'static str,
-    account: String,
-    state: State,
+    /// what the device calls itself
+    pub name: String,
+    pub aud: String,
+    /// the account, as its key chain names it
+    pub account: String,
+    /// the chain's head that was checked: this device's add is the entry after it
+    pub pin: Pin,
 }
 
 /// Begin: message 1. `nonce`: 32 random bytes. `name`: what the device calls itself, in the account's list.
@@ -289,7 +306,7 @@ impl Asked {
         let digits = digits(&self.code.session, &self.record, &o["device"], &self.nonce, &unb64n(&o["nE"])?)?;
         let m3 = self.channel.seal(&json!({ "v": 1, "nN": b64(&self.nonce) }))?;
         let account = chain_account(&self.code.account);
-        Ok((Shown { digits, keys: self.keys, record: self.record, aud: self.code.aud, account, browser: o["device"].clone(), head, channel: self.channel }, m3))
+        Ok((Shown { digits, keys: self.keys, record: self.record, aud: self.code.aud, site_account: self.code.account.clone(), account, browser: o["device"].clone(), head, channel: self.channel }, m3))
     }
 }
 
@@ -326,34 +343,40 @@ impl Shown {
         let signer = json!({ "kind": "device", "id": id, "alg": "ed25519", "key": key_id("ed25519", &browser.sign) });
         let cosig = self.keys.sign(&crate::chain::signed(CHAIN_SIGNED, &signer, &entry)?);
         let answer = self.channel.seal(&json!({ "v": 1, "mac": b64(mac.as_ref()), "cosig": cosig }))?;
-        Ok(Ready { answer, keys: self.keys, record: self.record, aud: self.aud, account: self.account, state })
+        let name = self.record["name"].as_str().unwrap_or_default().to_string();
+        let joining = Joining { keys: self.keys, name, aud: self.aud.into(), account: self.account, pin: state.pin() };
+        Ok(Ready { site_account: self.site_account, answer, joining })
     }
 }
 
 impl Ready {
-    /// The position to keep from here on: the head that was checked.
-    pub fn pin(&self) -> Pin {
-        self.state.pin()
+    /// The person said yes to `account` ([`Ready::site_account`]): what to store, and then message 5, the answer.
+    pub fn confirmed(self, account: &str) -> Res<(Joining, String)> {
+        if account != self.site_account {
+            return no("bad_account", "the code is for another account");
+        }
+        Ok((self.joining, self.answer))
     }
-    /// The chain's entries after that head: None while there are none. The first must be this device's own add, exactly.
+}
+
+impl Joining {
+    /// Whether this device is on the account's whole key chain, which the server gives: None while the chain still ends at the
+    /// head that was checked. It must go on from there with this device's own add, exactly, and still have the device. An
+    /// error is for good: the device isn't on that chain, and won't be.
     pub fn joined<'a>(&self, entries: impl IntoIterator<Item = &'a [u8]>) -> Res<Option<State>> {
-        let ctx = Ctx { aud: self.aud, account: &self.account };
-        let mut entries = entries.into_iter();
-        let Some(first) = entries.next() else { return Ok(None) };
-        let mut state = apply(Some(self.state.clone()), first, ctx)?;
-        let ours = state.device(&self.keys.id).is_some_and(|d| {
-            d.added == self.state.seq() + 1 && json!({ "id": self.keys.id, "name": d.name, "kind": d.kind, "sign": b64(&d.sign), "kem": b64(&d.kem) }) == self.record
+        let state = replay(entries, Ctx { aud: &self.aud, account: &self.account }, Some(&self.pin))?;
+        if state.seq() == self.pin.seq {
+            return Ok(None);
+        }
+        let (id, record) = (&self.keys.id, self.keys.record(&self.name));
+        let ours = state.devices().get(id).filter(|d| {
+            d.added == self.pin.seq + 1 && json!({ "id": id, "name": d.name, "kind": d.kind, "sign": b64(&d.sign), "kem": b64(&d.kem) }) == record
         });
-        if !ours {
-            return no("chain_fork", "the account's key chain changed meanwhile, and this device wasn't added: start again");
+        match ours {
+            None => no("chain_fork", "the account's key chain changed meanwhile, and this device wasn't added: start again"),
+            Some(d) if d.removed.is_some() => no("removed", "this device was removed from the account again"),
+            Some(_) => Ok(Some(state)),
         }
-        for e in entries {
-            state = apply(Some(state), e, ctx)?;
-        }
-        if state.device(&self.keys.id).is_none() {
-            return no("removed", "this device was removed from the account again");
-        }
-        Ok(Some(state))
     }
 }
 
@@ -497,10 +520,16 @@ mod tests {
 
         // `m2`, `m4`: what the browser says; `chain`: what the server gives
         let run = |m2: &Value, m4: &Value, chain: &[&[u8]]| -> Res<Ready> {
-            let (asked, _) = ask(code(), keys(), text(&me["name"]), [21; 32])?;
+            let said = |e: &str| serde_json::from_str::<Value>(serde_json::from_str::<Value>(e).unwrap()["msg"].as_str().unwrap()).unwrap();
+            let (asked, m1) = ask(code(), keys(), text(&me["name"]), [21; 32])?;
+            let us = keys_of(&w.add["body"]["device"]).unwrap();
+            let commit = b64(&framed(&[b"sb.e2e-enroll.v1/commit", us.as_bytes(), &[21; 32]]));
+            assert_eq!(said(&m1), json!({ "v": 1, "account": chain_account(&w.code.account), "device": w.add["body"]["device"], "commit": commit }));
             let e2 = envelope(&asked.channel, 2, "browser", &canon(m2)?);
-            let (mut shown, _) = asked.shown(&e2)?;
-            assert_eq!(shown.digits.len(), 6);
+            let (mut shown, m3) = asked.shown(&e2)?;
+            assert_eq!(said(&m3), json!({ "v": 1, "nN": b64(&[21; 32]) }));
+            assert_eq!(shown.digits, digits(&w.code.session, &w.add["body"]["device"], &m2["device"], &[21; 32], &[22; 32]).unwrap());
+            assert_eq!((shown.site_account.as_str(), shown.account.as_str()), (w.code.account.as_str(), chain_account(&w.code.account).as_str()));
             shown.account = account.clone();
             let e4 = envelope(&shown.channel, 4, "browser", &canon(m4)?);
             shown.ready(&e4, chain.iter().copied())
@@ -508,16 +537,27 @@ mod tests {
         let ready = run(&message2, &message4, &good[..1]).unwrap();
         let answer: Value = serde_json::from_str(serde_json::from_str::<Value>(&ready.answer).unwrap()["msg"].as_str().unwrap()).unwrap();
         assert_eq!(answer, json!({ "v": 1, "mac": w.add["body"]["pop"]["mac"], "cosig": w.add["co"]["device"] }));
-        assert_eq!(ready.pin().hash, text(&head["hash"]));
 
-        // (then it waits for its own add, and goes on from the head it checked)
-        assert!(ready.joined([]).unwrap().is_none());
-        let state = ready.joined(good[1..].iter().copied()).unwrap().unwrap();
+        // (nothing goes out before the person said yes to the account that the code is for)
+        assert_eq!(ready.site_account, w.code.account);
+        assert_eq!(code_of(run(&message2, &message4, &good[..1]).unwrap().confirmed("another")), Err("bad_account"));
+        let sealed = ready.answer.clone();
+        let (joining, sent) = ready.confirmed(&w.code.account).unwrap();
+        assert_eq!((sent, joining.pin.hash.as_str(), joining.pin.seq), (sealed, text(&head["hash"]), 0));
+
+        // (then it waits for its own add, on the chain that goes on from the head it checked; also from what its file holds)
+        let from_file = || Joining { keys: keys(), name: text(&me["name"]).into(), aud: text(&v["aud"]).into(), account: account.clone(), pin: joining.pin.clone() };
+        assert_eq!((from_file().name, from_file().aud, from_file().account), (joining.name.clone(), joining.aud.clone(), joining.account.clone()));
+        assert!(joining.joined(good[..1].iter().copied()).unwrap().is_none() && from_file().joined(good[..1].iter().copied()).unwrap().is_none());
+        assert!(joining.joined([]).is_err());
+        let state = from_file().joined(good.iter().copied()).unwrap().unwrap();
         assert_eq!(state.pin().hash, text(&v["pin"]["hash"]));
-        let o = open_wrapper(&state, ctx(v), text(&list(&v["wrappers"])[2]["text"]).as_bytes(), &ready.keys.id, ready.keys.kem(), |_| false).unwrap();
+        let o = open_wrapper(&state, ctx(v), text(&list(&v["wrappers"])[2]["text"]).as_bytes(), &joining.keys.id, joining.keys.kem(), |_| false).unwrap();
         assert_eq!(o.epoch, state.epoch().n);
-        assert_eq!(code_of(ready.joined(good[2..].iter().copied())), Err("chain_fork"));
-        assert_eq!(code_of(run(&message2, &message4, &good[..1]).unwrap().joined(entries(&v["second"])[1..].iter().copied())), Err("chain_fork"));
+        assert!(joining.joined(entries(&v["second"])).is_err(), "another chain");
+        for other in [Joining { name: "x".into(), ..from_file() }, Joining { keys: Keys::new(text(&me["id"]), &seed(me, "signSeed"), &[9; 32]).unwrap(), ..from_file() }] {
+            assert_eq!(code_of(other.joined(good.iter().copied())), Err("chain_fork"), "its id with another name or key");
+        }
 
         // (entries by the browser's device that verify, but aren't this device's add: another one, or its removal just after)
         let by_a = |state: &State, op: &str, more: Value| {
@@ -530,14 +570,16 @@ mod tests {
             canon(&json!({ "v": 1, "type": crate::chain::CHAIN, "signer": signer, "body": body, "sig": sig })).unwrap()
         };
         let added = replay(good[..2].iter().copied(), ctx(v), None).unwrap();
-        let (another, gone) = (by_a(&ready.state, "epoch", json!({})), by_a(&added, "remove", json!({ "remove": ready.keys.id })));
-        assert_eq!(code_of(ready.joined([another.as_bytes()])), Err("chain_fork"));
-        assert_eq!(code_of(ready.joined([another.as_bytes(), good[1]])), Err("chain_fork"));
-        assert_eq!(code_of(ready.joined([good[1], gone.as_bytes()])), Err("removed"));
-        assert!(ready.joined([good[1]]).unwrap().is_some());
+        let first = replay(good[..1].iter().copied(), ctx(v), None).unwrap();
+        let (another, gone) = (by_a(&first, "epoch", json!({})), by_a(&added, "remove", json!({ "remove": joining.keys.id })));
+        assert_eq!(code_of(joining.joined([good[0], another.as_bytes()])), Err("chain_fork"));
+        assert!(joining.joined([good[0], another.as_bytes(), good[1]]).is_err());
+        assert_eq!(code_of(joining.joined([good[0], good[1], gone.as_bytes()])), Err("removed"));
+        assert!(joining.joined([good[0], good[1]]).unwrap().is_some());
 
         // what must stop it before it answers
         let with = |m: &Value, path: &str, to: Value| { let mut m = m.clone(); *m.pointer_mut(path).unwrap() = to; m };
+        let more = |m: &Value, path: &str| { let mut m = m.clone(); m.pointer_mut(path).unwrap().as_object_mut().unwrap().insert("x".into(), 1.into()); m };
         let other = b64(&[1; 32]);
         let later = json!({ "seq": 1, "hash": list(&v["entries"])[1]["state"]["head"] });
         for (what, m2, m4, chain, want) in [
@@ -548,7 +590,14 @@ mod tests {
             ("a browser that the account doesn't have", with(&message2, "/device/id", dev("C")["id"].clone()), message4.clone(), &good[..1], "device_unknown"),
             ("a browser with another key", with(&message2, "/device/sign", dev("C")["sign"].clone()), message4.clone(), &good[..1], "device_unknown"),
             ("a draft with another name", message2.clone(), with(&message4, "/draft/device/name", "x".into()), &good[..1], "bad_message"),
-            ("a draft of another device", message2.clone(), with(&message4, "/draft/device", dev("C")["id"].clone()), &good[..1], "bad_message"),
+            ("a draft of another device", message2.clone(), with(&message4, "/draft/device/id", dev("C")["id"].clone()), &good[..1], "bad_message"),
+            ("a draft with this id and another key", message2.clone(), with(&message4, "/draft/device/sign", dev("C")["sign"].clone()), &good[..1], "bad_message"),
+            ("a draft with this id and another key to encrypt to", message2.clone(), with(&message4, "/draft/device/kem", dev("C")["kem"].clone()), &good[..1], "bad_message"),
+            ("message 2 with something more", more(&message2, ""), message4.clone(), &good[..1], "bad_form"),
+            ("a browser with something more", more(&message2, "/device"), message4.clone(), &good[..1], "bad_form"),
+            ("a head with something more", more(&message2, "/head"), message4.clone(), &good[..1], "bad_form"),
+            ("message 4 with something more", message2.clone(), more(&message4, ""), &good[..1], "bad_form"),
+            ("a draft with something more", message2.clone(), more(&message4, "/draft"), &good[..1], "bad_message"),
             ("a draft of something else", message2.clone(), with(&message4, "/draft/op", "epoch".into()), &good[..1], "bad_message"),
             ("a draft at another place", message2.clone(), with(&message4, "/draft/seq", 2.into()), &good[..1], "bad_message"),
             ("a draft with a proof in it", message2.clone(), with(&message4, "/draft/pop", w.add["body"]["pop"].clone()), &good[..1], "bad_message"),

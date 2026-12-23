@@ -341,8 +341,8 @@ three-way against the folder's base:
 parents, tree edits, the three-way merge with rename following, tree diff, and loading the index from given ids.
 
 **A static Linux build:** `scripts/backup-build.sh OUT cloud` makes one program that needs no system libraries. It is meant to give the same
-bytes for the same commit everywhere, since it takes only one version each of Rust, gcc, musl and binutils. So far this is shown for different
-directories on one machine. On Ubuntu 24.04 (x86-64), from the repository's root:
+bytes for the same commit everywhere, since it takes only one version each of Rust, gcc, musl and binutils. So far this is shown for
+different directories, and for two virtual machines of the same kind. On Ubuntu 24.04 (x86-64), from the repository's root:
 
     rustup toolchain install 1.99.0 --profile minimal && rustup target add --toolchain 1.99.0 x86_64-unknown-linux-musl
     sudo scripts/apt-install.sh musl-tools
@@ -350,9 +350,11 @@ directories on one machine. On Ubuntu 24.04 (x86-64), from the repository's root
     cargo fetch --locked --manifest-path cloud/Cargo.toml
     scripts/backup-build.sh OUT cloud
 
-The versions of gcc-13 and musl-dev are checked, but no copy of these packages is kept here: once Ubuntu has newer ones, the script refuses
-until its versions are changed, and an older commit can then be built only where the old packages are still to be had.
+The versions of gcc-13 and musl-dev are checked, but no copy of these packages is kept here. Ubuntu has had a newer gcc-13 (`~24.04.2`) since
+9 December 2026, which the script refuses: until its version is changed, install the packages of `~24.04.1`, for example from Ubuntu's snapshot
+service (`snapshot.ubuntu.com`, `20261125T000000Z`).
 
 The workflow `cloud-release` does this twice for a commit of `main`, compares the two, and gives the program with its SHA-256. The program is kept
 for 7 days only. For a commit that others are to use, add its line to `cloud/static-sha256` (a PR), which stays: that is what a rebuild is
-compared with. The static program uses mimalloc, since musl's allocator makes a push much slower.
+compared with. The static program uses mimalloc, since musl's allocator makes a push much slower. It needs more memory than the normal
+build: about 0.8 GB at most for a push and 1.0 GB for a pull of 20,000 small files and 600 MB, instead of 0.5 and 0.7 GB.

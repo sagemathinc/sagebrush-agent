@@ -1,9 +1,10 @@
-# Builds sb-cloud (cloud/) at a given commit of main on GitHub-hosted runners: macOS arm64 and Linux arm64 (Windows
-# x64 once the CLI builds there), and Linux x64 as a static musl binary. The static one is meant to be
-# reproducible: the pinned recipe scripts/backup-build.sh builds it twice in different directories, and the two must be the
-# same bytes. Whether another machine gets them too shows when somebody builds the commit there. It runs the CLI's unit tests on each, and uploads each binary with its
-# SHA256SUMS as a workflow artifact (kept 7 days). Manual only (workflow_dispatch), read-only, no secrets; no GitHub Release and no
-# publishing: a public release of sb-cloud binaries follows the release recipe, separately.
+# Builds sb-cloud (cloud/) at a given commit of main on GitHub-hosted runners: macOS arm64 and Linux arm64 (Windows x64
+# once the CLI builds there), and Linux x64 as a static musl binary. The static one is meant to be reproducible: the
+# pinned recipe scripts/backup-build.sh builds it twice in different directories, and the two must be the same bytes.
+# Whether a machine elsewhere gets them too shows when somebody builds the commit there. It runs the CLI's unit tests on
+# each, and uploads each binary with its SHA256SUMS as a workflow artifact (kept 7 days). Manual only
+# (workflow_dispatch), read-only, no secrets; no GitHub Release and no publishing: a public release of sb-cloud binaries
+# follows the release recipe, separately.
 name: cloud-release
 
 on:

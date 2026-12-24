@@ -558,6 +558,11 @@ mod tests {
         for other in [Joining { name: "x".into(), ..from_file() }, Joining { keys: Keys::new(text(&me["id"]), &seed(me, "signSeed"), &[9; 32]).unwrap(), ..from_file() }] {
             assert_eq!(code_of(other.joined(good.iter().copied())), Err("chain_fork"), "its id with another name or key");
         }
+        // (a chain that doesn't have the head it checked, and one on which this device was there before that head)
+        let before = replay(good[..2].iter().copied(), ctx(v), None).unwrap().pin();
+        for pin in [Pin { hash: b64(&[1; 32]), ..joining.pin.clone() }, before] {
+            assert_eq!(code_of(Joining { pin, ..from_file() }.joined(good.iter().copied())), Err("chain_fork"), "not the add that it waits for");
+        }
 
         // (entries by the browser's device that verify, but aren't this device's add: another one, or its removal just after)
         let by_a = |state: &State, op: &str, more: Value| {

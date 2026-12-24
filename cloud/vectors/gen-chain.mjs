@@ -275,18 +275,164 @@ async function handWrap(k, sender, n, S, change = {}) {
   await wrapRefuse("B's epoch-1 wrapper, first ct byte flipped (the signature no longer holds)", sortedJson(env), 5, "bad_signature");
   await wrapRefuse("B's epoch-1 wrapper, first ct byte flipped and re-signed by A (HPKE doesn't open)", text(await envSeal("sb.e2e-wrap.v1", env.signer, env.body, A.sign)), 5, "bad_wrapper");
 }
+{
+  const h = await handWrap(2, A, 1, secrets[1], { sender: { id: D.id, key: D.sign.key } });
+  await wrapRefuse("a wrapper that names another sender inside, signed by A", text(await h.sign({ ...h.body, enc: b64(h.sealed.enc), ct: b64(h.sealed.ct) })), 5, "bad_form");
+}
+for (const [what, change, key] of [
+  ["of another generation", { generation: idOfBytes(seed("another generation").subarray(0, 16)) }],
+  ["for this device, as the recovery key's", { purpose: "recovery" }],
+  ["for another X25519 key than this device's", { recipient: { kind: "device", id: Bd.id, kem: kid("x25519", A.kem.publicRaw) } }],
+  ["under another key's id", {}, D.sign.key],
+]) {
+  const h = await handWrap(2, A, 1, secrets[1], change), body = { ...h.body, enc: b64(h.sealed.enc), ct: b64(h.sealed.ct) };
+  const t = key ? text(await envSeal("sb.e2e-wrap.v1", { ...A.signer, key }, body, A.sign)) : text(await h.sign(body));
+  await wrapRefuse(`a wrapper ${what}, signed by A`, t, 5, key ? "device_unknown" : "bad_form");
+}
+{
+  const h = await handWrap(4, D, 2, secrets[2]);
+  await wrapRefuse("a wrapper by D from before D was a device", text(await h.sign({ ...h.body, enc: b64(h.sealed.enc), ct: b64(h.sealed.ct) })), 5, "device_unknown");
+}
+{
+  const h = await handWrap(5, D, 3, secrets[3], { sender: { id: account, key: rk[1].sign.key } });
+  const body = { ...h.body, enc: b64(h.sealed.enc), ct: b64(h.sealed.ct) }, signer = E.recoverySigner(account, rk[1].sign);
+  const signed = utf8(`sagebrush.e2e.wrap.v1\n${canonText(signer)}\n${canonText(body)}`);
+  await wrapRefuse("a wrapper by the recovery key", canonText({ v: 1, type: "sb.e2e-wrap.v1", signer, body, sig: b64(await rk[1].sign.sign(signed)) }), 5, "bad_signature");
+}
 
 oracleWrappers(wrappers);
 
-// ---- the file
+// ---- how the file shows them
 const devOut = (d) => ({ label: d.label, id: d.id, name: d.rec.name, kind: d.rec.kind, signSeed: hex(d.signSeed), kemSeed: hex(d.kemSeed), sign: d.rec.sign, kem: d.rec.kem, signKey: d.signer.key, kemKey: kid("x25519", d.kem.publicRaw) });
 const summary = (s) => ({
   seq: s.seq, head: s.head, generation: s.generation, epoch: s.epoch.n, minSuite: s.minSuite, recoverySignKey: s.recovery.signKey,
   devices: [...s.devices.values()].map((d) => ({ id: d.id, kind: d.kind, signKey: d.signKey, kemKey: d.kemKey, added: d.added, removed: d.removed })),
 });
+// ---- a second chain, for what the first has none of: a provisioned machine's add, a new recovery key, and a reset (after
+// which the store may drop every earlier entry: the chain is then read from the reset, under an anchor)
+// (it comes after everything above, whose fixed randomness it must not change)
+const more = await (async () => {
+  const S2 = [0, 1, 2, 3].map((n) => seed(`second chain: epoch secret ${n}`)), rings2 = [];
+  const F = await device("F", "phone", "browser"), M = await device("M", "a gpu machine", "provisioned"), H = await device("H", "another workstation", "cli");
+  const rec2 = [];
+  for (const n of [0, 1, 2]) rec2.push(await E.recoveryKeys(seed(`second chain: recovery ${n}`), account, AUD));
+  const labels = { reservation: "res-1", instance: "gpu.example:1", retire_on: "reservation-retired", approved: "start" };
+  const bytesOf = (t) => utf8(t), list = [], states = [];
+  let st = null;
+  const take = async (bytes) => { st = (await E.applyChainEntry(st, bytes, ctx)).state; list.push(text(bytes)); states.push(st); };
+  const body = (s, op, fields) => E.nextBody(s, ctx, op, fields);
+  const ep = async (s, n, generation = s?.generation, suite = 1) => {
+    if (n > 0 && !rings2[n]) rings2[n] = await E.sealKeyring({ S: S2[n], account, meta: { epoch: n, generation, suite: 1, prev: s.head, prev_ring: s.epoch.keyring?.hash ?? "" }, secret: S2[n - 1] });
+    return { n, suite, commit: await E.epochCommit(S2[n], account, n), keyring: n > 0 ? { hash: rings2[n].hash } : null };
+  };
+  // (an entry sealed as it is given, whatever it says)
+  const raw = async (signer, b, key, co) => text(await E.sealEntry(signer, b, key, co));
+  const pop = { enc: b64(seed("a proof's enc")), mac: b64(seed("a proof's mac")) }; // (only who asked for a proof can check it)
+  const addOf = (s, d, extra = {}) => raw(F.signer, body(s, "add", { device: d.rec, pop, ...extra }), F.sign, { device: d.sign });
+  const byRec = (k) => E.recoverySigner(account, k.sign);
+
+  await take(bytesOf(await raw(F.signer, body(null, "genesis", { device: F.rec, recovery: recRec(rec2[0]), epoch: await ep(null, 0) }), F.sign, { recovery: rec2[0].sign })));
+  await take(bytesOf(await addOf(st, M, { provisioned: labels })));
+  await take(bytesOf(await addOf(st, H)));
+  await take(bytesOf(await raw(F.signer, body(st, "replace-recovery", { recovery: recRec(rec2[1]), pop }), F.sign, { recovery: rec2[1].sign })));
+  await take(bytesOf(await raw(F.signer, body(st, "epoch", { epoch: await ep(st, 1) }), F.sign)));
+  const generation = idOfBytes(seed("second chain: the reset's generation").subarray(0, 16));
+  const D2 = await device("D2", "the only one after the reset", "browser");
+  const resetOf = (s, change = {}, co = { device: D2.sign, recovery: rec2[2].sign }) => (async () => raw(byRec(rec2[1]), body(s, "reset", { generation, device: D2.rec, recovery: recRec(rec2[2]), epoch: await ep(s, 2, generation), min_suite: 1, ...change }), rec2[1].sign, co))();
+  await take(bytesOf(await resetOf(st)));
+  // (after a reset the same keys and id may join again: here H's)
+  await take(bytesOf(await raw(D2.signer, body(st, "add", { device: H.rec, pop }), D2.sign, { device: H.sign })));
+  await take(bytesOf(await raw(D2.signer, body(st, "epoch", { epoch: await ep(st, 3) }), D2.sign)));
+
+  // (read from the reset on: the same head, devices and epochs)
+  const RESET = 5, posOf = (k) => ({ seq: states[k].seq, hash: states[k].head, generation: states[k].generation });
+  const anchorOf = (p) => ({ account, aud: AUD, ...p });
+  const short = await E.replayFrom(list.slice(RESET).map(bytesOf), ctx, { anchor: anchorOf(posOf(RESET)) });
+  if (short.head !== st.head || JSON.stringify(summary(short)) !== JSON.stringify(summary(st))) throw new Error("the anchored chain differs");
+  const back = await E.walkBack({ S: S2[3], n: 3, expect: short.epoch.keyring.hash, to: 0, account, row: async (k) => ({ ...rings2[k].meta, bytes: rings2[k].bytes }), commit: (k) => short.epochs.find((e) => e.n === k)?.commit });
+  if (hex(back) !== hex(S2[0])) throw new Error("the walk back across the reset");
+
+  // negatives: entries[from..prefix], then `then`; `anchor` and `pin` as given
+  const neg = [];
+  const bad = async (note, expect, prefix, then, { from = 0, anchor = null, pin: pn = null } = {}) => {
+    let code = null;
+    try { await E.replayFrom([...list.slice(from, prefix), ...then].map(bytesOf), ctx, { anchor: anchor && anchorOf(anchor), pin: pn }); } catch (e) { code = e.code; }
+    if (code !== expect) throw new Error(`second chain, "${note}": got ${code}, want ${expect}`);
+    neg.push({ note, expect, from, prefix, then, ...(anchor && { anchor }), ...(pn && { pin: pn }) });
+  };
+  const s0 = states[0], s1 = states[1], s4 = states[4];
+  const genesis = async (d) => raw(d.signer, body(null, "genesis", { device: d.rec, recovery: recRec(rec2[0]), epoch: await ep(null, 0) }), d.sign, { recovery: rec2[0].sign });
+  await bad("a genesis by a command line", "bad_form", 0, [await genesis(H)]);
+  await bad("a genesis by a provisioned machine", "bad_form", 0, [await genesis(M)]);
+  await bad("a genesis signed by its recovery key", "bad_form", 0, [await raw(byRec(rec2[0]), JSON.parse(list[0]).body, rec2[0].sign, { recovery: rec2[0].sign })]);
+  await bad("a second genesis", "bad_form", 1, [list[0]]);
+  await bad("an epoch by a provisioned machine", "provisioned_signer", 2, [await raw(M.signer, body(s1, "epoch", { epoch: await ep(s1, 1) }), M.sign)]);
+  await bad("a provisioned machine without its labels", "bad_form", 1, [await addOf(s0, M)]);
+  await bad("labels on another kind of device", "bad_form", 1, [await addOf(s0, H, { provisioned: labels })]);
+  await bad("an add at Start without the policy", "bad_form", 1, [await addOf(s0, M, { provisioned: { ...labels, retire_on: null } })]);
+  await bad("an add approved some other way", "bad_form", 1, [await addOf(s0, M, { provisioned: { ...labels, approved: "yes" } })]);
+  await bad("a label with a space", "bad_form", 1, [await addOf(s0, M, { provisioned: { ...labels, reservation: "res 1" } })]);
+  for (const [what, name] of [["empty", ""], ["of 65 characters", "x".repeat(65)], ["with a line's end", "a\nb"], ["with a character that turns the text around", "a\u202eb"]])
+    await bad(`a device's name: ${what}`, "bad_form", 1, [await addOf(s0, { ...H, rec: { ...H.rec, name } })]);
+  await bad("an add without its countersignature", "bad_form", 1, [await raw(F.signer, body(s0, "add", { device: H.rec, pop }), F.sign)]);
+  await bad("an add countersigned by another key", "bad_signature", 1, [await raw(F.signer, body(s0, "add", { device: H.rec, pop }), F.sign, { device: M.sign })]);
+  await bad("an add with a countersignature too many", "bad_form", 1, [await raw(F.signer, body(s0, "add", { device: H.rec, pop }), F.sign, { device: H.sign, recovery: rec2[0].sign })]);
+  await bad("a device's id used again", "key_reused", 2, [await addOf(s1, { ...H, rec: { ...H.rec, id: M.id } })]);
+  const le = (n) => { const b = new Uint8Array(32); b[0] = n; return b; };
+  await bad("an X25519 key of low order", "bad_key", 1, [await addOf(s0, { ...H, rec: { ...H.rec, kem: b64(le(1)) } })]);
+  await bad("an Ed25519 key of small order", "bad_signature", 1, [await addOf(s0, { ...H, rec: { ...H.rec, sign: b64(le(0)) } })]);
+  await bad("a recovery key used again", "key_reused", 3, [await raw(F.signer, body(states[2], "replace-recovery", { recovery: recRec(rec2[0]), pop }), F.sign, { recovery: rec2[0].sign })]);
+  await bad("a minimum suite that doesn't rise", "bad_suite", 1, [await raw(F.signer, body(s0, "min-suite", { min_suite: 1 }), F.sign)]);
+  await bad("a minimum suite that nobody knows", "bad_suite", 1, [await raw(F.signer, body(s0, "min-suite", { min_suite: 2 }), F.sign)]);
+  await bad("an epoch of an unknown suite", "bad_suite", 1, [await raw(F.signer, body(s0, "epoch", { epoch: await ep(s0, 1, undefined, 2) }), F.sign)]);
+  const recover = async (s, d, k, next) => raw(byRec(k), body(s, "recover", { device: d.rec, recovery: recRec(next), epoch: await ep(s, 2) }), k.sign, { device: d.sign, recovery: next.sign });
+  await bad("a recovery that lets a command line in", "bad_form", 5, [await recover(s4, { ...H, rec: { ...H.rec, id: idOfBytes(seed("another id").subarray(0, 16)) } }, rec2[1], rec2[2])]);
+  await bad("a recovery by a device", "bad_signature", 5, [await raw(F.signer, JSON.parse(await recover(s4, D2, rec2[1], rec2[2])).body, F.sign, { device: D2.sign, recovery: rec2[2].sign })]);
+  await bad("a reset by a recovery key that was replaced", "bad_signature", 5, [await raw(byRec(rec2[0]), JSON.parse(list[RESET]).body, rec2[0].sign, { device: D2.sign, recovery: rec2[2].sign })]);
+  await bad("a reset to the generation there is", "bad_form", 5, [await resetOf(s4, { generation: s4.generation })]);
+  await bad("a reset with another minimum suite", "bad_suite", 5, [await resetOf(s4, { min_suite: 2 })]);
+  await bad("a reset that lets a command line in", "bad_form", 5, [await resetOf(s4, { device: H.rec }, { device: H.sign, recovery: rec2[2].sign })]);
+  await bad("a reset without its new recovery key's countersignature", "bad_form", 5, [await resetOf(s4, {}, { device: D2.sign })]);
+  await bad("a device from before the reset", "device_unknown", 6, [await raw(F.signer, body(states[5], "epoch", { epoch: await ep(states[5], 3) }), F.sign)]);
+  await bad("a pin from before the reset", "chain_reset", 8, [], { pin: posOf(4) });
+  await bad("an entry of another account", "bad_form", 1, [await raw(F.signer, { ...JSON.parse(list[1]).body, account: M.id }, F.sign, { device: M.sign })]);
+  await bad("the right place after another entry", "chain_fork", 3, [await raw(F.signer, { ...body(states[2], "epoch", { epoch: await ep(states[2], 1) }), prev: s1.head }, F.sign)]);
+  await bad("another place after the right entry", "chain_fork", 3, [await raw(F.signer, { ...body(states[2], "epoch", { epoch: await ep(states[2], 1) }), seq: 4 }, F.sign)]);
+  await bad("a genesis under another key's id", "bad_signature", 0, [await raw({ ...F.signer, key: H.signer.key }, JSON.parse(list[0]).body, F.sign, { recovery: rec2[0].sign })]);
+  await bad("a device under another key's id", "device_unknown", 3, [await raw({ ...F.signer, key: H.signer.key }, body(states[2], "epoch", { epoch: await ep(states[2], 1) }), F.sign)]);
+  await bad("the recovery key under another account's id", "bad_signature", 5, [await raw({ ...byRec(rec2[1]), id: M.id }, JSON.parse(list[RESET]).body, rec2[1].sign, { device: D2.sign, recovery: rec2[2].sign })]);
+  await bad("a new recovery key countersigned by the old one", "bad_signature", 3, [await raw(F.signer, JSON.parse(list[3]).body, F.sign, { recovery: rec2[0].sign })]);
+  await bad("an add without a proof", "bad_form", 1, [await raw(F.signer, body(s0, "add", { device: H.rec, pop: null }), F.sign, { device: H.sign })]);
+  {
+    const removal = async (s, n) => raw(F.signer, body(s, "remove", { remove: H.id, epoch: await ep(s, n) }), F.sign);
+    const first = await removal(s4, 2), then = (await E.applyChainEntry(s4, bytesOf(first), ctx)).state;
+    await bad("a device removed twice", "device_unknown", 5, [first, await removal(then, 3)]);
+  }
+  await bad("a reset that leaves out an epoch", "bad_epoch", 5, [await resetOf(s4, { epoch: await ep(s4, 3) })]);
+  await bad("a second reset to the first one's generation", "bad_form", 6, [await raw(byRec(rec2[2]), body(states[5], "reset", { generation, device: F.rec, recovery: recRec(rec2[0]), epoch: await ep(states[5], 3), min_suite: 1 }), rec2[2].sign, { device: F.sign, recovery: rec2[0].sign })]);
+  const A5 = posOf(RESET);
+  await bad("read from the reset on, with no anchor", "chain_unanchored", 8, [], { from: RESET });
+  await bad("an anchor of another hash", "chain_unanchored", 8, [], { from: RESET, anchor: { ...A5, hash: states[4].head } });
+  await bad("an anchor of another position", "chain_unanchored", 8, [], { from: RESET, anchor: { ...A5, seq: 6 } });
+  await bad("an anchor of another generation", "chain_unanchored", 8, [], { from: RESET, anchor: { ...A5, generation: states[4].generation } });
+  for (const role of ["device", "recovery"]) {
+    // (the anchor names what was signed, not the signatures)
+    const env = JSON.parse(list[RESET]), sig = unB64(env.co[role]);
+    sig[0] ^= 1; env.co[role] = b64(sig);
+    await bad(`the anchored reset, its ${role}'s countersignature changed`, "bad_signature", RESET, [sortedJson(env)], { from: RESET, anchor: A5 });
+  }
+  await bad("read from an entry that is no reset", "bad_form", 8, [], { from: RESET + 1, anchor: posOf(RESET + 1) });
+  return {
+    entries: list.map((t, i) => ({ seq: i, op: JSON.parse(t).body.op, text: t, state: summary(states[i]) })), reset: RESET, anchor: A5, pin: posOf(7),
+    epochs: S2.map((x, n) => ({ n, secret: hex(x), keyring: n ? { meta: rings2[n].meta, bytes: B64(rings2[n].bytes), hash: rings2[n].hash } : null })),
+    negatives: neg,
+  };
+})();
+
+// ---- the file
 const out = {
   version: 1,
-  description: "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse. wrappers: B's own sb.e2e-wrap.v1 envelopes; openWrapper with B's kem key against the whole chain must give S[epoch] (HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info = 'sagebrush.e2e.wrap.v1\\n' canon(body without enc, ct); aad = 'sagebrush.e2e.wrap.v1'). wrapperNegatives: opened by B against the chain through stateSeq; each must refuse with expect.",
+  description: "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse. wrappers: B's own sb.e2e-wrap.v1 envelopes; openWrapper with B's kem key against the whole chain must give S[epoch] (HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info = 'sagebrush.e2e.wrap.v1\\n' canon(body without enc, ct); aad = 'sagebrush.e2e.wrap.v1'). wrapperNegatives: opened by B against the chain through stateSeq; each must refuse with expect. second: a chain with a provisioned machine, a new recovery key and a reset (entry `reset`); entries[reset..] under `anchor` must give the same last state. Its negatives: entries[from..prefix] then `then`, under `anchor` and with `pin` if given; each must refuse with expect.",
   aud: AUD, account,
   devices: [A, Bd, C, D].map(devOut),
   recovery: rk.map((k, i) => ({ seed: hex(recSeeds[i]), note: "a site recovery seed; the keys are its e2e-recovery-sign and e2e-recovery-kem purposes (recovery.mjs)", sign: b64(k.sign.raw), kem: b64(k.kem.publicRaw), signKey: k.sign.key, kemKey: kid("x25519", k.kem.publicRaw) })),
@@ -298,5 +444,6 @@ const out = {
   keyringNegatives: ringNeg,
   wrappers,
   wrapperNegatives: wrapNeg,
+  second: more,
 };
 console.log(JSON.stringify(out, null, 2));

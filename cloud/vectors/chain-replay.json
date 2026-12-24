@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse. wrappers: B's own sb.e2e-wrap.v1 envelopes; openWrapper with B's kem key against the whole chain must give S[epoch] (HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info = 'sagebrush.e2e.wrap.v1\\n' canon(body without enc, ct); aad = 'sagebrush.e2e.wrap.v1'). wrapperNegatives: opened by B against the chain through stateSeq; each must refuse with expect.",
+  "description": "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse. wrappers: B's own sb.e2e-wrap.v1 envelopes; openWrapper with B's kem key against the whole chain must give S[epoch] (HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info = 'sagebrush.e2e.wrap.v1\\n' canon(body without enc, ct); aad = 'sagebrush.e2e.wrap.v1'). wrapperNegatives: opened by B against the chain through stateSeq; each must refuse with expect. second: a chain with a provisioned machine, a new recovery key and a reset (entry `reset`); entries[reset..] under `anchor` must give the same last state. Its negatives: entries[from..prefix] then `then`, under `anchor` and with `pin` if given; each must refuse with expect.",
   "aud": "https://dev.sagebrush.space",
   "account": "lfwf2owrnworletd6okvdi7awi",
   "devices": [
@@ -570,6 +570,856 @@
       "stateSeq": 5,
       "expect": "bad_wrapper",
       "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"hp-33QKsi_z5lac3MQKrroz1FTLBUQctgw7gFXr1x978LZ8fT_ndvPA-sQ2LDj99\",\"enc\":\"4LLRYvfVh3NpVPI0Qmx1HYxf5eAQgGBQTiJ9otyWyDk\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"lad6walubthjlu3ib4kozpmuue\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"9r5md6JW2_zvAWjxv2jSQEd-QqoJ_S649vlvCFc145GoU9e7Uu5FP1lQCQgvuduMGwF_RJVKyl7dLwUxtZWFDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper that names another sender inside, signed by A",
+      "stateSeq": 5,
+      "expect": "bad_form",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"-7J40m7DQIM5zHxRFEkExIwawPkK0rHGkKtZd1stoL3HitRrftnqP0zttn2q70cu\",\"enc\":\"lW1l0wUPlACVg_BtATbSi7_LbI8lkn_04oxd2dF9PCE\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"4uvne7l5ck52jvyeqf42mdd4ui\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"2tn3qo6xq6himy6iirezefphlu\",\"key\":\"xI1alkN6eoaQWdcol_6BTg\"}},\"sig\":\"gkDb-oVATTzraVI0O5YxtMBf69KwTycKhrdjs2dawYzpn_aZ4UEPPSRvdP3GMDrHg2h-EB0lLQUaa3WmlAZgCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper of another generation, signed by A",
+      "stateSeq": 5,
+      "expect": "bad_form",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"yEQ88BOEY0FSe_jIGdf4Kdvu3a8F3lEzSSfsj7Rblm1XI-IVVNCjnUPjgmF4K2qE\",\"enc\":\"mi87PxD1m8KHTJEId514kJQQep4Erxps4VBvBJ7vAic\",\"epoch\":1,\"generation\":\"oevbbtciql7lywherqvujkjv64\",\"id\":\"cqknkiyaz2kqkb64yodyt2wdfa\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"Rj2Z7tjSJCJgjNRn9q2a9sBfF1fyOjl0vZA21Q73zgXU6aIN9w1esjCikA_iJo3MBrrBpWDWVyywshfK2fP5Dg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper for this device, as the recovery key's, signed by A",
+      "stateSeq": 5,
+      "expect": "bad_form",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"hlB78SKHqLxt76C97Nj9AxcYXo5iEGKnF61f8ZZpT66Ua8AiQGlyoxe6avOorN4D\",\"enc\":\"-mr_OKqPGuL5vKdqCIxmH9bLMavws1YsStTY3v_XpXs\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"nbeo762obz53rqc4agagjug4ey\",\"purpose\":\"recovery\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"-z2wVurfOmbJq_Ou0eWeAQB0KWeN2RjSclikDJwRFsObpxZZQ7CoS1Jd1rD5eww8G3auSXrOcsCXrae1T7RKAw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper for another X25519 key than this device's, signed by A",
+      "stateSeq": 5,
+      "expect": "bad_form",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"_QfzLgUNt6h04FRlmh14bJyCaXeXtM3FFqsfi-ehpJpB81LqWGlEAlyvR_HHxZmf\",\"enc\":\"9PK7KNcxe1Lm5VE_mPq1jfUmvPiUCg7d3eYEf4SfB0k\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"zvzuhxpzk7lsmzu5lzhfowuyla\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"Y9JmjehNd4ay0-XPOZ9dpg\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"t-PrdNAoHhNEvCZGRHDHjTdWrE4PDrmgDLvuVgzxuSsrpZEeif2sI1bl_sJQrfB1WvA74XkGzPyUvhjbrqOQCg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper under another key's id, signed by A",
+      "stateSeq": 5,
+      "expect": "device_unknown",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":2,\"ct\":\"yPBtjXJqhKbV-GT-4q16qgWLsml2G9V1wSIraAlhkJeyO-zLyHsuTYATc6auK32V\",\"enc\":\"giHzdpmRJh8KFGtn0RTMNYXTNIVZyL2rNHUagpk56WY\",\"epoch\":1,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"j56mrawemtgi7ugqk2omxftvoe\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"h4cEh5ZfRL2mymba5ons5w\"}},\"sig\":\"O9UD-ePQ81FM2qcj8roDMsRR57G4KI87u2X_4vN4WQVSes8fWyhRYHINtJy3lkPCiivL-2SJTHjcWR827g-DCA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"w6e5vqp5frs44f7cckeozce46q\",\"key\":\"xI1alkN6eoaQWdcol_6BTg\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper by D from before D was a device",
+      "stateSeq": 5,
+      "expect": "device_unknown",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":4,\"ct\":\"ztVLEbcSUn5a0zn5FZsCbq_xZAIHZUL05HOxj8rH29Y4mzs1R6ujWlAnJyugbCw0\",\"enc\":\"blTcNJIMku91bfXAWk_gZO5gtMlTkocwOQB3w_UkMXA\",\"epoch\":2,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"lqdrhur7kz3ikal3f5lxu27q7m\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"2tn3qo6xq6himy6iirezefphlu\",\"key\":\"xI1alkN6eoaQWdcol_6BTg\"}},\"sig\":\"6P0gwdS_2mg4WbP5-OU_Jbhkeu2LjFdnR-rnloIVfJWPrPrXFkSHvlLUhdZukMbreURdoc6EMFF_X4WbdC-9AA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"2tn3qo6xq6himy6iirezefphlu\",\"key\":\"xI1alkN6eoaQWdcol_6BTg\",\"kind\":\"device\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
+    },
+    {
+      "note": "a wrapper by the recovery key",
+      "stateSeq": 5,
+      "expect": "bad_signature",
+      "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"chain_seq\":5,\"ct\":\"Woe68YNXj7ezLDbHO4zhxTEO8P_JdvrgtlK2XQ7oXA7REismcfC3M_qdDIvnzdoF\",\"enc\":\"8Ws3DeFQSK_sXVeWvq9TBPEmldpTV17CGJUvAzy17Eg\",\"epoch\":3,\"generation\":\"jJc5jabfIYhKUoJ4sw84Sean1Dsfps6FC9P4WYWh1HU\",\"id\":\"5purw2o3h3vfea5dpyvotqhqpe\",\"purpose\":\"epoch\",\"recipient\":{\"id\":\"k3yqsogpzuuts5jiojepvlu52u\",\"kem\":\"ppC0mwAzl2kGZIhjQTj1RA\",\"kind\":\"device\"},\"sender\":{\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"YKdt3V_eNmA3wQGgOrt7Jg\"}},\"sig\":\"tcLkUtVVbkSFyfXA11FyhDkXe-oPoa0iLhGOuQ453SpdNID8T22qYeA9okoBq3TT7kZ-46Dh63ZY4z-VRrOKCg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"YKdt3V_eNmA3wQGgOrt7Jg\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-wrap.v1\",\"v\":1}"
     }
-  ]
+  ],
+  "second": {
+    "entries": [
+      {
+        "seq": 0,
+        "op": "genesis",
+        "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"kem\":\"jVXFzvjj6trbYGsMbCxg5Ab_ZROYhUtcE_qp_KhoHFY\",\"kind\":\"browser\",\"name\":\"phone\",\"sign\":\"sDNT-_6rnif_5xPx1URxQpNeDcr6-R1LFhtd_MWr9oc\"},\"epoch\":{\"commit\":\"HiahOQIAYbFuVOzE3TmAm3PbZ94Ys6sDMCvz66LUTsc\",\"keyring\":null,\"n\":0,\"suite\":1},\"op\":\"genesis\",\"prev\":\"\",\"recovery\":{\"kem\":\"8NjlfL4uk7-ZS0fjgzzR3Ahn6IQIZrxH5ZRxC1Q-7nM\",\"sign\":\"9u8hFUhAywGBCb1lLh91lzfmnY5N5sJ5uo_7-lIRZjY\"},\"seq\":0},\"co\":{\"recovery\":\"OTL8tqRQGz3Bla3l78UPWEdlkQDkRZTmPktdrjOgLIt29M6SMTY_Nf3UJLQ238WqxjgTnueJaYg-gHUKFcSxBA\"},\"sig\":\"AQGegKiiZFpM0RwdNCDNvq-VCQ24xZNHq9PkGVrkSCC4Hx0IS7NrtJGQh7U4KkJ-VyvLmWe0AhI8Fdrmui6RBQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+        "state": {
+          "seq": 0,
+          "head": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g",
+          "generation": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g",
+          "epoch": 0,
+          "minSuite": 1,
+          "recoverySignKey": "AlOrn6aaT_Ttfru73poDEw",
+          "devices": [
+            {
+              "id": "e2qpdxndikvotyoakddm2iu7gy",
+              "kind": "browser",
+              "signKey": "02iiT-8bZYl3swOV_I2W4w",
+              "kemKey": "SblMJ_c9pHAm_z5jVmNIQg",
+              "added": 0,
+              "removed": null
+            }
+          ]
+        }
+      },
+      {
+        "seq": 1,
+        "op": "add",
+        "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"kem\":\"zdgbwV1xyw6jLKDkRUShufvmo00vibfpWEpcGEQ3shk\",\"kind\":\"provisioned\",\"name\":\"a gpu machine\",\"sign\":\"NBbx3ctXzsHoo7IAaL0ZgcNoMOR1G_Tjv80Jv08zDFw\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"provisioned\":{\"approved\":\"start\",\"instance\":\"gpu.example:1\",\"reservation\":\"res-1\",\"retire_on\":\"reservation-retired\"},\"seq\":1},\"co\":{\"device\":\"HPOKDx4lBS3nrC_r46p0-W7IWOo34dCd_FtCgmclkovgsi4jRUsoDcGLy7DbWLx3n6eK_0nB-3LE8tXs5UNpAw\"},\"sig\":\"OeT2RyL9CzqvJbjK-XKPQOY1sdtFJQ3GfcNMfLssPUb4Ikiw9doRunwQZbrl2nUSwFogQGhj8d2NrwA9SmCqDg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+        "state": {
+          "seq": 1,
+          "head": "_c7_umZr2xnA0_ckXcRzL3llOZVAeL7WRyaY8Z3K850",
+          "generation": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g",
+          "epoch": 0,
+          "minSuite": 1,
+          "recoverySignKey": "AlOrn6aaT_Ttfru73poDEw",
+          "devices": [
+            {
+              "id": "e2qpdxndikvotyoakddm2iu7gy",
+              "kind": "browser",
+              "signKey": "02iiT-8bZYl3swOV_I2W4w",
+              "kemKey": "SblMJ_c9pHAm_z5jVmNIQg",
+              "added": 0,
+              "removed": null
+            },
+            {
+              "id": "vame5cttjo35tjbvlsiir2aso4",
+              "kind": "provisioned",
+              "signKey": "0wNx8Z7QnwUht7be5YKjbQ",
+              "kemKey": "Wqr-pab2y3IUfi74CcaBFg",
+              "added": 1,
+              "removed": null
+            }
+          ]
+        }
+      },
+      {
+        "seq": 2,
+        "op": "add",
+        "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"_c7_umZr2xnA0_ckXcRzL3llOZVAeL7WRyaY8Z3K850\",\"seq\":2},\"co\":{\"device\":\"rgys3Rr25eZuz2cXlPu9NQLPw63aUFvBJMSRNs87-yGJLKZyBgGQtAt0Kt17ygEyvY_qwMVEl81jpTJF69mSAA\"},\"sig\":\"5aEKbr6witrZRMZqvV7IiPlN-04P8eDMW2iiUbRZpdiBlQN5JlSdSfySE0aNIXmCUGBBMbF9PDYJxCmZM_YNAw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+        "state": {
+          "seq": 2,
+          "head": "GFEXwSdjlsG9d_8Ijmqil7kHEA_ruOKRa310sRFpfsY",
+          "generation": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g",
+          "epoch": 0,
+          "minSuite": 1,
+          "recoverySignKey": "AlOrn6aaT_Ttfru73poDEw",
+          "devices": [
+            {
+              "id": "e2qpdxndikvotyoakddm2iu7gy",
+              "kind": "browser",
+              "signKey": "02iiT-8bZYl3swOV_I2W4w",
+              "kemKey": "SblMJ_c9pHAm_z5jVmNIQg",
+              "added": 0,
+              "removed": null
+            },
+            {
+              "id": "vame5cttjo35tjbvlsiir2aso4",
+              "kind": "provisioned",
+              "signKey": "0wNx8Z7QnwUht7be5YKjbQ",
+              "kemKey": "Wqr-pab2y3IUfi74CcaBFg",
+              "added": 1,
+              "removed": null
+            },
+            {
+              "id": "waamg47x2xnhuzmz2keuxiz6yi",
+              "kind": "cli",
+              "signKey": "5nzXzEUZD-9H1S1KfNO0rg",
+              "kemKey": "XxMS0K0bwB8fkBmp_Dg49w",
+              "added": 2,
+              "removed": null
+            }
+          ]
+        }
+      },
+      {
+        "seq": 3,
+        "op": "replace-recovery",
+        "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"op\":\"replace-recovery\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"GFEXwSdjlsG9d_8Ijmqil7kHEA_ruOKRa310sRFpfsY\",\"recovery\":{\"kem\":\"HgEb3fnP1UGWwQbKxw0HrH4yl9TZ4LVJs35V3XZrNAI\",\"sign\":\"f9gSuZZtfPrEbiYohckNY9QeIntTCOPCtW7V3eb0gx0\"},\"seq\":3},\"co\":{\"recovery\":\"038T-Nw0H4Nnsz5XSHhS40_UHAW3aBjRIrobw4F65jYrgb_yWGGP1b96G9bKz2DEDUvjj3TIL7VPJm7ifzAXAA\"},\"sig\":\"jQiwav4ydvQw7j6Jql4rdVjN3KMbFXQsc_GGh5ukm-44QLqaFU__7HcQvGVIdvHdVcuVZh06pxc6pFn-rYPkCw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+        "state": {
+          "seq": 3,
+          "head": "P1tGNNk3Jvr4xdQhwQNS2QX5KTTOpb2_EWfdVcEwF0A",
+          "generation": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g",
+          "epoch": 0,
+          "minSuite": 1,
+          "recoverySignKey": "IRo5vV_giW3Rn2NNMxgjCQ",
+          "devices": [
+            {
+              "id": "e2qpdxndikvotyoakddm2iu7gy",
+              "kind": "browser",
+              "signKey": "02iiT-8bZYl3swOV_I2W4w",
+              "kemKey": "SblMJ_c9pHAm_z5jVmNIQg",
+              "added": 0,
+              "removed": null
+            },
+            {
+              "id": "vame5cttjo35tjbvlsiir2aso4",
+              "kind": "provisioned",
+              "signKey": "0wNx8Z7QnwUht7be5YKjbQ",
+              "kemKey": "Wqr-pab2y3IUfi74CcaBFg",
+              "added": 1,
+              "removed": null
+            },
+            {
+              "id": "waamg47x2xnhuzmz2keuxiz6yi",
+              "kind": "cli",
+              "signKey": "5nzXzEUZD-9H1S1KfNO0rg",
+              "kemKey": "XxMS0K0bwB8fkBmp_Dg49w",
+              "added": 2,
+              "removed": null
+            }
+          ]
+        }
+      },
+      {
+        "seq": 4,
+        "op": "epoch",
+        "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"32gtdW8l1ogwp0qu9iIOLoEmGmE0Zv7yPJRbx06EWsc\",\"keyring\":{\"hash\":\"cFKyV8Jwcdp9L7pjaukpOi4rwe1W_vIn4pMnbJiIomY\"},\"n\":1,\"suite\":1},\"op\":\"epoch\",\"prev\":\"P1tGNNk3Jvr4xdQhwQNS2QX5KTTOpb2_EWfdVcEwF0A\",\"seq\":4},\"sig\":\"8ypT8IHNZIjRyPmXpRIMNv7T6Zhyl0XIQjWuIU8O4AScCoCpzX3vYh1xTmycDMIOKOgvzgSLybG0IMJiA9LjCA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+        "state": {
+          "seq": 4,
+          "head": "ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE",
+          "generation": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g",
+          "epoch": 1,
+          "minSuite": 1,
+          "recoverySignKey": "IRo5vV_giW3Rn2NNMxgjCQ",
+          "devices": [
+            {
+              "id": "e2qpdxndikvotyoakddm2iu7gy",
+              "kind": "browser",
+              "signKey": "02iiT-8bZYl3swOV_I2W4w",
+              "kemKey": "SblMJ_c9pHAm_z5jVmNIQg",
+              "added": 0,
+              "removed": null
+            },
+            {
+              "id": "vame5cttjo35tjbvlsiir2aso4",
+              "kind": "provisioned",
+              "signKey": "0wNx8Z7QnwUht7be5YKjbQ",
+              "kemKey": "Wqr-pab2y3IUfi74CcaBFg",
+              "added": 1,
+              "removed": null
+            },
+            {
+              "id": "waamg47x2xnhuzmz2keuxiz6yi",
+              "kind": "cli",
+              "signKey": "5nzXzEUZD-9H1S1KfNO0rg",
+              "kemKey": "XxMS0K0bwB8fkBmp_Dg49w",
+              "added": 2,
+              "removed": null
+            }
+          ]
+        }
+      },
+      {
+        "seq": 5,
+        "op": "reset",
+        "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"_F925C2GvPvd_gW-r_vfouBovMLUHwkkTgSam-s3CQOJy-h6R3ZfETzrWrvqz4wWFCvW2ErZpOom2g347Br6Bw\",\"recovery\":\"7lRl7C109-mWrx7z5vyv_IolKkbpaFtZsUP-WifahXhvdiEBKaVceck2_mFWOGLOiSFGKxnWeCGOmaUk2zlfCQ\"},\"sig\":\"mzqszGvOaEW3MIVQYoyhhiWgjSq6LVS6XvdQn0xYq6PBHQRy-4JSfAyCvb8dubZPk16s9iPR170XPHfzgPVhDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+        "state": {
+          "seq": 5,
+          "head": "dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU",
+          "generation": "ctfox3kc3bix4uzzydnvheze7i",
+          "epoch": 2,
+          "minSuite": 1,
+          "recoverySignKey": "ri-d-w8oRqt4WL71Dr9MfA",
+          "devices": [
+            {
+              "id": "7tdqgdn6zbyyv2genmb6k5cdhm",
+              "kind": "browser",
+              "signKey": "yC6QVtztyGX0YcrJY4nTGg",
+              "kemKey": "VQTsJ36D01NnBRMIjvXiJw",
+              "added": 5,
+              "removed": null
+            }
+          ]
+        }
+      },
+      {
+        "seq": 6,
+        "op": "add",
+        "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU\",\"seq\":6},\"co\":{\"device\":\"XBaqqJAOKDmhS-fhwynMUlA8d7UuRhvqzT38nLXhDZYG1bGkHcPWA6OWB6ePGjNl6__Y7ZKQS3DPm9rkaLsQBQ\"},\"sig\":\"ck4hW6MYiYICuTsJcBlDEJBCt0dFhYP0ufszFKYSiJJKBBPqd4wt4zLd5ZK9H-I-vALa4-LE4V08hrdLTzyLCg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"key\":\"yC6QVtztyGX0YcrJY4nTGg\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+        "state": {
+          "seq": 6,
+          "head": "88iSyNQ4T3Smnp3ZwTPaA8wuwl3jTNhGxGParmpT_Uk",
+          "generation": "ctfox3kc3bix4uzzydnvheze7i",
+          "epoch": 2,
+          "minSuite": 1,
+          "recoverySignKey": "ri-d-w8oRqt4WL71Dr9MfA",
+          "devices": [
+            {
+              "id": "7tdqgdn6zbyyv2genmb6k5cdhm",
+              "kind": "browser",
+              "signKey": "yC6QVtztyGX0YcrJY4nTGg",
+              "kemKey": "VQTsJ36D01NnBRMIjvXiJw",
+              "added": 5,
+              "removed": null
+            },
+            {
+              "id": "waamg47x2xnhuzmz2keuxiz6yi",
+              "kind": "cli",
+              "signKey": "5nzXzEUZD-9H1S1KfNO0rg",
+              "kemKey": "XxMS0K0bwB8fkBmp_Dg49w",
+              "added": 6,
+              "removed": null
+            }
+          ]
+        }
+      },
+      {
+        "seq": 7,
+        "op": "epoch",
+        "text": "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"0dR5lHdouDMh1FyrFWqvWELqp3HuEdGfELGBC0y9mFo\",\"keyring\":{\"hash\":\"vNbvDv7xFreLYOQXW7hC8HUtUvbpo6zdZjG0dBJ1QWg\"},\"n\":3,\"suite\":1},\"op\":\"epoch\",\"prev\":\"88iSyNQ4T3Smnp3ZwTPaA8wuwl3jTNhGxGParmpT_Uk\",\"seq\":7},\"sig\":\"NC1LOyyqg3LdiK6rbP_WrEqLLJMS6gYiwYo2hy6y1Zyn8xoCDuHtvtjKOLOUWmp7xkxUzajtQaqEMXZdgLUYCg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"key\":\"yC6QVtztyGX0YcrJY4nTGg\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+        "state": {
+          "seq": 7,
+          "head": "WpLpT9O3SM5VpPciKcjetH6I-6T6rcMkeqjO7YyUe_k",
+          "generation": "ctfox3kc3bix4uzzydnvheze7i",
+          "epoch": 3,
+          "minSuite": 1,
+          "recoverySignKey": "ri-d-w8oRqt4WL71Dr9MfA",
+          "devices": [
+            {
+              "id": "7tdqgdn6zbyyv2genmb6k5cdhm",
+              "kind": "browser",
+              "signKey": "yC6QVtztyGX0YcrJY4nTGg",
+              "kemKey": "VQTsJ36D01NnBRMIjvXiJw",
+              "added": 5,
+              "removed": null
+            },
+            {
+              "id": "waamg47x2xnhuzmz2keuxiz6yi",
+              "kind": "cli",
+              "signKey": "5nzXzEUZD-9H1S1KfNO0rg",
+              "kemKey": "XxMS0K0bwB8fkBmp_Dg49w",
+              "added": 6,
+              "removed": null
+            }
+          ]
+        }
+      }
+    ],
+    "reset": 5,
+    "anchor": {
+      "seq": 5,
+      "hash": "dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU",
+      "generation": "ctfox3kc3bix4uzzydnvheze7i"
+    },
+    "pin": {
+      "seq": 7,
+      "hash": "WpLpT9O3SM5VpPciKcjetH6I-6T6rcMkeqjO7YyUe_k",
+      "generation": "ctfox3kc3bix4uzzydnvheze7i"
+    },
+    "epochs": [
+      {
+        "n": 0,
+        "secret": "6808c5ad1de0a93b5e4f5e4fc82e736c89fb68d992ea8779913f6ab71afc086c",
+        "keyring": null
+      },
+      {
+        "n": 1,
+        "secret": "a2c6eebd858a5c8333e00771ecfdf469ba9c548e82f2057c16ddce8db1438b81",
+        "keyring": {
+          "meta": {
+            "epoch": 1,
+            "generation": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g",
+            "suite": 1,
+            "prev": "P1tGNNk3Jvr4xdQhwQNS2QX5KTTOpb2_EWfdVcEwF0A",
+            "prev_ring": ""
+          },
+          "bytes": "XAI8zf4cZiBf1qNysGLOmb85viWpe8k70NCefmuxeZ2gMXxYqMFJr2KJa6G5MMJ7rL5t72dCYnz2L5OX",
+          "hash": "cFKyV8Jwcdp9L7pjaukpOi4rwe1W_vIn4pMnbJiIomY"
+        }
+      },
+      {
+        "n": 2,
+        "secret": "7be4d4b4397b9079f61bef176620d127ba5a3f282c2e968bdad364f0644f55f2",
+        "keyring": {
+          "meta": {
+            "epoch": 2,
+            "generation": "ctfox3kc3bix4uzzydnvheze7i",
+            "suite": 1,
+            "prev": "ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE",
+            "prev_ring": "cFKyV8Jwcdp9L7pjaukpOi4rwe1W_vIn4pMnbJiIomY"
+          },
+          "bytes": "fHi113jFLs5tRqVhlca__lNVnwo0h7SU7YyE4L3EZJ2zMLGwk92QZvnK4WgnJBwsOLb7CaDqvisdi16i",
+          "hash": "7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU"
+        }
+      },
+      {
+        "n": 3,
+        "secret": "1b6c6593bb8a84b4adec28ff30ad546d1af76220fd3b3a1e14a515ce1510a0cd",
+        "keyring": {
+          "meta": {
+            "epoch": 3,
+            "generation": "ctfox3kc3bix4uzzydnvheze7i",
+            "suite": 1,
+            "prev": "88iSyNQ4T3Smnp3ZwTPaA8wuwl3jTNhGxGParmpT_Uk",
+            "prev_ring": "7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU"
+          },
+          "bytes": "YqpnFZ8Pzz3SJKhJCQCVTIlKXxl2GevxfgYHQaVhfzDXhJ5-WBlCRkrKtSeroS-hNRS9edggtAkqRVNm",
+          "hash": "vNbvDv7xFreLYOQXW7hC8HUtUvbpo6zdZjG0dBJ1QWg"
+        }
+      }
+    ],
+    "negatives": [
+      {
+        "note": "a genesis by a command line",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 0,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"epoch\":{\"commit\":\"HiahOQIAYbFuVOzE3TmAm3PbZ94Ys6sDMCvz66LUTsc\",\"keyring\":null,\"n\":0,\"suite\":1},\"op\":\"genesis\",\"prev\":\"\",\"recovery\":{\"kem\":\"8NjlfL4uk7-ZS0fjgzzR3Ahn6IQIZrxH5ZRxC1Q-7nM\",\"sign\":\"9u8hFUhAywGBCb1lLh91lzfmnY5N5sJ5uo_7-lIRZjY\"},\"seq\":0},\"co\":{\"recovery\":\"5imLPCZoiN4ZacQSkujzf3b8_PwDP2EnkgiU_ZM_k8lVCogIj9ccgGm__RYEN6q20KAKZ9y_k6JiZcyNcecvAA\"},\"sig\":\"Eklmh-HrGer6OojXkWeRJ7mFjqwS5OBMd2_nIM2fhUuW8TrR-fZ0ucFpFJ6Yawlj4fn7GEOKTD1ojuRtU3L_Cg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"key\":\"5nzXzEUZD-9H1S1KfNO0rg\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a genesis by a provisioned machine",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 0,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"kem\":\"zdgbwV1xyw6jLKDkRUShufvmo00vibfpWEpcGEQ3shk\",\"kind\":\"provisioned\",\"name\":\"a gpu machine\",\"sign\":\"NBbx3ctXzsHoo7IAaL0ZgcNoMOR1G_Tjv80Jv08zDFw\"},\"epoch\":{\"commit\":\"HiahOQIAYbFuVOzE3TmAm3PbZ94Ys6sDMCvz66LUTsc\",\"keyring\":null,\"n\":0,\"suite\":1},\"op\":\"genesis\",\"prev\":\"\",\"recovery\":{\"kem\":\"8NjlfL4uk7-ZS0fjgzzR3Ahn6IQIZrxH5ZRxC1Q-7nM\",\"sign\":\"9u8hFUhAywGBCb1lLh91lzfmnY5N5sJ5uo_7-lIRZjY\"},\"seq\":0},\"co\":{\"recovery\":\"1njSenj0xSt3nRMUi9UVP8pqAKVhRjO4R2cb-HJmpHfosY7aQE2bMcwbTqX75zq3OFjxzNXJ3B3fxC97qTw3Cw\"},\"sig\":\"R_m4hk3NN63Ogi2QPJPfzbB-vyf4p2yRxof35QF_Euyo417_Z6nnJznno6HqZydd5yDUuBnbzSfjiQuGlyR3CQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"key\":\"0wNx8Z7QnwUht7be5YKjbQ\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a genesis signed by its recovery key",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 0,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"kem\":\"jVXFzvjj6trbYGsMbCxg5Ab_ZROYhUtcE_qp_KhoHFY\",\"kind\":\"browser\",\"name\":\"phone\",\"sign\":\"sDNT-_6rnif_5xPx1URxQpNeDcr6-R1LFhtd_MWr9oc\"},\"epoch\":{\"commit\":\"HiahOQIAYbFuVOzE3TmAm3PbZ94Ys6sDMCvz66LUTsc\",\"keyring\":null,\"n\":0,\"suite\":1},\"op\":\"genesis\",\"prev\":\"\",\"recovery\":{\"kem\":\"8NjlfL4uk7-ZS0fjgzzR3Ahn6IQIZrxH5ZRxC1Q-7nM\",\"sign\":\"9u8hFUhAywGBCb1lLh91lzfmnY5N5sJ5uo_7-lIRZjY\"},\"seq\":0},\"co\":{\"recovery\":\"9hCYeUfP1CpEo5FLtsslzQ-mPSgcACukYEDRi6rbndGZvCsypC8V9yhionQfGoQBw7Nu2ZITrlZrXJXMZy9oDg\"},\"sig\":\"9hCYeUfP1CpEo5FLtsslzQ-mPSgcACukYEDRi6rbndGZvCsypC8V9yhionQfGoQBw7Nu2ZITrlZrXJXMZy9oDg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"AlOrn6aaT_Ttfru73poDEw\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a second genesis",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"kem\":\"jVXFzvjj6trbYGsMbCxg5Ab_ZROYhUtcE_qp_KhoHFY\",\"kind\":\"browser\",\"name\":\"phone\",\"sign\":\"sDNT-_6rnif_5xPx1URxQpNeDcr6-R1LFhtd_MWr9oc\"},\"epoch\":{\"commit\":\"HiahOQIAYbFuVOzE3TmAm3PbZ94Ys6sDMCvz66LUTsc\",\"keyring\":null,\"n\":0,\"suite\":1},\"op\":\"genesis\",\"prev\":\"\",\"recovery\":{\"kem\":\"8NjlfL4uk7-ZS0fjgzzR3Ahn6IQIZrxH5ZRxC1Q-7nM\",\"sign\":\"9u8hFUhAywGBCb1lLh91lzfmnY5N5sJ5uo_7-lIRZjY\"},\"seq\":0},\"co\":{\"recovery\":\"OTL8tqRQGz3Bla3l78UPWEdlkQDkRZTmPktdrjOgLIt29M6SMTY_Nf3UJLQ238WqxjgTnueJaYg-gHUKFcSxBA\"},\"sig\":\"AQGegKiiZFpM0RwdNCDNvq-VCQ24xZNHq9PkGVrkSCC4Hx0IS7NrtJGQh7U4KkJ-VyvLmWe0AhI8Fdrmui6RBQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an epoch by a provisioned machine",
+        "expect": "provisioned_signer",
+        "from": 0,
+        "prefix": 2,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"32gtdW8l1ogwp0qu9iIOLoEmGmE0Zv7yPJRbx06EWsc\",\"keyring\":{\"hash\":\"cFKyV8Jwcdp9L7pjaukpOi4rwe1W_vIn4pMnbJiIomY\"},\"n\":1,\"suite\":1},\"op\":\"epoch\",\"prev\":\"_c7_umZr2xnA0_ckXcRzL3llOZVAeL7WRyaY8Z3K850\",\"seq\":2},\"sig\":\"qCLxavQwoHw7xw8aH2TYCi7qzvjXVFyCS8OxXG6D_boXTTtwT0Rd_7FQgGa-h6f9OVWGr-QA_wRKv6V9ttmQDA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"key\":\"0wNx8Z7QnwUht7be5YKjbQ\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a provisioned machine without its labels",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"kem\":\"zdgbwV1xyw6jLKDkRUShufvmo00vibfpWEpcGEQ3shk\",\"kind\":\"provisioned\",\"name\":\"a gpu machine\",\"sign\":\"NBbx3ctXzsHoo7IAaL0ZgcNoMOR1G_Tjv80Jv08zDFw\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"bee_bx9dMljE1jeIzEK9tvLvA9oPGMeNC4FsiHjR6YNpa4j3gMuV5QenbjJur7q_7H0pRumnE6FSrjWP4fzLBw\"},\"sig\":\"jNCGlo7K0NvkgnDbQu3NVZ0pvfmOGRe210yCZ4vq9ifkNUjzljD4qk8cC06lTENTtA4zSsjDXT4fWEty_wBFAg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "labels on another kind of device",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"provisioned\":{\"approved\":\"start\",\"instance\":\"gpu.example:1\",\"reservation\":\"res-1\",\"retire_on\":\"reservation-retired\"},\"seq\":1},\"co\":{\"device\":\"OkQGhSWBKdyMYuO1Rmh63uJ9yjs_sdsd_AWqUDWbS1hFpoikdPoYLT4VkiCjTDsSBoI8c82VrsAEOAZ86-0dDQ\"},\"sig\":\"OuR8fPRuvAvxsfLlr1l9wOeC7HGP1RT3Ekncan4uynGq65c2AlljkyTgMoHH62kNYLUHKDlS5xQ1tEBOSDwfBA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an add at Start without the policy",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"kem\":\"zdgbwV1xyw6jLKDkRUShufvmo00vibfpWEpcGEQ3shk\",\"kind\":\"provisioned\",\"name\":\"a gpu machine\",\"sign\":\"NBbx3ctXzsHoo7IAaL0ZgcNoMOR1G_Tjv80Jv08zDFw\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"provisioned\":{\"approved\":\"start\",\"instance\":\"gpu.example:1\",\"reservation\":\"res-1\",\"retire_on\":null},\"seq\":1},\"co\":{\"device\":\"hI3GWTlu8aw-QRuMwrqf-MsYZ1VlbumpDEjXhMaJqKzPuAoPfRbsc4ajsx5D2LpM_FVfLEgKyFonHTvTTU08Dw\"},\"sig\":\"g0pPgWOIFbCSIpwU1ckAwVq8Pnw21YyNE3DauTYhsU_lMqcJAT_yOJwCHY20JjLlnwZD_ubQ78IrYfE98Kr2Cw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an add approved some other way",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"kem\":\"zdgbwV1xyw6jLKDkRUShufvmo00vibfpWEpcGEQ3shk\",\"kind\":\"provisioned\",\"name\":\"a gpu machine\",\"sign\":\"NBbx3ctXzsHoo7IAaL0ZgcNoMOR1G_Tjv80Jv08zDFw\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"provisioned\":{\"approved\":\"yes\",\"instance\":\"gpu.example:1\",\"reservation\":\"res-1\",\"retire_on\":\"reservation-retired\"},\"seq\":1},\"co\":{\"device\":\"Zm1ZAzZ8svPtt8E37ZyeFVLbCIa9sTM2tnSkPcvwkZmc_Z9wtqXZaTQq-9Vu9pdlUdIH69BRIlsY6UaJm4GtAA\"},\"sig\":\"Q86u6HYx_mhJy-M76ZdeVBc1XMfr96zmVu4WFpMtW4m0KDQ83wFFRDrQN2ZgjxqFq7Ad7KF55c0rKJqPen88Dg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a label with a space",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"kem\":\"zdgbwV1xyw6jLKDkRUShufvmo00vibfpWEpcGEQ3shk\",\"kind\":\"provisioned\",\"name\":\"a gpu machine\",\"sign\":\"NBbx3ctXzsHoo7IAaL0ZgcNoMOR1G_Tjv80Jv08zDFw\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"provisioned\":{\"approved\":\"start\",\"instance\":\"gpu.example:1\",\"reservation\":\"res 1\",\"retire_on\":\"reservation-retired\"},\"seq\":1},\"co\":{\"device\":\"7a-zITc3qK0ACDgfiKz3D1m4LOW77a8ek5TDG-5PVrfQcHEC0576GhHNMwNVtOGjB7ZimqwJNk7tmccbi5laDA\"},\"sig\":\"4xM2yGZ3cW4dBgX5z77_cmtx5TCTe8ugGmOLaZEzfGfAtZmozguv1INAN7E3jiOM7e5bEAlmrW-6lJuNa0ZrCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a device's name: empty",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"uu4vgLe8n2BmsVaz8lJd1XwUi0JEPUmg4K1wI29QD_Iswk0BkNLYlSVpOnXX7BFTDF_sqRAXx-vFQcW5-i7_CA\"},\"sig\":\"W33STpIj9JfQX8x9jrSnlkVrVJH4YJigjUBZmlA5muf5aD3Mc9GthevRLv7pvvrESvrbGceHpTHM1pUpUWnEDA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a device's name: of 65 characters",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"SEpYDTZlfkFci8DJikMH_I0v3STYS8FbI01zJRNCpoV_8ZSTgr0UV-9jEmM_b8-PM1p2g-wGDzAHNyB8k5X3CA\"},\"sig\":\"R47XJV9bM_ToSqjqOPU-TYvUB-rV5CRZYl8wrG5B0tQOjiqLZqjrmqYSm_G8FlTPzTRGYHkKa8n3HC_d-_zECw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a device's name: with a line's end",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"a\\nb\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"4haAvHFcBozof7gnN1MkZ9F83yTxFlOYlu5LwsSj1tddmwa4GBsmcQtHx29PEWiLAfJREH6utEJZ6XXpjqrbBw\"},\"sig\":\"V8UU2Ll-z7rCnlfaxTwR873xL78H3z6H1CJym6zHbnSzgRjaT5plbzWYpOPmGkkjo2zt0zM55LttQKbyvbasBw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a device's name: with a character that turns the text around",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"a‮b\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"FOdyqNbsMqGIqRbXcthlDB8uNoYILlJ-v1fc6EcksCEtYcesqJVO1h6GYk4qJ0D18CB97jukUo4fLBRIcjFuAA\"},\"sig\":\"FCQPZpU4iTOPJLBJ5VRCSLnr7TSQrgBOG3bgIVpXYqKRpwOB7ryupo8tctls7wsqlisGB9rO4YWvxIat471MDA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an add without its countersignature",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"sig\":\"vOxCjxA6ppGQH_3Cqs9_WV0tIof8cmH2_F5jUfAmt6jNM9ODad0-wqMQx6LUw1jDnuoEeJCIbfKK3chkwcaCCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an add countersigned by another key",
+        "expect": "bad_signature",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"vDBFxDDnhKchhlLFxf5LjK99MaIVK1l87ohn0BmZCMZfGHMY14XRFmGmN77aVwr2vIA3LBhsdqp7fFHv0wNwAA\"},\"sig\":\"vOxCjxA6ppGQH_3Cqs9_WV0tIof8cmH2_F5jUfAmt6jNM9ODad0-wqMQx6LUw1jDnuoEeJCIbfKK3chkwcaCCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an add with a countersignature too many",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"UaCSKs1fZM_9pfnSoSNj2ZnJXqFdv81c40zrEMpYqfk-Hu2xifYm5Pb9yPfoo5KcNxQGqbLsZe4ajfwdhlr5Aw\",\"recovery\":\"Fc1ZJd728kkjjF6haiRmu7O0FEOidgZcPnmsvZbuPlFboPw20PKx-Wd-8SNqbFo-Yq5DEWRZeGVwgqydJHUDAA\"},\"sig\":\"vOxCjxA6ppGQH_3Cqs9_WV0tIof8cmH2_F5jUfAmt6jNM9ODad0-wqMQx6LUw1jDnuoEeJCIbfKK3chkwcaCCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a device's id used again",
+        "expect": "key_reused",
+        "from": 0,
+        "prefix": 2,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"_c7_umZr2xnA0_ckXcRzL3llOZVAeL7WRyaY8Z3K850\",\"seq\":2},\"co\":{\"device\":\"fk1mJtX3zYuLCM4baVzb-pKq_ay9nnMLdzeb65pX-m49ic-LxpnUwET2-J1e5JaEM-dcAZ6AnKUU9QE7974NBw\"},\"sig\":\"LWxPEdv6nIxJeeQg2XaWHTXmQGQKyUMb-dhDOB3TARmiDQNxFZD_UrWLALtxte0jPWEHEy3Q7jeAiG4qu80ABg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an X25519 key of low order",
+        "expect": "bad_key",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"4-KVkNwBe82Cf7ZPOxjWgLrjgJwDjbID-CC776hWULsSOOD3cpATy0weuqE7wX11Gdg5LUNFjE61lblbIgg6CA\"},\"sig\":\"QhBc19XYlScGhMz82q5MunTUaM0qQjM9RShm0cSGHpsFprhX1VioL9uKz1mktBvG5iIiH7BAC86MYbAGOh82AQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an Ed25519 key of small order",
+        "expect": "bad_signature",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"EfiQHpjQ4-s1M_ZkyB00OemyNiph9M6jcaOwvCt82lwJGQf6ZSJl_BjogUkZMCewnuXYLYXdM9BxyIf2Gra2Aw\"},\"sig\":\"PlbJViiHvuw7XWifJ9q1CRoVA_zRAnYmRJty4gF3mGdNFWatKsoT-mFm12NyzbfLBQVgufj6NIWVwKezLGStBA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a recovery key used again",
+        "expect": "key_reused",
+        "from": 0,
+        "prefix": 3,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"op\":\"replace-recovery\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"GFEXwSdjlsG9d_8Ijmqil7kHEA_ruOKRa310sRFpfsY\",\"recovery\":{\"kem\":\"8NjlfL4uk7-ZS0fjgzzR3Ahn6IQIZrxH5ZRxC1Q-7nM\",\"sign\":\"9u8hFUhAywGBCb1lLh91lzfmnY5N5sJ5uo_7-lIRZjY\"},\"seq\":3},\"co\":{\"recovery\":\"XX2BDmDRBMAkZFzaveDtZMtd1n9YK0ZNAu1It5jW3sIyBTaHFd03r4xf7TDsoYlQaGjlB0n_lUwJDe73JRs3DQ\"},\"sig\":\"_qfuB6cqqAyh_4Xl0UY0RJ2suogVH9rYbDxjX0zANYXFvwL9H0sO-uGtHI2421bn2uB7KaDdTEP_LuOLQZS7Ag\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a minimum suite that doesn't rise",
+        "expect": "bad_suite",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"min_suite\":1,\"op\":\"min-suite\",\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"sig\":\"iz67HqEsyFvIo0pGm1_XjeiswAUxkl7ngU__CpTpKysWI4-WibnmA8LSbX5F2Nv9-G3qtn68Zee4Pw8h1UQ4DA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a minimum suite that nobody knows",
+        "expect": "bad_suite",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"min_suite\":2,\"op\":\"min-suite\",\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"sig\":\"6K8F6WGqmOiLmW4esAchNOj74nBs-4XBFnviSTCMuD6PlwFrTBTbxxEltJamUY6VCyM918EaCclNgKUCL_2nDA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an epoch of an unknown suite",
+        "expect": "bad_suite",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"32gtdW8l1ogwp0qu9iIOLoEmGmE0Zv7yPJRbx06EWsc\",\"keyring\":{\"hash\":\"cFKyV8Jwcdp9L7pjaukpOi4rwe1W_vIn4pMnbJiIomY\"},\"n\":1,\"suite\":2},\"op\":\"epoch\",\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"sig\":\"tktaXUGU3X7UUF6ZdXKqvLY3vvGr3ajd_cnTclKk5I7hJJy2XlysDGh7T_EBbM26VewgjRpQ83vNRdkhiWCpBg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a recovery that lets a command line in",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"yrmq2xvz6in4i776h6hmgufjdq\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"op\":\"recover\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"Ae6jtM4i8XNKkOMmhLTAN9-Gf2iXhqYrGVlDa1KjQt8F4fdzzb-OiEKmNoatLBl8b0mib4mqputDfyqf7oLeBQ\",\"recovery\":\"p1KcYIdLvROFXEhDivE2Zcw7VlEI3-nzUiKtKuSbC8DSYgvHBL4Zf9puck-3F7vyTkljorpM3StF9hiSVeyLCg\"},\"sig\":\"pnVKob7jy3xJhSDsH4m56H6CiNGGHjYu4KSPgwQK8k4YQHXG4Vb1AVE1Jul0AiUmH7JosD468vOYbu4l0oPJDA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a recovery by a device",
+        "expect": "bad_signature",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"op\":\"recover\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"AoVDYCYVRdIu3IIrL6BkCkP8CckFJJr1_A9diOReerfSHgktjP3XikCd96v5OoKa3dQZ_cixMeHRSCpOWKdLBA\",\"recovery\":\"j1T8dPIiAEjb8rHc732rW9lO-eGafN-JXyVoBQUCe-1id-7gXwRNLid0XpamviVVWR-HTOu4U1XlU5o55-3OBw\"},\"sig\":\"CblXzq9E4ThBUrunXhURzXwN_h-lZjf8LgVgXkW7ocjVj6NBHh04d-iiS9G64_ErJmOTlXneLe_Uu_GOh0Y8CA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a reset by a recovery key that was replaced",
+        "expect": "bad_signature",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"gz8QCaO79tV4AajL1jEk9y5SSpu-5E_LUcmw8a7p27Ynj4nCujKaxljsQFD_5MCootuVln5IwfSNui5cj6IEDg\",\"recovery\":\"HxeO0A598oAnKyALOqznamcwWfZoUrZ-m6en-k8ot4GAlI8Nd3oMuq0PwPwoDh_MgLnY-zfnuvHRGhp2UhQDDg\"},\"sig\":\"OYcU1iGjliwylGkTrHqjNZ31bvLfMrcTknV9HI_1IaG-YCEqNKQQ6sdpxHd8v4J79kA2H2-cMhGbVWDIMW4WDA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"AlOrn6aaT_Ttfru73poDEw\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a reset to the generation there is",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"0NQz1QYFETRhChFLlDTpWv-hzsjZ_HZkTL7IZQuov2BLw0zuQ_ekZM_v4qQJ9Be4QSNmk2W36umL3EsFlIveCQ\",\"recovery\":\"ZM-GV7lP7G8WxKyEJQrqC4yxhHwKGFp0737blyvkgF2sleciig3_fMp4wOVFuMyDtRIX6ZHMK5N9INnafQGJDg\"},\"sig\":\"Z4zXWxVEkFJQb66YvtGoDLGaGgLfKbD8q4kNqmUcyh4vuCMrzyB_4s--lSLlM8lyJ0qMWaBrPNU1uCJgGQVrDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a reset with another minimum suite",
+        "expect": "bad_suite",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":2,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"FtE9zDf46_JTcTnDIKSeKaCUP5zV2B7gRsTopips3deVpuZ-c0D3elTvQnvEXLeEmgJSsMWAiU4YASrafD-SAg\",\"recovery\":\"z1yLaVKBlwsdbHEg9iDLd0dkaOTDUEowE4EJXIRnfbCPZLVSPo9CbL7OKpz0mA5c0LpJLHR7QMLjCy4jRds3AA\"},\"sig\":\"0k3-s5VhaCtgnWI07sdR3eNPOsdfPZ-eiNLVSPUYRjviMO_kW67zJKok2sFo3agpwFhVbK9lbFT1W29O5r2CAg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a reset that lets a command line in",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"xct7BLDRw7mQIG2LPnFDRcAyhUjsG0Nud2MkdMM3Rr1m_6gJwJb7MorW88KqUxbgLSdZl2w2dIV6JcDGWGf6Ag\",\"recovery\":\"tbGgDJ78rRDIOXDEqByUojf59BeDxOpAkG-OXYGz3BcRBRbJL7YLaskazgOsPy9cOSN0NdWvyQOCmUIxQm7TDA\"},\"sig\":\"jgbkEN7Gq59v3CXnELFwEw_Exd6_4k1SLXz-SB6rIBQrrhyNw4ko4ViWd71VkyBGUPfPQpXveYjC1wJZeFk4Bw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a reset without its new recovery key's countersignature",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"_F925C2GvPvd_gW-r_vfouBovMLUHwkkTgSam-s3CQOJy-h6R3ZfETzrWrvqz4wWFCvW2ErZpOom2g347Br6Bw\"},\"sig\":\"mzqszGvOaEW3MIVQYoyhhiWgjSq6LVS6XvdQn0xYq6PBHQRy-4JSfAyCvb8dubZPk16s9iPR170XPHfzgPVhDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a device from before the reset",
+        "expect": "device_unknown",
+        "from": 0,
+        "prefix": 6,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"0dR5lHdouDMh1FyrFWqvWELqp3HuEdGfELGBC0y9mFo\",\"keyring\":{\"hash\":\"vNbvDv7xFreLYOQXW7hC8HUtUvbpo6zdZjG0dBJ1QWg\"},\"n\":3,\"suite\":1},\"op\":\"epoch\",\"prev\":\"dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU\",\"seq\":6},\"sig\":\"pEu1fr7QW3iTpDmXe90wHN9RIyePOtwvKnHDcvKsfAPmaTGGGOz8JLTvGZVHvLdqyDkl0ArbpxoDJEmS0gXjDA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a pin from before the reset",
+        "expect": "chain_reset",
+        "from": 0,
+        "prefix": 8,
+        "then": [],
+        "pin": {
+          "seq": 4,
+          "hash": "ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE",
+          "generation": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g"
+        }
+      },
+      {
+        "note": "an entry of another account",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"vame5cttjo35tjbvlsiir2aso4\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"kem\":\"zdgbwV1xyw6jLKDkRUShufvmo00vibfpWEpcGEQ3shk\",\"kind\":\"provisioned\",\"name\":\"a gpu machine\",\"sign\":\"NBbx3ctXzsHoo7IAaL0ZgcNoMOR1G_Tjv80Jv08zDFw\"},\"op\":\"add\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"provisioned\":{\"approved\":\"start\",\"instance\":\"gpu.example:1\",\"reservation\":\"res-1\",\"retire_on\":\"reservation-retired\"},\"seq\":1},\"co\":{\"device\":\"5AYzT2qRu8i226tzwuo1dJfW_EoTPhVPXu-K0-m6AuDB76UgZ8zDYEbHB2FvfF9Yvn21m-qpMd-yYJirfw9ADw\"},\"sig\":\"vX2jpvGZY4TQ7q1Q8cxYREXegmXXLq6_q-H_fxI7f_bP9v7Da3W-TyWrlMp3kTiFwV1GqFvj6yoFFwmRoVgeDA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "the right place after another entry",
+        "expect": "chain_fork",
+        "from": 0,
+        "prefix": 3,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"32gtdW8l1ogwp0qu9iIOLoEmGmE0Zv7yPJRbx06EWsc\",\"keyring\":{\"hash\":\"cFKyV8Jwcdp9L7pjaukpOi4rwe1W_vIn4pMnbJiIomY\"},\"n\":1,\"suite\":1},\"op\":\"epoch\",\"prev\":\"_c7_umZr2xnA0_ckXcRzL3llOZVAeL7WRyaY8Z3K850\",\"seq\":3},\"sig\":\"lrx5BCmSUeA8uD2eWIQpmjCyNizOZXkF93RippJIJ2UCS23byPmATSdICi0spu1mssy05kW3JOKmr9ePRNsKCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "another place after the right entry",
+        "expect": "chain_fork",
+        "from": 0,
+        "prefix": 3,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"32gtdW8l1ogwp0qu9iIOLoEmGmE0Zv7yPJRbx06EWsc\",\"keyring\":{\"hash\":\"cFKyV8Jwcdp9L7pjaukpOi4rwe1W_vIn4pMnbJiIomY\"},\"n\":1,\"suite\":1},\"op\":\"epoch\",\"prev\":\"GFEXwSdjlsG9d_8Ijmqil7kHEA_ruOKRa310sRFpfsY\",\"seq\":4},\"sig\":\"DM3I8CKYGND6dMs0Tk6HpLRXuw9cgs4lZ8kH1r4qM820yPXdIYi1P-Z-wkphcTjXZRWcaTGJyF6aWY0VoLIDAg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a genesis under another key's id",
+        "expect": "bad_signature",
+        "from": 0,
+        "prefix": 0,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"kem\":\"jVXFzvjj6trbYGsMbCxg5Ab_ZROYhUtcE_qp_KhoHFY\",\"kind\":\"browser\",\"name\":\"phone\",\"sign\":\"sDNT-_6rnif_5xPx1URxQpNeDcr6-R1LFhtd_MWr9oc\"},\"epoch\":{\"commit\":\"HiahOQIAYbFuVOzE3TmAm3PbZ94Ys6sDMCvz66LUTsc\",\"keyring\":null,\"n\":0,\"suite\":1},\"op\":\"genesis\",\"prev\":\"\",\"recovery\":{\"kem\":\"8NjlfL4uk7-ZS0fjgzzR3Ahn6IQIZrxH5ZRxC1Q-7nM\",\"sign\":\"9u8hFUhAywGBCb1lLh91lzfmnY5N5sJ5uo_7-lIRZjY\"},\"seq\":0},\"co\":{\"recovery\":\"ueR-vwQeoZDbynssCH-tcUbG7UFx5TfurrHogmFNJACe1FPio9Hqg_PHsyEEagclTbZoTdM4aInHClS7EZGCBg\"},\"sig\":\"T409-22kIrSIGBQlGmJInA5xU9-LeaXOWm4Ixvdyg26aN5PJoIjXv57YdXPEw0WfKUrFw5t1wDaHa0th2yoHAg\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"5nzXzEUZD-9H1S1KfNO0rg\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a device under another key's id",
+        "expect": "device_unknown",
+        "from": 0,
+        "prefix": 3,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"32gtdW8l1ogwp0qu9iIOLoEmGmE0Zv7yPJRbx06EWsc\",\"keyring\":{\"hash\":\"cFKyV8Jwcdp9L7pjaukpOi4rwe1W_vIn4pMnbJiIomY\"},\"n\":1,\"suite\":1},\"op\":\"epoch\",\"prev\":\"GFEXwSdjlsG9d_8Ijmqil7kHEA_ruOKRa310sRFpfsY\",\"seq\":3},\"sig\":\"xSkEazvrnLIWkK5SMB7Wu-_rsNDEfQxxka31Qg7MwdN-5druPeWNKTn6Tcuyz1AJyvU06K_MQDqOUgMp6jLpDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"5nzXzEUZD-9H1S1KfNO0rg\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "the recovery key under another account's id",
+        "expect": "bad_signature",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"9TvpuYniDbfh9AyOxA5Bc6bMoLqK6Qc_ZeActAXvPSiw7xF04IXQ3teje_1qlfpTuEIkgpEcBbN5NgjRJujiBQ\",\"recovery\":\"RTQ--2ODCkuuse1497wM-v3cnvJLakqSXGIJZR2jEj4oFXZUxP8qry_Dw9Wj31eqsTy-lDC9_FAy9Efhy-HPAg\"},\"sig\":\"Su8XjYjjcELLGS4U8MrxoxHrsN-czQ8CqFJHcjO_ovsncn2UJUJ_XvOprsPdUVWBGWLkI9PrEO2wJO2vQFqGCQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"vame5cttjo35tjbvlsiir2aso4\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a new recovery key countersigned by the old one",
+        "expect": "bad_signature",
+        "from": 0,
+        "prefix": 3,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"op\":\"replace-recovery\",\"pop\":{\"enc\":\"6wjUkanQ5cXnvVAAybzraO4nG6z5pXjirUux-iiswPg\",\"mac\":\"NesuDTPkjVSiMjFzMlqJV1V_44wHvpC5WReOS_jDO10\"},\"prev\":\"GFEXwSdjlsG9d_8Ijmqil7kHEA_ruOKRa310sRFpfsY\",\"recovery\":{\"kem\":\"HgEb3fnP1UGWwQbKxw0HrH4yl9TZ4LVJs35V3XZrNAI\",\"sign\":\"f9gSuZZtfPrEbiYohckNY9QeIntTCOPCtW7V3eb0gx0\"},\"seq\":3},\"co\":{\"recovery\":\"-DOooS2eRfuUfr58m8UZPyClLlOQjONXtmDVb1VoBhDSPsgcZDHMhYtdcqdB7SMoQWxqHDrhH2NE9gdi9zCbCg\"},\"sig\":\"jQiwav4ydvQw7j6Jql4rdVjN3KMbFXQsc_GGh5ukm-44QLqaFU__7HcQvGVIdvHdVcuVZh06pxc6pFn-rYPkCw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "an add without a proof",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 1,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"kem\":\"Yiskd8EH5eyYBAfbdXe-_Tgh_IuwhXuhopwWf8dQIUo\",\"kind\":\"cli\",\"name\":\"another workstation\",\"sign\":\"_UFCN4OIuPbhWX2VgNjjI_LDJ01FiP8t_tHN6k2rgg8\"},\"op\":\"add\",\"pop\":null,\"prev\":\"pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g\",\"seq\":1},\"co\":{\"device\":\"97vkWlkXKf-wawUrDgZTVNmX_VUDHKxjw3SpZbMoMLuTngCTnjJtJgEwi4sAzlDt_ddpVaIykK7tfuFwvT9oBA\"},\"sig\":\"Kw7cTrrFQtLYokXPcMCv-FezSZRaNiIbfeBWetqRy_4LW83XFLK9LqiYmVJ13KuKraRxm68hqtw6E81KAVoWBw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a device removed twice",
+        "expect": "device_unknown",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"op\":\"remove\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"remove\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"seq\":5},\"sig\":\"TBgqaCOMoLmDv6eBsoWwTfxutowOEAkj4wsSK5zQ5TmJgHq0V_5CBPsfQ1s9K4zDzo1PYOGaJsSLxNI_DRSLDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}",
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"epoch\":{\"commit\":\"0dR5lHdouDMh1FyrFWqvWELqp3HuEdGfELGBC0y9mFo\",\"keyring\":{\"hash\":\"vNbvDv7xFreLYOQXW7hC8HUtUvbpo6zdZjG0dBJ1QWg\"},\"n\":3,\"suite\":1},\"op\":\"remove\",\"prev\":\"lC-rKQSGYy1uzP7ZdNI6OwueFjDpuXVa1Hyj4ag7H7M\",\"remove\":\"waamg47x2xnhuzmz2keuxiz6yi\",\"seq\":6},\"sig\":\"0NGGOi9BYvsBkyTyxIKmTd2F543NbkhHOQbmQdsTOIDWKzwM6fylYNZPuM-yNIeyl_tuRO_J7-b39MVXwnvmDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"key\":\"02iiT-8bZYl3swOV_I2W4w\",\"kind\":\"device\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a reset that leaves out an epoch",
+        "expect": "bad_epoch",
+        "from": 0,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"0dR5lHdouDMh1FyrFWqvWELqp3HuEdGfELGBC0y9mFo\",\"keyring\":{\"hash\":\"vNbvDv7xFreLYOQXW7hC8HUtUvbpo6zdZjG0dBJ1QWg\"},\"n\":3,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"VoI4q6B12PhlIgLx6qlWqM7coEFkgOKXac_VRogtrN4UowRXa792Kayl0DUlU_992jzUqyuU-8a5CCwZnth4Bw\",\"recovery\":\"roNPqzdwzdbLNQTC2cz1DuZaqRUnfUuEBHRPNDotICVHqxBWDjBd_t9AjwsbA5pr6NJ9MlcUGW798BHAkFb0Aw\"},\"sig\":\"tndvK5jfolQKE6EHuNVzXFWkdn4vIEooTKUl7YH4aRr80e2dt1HHrcKvKNBXkU15ZXy2S8q-PYvojMe3PVddBw\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "a second reset to the first one's generation",
+        "expect": "bad_form",
+        "from": 0,
+        "prefix": 6,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"e2qpdxndikvotyoakddm2iu7gy\",\"kem\":\"jVXFzvjj6trbYGsMbCxg5Ab_ZROYhUtcE_qp_KhoHFY\",\"kind\":\"browser\",\"name\":\"phone\",\"sign\":\"sDNT-_6rnif_5xPx1URxQpNeDcr6-R1LFhtd_MWr9oc\"},\"epoch\":{\"commit\":\"0dR5lHdouDMh1FyrFWqvWELqp3HuEdGfELGBC0y9mFo\",\"keyring\":{\"hash\":\"vNbvDv7xFreLYOQXW7hC8HUtUvbpo6zdZjG0dBJ1QWg\"},\"n\":3,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU\",\"recovery\":{\"kem\":\"8NjlfL4uk7-ZS0fjgzzR3Ahn6IQIZrxH5ZRxC1Q-7nM\",\"sign\":\"9u8hFUhAywGBCb1lLh91lzfmnY5N5sJ5uo_7-lIRZjY\"},\"seq\":6},\"co\":{\"device\":\"FlxzOaKue0SKFhcr45efcvxSZvhqEtpMnT-v-iYyejQO3d1RlQzSrF9LwubypzMRnRPvyQx5PKJz0HWtDam7Aw\",\"recovery\":\"iIdxK5OhCKDqQnSzWayRBL0mYb3MI9OK6UT8MuwA0_aqXf2CVLECfWJdpW9PwBWcxMH0-eE10dwjbm9jmJrMAA\"},\"sig\":\"8LJkGKHxeXhsdAEuixixaWcoqLGopZ4xP1T79IePQ3Pv8iax7DGg-NifkUvl_uDymmSYzN7YsnvAvPECDECCBA\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"ri-d-w8oRqt4WL71Dr9MfA\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ]
+      },
+      {
+        "note": "read from the reset on, with no anchor",
+        "expect": "chain_unanchored",
+        "from": 5,
+        "prefix": 8,
+        "then": []
+      },
+      {
+        "note": "an anchor of another hash",
+        "expect": "chain_unanchored",
+        "from": 5,
+        "prefix": 8,
+        "then": [],
+        "anchor": {
+          "seq": 5,
+          "hash": "ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE",
+          "generation": "ctfox3kc3bix4uzzydnvheze7i"
+        }
+      },
+      {
+        "note": "an anchor of another position",
+        "expect": "chain_unanchored",
+        "from": 5,
+        "prefix": 8,
+        "then": [],
+        "anchor": {
+          "seq": 6,
+          "hash": "dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU",
+          "generation": "ctfox3kc3bix4uzzydnvheze7i"
+        }
+      },
+      {
+        "note": "an anchor of another generation",
+        "expect": "chain_unanchored",
+        "from": 5,
+        "prefix": 8,
+        "then": [],
+        "anchor": {
+          "seq": 5,
+          "hash": "dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU",
+          "generation": "pH9mx1PZg8Je0AFO-l8KBLYwVbnzQKarasoNXvL1B1g"
+        }
+      },
+      {
+        "note": "the anchored reset, its device's countersignature changed",
+        "expect": "bad_signature",
+        "from": 5,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"_V925C2GvPvd_gW-r_vfouBovMLUHwkkTgSam-s3CQOJy-h6R3ZfETzrWrvqz4wWFCvW2ErZpOom2g347Br6Bw\",\"recovery\":\"7lRl7C109-mWrx7z5vyv_IolKkbpaFtZsUP-WifahXhvdiEBKaVceck2_mFWOGLOiSFGKxnWeCGOmaUk2zlfCQ\"},\"sig\":\"mzqszGvOaEW3MIVQYoyhhiWgjSq6LVS6XvdQn0xYq6PBHQRy-4JSfAyCvb8dubZPk16s9iPR170XPHfzgPVhDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ],
+        "anchor": {
+          "seq": 5,
+          "hash": "dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU",
+          "generation": "ctfox3kc3bix4uzzydnvheze7i"
+        }
+      },
+      {
+        "note": "the anchored reset, its recovery's countersignature changed",
+        "expect": "bad_signature",
+        "from": 5,
+        "prefix": 5,
+        "then": [
+          "{\"body\":{\"account\":\"lfwf2owrnworletd6okvdi7awi\",\"aud\":\"https://dev.sagebrush.space\",\"device\":{\"id\":\"7tdqgdn6zbyyv2genmb6k5cdhm\",\"kem\":\"cdTUu28aOA8-8ZVawUnfXZ0-oayPPXxKZkYxXGZSijw\",\"kind\":\"browser\",\"name\":\"the only one after the reset\",\"sign\":\"mE5fvxbeTekVph3WLA5bTghDAZXsNloHxKVSNSBwL68\"},\"epoch\":{\"commit\":\"Usw1Zpy-IxLLv8NZiTzLPd8qFBZyIQA71K5wMePvaYY\",\"keyring\":{\"hash\":\"7CTSJruvRp84SoWyETrwSuiKE22v275OjMBQQ5P63QU\"},\"n\":2,\"suite\":1},\"generation\":\"ctfox3kc3bix4uzzydnvheze7i\",\"min_suite\":1,\"op\":\"reset\",\"prev\":\"ioKI98AGKWHu0BdzhKRSWt9P51APQLOzhMDFCynCtUE\",\"recovery\":{\"kem\":\"iTAWWpDBf4QeTAZTxlAURwrixv958sixtDA-jzz-ahU\",\"sign\":\"TjQUQ5SJNddX5syBOUecwn35gkBBCGP3FCN-Qo0XvSI\"},\"seq\":5},\"co\":{\"device\":\"_F925C2GvPvd_gW-r_vfouBovMLUHwkkTgSam-s3CQOJy-h6R3ZfETzrWrvqz4wWFCvW2ErZpOom2g347Br6Bw\",\"recovery\":\"71Rl7C109-mWrx7z5vyv_IolKkbpaFtZsUP-WifahXhvdiEBKaVceck2_mFWOGLOiSFGKxnWeCGOmaUk2zlfCQ\"},\"sig\":\"mzqszGvOaEW3MIVQYoyhhiWgjSq6LVS6XvdQn0xYq6PBHQRy-4JSfAyCvb8dubZPk16s9iPR170XPHfzgPVhDQ\",\"signer\":{\"alg\":\"ed25519\",\"id\":\"lfwf2owrnworletd6okvdi7awi\",\"key\":\"IRo5vV_giW3Rn2NNMxgjCQ\",\"kind\":\"recovery\"},\"type\":\"sb.e2e-chain.v1\",\"v\":1}"
+        ],
+        "anchor": {
+          "seq": 5,
+          "hash": "dP6zSNuLZqdY1iQqb9Y3cBsSdEXYCAMo9QWxFyHODYU",
+          "generation": "ctfox3kc3bix4uzzydnvheze7i"
+        }
+      },
+      {
+        "note": "read from an entry that is no reset",
+        "expect": "bad_form",
+        "from": 6,
+        "prefix": 8,
+        "then": [],
+        "anchor": {
+          "seq": 6,
+          "hash": "88iSyNQ4T3Smnp3ZwTPaA8wuwl3jTNhGxGParmpT_Uk",
+          "generation": "ctfox3kc3bix4uzzydnvheze7i"
+        }
+      }
+    ]
+  }
 }

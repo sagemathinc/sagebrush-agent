@@ -32,8 +32,7 @@
   host pin too. It is made there, with Node's own crypto. It has K_wrap, the AAD, the sealed key, the commitment and
   eleven wraps that must not open. (`put` is what a browser signs to store a row; the CLI stores none.)
 - `chain-replay.json` (`gen-chain.mjs`): a six-entry key chain (genesis, add of a CLI device, epoch, add, remove
-  with a new epoch, recover), all from fixed seeds. Each entry has its exact bytes and the state replay must reach.
-  It is generated from the web client's own code with fixed inputs, and checked with Node's crypto meanwhile.
-  The file also has each epoch's secret, commitment, keyring and K_wrap, 15
-  chains replay must refuse, and 3 keyring walks that must fail. It also has the CLI device's own epoch-secret wrappers
-  (epochs 0, 1 and 3) and 6 wrappers it must refuse. Its output is identical on every run.
+  with a new epoch, recover), made by the web client's own code, with the state after each entry, each epoch's secret,
+  commitment, keyring and K_wrap, 15 chains to refuse, 3 keyring walks that must fail, the CLI device's own epoch-secret
+  wrappers (epochs 0, 1 and 3) and 13 wrappers it must refuse. A second chain has a provisioned machine, a new recovery key
+  and a reset, is also read from the reset on, and has 51 chains to refuse. The output is identical on every run.

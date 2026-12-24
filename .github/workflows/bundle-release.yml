@@ -113,9 +113,10 @@ jobs:
           [ "$now" = "$SHA" ] || { echo "the tag $TAG moved: $now, the release was published at $SHA" >&2; exit 1; }
           git merge-base --is-ancestor HEAD origin/main || { echo "the tag $TAG isn't on main" >&2; exit 1; }
       - run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
-      # (each apt-get try bounded and retried, scripts/apt-install.sh; the builds' pinned binutils, by hash)
+      # (each apt-get try bounded and retried, scripts/apt-install.sh; the builds' pinned binutils and gcc, by hash)
       - run: sudo scripts/apt-install.sh musl-tools && rustup target add x86_64-unknown-linux-musl
       - run: sudo scripts/pin-binutils.sh
+      - run: sudo scripts/pin-gcc.sh
       - run: cargo fetch --locked --manifest-path backup/Cargo.toml
       - id: engine
         run: |

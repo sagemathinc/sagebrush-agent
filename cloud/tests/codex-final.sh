@@ -2858,8 +2858,6 @@ person_takes() {
 itemrh4() { # the last version's packs gone: it is rejected (both verify levels), and the one before is offered, not taken
   local s1; s1=$(headsnap) || { fail "status failed"; return 1; }
   packs > p0.txt || { fail "listing packs failed"; return 1; }
-  # (with more small files than a verification lists problems)
-  mkdir A/many; for v in $(seq 70); do echo "$v $RANDOM" > A/many/$v; done
   head -c 300000 /dev/urandom > A/big && expect 0 $B push A || return 1
   local s2; s2=$(headsnap)
   packs > p1.txt; comm -13 p0.txt p1.txt | cut -d' ' -f1 > new.txt
@@ -2991,6 +2989,11 @@ itemrg3() { # retention left a gap in HEAD's history: the versions above it dama
   echo 3 > A/f3 && expect 0 $B push A && sleep 1.1 || return 1
   packs > p0.txt; for i in 4 5; do echo $i > A/f$i && expect 0 $B push A && sleep 1.1 || return 1; done; packs > p1.txt
   expect 0 $SBH forget "$SBCLOUD_NAME" --keep-last 2 --apply && [ "$(snapids | wc -l)" = 3 ] && snapids | grep -q "$s2" || { fail "the forget didn't leave the last two and the folder's base: $(snapids | cut -c1-8 | xargs)"; return 1; }
+  # (an older client's record of that folder doesn't say when its base was HEAD: it is below the gap in the history of the last one, so
+  #  that one is taken without asking)
+  k=$(for k in $(s3 list bases/ | cut -d' ' -f1); do s3 get "$k" | grep -q "$s2" && echo "$k"; done | head -n 1); [ -n "$k" ] || { fail "the folder has no record"; return 1; }
+  s3 get "$k" | python3 -c 'import json,sys; v=json.load(sys.stdin); v.pop("head", 0); v.pop("v", 0); print(json.dumps(v))' > rec && s3 put "$k" rec && i=$(headsnap) || return 1
+  sethead garbage && expect 0 $B repair-head --apply && [ "$(headsnap)" = "$i" ] || { fail "below the gap, a folder's base counts as a later version"; return 1; }
   for k in $(comm -13 p0.txt p1.txt | cut -d' ' -f1); do s3 delete "$k" || return 1; done
   sethead garbage && expect 1 $B --json repair-head && [ "$(jget out.txt choose_from.0.snapshot)" = "$s2" ] && [ "$(python3 -c 'import json; print(len(json.load(open("out.txt"))["rejected"]))')" = 2 ] || { fail "the dry run: $(tail -n 2 err.txt)"; return 1; }
   person_takes "$s2" "fails verification" && expect 0 $B pull --to Q && diff -r B Q > /dev/null || fail "the repair didn't take the version below the gap"

@@ -143,28 +143,28 @@ enum Cmd {
     /// Files changed between two versions: REV is HEAD, HEAD~N, a snapshot id, or base:DIR (what DIR last matched).
     /// Default: base:. (or HEAD~1) to HEAD — "what did the others change since I last synced"
     Diff { from: Option<String>, to: Option<String> },
-    /// For a broken HEAD (exit 5): find the newest snapshot that verifies and, with --apply, move HEAD to it by
+    /// For a broken HEAD (exit 5): find the version that HEAD named last and, with --apply, move HEAD to it by
     /// compare-and-swap. A dry run by default; nothing is ever deleted or rewritten
     ///
-    /// "Newest" is by position in history, not by clock: a snapshot's depth along its parents is the generation it
-    /// was committed at, since every HEAD move makes a child of the HEAD before it. Candidates are tried deepest
-    /// first; at equal depth, one with children (it was HEAD) comes first, then one a folder registered as its base
-    /// in bases/ (it was HEAD), then the later time. A candidate that fails verification is skipped for the next, and
-    /// the output says why.
+    /// Folders record in bases/ which version HEAD named, with its generation, at each pull and push; rm, restore and
+    /// repair-head do in LAST_EDIT (a repair in bases/, if LAST_EDIT can't be written). The one with the highest generation
+    /// is the last version. It is taken without a person when it verifies.
     ///
-    /// A snapshot with no children that no folder registered may be from a push that lost the race for HEAD. If the
-    /// chosen snapshot is one of those and another of the same depth also verifies, both are named and --apply
-    /// refuses (exit 1) until --snapshot chooses one.
+    /// Else a person has to choose: when that one fails verification, a record is damaged or names a version that isn't
+    /// there, there are no records (only an older sb-cloud wrote to the volume), or a snapshot was made on top of the last
+    /// version (one that is incomplete doesn't count). That can be one whose record is missing, or one HEAD never named: a push that was refused, killed or lost
+    /// the race for HEAD leaves one. The versions are listed then (time, files, bytes), and nothing is done (exit 1) until
+    /// --snapshot names one.
     ///
-    /// The new HEAD's generation is one more than both the broken HEAD's (when readable) and the deepest snapshot's
-    /// depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or the choice is ambiguous, 3 HEAD changed
+    /// The new HEAD's generation is one more than the broken HEAD's (when readable), every recorded one and the deepest
+    /// snapshot's depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or a person has to choose, 3 HEAD changed
     /// meanwhile.
     RepairHead {
         /// Move HEAD (without it, only say what would be done)
         #[arg(long)] apply: bool,
         /// full: every object a snapshot uses read and checked; index: its trees, and its packs present at their size
         #[arg(long, value_enum, default_value = "full")] verify: repair::Verify,
-        /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the newest that verifies
+        /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the version that HEAD named last
         #[arg(long)] snapshot: Option<String>,
     },
 }
@@ -298,7 +298,7 @@ impl Conf {
     /// Plain HTTP to the endpoint: never, except in a build with the test hooks, to a loopback one (`http://127.0.0.1:`)
     /// that plays S3 for the credential rows (#1008).
     fn plain_http(&self) -> bool {
-        cfg!(feature = "test-index-hooks") && self.endpoint().starts_with("http://127.0.0.1:")
+        cfg!(any(feature = "test-index-hooks", test)) && self.endpoint().starts_with("http://127.0.0.1:")
     }
     fn prefix(&self) -> String {
         match &self.vid {
@@ -456,8 +456,7 @@ impl Conf {
             Some(t) => b.session_token(t),
             None => b,
         };
-        // (HTTP through the backup binary's own reqwest client, as its S3 backend does)
-        let client = s3::http_client(self.plain_http()).map_err(|e| anyhow!("HTTP client: {e}"))?;
+        let client = http_client(self.plain_http())?;
         let ctx = opendal::OperationContext::new()
             .with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client)));
         Ok(opendal::Operator::new(b)?.with_context(ctx))
@@ -511,9 +510,16 @@ fn writable() -> Result<()> {
     Ok(())
 }
 
+/// A HEAD of this generation or a later one is damaged: no volume gets there, and none is written.
+const HEAD_GENERATIONS: u64 = 1 << 53;
+
 fn parse_head(b: &[u8]) -> Result<Head> {
     if !browser_layout() {
-        return serde_json::from_slice(b).context("HEAD is not valid JSON");
+        let h: Head = serde_json::from_slice(b).context("HEAD is not valid JSON")?;
+        if !repair::is_id(&h.snapshot) || h.generation >= HEAD_GENERATIONS {
+            bail!("HEAD's snapshot isn't a snapshot id, or its generation is no volume's");
+        }
+        return Ok(h);
     }
     let h: BrowserHead = serde_json::from_slice(b).context("HEAD is not a browser volume's HEAD")?;
     if h.v != 1 {
@@ -733,10 +739,27 @@ fn committed_snapshots(c: &Conf) -> Result<bool> {
     })
 }
 
+/// The longest that a request for one of the volume's small objects may take, HEAD's too: enough for a HEAD of 100 MB (more
+/// than a million index files) at 10 kB/s.
+const HEAD_LONGEST: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+
+/// The HTTP client for the volume's small objects. The rules of the backup binary's own, [`s3::http_client`]: no redirects, https only
+/// (but for a test's server on this machine), and reqwest's verified TLS with the system's roots. But a request may take up to
+/// HEAD_LONGEST while its answer keeps coming; one that brings nothing for 10 minutes ends.
+fn http_client(plain_http: bool) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(!plain_http)
+        .timeout(HEAD_LONGEST)
+        .read_timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| anyhow!("HTTP client: {e}"))
+}
+
 /// How long a request that reads HEAD may take before it is made again, when its answer has `bytes` bytes. HEAD lists the
 /// volume's index files, so it grows: a line of only 10 kB/s still gets it in one try.
 fn head_answer(bytes: u64) -> std::time::Duration {
-    std::time::Duration::from_secs(30 + bytes / 10_000)
+    std::time::Duration::from_secs(30 + bytes / 10_000).min(HEAD_LONGEST)
 }
 
 /// A request that reads HEAD, made again up to three times when its answer didn't come: the connection dropped, the answer
@@ -774,6 +797,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
             match reread(meta.content_length(), || async { op.read_with("HEAD").if_match(&etag).await }).await {
                 Ok(buf) => {
                     let head = parse_head(&buf.to_vec()).map_err(|e| HeadProblem(format!("HEAD can't be read: {e:#}")))?;
+                    saw_head(&head);
                     return Ok(HeadRef { head: Some(head), etag: Some(etag) });
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
@@ -795,10 +819,23 @@ fn head_is(op: &opendal::Operator, etag: Option<&str>) -> Result<bool> {
     })
 }
 
+/// The newest HEAD this process saw (read, or moved to): what its records in `bases/` say of HEAD (#1272).
+static HEAD_SEEN: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
+
+fn saw_head(h: &Head) {
+    let mut seen = HEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.as_ref().is_none_or(|(g, _)| *g < h.generation) {
+        *seen = Some((h.generation, h.snapshot.clone()));
+    }
+}
+
 /// Ok(false): someone moved HEAD first (412).
 fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bool> {
     progress::phase("commit");
     writable()?;
+    if new.generation >= HEAD_GENERATIONS {
+        bail!("HEAD's generation can't go higher than {}: nothing was written", new.generation);
+    }
     let body = serde_json::to_vec(new)?;
     rt().block_on(async {
         let w = op.write_with("HEAD", body);
@@ -807,7 +844,10 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
             None => w.if_not_exists(true).await,
         };
         match r {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                saw_head(new);
+                Ok(true)
+            }
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
             Err(e) => Err(anyhow!("HEAD write: {e}")),
         }
@@ -1052,7 +1092,7 @@ impl std::fmt::Display for Busy {
 impl std::error::Error for Busy {}
 
 /// Records the folder's new base locally, and in the volume's base registry: `bases/<client>.json` = {base, host,
-/// time}.  Retention (slice 3) must keep every registered base (of folders seen recently), since a three-way merge
+/// time, head}.  Retention (slice 3) must keep every registered base (of folders seen recently), since a three-way merge
 /// needs it; a folder whose base is gone falls back to a two-way merge, where every difference is a conflict.  The
 /// registry holds no local paths.
 fn set_state(c: &Conf, dir: &Path, f: FolderState) -> Result<()> {
@@ -1078,7 +1118,10 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     //  lock is taken, so no network call holds it)
     let registered = if is_partial(&f) { f.prefix_base.clone() } else { Some(f.base.clone()) };
     if let (Ok(op), Some(base), false) = (c.op(), registered, browser_layout()) {
-        let mut rec = serde_json::json!({"base": base, "host": host(), "time": now()});
+        // (and HEAD as this process saw it last, which `repair-head` goes by (#1272). The base doesn't say it: it can be a
+        //  version HEAD never named, from a pull --rev, or this folder's own backup in a merge)
+        let head = HEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(g, snap)| serde_json::json!({"snapshot": snap, "generation": g}));
+        let mut rec = serde_json::json!({"base": base, "host": host(), "time": now(), "head": head, "v": 2});
         if let (true, Some(p)) = (is_partial(&f), &f.prefix) {
             rec["prefix"] = serde_json::Value::String(p.clone());
         }
@@ -1200,7 +1243,7 @@ fn human(n: u64) -> String {
 }
 
 fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    id.char_indices().nth(8).map_or(id, |(n, _)| &id[..n])
 }
 
 struct Out {
@@ -1303,6 +1346,138 @@ mod out_tests {
     fn a_long_head_has_more_time() {
         // (a version id with no body, a HEAD of a new volume, and one that lists 100,000 index files of 67 bytes each)
         assert_eq!([0, 300, 6_700_000].map(|n| head_answer(n).as_secs()), [30, 30, 700]);
+    }
+
+    /// Answers of an S3 server on this machine, request by request: a status, the size its body has, and what it sends of
+    /// it at a time, each piece after so many seconds. The requests as (when, method and path).
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>;
+    async fn server(answers: Vec<(u16, usize, usize, u64)>) -> (Conf, Asked) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let creds = [("access_key_id", "unit-access-id"), ("secret_access_key", "unit-secret-key"), ("s3_endpoint", &format!("http://{}", l.local_addr().unwrap()))]
+            .into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let c = Conf { name: "unit-http".into(), vid: None, bucket: "unit".into(), creds, password: String::new() };
+        let (asked, start) = (Asked::default(), tokio::time::Instant::now());
+        let log = asked.clone();
+        tokio::spawn(async move {
+            for (status, size, piece, wait) in answers {
+                let (mut s, _) = l.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut got = vec![];
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        if s.read_buf(&mut got).await.unwrap() == 0 { return }
+                    }
+                    let line = String::from_utf8_lossy(&got).split(" HTTP").next().unwrap().to_string();
+                    log.lock().unwrap().push((start.elapsed().as_millis() as u64, line));
+                    let head = format!("HTTP/1.1 {status} x\r\netag: \"e\"\r\ncontent-length: {size}\r\nconnection: close\r\n\r\n");
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let mut left = size;
+                    while left > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        let n = left.min(piece);
+                        if s.write_all(&vec![b'x'; n]).await.is_err() { return }
+                        left -= n;
+                    }
+                });
+            }
+        });
+        (c, asked)
+    }
+
+    /// Runs `f` with a clock that goes on by itself whenever nothing else is to be done.
+    fn on_a_fast_clock<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn a_long_head_is_read_in_one_try() {
+        // (6.7 MB at 10 kB/s: through the HTTP client and its own limits, which end a request that brings nothing after 10 min)
+        const SIZE: usize = 6_700_000;
+        on_a_fast_clock(async {
+            let (c, asked) = server(vec![(200, SIZE, 100_000, 10)]).await;
+            let (op, start) = (c.op().unwrap(), tokio::time::Instant::now());
+            let got = reread(SIZE as u64, || async { op.read_with("HEAD").if_match("\"e\"").await }).await.unwrap();
+            assert_eq!((got.len(), asked.lock().unwrap().len()), (SIZE, 1));
+            assert!((660..700).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+        });
+        on_a_fast_clock(async {
+            let (c, _) = server(vec![(200, 10, 10, 20_000)]).await;
+            let start = tokio::time::Instant::now();
+            c.op().unwrap().read("TRASH").await.unwrap_err();
+            assert!((595..=605).contains(&start.elapsed().as_secs()), "an answer that stopped: {:?}", start.elapsed());
+        });
+        on_a_fast_clock(async {
+            let (c, _) = server(vec![(200, SIZE, 1, 500)]).await;
+            let start = tokio::time::Instant::now();
+            c.op().unwrap().read("TRASH").await.unwrap_err();
+            assert_eq!(start.elapsed().as_secs(), HEAD_LONGEST.as_secs(), "a byte at a time has an end too");
+        });
+        assert_eq!(head_answer(u64::MAX), HEAD_LONGEST);
+    }
+
+    /// This client and the backup binary's have the same rules: built by the same calls but for the times, and both refuse the same.
+    #[test]
+    fn the_http_client_has_the_rules_of_the_backup_binarys() {
+        let rules = |src: &str| {
+            let at = src.find("\n        .redirect(").expect("the client is built like that");
+            let calls: String = src[at..].split(".build()").next().unwrap().split_whitespace().collect();
+            calls.replace(".timeout(TIMEOUT)", "").replace(".timeout(HEAD_LONGEST)", "")
+                .replace(".read_timeout(std::time::Duration::from_secs(600))", "")
+        };
+        let ours = rules(&include_str!("main.rs")[include_str!("main.rs").find("\nfn http_client(").unwrap()..]);
+        let theirs = include_str!("../../backup/src/s3.rs");
+        assert_eq!(ours, rules(&theirs[theirs.find("\npub fn http_client(").unwrap()..]));
+        assert_eq!(ours, ".redirect(reqwest::redirect::Policy::none()).https_only(!plain_http)");
+        on_a_fast_clock(async {
+            // (a redirect is the answer, not followed; plain http is refused before anything is sent)
+            for (which, client) in [("ours", http_client as fn(bool) -> Result<reqwest::Client>), ("theirs", |p| s3::http_client(p).map_err(|e| anyhow!("{e}")))] {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/x", l.local_addr().unwrap());
+                let to = url.clone();
+                let served = tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut n = 0;
+                    while let Ok((mut s, _)) = l.accept().await {
+                        n += 1;
+                        let _ = s.read(&mut [0; 4096]).await;
+                        let _ = s.write_all(format!("HTTP/1.1 302 x\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+                        if n == 2 { break }
+                    }
+                    n
+                });
+                assert_eq!(client(true).unwrap().get(&url).send().await.unwrap().status(), 302, "{which}");
+                client(false).unwrap().get(&url).send().await.expect_err(which);
+                assert_eq!(client(true).unwrap().get(&url).send().await.unwrap().status(), 302, "{which}");
+                assert_eq!(served.await.unwrap(), 2, "{which}: only the two that it may send");
+            }
+        });
+    }
+
+    #[test]
+    fn which_answers_to_a_read_of_head_are_asked_for_again() {
+        for status in [429, 500, 502, 503, 504, 403, 404, 412] {
+            let again = status == 429 || status >= 500;
+            on_a_fast_clock(async {
+                let (c, asked) = server(vec![(status, 0, 0, 0); 9]).await;
+                let op = c.op().unwrap();
+                let e = reread(0, || async { op.read_with("HEAD").if_match("\"e\"").await }).await.unwrap_err();
+                let asked = asked.lock().unwrap();
+                assert!(asked.iter().all(|a| a.1 == "GET /unit/vols/unit-http/HEAD"), "{asked:?}");
+                let at: Vec<u64> = asked.iter().map(|a| a.0).collect();
+                // (after 200, 500 and 1000 ms; the clock goes in steps of one)
+                let want: &[u64] = if again { &[0, 200, 700, 1700] } else { &[0] };
+                assert!(at.len() == want.len() && at.iter().zip(want).all(|(a, w)| (*w..w + 10).contains(a)), "{status}: {at:?}");
+                assert_eq!(format!("{e}").contains("tries: 4"), again, "{status}: {e}");
+            });
+        }
+        // (one that comes in the end is as good as the first)
+        on_a_fast_clock(async {
+            let (c, asked) = server(vec![(503, 0, 0, 0), (429, 0, 0, 0), (200, 3, 3, 0)]).await;
+            let op = c.op().unwrap();
+            assert_eq!(reread(3, || async { op.read("HEAD").await }).await.unwrap().to_vec(), b"xxx");
+            assert_eq!(asked.lock().unwrap().len(), 3);
+        });
     }
 
     fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {
@@ -1554,7 +1729,8 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         None => opts.parent_opts.force = true,
     }
     let source = PathList::from_string(source_root(dir)?).map_err(|e| anyhow!("{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
-    let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags("sbcloud").map_err(|e| anyhow!("{e}"))?
+    // (a sub-path folder's backup holds only its part of the volume and is never a version: marked so)
+    let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags(if root == VOL { "sbcloud" } else { "sbcloud,part" }).map_err(|e| anyhow!("{e}"))?
         .to_snapshot().map_err(|e| anyhow!("{e}"))?;
     trace(if plan { "backup: dry run" } else { "backup" });
     // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone: the
@@ -1687,7 +1863,7 @@ pub(crate) fn incomplete(s: &SnapshotFile) -> bool {
 
 /// Refuses `snap` when it is [`incomplete`]: restoring it, or building on it, would drop the files its push couldn't
 /// read (a pull with --delete deletes them). When it is HEAD's own snapshot (an older repair-head could commit one),
-/// that is a HEAD problem (exit 5): repair-head chooses the newest complete snapshot instead.
+/// that is a HEAD problem (exit 5): repair-head lists the complete snapshots, for a person to choose.
 fn refuse_incomplete(s: &Session, snap: &SnapshotFile) -> Result<()> {
     if !incomplete(snap) {
         return Ok(());
@@ -2547,6 +2723,8 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         }
     };
     let _ = std::fs::remove_file(&marker);
+    #[cfg(feature = "test-index-hooks")]
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
     // (refused as empty first, which changes no state; said to be emptied only when it is still the folder that was read)
     if fail_on_empty() {
         check_empty(s, dir, hs.as_deref(), VOL, Some(&snap), out)?;
@@ -3155,6 +3333,8 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         return Ok(Ok(()));
     }
     let ours = backup_at(s, dir, &root, Some(pb), false, hash)?;
+    #[cfg(feature = "test-index-hooks")]
+    test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
     if let Some(lost) = lost(dir, false) {
         // (gone since its walk: its own mode and time, which the version needs, can't be read any more)
         return Err(lost.into());
@@ -4755,6 +4935,68 @@ fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
 
 // ---------- step 2: tree edits (no data re-read, every blob reused) ----------
 
+/// Changes the volume's `LAST_EDIT` to what `change` makes of it (null when it is missing; [`repair::mark_damaged`]
+/// when it is damaged; None: leave it).
+pub(crate) fn edit_record(op: &opendal::Operator, change: impl Fn(&serde_json::Value) -> Option<serde_json::Value>) -> Result<()> {
+    let read = || rt().block_on(async {
+        let etag = match op.stat("LAST_EDIT").await {
+            Ok(m) => m.etag().map(str::to_string),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok((serde_json::Value::Null, None)),
+            Err(e) => return Err(e),
+        };
+        let read = op.read_with("LAST_EDIT");
+        let b = match &etag { Some(e) => read.if_match(e).await, None => read.await }?;
+        Ok((repair::mark_damaged(&b.to_vec()), etag))
+    });
+    let mut last = anyhow!("it kept changing");
+    for n in 0..5 {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100 * n));
+        }
+        // (an error can be another command's write between the two requests: read again, never written over)
+        let done = read().map_err(anyhow::Error::from).and_then(|(old, etag)| match change(&old) {
+            Some(new) => cas_obj(op, "LAST_EDIT", &new, etag.as_deref()),
+            None => Ok(true),
+        });
+        match done {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) if e.is::<Refused>() => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Records in the volume's `LAST_EDIT` that HEAD was moved to `new` by something that leaves no folder's record there (rm,
+/// restore, repair-head), or before one does (a merge): `repair-head` goes by it (#1272). Written after HEAD moved, and
+/// never over the record of a later move. `passed_over`: what `repair-head` left aside when it moved HEAD (None: not a repair).
+pub(crate) fn record_edit(op: &opendal::Operator, new: &Head, passed_over: Option<Vec<String>>) -> Result<()> {
+    #[cfg(feature = "test-index-hooks")]
+    test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECORD");
+    edit_record(op, |old| {
+        // (nor over a damaged one that has a later generation anywhere: repair-head asks about it)
+        if match repair::Edit::of(old) {
+            Some(_) => old["generation"].as_u64().is_some_and(|g| g >= new.generation),
+            None => repair::readable_generation(old.to_string().as_bytes()).is_some_and(|g| g > new.generation),
+        } {
+            return None;
+        }
+        // (what earlier repairs left aside, and a later one that is about to move HEAD, stay)
+        let next: Vec<_> = old["next"].as_array().into_iter().flatten().filter(|n| repair::named(n).is_some_and(|(_, g)| g > new.generation)).collect();
+        Some(serde_json::json!({
+            "snapshot": new.snapshot, "generation": new.generation, "host": new.host, "time": new.time, "repair": passed_over.is_some(),
+            "passed_over": passed_over.clone().unwrap_or_else(|| repair::strings(&old["passed_over"])), "next": next,
+        }))
+    })
+}
+
+/// Says that the record ([`record_edit`]) wasn't written.
+pub(crate) fn unrecorded(e: &anyhow::Error, out: &mut Out) {
+    out.say(format!("(HEAD moved, but the record that says so to repair-head couldn't be written: {})", redact::scrub(&format!("{e:#}"))));
+    out.put("unrecorded", true);
+}
+
 /// A new snapshot of `tree`, child of HEAD (its metadata copied, the summary dropped), committed by CAS.
 fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, tree: rustic_core::TreeId, tag: &str, out: &mut Out) -> Result<Result<Head, Stale>> {
     let h = s.head()?;
@@ -4775,6 +5017,12 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index };
     if !cas_head(&s.op, &new, h.etag.as_deref())? {
         return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id)))));
+    }
+    // (a sub-path push records its folder's base next)
+    if tag != "push-subtree" {
+        if let Err(e) = record_edit(&s.op, &new, None) {
+            unrecorded(&e, out);
+        }
     }
     out.say(format!("HEAD {} -> {} (generation {})", short(&head.snapshot), short(&id), new.generation));
     out.put("head", &new);
@@ -4833,10 +5081,27 @@ fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, na
     })
 }
 
+/// The storage doesn't allow the write (403): trying again doesn't help.
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option<&str>) -> Result<bool> {
     writable()?;
     if trash_test(name, "fail") {
         return Ok(false);
+    }
+    // (as a storage that refuses this write)
+    #[cfg(feature = "test-index-hooks")]
+    if name == "LAST_EDIT" && etag.is_some() && std::env::var_os("SBCLOUD_TEST_RECORD_REFUSED").is_some() {
+        return Err(Refused(format!("{name}: 403 (test)")).into());
     }
     let body = serde_json::to_vec(v)?;
     rt().block_on(async {
@@ -4845,6 +5110,7 @@ fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option
         match r {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
+            Err(e) if e.kind() == opendal::ErrorKind::PermissionDenied => Err(Refused(format!("{name}: {e}")).into()),
             Err(e) => Err(anyhow!("{name}: {e}")),
         }
     })

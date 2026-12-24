@@ -3122,8 +3122,9 @@ itemrn6() { # (#1272) a storage that refuses LAST_EDIT: an rm says that it isn't
     s3 get "$k" > rec.good && python3 -c 'import json,sys; v=json.load(open("rec.good")); sys.exit([v.get("snapshot"),v.get("generation")]!=[sys.argv[1],int(sys.argv[2])])' "$s0" "$(gen)" && break; k=
   done
   [ -n "$k" ] && sethead garbage && cp head.new head.bad || { fail "the repair has no record of its own in bases/"; return 1; }
-  for i in snapshot generation host time repair passed_over next; do
+  for i in snapshot generation moved host time repair passed_over next both; do
     for how in 'del v[p]' 'v[p]=None'; do
+      [ $i != both ] || how='v["snapshot"]=v["generation"]=None' # (as in one that didn't move HEAD)
       python3 -c "import json,sys; v=json.load(open('rec.good')); p=sys.argv[1]; $how; print(json.dumps(v))" $i > rec && s3 put "$k" rec || return 1
       expect 1 $B repair-head && expect 1 $SBH repair-head --apply && same_head head.bad && grep -q "can't be read ($k)" err.txt || { fail "with its record damaged ($i: $how), a repair took a version, or doesn't say why it stopped"; return 1; }
     done

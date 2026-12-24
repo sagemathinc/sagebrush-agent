@@ -286,13 +286,18 @@ pub(crate) fn mark_damaged(b: &[u8]) -> serde_json::Value {
 
 impl Edit {
     /// None: damaged, or marked as that ([`mark_damaged`]). Each part is there and whole: [`record_edit`] and [`record_beside`]
-    /// write them all. `snapshot` and `generation` are both null in one that only says what a repair is about to do.
+    /// write them all. `moved` says whether HEAD was moved: it is false, and `snapshot` and `generation` are both null, in one that
+    /// only says what a repair is about to do.
     pub(crate) fn of(v: &serde_json::Value) -> Option<Edit> {
         let o = v.as_object()?;
         if o.contains_key(DAMAGED) || !whole(v) {
             return None;
         }
-        let last = if o.get("snapshot")?.is_null() && o.get("generation")?.is_null() { None } else { Some(named(v)?) };
+        let last = match o.get("moved")?.as_bool()? {
+            true => Some(named(v)?),
+            false if o.get("snapshot")?.is_null() && o.get("generation")?.is_null() => None,
+            false => return None,
+        };
         let next = o.get("next")?.as_array()?.iter().map(named).collect::<Option<Vec<_>>>()?;
         let passed = o.get("passed_over")?.as_array()?.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()?;
         Some(Edit { last, repair: o.get("repair")?.as_bool()?, passed, next })
@@ -300,7 +305,7 @@ impl Edit {
 
     /// Whether `v` is one, whole or not, and no folder's record.
     fn is(v: &serde_json::Value) -> bool {
-        ["snapshot", "generation", "repair", "passed_over", "next"].iter().any(|part| v.get(part).is_some())
+        ["snapshot", "generation", "moved", "repair", "passed_over", "next"].iter().any(|part| v.get(part).is_some())
     }
 }
 
@@ -917,7 +922,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let next = serde_json::json!({"snapshot": new.snapshot, "generation": new.generation, "by": format!("{}.{}.{}.{nanos}", new.host, std::process::id(), new.time)});
     let intent = edit_record(&s.op, |old| {
         let mut v = if old.is_object() { old.clone() } else {
-            serde_json::json!({"snapshot": null, "generation": null, "host": new.host, "time": new.time, "repair": false, "passed_over": []})
+            serde_json::json!({"snapshot": null, "generation": null, "moved": false, "host": new.host, "time": new.time, "repair": false, "passed_over": []})
         };
         let mut all = v["next"].as_array().cloned().unwrap_or_default();
         if !all.contains(&next) {
@@ -975,7 +980,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
 /// A repair's record where the storage refuses `LAST_EDIT`: what that would say, in `bases/` (its `base` keeps the version, as a
 /// folder's does). Written before HEAD moves (`next`), and again after it (`moved`) or once the repair lost the race.
 fn record_beside(op: &opendal::Operator, key: &str, new: &Head, moved: bool, next: &[&serde_json::Value], passed: &BTreeSet<String>) -> Result<()> {
-    let rec = serde_json::json!({"base": new.snapshot, "snapshot": moved.then_some(&new.snapshot), "generation": moved.then_some(new.generation),
+    let rec = serde_json::json!({"base": new.snapshot, "snapshot": moved.then_some(&new.snapshot), "generation": moved.then_some(new.generation), "moved": moved,
         "host": new.host, "time": new.time, "repair": true, "passed_over": passed, "next": next});
     rt().block_on(async { op.write(key, serde_json::to_vec(&rec)?).await.map_err(|e| anyhow!("{key}: {e}")) })?;
     Ok(())
@@ -1159,21 +1164,21 @@ mod tests {
     #[test]
     fn a_damaged_record_is_not_taken_for_a_whole_one_and_its_generation_holds() {
         let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let whole = serde_json::json!({"snapshot": a, "generation": 7, "host": "h", "time": 1, "repair": true, "passed_over": [b, "bases/k.json"],
+        let whole = serde_json::json!({"snapshot": a, "generation": 7, "moved": true, "host": "h", "time": 1, "repair": true, "passed_over": [b, "bases/k.json"],
             "next": [{"snapshot": b, "generation": 8, "by": "x"}]});
         let e = Edit::of(&whole).unwrap();
         assert_eq!((e.last, e.repair, e.passed.len(), e.next), (Some((a.clone(), 7)), true, 2, vec![(b.clone(), 8)]));
         // (a repair's, before it moves HEAD where no record was, and what is left when it took its entry back)
-        let first = |next| serde_json::json!({"snapshot": null, "generation": null, "host": "h", "time": 1, "repair": false, "passed_over": [], "next": next});
+        let first = |next| serde_json::json!({"snapshot": null, "generation": null, "moved": false, "host": "h", "time": 1, "repair": false, "passed_over": [], "next": next});
         assert_eq!(Edit::of(&first(serde_json::json!([{"snapshot": b, "generation": 8}]))).unwrap().next.len(), 1);
         assert_eq!(Edit::of(&first(serde_json::json!([]))), Some(Edit { last: None, repair: false, passed: vec![], next: vec![] }));
-        for part in ["snapshot", "generation", "host", "time", "repair", "passed_over", "next"] {
+        for part in ["snapshot", "generation", "moved", "host", "time", "repair", "passed_over", "next"] {
             for mut v in [first(serde_json::json!([])), whole.clone()] {
                 v.as_object_mut().unwrap().remove(part);
                 assert!(Edit::of(&v).is_none() && Edit::is(&v), "without {part}");
             }
         }
-        for key in ["snapshot", "generation", "repair", "passed_over", "next"] {
+        for key in ["snapshot", "generation", "moved", "repair", "passed_over", "next"] {
             for bad in [None, Some(serde_json::json!(null)), Some(serde_json::json!("x")), Some(serde_json::json!([5])), Some(serde_json::json!(-1))] {
                 let mut v = whole.clone();
                 match &bad { None => { v.as_object_mut().unwrap().remove(key); } Some(x) => v[key] = x.clone() }
@@ -1182,6 +1187,13 @@ mod tests {
                 assert_eq!(readable_generation(v.to_string().as_bytes()), Some(g), "{key}: {bad:?}");
             }
         }
+        // (HEAD was moved, and to what is gone from it; or it wasn't, and it says to what)
+        let mut v = whole.clone();
+        (v["snapshot"], v["generation"]) = (serde_json::json!(null), serde_json::json!(null));
+        assert_eq!(Edit::of(&v), None, "both null in one that moved HEAD");
+        let mut v = whole.clone();
+        v["moved"] = serde_json::json!(false);
+        assert_eq!(Edit::of(&v), None, "a version in one that didn't");
         for key in ["snapshot", "generation"] {
             let mut v = whole.clone();
             v["next"][0].as_object_mut().unwrap().remove(key);

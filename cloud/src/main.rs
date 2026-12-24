@@ -4985,7 +4985,7 @@ pub(crate) fn record_edit(op: &opendal::Operator, new: &Head, passed_over: Optio
         // (what earlier repairs left aside, and a later one that is about to move HEAD, stay)
         let next: Vec<_> = old["next"].as_array().into_iter().flatten().filter(|n| repair::named(n).is_some_and(|(_, g)| g > new.generation)).collect();
         Some(serde_json::json!({
-            "snapshot": new.snapshot, "generation": new.generation, "host": new.host, "time": new.time, "repair": passed_over.is_some(),
+            "snapshot": new.snapshot, "generation": new.generation, "moved": true, "host": new.host, "time": new.time, "repair": passed_over.is_some(),
             "passed_over": passed_over.clone().unwrap_or_else(|| repair::strings(&old["passed_over"])), "next": next,
         }))
     })

@@ -6,7 +6,7 @@ with HEAD as its parent, then a swap of HEAD. If anyone pushed first, the push s
 Data stays readable by stock restic/rustic with the password: there is no lock-in.
 
 Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/HEAD`, `vols/<name>/TRASH` and
-`vols/<name>/bases/`.
+`vols/<name>/bases/`, and `vols/<name>/LAST_EDIT`.
 
 ## Setup
 
@@ -49,7 +49,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `diff [FROM] [TO]` | files changed between two versions (`HEAD`, `HEAD~N`, `base:DIR`, a snapshot id); default `base:.` to `HEAD`, i.e. what the others changed since this folder last synced; renames shown as `R from -> to` |
 | `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
-| `repair-head [--apply [--expect-head V] [--expect-covering-id C]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the newest snapshot that verifies; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS (see below) |
+| `repair-head [--apply [--expect-head V] [--expect-covering-id C]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the version that HEAD named last and check it; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS. Lists the versions when a person has to choose (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 | `forget NAME [--policy home\|ckpt\|base] [--keep-last N] [--keep-hourly H] [--keep-daily D] [--keep-weekly W] [--keep-monthly M] [--prune] [--apply]` | (the hub's) forget snapshots by a retention policy over HEAD's history; with `--prune`, then prune (see "Retention" below) |
 | `prune NAME [--max-unused P] [--reclaim] [--apply]` | (the hub's) delete the data no kept snapshot needs; with `--reclaim`, also what pushes that stopped before publishing left, past the age bound |
@@ -331,12 +331,13 @@ prefix.
 Before a pull restores a directory, it probes whether the target filesystem folds case, as macOS and Windows do. It
 writes a probe file and checks for the same name in the other case. If the filesystem folds case and HEAD holds paths
 that differ only in case (`Case.txt` and `case.txt`), the pull refuses and names each pair, rather than letting one
-overwrite the other. (`SBCLOUD_TEST_CASEFOLD=1` simulates a case-folding filesystem for tests.)
+overwrite the other. (In a build with the tests' switches, `--features test-index-hooks`, `SBCLOUD_TEST_CASEFOLD=1` simulates a case-folding filesystem.)
 
 ## The base registry (for retention)
 
 A three-way merge needs the folder's base snapshot. Each folder therefore registers its base on every push or pull:
-`vols/<name>/bases/<client>.json` = `{base, host, time}`, where `<client>` is a random id per folder (no local paths).
+`vols/<name>/bases/<client>.json` = `{base, host, time, head, v}`, with `v` = 2 and `head` = `{snapshot, generation}` of HEAD at that time, where `<client>` is a random id per folder (no local paths).
+(A record with `repair`, `next` and `passed_over` isn't a folder's: it is a repair's, see below, and says what `LAST_EDIT` can't.)
 `sb-cloud bases` lists the registry. Retention keeps every base registered within 30 days (by the record's
 LastModified, the server's clock; every push refreshes it). A folder whose base was dropped anyway falls back to a
 two-way merge, where every difference is a conflict and both versions are kept, so nothing is lost silently.
@@ -349,35 +350,53 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **What it reads:** HEAD as raw bytes, so a broken one is reported rather than an error. The repository is read from
   the volume alone, with no local cache, and every index file is listed rather than taken from HEAD.
 - **If HEAD names a snapshot that verifies,** there is nothing to repair, and nothing is written.
-- **Otherwise it tries each snapshot but the incomplete ones, newest first,** and takes the first that verifies:
+- **Otherwise it takes the version that HEAD named last,** if records show which that was and it verifies. That is the only version that it takes
+  by itself. In every other case a person chooses.
   - `--verify=full` (the default) reads every object the snapshot uses, decrypts it and checks it against its id;
   - `--verify=index` (fast triage) reads and checks its trees, and checks that its blobs are in the index and its packs
     are present at the index's size.
-  A snapshot that fails is skipped for the next one, and the output says why each was rejected. Problems in other
-  snapshots' packs don't count against it.
-- **Newest means latest in history, not by clock.** Each HEAD move makes a child of the previous HEAD, so a
-  snapshot's depth along its parents is the generation it was committed at. Among snapshots of the same depth, it
-  prefers, in order:
-  1. one with children (it was HEAD);
-  2. one a folder registered as its base (it was HEAD);
-  3. the later time.
+  The output says why each snapshot that fails was rejected. Problems in other snapshots' packs don't count against it.
+- **The records:** each folder's in `bases/` (see below), and `LAST_EDIT` for the last `rm`, `restore`, merge or
+  `repair-head`. They say which snapshot HEAD named, and at which generation, and are written after HEAD moved. The highest
+  generation is the last version.
+- **When a person has to choose,** `repair-head` stops (exit 1, with or without `--apply`), writes nothing, says why, and lists the versions
+  with their time, host, number of files and bytes. `--apply --snapshot ID` takes the one you name, after checking it as `--verify` says. It stops when
+  - the last version fails verification: the one before it that verifies is listed first, and what an `rm` removed doesn't come back by itself;
+  - a snapshot was made on top of the last recorded version (or on one whose file is gone), other than an incomplete one. It is either a version without a record (an
+    older `sb-cloud`'s), or one that HEAD never named: a push that was refused or killed after its snapshot was saved, or that
+    lost the race for HEAD, leaves one, and it can lack files. The two can't be told apart;
+  - any record can't be read, or a part of it is missing, or two disagree;
+  - HEAD or a record names a later version that the volume doesn't have;
+  - HEAD's generation is later than every record, or earlier than one;
+  - an earlier repair was stopped at the moment it moved HEAD, or the version that a repair chose is gone.
 
-  A push that lost the race for HEAD leaves a snapshot that never was HEAD: one with no children that no folder
-  registered. If the chosen snapshot looks like that, and another such snapshot of the same depth also verifies,
-  the choice would be a guess. `--apply` then refuses (exit 1) until `--snapshot` names one.
+  What you didn't choose isn't asked about again, unless an older `sb-cloud`'s folder has something new made on it, or something else is written there.
+- **Never chosen:** incomplete snapshots, snapshots that retention removed from history, and a sub-path folder's own backup, which holds only that part of the volume (each
+  sub-path push leaves one; it is marked with the tag `part`).
+- **In a volume without such records** (only older versions of `sb-cloud` wrote to it), the newest is the one latest in history:
+  each HEAD move makes a child of the previous HEAD, so a snapshot's depth along its parents is its place. That doesn't show that HEAD
+  named it, and neither does a folder's record that has it as its base (`pull --rev` makes a base of any snapshot). So a person has
+  to choose; the newest is listed first, then those before it.
+- **An older `sb-cloud`'s own `repair-head` left no record.** If it went back to an earlier version and HEAD broke before the next push,
+  pull or edit, the later version looks like the last one: look at the times before you use `--apply`.
+- **History that retention removed** isn't a gap for this: the forgotten list keeps HEAD's history with the versions that stayed, so the one before
+  a kept version is the next older kept one. What a lost push or a diverged folder left on a version that is removed now can still be asked about.
+- **A record or a snapshot file that the storage doesn't give** stops it (exit 1, `read-failed`), nothing written: what it says could change the
+  choice. A record is read four times first.
 - **`--apply` takes the volume's lease** (`prune.lock`, the one forget, prune and squash take) before it reads HEAD,
   and holds it until HEAD is written, so none of them runs meanwhile. A credential the store won't let write the lease
   (a VM's) is refused: exit 1, nothing done. `repair-head --apply` is run by the volume's owner or the hub; the dry
   run needs no lease.
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
-  generation is one more than both HEAD's own (when it can be read) and the depth of every snapshot. The new HEAD
+  generation is one more than HEAD's own (when it can be read), every recorded one (also one that can still be read in a damaged
+  record) and the depth of every snapshot. If the storage refuses to write `LAST_EDIT`, the repair has a record of its own in `bases/`. The new HEAD
   lists the covering set: the index files, all of whose packs are stored, that hold what the volume's snapshots
   need (all but those this repair rejected). A needed blob no such file holds stops it with `error` `index-damaged`
-  (exit 1), dry run and `--apply` alike, nothing written. (An index file that can't be read stops it too, `index-damaged`, before any candidate is judged: it might hold what
+  (exit 1), dry run and `--apply` alike, nothing written. (An index file that can't be read stops it too, `read-failed`, before any candidate is judged: it might hold what
   a snapshot needs.) Candidates and the `/volume` check are read
   through the intact index files only (all their packs stored at their size), so a file naming a gone pack can't make a
-  good snapshot fail (`index_not_intact` lists the others). With `--snapshot`, the snapshots newer than it that fail
-  verification are left out of the list exactly as in the dry run. A HEAD with no list naming a snapshot the volume
+  good snapshot fail (`index_not_intact` lists the others). A snapshot that lacks data, also one that wasn't a candidate, is rejected, reported (`rejected`) and left out of the list; only
+  when no index file names a stored copy of something it needs. Nothing is deleted then, and a prune's reclaim stops while such a version is kept. With `--snapshot`, a dry run shows the same list and the same rejected ones as `--apply` then. A HEAD with no list naming a snapshot the volume
   doesn't have, or an incomplete one, is refused (`head-without-index-list`) by the dry run and `--apply` alike. Before its write,
   `--apply` verifies the chosen snapshot in full against exactly that list, whatever `--verify` says (a dry run
   verifies at the level asked, so a dry run at `--verify=index` can pass where `--apply` then stops); a failure is
@@ -402,7 +421,11 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   - `verify`;
   - `rejected` (each with its `problems`);
   - `chosen`;
-  - `ambiguous`;
+  - `choose_from` when a person has to choose (those that may be the last version first, each with `files`, `bytes`, `time`, `checked` (`full` or
+    `index`) and `generation`, which is null if no record says that HEAD named it), `ambiguous` (the same without the first) and
+    `choose_more` (up to 100 others, not checked, of `choose_more_total`);
+    `chosen` isn't there then;
+  - `part_snapshots` (how many there are);
   - `index_source` (`covering` once a list was built), `covering_id` (sha256 of the sorted ids, one per line),
     `covering_count` and `covering_index`;
   - `would_set` (a dry run) or `head` (applied);
@@ -428,7 +451,8 @@ A folder whose base is an incomplete snapshot is different: with changes of its 
 
 The hub's flow on exit 5 is `repair-head --json` (logged and reviewed), then
 `repair-head --apply --expect-head <its head_validator> --expect-covering-id <its covering_id> --snapshot <its chosen
-snapshot>`. Have a person decide on the second step: don't
+snapshot>`. When a person has to choose, the first has no `chosen` and no `covering_id`: run `repair-head --json --snapshot <the one they
+chose>`, a dry run too, and take both from that. Have a person decide on the second step: don't
 automate `--apply` until the case below has its own way out.
 
 **If HEAD names an incomplete snapshot and the volume has no complete one** (its first push failed, and an older

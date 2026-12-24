@@ -387,6 +387,10 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   and holds it until HEAD is written, so none of them runs meanwhile. A credential the store won't let write the lease
   (a VM's) is refused: exit 1, nothing done. `repair-head --apply` is run by the volume's owner or the hub; the dry
   run needs no lease.
+- **A command that was killed keeps the lease** until it expires, 6 h after it was last renewed. Until then the next one stops with `lease-held`
+  and says until when. If you know that the command isn't running any more, you needn't wait: delete the object `vols/<name>/prune.lock` (the
+  storage has to allow deletes) and run yours again. Should the other one still run after all, it finds its lease gone when it next renews it, right
+  before it writes HEAD or deletes, and stops with `lease-lost`.
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
   generation is one more than HEAD's own (when it can be read), every recorded one (also one that can still be read in a damaged
   record) and the depth of every snapshot. If the storage refuses to write `LAST_EDIT`, the repair has a record of its own in `bases/`. The new HEAD
@@ -653,7 +657,7 @@ Only `--immediate`, after a lift, drops a forgotten snapshot's blobs while its f
   taken over by CAS on its ETag), and a run that loses it stops before deleting more: it is checked (renewed) after the
   compare-and-swap, before each index-file delete, after the re-list and before each pack delete; once lost, nothing
   more is deleted and everything left is kept, exit 3 (`error` `lease-lost`). A second `--apply` meanwhile
-  exits 1 with `error: lease-held`. A dry run takes none.
+  exits 1 with `error: lease-held`. (After one that was killed, see "Repairing HEAD".) A dry run takes none.
 - `--max-unused P` (default 5%): the unused space tolerated in kept packs. After a squash it is 0 for every prune
   until one finishes with no pack too young (`purge` in the forgotten list), so no kept pack still holds a dropped
   blob.

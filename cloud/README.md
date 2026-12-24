@@ -446,12 +446,11 @@ different directories, and for two virtual machines of the same kind. On Ubuntu 
     rustup toolchain install 1.99.0 --profile minimal && rustup target add --toolchain 1.99.0 x86_64-unknown-linux-musl
     sudo scripts/apt-install.sh musl-tools
     sudo scripts/pin-binutils.sh   # replaces the system's binutils by the pinned version and holds it: use a container or a throwaway VM
+    sudo scripts/pin-gcc.sh        # the same for gcc-13
     cargo fetch --locked --manifest-path cloud/Cargo.toml
     scripts/backup-build.sh OUT cloud
 
-The versions of gcc-13 and musl-dev are checked, but no copy of these packages is kept here. Ubuntu has had a newer gcc-13 (`~24.04.2`) since
-9 December 2026, which the script refuses: until its version is changed, install the packages of `~24.04.1`, for example from Ubuntu's snapshot
-service (`snapshot.ubuntu.com`, `20261125T000000Z`).
+The old gcc-13 comes from Ubuntu's snapshot service, checked by hash. No copy of it is kept here, nor of musl-dev, whose version is checked only.
 
 The workflow `cloud-release` does this twice for a commit of `main`, compares the two, and gives the program with its SHA-256. The program is kept
 for 7 days only. For a commit that others are to use, add its line to `cloud/static-sha256` (a PR), which stays: that is what a rebuild is

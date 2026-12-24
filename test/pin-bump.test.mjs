@@ -314,7 +314,7 @@ test("tests review on #348: the pr job's own checks, run with bash on crafted pa
   const steps = y.slice(y.indexOf("\n  bump:\n"), y.indexOf("\n  pr:\n")).split("\n      - ").slice(1);
   const at = (re) => steps.findIndex((t) => re.test(t));
   // (the second install: the bumped tree's own; the first runs before the bump)
-  const [install, suite, upload] = [steps.findLastIndex((t) => /run: npm ci --ignore-scripts/.test(t)), at(/node --test --test-force-exit "test\/\*\.test\.mjs"/), at(/uses: actions\/upload-artifact@/)];
+  const [install, suite, upload] = [steps.findLastIndex((t) => /run: npm ci --ignore-scripts/.test(t)), at(/node --test --test-force-exit --test-timeout=600000 "test\/\*\.test\.mjs"/), at(/uses: actions\/upload-artifact@/)];
   assert.ok(install >= 0 && suite > install && upload > suite, "install, then the suite, then the upload");
   for (const i of [install, suite, upload]) assert.ok(steps[i].startsWith(changed), `one condition on: ${steps[i].split("\n")[1] ?? steps[i]}`);
   // (tests review on #349: the suite fails the job, and runs the root rows as the test workflow does)

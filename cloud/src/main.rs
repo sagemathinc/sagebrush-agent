@@ -448,7 +448,7 @@ impl Conf {
     /// Plain HTTP to the endpoint: never, except in a build with the test hooks, to a loopback one (`http://127.0.0.1:`)
     /// that plays S3 for the credential rows (#1008).
     fn plain_http(&self) -> bool {
-        cfg!(feature = "test-index-hooks") && self.endpoint().starts_with("http://127.0.0.1:")
+        cfg!(any(feature = "test-index-hooks", test)) && self.endpoint().starts_with("http://127.0.0.1:")
     }
     fn prefix(&self) -> String {
         match &self.vid {
@@ -702,8 +702,7 @@ impl Conf {
             Some(t) => b.session_token(t),
             None => b,
         };
-        // (HTTP through the backup binary's own reqwest client, as its S3 backend does)
-        let client = s3::http_client(self.plain_http()).map_err(|e| anyhow!("HTTP client: {e}"))?;
+        let client = http_client(self.plain_http())?;
         let ctx = opendal::OperationContext::new()
             .with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client)));
         Ok(opendal::Operator::new(b)?.with_context(ctx))
@@ -1026,10 +1025,27 @@ fn committed_snapshots(c: &Conf) -> Result<bool> {
     })
 }
 
+/// The longest that a request for one of the volume's small objects may take, HEAD's too: enough for a HEAD of 100 MB (more
+/// than a million index files) at 10 kB/s.
+const HEAD_LONGEST: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+
+/// The HTTP client for the volume's small objects. The rules of the backup binary's own, [`s3::http_client`]: no redirects, https only
+/// (but for a test's server on this machine), and reqwest's verified TLS with the system's roots. But a request may take up to
+/// HEAD_LONGEST while its answer keeps coming; one that brings nothing for 10 minutes ends.
+fn http_client(plain_http: bool) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(!plain_http)
+        .timeout(HEAD_LONGEST)
+        .read_timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| anyhow!("HTTP client: {e}"))
+}
+
 /// How long a request that reads HEAD may take before it is made again, when its answer has `bytes` bytes. HEAD lists the
 /// volume's index files, so it grows: a line of only 10 kB/s still gets it in one try.
 fn head_answer(bytes: u64) -> std::time::Duration {
-    std::time::Duration::from_secs(30 + bytes / 10_000)
+    std::time::Duration::from_secs(30 + bytes / 10_000).min(HEAD_LONGEST)
 }
 
 /// A request that reads HEAD, made again up to three times when its answer didn't come: the connection dropped, the answer
@@ -2071,6 +2087,138 @@ mod out_tests {
     fn a_long_head_has_more_time() {
         // (a version id with no body, a HEAD of a new volume, and one that lists 100,000 index files of 67 bytes each)
         assert_eq!([0, 300, 6_700_000].map(|n| head_answer(n).as_secs()), [30, 30, 700]);
+    }
+
+    /// Answers of an S3 server on this machine, request by request: a status, the size its body has, and what it sends of
+    /// it at a time, each piece after so many seconds. The requests as (when, method and path).
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>;
+    async fn server(answers: Vec<(u16, usize, usize, u64)>) -> (Conf, Asked) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let creds = [("access_key_id", "unit-access-id"), ("secret_access_key", "unit-secret-key"), ("s3_endpoint", &format!("http://{}", l.local_addr().unwrap()))]
+            .into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let c = Conf { name: "unit-http".into(), vid: None, bucket: "unit".into(), creds, password: String::new() };
+        let (asked, start) = (Asked::default(), tokio::time::Instant::now());
+        let log = asked.clone();
+        tokio::spawn(async move {
+            for (status, size, piece, wait) in answers {
+                let (mut s, _) = l.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut got = vec![];
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        if s.read_buf(&mut got).await.unwrap() == 0 { return }
+                    }
+                    let line = String::from_utf8_lossy(&got).split(" HTTP").next().unwrap().to_string();
+                    log.lock().unwrap().push((start.elapsed().as_millis() as u64, line));
+                    let head = format!("HTTP/1.1 {status} x\r\netag: \"e\"\r\ncontent-length: {size}\r\nconnection: close\r\n\r\n");
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let mut left = size;
+                    while left > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                        let n = left.min(piece);
+                        if s.write_all(&vec![b'x'; n]).await.is_err() { return }
+                        left -= n;
+                    }
+                });
+            }
+        });
+        (c, asked)
+    }
+
+    /// Runs `f` with a clock that goes on by itself whenever nothing else is to be done.
+    fn on_a_fast_clock<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn a_long_head_is_read_in_one_try() {
+        // (6.7 MB at 10 kB/s: through the HTTP client and its own limits, which end a request that brings nothing after 10 min)
+        const SIZE: usize = 6_700_000;
+        on_a_fast_clock(async {
+            let (c, asked) = server(vec![(200, SIZE, 100_000, 10)]).await;
+            let (op, start) = (c.op().unwrap(), tokio::time::Instant::now());
+            let got = reread(SIZE as u64, || async { op.read_with("HEAD").if_match("\"e\"").await }).await.unwrap();
+            assert_eq!((got.len(), asked.lock().unwrap().len()), (SIZE, 1));
+            assert!((660..700).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+        });
+        on_a_fast_clock(async {
+            let (c, _) = server(vec![(200, 10, 10, 20_000)]).await;
+            let start = tokio::time::Instant::now();
+            c.op().unwrap().read("TRASH").await.unwrap_err();
+            assert!((595..=605).contains(&start.elapsed().as_secs()), "an answer that stopped: {:?}", start.elapsed());
+        });
+        on_a_fast_clock(async {
+            let (c, _) = server(vec![(200, SIZE, 1, 500)]).await;
+            let start = tokio::time::Instant::now();
+            c.op().unwrap().read("TRASH").await.unwrap_err();
+            assert_eq!(start.elapsed().as_secs(), HEAD_LONGEST.as_secs(), "a byte at a time has an end too");
+        });
+        assert_eq!(head_answer(u64::MAX), HEAD_LONGEST);
+    }
+
+    /// This client and the backup binary's have the same rules: built by the same calls but for the times, and both refuse the same.
+    #[test]
+    fn the_http_client_has_the_rules_of_the_backup_binarys() {
+        let rules = |src: &str| {
+            let at = src.find("\n        .redirect(").expect("the client is built like that");
+            let calls: String = src[at..].split(".build()").next().unwrap().split_whitespace().collect();
+            calls.replace(".timeout(TIMEOUT)", "").replace(".timeout(HEAD_LONGEST)", "")
+                .replace(".read_timeout(std::time::Duration::from_secs(600))", "")
+        };
+        let ours = rules(&include_str!("main.rs")[include_str!("main.rs").find("\nfn http_client(").unwrap()..]);
+        let theirs = include_str!("../../backup/src/s3.rs");
+        assert_eq!(ours, rules(&theirs[theirs.find("\npub fn http_client(").unwrap()..]));
+        assert_eq!(ours, ".redirect(reqwest::redirect::Policy::none()).https_only(!plain_http)");
+        on_a_fast_clock(async {
+            // (a redirect is the answer, not followed; plain http is refused before anything is sent)
+            for (which, client) in [("ours", http_client as fn(bool) -> Result<reqwest::Client>), ("theirs", |p| s3::http_client(p).map_err(|e| anyhow!("{e}")))] {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/x", l.local_addr().unwrap());
+                let to = url.clone();
+                let served = tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut n = 0;
+                    while let Ok((mut s, _)) = l.accept().await {
+                        n += 1;
+                        let _ = s.read(&mut [0; 4096]).await;
+                        let _ = s.write_all(format!("HTTP/1.1 302 x\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+                        if n == 2 { break }
+                    }
+                    n
+                });
+                assert_eq!(client(true).unwrap().get(&url).send().await.unwrap().status(), 302, "{which}");
+                client(false).unwrap().get(&url).send().await.expect_err(which);
+                assert_eq!(client(true).unwrap().get(&url).send().await.unwrap().status(), 302, "{which}");
+                assert_eq!(served.await.unwrap(), 2, "{which}: only the two that it may send");
+            }
+        });
+    }
+
+    #[test]
+    fn which_answers_to_a_read_of_head_are_asked_for_again() {
+        for status in [429, 500, 502, 503, 504, 403, 404, 412] {
+            let again = status == 429 || status >= 500;
+            on_a_fast_clock(async {
+                let (c, asked) = server(vec![(status, 0, 0, 0); 9]).await;
+                let op = c.op().unwrap();
+                let e = reread(0, || async { op.read_with("HEAD").if_match("\"e\"").await }).await.unwrap_err();
+                let asked = asked.lock().unwrap();
+                assert!(asked.iter().all(|a| a.1 == "GET /unit/vols/unit-http/HEAD"), "{asked:?}");
+                let at: Vec<u64> = asked.iter().map(|a| a.0).collect();
+                // (after 200, 500 and 1000 ms; the clock goes in steps of one)
+                let want: &[u64] = if again { &[0, 200, 700, 1700] } else { &[0] };
+                assert!(at.len() == want.len() && at.iter().zip(want).all(|(a, w)| (*w..w + 10).contains(a)), "{status}: {at:?}");
+                assert_eq!(format!("{e}").contains("tries: 4"), again, "{status}: {e}");
+            });
+        }
+        // (one that comes in the end is as good as the first)
+        on_a_fast_clock(async {
+            let (c, asked) = server(vec![(503, 0, 0, 0), (429, 0, 0, 0), (200, 3, 3, 0)]).await;
+            let op = c.op().unwrap();
+            assert_eq!(reread(3, || async { op.read("HEAD").await }).await.unwrap().to_vec(), b"xxx");
+            assert_eq!(asked.lock().unwrap().len(), 3);
+        });
     }
 
     fn items(fail_after: Option<usize>) -> impl Iterator<Item = Result<u32>> {

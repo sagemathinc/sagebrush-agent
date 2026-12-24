@@ -1847,7 +1847,7 @@ PYR
 fakecreds() { printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\ns3_endpoint=http://127.0.0.1:%s\nsession_token=FAKETOKEN3X\n' "$1" > fake.creds; chmod 600 fake.creds; }
 # dropper N KIND [SKIP]: a relay in front of the S3 server (DROPPER, its port in dropper.port) that closes the connection on N
 # requests of KIND for the volume's HEAD (-1: all) once it has the request, unanswered; SKIP: after that many of them.
-# KIND: r (a read, S3's HEAD or GET), g (a GET), w (a write), s (a GET, but its answer stops one byte before the end and the
+# KIND: r (a read, S3's HEAD or GET), g (a GET), w (a write), a (a write that is done, only its answer is lost), s (a GET, but its answer stops one byte before the end and the
 # connection stays open).
 # dropper.seen has one line per request for HEAD: r, g or w (r: S3's HEAD), and "dropped" or "relayed"
 dropper() { rm -f dropper.port dropper.seen; touch dropper.seen; python3 - "$1" "$2" "${3:-0}" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > dropper.port 2>/dev/null <<'PYD' &
@@ -1862,6 +1862,7 @@ def back(s, c, stop):
     got = b""
     try:
         while (b := s.recv(65536)):
+            if stop.is_set() and kind == "a": break
             if stop.is_set(): # (what came so far, but never the last byte of the answer)
                 got += b; head, _, body = got.partition(b"\r\n\r\n")
                 size = re.search(rb"(?i)\r\ncontent-length: *(\d+)", head)
@@ -1881,11 +1882,11 @@ def serve(c):
             if m:
                 k = {b"HEAD": "r", b"GET": "g", b"PUT": "w"}[m[1]]
                 with lock:
-                    drop = (k == kind or kind in "rs" and k == "g") and left != 0
+                    drop = (k == kind or kind in "rs" and k == "g" or kind == "a" and k == "w") and left != 0
                     if drop and skip: skip -= 1; drop = False
                     if drop: left -= 1
                     with open("dropper.seen", "a") as f: f.write("%s %s\n" % (k, "dropped" if drop else "relayed"))
-                if drop and kind == "s": stop.set()
+                if drop and kind in "sa": stop.set()
                 elif drop: break
             s.sendall(b)
     except OSError: pass
@@ -1936,7 +1937,11 @@ itemhc1() { # (#1273) a read of HEAD whose connection drops, or that gets no ans
   dropped -1 w 0 1 push A || return 1
   [ "$(grep -c "^w" dropper.seen)" = 1 ] || { fail "a write of HEAD was repeated: $(tr '\n' ' ' < dropper.seen)"; return 1; }
   [ "$(gen)" = "$g" ] || { fail "HEAD moved by a write that never arrived"; return 1; }
-  expect 0 $B push A || return 1; [ "$(gen)" != "$g" ] || fail "the push after it didn't commit"
+  expect 0 $B push A || return 1; [ "$(gen)" != "$g" ] || { fail "the push after it didn't commit"; return 1; }
+  # (a write that was done and whose answer is lost: not written again, and what was pushed is there)
+  g=$(gen); echo once > A/once; dropped -1 a 0 1 push A || return 1
+  [ "$(grep -c "^w" dropper.seen)" = 1 ] && [ "$(gen)" = $((g + 1)) ] || { fail "a write of HEAD whose answer was lost: generation $g, then $(gen): $(tr '\n' ' ' < dropper.seen)"; return 1; }
+  expect 0 $B sync A && rm -rf R && expect 0 $B pull --to R && cmp -s R/once A/once || fail "after a write whose answer was lost, a sync or a pull failed"
 }
 itempw1() { # a NEW volume's password is at least 8 bytes: init with a 7-byte one refuses and creates nothing
             # (the same name then inits with a long one: "created"), never printing it; a volume made with a short one

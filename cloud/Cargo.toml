@@ -34,6 +34,10 @@ bytesize = "2.7"
 # (the local file index: SQLite, bundled so that no system library is needed; SQLite is public domain)
 rusqlite = { version = "0.37", features = ["bundled"] }
 
+# (tests of what a request may take: with a clock that they move)
+[dev-dependencies]
+tokio = { version = "1.49.0", default-features = false, features = ["rt", "net", "io-util", "time", "test-util"] }
+
 [profile.release]
 opt-level = 2
 

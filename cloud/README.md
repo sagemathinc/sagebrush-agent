@@ -389,8 +389,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   run needs no lease.
 - **A command that was killed keeps the lease** until it expires, 6 h after it was last renewed. Until then the next one stops with `lease-held`
   and says until when. If you know that the command isn't running any more, you needn't wait: delete the object `vols/<name>/prune.lock` (the
-  storage has to allow deletes) and run yours again. Should the other one still run after all, it finds its lease gone when it next renews it, right
-  before it writes HEAD or deletes, and stops with `lease-lost`.
+  storage has to allow deletes) and run yours again. Be sure of it first: one that still runs stops with `lease-lost`, but only when it next renews its
+  lease. It does that between its steps, and can still finish the step it is in.
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
   generation is one more than HEAD's own (when it can be read), every recorded one (also one that can still be read in a damaged
   record) and the depth of every snapshot. If the storage refuses to write `LAST_EDIT`, the repair has a record of its own in `bases/`. The new HEAD

@@ -22,6 +22,8 @@
 //!   damaged HEAD has a later generation than all of them, or an earlier repair was stopped as it moved HEAD (it says so in
 //!   `LAST_EDIT` first). What a person passed over isn't asked about again.
 //!   (A sub-path folder's own backup is marked as such: never a candidate.)
+//! - **History that retention removed** isn't gone for this: the forgotten list keeps HEAD's history with its gaps, so a kept version
+//!   goes on at the next older one that was kept ([`bridged`]). A forgotten snapshot is never a candidate (#1082).
 //! - **A volume without such records** (only older clients wrote it): the deepest snapshot along the parents, since every HEAD
 //!   move makes a child of the HEAD before it; among those of one depth one with children first, then a folder's base, then
 //!   the later time. That is only the order in which they are listed: a person chooses, as above. A folder's base doesn't
@@ -63,6 +65,10 @@ impl Verify {
 }
 
 /// The repository's directory under the operator's root (the volume's prefix).
+pub(crate) fn repo_dir_of(c: &Conf) -> &'static str {
+    repo_dir(c)
+}
+
 pub(crate) fn repo_dir(c: &Conf) -> &'static str {
     if c.vid.is_some() { "" } else { "repo/" }
 }
@@ -150,8 +156,9 @@ struct Cand {
 }
 
 /// Depth along parents for every snapshot (a parent the volume doesn't have counts as depth 0; a loop, which content
-/// addressing rules out, is cut).
-fn depths(parents: &BTreeMap<String, Option<String>>) -> BTreeMap<String, u64> {
+/// addressing rules out, is cut). `known`: the depths forget recorded for kept snapshots next to removed history, so
+/// a walk that reaches one goes on from its depth rather than from 0 (#1082).
+fn depths(parents: &BTreeMap<String, Option<String>>, known: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
     for start in parents.keys() {
         let mut chain = vec![];
@@ -160,6 +167,11 @@ fn depths(parents: &BTreeMap<String, Option<String>>) -> BTreeMap<String, u64> {
         let mut base = 0;
         while let Some(id) = cur {
             if let Some(&d) = out.get(&id) {
+                base = d;
+                break;
+            }
+            if let Some(&d) = known.get(&id).filter(|_| parents.contains_key(&id)) {
+                out.insert(id, d);
                 base = d;
                 break;
             }
@@ -214,8 +226,8 @@ struct Recorded {
     unread: Vec<(String, String)>,
     /// The highest generation that can be read in those.
     floor: Option<u64>,
-    /// Snapshots that are there and can't be read.
-    lost: Vec<String>,
+    /// The snapshots that retention removed from history: not gone, as what [`cut_off`] looks for is.
+    removed: BTreeSet<String>,
 }
 
 impl Recorded {
@@ -332,7 +344,7 @@ fn recorded(op: &opendal::Operator) -> Result<Recorded> {
                     let (op, key) = (op.clone(), key.clone());
                     tokio::spawn(async move {
                         for n in 1.. {
-                            match test_storage_error().map_or(op.read(&key).await, Err) {
+                            match test_storage_error(&key).map_or(op.read(&key).await, Err) {
                                 Ok(b) => return Ok(Some(b.to_vec())),
                                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(None),
                                 Err(e) if n == TRIES => return Err(e),
@@ -404,16 +416,36 @@ fn recorded(op: &opendal::Operator) -> Result<Recorded> {
 }
 
 /// With the test hooks built in, `SBCLOUD_TEST_RECORD_READ_ERRORS=n` makes the first n reads of a record fail as when the storage
-/// is overloaded.
+/// is overloaded; `SBCLOUD_TEST_FAIL_BASE_READ=<text>` every one of a record whose key holds that text, as when it is refused.
 #[cfg(not(feature = "test-index-hooks"))]
-fn test_storage_error() -> Option<opendal::Error> {
+fn test_storage_error(_: &str) -> Option<opendal::Error> {
     None
 }
 #[cfg(feature = "test-index-hooks")]
-fn test_storage_error() -> Option<opendal::Error> {
+fn test_storage_error(key: &str) -> Option<opendal::Error> {
+    if std::env::var("SBCLOUD_TEST_FAIL_BASE_READ").is_ok_and(|t| !t.is_empty() && key.contains(&t)) {
+        return Some(opendal::Error::new(opendal::ErrorKind::PermissionDenied, "injected 403 (test)"));
+    }
     static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n: u64 = std::env::var("SBCLOUD_TEST_RECORD_READ_ERRORS").ok()?.parse().ok()?;
     (DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < n).then(|| opendal::Error::new(opendal::ErrorKind::Unexpected, "503 (test)"))
+}
+
+/// `parents` across what retention removed: a version of HEAD's history whose parent it forgot goes on at the next older one it kept
+/// (`chain`: that history at the last forget, the newest first).
+fn bridged(mut parents: BTreeMap<String, Option<String>>, chain: &[retention::ChainEntry], removed: &BTreeSet<String>) -> BTreeMap<String, Option<String>> {
+    let here = |parents: &BTreeMap<String, Option<String>>, id: &String| parents.contains_key(id) && !removed.contains(id);
+    // (from the oldest on: the next older one that is here)
+    let mut older: Option<&String> = None;
+    for c in chain.iter().rev().filter(|c| here(&parents, &c.id)).collect::<Vec<_>>() {
+        if let (Some(Some(p)), Some(older)) = (parents.get(&c.id), older) {
+            if !here(&parents, p) {
+                parents.insert(c.id.clone(), Some(older.clone()));
+            }
+        }
+        older = Some(&c.id);
+    }
+    parents
 }
 
 /// Snapshot `id`, then those it was made from, one after the other.
@@ -442,11 +474,12 @@ fn above<'a>(parents: &'a BTreeMap<String, Option<String>>, from: impl IntoItera
 }
 
 /// The snapshots off the line of `id` that were made from one that is gone, and not from the one that this line ends at: that one can
-/// have been made on top of `id`, and so [`above`] them, all of these too.
-fn cut_off<'a>(parents: &'a BTreeMap<String, Option<String>>, id: &str) -> Vec<&'a str> {
+/// have been made on top of `id`, and so [`above`] them, all of these too. Nor those made from one in `removed`: a forget keeps HEAD
+/// and what it was made from, linked as [`bridged`] has it, so any other one wasn't HEAD at that forget, nor since.
+fn cut_off<'a>(parents: &'a BTreeMap<String, Option<String>>, id: &str, removed: &BTreeSet<String>) -> Vec<&'a str> {
     // (its line has the one that is gone as its last)
     let end = line(parents, id).pop().filter(|x| !parents.contains_key(x));
-    parents.iter().filter(|(_, p)| p.as_ref().is_some_and(|p| !parents.contains_key(p) && Some(p) != end.as_ref())).map(|(x, _)| x.as_str()).collect()
+    parents.iter().filter(|(_, p)| p.as_ref().is_some_and(|p| !parents.contains_key(p) && !removed.contains(p) && Some(p) != end.as_ref())).map(|(x, _)| x.as_str()).collect()
 }
 
 /// The candidates by what the records say of them (indexes into the ranked list).
@@ -478,9 +511,6 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
     let head_says = rec.now.as_ref().is_some_and(|n| n.1 >= seen);
     let mut doubts = vec![
         rec.at.iter().any(|(id, g)| top.is_some_and(|t| *g == at && id != t.0)).then(|| format!("two versions are recorded for generation {at}")),
-        // (a snapshot that can't be read could be a later version, unless it is recorded as an earlier one)
-        rec.lost.iter().find(|id| !place.contains_key(*id) && !rec.passed.contains(id) && rec.at.get(*id).is_none_or(|g| *g >= at))
-            .map(|id| format!("snapshot {} can't be read, and it may be a later version", short(id))),
         // (a repair can have gone back to it from any other)
         rec.repair.as_ref().filter(|(id, g)| *g == seen && !parents.contains_key(id))
             .map(|(id, g)| format!("a repair moved HEAD to {} (generation {g}), which isn't in the volume any more", short(id))),
@@ -497,7 +527,7 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
         (seen > if top.is_some() { at } else { 0 })
             .then(|| format!("HEAD named a version at generation {seen} that isn't in the volume, and the last one known that is was HEAD at generation {at}")),
         // (an older client's record doesn't say when it was)
-        rec.old.iter().find(|id| !parents.contains_key(*id) && !place.contains_key(*id) && !rec.at.contains_key(*id) && !rec.passed.contains(id))
+        rec.old.iter().find(|id| !parents.contains_key(*id) && !place.contains_key(*id) && !rec.removed.contains(*id) && !rec.at.contains_key(*id) && !rec.passed.contains(id))
             .map(|id| format!("a folder's record has version {}, which isn't in the volume, and doesn't say when that was", short(id))),
         rec.unread.iter().find(|x| !rec.passed.contains(&x.1)).map(|(key, _)| format!("a record of what HEAD named can't be read ({})", key.escape_debug())),
         // (a record that a repair left aside, written again since and damaged again)
@@ -528,7 +558,7 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
     earlier.extend(above(parents, passed.iter().copied(), &BTreeSet::new()));
     earlier.extend(passed.into_iter().map(str::to_string));
     let above = self::above(parents, [top.as_str()], &earlier);
-    let gone = cut_off(parents, top);
+    let gone = cut_off(parents, top, &rec.removed);
     let mut cut_off = self::above(parents, gone.iter().copied(), &earlier);
     cut_off.extend(gone.into_iter().map(str::to_string));
     for (i, c) in cands.iter().enumerate().filter(|(_, c)| !place.contains_key(&c.id)) {
@@ -542,6 +572,65 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
 
 fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify) -> Result<rustic_core::SnapshotVerification> {
     repo.verify_snapshot(c.tree, verify == Verify::Full).map_err(|e| anyhow!("verifying {}: {e}", short(&c.id)))
+}
+
+/// The snapshot verified against exactly `index` (the list about to be published), at `level`: the one function the dry
+/// run, each ambiguous candidate and --apply's verify before its compare-and-swap all call. --apply always passes
+/// Full. A list that misses what it needs is never written ("index-damaged").
+fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[String], level: Verify) -> Result<()> {
+    prune::set_index_allow(Some(index.iter().cloned().collect()));
+    let v = verified(repo, c, level);
+    prune::set_index_allow(None);
+    reverify_verdict(&v?, c)
+}
+
+/// What the final verify before the write decides (pure, unit-tested): `read-failed` for an unreadable index file of the
+/// list (even with zero problems) or a read that failed, `index-damaged` for any other problem, else Ok.
+fn reverify_verdict(v: &rustic_core::SnapshotVerification, c: &Cand) -> Result<()> {
+    // (an index file of the list that couldn't be read: the list about to be published isn't known to be whole, even
+    //  with zero problems (the others covered the snapshot this time). Fail closed: nothing is published on it)
+    if let Some(f) = v.unreadable_index_files.first() {
+        return Err(prune::stop_err("read-failed", format!("an index file of the list that would be published couldn't \
+            be read while verifying snapshot {} ({f}); nothing was written. Run it again", short(&c.id))));
+    }
+    if v.problems.iter().any(|p| p.contains(") can't be read: ") || p.to_lowercase().contains("error reading pack")) {
+        return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be read in full against the list that \
+            would be published ({}); nothing was written. Run it again", short(&c.id), why(&v))));
+    }
+    if v.problem_count > 0 {
+        return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify against the list that would be \
+            published ({}); nothing was written", short(&c.id), why(&v))));
+    }
+    Ok(())
+}
+
+/// The covering set a verdict was reached against, reported so an --apply can be bound to the dry run it follows:
+/// covering_id (sha256 of the sorted ids, one per line), covering_count and the ids.
+fn put_covering(out: &mut Out, index: &[String]) -> String {
+    use sha2::Digest;
+    let mut ids = index.to_vec();
+    ids.sort();
+    let hash = hex::encode(sha2::Sha256::digest(ids.join("\n").as_bytes()));
+    out.put("index_source", "covering");
+    out.put("covering_id", &hash);
+    out.put("covering_count", ids.len());
+    out.put("covering_index", &ids);
+    hash
+}
+
+/// An --apply bound to a reviewed plan (--expect-covering-id): the covering set rebuilt now must be the plan's,
+/// else exit 3 (plan_changed), nothing written. Some(3): refused.
+fn plan_changed(out: &mut Out, apply: bool, expect_cover: Option<&str>, hash: &str) -> Option<i32> {
+    match (apply, expect_cover) {
+        (true, Some(want)) if want != hash => {
+            out.put("applied", false);
+            out.put("error", "plan_changed");
+            crate::say_err(&format!("sb-cloud: the index list this repair would publish isn't the one the reviewed plan had \
+                       (--expect-covering-id); nothing was written. Review a new dry run"));
+            Some(3)
+        }
+        _ => None,
+    }
 }
 
 fn cand_json(c: &Cand, v: Option<&rustic_core::SnapshotVerification>) -> serde_json::Value {
@@ -584,9 +673,327 @@ fn why(v: &rustic_core::SnapshotVerification) -> String {
     if v.problem_count > 1 { format!("{first} (and {} more)", v.problem_count - 1) } else { first.to_string() }
 }
 
-pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, out: &mut Out) -> Result<i32> {
+/// What the volume's index files say, read once per repair: each index file's packs (id, the size it gives, its
+/// blobs) and every stored pack's size. An index file that can't be read stops the repair ("read-failed"): it
+/// might be the only one holding something a snapshot needs.
+struct IndexScan {
+    files: Vec<(String, Vec<IndexedPack>)>,
+    stored: BTreeMap<String, u64>,
+}
+
+fn scan_index(s: &Session) -> Result<IndexScan> {
+    let dir = format!("{}data/", repo_dir(s.c));
+    let stored: BTreeMap<String, u64> = rt().block_on(async {
+        s.op.list_with(&dir).recursive(true).await.map_err(|e| anyhow!("listing packs: {}", e.kind()))
+    })?
+    .into_iter()
+    .filter(|e| !e.path().ends_with('/'))
+    .filter_map(|e| e.path().rsplit('/').next().map(|n| (n.to_string(), e.metadata().content_length())))
+    .collect();
+    prune::set_index_allow(None);
+    let repo = s.c.open_uncached()?;
+    let mut files = vec![];
+    for id in repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))? {
+        let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
+        let ix = repo.get_file::<rustic_core::repofile::IndexFile>(&rustic_core::repofile::IndexId::from(iid))
+            .map_err(|e| prune::stop_err("read-failed", format!("index file {} can't be read ({e}); nothing was written. \
+                Run it again; one that never reads is for a person to look at", short(&id))))?;
+        let packs = ix.packs.iter().map(|p| IndexedPack {
+            id: p.id.to_hex().to_string(),
+            size: u64::from(p.pack_size()),
+            blobs: p.blobs.iter().map(|b| b.id.to_hex().to_string()).collect(),
+        }).collect();
+        files.push((id, packs));
+    }
+    Ok(IndexScan { files, stored })
+}
+
+/// The intact index files: those all of whose packs are stored at the size they give (the test [`select_covering`]
+/// applies). Candidates and the /volume check are read through these only, so an index file naming a pack that is
+/// gone can't stand in for an intact one holding the same blob and make a good snapshot fail (sorted).
+fn intact_ids(scan: &IndexScan) -> Vec<String> {
+    let mut v: Vec<String> = scan.files.iter()
+        .filter(|(_, packs)| packs.iter().all(|p| scan.stored.get(&p.id) == Some(&p.size)))
+        .map(|(id, _)| id.clone()).collect();
+    v.sort();
+    v
+}
+
+/// The covering set for `snaps`: every tree and data blob they need, walked through the intact index files, then
+/// [`select_covering`] over what [`scan_index`] read. (the chosen, sorted; the left out)
+fn covering_index(s: &Session, scan: &IndexScan, intact: &[String], snaps: &[SnapshotFile]) -> Result<(Vec<String>, Vec<String>)> {
+    let damaged = |m: String| prune::stop_err("index-damaged", m);
+    prune::set_index_allow(None);
+    let trees_repo = s.c.open_uncached()?.to_indexed_ids_from_ids(intact).map_err(|e| anyhow!("loading the index: {e}"))?;
+    let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut todo: Vec<rustic_core::TreeId> = snaps.iter().map(|sn| sn.tree).collect();
+    while let Some(t) = todo.pop() {
+        if !needed.insert(t.to_hex().to_string()) {
+            continue;
+        }
+        let tree = trees_repo.get_tree(&t)
+            .map_err(|e| damaged(format!("a snapshot's tree {} can't be read ({e}); nothing was written", short(&t.to_hex()))))?;
+        for n in tree.nodes {
+            if let Some(st) = n.subtree {
+                todo.push(st);
+            }
+            for d in n.content.into_iter().flatten() {
+                needed.insert(d.to_hex().to_string());
+            }
+        }
+    }
+    select_covering(&needed, scan.files.clone(), &scan.stored)
+}
+
+/// [`covering_index`] for `held`, but those in `rejected`. When something they need is stored nowhere, those that weren't checked yet
+/// are (a version that a person passed over can lack data, say, or an old one), and each that fails is rejected as a candidate is: only
+/// when no index file names a stored copy of something it needs, and reported. (Nothing is deleted: a prune's reclaim stops while a kept
+/// version doesn't verify.) Else one such version would keep HEAD from ever being written again.
+#[allow(clippy::too_many_arguments)]
+fn covering_or_rejected(s: &Session, repo: &Repository<rustic_core::OpenStatus>, scan: &IndexScan, intact: &[String], held: &[SnapshotFile],
+                        cands: &[Cand], depth: &BTreeMap<String, u64>, chosen: &str, rejected: &mut Vec<serde_json::Value>, out: &mut Out)
+                        -> Result<(Vec<String>, Vec<String>)> {
+    let covered = |rejected: &[serde_json::Value]| {
+        let not: BTreeSet<&str> = rejected.iter().filter_map(|j| j["snapshot"].as_str()).collect();
+        let cover: Vec<SnapshotFile> = held.iter().filter(|x| !not.contains(x.id.to_hex().as_str())).cloned().collect();
+        covering_index(s, scan, intact, &cover)
+    };
+    let e = match covered(rejected) {
+        Err(e) if e.downcast_ref::<prune::Stop>().is_some_and(|x| x.class == "index-damaged") => e,
+        r => return r,
+    };
+    let before = rejected.len();
+    for x in held {
+        let id = x.id.to_hex().to_string();
+        if id == chosen || rejected.iter().any(|j| j["snapshot"].as_str() == Some(id.as_str())) {
+            continue;
+        }
+        let one = cands.iter().find(|k| k.id == id).cloned().unwrap_or_else(|| Cand {
+            tree: x.tree, parent: x.parent.map(|p| p.to_hex().to_string()), time: x.time.timestamp().as_second(), host: x.hostname.clone(),
+            depth: depth.get(&id).copied().unwrap_or(1), has_children: false, generation: None, registered: false, id,
+        });
+        let v = judge(repo, &one, Verify::Index, intact, scan)?;
+        if v.problem_count > 0 {
+            out.say(format!("rejected {} (depth {}, from {}): {}", short(&one.id), one.depth, one.host, why(&v)));
+            let mut j = cand_json(&one, Some(&v));
+            j["reason"] = serde_json::json!("missing-data");
+            rejected.push(j);
+        }
+    }
+    if rejected.len() == before {
+        return Err(e);
+    }
+    out.put("rejected", &*rejected);
+    covered(rejected)
+}
+
+/// [`verified`] reading only `allow`'s index files (the intact set, for candidates).
+/// A candidate's verdict, from the intact index files only (all their packs stored at their size), so an index file
+/// naming a gone pack can't make a good snapshot fail and the order files are loaded in decides nothing. If it fails,
+/// it is rejected only on proven missing data (see [`classify`], per blob from every index file's entries and the
+/// packs' stats); otherwise the index is damaged and the repair stops, nothing written. The listing is read only to
+/// report the problems (it names the packs). The list that would be published is verified again before anything is
+/// written (reverify).
+fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, intact: &[String], scan: &IndexScan)
+         -> Result<rustic_core::SnapshotVerification> {
+    prune::set_index_allow(Some(intact.iter().cloned().collect()));
+    let vi = verified(repo, c, verify);
+    prune::set_index_allow(None);
+    let vi = vi?;
+    if vi.problem_count == 0 {
+        return Ok(vi);
+    }
+    crate::trace(&format!("repair: {} fails through the intact files: {:?}", short(&c.id), vi.problems));
+    match classify(&vi, scan) {
+        Outcome::Missing => {}
+        Outcome::Damaged(why) => return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify, but not \
+            for missing data: {why}. Nothing was written and no older snapshot is chosen over it; a person should look", short(&c.id)))),
+        Outcome::Indeterminate(why) => return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be judged: \
+            {why}. A read that fails says nothing about the data: nothing was written and nothing rejected. Run it again", short(&c.id)))),
+    }
+    // (missing data: rejected; its problems reported as the listing's read found them, which names the packs. A
+    //  listing read that verifies, or fails to run, contradicts the verdict: stop)
+    let mut v = match verified(repo, c, verify) {
+        Ok(vl) if vl.problem_count > 0 => vl,
+        Ok(_) => return Err(prune::stop_err("index-damaged", format!("snapshot {} shows missing data through the intact \
+            index files but verifies through the listing: nothing was written and nothing rejected; a person should look", short(&c.id)))),
+        Err(e) => return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be read through the listing \
+            ({e}): nothing was written and nothing rejected. Run it again", short(&c.id)))),
+    };
+    // (the verdict is the intact read's: never "verified" from the listing)
+    v.problem_count = v.problem_count.max(1);
+    Ok(v)
+}
+
+/// What a failed verify through the intact index files (where every pack is stored at its size) shows.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    /// Proven missing data: each problem is a blob, tree or pack with no stored copy, or one whose only stored copy is
+    /// corrupt (deterministic: a hash, length or parse check failed). Only this may be rejected (rolled back past).
+    Missing,
+    /// Something a problem names has an entry whose pack is stored at its size (a blob or tree), or a second stored copy
+    /// (one that failed a check): the index is damaged, the data may be all there. Stop.
+    Damaged(String),
+    /// A read failed (the network, a timeout, permission), a problem isn't one of the known deterministic ones, or none
+    /// is listed: nothing is proven. Stop.
+    Indeterminate(String),
+}
+
+/// The verdict on a failed verify through the intact index files, per problem: never a rejection on a guess. Ids in
+/// the problems are shortened (8 hex digits) and are only used to FIND entries, as a prefix of full ids: a collision
+/// can only find a copy too many, which makes the verdict Damaged, never Missing.
+fn classify(vi: &rustic_core::SnapshotVerification, scan: &IndexScan) -> Outcome {
+    // (more problems than are listed: a lost pack of small files gives one for each. Those that are listed decide, since one blob
+    //  that is stored nowhere is enough for the snapshot to lack data)
+    if vi.problems.is_empty() {
+        return Outcome::Indeterminate(format!("{} problems, and none is listed", vi.problem_count));
+    }
+    // (an index file the verify couldn't read may hold what it reported missing)
+    if let Some(f) = vi.unreadable_index_files.first() {
+        return Outcome::Indeterminate(format!("an index file couldn't be read during the verify ({f})"));
+    }
+    // (stored copies: entries, in any index file, putting an id with this prefix in a pack stored at its size)
+    let copies = |id: &str| -> usize {
+        scan.files.iter().flat_map(|(_, packs)| packs.iter())
+            .filter(|p| scan.stored.get(&p.id) == Some(&p.size) && p.blobs.iter().any(|b| b.starts_with(id)))
+            .count()
+    };
+    // (whether the blobs of the pack(s) the prefix names have at least `need` stored copies (in packs stored at their
+    //  size, any id, prefix-sharers included: nothing is excluded by prefix). A pack gone or resized isn't stored at its
+    //  size, so one stored copy is another pack's (need 1); a pack whose content check failed is itself stored, so
+    //  another copy means two (need 2))
+    let elsewhere = |pack: &str, need: usize| -> bool {
+        scan.files.iter().flat_map(|(_, packs)| packs.iter()).filter(|p| p.id.starts_with(pack))
+            .flat_map(|p| p.blobs.iter())
+            .any(|b| scan.files.iter().flat_map(|(_, packs)| packs.iter())
+                .filter(|q| scan.stored.get(&q.id) == Some(&q.size) && q.blobs.contains(b)).count() >= need)
+    };
+    let hex = |w: &str| w.len() >= 8 && w.len() <= 64 && w.bytes().all(|b| b.is_ascii_hexdigit());
+    // (ids read only from the anchored forms the verify writes: "tree <id> (<path>) ...", "pack <id> ...", and
+    //  "file <path> blob <id> is not in the index" (the path may hold anything, so the id is the word right before the
+    //  suffix, after " blob "). Anything else is indeterminate)
+    let lead = |p: &str, kind: &str| -> Option<String> {
+        let rest = p.strip_prefix(kind)?.strip_prefix(' ')?;
+        let id = rest.split(' ').next()?;
+        hex(id).then(|| id.to_string())
+    };
+    const MISSING_BLOB: &str = " is not in the index";
+    for p in &vi.problems {
+        // (a read that failed, first: a path may hold any text, so a line with this anywhere is never proof; a crafted
+        //  name can only make the verdict stop)
+        if p.contains(") can't be read: ") || p.to_lowercase().contains("error reading pack") {
+            return Outcome::Indeterminate(p.clone());
+        }
+        let tree = lead(p, "tree");
+        // (a tree line's kind: the text after its LAST ") ", the path being "(<path>)" with anything in it)
+        let tree_tail = tree.as_ref().and_then(|_| p.rsplit_once(") ")).map(|(_, t)| t);
+        let pack = lead(p, "pack");
+        let blob = p.strip_prefix("file ").and_then(|r| r.strip_suffix(MISSING_BLOB))
+            .and_then(|r| r.rsplit_once(" blob ")).map(|(_, id)| id).filter(|id| hex(id)).map(str::to_string);
+        let verdict = if let Some(id) = tree.as_ref().filter(|_| tree_tail == Some("is not in the index")).or(blob.as_ref()) {
+            // (not indexed through the intact files: missing unless a stored copy is indexed elsewhere)
+            (copies(id) >= 1).then(|| format!("{} has an entry whose pack is stored at its size ({p})", short(id)))
+        } else if let Some(id) = tree.as_ref().filter(|_| tree_tail == Some("doesn't match its id")
+            || tree_tail.is_some_and(|t| t.starts_with("doesn't parse: ") && !t["doesn't parse: ".len()..].contains(") "))) {
+            // (a corrupt tree: missing unless a second stored copy exists)
+            (copies(id) >= 2).then(|| format!("{} has another stored copy ({p})", short(id)))
+        } else if let Some(id) = pack.as_ref().filter(|_| p.ends_with(" is missing") || p.contains(" bytes; the index says ")) {
+            // (a pack gone or resized: missing unless its blobs are stored elsewhere)
+            elsewhere(id, 1).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(id)))
+        // (the fork's structural forms (rustic_core 8efdf90, commands/check.rs:960-979): "file {} has no content list",
+        //  "file {} blob {i} has a null id", "directory {} has no subtree", "directory {} has a null subtree". Each
+        //  ends in a fixed text after the path, so each is matched by that suffix only)
+        } else if p.starts_with("file ") && (p.ends_with(" has no content list") || p.ends_with(" has a null id"))
+            || p.starts_with("directory ") && (p.ends_with(" has no subtree") || p.ends_with(" has a null subtree")) {
+            // (a malformed tree node: structural, deterministic)
+            None
+        } else if let Some(id) = after_pack(p).filter(|_| { let l = p.to_lowercase(); l.contains("hash") || l.contains("length") || l.starts_with("error checking pack") }) {
+            // (a pack's content check failed: missing unless its blobs are stored elsewhere)
+            elsewhere(&id, 2).then(|| format!("pack {}'s blobs are stored elsewhere ({p})", short(&id)))
+        } else {
+            // (a read that failed, or anything not known to be deterministic)
+            return Outcome::Indeterminate(p.clone());
+        };
+        if let Some(why) = verdict {
+            return Outcome::Damaged(why);
+        }
+    }
+    Outcome::Missing
+}
+
+/// The pack id in a content-check message ("error checking pack <id> : ...", "pack <id>: blob ... hash ..."), if any.
+fn after_pack(p: &str) -> Option<String> {
+    let rest = p.strip_prefix("error checking pack ").or_else(|| p.strip_prefix("pack "))?;
+    let id = rest.split(|c: char| c == ' ' || c == ':' || c == ',').next()?;
+    (id.len() >= 8 && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_string())
+}
+
+/// One pack an index file names: its id, the size it gives, and the blobs it holds there.
+#[derive(Clone, Debug)]
+struct IndexedPack {
+    id: String,
+    size: u64,
+    blobs: Vec<String>,
+}
+
+/// The choice [`covering_index`] makes, from what it read: of `files` (each index file's id and packs), those that hold
+/// a `needed` blob and whose packs are all `stored` at the size they give; every other file is left out. A needed blob
+/// none of the chosen holds refuses ("index-damaged"): that includes one held only by a file naming a missing pack,
+/// which is never published. (the chosen, sorted; the left out)
+fn select_covering(needed: &std::collections::HashSet<String>, files: Vec<(String, Vec<IndexedPack>)>,
+                   stored: &BTreeMap<String, u64>) -> Result<(Vec<String>, Vec<String>)> {
+    let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (mut kept, mut left_out) = (vec![], vec![]);
+    for (id, packs) in files {
+        let intact = packs.iter().all(|p| stored.get(&p.id) == Some(&p.size));
+        let holds: Vec<String> = packs.iter().flat_map(|p| p.blobs.iter().cloned()).filter(|b| needed.contains(b)).collect();
+        if intact && !holds.is_empty() {
+            covered.extend(holds);
+            kept.push(id);
+        } else {
+            left_out.push(id);
+        }
+    }
+    if let Some(b) = needed.iter().find(|b| !covered.contains(*b)) {
+        return Err(prune::stop_err("index-damaged", format!("blob {} that a snapshot needs is in no index file whose packs \
+            are all stored; nothing was written. A person should look (`sb-cloud repair-head` lists what fails)", short(b))));
+    }
+    kept.sort();
+    Ok((kept, left_out))
+}
+
+pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option<&str>, expect: Option<&str>,
+                          expect_cover: Option<&str>, out: &mut Out) -> Result<i32> {
     writable()?;
+    // (--apply reports "applied" on every exit, a refusal's included: false until HEAD is written)
+    if apply {
+        out.put("applied", false);
+    }
+    // (--apply: the volume's lease first, before HEAD is read, so no forget, prune or squash runs until HEAD is written;
+    //  a credential that can't take it (a VM's) is refused, nothing done)
+    let lease = if apply { Some(prune::RepairLease::take(s.c, &s.op)?) } else { None };
     let raw = read_raw_head(&s.op)?;
+    // (HEAD's exact stored version, or "absent": what a hub reviews, then binds --apply to with --expect-head)
+    let validator = match &raw {
+        RawHead::Missing => "absent".to_string(),
+        RawHead::Broken { etag, .. } | RawHead::Parsed { etag, .. } => etag.clone(),
+    };
+    out.put("head_validator", &validator);
+    if apply {
+        match expect {
+            Some(v) if v != validator => {
+                out.put("applied", false);
+                out.put("error", "head_changed");
+                crate::say_err(&format!("sb-cloud: HEAD isn't the version --expect-head gives (it changed since it was reviewed); nothing was written"));
+                return Ok(3);
+            }
+            Some(_) => {}
+            None => crate::say_err(&format!("sb-cloud: warning: --apply without --expect-head; a hub should pass the head_validator of \
+                               the dry run it reviewed")),
+        }
+    }
+    // (a forgotten snapshot is never a candidate: HEAD is never re-pointed at history that was removed, #1082)
+    let forgotten = s.forgotten()?.clone();
     // (everything from the volume: no local cache, and every index file listed, not HEAD's list)
     let repo = s.c.open_uncached()?;
     out.put("verify", verify.name());
@@ -606,6 +1013,14 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.say(format!("snapshot {} can't be read: {}", short(u["snapshot"].as_str().unwrap_or("")), u["error"].as_str().unwrap_or("")));
     }
     out.put("unreadable_snapshots", &unreadable);
+    // (a snapshot file that can't be read may be the newest: no candidate is judged against what can't be seen, and
+    //  its index files would drop out of the list. A forgotten one is history removed: no matter)
+    if let Some(u) = unreadable.iter().filter_map(|u| u["snapshot"].as_str()).find(|id| !forgotten.contains(id)) {
+        out.put("applied", false);
+        return Err(prune::stop_err("read-failed", format!("snapshot file {} can't be read, so whether it is newer than \
+            the snapshot a repair would choose can't be known: nothing was written and nothing rejected. Run it again; a \
+            file that never reads is for a person to look at", short(u))));
+    }
     // (an older client's push that couldn't read some files failed without moving HEAD, but stored its snapshot (#1082),
     //  with those files missing: it was never committed, and choosing it would delete them for everyone. Such a
     //  snapshot is no candidate, and it doesn't count as anyone's parent: the snapshot it was taken on top of is still
@@ -613,7 +1028,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     // (depth comes from every snapshot, these included: a commit made on top of one still has its place in history, so
     //  skipping it must not reset its descendants' depth, #1094 Codex)
     let all_parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
-    let depth = depths(&all_parents);
+    let depth = depths(&all_parents, &forgotten.depths());
     let (snaps, incomplete): (Vec<SnapshotFile>, Vec<SnapshotFile>) = snaps.into_iter().partition(|x| !crate::incomplete(x));
     for x in &incomplete {
         out.say(format!("snapshot {} is from a push that failed (files it couldn't read are missing): not a candidate", short(&x.id.to_hex())));
@@ -625,7 +1040,11 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.say(format!("{} snapshot(s) are sub-path folders' own backups, with only that part of the volume: not candidates", parts.len()));
     }
     out.put("part_snapshots", parts.len());
-    let mut records = recorded(&s.op)?;
+    let mut records = recorded(&s.op).map_err(|e| {
+        out.put("applied", false);
+        prune::stop_err("read-failed", format!("what the records say of HEAD couldn't all be read, and the choice goes by it: {e:#}. Nothing was \
+            written and nothing rejected"))
+    })?;
     match &raw {
         RawHead::Parsed { head, .. } => {
             records.add(&head.snapshot, head.generation);
@@ -634,16 +1053,32 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         RawHead::Broken { generation, .. } => records.head = *generation,
         RawHead::Missing => {}
     }
-    records.lost = unreadable.iter().filter_map(|u| u["snapshot"].as_str().map(str::to_string)).collect();
+    records.removed = forgotten.ids();
+    let all_parents = bridged(all_parents, &forgotten.chain, &records.removed);
     let parents: BTreeMap<String, Option<String>> = snaps.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
     let with_children: BTreeSet<String> = parents.values().flatten().cloned().collect();
+    let skipped: Vec<String> = snaps.iter().map(|x| x.id.to_hex().to_string()).filter(|id| forgotten.contains(id)).collect();
+    if !skipped.is_empty() {
+        out.say(format!("skipped: {} forgotten snapshot(s) (removed from history)", skipped.len()));
+    }
+    out.put("forgotten_skipped", skipped.len());
     // (a snapshot is chosen only once its root is read and shown to hold /volume: a push that found its folder empty
     //  makes a first snapshot without one, then the volume's real snapshot; on create-only storage the first is left,
     //  named by nothing (#1044 with #1093). One shown to hold none is skipped; one whose root can't be read (or every
     //  one, when the index can't be read) is unconfirmed: never chosen, so the check fails closed, #1172 Codex)
+    // (the index files read once: candidates and the /volume check see only the intact ones)
+    let scan = scan_index(s)?;
+    let intact = intact_ids(&scan);
+    let not_intact: Vec<&String> = scan.files.iter().map(|(id, _)| id).filter(|id| intact.binary_search(id).is_err()).collect();
+    if !not_intact.is_empty() {
+        out.say(format!("not read for candidates: {} index file(s) naming packs that are gone or another size", not_intact.len()));
+    }
+    out.put("index_not_intact", &not_intact);
     let mut no_volume = BTreeSet::new();
     let mut unconfirmed = BTreeSet::new();
-    match s.c.open_uncached().and_then(|r| r.to_indexed_ids().map_err(|e| anyhow!("{e}"))) {
+    // (read through the intact index files only: a root they don't hold is unconfirmed, and that candidate's own
+    //  verdict (judge) then says whether it is missing data or a damaged index)
+    match s.c.open_uncached().and_then(|r| r.to_indexed_ids_from_ids(&intact).map_err(|e| anyhow!("{e}"))) {
         Ok(ix) => {
             for x in &snaps {
                 let id = x.id.to_hex().to_string();
@@ -665,9 +1100,11 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     for id in &unconfirmed {
         out.say(format!("unconfirmed {}: its root can't be read to show it holds /volume; never chosen", short(id)));
     }
+    // (what HEAD's list covers: every one but the incomplete)
+    let held: Vec<SnapshotFile> = snaps.iter().chain(&parts).cloned().collect();
     out.put("skipped_no_volume", &no_volume);
     out.put("unconfirmed_volume", &unconfirmed);
-    let mut cands: Vec<Cand> = snaps.iter().filter(|x| !no_volume.contains(&x.id.to_hex().to_string())).map(|x| {
+    let mut cands: Vec<Cand> = snaps.iter().filter(|x| { let id = x.id.to_hex().to_string(); !forgotten.contains(&id) && !no_volume.contains(&id) }).map(|x| {
         let id = x.id.to_hex().to_string();
         Cand {
             tree: x.tree, parent: x.parent.map(|p| p.to_hex().to_string()), time: x.time.timestamp().as_second(),
@@ -693,40 +1130,151 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         }
         RawHead::Parsed { etag, head } => (Some(etag.clone()), Some(head.generation), Some(head.clone())),
     };
+    // (later than HEAD's own, every recorded one and the depth of every snapshot: HEAD can have been put back by hand)
+    let next_generation = || old_generation.unwrap_or(0).max(max_depth).max(records.last()).checked_add(1)
+        .ok_or_else(|| anyhow!("HEAD's generation can't go higher"));
     let mut tried: BTreeMap<String, rustic_core::SnapshotVerification> = BTreeMap::new();
     if let Some(h) = &head_snapshot {
+        // (what the verdict below was verified against: HEAD's own list, or (a HEAD with none) the listing, which no
+        //  consumer may take for a listed verify)
+        let src = if h.index_missing { "listing" } else { "list" };
+        out.put("index_source", src);
         match cands.iter().find(|c| c.id == h.snapshot) {
             None if incomplete.iter().any(|x| x.id.to_hex().to_string() == h.snapshot) => {
                 out.say(format!("HEAD: generation {}, names snapshot {}, from a push that failed (files it couldn't read are missing)", h.generation, short(&h.snapshot)));
                 out.put("head_found", serde_json::json!({"state": "incomplete", "snapshot": h.snapshot, "generation": h.generation}));
+                if h.index.is_empty() {
+                    out.put("applied", false);
+                    return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older \
+                        client) and a snapshot from a push that failed: it can't be migrated as it is, and no other \
+                        snapshot is published over it automatically. Nothing was written; a person decides"));
+                }
             }
             None => {
                 out.say(format!("HEAD: generation {}, names snapshot {}, which isn't in the volume", h.generation, short(&h.snapshot)));
-                out.put("head_found", serde_json::json!({"state": "absent-snapshot", "snapshot": h.snapshot, "generation": h.generation}));
+                out.put("head_found", serde_json::json!({"state": "absent-snapshot", "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
+                if h.index.is_empty() {
+                    out.put("applied", false);
+                    return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older \
+                        client) and a snapshot the volume doesn't have: it can't be migrated as it is, and no other \
+                        snapshot is published over it automatically. Nothing was written; a person decides"));
+                }
             }
             Some(c) => {
-                let v = verified(&repo, c, verify)?;
+                // (a HEAD with a list is verified against exactly that list: no other index file can stand in)
+                // (an empty list too: exactly nothing is visible, and the snapshot can't verify against it)
+                // (a HEAD with no list: as a candidate is, intact files first, then the listing)
+                // (an index file HEAD's list names that isn't stored: HEAD is broken, whatever the rest says; a reader
+                //  opening exactly that list fails)
+                let absent: Vec<&String> = h.index.iter().filter(|i| !scan.files.iter().any(|(f, _)| f == *i)).collect();
+                let v = if h.index_missing || h.index.is_empty() {
+                    // (no usable list (missing, or empty): judged as a candidate is, through the intact files)
+                    judge(&repo, c, verify, &intact, &scan)
+                } else if !absent.is_empty() {
+                    let mut v = rustic_core::SnapshotVerification::default();
+                    v.problems = absent.iter().map(|i| format!("index file {} named by HEAD's list isn't stored", short(i))).collect();
+                    v.problem_count = v.problems.len() as u64;
+                    Ok(v)
+                } else {
+                    prune::set_index_allow(Some(h.index.iter().cloned().collect()));
+                    let v = verified(&repo, c, verify);
+                    prune::set_index_allow(None);
+                    // (HEAD's own verify failing on a read that failed, or text not known to be deterministic, says
+                    //  nothing about it: the repair stops before any other snapshot is considered. Unless the list names a
+                    //  pack that is gone: reading that fails each time, and the version is judged below as every other is)
+                    let gone = h.index.iter().any(|i| !intact.contains(i));
+                    if let Ok(v) = &v {
+                        if v.problem_count > 0 && !gone {
+                            if let Outcome::Indeterminate(why) = classify(v, &scan) {
+                                out.put("applied", false);
+                                return Err(prune::stop_err("read-failed", format!("HEAD's snapshot {} couldn't be judged: \
+                                    {why}. Nothing was written and no other snapshot considered. Run it again", short(&c.id))));
+                            }
+                        }
+                    }
+                    v
+                };
+                let v = v?;
+                // (a HEAD that verifies but names no index list (written by an older client) while the volume has
+                //  index files: its list is written once, the same snapshot at the next generation, so pushes and
+                //  prunes work from HEAD's list from then on; a prune refuses a volume until then)
+                if v.problem_count == 0 && pick.is_none() && h.index.is_empty() {
+                    let mut rejected = vec![];
+                    let (index, dropped) = covering_or_rejected(s, &repo, &scan, &intact, &held, &cands, &depth, &c.id, &mut rejected, out)?;
+                    if !dropped.is_empty() {
+                        out.say(format!("left out of the list: {} index file(s) no snapshot needs, or naming packs that are gone or another size", dropped.len()));
+                    }
+                    out.put("index_dropped", &dropped);
+                    if !index.is_empty() {
+                        reverify(&repo, c, &index, if apply { Verify::Full } else { verify })?;
+                        let hash = put_covering(out, &index);
+                        if let Some(code) = plan_changed(out, apply, expect_cover, &hash) {
+                            return Ok(code);
+                        }
+                        out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing", "index_source": src}));
+                        let new = Head { snapshot: h.snapshot.clone(), generation: next_generation()?, host: host(), time: now(), index, index_missing: false };
+                        // (HEAD was put back to an earlier version: it stays there, and the later one is said)
+                        if let Some((id, g)) = records.at.iter().filter(|(id, g)| **g > h.generation && **id != h.snapshot).max_by_key(|(_, g)| **g) {
+                            out.say(format!("(a later version is recorded: {id}, generation {g}. HEAD stays at the one it names; if that is wrong, \
+                                run repair-head --apply --snapshot {id} after this)"));
+                            out.put("later_recorded", serde_json::json!({"snapshot": id, "generation": g}));
+                        }
+                        if !apply {
+                            out.say(format!("HEAD: generation {}, snapshot {}, verifies, but names no index list: --apply writes it \
+                                             (the same snapshot, generation {})", h.generation, short(&h.snapshot), new.generation));
+                            out.put("would_set", &new);
+                            out.put("applied", false);
+                            return Ok(0);
+                        }
+                        // (on exactly the list-less HEAD read above: a writer that moved it meanwhile makes this exit 3,
+                        //  with no retry from the listing)
+                        if !move_head(s, &new, etag.as_deref(), lease.as_ref(), &records, &all_parents, expect.is_some(), out)? {
+                            return Ok(3);
+                        }
+                        s.c.save_index_cache(&new.index);
+                        out.say(format!("HEAD's index list written ({} index files; snapshot {}, generation {})", new.index.len(), short(&new.snapshot), new.generation));
+                        out.put("applied", true);
+                        out.put("head", &new);
+                        return Ok(0);
+                    }
+                }
+                // (a HEAD with no index list is migrated only as itself: the same snapshot, verified, with the list.
+                //  Any other republish (it doesn't verify, or --snapshot chose another) would name a listing's
+                //  files for a snapshot nobody reviewed against them: refused, a person decides)
+                if h.index.is_empty() && (v.problem_count > 0 || pick.is_some()) {
+                    let state = if v.problem_count == 0 { "ok" } else { "fails-verification" };
+                    out.put("head_found", serde_json::json!({"state": state, "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
+                    out.put("applied", false);
+                    return Err(prune::stop_err("head-without-index-list", "HEAD has no usable index list (none, from an \
+                        older client, or an empty one) and doesn't verify against it, or --snapshot names another: only \
+                        migrating a HEAD as it is (the same snapshot, verified) is done automatically. Nothing was \
+                        written; a person decides"));
+                }
                 if v.problem_count == 0 && pick.is_none() {
                     out.say(format!("HEAD: generation {}, snapshot {}, verifies ({} verify): nothing to repair", h.generation, short(&h.snapshot), verify.name()));
-                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation}));
+                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
                     out.put("applied", false);
                     return Ok(0);
                 }
                 if v.problem_count == 0 {
                     out.say(format!("HEAD: generation {}, snapshot {}, verifies ({} verify)", h.generation, short(&h.snapshot), verify.name()));
-                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation}));
+                    out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_source": src}));
                 } else {
                     out.say(format!("HEAD: generation {}, snapshot {}, fails verification: {}", h.generation, short(&h.snapshot), why(&v)));
-                    out.put("head_found", serde_json::json!({"state": "fails-verification", "snapshot": h.snapshot, "generation": h.generation, "problems": v.problems}));
+                    out.put("head_found", serde_json::json!({"state": "fails-verification", "snapshot": h.snapshot, "generation": h.generation, "problems": v.problems, "index_source": src}));
                 }
-                tried.insert(c.id.clone(), v);
+                // (one that fails against HEAD's own list is judged below as every other is)
+                if v.problem_count == 0 {
+                    tried.insert(c.id.clone(), v);
+                }
             }
         }
     }
 
-    // (the choice: the named snapshot, or the version HEAD named last; else the first in the list that a person chooses from)
-    let mut rejected = vec![];
-    let chosen: Option<Cand>;
+    // (the choice: the version HEAD named last; else the first that verifies in the list a person chooses from. Those before it that fail are
+    //  rejected, and those that fail beside it when a person has to choose. With --snapshot the same walk decides what is
+    //  rejected (so the list is the one that the dry run reported), and the named snapshot is chosen)
+    let mut rejected: Vec<serde_json::Value> = vec![];
     // (what a person chooses from, the newest first: empty when the choice is known to have been HEAD last, or is named)
     let mut choose: Vec<(Cand, rustic_core::SnapshotVerification, Verify)> = vec![];
     // (so many of each kind are checked and their files counted; the others are only named)
@@ -735,117 +1283,147 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     const MORE: usize = 100;
     let mut more: Vec<Cand> = vec![];
     let mut why_ask = String::new();
+    let mut reject = |c: &Cand, v: &rustic_core::SnapshotVerification, out: &mut Out| {
+        out.say(format!("rejected {} (depth {}, from {}): {}", short(&c.id), c.depth, c.host, why(v)));
+        let mut j = cand_json(c, Some(v));
+        j["reason"] = serde_json::json!("missing-data");
+        if unconfirmed.contains(&c.id) {
+            j["unconfirmed_volume"] = serde_json::json!(true);
+        }
+        rejected.push(j);
+    };
+    let mut first = |of: &[usize], tried: &mut BTreeMap<String, rustic_core::SnapshotVerification>, out: &mut Out| -> Result<Option<usize>> {
+        for &i in of {
+            let c = &cands[i];
+            if !tried.contains_key(&c.id) {
+                tried.insert(c.id.clone(), judge(&repo, c, verify, &intact, &scan)?);
+            }
+            let v = &tried[&c.id];
+            if v.problem_count > 0 {
+                reject(c, v, out);
+                continue;
+            }
+            // (its root couldn't be read to show it holds /volume, and it verifies through the intact files anyway: that is
+            //  no proof of missing data, so the repair stops, nothing written)
+            if unconfirmed.contains(&c.id) {
+                out.put("applied", false);
+                return Err(prune::stop_err("read-failed", format!("snapshot {} verifies, but its root couldn't be read to \
+                    show it holds /volume: no older snapshot is chosen over it, nothing was written and nothing rejected. \
+                    Run it again", short(&c.id))));
+            }
+            return Ok(Some(i));
+        }
+        Ok(None)
+    };
+    let o = order(&cands, &all_parents, &records);
+    let newer = first(&o.newer, &mut tried, out)?;
+    let sure = if newer.is_none() { first(&o.sure, &mut tried, out)? } else { None };
+    let rest = if newer.is_none() && sure.is_none() { first(&o.rest, &mut tried, out)? } else { None };
+    // (one thing is done without a person: HEAD goes back to the version that it named last, when that is known, and verifies)
+    let ask = match (&o.doubt, &o.last) {
+        (Some(d), _) => Some(d.clone()),
+        (None, Some(last)) if o.newer.is_empty() => sure.is_none_or(|i| cands[i].id != *last)
+            .then(|| format!("the version that HEAD named last, {}, fails verification or lacks files", short(last))),
+        _ => Some("nothing shows that HEAD named the newest snapshot. It can be a version made by an older sb-cloud, or a push that \
+            was refused, stopped or lost the race for HEAD; it may lack files then".to_string()),
+    };
+    let at = newer.or(sure).or(rest);
+    let mut chosen = at.map(|i| cands[i].clone());
+    if let (Some(ask), Some(at)) = (ask, at) {
+        why_ask = ask;
+        // (beside it: the others that may be later or, without records, those at its depth; the version before, which is
+        //  the recorded one or, without records, those that another was made from or a folder has, as any of them can be what
+        //  HEAD named; and, when the records are in
+        //  doubt, those before that one, the one a repair was about to take and the newest known one off that line.
+        //  Checked by the index only, so that listing them doesn't read the volume again for each: --snapshot checks
+        //  the one it is given as --verify says)
+        let after = |of: &[usize]| of.iter().copied().skip_while(|i| *i != at).skip(1).collect::<Vec<_>>();
+        let known = |i: &usize| cands[*i].has_children || cands[*i].in_records();
+        let next = cands.iter().enumerate().filter(|(_, c)| records.next.iter().any(|n| n.0 == c.id)).map(|(i, _)| i).collect();
+        let mut beside = if newer.is_some() { after(&o.newer) } else { after(&o.rest).into_iter().filter(|i| cands[*i].depth == cands[at].depth).collect() };
+        if beside.len() > CHECKED {
+            beside.sort_by_key(|i| !known(i));
+        }
+        let doubt = o.doubt.is_some();
+        let lists: [(Vec<usize>, usize); 4] = [
+            (beside, CHECKED),
+            (if o.last.is_some() { o.sure.clone() } else { after(&o.rest).into_iter().filter(known).collect() }, if doubt || o.last.is_none() { CHECKED } else { 1 }),
+            (if doubt { next } else { vec![] }, CHECKED),
+            (if o.last.is_some() && (doubt || newer.is_none()) { o.rest.iter().copied().filter(known).collect() } else { vec![] }, 1),
+        ];
+        // (then none is left out unnamed: HEAD can have named one that nothing was made from)
+        let mut failed: BTreeSet<String> = tried.iter().filter(|(_, v)| v.problem_count > 0).map(|(id, _)| id.clone()).collect();
+        choose.push((cands[at].clone(), tried[&cands[at].id].clone(), verify));
+        for (list, most) in lists {
+            let mut n = 0;
+            for c in list.into_iter().map(|i| &cands[i]) {
+                if choose.iter().any(|x| x.0.id == c.id) {
+                    continue;
+                }
+                if n == most {
+                    if most == 1 {
+                        break;
+                    }
+                    more.push(c.clone());
+                    continue;
+                }
+                let (v, how) = match tried.get(&c.id) { Some(v) => (v.clone(), verify), None => (judge(&repo, c, Verify::Index, &intact, &scan)?, Verify::Index) };
+                // (one that fails is rejected here too: the list for the version that a person names is made without it)
+                if v.problem_count > 0 {
+                    if failed.insert(c.id.clone()) {
+                        reject(c, &v, out);
+                    }
+                } else if !unconfirmed.contains(&c.id) {
+                    choose.push((c.clone(), v, how));
+                    n += 1;
+                }
+            }
+        }
+        let mut seen: BTreeSet<String> = choose.iter().map(|x| x.0.id.clone()).chain(unconfirmed.iter().cloned()).chain(failed).collect();
+        more.extend(cands.iter().cloned());
+        more.retain(|c| seen.insert(c.id.clone()));
+    }
     if let Some(p) = pick {
-        // (the prefix is matched against every snapshot, a failed push's included: one it also names makes it ambiguous,
-        //  and one that names only such a snapshot is refused, #1094 Codex)
-        let named = cands.iter().filter(|c| c.id.starts_with(p)).count()
-            + incomplete.iter().chain(&parts).filter(|x| x.id.to_hex().to_string().starts_with(p)).count();
+        // (the prefix is matched against every snapshot stored, also those that are no candidate (a failed push's, a
+        //  forgotten one's), and every forgotten one: one it also names makes it ambiguous, and one that names only such
+        //  a snapshot is refused, #1094 and #1292 Codex)
+        let named = ids.iter().chain(forgotten.forgotten.iter().map(|t| &t.id)).filter(|id| id.starts_with(p)).collect::<BTreeSet<_>>().len();
         let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
         let c = match (named, matching.as_slice()) {
             (1, [c]) => (*c).clone(),
+            (1, []) if forgotten.forgotten.iter().any(|t| t.id.starts_with(p)) => bail!("snapshot {p} was removed from history (forgotten); HEAD can't be set to it"),
             (0, _) => bail!("no snapshot {p} in the volume"),
             (1, []) if parts.iter().any(|x| x.id.to_hex().to_string().starts_with(p)) => bail!("snapshot {p} is a sub-path folder's own \
                 backup, with only that part of the volume: it can't be HEAD"),
+            (1, []) if no_volume.iter().any(|id| id.starts_with(p)) => bail!("snapshot {p} holds no /volume: it can't be HEAD"),
             (1, []) => bail!("snapshot {p} is from a push that failed (files it couldn't read are missing from it): it can't be HEAD"),
             (n, _) => bail!("{p} names {n} snapshots; give more of the id"),
         };
         if unconfirmed.contains(&c.id) {
             bail!("snapshot {} can't be shown to hold /volume (its root can't be read): HEAD is left as it is", short(&c.id));
         }
-        let v = match tried.remove(&c.id) { Some(v) => v, None => verified(&repo, &c, verify)? };
+        if let Some(j) = rejected.iter().find(|j| j["snapshot"].as_str() == Some(c.id.as_str())) {
+            let why = j["problems"].to_string();
+            out.put("rejected", &rejected);
+            out.put("applied", false);
+            bail!("snapshot {} fails verification ({} verify): {why}", short(&c.id), verify.name());
+        }
+        let v = match tried.remove(&c.id) {
+            Some(v) if v.problem_count == 0 => v,
+            _ => judge(&repo, &c, verify, &intact, &scan)?,
+        };
         if v.problem_count > 0 {
-            out.put("rejected", vec![cand_json(&c, Some(&v))]);
+            // (the earlier rejections kept, this one added with its reason)
+            let mut j = cand_json(&c, Some(&v));
+            j["reason"] = serde_json::json!("missing-data");
+            rejected.push(j);
+            out.put("rejected", &rejected);
+            out.put("applied", false);
             bail!("snapshot {} fails verification ({} verify): {}", short(&c.id), verify.name(), why(&v));
         }
         tried.insert(c.id.clone(), v);
         chosen = Some(c);
-    } else {
-        let mut first = |of: &[usize], tried: &mut BTreeMap<String, rustic_core::SnapshotVerification>, out: &mut Out| -> Result<Option<usize>> {
-            for &i in of {
-                let c = &cands[i];
-                if !tried.contains_key(&c.id) {
-                    tried.insert(c.id.clone(), verified(&repo, c, verify)?);
-                }
-                let v = &tried[&c.id];
-                if v.problem_count == 0 && !unconfirmed.contains(&c.id) {
-                    return Ok(Some(i));
-                }
-                let mut j = cand_json(c, Some(v));
-                // (verified for the report, never chosen: it can't be shown to hold /volume)
-                let reason = if v.problem_count == 0 { "its root can't be read to show it holds /volume".to_string() } else { why(v) };
-                if unconfirmed.contains(&c.id) {
-                    j["unconfirmed_volume"] = serde_json::json!(true);
-                }
-                out.say(format!("rejected {} (depth {}, from {}): {reason}", short(&c.id), c.depth, c.host));
-                rejected.push(j);
-            }
-            Ok(None)
-        };
-        let o = order(&cands, &all_parents, &records);
-        let newer = first(&o.newer, &mut tried, out)?;
-        let sure = if newer.is_none() { first(&o.sure, &mut tried, out)? } else { None };
-        let rest = if newer.is_none() && sure.is_none() { first(&o.rest, &mut tried, out)? } else { None };
-        // (one thing is done without a person: HEAD goes back to the version that it named last, when that is known, and verifies)
-        let ask = match (&o.doubt, &o.last) {
-            (Some(d), _) => Some(d.clone()),
-            (None, Some(last)) if o.newer.is_empty() => sure.is_none_or(|i| cands[i].id != *last)
-                .then(|| format!("the version that HEAD named last, {}, fails verification or lacks files", short(last))),
-            _ => Some("nothing shows that HEAD named the newest snapshot. It can be a version made by an older sb-cloud, or a push that \
-                was refused, stopped or lost the race for HEAD; it may lack files then".to_string()),
-        };
-        let at = newer.or(sure).or(rest);
-        chosen = at.map(|i| cands[i].clone());
-        if let (Some(ask), Some(at)) = (ask, at) {
-            why_ask = ask;
-            // (beside it: the others that may be later or, without records, those at its depth; the version before, which is
-            //  the recorded one or, without records, those that another was made from or a folder has, as any of them can be what
-            //  HEAD named; and, when the records are in
-            //  doubt, those before that one, the one a repair was about to take and the newest known one off that line.
-            //  Checked by the index only, so that listing them doesn't read the volume again for each: --snapshot checks
-            //  the one it is given as --verify says)
-            let after = |of: &[usize]| of.iter().copied().skip_while(|i| *i != at).skip(1).collect::<Vec<_>>();
-            let known = |i: &usize| cands[*i].has_children || cands[*i].in_records();
-            let next = cands.iter().enumerate().filter(|(_, c)| records.next.iter().any(|n| n.0 == c.id)).map(|(i, _)| i).collect();
-            let mut beside = if newer.is_some() { after(&o.newer) } else { after(&o.rest).into_iter().filter(|i| cands[*i].depth == cands[at].depth).collect() };
-            if beside.len() > CHECKED {
-                beside.sort_by_key(|i| !known(i));
-            }
-            let doubt = o.doubt.is_some();
-            let lists: [(Vec<usize>, usize); 4] = [
-                (beside, CHECKED),
-                (if o.last.is_some() { o.sure.clone() } else { after(&o.rest).into_iter().filter(known).collect() }, if doubt || o.last.is_none() { CHECKED } else { 1 }),
-                (if doubt { next } else { vec![] }, CHECKED),
-                (if o.last.is_some() && (doubt || newer.is_none()) { o.rest.iter().copied().filter(known).collect() } else { vec![] }, 1),
-            ];
-            // (then none is left out unnamed: HEAD can have named one that nothing was made from)
-            let mut failed: BTreeSet<String> = tried.iter().filter(|(_, v)| v.problem_count > 0).map(|(id, _)| id.clone()).collect();
-            choose.push((cands[at].clone(), tried[&cands[at].id].clone(), verify));
-            for (list, most) in lists {
-                let mut n = 0;
-                for c in list.into_iter().map(|i| &cands[i]) {
-                    if unconfirmed.contains(&c.id) || choose.iter().any(|x| x.0.id == c.id) {
-                        continue;
-                    }
-                    if n == most {
-                        if most == 1 {
-                            break;
-                        }
-                        more.push(c.clone());
-                        continue;
-                    }
-                    let (v, how) = match tried.get(&c.id) { Some(v) => (v.clone(), verify), None => (verified(&repo, c, Verify::Index)?, Verify::Index) };
-                    if v.problem_count == 0 {
-                        choose.push((c.clone(), v, how));
-                        n += 1;
-                    } else {
-                        failed.insert(c.id.clone());
-                    }
-                }
-            }
-            let mut seen: BTreeSet<String> = choose.iter().map(|x| x.0.id.clone()).chain(unconfirmed.iter().cloned()).chain(failed).collect();
-            more.extend(cands.iter().cloned());
-            more.retain(|c| seen.insert(c.id.clone()));
-        }
+        choose.clear();
     }
     out.put("rejected", &rejected);
 
@@ -853,14 +1431,10 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.put("applied", false);
         bail!("no snapshot verifies ({} verify, {} tried): HEAD is left as it is", verify.name(), rejected.len());
     };
-    let generation = old_generation.unwrap_or(0).max(max_depth).max(records.last()).checked_add(1)
-        .ok_or_else(|| anyhow!("HEAD's generation can't go higher"))?;
-    let index = repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))?;
-    let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index };
     if !choose.is_empty() {
         // (their trees through the local cache: it fetches each pack of trees once, where the uncached repository fetches
         //  each tree. The numbers only inform)
-        let ix = s.c.open()?.to_indexed_ids().map_err(|e| anyhow!("{e}"))?;
+        let ix = s.c.open()?.to_indexed_ids_from_ids(&intact).map_err(|e| anyhow!("{e}"))?;
         // (each named in full, the newest first, so that one can be passed to --snapshot as it is)
         out.say(format!("a person has to choose: {why_ask}."));
         let mut list = vec![];
@@ -893,12 +1467,29 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.put("ambiguous", &list[1..]);
         out.put("applied", false);
         bail!("the choice is ambiguous: {why_ask}. HEAD is left as it is; choose \
-               one of {named} with `sb-cloud repair-head --apply --snapshot <id>`");
+               one of {named} with `sb-cloud repair-head --apply --snapshot <id>` (without --apply it shows what that does)");
     }
+    let generation = next_generation()?;
+    // (the list covers every snapshot the volume holds but those this repair rejected (reported): HEAD goes back
+    //  past them, and what only they need may be gone; everything else stays covered)
+    let (index, dropped) = covering_or_rejected(s, &repo, &scan, &intact, &held, &cands, &depth, &c.id, &mut rejected, out)?;
+    if !dropped.is_empty() {
+        out.say(format!("left out of the list: {} index file(s) no snapshot needs, or naming packs that are gone or another size", dropped.len()));
+    }
+    out.put("index_dropped", &dropped);
+    let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index, index_missing: false };
     let v = &tried[&c.id];
     out.say(format!("chosen: {} (depth {}, from {}, t={}): verifies ({} verify: {} trees, {} packs, {})",
         short(&c.id), c.depth, c.host, c.time, verify.name(), v.trees, v.packs, human(v.pack_bytes)));
     out.put("chosen", cand_json(&c, Some(v)));
+    // (the verdict a plan is reviewed on, dry run or not: the chosen candidate verified in full against exactly the
+    //  validated covering set, the set --apply would publish; reported with its hash, so
+    //  an --apply can be checked against the dry run it follows)
+    reverify(&repo, &c, &new.index, if apply { Verify::Full } else { verify })?;
+    let hash = put_covering(out, &new.index);
+    if let Some(code) = plan_changed(out, apply, expect_cover, &hash) {
+        return Ok(code);
+    }
     if !apply {
         out.say(format!("dry run: --apply would set HEAD to {} (generation {})", short(&c.id), generation));
         out.put("would_set", &new);
@@ -909,12 +1500,27 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
     }
+    if !move_head(s, &new, etag.as_deref(), lease.as_ref(), &records, &all_parents, expect.is_some(), out)? {
+        return Ok(3);
+    }
+    s.c.save_index_cache(&new.index);
+    out.say(format!("HEAD set to {} (generation {})", short(&c.id), generation));
+    out.put("applied", true);
+    out.put("head", &new);
+    Ok(0)
+}
+
+/// Moves HEAD to `new`, by CAS on `etag`, and records it: before (so that one stopped in between isn't undone by the next
+/// repair, which then asks) and after. False: HEAD had changed, or its lease is lost (an error); nothing was written.
+#[allow(clippy::too_many_arguments)]
+fn move_head(s: &Session, new: &Head, etag: Option<&str>, lease: Option<&prune::RepairLease>, records: &Recorded,
+             all_parents: &BTreeMap<String, Option<String>>, expected: bool, out: &mut Out) -> Result<bool> {
     // (what this leaves aside: what was made from the chosen one or from one that is gone, older clients' bases beside it, and
-    //  what can't be read)
-    let on: BTreeSet<String> = line(&all_parents, &c.id).into_iter().collect();
-    let made_from_it = all_parents.iter().filter(|(_, p)| p.as_ref() == Some(&c.id)).map(|(id, _)| id);
-    let passed: BTreeSet<String> = records.passed.iter().chain(made_from_it).chain(&records.old).chain(&records.lost).chain(records.unread.iter().map(|x| &x.1))
-        .map(String::as_str).chain(cut_off(&all_parents, &c.id)).filter(|id| !on.contains(*id)).map(str::to_string).collect();
+    //  records that can't be read)
+    let on: BTreeSet<String> = line(all_parents, &new.snapshot).into_iter().collect();
+    let made_from_it = all_parents.iter().filter(|(_, p)| p.as_ref() == Some(&new.snapshot)).map(|(id, _)| id);
+    let passed: BTreeSet<String> = records.passed.iter().chain(made_from_it).chain(&records.old).chain(records.unread.iter().map(|x| &x.1))
+        .map(String::as_str).chain(cut_off(all_parents, &new.snapshot, &records.removed)).filter(|id| !on.contains(*id)).map(str::to_string).collect();
     // (said before HEAD moves: a repair that goes back to an earlier version and stops before it records that would be undone
     //  by the next one)
     //  (told apart from another run's of the same repair: the one that loses the race takes back its own only)
@@ -939,42 +1545,48 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         Ok(()) => false,
         Err(e) if e.is::<Refused>() => {
             out.say(format!("(LAST_EDIT couldn't be written, so the repair is recorded in bases/: {})", redact::scrub(&format!("{e:#}"))));
-            record_beside(&s.op, &key, &new, false, &[&next], &passed).context("no record of the repair could be written; HEAD is left as it is")?;
+            record_beside(&s.op, &key, new, false, &[&next], &passed).context("no record of the repair could be written; HEAD is left as it is")?;
             true
         }
         Err(e) => return Err(e.context("LAST_EDIT couldn't be written; HEAD is left as it is")),
     };
-    race_head(&s.op);
-    if !cas_head(&s.op, &new, etag.as_deref())? {
+    // (HEAD wasn't moved by this run)
+    let take_back = || {
         let _ = match beside {
-            true => record_beside(&s.op, &key, &new, false, &[], &passed),
+            true => record_beside(&s.op, &key, new, false, &[], &passed),
             false => edit_record(&s.op, |old| {
                 let mut v = old.clone();
                 v["next"].as_array_mut()?.retain(|n| *n != next);
                 Some(v)
             }),
         };
+    };
+    // (tests: everything decided, HEAD not yet written; a forget or another repair may try to run here)
+    crate::test_pause("SBCLOUD_TEST_PAUSE_REPAIR_BEFORE_CAS");
+    if let Some(l) = lease {
+        l.renew().inspect_err(|_| take_back())?;
+    }
+    race_head(&s.op);
+    // (the write is conditional on exactly the version read above, the one --expect-head matched: no retry)
+    if !cas_head(&s.op, new, etag)? {
+        take_back();
         out.put("applied", false);
-        out.put("error", "stale");
-        eprintln!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again.");
-        return Ok(3);
+        out.put("error", if expected { "head_changed" } else { "stale" });
+        crate::say_err(&format!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again."));
+        return Ok(false);
     }
     #[cfg(feature = "test-index-hooks")]
     if beside {
         test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECORD");
     }
     // (also where LAST_EDIT could be created before HEAD moved, and can't be replaced now)
-    let done = if beside { Ok(()) } else { record_edit(&s.op, &new, Some(passed.iter().cloned().collect())) };
+    let done = if beside { Ok(()) } else { record_edit(&s.op, new, Some(passed.iter().cloned().collect())) };
     let refused = done.as_ref().is_err_and(|e| e.is::<Refused>());
-    let done = if beside || refused { record_beside(&s.op, &key, &new, true, &[], &passed) } else { done };
+    let done = if beside || refused { record_beside(&s.op, &key, new, true, &[], &passed) } else { done };
     if let Err(e) = done {
         unrecorded(&e, out);
     }
-    s.c.save_index_cache(&new.index);
-    out.say(format!("HEAD set to {} (generation {})", short(&c.id), generation));
-    out.put("applied", true);
-    out.put("head", &new);
-    Ok(0)
+    Ok(true)
 }
 
 /// A repair's record where the storage refuses `LAST_EDIT`: what that would say, in `bases/` (its `base` keeps the version, as a
@@ -1009,10 +1621,10 @@ mod tests {
 
     #[test]
     fn depth_is_the_position_in_history() {
-        let d = depths(&p(&[("a", None), ("b", Some("a")), ("c", Some("b")), ("l", Some("b")), ("x", Some("gone"))]));
+        let d = depths(&p(&[("a", None), ("b", Some("a")), ("c", Some("b")), ("l", Some("b")), ("x", Some("gone"))]), &BTreeMap::new());
         assert_eq!((d["a"], d["b"], d["c"], d["l"]), (1, 2, 3, 3));
         assert_eq!(d["x"], 1, "a parent the volume doesn't have counts as depth 0");
-        let d = depths(&p(&[("a", Some("b")), ("b", Some("a"))]));
+        let d = depths(&p(&[("a", Some("b")), ("b", Some("a"))]), &BTreeMap::new());
         assert!(d["a"] <= 2 && d["b"] <= 2, "a loop is cut");
     }
 
@@ -1041,7 +1653,7 @@ mod tests {
 
     fn ordered_with(all: &[(&str, Option<&str>)], at: &[(&str, u64)], edit: Option<(&str, u64, &[&str])>, old: &[&str], more: Recorded) -> String {
         let parents = p(all);
-        let d = depths(&parents);
+        let d = depths(&parents, &BTreeMap::new());
         let mut rec = Recorded { old: old.iter().map(|s| s.to_string()).collect(), ..more };
         for (id, g) in at {
             rec.add(id, *g);
@@ -1094,7 +1706,6 @@ mod tests {
         assert_eq!(ordered(&abc, &[("c", 3), ("gone", 2)], None, &[]), "|cba|");
         // (what the last version was made from wasn't HEAD later: gone, an older client's base, or a file that can't be read)
         assert_eq!(ordered(&[("b", Some("gone")), ("c", Some("b"))], &[("c", 3)], None, &["gone"]), "|cb|");
-        assert_eq!(ordered_with(&[("b", Some("gone")), ("c", Some("b"))], &[("c", 3)], None, &[], Recorded { lost: vec!["gone".into()], ..Default::default() }), "|cb|");
         // (an older client's base that is gone)
         assert_eq!(ordered(&abc, &[("c", 3)], None, &["gone"]), "|cba|?");
         assert_eq!(ordered(&abc, &[], Some(("c", 3, &["gone"])), &["gone"]), "|cba|");
@@ -1142,21 +1753,19 @@ mod tests {
         assert!(!none(Recorded::default()) && none(next("a", 4)));
         assert!(none(Recorded { now: id("gone", 7), ..Default::default() }) && none(Recorded { now: id("gone", 4), ..Default::default() }));
         assert!(none(Recorded { head: Some(4), ..Default::default() }) && !none(Recorded { head: Some(3), ..Default::default() }));
-        // (records and snapshots that can't be read)
+        // (records that can't be read)
         let unread = || Recorded { unread: vec![("bases/k.json".into(), "bases/k.json 1".into())], ..Default::default() };
         assert!(doubt(&[], unread()) && !doubt(&["bases/k.json 1"], unread()));
         // (that one was passed over, and it has something else in it now)
         assert!(doubt(&["bases/k.json 2"], unread()) && doubt(&["bases/k.json"], unread()));
-        let lost = |at: &[(&str, u64)]| { let mut r = Recorded { lost: vec!["l".into()], ..Default::default() }; for (i, g) in at { r.add(i, *g) } r };
-        assert!(doubt(&[], lost(&[])) && doubt(&[], lost(&[("l", 4)])) && !doubt(&[], lost(&[("l", 2)])) && !doubt(&["l"], lost(&[])));
         // (a HEAD that can be read says itself what was last: what is on top of its version wasn't. What can't be read is asked
         //  about here too)
+        let floor = |g| Recorded { floor: Some(g), ..unread() };
         let now = |s: &str, n, more: Recorded| ordered_with(&abc, &[], None, &["c"], Recorded { now: id(s, n), ..more });
         assert_eq!(now("b", 2, Recorded::default()), "|ba|c");
-        assert_eq!((now("b", 2, unread()).as_str(), now("b", 2, lost(&[])).as_str(), now("b", 2, lost(&[("l", 1)])).as_str()), ("c|ba|?", "c|ba|?", "|ba|c"));
+        assert_eq!((now("b", 2, unread()).as_str(), now("b", 2, floor(2)).as_str()), ("c|ba|?", "c|ba|?"));
         assert!(now("gone", 3, Recorded::default()).ends_with('?'));
         // (a generation that can be read in a damaged record, left aside before or not)
-        let floor = |g| Recorded { floor: Some(g), ..unread() };
         assert!(doubt(&["bases/k.json 1"], floor(4)) && !doubt(&["bases/k.json 1"], floor(3)));
         assert_eq!(Recorded { next: vec![("a".into(), 9)], head: Some(4), ..Default::default() }.last(), 9);
     }
@@ -1246,6 +1855,217 @@ mod tests {
         let o = order(&c, &parents, &rec);
         assert_eq!((o.newer.len(), o.sure.len(), o.rest.len()), (0, 50, 19_950));
         assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_line_goes_on_across_what_retention_removed() {
+        let entry = |id: &str, depth, gap| retention::ChainEntry { id: id.into(), depth, gap };
+        let removed = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+        // (a..f was the history; b, d and e were forgotten and deleted, y was left on d by a push that lost the race)
+        let all = p(&[("a", None), ("c", Some("b")), ("f", Some("e")), ("y", Some("d"))]);
+        let chain = [entry("f", 6, true), entry("c", 3, true), entry("a", 1, false)];
+        let r = removed(&["b", "d", "e"]);
+        let b = bridged(all.clone(), &chain, &r);
+        assert_eq!((line(&b, "f"), b["y"].as_deref()), (["f", "c", "a"].map(String::from).to_vec(), Some("d")));
+        let rec = |at: &str, g| { let mut r2 = Recorded { removed: r.clone(), ..Default::default() }; r2.add(at, g); r2 };
+        assert_eq!(ordered_with(&b.iter().map(|(a, b)| (a.as_str(), b.as_deref())).collect::<Vec<_>>(), &[("f", 6)], None, &[], rec("f", 6)), "|fca|y");
+        // (HEAD named f at the last forget, and only c is recorded: a person chooses)
+        assert_eq!(ordered_with(&b.iter().map(|(a, b)| (a.as_str(), b.as_deref())).collect::<Vec<_>>(), &[("c", 3)], None, &[], rec("c", 3)), "f|ca|y");
+        // (one whose parent is gone, and not by a forget, is still asked about)
+        assert_eq!(cut_off(&b, "f", &removed(&["b", "e"])), ["y"]);
+        // (forgotten and not deleted yet: passed by as well; an entry that is gone, or forgotten since, is no one's parent)
+        let all = p(&[("a", None), ("b", Some("a")), ("c", Some("b")), ("d", Some("c"))]);
+        let chain = [entry("d", 4, false), entry("c", 3, false), entry("b", 2, false), entry("x", 1, false), entry("a", 1, false)];
+        assert_eq!(line(&bridged(all.clone(), &chain, &removed(&["b", "c"])), "d"), ["d", "a"]);
+        assert_eq!(bridged(all.clone(), &chain, &removed(&[])), all, "nothing removed, nothing changed");
+        // (removed, with no older one kept: it stays the parent that is gone)
+        assert_eq!(bridged(p(&[("c", Some("b"))]), &[entry("c", 3, true)], &removed(&["b"]))["c"].as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn depth_goes_on_from_what_forget_recorded_across_removed_history() {
+        // (k's parent was forgotten and deleted; forget recorded k at depth 40: its children rank above an orphan of
+        //  depth 3, as before the deletion)
+        let known: BTreeMap<String, u64> = [("k".to_string(), 40)].into();
+        let d = depths(&p(&[("k", Some("deleted")), ("h", Some("k")), ("o1", None), ("o2", Some("o1")), ("o3", Some("o2"))]), &known);
+        assert_eq!((d["k"], d["h"], d["o3"]), (40, 41, 3));
+    }
+
+    fn ipk(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {
+        IndexedPack { id: id.into(), size, blobs: blobs.iter().map(|b| b.to_string()).collect() }
+    }
+
+    #[test]
+    fn the_final_verify_fails_closed_on_an_unreadable_index_file_even_with_no_problems() {
+        let c = Cand { id: "c".repeat(64), tree: Default::default(), parent: None, time: 0, host: String::new(), depth: 1,
+                       has_children: false, generation: None, registered: false };
+        let class = |r: Result<()>| r.err().and_then(|e| e.downcast_ref::<prune::Stop>().map(|s| s.class));
+        let ok = rustic_core::SnapshotVerification::default();
+        assert!(reverify_verdict(&ok, &c).is_ok());
+        let mut unreadable = ok.clone();
+        unreadable.unreadable_index_files = vec!["index file x: read failed".into()];
+        assert_eq!(class(reverify_verdict(&unreadable, &c)), Some("read-failed"));
+        let mut failed_read = ok.clone();
+        failed_read.problems = vec!["pack 1234abcd (/volume/x) can't be read: timeout".into()];
+        failed_read.problem_count = 1;
+        assert_eq!(class(reverify_verdict(&failed_read, &c)), Some("read-failed"));
+        let mut missing = ok.clone();
+        missing.problems = vec!["blob 1234abcd is not in the index".into()];
+        missing.problem_count = 1;
+        assert_eq!(class(reverify_verdict(&missing, &c)), Some("index-damaged"));
+    }
+
+    #[test]
+    fn a_rejection_needs_missing_data_in_whatever_order_the_index_files_come() {
+        let b = "b".repeat(64);
+        let mut vi = rustic_core::SnapshotVerification::default();
+        vi.problems = vec![format!("file /volume/f blob {} is not in the index", &b[..8])];
+        vi.problem_count = 1;
+        // (a mixed file: b's pack stored, another pack gone; an orphan maps b to a gone pack)
+        let mixed = ("m".to_string(), vec![ipk("p1", 10, &[&b]), ipk("p2", 20, &[])]);
+        let orphan = ("o".to_string(), vec![ipk("p3", 30, &[&b])]);
+        let stored: BTreeMap<String, u64> = [("p1".to_string(), 10)].into_iter().collect();
+        for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
+            let scan = IndexScan { files, stored: stored.clone() };
+            assert!(matches!(classify(&vi, &scan), Outcome::Damaged(_)), "b is stored: index damage, never a rejection");
+        }
+        // (b only in gone packs, or in a pack of another size: missing data, in either order)
+        let resized: BTreeMap<String, u64> = [("p1".to_string(), 11)].into_iter().collect();
+        for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
+            let scan = IndexScan { files: files.clone(), stored: resized.clone() };
+            assert_eq!(classify(&vi, &scan), Outcome::Missing, "no stored copy: missing data");
+            let scan = IndexScan { files, stored: BTreeMap::new() };
+            assert_eq!(classify(&vi, &scan), Outcome::Missing);
+        }
+        // (a root tree likewise: an unreadable root with a stored copy is index damage)
+        let mut root = rustic_core::SnapshotVerification::default();
+        root.problems = vec![format!("tree {} (/) is not in the index", &b[..8])];
+        root.problem_count = 1;
+        for files in [vec![mixed.clone(), orphan.clone()], vec![orphan.clone(), mixed.clone()]] {
+            let scan = IndexScan { files, stored: stored.clone() };
+            assert!(matches!(classify(&root, &scan), Outcome::Damaged(_)));
+        }
+        // (more problems than are listed: those that are decide, and nothing is proven without one)
+        let mut many = vi.clone();
+        many.problem_count = 60;
+        let gone = IndexScan { files: vec![mixed.clone(), orphan.clone()], stored: BTreeMap::new() };
+        assert_eq!(classify(&many, &gone), Outcome::Missing);
+        assert!(matches!(classify(&many, &IndexScan { files: vec![mixed, orphan], stored }), Outcome::Damaged(_)));
+        many.problems.clear();
+        assert!(matches!(classify(&many, &gone), Outcome::Indeterminate(_)));
+        // (a prefix collision: two full ids share the problem's 8 digits, one stored, one gone: damaged, never missing)
+        let (b1, b2) = (format!("{}{}", &b[..8], "1".repeat(56)), format!("{}{}", &b[..8], "2".repeat(56)));
+        let files = vec![("x".to_string(), vec![ipk("q1", 5, &[&b1])]), ("y".to_string(), vec![ipk("q2", 6, &[&b2])])];
+        let one: BTreeMap<String, u64> = [("q1".to_string(), 5)].into_iter().collect();
+        assert!(matches!(classify(&vi, &IndexScan { files, stored: one }), Outcome::Damaged(_)));
+        // (a read that failed is never proof)
+        let mut rf = rustic_core::SnapshotVerification::default();
+        rf.problems = vec![format!("tree {} (/) can't be read: injected read failure", &b[..8])];
+        rf.problem_count = 1;
+        assert!(matches!(classify(&rf, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (a path holding " blob <id> " is never taken for the id: the word before the anchored suffix is)
+        let mut trick = rustic_core::SnapshotVerification::default();
+        trick.problems = vec![format!("file /volume/a blob {} b blob {} is not in the index", &b1[..8], "ffffffff")];
+        trick.problem_count = 1;
+        let files = vec![("x".to_string(), vec![ipk("q1", 5, &[&b1])])];
+        let one: BTreeMap<String, u64> = [("q1".to_string(), 5)].into_iter().collect();
+        assert_eq!(classify(&trick, &IndexScan { files, stored: one }), Outcome::Missing);
+        // (an index file the verify couldn't read: indeterminate)
+        let mut ui = vi.clone();
+        ui.unreadable_index_files = vec!["index file x: read failed".into()];
+        assert!(matches!(classify(&ui, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (unfamiliar text: indeterminate)
+        let mut odd = vi.clone();
+        odd.problems = vec!["something new".into()];
+        assert!(matches!(classify(&odd, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (a pack gone, another pack sharing its 8-digit prefix stored and holding the blob: damaged, never missing)
+        let (pg, ps) = (format!("{}{}", "abcdef01", "0".repeat(56)), format!("{}{}", "abcdef01", "1".repeat(56)));
+        let mut gone = rustic_core::SnapshotVerification::default();
+        gone.problems = vec!["pack abcdef01 is missing".into()];
+        gone.problem_count = 1;
+        let files = vec![("g".to_string(), vec![ipk(&pg, 7, &[&b])]), ("s".to_string(), vec![ipk(&ps, 8, &[&b])])];
+        let st: BTreeMap<String, u64> = [(ps.clone(), 8)].into_iter().collect();
+        assert!(matches!(classify(&gone, &IndexScan { files: files.clone(), stored: st.clone() }), Outcome::Damaged(_)));
+        // (a content check failed on a stored pack: its own copy doesn't count, a second one does)
+        let mut bad = rustic_core::SnapshotVerification::default();
+        bad.problems = vec![format!("error checking pack {} : hash mismatch", &ps[..8])];
+        bad.problem_count = 1;
+        let alone = vec![("s".to_string(), vec![ipk(&ps, 8, &[&b])])];
+        assert_eq!(classify(&bad, &IndexScan { files: alone, stored: st.clone() }), Outcome::Missing);
+        let both: BTreeMap<String, u64> = [(ps.clone(), 8), (pg.clone(), 7)].into_iter().collect();
+        assert!(matches!(classify(&bad, &IndexScan { files, stored: both }), Outcome::Damaged(_)));
+        // (a directory named to look like a parse failure, and a read that failed: never proof)
+        let mut crafted = rustic_core::SnapshotVerification::default();
+        crafted.problems = vec![format!("tree {} (/volume/x) doesn't parse: y) can't be read: timeout", &b[..8])];
+        crafted.problem_count = 1;
+        assert!(matches!(classify(&crafted, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (a corrupt blob in a pack, as the fork writes it: "pack <id>, blob ...: Hash mismatch")
+        let mut hm = rustic_core::SnapshotVerification::default();
+        hm.problems = vec![format!("pack {}, blob {}: Hash mismatch", &ps[..8], &b[..8])];
+        hm.problem_count = 1;
+        let alone = vec![("s".to_string(), vec![ipk(&ps, 8, &[&b])])];
+        assert_eq!(classify(&hm, &IndexScan { files: alone, stored: st.clone() }), Outcome::Missing);
+        // (each marker text inside a name, on a read that failed: indeterminate, never proof)
+        for name in ["a doesn't parse: b", "a doesn't match its id", "a is not in the index", "a blob ffffffff b", "a) can't be read: b"] {
+            let mut v = rustic_core::SnapshotVerification::default();
+            v.problems = vec![format!("tree {} (/volume/{name}) can't be read: timeout", &b[..8])];
+            v.problem_count = 1;
+            assert!(matches!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)), "{name}");
+        }
+        // (and a marker inside a name on a real "not in the index" line: the kind is the last suffix)
+        let mut v = rustic_core::SnapshotVerification::default();
+        v.problems = vec![format!("tree {} (/volume/x) doesn't match its id) is not in the index", &b[..8])];
+        v.problem_count = 1;
+        assert_eq!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Missing);
+        // (a parse message holding ") " itself: ambiguous, refused)
+        let mut v = rustic_core::SnapshotVerification::default();
+        v.problems = vec![format!("tree {} (/volume/x) doesn't parse: expected value (line 1) column 2", &b[..8])];
+        v.problem_count = 1;
+        assert!(matches!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)));
+        // (no fork message ends with the user path: each structural kind is matched by its fixed suffix, so a path
+        //  holding one of those suffixes inside an unknown line stays indeterminate)
+        for text in [" has a null id", " has no content list", " has no subtree", " has a null subtree"] {
+            let mut v = rustic_core::SnapshotVerification::default();
+            let lead = if text.contains("subtree") { "directory" } else { "file" };
+            v.problems = vec![format!("{lead} /volume/x{text} y something the fork never writes")];
+            v.problem_count = 1;
+            assert!(matches!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Indeterminate(_)), "{text}");
+        }
+        // (and the real forms, as the fork writes them, are structural: missing data)
+        for line in ["file /volume/x blob 3 has a null id", "file /volume/x has no content list",
+                     "directory /volume/d has no subtree", "directory /volume/d has a null subtree"] {
+            let mut v = rustic_core::SnapshotVerification::default();
+            v.problems = vec![line.into()];
+            v.problem_count = 1;
+            assert_eq!(classify(&v, &IndexScan { files: vec![], stored: BTreeMap::new() }), Outcome::Missing, "{line}");
+        }
+    }
+
+    fn pack(id: &str, size: u64, blobs: &[&str]) -> IndexedPack {
+        IndexedPack { id: id.into(), size, blobs: blobs.iter().map(|b| b.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_mixed_index_file_is_never_published_and_refuses_when_it_alone_held_a_needed_blob() {
+        // (index file "mixed": a needed blob b1 in pack p1, stored; an unneeded blob b2 in pack p2, gone)
+        let needed: std::collections::HashSet<String> = ["b1".to_string()].into_iter().collect();
+        let stored: BTreeMap<String, u64> = [("p1".to_string(), 100), ("p3".to_string(), 300)].into_iter().collect();
+        let mixed = ("mixed".to_string(), vec![pack("p1", 100, &["b1"]), pack("p2", 200, &["b2"])]);
+        // (alone: b1 is in no intact file, so the list can't be written)
+        let e = select_covering(&needed, vec![mixed.clone()], &stored).unwrap_err();
+        assert_eq!(e.downcast_ref::<prune::Stop>().map(|s| s.class), Some("index-damaged"));
+        // (with an intact file holding b1 too: published without the mixed file, which is reported left out)
+        let other = ("intact".to_string(), vec![pack("p3", 300, &["b1"])]);
+        let (kept, left) = select_covering(&needed, vec![mixed, other], &stored).unwrap();
+        assert_eq!(kept, vec!["intact".to_string()]);
+        assert_eq!(left, vec!["mixed".to_string()]);
+        // (a pack of another size counts as missing; a file holding nothing needed is left out)
+        let wrong = ("wrong".to_string(), vec![pack("p1", 99, &["b1"])]);
+        assert!(select_covering(&needed, vec![wrong], &stored).is_err());
+        let unneeded = ("unneeded".to_string(), vec![pack("p3", 300, &["b9"])]);
+        let ok_file = ("ok".to_string(), vec![pack("p1", 100, &["b1"])]);
+        let (kept, left) = select_covering(&needed, vec![unneeded, ok_file], &stored).unwrap();
+        assert_eq!((kept, left), (vec!["ok".to_string()], vec!["unneeded".to_string()]));
     }
 
     #[test]

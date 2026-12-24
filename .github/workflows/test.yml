@@ -74,7 +74,9 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         run: npm ci --ignore-scripts --prefix msg/worker
       # (and no test leaves its temporary directories behind: scripts/tmp-guard.mjs)
-      - run: node scripts/tmp-guard.mjs -- node --test --test-force-exit "test/*.test.mjs"
+      # (a test that waits forever fails by name after 10 minutes, instead of the whole job without one: the slowest takes
+      #  about 2. One blocked in a synchronous child process, and a file that hangs outside its tests, aren't ended by this)
+      - run: node scripts/tmp-guard.mjs -- node --test --test-force-exit --test-timeout=600000 "test/*.test.mjs"
         env:
           # (the installer's root rows: on ubuntu, whose runner has passwordless sudo)
           SB_TEST_SUDO: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
@@ -253,8 +255,9 @@ jobs:
       # (lib/fleet/host/backup.sha256), and checked to name no dynamic loader (the launcher refuses one that does).
       # (each apt-get try bounded and retried: it has hung until the job's timeout, scripts/apt-install.sh)
       - run: sudo scripts/apt-install.sh musl-tools && rustup target add x86_64-unknown-linux-musl
-      # (the builds' pinned binutils, by hash: the runner image has moved past it, #248)
+      # (the builds' pinned binutils and gcc, by hash: the runner image has moved past the first, #248, and will past the other)
       - run: sudo scripts/pin-binutils.sh
+      - run: sudo scripts/pin-gcc.sh
       - run: cargo fetch --locked --manifest-path backup/Cargo.toml
       - run: |
           for d in "$RUNNER_TEMP/a" "$RUNNER_TEMP/bb/c"; do
@@ -299,8 +302,9 @@ jobs:
       # directories, must produce byte-identical binaries (the one a qualified release ships).
       # (each apt-get try bounded and retried: it has hung until the job's timeout, scripts/apt-install.sh)
       - run: sudo scripts/apt-install.sh musl-tools && rustup target add x86_64-unknown-linux-musl
-      # (the builds' pinned binutils, by hash: the runner image has moved past it, #248)
+      # (the builds' pinned binutils and gcc, by hash: the runner image has moved past the first, #248, and will past the other)
       - run: sudo scripts/pin-binutils.sh
+      - run: sudo scripts/pin-gcc.sh
       - run: cargo fetch --locked --manifest-path launcher/Cargo.toml
       - run: |
           for d in "$RUNNER_TEMP/a" "$RUNNER_TEMP/bb/c"; do

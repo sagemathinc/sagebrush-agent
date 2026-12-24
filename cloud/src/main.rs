@@ -15,6 +15,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod index;
 mod progress;
 mod keyring;
+mod marker;
 // (the backup binary's S3 backend, shared as source: a typed OpenDAL builder that never reads the AWS environment or
 //  metadata service, parallel pack uploads, retries; and the error and redaction modules it uses)
 #[path = "../../backup/src/config.rs"]
@@ -35,6 +36,8 @@ use clap::{Parser, Subcommand};
 
 mod repair;
 use repair::HeadProblem;
+mod retention;
+mod prune;
 use rustic_core::{
     repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination, LsOptions,
     PathList, Repository, RepositoryOptions, RestoreOptions, SnapshotOptions,
@@ -110,6 +113,9 @@ enum Cmd {
     Pull {
         path: Option<String>,
         #[arg(long)] to: Option<PathBuf>,
+        /// Also remove what the target has that the pulled version doesn't. Into a synced folder, or a path inside
+        /// one, it is refused (base-not-in-head) when that folder's base can't be used; a folder registered with no
+        /// base yet (its pull never finished) is treated as an unregistered folder: the pull goes ahead
         #[arg(long)] delete: bool,
         #[arg(long)] plan: bool,
         /// A past version: HEAD~N, a snapshot id, base:DIR (default HEAD)
@@ -132,7 +138,8 @@ enum Cmd {
     Log { path: Option<String>, #[arg(short, default_value_t = 20)] n: usize },
     /// List HEAD's tree at PATH
     Ls { path: Option<String>, #[arg(short, long)] recursive: bool, #[arg(long)] rev: Option<String> },
-    /// Print a file (or a byte range a:b) from HEAD
+    /// Print a file (or a byte range a:b) from HEAD: the stored file's own bytes, raw (the one output not passed
+    /// through the scrubber, since it is your data exactly)
     Cat { path: String, #[arg(long)] range: Option<String>, #[arg(long)] rev: Option<String> },
     /// Remove PATH from HEAD into the Trash (a new snapshot without it; nothing is deleted)
     Rm { path: String, #[arg(long)] plan: bool },
@@ -157,8 +164,12 @@ enum Cmd {
     /// --snapshot names one.
     ///
     /// The new HEAD's generation is one more than the broken HEAD's (when readable), every recorded one and the deepest
-    /// snapshot's depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or a person has to choose, 3 HEAD changed
-    /// meanwhile.
+    /// snapshot's depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or a person has to choose (or the volume's
+    /// lease can't be taken), 3 HEAD changed meanwhile (with --expect-head: HEAD isn't the one given).
+    ///
+    /// --apply takes the volume's lease (as forget, prune and squash do), so only the volume's owner or the hub can
+    /// run it. Both the dry run and --apply report `head_validator`: HEAD's exact stored version, or "absent". A hub
+    /// passes the dry run's value to `--apply --expect-head`, so HEAD is moved only from the version it reviewed.
     RepairHead {
         /// Move HEAD (without it, only say what would be done)
         #[arg(long)] apply: bool,
@@ -166,7 +177,124 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "full")] verify: repair::Verify,
         /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the version that HEAD named last
         #[arg(long)] snapshot: Option<String>,
+        /// Move HEAD only from this version of it: a dry run's head_validator, opaque and passed back exactly (its quotes
+        /// included), or "absent"; else exit 3, nothing written
+        #[arg(long, requires = "apply")] expect_head: Option<String>,
+        /// Move HEAD only to the index list the reviewed dry run reported: its covering_id. If the set rebuilt before
+        /// the write differs, exit 3 (plan_changed), nothing written
+        #[arg(long, requires = "apply")] expect_covering_id: Option<String>,
     },
+    /// (The hub's.) Forget snapshots by a retention policy: a dry run unless --apply, printing every snapshot with why
+    /// it is kept or forgotten
+    ///
+    /// The policy counts only HEAD's history (orphans from failed or lost pushes never fill a slot), with hourly,
+    /// daily, weekly and monthly buckets in UTC. Always kept: HEAD, the policy's choice, the snapshots `bases/` names
+    /// (registered within 30 days), the Trash's, and orphans within the grace (a push may be about to move HEAD).
+    /// Never kept: failed pushes, and orphans past the grace. Forgotten snapshots go on the volume's forgotten list,
+    /// which every reader honours at once; their files are deleted at once on the plain layout or with --immediate,
+    /// else once past the lock age. --prune then removes the data no kept snapshot needs.
+    Forget {
+        /// The volume (as SBCLOUD_NAME; named here so a deleting command always says which volume it deletes from)
+        #[arg(required_unless_present = "show_policy", default_value = "")]
+        name: String,
+        /// A preset: home (the last 3 complete saves, HEAD among them: an interrupted save always leaves a
+        /// restorable one; not a backup: no protection against deleted files, a compromised VM, a leaked credential
+        /// or losing the bucket), ckpt (last 3, daily 2), base (last 3); a --keep-* option given too replaces that one
+        /// rule
+        #[arg(long, value_parser = ["home", "ckpt", "base"])] policy: Option<String>,
+        /// Print a preset's rules (with --json, as {"v", "policy", "last", "hourly", "daily", "weekly", "monthly",
+        /// "grace_hours", "cli_flags"}: the default grace, and the flags this binary accepts that a caller may check)
+        /// and exit: nothing is opened, read or deleted (the hub checks the home policy before it runs forget)
+        #[arg(long, value_parser = ["home", "ckpt", "base"], conflicts_with_all = ["policy", "keep_last", "keep_hourly",
+              "keep_daily", "keep_weekly", "keep_monthly", "prune"])] show_policy: Option<String>,
+        #[arg(long)] keep_last: Option<u32>,
+        #[arg(long)] keep_hourly: Option<u32>,
+        #[arg(long)] keep_daily: Option<u32>,
+        #[arg(long)] keep_weekly: Option<u32>,
+        #[arg(long)] keep_monthly: Option<u32>,
+        /// Then prune: remove the data no kept snapshot needs
+        #[arg(long)] prune: bool,
+        /// With --prune: the unused space tolerated in packs that are kept rather than repacked (as rustic's: 5%,
+        /// a size, or unlimited)
+        #[arg(long, default_value = "5%")] max_unused: String,
+        #[command(flatten)] d: DeleteArgs,
+    },
+    /// (The hub's.) Remove the data no kept snapshot needs: a dry run unless --apply
+    ///
+    /// The kept snapshots are HEAD's history less the forgotten list, plus `bases/`, the Trash and orphans within the
+    /// grace; every other snapshot counts as dropped even while its file still exists. A pack or index file goes only
+    /// once older than max(--grace, lock age + 48 h) by the server's clock (none with a missing LastModified), the
+    /// newest index files never; a delete the bucket refuses (403/409) is kept for the next run. Unused packs are
+    /// marked, then deleted by a later run past the grace (with --immediate, at once). Exit 3: HEAD moved meanwhile.
+    Prune {
+        name: String,
+        /// The unused space tolerated in packs that are kept rather than repacked (as rustic's: 5%, a size, unlimited)
+        #[arg(long, default_value = "5%")] max_unused: String,
+        /// Then reclaim index files no HEAD names, and the packs only they name, once all are older than the publish
+        /// bound plus the grace (a push that stopped before publishing). Under the same lease; a dry run without --apply
+        #[arg(long)] reclaim: bool,
+        #[command(flatten)] d: DeleteArgs,
+    },
+    /// (The hub's.) Keep only HEAD (and what bases/ names): every other version is forgotten, and the Trash's entries
+    /// with it (listed). A dry run unless --apply
+    ///
+    /// The result says when the bytes are gone: "removed now", or "removed from history now; the bytes stay in
+    /// storage, readable only with this volume's password, until DATE". With --prune, every pack holding a dropped
+    /// blob is repacked (max-unused 0); without, the next prune does it.
+    Squash {
+        name: String,
+        /// Then prune (max-unused 0)
+        #[arg(long)] prune: bool,
+        #[command(flatten)] d: DeleteArgs,
+    },
+}
+
+/// The unreferenced-object grace by default (`--grace`): what `forget --show-policy` reports.
+const DEFAULT_GRACE: &str = "48h";
+
+/// The options every deleting command takes.
+#[derive(clap::Args, Clone, Debug)]
+struct DeleteArgs {
+    /// Do it (without it, only print the plan)
+    #[arg(long)] apply: bool,
+    /// Objects no kept snapshot references (a push may be in flight) are kept at least this long (s, m, h, d, w)
+    #[arg(long, value_parser = parse_duration_arg, default_value = DEFAULT_GRACE)] grace: i64,
+    /// For the hub, after it lifted the volume's lock rule, and only when no writer can be mid-push (so only with
+    /// --no-push-in-flight): no wait for the lock age, and marked packs go at once
+    #[arg(long, requires = "no_push_in_flight")] immediate: bool,
+    /// For the hub only, with --immediate: an EXCLUSIVE OFFLINE run, UNSAFE with any concurrent writer. Use only after
+    /// draining existing writes and withholding every other writer (VM, browser, hub) for the whole cleanup, enforced
+    /// and verified per volume (no live write credential), never on a statement: no grace for pushes in flight either.
+    /// HEAD is read again before each pack delete (every pack left kept, exit 3, if it moved or can't be read): a
+    /// tripwire that catches some violations, not all; it can't exclude a publish that lands after it
+    #[arg(long, requires = "immediate")] no_push_in_flight: bool,
+    /// The bucket's lock age for this volume (0: the plain layout). Until #1044's layout says it, the hub states it
+    #[arg(long, value_parser = parse_duration_arg, default_value = "0")] lock_age: i64,
+    /// For the hub: the bucket has no lock rule, so no wait for a lock age (the same as --lock-age 0, said
+    /// explicitly). The grace still applies: it protects a push uploading while this runs
+    #[arg(long, conflicts_with = "lock_age")] no_lock_age: bool,
+    /// Plan (and with --apply, act) even when HEAD no longer reaches most of the volume's earlier history, which a
+    /// run otherwise refuses (exit 1, error history-orphaned) for a person to look at first
+    #[arg(long)] allow_orphaned_history: bool,
+}
+
+fn parse_duration_arg(s: &str) -> std::result::Result<i64, String> {
+    retention::parse_duration(s)
+}
+
+impl DeleteArgs {
+    /// The ages this run deletes by. A grace shorter than the default is refused unless no writer can be mid-push
+    /// (--no-push-in-flight): a push refuses to publish only once it is older than the default grace (less a
+    /// margin), so a shorter grace could delete the packs of a push that is still going to publish.
+    fn ages(&self) -> Result<retention::Ages> {
+        if self.grace < retention::GRACE_DEFAULT && !self.no_push_in_flight {
+            bail!("--grace {} h is shorter than the default {} h: only with --no-push-in-flight (when no writer can be \
+                mid-push), since a push in flight may still publish a snapshot that uses what this would delete",
+                self.grace / 3600, retention::GRACE_DEFAULT / 3600);
+        }
+        let lock_age = if self.no_lock_age { 0 } else { self.lock_age };
+        Ok(retention::Ages { grace: self.grace, lock_age, immediate: self.immediate, no_push_in_flight: self.no_push_in_flight })
+    }
 }
 
 // ---------- configuration and credentials (never printed) ----------
@@ -190,8 +318,15 @@ fn parse_creds(text: &str) -> Result<BTreeMap<String, String>> {
         if let Some((k, v)) = line.split_once(['=', ':']) {
             let k = k.trim().to_string();
             let v = v.trim().trim_matches(['"', '\'']).to_string();
+            // (each value kept out of the output as soon as it is read, before anything can fail or panic with it;
+            //  conf registers the three again, which is harmless)
+            if ["secret_access_key", "session_token", "access_key_id"].contains(&k.as_str()) {
+                redact::register(&v);
+            }
             if v.chars().any(|c| c.is_control() || !(c.is_ascii_graphic() || c == ' ')) {
-                bail!("the credential file's {k} holds a control character or a non-printable byte; nothing was sent");
+                // (a key name the file shouldn't have isn't repeated: a malformed line could hold a secret there)
+                let name = if ["access_key_id", "secret_access_key", "session_token", "s3_endpoint"].contains(&k.as_str()) { k.as_str() } else { "a line" };
+                bail!("the credential file's {name} holds a control character or a non-printable byte; nothing was sent");
             }
             if k == "session_token" && v.is_empty() {
                 continue;
@@ -213,7 +348,7 @@ fn warn_if_shared(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
-            eprintln!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display());
+            say_err(&format!("sb-cloud: warning: the credential file {} can be read by its group or others (chmod 600 it)", path.display()));
         }
     }
     #[cfg(not(unix))]
@@ -253,6 +388,16 @@ fn conf() -> Result<Conf> {
             redact::register(&m);
         }
     }
+    // (hooks build only: SBCLOUD_TEST_PANIC=<text> panics with that text here, after the marker is registered, so a
+    //  test can check that a panic's message is scrubbed)
+    #[cfg(feature = "test-index-hooks")]
+    if let Ok(t) = std::env::var("SBCLOUD_TEST_PANIC_HELD") {
+        redact::with_secrets_held(|| panic!("{t}"));
+    }
+    #[cfg(feature = "test-index-hooks")]
+    if let Ok(t) = std::env::var("SBCLOUD_TEST_PANIC") {
+        panic!("{t}");
+    }
     let password = match std::env::var("SBCLOUD_PASSWORD") {
         Ok(p) if !p.is_empty() => p,
         _ => match std::env::var("SBCLOUD_PASSWORD_FILE") {
@@ -260,6 +405,11 @@ fn conf() -> Result<Conf> {
             Err(_) => bail!("set SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE"),
         },
     };
+    // (kept out of the output from here on, like the credentials; a password under 8 bytes isn't, since every
+    //  copy of so short a text in a line would be replaced too)
+    if password.len() >= 8 {
+        redact::register(&password);
+    }
     // (any SBCLOUD_VID that is set must be a volume id: an empty or malformed one never falls back to a named,
     //  writable volume (#921 Codex item 1))
     let vid = match std::env::var_os("SBCLOUD_VID") {
@@ -321,8 +471,16 @@ impl Conf {
         Path::new(&home).join(".cache").join("sb-cloud").join(format!("{}-{}.masterkey", self.bucket, self.name))
     }
     fn open(&self) -> Result<Repository<rustic_core::OpenStatus>> {
+        self.open_via(|| self.repo())
+    }
+    /// The repository for forget, prune and squash: read from the volume alone (no local cache), through a backend
+    /// whose deletes and writes are the plan's gate's (set once the plan is made).
+    fn open_gated(&self, gate: std::sync::Arc<prune::GateSlot>) -> Result<Repository<rustic_core::OpenStatus>> {
+        self.open_via(|| self.repo_with_backend(RepositoryOptions::default().no_cache(true), Some(gate.clone())))
+    }
+    fn open_via(&self, mk: impl Fn() -> Result<Repository<()>>) -> Result<Repository<rustic_core::OpenStatus>> {
         trace("repo: backends");
-        let r = self.repo()?;
+        let r = mk()?;
         if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() {
             if let Some(key) = std::fs::read(self.key_cache()).ok()
                 .and_then(|b| serde_json::from_slice::<rustic_core::repofile::MasterKey>(&b).ok()) {
@@ -331,7 +489,7 @@ impl Conf {
                     Ok(o) => { trace("repo: opened"); return Ok(o); }
                     Err(_) => { let _ = std::fs::remove_file(self.key_cache()); }
                 }
-                return self.open_with_password(self.repo()?);
+                return self.open_with_password(mk()?);
             }
         }
         self.open_with_password(r)
@@ -360,6 +518,48 @@ impl Conf {
     fn indexed(&self) -> Result<Repository<rustic_core::IndexedFullStatus>> {
         self.indexed_from(None)
     }
+    /// `ids` without the orphan index files whose packs are too old to reuse. An orphan is one HEAD's list doesn't
+    /// name: a crashed or refused push's, or an add-only repair's. Its oldest pack, by LastModified on the storage
+    /// server's clock (a fresh index file can name old packs, so the file's own date says nothing), must be younger
+    /// than [`ORPHAN_REUSE_MAX_AGE`]. Older, it isn't loaded, so nothing is deduplicated against it and nothing a prune
+    /// may soon take is reused: its data is uploaded again if needed. One whose packs can't all be found isn't loaded
+    /// either. HEAD's own index files are always loaded: removing one moves HEAD.
+    /// With them, what the orphans that stay hold: (index files, packs).
+    fn without_old_orphans(&self, ids: Vec<String>) -> Result<(Vec<String>, (usize, usize))> {
+        let op = self.op()?;
+        let named: std::collections::BTreeSet<String> = read_head(&op, repair::repo_dir_of(self), || committed_snapshots(self))?.head
+            .map(|h| h.index.into_iter().collect()).unwrap_or_default();
+        let orphans: Vec<String> = ids.iter().filter(|i| !named.contains(*i)).cloned().collect();
+        if orphans.is_empty() {
+            return Ok((ids, (0, 0)));
+        }
+        let repo = self.open()?;
+        let now = prune::server_date(&prune::ClockSrc::of(self))
+            .map_err(|why| anyhow!("the storage server's clock couldn't be read ({why}); nothing was done"))?;
+        let dir = format!("{}data/", repair::repo_dir_of(self));
+        let mut old = std::collections::BTreeSet::new();
+        let (mut files, mut kept) = (0, std::collections::BTreeSet::new());
+        for id in orphans {
+            let ix: Option<rustic_core::repofile::IndexFile> = id.parse::<rustic_core::Id>().ok()
+                .and_then(|i| repo.get_file(&rustic_core::repofile::IndexId::from(i)).ok());
+            let Some(ix) = ix else {
+                old.insert(id);
+                continue;
+            };
+            let packs: Vec<(String, u64)> = ix.packs.iter().map(|p| (p.id.to_hex().to_string(), u64::from(p.pack_size()))).collect();
+            let (missing, oldest) = stat_packs_op(&op, &dir, &packs)?;
+            if !missing.is_empty() || oldest.is_some_and(|t| now.as_second() - t.as_second() >= ORPHAN_REUSE_MAX_AGE) {
+                old.insert(id);
+            } else {
+                files += 1;
+                kept.extend(packs.into_iter().map(|(p, _)| p));
+            }
+        }
+        if !old.is_empty() {
+            trace(&format!("repo: {} orphan index file(s) not loaded (their packs are too old to reuse, or gone)", old.len()));
+        }
+        Ok((ids.into_iter().filter(|i| !old.contains(i)).collect(), (files, kept.len())))
+    }
     /// The repository opened at `level`, from exactly `ids` when given (no listing), else by listing index/; a
     /// missing file (a prune replaced it) falls back to listing.
     fn open_level(&self, level: Level, ids: Option<&[String]>) -> Result<AnyRepo> {
@@ -368,42 +568,83 @@ impl Conf {
             trace("repo: index loaded at Full");
             return Ok(AnyRepo::Full(r));
         }
-        if let Some(ids) = ids.filter(|i| !i.is_empty()) {
-            let r = match level {
-                Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees),
-                _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids),
-            };
-            if let Ok(r) = r {
-                trace(&format!("repo: index loaded at {level:?} (from HEAD's ids, no listing)"));
+        let from_ids = |ids: &[String]| match level {
+            Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees).map_err(|e| anyhow!("{e}")),
+            _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids).map_err(|e| anyhow!("{e}")),
+        };
+        // (exactly `ids` (HEAD's list as the session read it), else HEAD's list read now: the volume's authoritative
+        //  membership. Never a listing or a cache, so an index file a prune has retired (and deletes once HEAD no
+        //  longer names it) is never loaded. A file gone meanwhile means HEAD moved: read it again)
+        if let Some(ids) = ids {
+            if let Ok(r) = from_ids(ids) {
+                loaded_index_add(ids);
+                trace(&format!("repo: index loaded at {level:?} (HEAD's list)"));
                 return Ok(r);
             }
         }
-        let r = match level {
-            Level::Trees => AnyRepo::Trees(self.open()?.to_indexed_trees().map_err(|e| anyhow!("{e}"))?),
-            _ => AnyRepo::Ids(self.open()?.to_indexed_ids().map_err(|e| anyhow!("{e}"))?),
-        };
-        trace(&format!("repo: index loaded at {level:?} (listed)"));
-        Ok(r)
+        // (tests: the opener about to read HEAD on its own)
+        test_pause("SBCLOUD_TEST_PAUSE_IN_OPENER");
+        for _ in 0..3 {
+            let ids = self.head_index_ids()?;
+            if let Ok(r) = from_ids(&ids) {
+                loaded_index_add(&ids);
+                trace(&format!("repo: index loaded at {level:?} (HEAD's list)"));
+                return Ok(r);
+            }
+        }
+        bail!("HEAD's index files kept changing while they were loaded (a prune running?); nothing was done. Run it again")
     }
     /// The index from exactly `ids` when given (no listing), else by listing index/.  A missing file (a prune
     /// replaced it) falls back to listing.
     fn indexed_from(&self, ids: Option<&[String]>) -> Result<Repository<rustic_core::IndexedFullStatus>> {
-        if let Some(ids) = ids.filter(|i| !i.is_empty()) {
+        if let Some(ids) = ids {
             if let Ok(i) = self.open()?.to_indexed_from_ids(ids) {
-                trace("repo: index loaded (from HEAD's ids, no listing)");
+                loaded_index_add(ids);
+                trace("repo: index loaded (HEAD's list)");
                 return Ok(i);
             }
         }
-        let i = self.open()?.to_indexed().map_err(|e| anyhow!("{e}"))?;
-        trace("repo: index loaded (listed)");
-        Ok(i)
+        test_pause("SBCLOUD_TEST_PAUSE_IN_OPENER");
+        for _ in 0..3 {
+            let ids = self.head_index_ids()?;
+            if let Ok(i) = self.open()?.to_indexed_from_ids(&ids) {
+                loaded_index_add(&ids);
+                trace("repo: index loaded (HEAD's list)");
+                return Ok(i);
+            }
+        }
+        bail!("HEAD's index files kept changing while they were loaded (a prune running?); nothing was done. Run it again")
+    }
+    /// The index files a command loads: HEAD's index list, read now, plus the index files this command itself wrote
+    /// (a merge reopens the repository after its own backup). No HEAD (a new volume): only its own. A HEAD with no
+    /// list (one written before lists existed): the listing.
+    fn head_index_ids(&self) -> Result<Vec<String>> {
+        let head = match read_head(&self.op()?, repair::repo_dir_of(self), || committed_snapshots(self)) {
+            Ok(h) => h.head,
+            // (a HEAD problem is the command's to report (exit 5, when it reads HEAD, before any write): the load lists)
+            Err(e) if e.downcast_ref::<repair::HeadProblem>().is_some() => {
+                return self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"));
+            }
+            Err(e) => return Err(e),
+        };
+        let mut ids = match head {
+            // (the field missing (an older client's HEAD): reads list; writers refused it already. An empty list is
+            //  authoritative: no index file, never a listing)
+            Some(h) if h.index_missing => return self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}")),
+            Some(h) => h.index,
+            None => vec![],
+        };
+        // (never a rejected add-only repair file: see REJECTED_INDEX)
+        for w in usable_written() {
+            if !ids.contains(&w) {
+                ids.push(w);
+            }
+        }
+        Ok(ids)
     }
     /// The index ids of the last HEAD seen here, so the repository can open in parallel with reading HEAD.
     fn index_cache(&self) -> PathBuf {
         self.key_cache().with_extension("index.json")
-    }
-    fn cached_index(&self) -> Option<Vec<String>> {
-        std::fs::read(self.index_cache()).ok().and_then(|b| serde_json::from_slice(&b).ok())
     }
     fn save_index_cache(&self, ids: &[String]) {
         let p = self.index_cache();
@@ -423,6 +664,11 @@ impl Conf {
         self.open_with_password(self.repo_with(RepositoryOptions::default().no_cache(true))?)
     }
     fn repo_with(&self, options: RepositoryOptions) -> Result<Repository<()>> {
+        self.repo_with_backend(options, None)
+    }
+    /// The repository on R2. Every backend refuses deletes unless it holds a gate: only forget, prune and squash
+    /// build one that may delete.
+    fn repo_with_backend(&self, options: RepositoryOptions, gate: Option<std::sync::Arc<prune::GateSlot>>) -> Result<Repository<()>> {
         let d = config::Destination {
             endpoint: self.endpoint(),
             bucket: self.bucket.clone(),
@@ -435,10 +681,10 @@ impl Conf {
         };
         redact::register(&d.secret_access_key);
         // (create-only: every object of the repository is written once and never replaced or removed by this client,
-        //  and a retried PUT after a lost answer is taken as done, #1044)
+        //  and a retried PUT after a lost answer is taken as done, #1044; deletes only through the prune's gate)
         let plan = s3::UploadPlan { create_only: true, ..s3::UploadPlan::default() };
         let be = s3::S3Backend::new(&d, plan).map_err(|e| anyhow!("S3 backend: {e}"))?;
-        let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(be), None);
+        let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(prune::Guarded::new(be, gate, prune::ClockSrc::of(self))), None);
         Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
@@ -474,9 +720,14 @@ struct Head {
     generation: u64,
     host: String,
     time: u64,
-    /// The repository's index files at this commit: a reader loads exactly these, without listing index/.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The repository's index files at this commit: a reader loads exactly these, without listing index/. Always
+    /// written, even empty, so a HEAD with no list is only ever an older client's (a reader accepts it absent).
+    #[serde(default)]
     index: Vec<String>,
+    /// The index field was missing when HEAD was read (an older client's HEAD), told apart from an empty list, which
+    /// is authoritative (no index file: never a listing). Never written; set by `parse_head`.
+    #[serde(skip)]
+    index_missing: bool,
 }
 
 /// A browser volume's HEAD (cloud-drive-interfaces.md section 3): `{v: 1, snapshot, generation, device, time_ms,
@@ -513,9 +764,13 @@ fn writable() -> Result<()> {
 /// A HEAD of this generation or a later one is damaged: no volume gets there, and none is written.
 const HEAD_GENERATIONS: u64 = 1 << 53;
 
-fn parse_head(b: &[u8]) -> Result<Head> {
+pub(crate) fn parse_head(b: &[u8]) -> Result<Head> {
     if !browser_layout() {
-        let h: Head = serde_json::from_slice(b).context("HEAD is not valid JSON")?;
+        // (missing and empty are told apart here, on the raw JSON: parsing alone would make both an empty list)
+        let v: serde_json::Value = serde_json::from_slice(b).context("HEAD is not valid JSON")?;
+        let missing = v.get("index").is_none();
+        let mut h: Head = serde_json::from_value(v).context("HEAD is not valid JSON")?;
+        h.index_missing = missing;
         if !repair::is_id(&h.snapshot) || h.generation >= HEAD_GENERATIONS {
             bail!("HEAD's snapshot isn't a snapshot id, or its generation is no volume's");
         }
@@ -528,7 +783,7 @@ fn parse_head(b: &[u8]) -> Result<Head> {
     if h.snapshot.len() != 64 || !h.snapshot.bytes().all(|c| c.is_ascii_hexdigit()) {
         bail!("HEAD's snapshot isn't a snapshot id");
     }
-    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index })
+    Ok(Head { snapshot: h.snapshot, generation: h.generation, host: h.device, time: h.time_ms / 1000, index: h.index, index_missing: false })
 }
 
 struct HeadRef {
@@ -537,12 +792,12 @@ struct HeadRef {
 }
 
 /// SBCLOUD_TRACE=1: timestamps for each phase on stderr (where the time goes).
-fn trace(what: &str) {
+pub(crate) fn trace(what: &str) {
     use std::sync::OnceLock;
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     let t0 = T0.get_or_init(std::time::Instant::now);
     if std::env::var_os("SBCLOUD_TRACE").is_some() {
-        eprintln!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), redact::scrub(what));
+        say_err(&format!("[{:7.3}s] {}", t0.elapsed().as_secs_f64(), what));
     }
 }
 
@@ -624,6 +879,10 @@ struct Session<'a> {
     repo: std::sync::OnceLock<Repo>,
     ids: std::sync::OnceLock<IdsRepo>,
     trees: std::sync::OnceLock<TreesRepo>,
+    /// The forgotten list (#1082), read when a command first walks history or names a past version.
+    forgotten: std::sync::OnceLock<retention::Forgotten>,
+    /// The snapshots stored on the volume, listed when a command first walks history.
+    stored: std::sync::OnceLock<std::collections::BTreeSet<String>>,
 }
 
 impl<'a> Session<'a> {
@@ -637,10 +896,11 @@ impl<'a> Session<'a> {
         let job = std::thread::spawn(move || read_head(&op2, dir, || committed_snapshots(&c3)));
         let repo_job = level.map(|level| {
             let c2 = Conf { name: c.name.clone(), vid: c.vid.clone(), bucket: c.bucket.clone(), creds: c.creds.clone(), password: c.password.clone() };
-            std::thread::spawn(move || { let ids = c2.cached_index(); c2.open_level(level, ids.as_deref()) })
+            std::thread::spawn(move || c2.open_level(level, None))
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
-                     head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default() })
+                     head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default(),
+                     forgotten: Default::default(), stored: Default::default() })
     }
     /// The repository at `want` or above: one already open (the highest), else the one opening in parallel if it is
     /// high enough, else opened now at `want`. Each is checked against HEAD's index ids (see `current`).
@@ -667,7 +927,7 @@ impl<'a> Session<'a> {
                 return self.at_least(want);
             }
         }
-        let r = self.c.open_level(want, self.c.cached_index().as_deref())?;
+        let r = self.c.open_level(want, None)?;
         self.keep(self.current(r)?);
         self.at_least(want)
     }
@@ -678,18 +938,30 @@ impl<'a> Session<'a> {
             AnyRepo::Full(r) => { let _ = self.repo.set(r); }
         }
     }
-    /// `r`, opened from the cached index ids; if HEAD names index files it didn't load, opened again from HEAD's.
+    /// `r`, opened from HEAD's list as read when it was opened; if the session's HEAD names index files it didn't
+    /// load (HEAD moved between the two reads), opened again from exactly the session's HEAD's list.
     fn current(&self, r: AnyRepo) -> Result<AnyRepo> {
-        if let Ok(HeadRef { head: Some(h), .. }) = self.head() {
-            if !h.index.is_empty() {
-                let cached = self.c.cached_index().unwrap_or_default();
-                let stale = !h.index.iter().all(|i| cached.contains(i));
-                self.c.save_index_cache(&h.index);
-                if stale {
-                    trace("repo: HEAD has index files the cache didn't: reopening");
-                    return self.c.open_level(r.level(), Some(&h.index));
-                }
+        let Ok(hr) = self.head() else { return Ok(r) };
+        // (a HEAD with no list field (an older client's): reads list, writers refuse it; nothing to compare)
+        if hr.head.as_ref().is_some_and(|h| h.index_missing) {
+            return Ok(r);
+        }
+        // (the load must be exactly what this session's HEAD names plus this command's own usable files: all of
+        //  HEAD's list, and nothing else. The opener reads HEAD on its own, so it may have seen another HEAD (or none,
+        //  or a HEAD problem and listed); then it is opened again from exactly that set)
+        let mut allowed: Vec<String> = hr.head.as_ref().map(|h| h.index.clone()).unwrap_or_default();
+        for w in usable_written() {
+            if !allowed.contains(&w) {
+                allowed.push(w);
             }
+        }
+        let loaded = loaded_index().unwrap_or_default();
+        let missing = hr.head.as_ref().is_some_and(|h| h.index.iter().any(|i| !loaded.contains(i)));
+        let extra = loaded.iter().any(|i| !allowed.contains(i));
+        if missing || extra {
+            trace("repo: the load isn't exactly this session's HEAD's list (and this command's own): reopening from it");
+            reset_loaded_index();
+            return self.c.open_level(r.level(), Some(&allowed));
         }
         Ok(r)
     }
@@ -703,6 +975,31 @@ impl<'a> Session<'a> {
             progress::saw_head(hd.generation, &hd.snapshot);
         }
         Ok(self.head.get_or_init(|| h))
+    }
+    /// The forgotten list: the snapshots removed from history, which no reader shows or reads (#1082). None yet is
+    /// an empty list; one that can't be read is an error, never "nothing forgotten".
+    fn forgotten(&self) -> Result<&retention::Forgotten> {
+        if let Some(f) = self.forgotten.get() {
+            return Ok(f);
+        }
+        let (f, _) = prune::read_forgotten(&self.op)?;
+        Ok(self.forgotten.get_or_init(|| f))
+    }
+    /// The snapshots stored on the volume. A removed one's file may linger in this machine's cache, so a walk through
+    /// history asks this first (one listing, not a request for each version).
+    fn stored(&self) -> Result<&std::collections::BTreeSet<String>> {
+        if let Some(l) = self.stored.get() {
+            return Ok(l);
+        }
+        let l = prune::list_meta(&self.op, &format!("{}snapshots/", repair::repo_dir_of(self.c)))?;
+        Ok(self.stored.get_or_init(|| l.iter().filter_map(|(k, _, _)| k.rsplit('/').next()).map(str::to_string).collect()))
+    }
+    /// Refuse a forgotten snapshot.
+    fn not_forgotten(&self, id: &str) -> Result<()> {
+        if self.forgotten()?.contains(id) {
+            bail!("snapshot {} was removed from history (forgotten); it can't be read", short(id));
+        }
+        Ok(())
     }
     /// The repository with the full index (file contents can be read).
     fn repo(&self) -> Result<&Repo> {
@@ -808,15 +1105,403 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
     })
 }
 
-/// Whether HEAD is still the object this command read (`etag`; `None`: no HEAD then).
-fn head_is(op: &opendal::Operator, etag: Option<&str>) -> Result<bool> {
-    rt().block_on(async {
-        match reread(0, || op.stat("HEAD")).await {
-            Ok(m) => Ok(etag.is_some() && m.etag() == etag),
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(etag.is_none()),
-            Err(e) => Err(anyhow!("HEAD: {e}")),
+/// How many more times a HEAD whose compare-and-swap was lost only to an index-only rewrite is tried (#1183).
+const INDEX_ONLY_RETRIES: u32 = 3;
+
+/// Every index file any repository this process opened loaded: what a push may have deduplicated against (#1184).
+/// None: some load listed index/ without recording what it read, so the set isn't known.
+static LOADED_INDEX: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(Some(std::collections::BTreeSet::new()));
+
+/// The index files this command wrote that it must never load or publish: an add-only repair's files that
+/// `without_old_orphans` left out of a resumed push's load (their packs too old to reuse, or gone). A pack such a file
+/// names may be one a prune is deleting right now; only the backup's own files and those the load used are named.
+static REJECTED_INDEX: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn reject_index(ids: impl IntoIterator<Item = String>) {
+    REJECTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).extend(ids);
+}
+
+/// The index files that earlier pushes whose HEAD didn't move wrote (their marker recorded them) and this resumed push
+/// loaded: named by its HEAD as its own are. Only ones the load kept (stored, with young packs, all stored) get here, so
+/// a recorded file that is gone never stops a publish. Kept apart from the files this process wrote: their packs are
+/// reused ones, whose age bounds this push's publish.
+static ADOPTED_INDEX: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn adopt_index(ids: impl IntoIterator<Item = String>) {
+    ADOPTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).extend(ids);
+}
+
+/// The index files this command may load and publish as its own: every one it wrote but the rejected (see
+/// [`REJECTED_INDEX`]), and those a resumed push adopted (see [`ADOPTED_INDEX`]).
+fn usable_written() -> std::collections::BTreeSet<String> {
+    let rejected = REJECTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let adopted = ADOPTED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    prune::written_index().into_iter().chain(adopted).filter(|w| !rejected.contains(w)).collect()
+}
+
+fn loaded_index_add(ids: &[String]) {
+    if let Some(set) = LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.extend(ids.iter().cloned());
+    }
+}
+
+/// The loads so far were discarded (a repository opened from another set): the record starts again from the next.
+fn reset_loaded_index() {
+    let mut g = LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_some() {
+        *g = Some(std::collections::BTreeSet::new());
+    }
+}
+
+fn loaded_index_unknown() {
+    *LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn loaded_index() -> Option<std::collections::BTreeSet<String>> {
+    LOADED_INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A resumed push's loads, for the publish checks only (a lost HEAD is still never retried after one): every index file
+/// its load read.
+static RESUME_LOADED: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> = std::sync::Mutex::new(None);
+
+fn resume_loaded_set(ids: std::collections::BTreeSet<String>) {
+    *RESUME_LOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(ids);
+}
+
+/// The index files this command may have deduplicated against, for the publish checks: what its loads recorded, else
+/// what a resumed push's load read. None: neither is known.
+fn loaded_for_checks() -> Option<std::collections::BTreeSet<String>> {
+    loaded_index().or_else(|| RESUME_LOADED.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// Publishes `new`, a child of `base` (the HEAD the command started from, as read with its ETag), by compare-and-swap.
+///
+/// A lost compare-and-swap is retried only when it was lost to an index-only rewrite (a prune setting HEAD's index list
+/// to the index files that remain, #1183), at most [`INDEX_ONLY_RETRIES`] times, each said with its reason. Before each
+/// retry, HEAD is read again (a conditional read, never the session's copy) and must name the same snapshot and
+/// generation, with the same host and time, as `base`; both that snapshot and `new`'s must exist; and `new`'s index
+/// list is rebuilt from a fresh listing of the repository's index files, which must still hold every index file this
+/// command wrote (recorded as written, so one a prune replaced is never mistaken for ours) and every one it loaded.
+/// So an index file the prune removed is never named again, and one the prune's list left out (written after it
+/// listed) is. Then the
+/// compare-and-swap is made against the ETag just read. Anything else (HEAD at another snapshot, generation or
+/// metadata, gone, first written by someone else, or an index file of this command's gone) is a real conflict or can't
+/// be shown safe: Published::Lost, and nothing is overwritten.
+///
+/// Before every attempt (the first included, a first HEAD too), [`publish_refusal`]: a push older than the prune
+/// grace allows, or one whose packs aren't all stored, never publishes (Published::Refused).
+fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Result<Published> {
+    // (a HEAD names a snapshot, whose root tree at least is in an index file: an empty list is never published)
+    if new.index.is_empty() {
+        return Ok(Published::Refused("this command would publish an empty index list for its snapshot, which can't be right".into()));
+    }
+    let mut etag = base.etag.clone();
+    // (the index files this command wrote, as written, not as listed afterwards: a prune may have replaced one of them
+    //  before any listing here, and its replacement would look like ours, #1184 Codex)
+    let mine: Vec<String> = prune::written_index().into_iter().collect();
+    // (read once: the index files they come from don't change; each is checked as stored before every attempt)
+    let reused = reused_packs(s, base)?;
+    let named: std::collections::BTreeSet<String> = base.head.as_ref().map(|h| h.index.iter().cloned().collect()).unwrap_or_default();
+    // (the list the new one is built on: the base HEAD's, then on a retry the reread HEAD's)
+    let mut list_base = named.clone();
+    for attempt in 0..=INDEX_ONLY_RETRIES {
+        index_only_rewrite_hook(&s.op, attempt);
+        if let Some(why) = publish_refusal(s, &reused, &named)? {
+            out.put("head_retries", attempt);
+            return Ok(Published::Refused(why));
         }
+        // (every index file the new list adds beyond the base HEAD's: one this command may name (its backup's own, or
+        //  one it loaded), every pack it names stored at its size, checked before every attempt. Existence and size
+        //  only: an old pack a loaded file names is no reason to refuse here, the age bound above is the orphans' own)
+        if let Some(why) = added_index_refusal(s, &new.index, &list_base)? {
+            out.put("head_retries", attempt);
+            return Ok(Published::Refused(why));
+        }
+        if cas_head(&s.op, &new, etag.as_deref())? {
+            out.put("head_retries", attempt);
+            return Ok(Published::Head(new));
+        }
+        out.put("head_retries", attempt);
+        // (a first HEAD has no base to compare with: whoever wrote one first is a real conflict)
+        let Some(b) = &base.head else { return Ok(Published::Lost) };
+        if attempt == INDEX_ONLY_RETRIES {
+            out.say(format!("HEAD was rewritten on every one of {} tries; giving up", INDEX_ONLY_RETRIES + 1));
+            return Ok(Published::Lost);
+        }
+        let cur = read_head(&s.op, repair::repo_dir_of(s.c), || Ok(true))?;
+        let Some(c) = cur.head.as_ref() else { return Ok(Published::Lost) };
+        if !same_version(c, b) {
+            return Ok(Published::Lost);
+        }
+        if !repair::snapshot_exists(s, &b.snapshot)? || !repair::snapshot_exists(s, &new.snapshot)? {
+            return Ok(Published::Lost);
+        }
+        let listed = repo_index_ids(s)?;
+        if let Some(gone) = mine.iter().find(|i| !listed.contains(i)) {
+            out.say(format!("an index file this push wrote ({}) is gone: HEAD isn't retried", short(gone)));
+            return Ok(Published::Lost);
+        }
+        // (the new list: HEAD's as it is now, plus this command's own index files; never a relisting, which may still
+        //  show files a prune has retired and is deleting)
+        let fresh = publish_index_list(Some(c), &listed);
+        // (retried only when the prune removed nothing this command could have used: every index file any of its
+        //  repositories loaded (what its backup deduplicated against) is still there. An index file still there
+        //  keeps every pack it names from the prune's deletes, #1184)
+        let Some(loaded) = loaded_index() else {
+            out.say("the index files this push loaded aren't known: HEAD isn't retried");
+            return Ok(Published::Lost);
+        };
+        if let Some(gone) = loaded.iter().find(|i| !fresh.contains(i)) {
+            out.say(format!("an index file this push loaded ({}) is no longer in HEAD's list: HEAD isn't retried", short(gone)));
+            return Ok(Published::Lost);
+        }
+        out.say(format!("index-only HEAD rewrite (same snapshot {}, generation {}): publishing again with the index \
+            files there now (retry {} of {INDEX_ONLY_RETRIES})", short(&b.snapshot), b.generation, attempt + 1));
+        new.index = fresh;
+        // (the retry's list is built on the HEAD it reread: what it adds is counted from that one's list)
+        list_base = c.index.iter().cloned().collect();
+        etag = cur.etag;
+    }
+    unreachable!("the loop returns on its last attempt")
+}
+
+/// What became of a publish (see [`publish_head`]).
+enum Published {
+    /// `new`, as published.
+    Head(Head),
+    /// Someone else moved HEAD, or a retry can't be shown safe.
+    Lost,
+    /// This command may not publish at all (see [`publish_refusal`]): why.
+    Refused(String),
+}
+
+/// How much younger than the prune grace a push must be when it publishes: more than the longest gap between this
+/// check and the compare-and-swap (a store call, with its retries, is bounded well under an hour) plus any difference
+/// between the storage server's clocks.
+const PUBLISH_AGE_MARGIN: i64 = 6 * 3600;
+
+/// The packs this command reuses that HEAD's index files didn't name when it started, with their sizes: those named
+/// by an index file it wrote (an add-only repair's, which adopts an interrupted push's packs) or loaded (one a crashed
+/// or refused push left) that `base`'s list doesn't name, other than the packs it wrote itself. A prune that never
+/// moves HEAD may delete them once they are older than its grace, so they bound this command's age as its own start
+/// does, and each must still be stored when it publishes. A load known neither way counts every index file listed now
+/// as loaded.
+fn reused_packs(s: &Session, base: &HeadRef) -> Result<Vec<(String, u64)>> {
+    let named: std::collections::BTreeSet<String> = base.head.as_ref().map(|h| h.index.iter().cloned().collect()).unwrap_or_default();
+    let Some(loaded) = loaded_for_checks() else {
+        bail!("the index files this command loaded aren't known; nothing was published. Run it again");
+    };
+    let own = prune::written_packs();
+    // (one gone already isn't read here: the check before each attempt refuses the publish for it, exit 3)
+    let listed: std::collections::BTreeSet<String> = repo_index_ids(s)?.into_iter().collect();
+    // (loaded only: an index file this command wrote but didn't load (an add-only repair's, left out for its old packs)
+    //  is reused by nothing; the backup's own name only packs it wrote)
+    let ids: std::collections::BTreeSet<String> = loaded.into_iter()
+        .filter(|i| !named.contains(i) && listed.contains(i)).collect();
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for id in ids {
+        let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
+        let ix: rustic_core::repofile::IndexFile = with_trees!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
+            .map_err(|e| anyhow!("reading index file {} (this command reuses what it names): {e}", short(&id)))?;
+        for p in &ix.packs {
+            let pid = p.id.to_hex().to_string();
+            if !own.contains_key(&pid) {
+                out.insert(pid, u64::from(p.pack_size()));
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// How old an orphan index file's oldest pack may be and still be reused (see `Conf::without_old_orphans`): the
+/// publish bound less one more margin, so a push that starts just under it still publishes inside the bound.
+const ORPHAN_REUSE_MAX_AGE: i64 = retention::GRACE_DEFAULT - 2 * PUBLISH_AGE_MARGIN;
+
+/// Each of `packs` stored at its size? (the ones that aren't, and the oldest LastModified among those that are)
+fn stat_packs(s: &Session, packs: &[(String, u64)], what: &'static str) -> Result<(Vec<String>, Option<jiff::Timestamp>)> {
+    let dir = format!("{}data/", repair::repo_dir_of(s.c));
+    stat_packs_in(&s.op, &dir, packs, what)
+}
+
+fn stat_packs_op(op: &opendal::Operator, dir: &str, packs: &[(String, u64)]) -> Result<(Vec<String>, Option<jiff::Timestamp>)> {
+    stat_packs_in(op, dir, packs, "an orphan index file's packs")
+}
+
+fn stat_packs_in(op: &opendal::Operator, dir: &str, packs: &[(String, u64)], what: &'static str) -> Result<(Vec<String>, Option<jiff::Timestamp>)> {
+    let op = op.clone();
+    rt().block_on(async {
+        let (mut bad, mut oldest) = (Vec::new(), None::<jiff::Timestamp>);
+        for chunk in packs.chunks(32) {
+            let mut set = tokio::task::JoinSet::new();
+            for (id, size) in chunk.iter().cloned() {
+                let (op, key) = (op.clone(), format!("{dir}{}/{id}", &id[..2]));
+                set.spawn(async move {
+                    match op.stat(&key).await {
+                        Ok(m) if m.content_length() == size => Ok((None, m.last_modified().map(|t| t.into_inner()))),
+                        Ok(_) => Ok((Some(id), None)),
+                        Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok((Some(id), None)),
+                        Err(e) => Err(anyhow!("checking {what}: {}", e.kind())),
+                    }
+                });
+            }
+            while let Some(r) = set.join_next().await {
+                let (gone, modified) = r.map_err(|e| anyhow!("checking {what}: {e}"))??;
+                if let Some(id) = gone {
+                    bad.push(id);
+                }
+                // (a pack with no LastModified: prune never deletes it, so it bounds nothing)
+                if let Some(m) = modified {
+                    oldest = Some(oldest.map_or(m, |o| o.min(m)));
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>((bad, oldest))
     })
+}
+
+/// Why this command may not publish now (None: it may), checked right before each compare-and-swap (#1184):
+/// - an index file it wrote (recorded as written) or loaded is no longer listed, or one it loaded that `named` (the
+///   index list of the HEAD it began from) holds is no longer in HEAD's list now;
+/// - a pack it reuses ([`reused_packs`]) isn't stored at its size;
+/// - it is older than the prune grace less [`PUBLISH_AGE_MARGIN`]: the storage server's clock now, read afresh, against
+///   the earlier of its reading before this command's first write and the oldest LastModified of the packs it reuses.
+///   Both are the server's clock, the one prune ages objects by; this host's is never used. A command that wrote
+///   nothing has no reading, and doesn't publish;
+/// - a pack it wrote isn't stored at the size it wrote.
+/// The refusal of a HEAD whose list adds (beyond the base HEAD's, `named`) an index file this command may not name, or
+/// one naming a pack that isn't stored at the size it gives. None: every added file is this command's own or loaded,
+/// and all their packs are there.
+/// The first of `added` (index files a new HEAD list adds beyond its base) that isn't one of `usable` (this command's
+/// own, that it may name).
+fn addition_not_ours<'a>(added: &[&'a String], usable: &std::collections::BTreeSet<String>) -> Option<&'a String> {
+    added.iter().find(|i| !usable.contains(**i)).copied()
+}
+
+fn added_index_refusal(s: &Session, new: &[String], named: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
+    let added: Vec<&String> = new.iter().filter(|i| !named.contains(*i)).collect();
+    if added.is_empty() {
+        return Ok(None);
+    }
+    // (an addition is only ever one this command may name: its backup's, an add-only repair's that its load used, or
+    //  one an unfinished push of the folder recorded and this command's load adopted (`resume`).
+    //  Loaded ids are never added by union: a HEAD-named one is in the base list already, and the retry checks those
+    //  against the HEAD it reread)
+    if let Some(bad) = addition_not_ours(&added, &usable_written()) {
+        return Ok(Some(format!("the new HEAD would name index file {}, which isn't one this command wrote or adopted, and may name", short(bad))));
+    }
+    let mut packs: BTreeMap<String, u64> = BTreeMap::new();
+    for id in added {
+        let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(id)))?;
+        let ix: rustic_core::repofile::IndexFile = with_trees!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
+            .map_err(|e| anyhow!("reading index file {} (the new HEAD names it): {e}", short(id)))?;
+        for p in &ix.packs {
+            packs.insert(p.id.to_hex().to_string(), u64::from(p.pack_size()));
+        }
+    }
+    let packs: Vec<(String, u64)> = packs.into_iter().collect();
+    let (missing, _) = stat_packs(s, &packs, "the packs the new HEAD's added index files name")?;
+    if let Some(p) = missing.first() {
+        return Ok(Some(format!("{} pack(s) that an index file the new HEAD adds names (one is {}) aren't stored at their \
+            size", missing.len(), short(p))));
+    }
+    Ok(None)
+}
+
+/// Why a publish is safe against a prune running meanwhile (the argument; see the README):
+/// - HEAD's new list adds only index files this command's backup wrote (packs it wrote, checked as stored) or that it
+///   loaded (HEAD-named, or an orphan whose packs were all younger than ORPHAN_REUSE_MAX_AGE when loaded); never a
+///   rejected add-only repair file (REJECTED_INDEX);
+/// - this check, before every attempt, refuses a command older than GRACE_DEFAULT - PUBLISH_AGE_MARGIN counted from
+///   the earlier of its start and its oldest reused orphan pack, on the storage server's clock;
+/// - a prune deletes only packs older than its grace (GRACE_DEFAULT unless --no-push-in-flight) on the same clock, and
+///   none any index file listed right before its deletes names (prune.rs, Gate::finish);
+/// - a HEAD-named file a prune retires is retired only by its CAS, which this command's CAS (If-Match on the HEAD it
+///   began from) then loses; a retry needs every loaded file still in HEAD's list.
+/// Outside the argument: a process stalled longer than PUBLISH_AGE_MARGIN between this check and its CAS.
+fn publish_refusal(s: &Session, reused: &[(String, u64)], named: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
+    let listed: std::collections::BTreeSet<String> = repo_index_ids(s)?.into_iter().collect();
+    if let Some(gone) = prune::written_index().iter().find(|i| !listed.contains(*i)) {
+        return Ok(Some(format!("an index file this command wrote ({}) is gone", short(gone))));
+    }
+    // (every one it loaded, HEAD's included: a file it deduplicated against may have been replaced by one that no
+    //  longer names what it used. Loads are always recorded; unknown ones fail closed)
+    let Some(loaded) = loaded_for_checks() else {
+        return Ok(Some("the index files this command loaded aren't known".into()));
+    };
+    if let Some(gone) = loaded.iter().find(|i| !listed.contains(*i)) {
+        return Ok(Some(format!("an index file this command loaded ({}) is gone", short(gone))));
+    }
+    // (and HEAD as it is now must still name every one it loaded that the HEAD it began from named: a prune whose
+    //  compare-and-swap won removes the old ones right after, so a HEAD that names them again can't be published)
+    // (a second check, said here for its clearer message: such a HEAD has another ETag, so the compare-and-swap would
+    //  lose, and the retry after that requires every loaded file in HEAD's list)
+    // (read raw: before a first HEAD the volume already has this command's snapshot, which isn't a HEAD problem here)
+    if let Some(cur) = read_head_inner(&s.op)?.head {
+        if let Some(gone) = loaded.iter().find(|i| named.contains(*i) && !cur.index.contains(*i)) {
+            return Ok(Some(format!("an index file this command loaded ({}) is no longer in HEAD's list (a prune replaced it)", short(gone))));
+        }
+    }
+    // (missing ones are a second check: they are named by index files the new HEAD adds, whose packs added_index_refusal
+    //  checks too. Their age is checked only here)
+    let (gone, oldest) = stat_packs(s, reused, "the packs this command reuses")?;
+    if let Some(id) = gone.first() {
+        return Ok(Some(format!("{} of the packs this command reuses (one is {}) aren't stored", gone.len(), short(id))));
+    }
+    let Some(own_start) = prune::write_start() else {
+        return Ok(Some("this command's start on the storage server's clock isn't known".into()));
+    };
+    let start = oldest.map_or(own_start, |o| o.min(own_start));
+    let now = prune::server_date(&prune::ClockSrc::of(s.c)).map_err(|why| anyhow!("the storage server's clock couldn't be read before publishing ({why}); HEAD wasn't moved"))?;
+    let (age, bound) = (now.as_second() - start.as_second(), retention::GRACE_DEFAULT - PUBLISH_AGE_MARGIN);
+    if age >= bound {
+        return Ok(Some(format!("this command, counting the packs it reuses, began {} h ago by the storage server's \
+            clock: older than the prune grace allows for publishing ({} h). Push again: data this old is no longer \
+            reused, and the next prune clears it", age / 3600, bound / 3600)));
+    }
+    let own: Vec<(String, u64)> = prune::written_packs().into_iter().collect();
+    let (missing, _) = stat_packs(s, &own, "the packs this command wrote")?;
+    if let Some(id) = missing.first() {
+        return Ok(Some(format!("{} of the packs this command wrote (one is {}) aren't stored as written", missing.len(), short(id))));
+    }
+    Ok(None)
+}
+
+/// Tests only: SBCLOUD_TEST_INDEX_ONLY_REWRITE=once (before the first publish attempt) or =always (before every one)
+/// rewrites HEAD as a prune that listed the index files before this push wrote its own would: the same snapshot,
+/// generation, host and time, its index list reversed (another body, so another ETag) and so without this push's.
+#[cfg(feature = "test-index-hooks")]
+fn index_only_rewrite_hook(op: &opendal::Operator, attempt: u32) {
+    match std::env::var("SBCLOUD_TEST_INDEX_ONLY_REWRITE").as_deref() {
+        Ok("always") => {}
+        Ok("once") if attempt == 0 => {}
+        _ => return,
+    }
+    if let Ok(HeadRef { head: Some(mut h), etag }) = read_head_inner(op) {
+        h.index.reverse();
+        let _ = cas_head(op, &h, etag.as_deref());
+    }
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn index_only_rewrite_hook(_: &opendal::Operator, _: u32) {}
+
+/// The same version of the volume in both: a prune writes HEAD again with another index list, and nothing else of it changed.
+fn same_version(a: &Head, b: &Head) -> bool {
+    a.snapshot == b.snapshot && a.generation == b.generation && a.host == b.host && a.time == b.time
+}
+
+/// Whether HEAD still names the version this command read: the same object, or a prune wrote it again meanwhile, with
+/// another index list. (For a command that commits nothing: one that publishes looks at the list too, `publish_head`)
+fn head_is(op: &opendal::Operator, read: &HeadRef) -> Result<bool> {
+    let meta = rt().block_on(reread(0, || op.stat("HEAD")));
+    match meta {
+        Ok(m) if read.etag.is_some() && m.etag() == read.etag.as_deref() => Ok(true),
+        Err(e) if e.kind() != opendal::ErrorKind::NotFound => Err(anyhow!("HEAD: {e}")),
+        _ => Ok(match (read_head_inner(op)?.head, &read.head) {
+            (Some(now), Some(then)) => same_version(&now, then),
+            (now, then) => now.is_none() && then.is_none(),
+        }),
+    }
 }
 
 /// The newest HEAD this process saw (read, or moved to): what its records in `bases/` say of HEAD (#1272).
@@ -991,8 +1676,10 @@ fn whole_folder(c: &Conf, dir: &Path) -> Result<()> {
 /// snapshot id is matched by prefix and an empty one would match a volume's only snapshot.
 const NO_BASE: &str = "none: pulled from a sub-path";
 
+/// A whole folder's base: None when it has none (never pulled, or recorded with none: an empty base is never an id,
+/// whose prefix match would name every snapshot).
 fn base_of(c: &Conf, dir: &Path) -> Option<String> {
-    folder_state(c, dir).filter(|f| !is_partial(f)).map(|f| f.base)
+    folder_state(c, dir).filter(|f| !is_partial(f)).map(|f| f.base).filter(|b| !b.is_empty())
 }
 
 #[cfg(test)]
@@ -1044,9 +1731,14 @@ impl Drop for FolderLock {
     }
 }
 
+/// The name of `dir`'s files among this machine's records of a volume: no path, so none is shown by a listing.
+fn folder_id(dir: &Path) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(unix)]
 fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
-    use sha2::Digest;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let mut held = HELD_FOLDERS.lock().map_err(|_| anyhow!("folder lock table poisoned"))?;
@@ -1055,8 +1747,7 @@ fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
     }
     let d = state_path(c).parent().map(|p| p.join("locks")).unwrap_or_else(|| PathBuf::from("locks"));
     private_dir(&d)?;
-    let h = sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes());
-    let l = d.join(format!("{}.lock", h.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()));
+    let l = d.join(format!("{}.lock", folder_id(dir)));
     let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
         .open(&l).with_context(|| format!("can't open the folder lock {}", l.display()))?;
     // SAFETY: flock on a descriptor this function owns.
@@ -1117,7 +1808,10 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     //  matched, with its prefix (#899 part 2), or nothing before its pull finished. The registry is written before the
     //  lock is taken, so no network call holds it)
     let registered = if is_partial(&f) { f.prefix_base.clone() } else { Some(f.base.clone()) };
-    if let (Ok(op), Some(base), false) = (c.op(), registered, browser_layout()) {
+    // (tests: a pull's files restored, its base not yet registered; a forget may run here)
+    test_pause("SBCLOUD_TEST_PAUSE_BEFORE_SET_STATE");
+    // (unit tests have no store behind the registry; rows cover it)
+    if let (Ok(op), Some(base), false, false) = (c.op(), registered, browser_layout(), cfg!(test)) {
         // (and HEAD as this process saw it last, which `repair-head` goes by (#1272). The base doesn't say it: it can be a
         //  version HEAD never named, from a pull --rev, or this folder's own backup in a merge)
         let head = HEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(g, snap)| serde_json::json!({"snapshot": snap, "generation": g}));
@@ -1126,7 +1820,33 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
             rec["prefix"] = serde_json::Value::String(p.clone());
         }
         let name = format!("bases/{}.json", f.client);
-        let _ = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await });
+        // (the registration written, THEN the forgotten list read, THEN the snapshot's file checked: a forget either
+        //  read this registration before deleting (and keeps the snapshot), or marked it before this read, or has
+        //  already deleted the file. Anything else (a failed write or read, the base forgotten or gone) and the folder
+        //  records no base, failing closed: its next sync merges two-way rather than rely on a base that may be gone)
+        let written = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await }).is_ok();
+        let why = if !written {
+            Some("its registration couldn't be written")
+        } else {
+            match prune::read_forgotten(&op) {
+                Err(_) => Some("the forgotten list couldn't be read"),
+                Ok((fl, _)) if fl.contains(&base) => Some("it was removed from history meanwhile (a forget)"),
+                Ok(_) => match rt().block_on(op.stat(&format!("{}snapshots/{base}", repair::repo_dir_of(c)))) {
+                    Ok(_) => None,
+                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => Some("its snapshot is gone (a forget)"),
+                    Err(_) => Some("its snapshot couldn't be checked"),
+                },
+            }
+        };
+        if let Some(why) = why {
+            say_err(&format!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so its next sync \
+                       merges two-way", short(&base)));
+            if is_partial(&f) {
+                f.prefix_base = None;
+            } else {
+                f.base = String::new();
+            }
+        }
     }
     // (read, change and write back under the lock: the state as it is now, not as it was before the registry write)
     let _lock = state_lock(&p)?;
@@ -1254,10 +1974,45 @@ struct Out {
     opened: bool,
 }
 
+/// Every line the binary writes to stderr goes through here, scrubbed of every registered secret (redact.rs). The scrub
+/// gate (scripts/scrub-gate.mjs, against the inventory cloud/output-sites.json) fails on any other stderr or stdout
+/// writer.
+pub(crate) fn say_err(line: &str) {
+    eprintln!("{}", redact::scrub(line)); // scrub-gate: say-err
+}
+
+/// What a panic prints, before the scrubber: its message and where (the hook that prints it, scrubbed, is the first
+/// thing `main` installs).
+pub(crate) fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    format!("sb-cloud: internal error: {info}")
+}
+
+/// Own a descriptor this code just opened (open or openat). Never 0, 1 or 2: those are stdin's, stdout's and stderr's
+/// numbers, which an open returns only when the process started with one of them closed. Such a descriptor is closed
+/// again and refused (None), so no file write here can ever go through a standard stream's number.
+fn own_opened_fd(fd: libc::c_int) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: a descriptor above 2 that the caller just opened, owned from here on.
+    let owned = (fd > 2).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }); // scrub-gate: fd-owned
+    if owned.is_none() && fd >= 0 {
+        // SAFETY: closes a descriptor the caller opened and nothing else owns.
+        unsafe { libc::close(fd) };
+    }
+    owned
+}
+
+/// The panic line when the scrubber can't be had (a panic while it was held): no message, so nothing unscrubbed.
+const PANIC_WITHHELD: &str = "sb-cloud: internal error (its message is withheld: the scrubber was busy)";
+
+/// Every plain line the binary writes to stdout goes through here, scrubbed as `say_err` is.
+pub(crate) fn say_out(line: &str) {
+    println!("{}", redact::scrub(line)); // scrub-gate: say-out
+}
+
 impl Out {
     fn say(&mut self, line: impl AsRef<str>) {
         if !self.json {
-            println!("{}", redact::scrub(line.as_ref()));
+            say_out(line.as_ref());
         }
     }
     fn put(&mut self, k: &str, v: impl Serialize) {
@@ -1269,14 +2024,13 @@ impl Out {
     /// and marked incomplete (the JSON array closed and `"incomplete": true`; a last plain line saying so) and the
     /// error returned, so the command exits non-zero with its JSON still one valid object.
     fn stream<I>(&mut self, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
-        let stdout = std::io::stdout();
-        let mut w = std::io::BufWriter::new(stdout.lock());
-        self.stream_to(&mut w, key, items, line, json)
+        let mut scrubbed_out = std::io::BufWriter::new(std::io::stdout().lock()); // scrub-gate: list-stream
+        self.stream_to(&mut scrubbed_out, key, items, line, json)
     }
-    fn stream_to<I>(&mut self, w: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> {
+    fn stream_to<I>(&mut self, scrubbed_out: &mut impl std::io::Write, key: &str, items: impl Iterator<Item = Result<I>>, line: impl Fn(&I) -> String, json: impl Fn(&I) -> serde_json::Value) -> Result<u64> { // scrub-gate: list-writer
         let mut n = 0u64;
         if self.json {
-            write!(w, "{{{}:[", serde_json::Value::String(key.into()))?;
+            write!(scrubbed_out, "{{{}:[", redact::scrub_json(&serde_json::Value::String(key.into())))?;
             self.opened = true;
         }
         let mut failed = None;
@@ -1290,25 +2044,25 @@ impl Out {
             };
             if self.json {
                 if n > 0 {
-                    w.write_all(b",")?;
+                    scrubbed_out.write_all(b",")?;
                 }
-                serde_json::to_writer(&mut *w, &json(&item))?;
+                scrubbed_out.write_all(redact::scrub_json(&json(&item)).as_bytes())?;
             } else {
-                writeln!(w, "{}", line(&item))?;
+                writeln!(scrubbed_out, "{}", redact::scrub(&line(&item)))?;
             }
             n += 1;
         }
         if self.json {
-            w.write_all(b"]")?;
+            scrubbed_out.write_all(b"]")?;
         }
         if let Some(e) = &failed {
             if self.json {
                 self.put("incomplete", true);
             } else {
-                writeln!(w, "{}", redact::scrub(&format!("(incomplete: the listing failed after {n} entries: {e})")))?;
+                writeln!(scrubbed_out, "{}", redact::scrub(&format!("(incomplete: the listing failed after {n} entries: {e})")))?;
             }
         }
-        w.flush()?;
+        scrubbed_out.flush()?;
         match failed {
             Some(e) => Err(e),
             None => Ok(n),
@@ -1316,22 +2070,20 @@ impl Out {
     }
     /// Write the rest of the output and flush it; a failure here (a full disk, a closed pipe) is the caller's error.
     fn done(self) -> std::io::Result<()> {
-        let stdout = std::io::stdout();
-        let mut w = stdout.lock();
-        self.done_to(&mut w)?;
-        w.flush()
+        let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: result-stream
+        self.done_to(&mut scrubbed_out)?;
+        scrubbed_out.flush()
     }
-    fn done_to(self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+    fn done_to(self, scrubbed_out: &mut impl std::io::Write) -> std::io::Result<()> { // scrub-gate: result-writer
         if self.json {
+            // (every key and string value through the credentials' redaction, #1009; numbers kept as numbers)
             if self.opened {
-                let mut rest = String::new();
                 for (k, v) in &self.obj {
-                    rest.push_str(&format!(",{}:{}", serde_json::Value::String(k.clone()), v));
+                    write!(scrubbed_out, ",{}:{}", redact::scrub_json(&serde_json::Value::String(k.clone())), redact::scrub_json(v))?;
                 }
-                // (every value through the credentials' redaction, #1009)
-                writeln!(w, "{}}}", redact::scrub(&rest))?;
+                writeln!(scrubbed_out, "}}")?;
             } else {
-                writeln!(w, "{}", redact::scrub(&serde_json::Value::Object(self.obj).to_string()))?;
+                writeln!(scrubbed_out, "{}", redact::scrub_json(&serde_json::Value::Object(self.obj)))?;
             }
         }
         Ok(())
@@ -1798,18 +2550,12 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
             match repo.backup_with_restored(&opts, &source, snap, f) {
                 // (what the walk actually found decides, not a look at the folder before it: a whole folder whose
                 //  walk found nothing has no /volume (its only tree is the root's). That snapshot is this push's own,
-                //  named by nothing: removed, and the backup made again through the wrapper)
+                //  named by nothing; the backup is made again through the wrapper. It is left where it is, never
+                //  deleted here: a VM's credentials can only create, and the repository refuses a delete outside
+                //  forget, prune and squash. Like a push that lost the race for HEAD, it is an orphan, which forget
+                //  drops once it is past the grace)
                 Ok(r) if root == VOL && r.summary.as_ref().is_some_and(|m| m.total_dirs_processed < 2) => {
-                    // (removed where storage allows; on create-only storage (the CLI's, #1044) the removal is refused
-                    //  and the snapshot is left: named by nothing, no HEAD or base, never a repair-head candidate (no
-                    //  /volume), and prune collects it past its grace. Any other failure fails the push, as before)
-                    if !plan {
-                        match repo.delete_snapshots(&[r.id]) {
-                            Err(e) if !e.is_code(s3::CREATE_ONLY_REFUSED) => bail!("backup: the folder was empty, and \
-                                the snapshot made without its /volume couldn't be removed; nothing was committed: {e}"),
-                            _ => {}
-                        }
-                    }
+                    trace(&format!("backup: the walk found nothing; snapshot {} has no /volume and is left for forget", short(&r.id.to_hex().to_string())));
                     wrapped(again, &Skips::default())?
                 }
                 r => r,
@@ -2507,6 +3253,46 @@ fn larger_than(dir: &Path, max: u64) -> Big {
 }
 
 /// One snapshot by its full id: read directly (and from rustic's cache), never by listing snapshots/.
+/// Whether a snapshot's root tree is outside `repo`'s index (loaded from HEAD's list): Ok(true) for the fork's
+/// "not found in index", Ok(false) when it reads; any other error (a pack that can't be read, the network)
+/// propagates, never taken for either answer.
+fn root_outside_index<S: rustic_core::IndexedTree>(repo: &Repository<S>, sn: &SnapshotFile) -> Result<bool> {
+    match repo.get_tree(&sn.tree) {
+        Ok(_) => Ok(false),
+        Err(e) if e.to_string().contains("not found in index") => Ok(true),
+        Err(e) => Err(anyhow!("reading the base's root tree: {e}")),
+    }
+}
+
+/// Whether the folder's base `base` can't be used: its snapshot file is gone (NotFound), or its root isn't in the
+/// index this command loaded from HEAD's list (HEAD was moved back past it, by a repair that rejected it or by
+/// hand). Any other read error propagates: a base is never taken for usable, or for gone, on an error.
+fn base_unusable<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, base: &str) -> Result<bool> {
+    if !repair::snapshot_exists(s, base)? {
+        return Ok(true);
+    }
+    root_outside_index(repo, &snapshot(repo, base)?)
+}
+
+/// [`base_unusable`] in this command's repository; an error opening it propagates too.
+fn base_outside_head(s: &Session, base: &str) -> Result<bool> {
+    with_ids!(s, r => base_unusable(s, r, base))
+}
+
+/// The refusal of a pull, sync or merge into `dir`, whose base `base` can't be used (gone, or outside HEAD's list):
+/// without a base, local edits can't be told from stale copies, nor HEAD's deletions from local additions, so nothing
+/// is restored, merged or deleted. Exit 1, error "base-not-in-head", nothing written.
+fn base_not_in_head(dir: &Path, base: &str, head: &str) -> anyhow::Error {
+    prune::stop_err("base-not-in-head", format!("{d} last matched {b}, which can't be read through HEAD's index list \
+        (HEAD {h} was moved back past it, which usually means someone else changed the volume, or that snapshot is \
+        gone): without that base a local edit \
+        can't be told from a stale copy, so nothing was restored, merged or deleted, and nothing written. Next, losing \
+        nothing: move {d} aside, `sb-cloud pull --to {d}` (an empty folder), copy back what you want to keep and \
+        `sb-cloud sync {d}`. Only if this folder is known to be the copy to keep: `sb-cloud push {d} --force` publishes \
+        it as it is, DISCARDING HEAD's changes that aren't in it (those stay only in older snapshots, until retention \
+        removes them)", d = dir.display(), b = short(base), h = short(head)))
+}
+
 fn snapshot<S: rustic_core::Open>(repo: &Repository<S>, id: &str) -> Result<SnapshotFile> {
     repo.get_snapshots(&[id]).map_err(|e| anyhow!("{e}"))?.pop().ok_or_else(|| anyhow!("snapshot {id} not found"))
 }
@@ -2644,6 +3430,99 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
     Ok(())
 }
 
+/// The repository for a backup after a push whose HEAD didn't move left `marker`: with what that push uploaded adopted.
+///
+/// Its packs that no index file names get one here (an add-only repair); the index files it wrote, which no HEAD names,
+/// are loaded as this command's own. Naming one in a new HEAD is safe whatever became of it since, even if a HEAD named
+/// it and a prune retired it: `without_old_orphans` keeps only files whose packs are all stored and younger than
+/// [`ORPHAN_REUSE_MAX_AGE`], an index file is younger than its packs, a prune deletes neither below its grace, and
+/// `publish_refusal` bounds how much later HEAD may move.
+fn resume(s: &Session, marker: &Path, out: &mut Out) -> Result<Repository<rustic_core::IndexedFullStatus>> {
+    out.say("an earlier push or sync of this folder didn't finish: indexing the packs it uploaded, then reusing them");
+    // (repair_index writes index entries for packs on R2 that no index names: the adopted blobs must be in a
+    //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
+    let open = s.c.open()?;
+    // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
+    open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
+    // (it indexed every such pack of the volume, another folder's unfinished push's included)
+    marker::record_in_others(marker, &prune::written_index());
+    // (a command that resumed is never retried after a lost HEAD, #1184: its loads count as unknown there, and
+    //  `resume_loaded_set` below keeps them for the publish checks)
+    loaded_index_unknown();
+    // (HEAD's list, the repair's own index file, and the recorded ones below: never a listing. A recorded file may since
+    //  have been named by a HEAD and retired by a prune; what `without_old_orphans` asks makes loading it safe)
+    // (head_index_ids adds the repair's own files: so far this command wrote nothing else)
+    let mut ids = s.c.head_index_ids()?;
+    // (and the index files the unfinished pushes wrote, as their marker records them: the repair above passed over the
+    //  packs they name, so without them those packs would be uploaded again. Only ones still stored)
+    let stored = open.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+    let recorded: Vec<String> = marker::recorded(marker).into_iter().filter(|r| stored.contains(r) && !ids.contains(r)).collect();
+    ids.extend(recorded.iter().cloned());
+    let (ids, (files, packs)) = s.c.without_old_orphans(ids)?;
+    adopt_index(recorded.into_iter().filter(|r| ids.contains(r)));
+    out.say(format!("reusing {packs} uploaded pack(s)"));
+    out.put("resumed", &serde_json::json!({ "index_files": files, "packs": packs }));
+    // (the repair's files left out of the load are never loaded again, nor published: their packs may be ones a
+    //  paused prune is about to delete, and HEAD would name what is gone)
+    reject_index(prune::written_index().into_iter().filter(|w| !ids.contains(w)));
+    // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
+    //  below would deduplicate against them: a snapshot that can't be restored. Any such entry, in the index files
+    //  this push loads (only those: another push's orphan is none of its business), refuses the push, nothing
+    //  committed and every index file kept, #1172 Codex)
+    prune::set_index_allow(Some(ids.iter().cloned().collect()));
+    let bad = unusable_index_packs(s, &open);
+    prune::set_index_allow(None);
+    let bad = bad?;
+    if bad > 0 {
+        bail!("the volume's index names {bad} pack(s) that are missing or have another size; committing now could \
+               reuse what they held and store a snapshot that can't be restored. Nothing was committed; the volume \
+               needs an index repair that can rewrite index files");
+    }
+    let fresh = open.to_indexed_from_ids(&ids).map_err(|e| anyhow!("{e}"))?;
+    resume_loaded_set(ids.into_iter().collect());
+    Ok(fresh)
+}
+
+/// The marker of `dir`'s unfinished pushes (see `marker`). Each folder has its own, and only a command holding the
+/// folder's lock (on Unix) reads or removes it; another folder's only adds to it (`marker::record_in_others`).
+fn push_marker(c: &Conf, dir: &Path) -> PathBuf {
+    let shared = c.key_cache();
+    let own = shared.with_extension(format!("{}.pushing", folder_id(dir)));
+    // (an older version kept one marker, empty, for all the volume's folders: the first to push takes it over)
+    if !own.exists() {
+        let _ = std::fs::rename(shared.with_extension("pushing"), &own);
+    }
+    own
+}
+
+/// The backup a push or a merge commits, reusing what unfinished ones of the folder uploaded, and the marker that says
+/// so to the next one until the caller, once HEAD has moved, removes it. The caller holds the folder's lock.
+/// `skip_unchanged`: a folder that is as `parent` has it stores no snapshot (see `backup_in_unless_unchanged`).
+fn backup_resuming(s: &Session, dir: &Path, parent: Option<&str>, hash: bool, skip_unchanged: bool, out: &mut Out) -> Result<(SnapshotFile, PathBuf)> {
+    let marker = push_marker(s.c, dir);
+    marker::record_in(&marker);
+    if marker.exists() {
+        let fresh = resume(s, &marker, out)?;
+        let snap = if skip_unchanged { backup_in_unless_unchanged(s, &fresh, dir, parent, hash) } else { backup_in(s, &fresh, dir, parent, false, hash) };
+        return Ok((snap?, marker));
+    }
+    // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size limit
+    //  with --fail-on-skip; the next push then needs no index repair)
+    source_root(dir)?;
+    if let Some(d) = marker.parent() { let _ = private_dir(d); }
+    marker::create(&marker);
+    let snap = if skip_unchanged { with_ids!(s, r => backup_in_unless_unchanged(s, r, dir, parent, hash)) } else { backup(s, dir, parent, false, hash) };
+    match snap {
+        Ok(snap) => Ok((snap, marker)),
+        Err(e) => {
+            if e.downcast_ref::<FileReport>().is_some_and(|r| r.kind == ReportKind::Skipped) {
+                let _ = std::fs::remove_file(&marker);
+            }
+            Err(e)
+        }
+    }
+}
+
 fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
@@ -2685,45 +3564,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         report_skips(out);
         return Ok(Ok(()));
     }
-    // (resume: a push killed mid-upload leaves packs that no index names yet; the marker says so, and the next push
-    //  opens with the pack-header scan (to_indexed_checked), which adopts them instead of uploading them again)
-    let marker = s.c.key_cache().with_extension("pushing");
-    let snap = if marker.exists() {
-        out.say("an earlier push was interrupted: indexing its uploaded packs, then reusing them");
-        // (repair_index writes index entries for packs on R2 that no index names: the adopted blobs must be in a
-        //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
-        let open = s.c.open()?;
-        // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
-        open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
-        // (an add-only repair leaves entries for packs that are gone or the wrong size as they are, and the backup
-        //  below would deduplicate against them: a snapshot that can't be restored. Any such entry refuses the push,
-        //  nothing committed and every index file kept, #1172 Codex)
-        let bad = unusable_index_packs(s, &open)?;
-        if bad > 0 {
-            bail!("push: the volume's index names {bad} pack(s) that are missing or have another size; a push now could \
-                   reuse what they held and commit a snapshot that can't be restored. Nothing was committed; the volume \
-                   needs an index repair that can rewrite index files");
-        }
-        let fresh = open.to_indexed().map_err(|e| anyhow!("{e}"))?;
-        backup_in_unless_unchanged(s, &fresh, dir, hs.as_deref(), hash)?
-    } else {
-        // (refusals that come before any upload leave no marker: the folder isn't one, or a file is over the size
-        //  limit with --fail-on-skip; the next push then needs no index repair)
-        source_root(dir)?;
-        if let Some(d) = marker.parent() { let _ = private_dir(d); }
-        let _ = std::fs::write(&marker, b"");
-        match with_ids!(s, r => backup_in_unless_unchanged(s, r, dir, hs.as_deref(), hash)) {
-            Ok(snap) => snap,
-            Err(e) => {
-                if e.downcast_ref::<FileReport>().is_some_and(|r| r.kind == ReportKind::Skipped) {
-                    let _ = std::fs::remove_file(&marker);
-                }
-                return Err(e);
-            }
-        }
-    };
-    let _ = std::fs::remove_file(&marker);
-    #[cfg(feature = "test-index-hooks")]
+    let (snap, marker) = backup_resuming(s, dir, hs.as_deref(), hash, true, out)?;
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
     // (refused as empty first, which changes no state; said to be emptied only when it is still the folder that was read)
     if fail_on_empty() {
@@ -2739,7 +3580,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             //  if another client committed since this push read it, the push is stale (exit 3), as a lost write is.
             //  Success would report a HEAD that is no longer HEAD, #1051 Codex)
             test_hook("push-unchanged", dir, None);
-            if !head_is(&s.op, h.etag.as_deref())? {
+            if !head_is(&s.op, h)? {
                 return Ok(Err(Stale(format!(
                     "someone pushed first (while we checked for changes): {} matches HEAD {} as it was, but HEAD has moved \
                      since. Run sync.", dir.display(), short(hsnap)))));
@@ -2755,6 +3596,8 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             let unchanged_at = snap.summary.as_ref().map(|m| m.backup_start.timestamp().to_string());
             // (another folder in its place by now isn't recorded, and this says so, as after a push that commits, #1271)
             record_pushed(s.c, here, "", FolderState { base: hsnap.to_string(), unchanged_at, ..Default::default() }, out)?;
+            // (what an unfinished push uploaded is of no use to this folder any more)
+            let _ = std::fs::remove_file(&marker);
             report_skips(out);
             out.say(format!("{} matches HEAD {} (generation {}): nothing to push", dir.display(), short(hsnap), hh.generation));
             out.put("unchanged", true);
@@ -2764,12 +3607,22 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         }
     }
     let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
-    let index = repo_index_ids(s)?;
-    let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index };
-    if !cas_head(&s.op, &new, h.etag.as_deref())? {
-        return Ok(Err(Stale(format!(
-            "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id)))));
+    // (tests: the snapshot and its packs and index are stored, HEAD not yet moved; a prune may run here)
+    test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
+    let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
+    let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index, index_missing: false };
+    let published = publish_head(s, new, h, out)?;
+    // (only now: a push that stops before this, or loses HEAD, uploaded everything, and the next one must reuse it)
+    if let Published::Head(_) = published {
+        let _ = std::fs::remove_file(&marker);
     }
+    let new = match published {
+        Published::Head(new) => new,
+        Published::Lost => return Ok(Err(Stale(format!(
+            "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id))))),
+        Published::Refused(why) => return Ok(Err(Stale(format!(
+            "{why}: snapshot {} is stored but is not HEAD. Push again.", short(&id))))),
+    };
     record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out)?;
     report_skips(out);
     out.say(format!("pushed: {}", plan_line(&snap)));
@@ -2786,6 +3639,8 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
 enum NoFiles {
     /// `sync` of a synced folder that is gone (`from`: a sub-path folder's place in the volume)
     Gone { dir: PathBuf, from: Option<String> },
+    /// The same, of one that records no version that it matched: what it had can't be told
+    GoneNoBase(PathBuf),
     /// A folder that was removed while a push read it
     Removed(PathBuf),
     /// An empty one, with --fail-on-empty
@@ -2797,7 +3652,7 @@ enum NoFiles {
 impl NoFiles {
     fn kind(&self) -> &'static str {
         match self {
-            NoFiles::Gone { .. } | NoFiles::Removed(_) => "folder-gone",
+            NoFiles::Gone { .. } | NoFiles::GoneNoBase(_) | NoFiles::Removed(_) => "folder-gone",
             NoFiles::Empty(_) | NoFiles::Swapped(_) => "empty-folder",
         }
     }
@@ -2812,6 +3667,10 @@ impl std::fmt::Display for NoFiles {
                     isn't mounted, mount it. To get the files back: `sb-cloud pull {from}--to {d}`. To remove them from the \
                     volume: `sb-cloud sync {d} --delete-gone`")
             }
+            NoFiles::GoneNoBase(d) => write!(f, "{0} was synced here before and is gone, and HEAD has files. The version it last \
+                matched isn't known any more (it was removed from the volume's history, say), so neither is which files were its: \
+                nothing was done. If its disk isn't mounted, mount it. To get the files back: `sb-cloud pull --to {0}`; then what \
+                isn't wanted can be deleted there, and the folder synced", d.display()),
             NoFiles::Removed(d) => write!(f, "{} was removed while it was read", d.display()),
             NoFiles::Empty(d) => write!(f, "{} is empty, and the version it would replace has files: nothing was committed \
                 (--fail-on-empty). Is its disk mounted?", d.display()),
@@ -2823,6 +3682,16 @@ impl std::fmt::Display for NoFiles {
 }
 
 impl std::error::Error for NoFiles {}
+
+/// `--json` of a command that failed: whether that was for a folder without its files, and what else stopped it.
+fn put_stopped(e: &anyhow::Error, out: &mut Out) {
+    if let Some(r) = e.downcast_ref::<NoFiles>() {
+        out.put("refused", r.kind());
+    }
+    if let Some(why) = stopped_by(e) {
+        out.put("stopped_by", redact::scrub(&why));
+    }
+}
 
 fn fail_on_empty() -> bool {
     FAIL_ON_EMPTY.load(std::sync::atomic::Ordering::Relaxed)
@@ -2901,7 +3770,8 @@ fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
     let Some(head) = &s.head()?.head else { return Ok(None) };
     let root = f.prefix.as_ref().map_or_else(|| VOL.to_string(), |p| format!("{VOL}/{p}"));
     let deletes = with_trees!(s, r => has_entries(r, &head.snapshot, &root)?) && had_files(s, &f)?;
-    Ok(deletes.then(|| NoFiles::Gone { dir: path.to_path_buf(), from: f.prefix }))
+    let no_base = f.prefix.is_none() && f.base.is_empty();
+    Ok(deletes.then(|| if no_base { NoFiles::GoneNoBase(path.to_path_buf()) } else { NoFiles::Gone { dir: path.to_path_buf(), from: f.prefix } }))
 }
 
 /// Whether the version that a folder with state `f` last matched has files for it (one that can't be read is taken to).
@@ -3487,8 +4357,8 @@ fn sparse_status(s: &Session, dir: &Path, prefix: &str, pb: &str, hash: bool, ou
     };
     let moved = head.is_some() && with_trees!(s, r => theirs != subtree_at(r, pb, &root)?);
     if let Some((false, _, _)) = theirs {
-        eprintln!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
-                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display());
+        say_err(&format!("sb-cloud: /{prefix} is no longer a directory in HEAD (someone replaced it): {} can't follow it, and a \
+                   sync refuses. `sb-cloud push {} --force` puts the folder back.", dir.display(), dir.display()));
         out.put("error", "not-a-directory");
         out.put("prefix", prefix);
         out.put("base", pb);
@@ -4140,6 +5010,40 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;
     let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
+    // (a folder with files whose base HEAD's list doesn't name (its whole-folder base, or for a pull of the sub-path it
+    //  holds, that one's) is refused before anything is made, restored or deleted: see base_not_in_head. An empty or
+    //  new folder has nothing to lose)
+    // (a single file goes into a synced folder too (the target the folder, or a path in it): that folder's base is
+    //  checked the same way. The folder state is read checked: a damaged one is an error here, before any change)
+    let folder = if node.is_dir() || target.is_dir() {
+        std::fs::canonicalize(&target).ok()
+    } else {
+        target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).or(Some(PathBuf::from(".")))
+            .and_then(|p| std::fs::canonicalize(p).ok())
+    };
+    if let Some(canon) = folder {
+        let has_files = std::fs::read_dir(&canon).map(|mut d| d.next().is_some()).unwrap_or(false);
+        // (the synced folder holding it: the nearest registered one at or above it, so a target nested in a folder
+        //  (`pull d/x --to F/d/x`, `pull d --to F/d`) is checked against that folder's base, not skipped because the
+        //  directory itself isn't registered)
+        // (a sub-path folder: its sub-path's base, whichever path this pull takes; a whole folder: its base. One
+        //  registered with no base yet (a pull of it that didn't finish) is passed over exactly as an unregistered
+        //  directory is: the walk goes on up, and with no based folder above, the pull goes ahead as into any folder)
+        // (a plan writes nothing, and is made with a damaged state too)
+        let states = if plan { load_state_checked(s.c).unwrap_or_default() } else { load_state_checked(s.c)? };
+        let based = |f: &FolderState| if f.prefix.as_deref().is_some_and(|p| !p.is_empty()) {
+            f.prefix_base.clone()
+        } else {
+            Some(f.base.clone()).filter(|_| !is_partial(f))
+        }.filter(|b| !b.is_empty() && b != NO_BASE);
+        let holder = canon.ancestors()
+            .find_map(|p| states.get(&p.to_string_lossy().to_string()).and_then(|f| based(f)).map(|b| (p.to_path_buf(), b)));
+        if let Some((at, b)) = holder.filter(|_| has_files) {
+            if base_unusable(s, repo, &b)? {
+                return Err(base_not_in_head(&at, &b, &h.snapshot));
+            }
+        }
+    }
     let mut before: Option<FolderState> = None;
     let mut was_empty = false;
     if node.is_dir() {
@@ -4231,7 +5135,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     // (what this folder last matched of /<rel>, if it is a folder of that same path: a fast pull's trust rule diffs HEAD
     //  there against it)
     let last_base = before.as_ref().filter(|f| f.prefix.as_deref().unwrap_or("") == rel)
-        .and_then(|f| if rel.is_empty() { Some(f.base.clone()).filter(|b| b != NO_BASE) } else { f.prefix_base.clone() });
+        .and_then(|f| if rel.is_empty() { Some(f.base.clone()).filter(|b| !b.is_empty() && b != NO_BASE) } else { f.prefix_base.clone() });
     // (it was empty, under the lock: if it still is when the restore fails, nothing was written, whoever made it)
     let untouched = || was_empty && here.is_some_and(|d| same_dir(d) && is_empty(&d.path));
     // (the folder is looked at again here, and once everything is planned, just before the first write: with another in its
@@ -4419,7 +5323,8 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     }
     let gone = gone(s, &path)?;
     let deletes = gone.is_some();
-    if let Some(gone) = gone.filter(|_| !delete_gone) {
+    // (--delete-gone removes what the folder had: not known, for one that records no version)
+    if let Some(gone) = gone.filter(|g| !delete_gone || matches!(g, NoFiles::GoneNoBase(_))) {
         return Err(gone.into());
     }
     none_gone_above(s, &path)?;
@@ -4507,6 +5412,13 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
         return Ok(Ok(()));
     }
     let empty = std::fs::read_dir(dir)?.next().is_none();
+    // (a base HEAD's list doesn't name: neither "no local changes" nor a merge can be decided against it, refused
+    //  before anything is read or written)
+    if let Some(b) = base.as_deref().filter(|_| !empty) {
+        if base_outside_head(s, b)? {
+            return Err(base_not_in_head(dir, b, &head.snapshot));
+        }
+    }
     let clean = match &base {
         Some(b) => unchanged_since(s, dir, b, hash, out)?,
         None => empty,
@@ -4809,6 +5721,26 @@ fn local_changes_at(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<V
     })
 }
 
+/// The next older snapshot of HEAD's visible history after `cur`, and whether history between the two was removed:
+/// parents are followed while they exist and aren't forgotten; at a forgotten or missing parent, the walk goes on at
+/// the next kept snapshot forget recorded, or stops ("history before this point was removed").
+fn history_step<S: rustic_core::Open>(s: &Session, repo: &Repository<S>, cur: &SnapshotFile) -> Result<(Option<SnapshotFile>, bool)> {
+    let f = s.forgotten()?;
+    let ids = f.ids();
+    let mut found: BTreeMap<String, SnapshotFile> = BTreeMap::new();
+    let parent = cur.parent.map(|p| p.to_hex().to_string());
+    let (next, gap) = retention::next_in_history(&cur.id.to_hex(), parent.as_deref(), &ids, &f.chain, &mut |id| {
+        if !s.stored()?.contains(id) {
+            return Ok(false);
+        }
+        found.insert(id.to_string(), snapshot(repo, id)?);
+        Ok(true)
+    })?;
+    Ok((next.map(|n| found.remove(&n).expect("read by the walk")), gap))
+}
+
+const HISTORY_REMOVED: &str = "(history before this point was removed)";
+
 /// A file's history: walking HEAD's parents, the versions where PATH's content (or existence) changed.
 fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
@@ -4825,10 +5757,12 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     let mut walked = 0;
     loop {
         let here = content(&cur);
-        let parent = match cur.parent { Some(p) => Some(snapshot(repo, &p.to_hex().to_string())?), None => None };
+        // (the next older visible version: across removed history, the change is against the next kept version)
+        let (parent, gap) = history_step(s, repo, &cur)?;
         let before = parent.as_ref().and_then(|p| content(p));
         if here.as_ref().map(|x| &x.0) != before.as_ref().map(|x| &x.0) || (parent.is_none() && here.is_some()) {
             let what = match (&before, &here) {
+                (None, Some((_, sz))) if gap => format!("present ({})", human(*sz)),
                 (None, Some((_, sz))) => format!("added ({})", human(*sz)),
                 (Some(_), None) => "deleted".to_string(),
                 (Some(_), Some((_, sz))) => format!("changed ({})", human(*sz)),
@@ -4836,9 +5770,12 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
             };
             let id = cur.id.to_hex().to_string();
             out.say(format!("{}  {}  {what}", short(&id), cur.time.strftime("%Y-%m-%d %H:%M:%S")));
-            rows.push(serde_json::json!({"snapshot": id, "time": cur.time.to_string(), "change": what}));
+            let mut row = serde_json::json!({"snapshot": id, "time": cur.time.to_string(), "change": what});
+            if gap { row["history_removed_before"] = true.into(); }
+            rows.push(row);
             if rows.len() >= n { break; }
         }
+        if gap { out.say(format!("  {HISTORY_REMOVED}")); }
         walked += 1;
         match parent {
             Some(p) if walked < 10_000 => cur = p,
@@ -4854,23 +5791,30 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
 fn log(s: &Session, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     with_trees!(s, repo => {
-    let mut cur = Some(h.snapshot.clone());
+    let mut cur = Some(snapshot(repo, &h.snapshot)?);
     let mut rows = vec![];
-    while let Some(id) = cur.clone() {
+    while let Some(sn) = cur.take() {
         if rows.len() >= n {
             break;
         }
-        let s = snapshot(repo, &id)?;
-        let kind = ["rm", "restore", "keep-both", "merge"].into_iter().find(|t| s.tags.contains(t)).unwrap_or("push");
-        let what = match &s.summary {
+        let id = sn.id.to_hex().to_string();
+        let kind = ["rm", "restore", "keep-both", "merge"].into_iter().find(|t| sn.tags.contains(t)).unwrap_or("push");
+        let what = match &sn.summary {
             Some(m) => format!("{} files  +{}", m.total_files_processed, human(m.data_added)),
             None => "(tree edit: no data read or uploaded)".into(),
         };
-        out.say(format!("{}  {}  {:<9} {}{}", short(&id), s.time.strftime("%Y-%m-%d %H:%M:%S"), kind, what,
+        out.say(format!("{}  {}  {:<9} {}{}", short(&id), sn.time.strftime("%Y-%m-%d %H:%M:%S"), kind, what,
             if rows.is_empty() { "  [HEAD]" } else { "" }));
-        rows.push(serde_json::json!({"snapshot": id.clone(), "time": s.time.to_string(), "kind": kind,
-            "files": s.summary.as_ref().map(|m| m.total_files_processed), "added": s.summary.as_ref().map(|m| m.data_added)}));
-        cur = s.parent.map(|p| p.to_hex().to_string());
+        let mut row = serde_json::json!({"snapshot": id.clone(), "time": sn.time.to_string(), "kind": kind,
+            "files": sn.summary.as_ref().map(|m| m.total_files_processed), "added": sn.summary.as_ref().map(|m| m.data_added)});
+        // (the walk stops cleanly at removed history, or goes on at the next kept version)
+        let (next, gap) = history_step(s, repo, &sn)?;
+        if gap {
+            row["history_removed_before"] = true.into();
+            out.say(format!("  {HISTORY_REMOVED}"));
+        }
+        rows.push(row);
+        cur = next;
     }
     out.put("log", rows);
     Ok(())
@@ -4921,12 +5865,40 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
     // (only the chunks under [lo, hi) are fetched: a range read, not the whole file)
     if hi > lo {
         let bytes = repo.read_file_at(&f, lo, hi - lo).map_err(|e| anyhow!("{e}"))?;
-        std::io::stdout().write_all(&bytes)?;
+        std::io::stdout().write_all(&bytes)?; // scrub-gate: cat-bytes
     }
     Ok(())
 }
 
-/// The index files now (one listing, on writes only): everything this commit's snapshot needs is among them.
+/// Whether HEAD `h` has no usable index list: the field missing (an older client's; `index_missing`, told apart from
+/// an empty list when read), or an empty list. Every HEAD names a snapshot, whose root tree at least is in an index
+/// file, so an empty list is damage or a write around the rules. Either way, writers, forget, prune and squash refuse
+/// it (reads list for the first, see nothing for the second), and only the migration or repair-head rebuild it.
+pub(crate) fn legacy_head(h: &Head) -> bool {
+    h.index_missing || h.index.is_empty()
+}
+
+/// The index list a new HEAD names: `head`'s (the HEAD it is a child of; none for a first HEAD), plus the index files
+/// this command wrote or adopted from an unfinished push of the folder (`resume`) that are still listed. Never the
+/// listing itself, which may still show files a prune has retired and is about to delete, or another writer's.
+fn publish_index_list(head: Option<&Head>, listed: &[String]) -> Vec<String> {
+    publish_list(head.map(|h| h.index.as_slice()).unwrap_or(&[]), &usable_written(), listed)
+}
+
+/// HEAD's new list: the base HEAD's, plus each of `usable` (the backup's own index files, and the repair's ones the
+/// load used; never a rejected one) still listed. A first HEAD (none before, no snapshots): only this command's own; a
+/// parent with no list never gets here, a writer refuses it first.
+fn publish_list(base: &[String], usable: &std::collections::BTreeSet<String>, listed: &[String]) -> Vec<String> {
+    let mut v = base.to_vec();
+    for w in usable {
+        if listed.contains(w) && !v.contains(w) {
+            v.push(w.clone());
+        }
+    }
+    v
+}
+
+/// The index files now (one listing, on writes only).
 fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
     let ids = with_trees!(s, r => r.list_index_ids()).map_err(|e| anyhow!("list index: {e}"))?;
     s.c.save_index_cache(&ids);
@@ -5013,11 +5985,13 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     snap.tags.add(tag.to_string());
     snap.summary = None;
     let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
-    let index = repo_index_ids(s)?;
-    let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index };
-    if !cas_head(&s.op, &new, h.etag.as_deref())? {
-        return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id)))));
-    }
+    let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
+    let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index, index_missing: false };
+    let new = match publish_head(s, new, h, out)? {
+        Published::Head(new) => new,
+        Published::Lost => return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
+        Published::Refused(why) => return Ok(Err(Stale(format!("{why}: snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
+    };
     // (a sub-path push records its folder's base next)
     if tag != "push-subtree" {
         if let Err(e) = record_edit(&s.op, &new, None) {
@@ -5037,8 +6011,10 @@ struct TrashEntry {
     host: String,
 }
 
-/// Tests only (tests/codex-final.sh): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s) for
-/// `<path>.go`, so a test can act at exactly this point.
+/// Tests only (tests/codex-final.sh; hooks build): with `NAME=<path>` set, write `<path>.ready` and wait (up to 120 s)
+/// for `<path>.go`, so a test can act at exactly this point. Compiled out of a release build.
+#[cfg(not(feature = "test-index-hooks"))]
+fn test_pause(_: &str) {}
 #[cfg(feature = "test-index-hooks")]
 fn test_pause(name: &str) {
     let Some(p) = std::env::var_os(name) else { return };
@@ -5188,6 +6164,8 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     if rel.is_empty() { bail!("restore needs a path below the volume's root"); }
     let i = trash.iter().rposition(|t| norm_rel(&t.path).is_ok_and(|p| p == rel)).ok_or_else(|| anyhow!("/{rel} is not in the Trash"))?;
     let entry = trash[i].clone();
+    s.not_forgotten(&entry.snapshot)?;
+    stored(s, &entry.snapshot)?;
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (planning reads trees only; putting the path back needs the full index: `edit_tree_paths` checks the restored
     //  files' blobs and lengths)
@@ -5259,6 +6237,13 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
         // (HEAD hasn't moved: a plain push)
         return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
     }
+    // (a base whose root isn't in the index loaded from HEAD's list can't be merged against: HEAD was moved back past
+    //  it, by a repair or by hand, and only what HEAD names is read. Refused before anything is written)
+    if let Some(b) = base.as_deref() {
+        if base_outside_head(s, b)? {
+            return Err(base_not_in_head(dir, b, &head.snapshot));
+        }
+    }
     // (HEAD's snapshot is theirs in the merge: a failed push's would count the files it couldn't read as deleted by
     //  them, and the merged commit would drop them for everyone. Refused before anything is read or written, #1094)
     // (and the base: a folder that last matched a failed push's snapshot lacks its missing files, which the merge would
@@ -5266,7 +6251,14 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     refuse_incomplete_ids(s, Some(&head.snapshot), base.as_deref())?;
     // (against the base: files the folder never had aren't deleted by a merge)
     check_empty(s, dir, base.as_deref(), VOL, None, out)?;
-    let ours = backup(s, dir, base.as_deref(), plan, hash)?;
+    // (a push that lost HEAD says to sync: what it uploaded is reused here as by the next push; and what a merge
+    //  that stops, on conflicts or because HEAD moved, uploaded is reused by whatever the user chooses next)
+    let (ours, marker) = if plan {
+        (backup(s, dir, base.as_deref(), true, hash)?, None)
+    } else {
+        let (ours, marker) = backup_resuming(s, dir, base.as_deref(), hash, false, out)?;
+        (ours, Some(marker))
+    };
     check_empty(s, dir, base.as_deref(), VOL, Some(&ours), out)?;
     out.say(format!("ours: {}", plan_line(&ours)));
     if plan {
@@ -5338,6 +6330,9 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
         Ok(h) => h,
         Err(Stale(m)) => return Ok(Err(MergeStop::Stale(m))),
     };
+    if let Some(m) = &marker {
+        let _ = std::fs::remove_file(m);
+    }
     // (HEAD has the merge from here on: a failure says so, never "nothing was committed", #1093)
     let merged_yet = || format!("HEAD has the merge ({}, generation {})", short(&new.snapshot), new.generation);
     // (and our backup is the folder's base before anything else is done with it, so that it is however the rest ends: with the
@@ -5660,8 +6655,13 @@ fn racy_before(snap: &SnapshotFile) -> Option<i64> {
 /// The paths HEAD changed between the folder's base and `target`, relative to the volume's folder: None without a
 /// usable base.
 fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFile) -> Result<Option<(std::collections::BTreeSet<PathBuf>, Vec<PathBuf>)>> {
-    let Some(f) = folder_state(s.c, dir).filter(|f| !is_partial(f)) else { return Ok(None) };
+    let Some(f) = folder_state(s.c, dir).filter(|f| !is_partial(f) && !f.base.is_empty()) else { return Ok(None) };
     let Ok(bsnap) = snapshot(repo, &f.base) else { return Ok(None) };
+    // (a base whose root isn't in the index this command loaded (HEAD's list) isn't usable either. A pull into a folder
+    //  with files refuses before this (base-not-in-head); here, for an empty folder, nothing is trusted)
+    if repo.get_tree(&bsnap.tree).is_err() {
+        return Ok(None);
+    }
     // (the diff's paths start with the volume's folder; the restore's are relative to it)
     let rel = |p: PathBuf| p.strip_prefix(VOL.trim_start_matches('/')).or_else(|_| p.strip_prefix(VOL)).map(Path::to_path_buf).unwrap_or(p);
     let (mut changed, mut gone) = (std::collections::BTreeSet::new(), vec![]);
@@ -6195,7 +7195,7 @@ fn probe_clock(_: &Path, _: &Path) -> Option<(i64, u64)> {
 fn make_probe(p: &Path, list: &ProbeDir, entry: &std::ffi::CStr, secret: &str) -> std::io::Result<std::fs::Metadata> {
     use std::os::unix::fs::MetadataExt;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p)?;
-    std::io::Write::write_all(&mut f, secret.as_bytes())?;
+    std::io::Write::write_all(&mut f, secret.as_bytes())?; // scrub-gate: probe-file
     let m = f.metadata()?;
     let _ = list.write(entry, &probe_record(p, Some((m.dev(), m.ino(), secret))));
     Ok(m)
@@ -6212,7 +7212,7 @@ impl ProbeDir {
     /// `state_dir`'s probes/, made first (0700) with `create`. None if it is missing, isn't a directory, is a symlink,
     /// belongs to someone else, or others can write to it (group or other write bit).
     fn open(state_dir: &Path, create: bool) -> Option<Self> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         use std::os::unix::ffi::OsStrExt;
         let path = state_dir.join("probes");
         if create {
@@ -6226,8 +7226,7 @@ impl ProbeDir {
         if fd < 0 {
             return None;
         }
-        // SAFETY: `fd` was just opened here.
-        let dir = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        let dir = Self(own_opened_fd(fd)?);
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: a valid descriptor and a stat buffer of the right type.
         let ok = unsafe { libc::fstat(dir.0.as_raw_fd(), &mut st) } == 0
@@ -6246,14 +7245,13 @@ impl ProbeDir {
     }
     /// Up to `max` bytes of the regular file `name` (never followed, never blocking on a FIFO).
     fn read(&self, name: &std::ffi::CStr, max: u64) -> Option<Vec<u8>> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         // SAFETY: as above; the descriptor is owned by the File below.
         let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if fd < 0 {
             return None;
         }
-        // SAFETY: `fd` was just opened here.
-        let f = unsafe { std::fs::File::from_raw_fd(fd) };
+        let f = std::fs::File::from(own_opened_fd(fd)?);
         if !f.metadata().is_ok_and(|m| m.is_file()) {
             return None;
         }
@@ -6263,7 +7261,7 @@ impl ProbeDir {
     }
     /// Write `bytes` as the whole of `name` (created 0600 if missing; a symlink there fails).
     fn write(&self, name: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<()> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::fd::AsRawFd;
         // SAFETY: as above; the descriptor is owned by the File below.
         let fd = unsafe {
             libc::openat(self.0.as_raw_fd(), name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint)
@@ -6271,9 +7269,8 @@ impl ProbeDir {
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: `fd` was just opened here.
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        std::io::Write::write_all(&mut f, bytes)
+        let mut f = std::fs::File::from(own_opened_fd(fd).ok_or_else(|| std::io::Error::other("openat returned a standard stream's descriptor number"))?);
+        std::io::Write::write_all(&mut f, bytes) // scrub-gate: state-file
     }
     fn unlink(&self, name: &std::ffi::CStr) {
         use std::os::fd::AsRawFd;
@@ -6329,7 +7326,7 @@ fn probe_record(p: &Path, id: Option<(u64, u64, &str)>) -> Vec<u8> {
 /// again right before the unlink.
 #[cfg(unix)]
 fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
     let (Ok(cparent), Ok(cname)) = (std::ffi::CString::new(parent.as_os_str().as_bytes()), std::ffi::CString::new(name.as_bytes())) else { return };
@@ -6338,8 +7335,7 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
     if dfd < 0 {
         return;
     }
-    // SAFETY: `dfd` is a descriptor this function just opened.
-    let dir = unsafe { OwnedFd::from_raw_fd(dfd) };
+    let Some(dir) = own_opened_fd(dfd) else { return };
     // (the entry itself, not followed: a regular file with the recorded device and inode)
     let same = |dir: &OwnedFd| -> bool {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -6357,8 +7353,7 @@ fn remove_probe(path: &Path, dev: u64, ino: u64, secret: &[u8]) {
     if fd < 0 {
         return;
     }
-    // SAFETY: `fd` was just opened here.
-    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    let Some(f) = own_opened_fd(fd).map(std::fs::File::from) else { return };
     {
         use std::os::unix::fs::MetadataExt;
         if !f.metadata().is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
@@ -6561,6 +7556,14 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, here: &MadeDir, out: &mut O
     Ok(())
 }
 
+/// Refuse a snapshot that isn't on the volume: a removed one's file may linger in this machine's cache.
+fn stored(s: &Session, id: &str) -> Result<()> {
+    if !repair::snapshot_exists(s, id)? {
+        bail!("snapshot {} isn't in the volume (removed from history?)", short(id));
+    }
+    Ok(())
+}
+
 /// A revision: HEAD, HEAD~N (along parents), base:DIR, or a full/short snapshot id.
 fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     with_trees!(s, repo => {
@@ -6571,6 +7574,8 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
             None => base_of(s.c, &d).ok_or_else(|| anyhow!("{} has never been synced", d.display()))?,
         };
         if id != NO_BASE {
+            s.not_forgotten(&id)?;
+            stored(s, &id)?;
             refuse_incomplete(s, &snapshot(repo, &id)?)?;
         }
         return Ok(id);
@@ -6579,7 +7584,7 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
         Some((h, n)) => (h, n.parse::<usize>().map_err(|_| anyhow!("bad revision {rev}"))?),
         None => (rev, 0),
     };
-    let mut id = if head_part == "HEAD" {
+    let id = if head_part == "HEAD" {
         s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?.snapshot
     } else {
         // (a snapshot id or a prefix of one, in hex: rustic's other forms, `latest` among them, would pick by time
@@ -6587,15 +7592,22 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
         if head_part.is_empty() || !head_part.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("bad revision {rev}: use HEAD, HEAD~N, base:DIR or a snapshot id");
         }
-        repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string()
+        let id = repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string();
+        s.not_forgotten(&id)?;
+        stored(s, &id)?;
+        id
     };
+    s.not_forgotten(&id)?;
+    // (~N: along HEAD's visible history, as `log` lists it)
+    let mut cur = snapshot(repo, &id)?;
     for _ in 0..back {
-        id = snapshot(repo, &id)?.parent.ok_or_else(|| anyhow!("{rev}: history is shorter"))?.to_hex().to_string();
+        let (next, gap) = history_step(s, repo, &cur)?;
+        cur = next.ok_or_else(|| if gap { anyhow!("{rev}: history is shorter {HISTORY_REMOVED}") } else { anyhow!("{rev}: history is shorter") })?;
     }
     // (the snapshot the revision ends at, however it was reached (HEAD, ~N, an id, base:), must be a complete one,
     //  #1094 Codex)
-    refuse_incomplete(s, &snapshot(repo, &id)?)?;
-    Ok(id)
+    refuse_incomplete(s, &cur)?;
+    Ok(cur.id.to_hex().to_string())
     })
 }
 
@@ -6662,13 +7674,18 @@ impl log::Log for ScrubLogger {
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
             let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
-            eprintln!("{line}");
+            say_err(&format!("{line}"));
         }
     }
     fn flush(&self) {}
 }
 
 fn main() {
+    // (first, before anything can panic: a panic's message and where, through the scrubber like every other line; if
+    //  the scrubber is held, by a panic inside it, a fixed line without the message rather than a deadlock)
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(std::io::stderr(), "{}", redact::scrub_or(&panic_text(info), PANIC_WITHHELD)); // scrub-gate: panic-hook
+    }));
     trace("start");
     if let Ok(level) = std::env::var("SBCLOUD_LOG") {
         // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
@@ -6684,16 +7701,16 @@ fn main() {
     let fast = match fast_pull_on(cli.fast_pull, cli.no_fast_pull, std::env::var("SBCLOUD_FAST_PULL").ok().as_deref()) {
         Ok(f) => f,
         Err(why) => {
-            eprintln!("sb-cloud: {why}");
+            say_err(&format!("sb-cloud: {why}"));
             std::process::exit(2);
         }
     };
     if cli.fast_sync && !cfg!(unix) {
-        eprintln!("sb-cloud: --fast-sync needs unix (its local index)");
+        say_err(&format!("sb-cloud: --fast-sync needs unix (its local index)"));
         std::process::exit(2);
     }
     if let Err(why) = host_from_env() {
-        eprintln!("sb-cloud: {why}");
+        say_err(&format!("sb-cloud: {why}"));
         std::process::exit(2);
     }
     FAST_PULL.store(fast, std::sync::atomic::Ordering::Relaxed);
@@ -6704,10 +7721,45 @@ fn main() {
     }
     let mut out = Out { json: cli.json, obj: Default::default(), opened: false };
     let is_cat = matches!(cli.cmd, Cmd::Cat { .. });
+    let deleting = matches!(cli.cmd, Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. });
     let code = (|| -> Result<i32> {
-        let c = conf()?;
+        // (no configuration, credentials or repository: only the preset's rules)
+        if let Cmd::Forget { show_policy: Some(name), .. } = &cli.cmd {
+            let p = retention::Policy::preset(name).expect("a value_parser preset");
+            let grace_hours = retention::parse_duration(DEFAULT_GRACE).map_err(|e| anyhow!(e))? / 3600;
+            // (v2: exactly these keys; a reader refuses any other set or version. v1, at ba7dae8 only, had
+            //  "no_lock_age": true where v2 has "cli_flags")
+            out.put("v", 2);
+            out.put("policy", name);
+            for (k, v) in [("last", p.last), ("hourly", p.hourly), ("daily", p.daily), ("weekly", p.weekly),
+                           ("monthly", p.monthly)] {
+                out.put(k, v);
+            }
+            out.put("grace_hours", grace_hours);
+            // (what this binary accepts, so a caller can check the flags it passes; not part of the preset)
+            out.put("cli_flags", ["--no-lock-age"]);
+            out.say(format!("{name}: last {}, hourly {}, daily {}, weekly {}, monthly {}; unreferenced objects kept \
+                             {grace_hours} h by default", p.last, p.hourly, p.daily, p.weekly, p.monthly));
+            return Ok(0);
+        }
+        let mut c = conf()?;
+        // (a deleting command names its volume: it must be the one the environment names, if any)
+        if let Cmd::Forget { name, .. } | Cmd::Prune { name, .. } | Cmd::Squash { name, .. } = &cli.cmd {
+            let usage = |msg: &str| -> anyhow::Error { prune::Stop { class: "usage", msg: msg.into() }.into() };
+            if c.vid.is_some() {
+                return Err(usage("this is a browser volume (SBCLOUD_VID): forget, prune and squash work on named volumes"));
+            }
+            if name.is_empty() || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+                return Err(usage("NAME must be letters, digits, - or _"));
+            }
+            if std::env::var("SBCLOUD_NAME").is_ok_and(|e| &e != name) {
+                return Err(usage("NAME and SBCLOUD_NAME name different volumes; nothing was done"));
+            }
+            c.name = name.clone();
+        }
         let level = match &cli.cmd {
             Cmd::Init | Cmd::Status { dir: None, .. } | Cmd::Bases | Cmd::RepairHead { .. } => None,
+            Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. } => None,
             // (putting a path back checks its files' blobs against the index, so it needs Full; listing the Trash
             //  or planning only reads trees)
             Cmd::Restore { path: Some(_), plan: false } => Some(Level::Full),
@@ -6717,8 +7769,53 @@ fn main() {
         };
         let s = Session::new(&c, level)?;
         let c = &s;
-        if let Cmd::RepairHead { apply, verify, snapshot } = &cli.cmd {
-            return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), &mut out);
+        // (a writer never starts from a HEAD with no index list (an older client's): what it would name can't be
+        //  told from a listing. Refused before anything is written; reads list instead; `repair-head --apply`
+        //  migrates the volume)
+        let writes = matches!(&cli.cmd, Cmd::Push { plan: false, .. } | Cmd::Sync { plan: false, .. } | Cmd::Rm { plan: false, .. }
+            | Cmd::Restore { path: Some(_), plan: false });
+        if writes {
+            // (the session reads HEAD once: a HEAD problem found here is the command's error, exit 5)
+            if let HeadRef { head: Some(h), .. } = c.head()? {
+                if legacy_head(h) {
+                    // (a HEAD naming a snapshot the volume doesn't have is the deeper problem: exit 5, as ever)
+                    if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
+                        return Err(HeadProblem(format!("HEAD (generation {}) names snapshot {}, which isn't in the volume",
+                            h.generation, short(&h.snapshot))).into());
+                    }
+                    // (and so is one that names a failed push's snapshot)
+                    refuse_incomplete_ids(c, Some(&h.snapshot), None)?;
+                    return Err(prune::stop_err("head-without-index-list", "HEAD names no index list (written by an older client): \
+                        nothing was written. The volume's owner or the hub migrates it with `sb-cloud repair-head --apply`, \
+                        while no writer runs"));
+                }
+            }
+        }
+        if let Cmd::RepairHead { apply, verify, snapshot, expect_head, expect_covering_id } = &cli.cmd {
+            return repair::repair_head(c, *apply, *verify, snapshot.as_deref(), expect_head.as_deref(), expect_covering_id.as_deref(), &mut out);
+        }
+        match &cli.cmd {
+            Cmd::Forget { policy, keep_last, keep_hourly, keep_daily, keep_weekly, keep_monthly, prune, max_unused, d, .. } => {
+                let mut p = policy.as_deref().and_then(retention::Policy::preset).unwrap_or_default();
+                for (v, slot) in [(keep_last, &mut p.last), (keep_hourly, &mut p.hourly), (keep_daily, &mut p.daily),
+                                  (keep_weekly, &mut p.weekly), (keep_monthly, &mut p.monthly)] {
+                    if let Some(v) = v { *slot = *v; }
+                }
+                if p.is_empty() {
+                    return Err(prune::Stop { class: "usage", msg: "forget needs --policy or a --keep-* rule that keeps something (squash keeps only HEAD)".into() }.into());
+                }
+                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages()?, max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history, reclaim: false };
+                return prune::run(c, retention::Keep::Policy(p), &o, &mut out);
+            }
+            Cmd::Prune { max_unused, reclaim, d, .. } => {
+                let o = prune::Opts { apply: d.apply, prune: true, ages: d.ages()?, max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history, reclaim: *reclaim };
+                return prune::run(c, retention::Keep::History, &o, &mut out);
+            }
+            Cmd::Squash { prune, d, .. } => {
+                let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages()?, max_unused: "0%".into(), allow_orphaned_history: d.allow_orphaned_history, reclaim: false };
+                return prune::run(c, retention::Keep::Squash, &o, &mut out);
+            }
+            _ => {}
         }
         let r = (|| -> Result<i32> {
             // (push's size limit: its backups skip the files over it (see `plan_skips`); a keep-both merge commits a
@@ -6735,16 +7832,16 @@ fn main() {
             Cmd::Init => { init(c, &mut out)?; 0 }
             Cmd::Push { dir, plan, force: _, hash, keep_both: true, .. } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, None, *plan, *force, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Pull { path, to, delete, plan, rev } => { pull(c, path.as_deref(), to.as_deref(), *delete, *plan, rev.as_deref(), &mut out)?; 0 }
             Cmd::Sync { dir, plan, hash, delete_gone, .. } => match sync(c, dir, *plan, *hash, *delete_gone, &mut out)? {
                 Ok(()) => 0,
-                Err(Both(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "both-changed"); 4 }
+                Err(Both(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "both-changed"); 4 }
             },
             Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
             Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
@@ -6753,15 +7850,15 @@ fn main() {
             Cmd::Cat { path, range, rev } => { cat(c, path, range.as_deref(), rev.as_deref())?; 0 }
             Cmd::Rm { path, plan } => match rm(c, path, *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
             Cmd::Bases => { bases(c, &mut out)?; 0 }
             Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
             Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { eprintln!("sb-cloud: {m}"); out.put("error", "stale"); 3 }
+                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
             },
-            Cmd::RepairHead { .. } => unreachable!("handled above"),
+            Cmd::RepairHead { .. } | Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. } => unreachable!("handled above"),
         }) })();
         // (a command that failed or stopped (exit 3, 4) on a HEAD naming a snapshot the volume doesn't have: that is a
         //  HEAD problem, exit 5. `status` alone reads no snapshot, so it checks every time: it is how HEAD is looked at)
@@ -6784,8 +7881,8 @@ fn main() {
             // (every message through the redaction of the credentials, #1008)
             let full = redact::scrub(&format!("{e:#}"));
             match credential_refusal(&full) {
-                Some(why) => eprintln!("sb-cloud: {why}\nsb-cloud: {full}"),
-                None => eprintln!("sb-cloud: {full}"),
+                Some(why) => say_err(&format!("sb-cloud: {why}\nsb-cloud: {full}")),
+                None => say_err(&format!("sb-cloud: {full}")),
             }
             if let Some(r) = e.downcast_ref::<FileReport>() {
                 // (the files: only on stdout, the list or the plain summary; the message above names none)
@@ -6795,17 +7892,23 @@ fn main() {
                 out.put("error", "head");
                 out.put("head_problem", redact::scrub(&problem.to_string()));
                 5
+            } else if deleting {
+                // (forget, prune and squash: --json says what stopped them as a fixed class, never a raw error; the
+                //  message is on stderr)
+                out.put("error", e.downcast_ref::<prune::Stop>().map(|s| s.class).unwrap_or("failed"));
+                if e.downcast_ref::<prune::Stop>().is_some_and(|s| s.class == "usage") { 2 } else { 1 }
+            } else if let Some(st) = e.downcast_ref::<prune::Stop>() {
+                // (another command stopped by the volume's lease or the server's clock, repair-head --apply's among
+                //  them: the same fixed class (lease-held, lease-refused, lease-lost, ...), the message on stderr)
+                out.put("error", st.class);
+                put_stopped(&e, &mut out);
+                1
             } else {
                 out.put("error", redact::scrub(&e.to_string()));
                 if let Some(why) = credential_refusal(&full) {
                     out.put("credentials_refused", why);
                 }
-                if let Some(r) = e.downcast_ref::<NoFiles>() {
-                    out.put("refused", r.kind());
-                }
-                if let Some(why) = stopped_by(&e) {
-                    out.put("stopped_by", redact::scrub(&why));
-                }
+                put_stopped(&e, &mut out);
                 1
             }
         }
@@ -6816,7 +7919,7 @@ fn main() {
     progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     if !is_cat {
         if let Err(e) = out.done() {
-            eprintln!("sb-cloud: writing the output failed: {e}");
+            say_err(&format!("sb-cloud: writing the output failed: {e}"));
             if code == 0 { code = 1; }
         }
     }
@@ -6866,17 +7969,18 @@ mod path_tests {
 
     #[test]
     fn credential_files_parse_and_refuse_header_breaking_bytes() {
-        let base = "access_key_id=AK\nsecret_access_key=SK\ns3_endpoint=https://e.example\n";
+        // (no short values: they are redacted from here on in all of this process's output, other tests' too)
+        let base = "access_key_id=PARSEDKEYID01\nsecret_access_key=PARSEDSECRET01\ns3_endpoint=https://e.example\n";
         let c = parse_creds(base).unwrap();
         assert!(!c.contains_key("session_token"));
-        let c = parse_creds(&format!("{base}session_token = \"TOK\"\r\n")).unwrap();
-        assert_eq!(c["session_token"], "TOK");
+        let c = parse_creds(&format!("{base}session_token = \"PARSEDTOKEN01\"\r\n")).unwrap();
+        assert_eq!(c["session_token"], "PARSEDTOKEN01");
         assert!(!parse_creds(&format!("{base}session_token=\n")).unwrap().contains_key("session_token"));
         for bad in ["session_token=TO\rK", "session_token=TO\0K", "session_token=T\tOK", "secret_access_key=S\u{7f}K", "session_token=TÖK"] {
             let e = parse_creds(&format!("{base}{bad}\n")).expect_err(bad).to_string();
             assert!(e.contains("non-printable") && !e.contains("TO") && !e.contains("TÖK"), "{e}");
         }
-        assert!(parse_creds("access_key_id=AK\n").is_err());
+        assert!(parse_creds("access_key_id=PARSEDKEYID01\n").is_err());
     }
 
     #[test]
@@ -7209,6 +8313,16 @@ mod report_tests {
     }
 
     #[test]
+    fn a_command_stopped_twice_says_both() {
+        // (a stop with a class of its own, and then the folder was replaced: --json has the class, `refused` and why it stopped)
+        let e = prune::stop_err("base-not-in-head", "the base isn't in HEAD").context(NoFiles::Swapped("/d".into()));
+        assert_eq!(e.downcast_ref::<prune::Stop>().map(|s| s.class), Some("base-not-in-head"));
+        let mut out = Out { json: true, obj: Default::default(), opened: false };
+        put_stopped(&e, &mut out);
+        assert_eq!((out.obj["refused"].as_str(), out.obj["stopped_by"].as_str()), (Some("empty-folder"), Some("the base isn't in HEAD")));
+    }
+
+    #[test]
     fn the_skipped_files_record_round_trips_capped_and_a_malformed_one_is_an_error() {
         let k = skips(SKIP_RECORD_CAP + 3);
         let d = k.description();
@@ -7433,6 +8547,12 @@ mod repo_tests {
     #[derive(Debug, Default)]
     struct Mem(std::sync::RwLock<BTreeMap<(String, String), (Id, bytes::Bytes)>>);
 
+    thread_local! {
+        /// Set: this thread's deletes are refused, as every repository but forget's, prune's and squash's refuses them
+        /// (`prune::Guarded`), and as a VM's create-only credentials do.
+        static MEM_REFUSES_DELETES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     fn key(tpe: FileType, id: &Id) -> (String, String) {
         (tpe.dirname().to_string(), id.to_hex().to_string())
     }
@@ -7473,12 +8593,12 @@ mod repo_tests {
             Ok(())
         }
         fn remove(&self, tpe: FileType, id: &Id, _cacheable: bool) -> RusticResult<()> {
+            if MEM_REFUSES_DELETES.with(std::cell::Cell::get) {
+                return Err(rustic_core::RusticError::new(rustic_core::ErrorKind::Backend, "Deletes are refused here (test)."));
+            }
             // (as create-only storage, the CLI's (#1044): every removal refused, with its code)
             if CREATE_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(s3::create_only_refusal(&id.to_hex()));
-            }
-            if FAIL_REMOVE.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(missing(id));
             }
             self.0.write().unwrap().remove(&key(tpe, id)).map(|_| ()).ok_or_else(|| missing(id))
         }
@@ -7486,8 +8606,6 @@ mod repo_tests {
 
     /// Mem refuses removals while set (tests holding serial() only).
     static CREATE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    /// Mem fails every removal (not as create-only storage) while set (tests holding serial() only).
-    static FAIL_REMOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// A new volume's config caps both pack kinds' targets at 64 MiB: the number itself, so changing it is a decision.
     #[test]
@@ -7620,8 +8738,8 @@ mod repo_tests {
         fn session(&self, head: Option<&str>, repo: Option<Repo>) -> Session<'_> {
             let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
                 repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
-                trees: Default::default() };
-            let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![] });
+                trees: Default::default(), forgotten: Default::default(), stored: Default::default() };
+            let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![], index_missing: false });
             let _ = s.head.set(HeadRef { head, etag: None });
             if let Some(r) = repo {
                 let _ = s.repo.set(r);
@@ -7723,6 +8841,36 @@ mod repo_tests {
     }
 
     #[test]
+    fn a_base_whose_root_head_does_not_list_is_outside_and_refused_with_its_class() {
+        let _serial = serial();
+        let v = Vol::new("base-outside");
+        let dir = v.tmp.join("f");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x"), b"one").unwrap();
+        let ix0: std::collections::BTreeSet<String> = v.repo().list_index_ids().unwrap().into_iter().collect();
+        let s1 = id(&v.backup(&dir, None).unwrap());
+        let ix1: std::collections::BTreeSet<String> = v.repo().list_index_ids().unwrap().into_iter().collect();
+        std::fs::write(dir.join("x"), b"two").unwrap();
+        let s2 = id(&v.backup(&dir, Some(&s1)).unwrap());
+        // (HEAD put back at s1: its list names push 1's index files only)
+        let head_list: Vec<String> = ix1.iter().cloned().collect();
+        assert!(ix1.len() > ix0.len());
+        let backends = rustic_core::RepositoryBackends::new(v.be.clone(), None);
+        let at_s1 = Repository::new_with_progress(&RepositoryOptions::default().no_cache(true), &backends, progress::JsonBars).unwrap()
+            .open(&Credentials::Masterkey(v.key.clone())).unwrap().to_indexed_from_ids(&head_list).unwrap();
+        let sn = |r: &Repo, id: &str| snapshot(r, id).unwrap();
+        assert!(!root_outside_index(&at_s1, &sn(&at_s1, &s1)).unwrap(), "HEAD's own snapshot is inside its list");
+        assert!(root_outside_index(&at_s1, &sn(&at_s1, &s2)).unwrap(), "a base pushed after the list was taken is outside it (the fork's error text pinned)");
+        assert!(!root_outside_index(&v.repo(), &sn(&v.repo(), &s2)).unwrap(), "with every index file loaded it is inside");
+        let e = base_not_in_head(&dir, &s2, &s1);
+        let stop = e.downcast_ref::<prune::Stop>().expect("a classed stop");
+        assert_eq!(stop.class, "base-not-in-head");
+        let m = e.to_string();
+        let (lossless, force) = (m.find("pull --to").expect("the lossless way out is named"), m.find("--force").expect("--force is named"));
+        assert!(lossless < force && m.contains("DISCARDING"), "the lossless way out first, --force's cost said: {m}");
+    }
+
+    #[test]
     fn a_first_push_whose_last_file_vanishes_before_the_walk_is_a_readable_empty_volume() {
         let _serial = serial();
         let v = Vol::new("vanish-first");
@@ -7752,13 +8900,14 @@ mod repo_tests {
         assert!(restored_by_index(&v.session(None, None), &dir, VOL).is_some());
         before_archive(|d| std::fs::remove_file(d.join("only")).unwrap());
         let _limit = Limit::set(u64::MAX, false);
-        let s2 = v.backup(&dir, Some(&s1)).unwrap();
+        // (with deletes refused, as on a VM and under the guarded backend: the push never needs one)
+        MEM_REFUSES_DELETES.with(|r| r.set(true));
+        let s2 = v.backup(&dir, Some(&s1));
+        MEM_REFUSES_DELETES.with(|r| r.set(false));
+        let s2 = s2.expect("the push succeeds without deleting anything");
         assert_eq!(v.entries(&id(&s2)), vec![]);
-        // (the first try's snapshot, with no /volume, is gone)
-        assert_eq!(v.snapshots(), 2);
-        for sn in v.repo().get_all_snapshots().unwrap() {
-            v.entries(&id(&sn));
-        }
+        // (the first try's snapshot, with no /volume, is left as an orphan for forget: s1, it and s2)
+        assert_eq!(v.snapshots(), 3);
     }
 
     /// (#1044 with #1093) the same empty walk on storage that refuses removals: the push still commits a readable empty
@@ -7767,13 +8916,6 @@ mod repo_tests {
     #[test]
     fn an_empty_walk_on_create_only_storage_commits_and_leaves_the_first_try() {
         empty_walk_with(&CREATE_ONLY, "vanish-create-only").expect("the push commits");
-    }
-
-    /// (#1172 review) any other failed removal still fails the push: nothing is committed.
-    #[cfg(unix)]
-    #[test]
-    fn an_empty_walk_whose_removal_fails_otherwise_fails_the_push() {
-        assert!(empty_walk_with(&FAIL_REMOVE, "vanish-remove-fails").is_err());
     }
 
     /// A trusted push whose only file vanishes before the walk, with `flag` set while it runs: the push's result; with
@@ -7937,8 +9079,139 @@ mod repo_tests {
         let r = e.downcast_ref::<FileReport>().expect("a per-file report");
         assert_eq!(r.kind, ReportKind::Skipped);
         assert!(!e.to_string().contains(&*v.tmp.to_string_lossy()), "the message names no folder: {e}");
-        assert!(!v.c.key_cache().with_extension("pushing").exists(), "no interrupted-upload marker");
+        assert!(!push_marker(&v.c, &std::fs::canonicalize(&dir).unwrap()).exists(), "no interrupted-upload marker");
         assert_eq!(v.snapshots(), 0);
+    }
+
+    #[test]
+    fn each_folder_has_its_own_push_marker_and_the_first_to_push_takes_over_an_older_versions() {
+        let _serial = serial();
+        let v = Vol::new("markers");
+        let (a, b) = (v.tmp.join("a"), v.tmp.join("b"));
+        private_dir(v.c.key_cache().parent().unwrap()).unwrap();
+        let old = v.c.key_cache().with_extension("pushing");
+        assert!(!push_marker(&v.c, &a).exists());
+        std::fs::write(&old, b"").unwrap();
+        let (ma, mb) = (push_marker(&v.c, &a), push_marker(&v.c, &b));
+        assert!(ma != mb && ma.exists() && !mb.exists() && !old.exists());
+        // (a folder that has its own leaves the older one for another)
+        std::fs::write(&ma, b"x").unwrap();
+        std::fs::write(&old, b"").unwrap();
+        assert_eq!(std::fs::read(push_marker(&v.c, &a)).unwrap(), b"x");
+        assert!(old.exists() && push_marker(&v.c, &b).exists() && !old.exists());
+        std::fs::remove_file(ma).unwrap();
+        std::fs::remove_file(mb).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod forget_flag_tests {
+    use super::*;
+
+    #[test]
+    fn show_policy_needs_no_volume_and_excludes_running_forget() {
+        let c = Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--json"]).unwrap();
+        assert!(matches!(c.cmd, Cmd::Forget { show_policy: Some(ref p), .. } if p == "home"));
+        assert!(c.json);
+        // (a forget that would delete still names its volume)
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "--policy", "home"]).is_err());
+        // (it never combines with rules or a prune)
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--prune"]).is_err());
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "home", "--keep-last", "9"]).is_err());
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "--show-policy", "yearly"]).is_err());
+    }
+
+    #[test]
+    fn a_missing_index_field_and_an_empty_list_parse_apart_and_both_are_refused() {
+        let head = |more: &str| parse_head(format!(r#"{{"snapshot":"{}","generation":1,"host":"h","time":0{more}}}"#, "a".repeat(64)).as_bytes()).unwrap();
+        let missing = head("");
+        let empty = head(r#","index":[]"#);
+        let listed = head(r#","index":["x"]"#);
+        assert!(missing.index_missing && missing.index.is_empty());
+        assert!(!empty.index_missing && empty.index.is_empty());
+        assert!(legacy_head(&missing) && legacy_head(&empty) && !legacy_head(&listed));
+        // (HEAD always writes the field, so what this CLI writes reads back as a list, never as missing)
+        assert!(!parse_head(&serde_json::to_vec(&empty).unwrap()).unwrap().index_missing);
+    }
+
+    #[test]
+    fn the_publish_bound_is_the_default_grace_less_its_margin() {
+        // (the push's bound and prune's default grace are one value: --grace's default parses to it)
+        assert_eq!(retention::parse_duration(DEFAULT_GRACE).unwrap(), retention::GRACE_DEFAULT);
+        assert!(PUBLISH_AGE_MARGIN >= 3600 && PUBLISH_AGE_MARGIN < retention::GRACE_DEFAULT / 2);
+    }
+
+    #[test]
+    fn a_pack_a_writer_may_newly_name_is_never_one_a_default_prune_may_delete() {
+        // (a writer newly names a pack only through an index file it loaded under ORPHAN_REUSE_MAX_AGE, and publishes
+        //  only within GRACE_DEFAULT - PUBLISH_AGE_MARGIN of the oldest such pack (publish_refusal); a prune deletes
+        //  only packs older than its grace, on the same server clock. So at the publish the pack is younger than any
+        //  prune may delete, by a margin)
+        assert!(ORPHAN_REUSE_MAX_AGE + PUBLISH_AGE_MARGIN < retention::GRACE_DEFAULT);
+        let ages = retention::Ages { grace: retention::GRACE_DEFAULT, lock_age: 0, immediate: false, no_push_in_flight: false };
+        let now = jiff::Timestamp::from_second(2_000_000_000).unwrap();
+        for age in [ORPHAN_REUSE_MAX_AGE, retention::GRACE_DEFAULT - PUBLISH_AGE_MARGIN, retention::GRACE_DEFAULT] {
+            let m = jiff::Timestamp::from_second(now.as_second() - age).unwrap();
+            assert!(!ages.may_delete(Some(m), now), "a pack {age} s old may not be deleted by a default prune");
+        }
+        let m = jiff::Timestamp::from_second(now.as_second() - retention::GRACE_DEFAULT - 1).unwrap();
+        assert!(ages.may_delete(Some(m), now), "past the grace it may");
+    }
+
+    #[test]
+    fn an_addition_that_is_not_this_commands_own_is_refused() {
+        let usable: std::collections::BTreeSet<String> = ["own".to_string()].into_iter().collect();
+        let (own, other) = ("own".to_string(), "someone-else".to_string());
+        assert_eq!(addition_not_ours(&[&own], &usable), None);
+        assert_eq!(addition_not_ours(&[&own, &other], &usable), Some(&other));
+        assert_eq!(addition_not_ours(&[], &usable), None);
+    }
+
+    #[test]
+    fn the_new_head_list_never_names_a_written_file_left_out_of_the_load() {
+        let base = vec!["h1".to_string(), "h2".to_string()];
+        let listed: Vec<String> = ["h1", "h2", "own", "repair-loaded", "repair-rejected"].iter().map(|x| x.to_string()).collect();
+        // (usable: the backup's own file and the repair file the load used; the rejected one isn't in it)
+        let usable: std::collections::BTreeSet<String> = ["own", "repair-loaded", "gone"].iter().map(|x| x.to_string()).collect();
+        let v = publish_list(&base, &usable, &listed);
+        assert_eq!(v, vec!["h1", "h2", "own", "repair-loaded"]);
+        assert!(!v.contains(&"repair-rejected".to_string()) && !v.contains(&"gone".to_string()));
+        // (and the rejected set is what usable_written leaves out)
+        reject_index(["repair-rejected-x".to_string()]);
+        assert!(!usable_written().contains("repair-rejected-x"));
+    }
+
+    #[test]
+    fn a_short_grace_or_immediate_needs_no_push_in_flight() {
+        // (--immediate alone is refused: it says no writer can be mid-push only with --no-push-in-flight)
+        assert!(Cli::try_parse_from(["sb-cloud", "prune", "v1", "--immediate"]).is_err());
+        assert!(Cli::try_parse_from(["sb-cloud", "prune", "v1", "--no-push-in-flight"]).is_err());
+        let ok = Cli::try_parse_from(["sb-cloud", "prune", "v1", "--immediate", "--no-push-in-flight"]).unwrap();
+        let Cmd::Prune { d, .. } = ok.cmd else { panic!("prune") };
+        assert!(d.ages().is_ok());
+        // (a grace under the default: refused, unless no writer can be mid-push)
+        let c = Cli::try_parse_from(["sb-cloud", "prune", "v1", "--grace", "1h"]).unwrap();
+        let Cmd::Prune { d, .. } = c.cmd else { panic!("prune") };
+        assert!(d.ages().unwrap_err().to_string().contains("--no-push-in-flight"));
+        let c = Cli::try_parse_from(["sb-cloud", "prune", "v1", "--grace", "1h", "--immediate", "--no-push-in-flight"]).unwrap();
+        let Cmd::Prune { d, .. } = c.cmd else { panic!("prune") };
+        assert_eq!(d.ages().unwrap().grace, 3600);
+        // (the default and longer: as before)
+        let c = Cli::try_parse_from(["sb-cloud", "prune", "v1", "--grace", "72h"]).unwrap();
+        let Cmd::Prune { d, .. } = c.cmd else { panic!("prune") };
+        assert!(d.ages().is_ok());
+    }
+
+    #[test]
+    fn no_lock_age_keeps_the_grace_and_excludes_a_lock_age() {
+        let c = Cli::try_parse_from(["sb-cloud", "forget", "v1", "--policy", "home", "--no-lock-age", "--prune"]).unwrap();
+        let Cmd::Forget { d, .. } = c.cmd else { panic!("forget") };
+        let a = d.ages().unwrap();
+        assert_eq!(a.lock_age, 0);
+        assert_eq!(a.grace, retention::parse_duration(DEFAULT_GRACE).unwrap());
+        assert_eq!(a.grace, 48 * 3600);
+        assert!(a.threshold() >= 48 * 3600, "the grace still protects a push in flight");
+        assert!(Cli::try_parse_from(["sb-cloud", "forget", "v1", "--policy", "home", "--no-lock-age", "--lock-age", "7d"]).is_err());
     }
 }
 

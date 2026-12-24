@@ -120,6 +120,8 @@ jobs:
           rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
       - run: sudo scripts/apt-install.sh musl-tools && rustup target add x86_64-unknown-linux-musl
       - run: sudo scripts/pin-binutils.sh
+      # (a commit from before that script: the image's own gcc-13, which the build refuses if it is another)
+      - run: if [ -e scripts/pin-gcc.sh ]; then sudo scripts/pin-gcc.sh; fi
       - run: cargo fetch --locked --manifest-path cloud/Cargo.toml
       - name: Unit tests, static too
         shell: bash

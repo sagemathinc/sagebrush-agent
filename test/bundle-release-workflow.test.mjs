@@ -158,7 +158,7 @@ test("engine: read-only, the event's commit on main, built twice and compared, e
   assert.ok(c.includes('scripts/backup-static-check-test.sh "$RUNNER_TEMP/backup-1"'));
   // (the same recipe as CI's backup-release job)
   const ci = fs.readFileSync(new URL("../.github/workflows/test.yml", import.meta.url), "utf8");
-  for (const l of ["rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0", "sudo scripts/pin-binutils.sh", "cargo fetch --locked --manifest-path backup/Cargo.toml"]) {
+  for (const l of ["rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0", "sudo scripts/pin-binutils.sh", "sudo scripts/pin-gcc.sh", "cargo fetch --locked --manifest-path backup/Cargo.toml"]) {
     assert.ok(ci.includes(l) && c.includes(l), l);
   }
   assert.match(e, /\n      sha256: \$\{\{ steps\.engine\.outputs\.sha256 \}\}\n/);

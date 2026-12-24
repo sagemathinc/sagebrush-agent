@@ -393,7 +393,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   lease. It does that between its steps, and can still finish the step it is in.
 - **`--apply`** moves HEAD with the same conditional PUT as a push (exit 3 if HEAD changed meanwhile). The new
   generation is one more than HEAD's own (when it can be read), every recorded one (also one that can still be read in a damaged
-  record) and the depth of every snapshot. If the storage refuses to write `LAST_EDIT`, the repair has a record of its own in `bases/`. The new HEAD
+  record) and the depth of every snapshot; a HEAD that only gets its index list moves in the same way, and
+  `later_recorded` names a later version that a record has, if HEAD was put back to an earlier one. If the storage refuses to write `LAST_EDIT`, the repair has a record of its own in `bases/`. The new HEAD
   lists the covering set: the index files, all of whose packs are stored, that hold what the volume's snapshots
   need (all but those this repair rejected). A needed blob no such file holds stops it with `error` `index-damaged`
   (exit 1), dry run and `--apply` alike, nothing written. (An index file that can't be read stops it too, `read-failed`, before any candidate is judged: it might hold what
@@ -430,6 +431,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
     `choose_more` (up to 100 others, not checked, of `choose_more_total`);
     `chosen` isn't there then;
   - `part_snapshots` (how many there are);
+  - `later_recorded` (`snapshot`, `generation`): see above, only for a HEAD without an index list;
   - `index_source` (`covering` once a list was built), `covering_id` (sha256 of the sorted ids, one per line),
     `covering_count` and `covering_index`;
   - `would_set` (a dry run) or `head` (applied);
@@ -657,10 +659,15 @@ Only `--immediate`, after a lift, drops a forgotten snapshot's blobs while its f
   taken over by CAS on its ETag), and a run that loses it stops before deleting more: it is checked (renewed) after the
   compare-and-swap, before each index-file delete, after the re-list and before each pack delete; once lost, nothing
   more is deleted and everything left is kept, exit 3 (`error` `lease-lost`). A second `--apply` meanwhile
-  exits 1 with `error: lease-held`. (After one that was killed, see "Repairing HEAD".) A dry run takes none.
+  exits 1 with `error: lease-held`. (After one that was killed, see "Repairing HEAD".) A dry run takes none. A run that is
+  done doesn't delete the lease but marks it `released`, by CAS, and the next one takes it at once: a delete could take away
+  the lease of another run that had taken over an expired one meanwhile.
+- A prune reads each index file it wrote back from the storage before HEAD names it. One that is gone or holds other bytes
+  stops it: exit 3 (`new-index-unread`), HEAD as it was, no index file or pack deleted. `new_index_unread` names the file; one that holds
+  other bytes has to be deleted before the next prune (nothing names it).
 - `--max-unused P` (default 5%): the unused space tolerated in kept packs. After a squash it is 0 for every prune
-  until one finishes with no pack too young (`purge` in the forgotten list), so no kept pack still holds a dropped
-  blob.
+  until one finishes with no pack too young, no index file it replaced left behind, and no dropped version's file that still keeps its data (`purge` in the
+  forgotten list), so no kept pack still holds a dropped blob.
 
 **What the person is told:** "removed now" only when nothing of it remains, else "removed from history now; the
 bytes stay in storage, readable only with this volume's password, at least until DATE (then a prune deletes them,
@@ -693,7 +700,7 @@ the plain layout). When #1044 lands, the lock age and the repository's keys come
 files deleted, kept by reason, `head_index_updated`), `snapshot_files_deleted`, `snapshot_files_refused`, `removal`
 (`state`: `removed` or `hidden`, `bytes_until`), and `repository_bytes` after the run (for billing). No paths and no
 raw errors: a failure's `error` is a fixed class (`history-orphaned`, `lease-held`, `lease-refused`, `lease-lost`, `forgotten-list`, `server-clock`,
-`stale`, `nothing-pushed`, `prune-failed`, `delete-failed`, `snapshots-unreadable`, `rescue-unverified`, `relist-inconclusive`,
+`stale`, `nothing-pushed`, `prune-failed`, `delete-failed`, `snapshots-unreadable`, `rescue-unverified`, `new-index-unread`, `relist-inconclusive`,
 `reclaim-inconclusive`, `usage`, else
 `failed`), the message on stderr. If the initial retention scan can't read a snapshot file (read, decrypted or parsed),
 forget, prune and squash exit 3 with `snapshots-unreadable` before producing a plan or changing retained data (with

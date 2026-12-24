@@ -241,11 +241,10 @@ fn new_head_list(head_index: &[String], written: &[String], retired: &BTreeSet<S
 
 /// Which of the index files a prune would retire (`retiring`) must stay: a retired file stays unless every pack it names
 /// that stays (isn't in `packs_going`) is named by a file in the new list: HEAD's (`head_index`) less those retired, or
-/// one of this prune's own (`own_packs`). One whose packs weren't recorded (`index_packs` has no entry) stays; if one
-/// of this prune's own files couldn't be read (`unreadable_own`), all stay. Keeping one can make another covered, so
-/// it runs to a fixed point (it shrinks the retired set each round, so it ends).
+/// one of this prune's own (`own_packs`). One whose packs weren't recorded (`index_packs` has no entry) stays. Keeping one can
+/// make another covered, so it runs to a fixed point (it shrinks the retired set each round, so it ends).
 fn still_needed_index(retiring: &BTreeSet<String>, head_index: &[String], index_packs: &BTreeMap<String, BTreeSet<String>>,
-                      own_packs: &BTreeMap<String, BTreeSet<String>>, unreadable_own: bool, packs_going: &BTreeSet<String>)
+                      own_packs: &BTreeMap<String, BTreeSet<String>>, packs_going: &BTreeSet<String>)
                       -> BTreeSet<String> {
     let mut going = retiring.clone();
     let mut kept = BTreeSet::new();
@@ -255,8 +254,8 @@ fn still_needed_index(retiring: &BTreeSet<String>, head_index: &[String], index_
                 .any(|f| index_packs.get(f).is_some_and(|ps| ps.contains(p)))
                 || own_packs.values().any(|ps| ps.contains(p))
         };
-        let uncovered: Vec<String> = going.iter().filter(|g| unreadable_own
-            || index_packs.get(*g).map_or(true, |ps| ps.iter().any(|p| !packs_going.contains(p) && !covers(p))))
+        let uncovered: Vec<String> = going.iter()
+            .filter(|g| index_packs.get(*g).map_or(true, |ps| ps.iter().any(|p| !packs_going.contains(p) && !covers(p))))
             .cloned().collect();
         if uncovered.is_empty() {
             return kept;
@@ -341,6 +340,9 @@ struct GateState {
     /// The volume's lease was lost after the compare-and-swap (it expired, and someone else took it): nothing more
     /// is deleted, exit 3.
     lease_lost: bool,
+    /// One of this prune's own index files isn't stored as it was written: HEAD wasn't moved and nothing was deleted, exit 3.
+    /// (Which one, and why.)
+    own_unread: Option<(String, String)>,
     /// The re-check right before the pack deletes couldn't be done (index/ or HEAD unreadable, HEAD malformed): every
     /// pack was kept, exit 3.
     inconclusive: bool,
@@ -452,6 +454,15 @@ impl Gate {
         Some(out)
     }
 
+    /// An error unless index file `id` is stored with the bytes that its id is the hash of (read from the storage: the
+    /// repository's own read can come from this machine's cache, which has what was written).
+    fn stored_index(&self, id: &str) -> Result<()> {
+        use sha2::Digest;
+        let b = rt().block_on(self.op.read(&format!("repo/index/{id}"))).map_err(|e| anyhow!("repo/index/{id} can't be read: {}", e.kind()))?;
+        let hash = hex::encode(sha2::Sha256::digest(b.to_vec()));
+        if hash == id { Ok(()) } else { Err(anyhow!("repo/index/{id} holds other bytes: nothing names it, so delete it first")) }
+    }
+
     /// A remaining index file (one that was there before the prune and wasn't deleted) names the pack.
     fn named(&self, st: &GateState, hex: &str) -> bool {
         self.index_packs.iter().any(|(ix, packs)| !st.deleted_index.contains(ix) && packs.contains(hex))
@@ -501,13 +512,26 @@ impl Gate {
         // (a retired index file is retired only if every pack it names that stays is named by a file in the new list (the
         //  replaced HEAD's less the retired, plus this prune's own): the plan sees every listed index file, and one no
         //  HEAD names (a crashed earlier run's, never published) must never stand in for files HEAD names. One that
-        //  isn't covered stays in the list, and stays. A file of this prune's own that can't be read: nothing retired)
+        //  isn't covered stays in the list, and stays)
+        // (tests: this prune's index files written, not yet read back)
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_OWN_INDEX_READ");
+        // (each of this prune's own must be stored as it was written before HEAD may name it: one that is gone, or holds
+        //  other bytes, would make HEAD's list one that no reader can load. HEAD stays as it is then, and nothing is deleted)
         let mut own: BTreeMap<String, IndexRead> = BTreeMap::new();
-        let mut unreadable_own = false;
-        for w in st.written_index.iter() {
-            match read_index(w) {
-                Ok(r) => { own.insert(w.clone(), r); }
-                Err(_) => unreadable_own = true,
+        for w in st.written_index.clone() {
+            match self.stored_index(&w).and_then(|()| read_index(&w)) {
+                Ok(r) => { own.insert(w, r); }
+                Err(e) => {
+                    st.own_unread = Some((w, e.to_string()));
+                    for (hex, key) in pending_index {
+                        st.deleted_index.remove(&hex);
+                        self.keep(&mut st, "index", &key, "new-index-unread");
+                    }
+                    for (_, key) in pending {
+                        self.keep(&mut st, "pack", &key, "new-index-unread");
+                    }
+                    return Ok(None);
+                }
             }
         }
         let retiring: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
@@ -532,7 +556,7 @@ impl Gate {
         }
         let packs_going: BTreeSet<String> = pending.iter().map(|(h, _)| h.clone()).collect();
         let own_packs = coverage_packs(&own, &outside);
-        let still_needed = still_needed_index(&retiring, &head.index, &self.index_packs, &own_packs, unreadable_own, &packs_going);
+        let still_needed = still_needed_index(&retiring, &head.index, &self.index_packs, &own_packs, &packs_going);
         let (keep, pending_index): (Vec<(String, String)>, Vec<(String, String)>) =
             pending_index.into_iter().partition(|(h, _)| still_needed.contains(h));
         for (hex, key) in keep {
@@ -1053,6 +1077,9 @@ struct LeaseBody {
     host: String,
     /// Seconds after its LastModified (the server's clock) that the lease expires.
     ttl: i64,
+    /// Its holder is done: it is free at once.
+    #[serde(default)]
+    released: bool,
 }
 
 /// One forget, prune or squash per volume at a time.
@@ -1061,16 +1088,16 @@ pub(crate) struct Lease {
     etag: Mutex<String>,
 }
 
-fn lease_body() -> Vec<u8> {
+fn lease_body(released: bool) -> Vec<u8> {
     use sha2::Digest;
     let seed = format!("{:?}{}{}", std::time::SystemTime::now(), std::process::id(), host());
     let nonce = hex::encode(&sha2::Sha256::digest(seed.as_bytes())[..12]);
-    serde_json::to_vec(&LeaseBody { nonce, host: host(), ttl: LEASE_TTL }).unwrap()
+    serde_json::to_vec(&LeaseBody { nonce, host: host(), ttl: LEASE_TTL, released }).unwrap()
 }
 
 impl Lease {
     fn take(op: &opendal::Operator, clock: &Clock) -> Result<Lease> {
-        let body = lease_body();
+        let body = lease_body(false);
         for _ in 0..3 {
             let r = rt().block_on(async { op.write_with(LEASE, body.clone()).if_not_exists(true).await });
             match r {
@@ -1084,16 +1111,17 @@ impl Lease {
                      be run by the volume's owner or the hub. Nothing was done")),
                 Err(e) => return Err(anyhow!("the prune lease couldn't be written: {}", e.kind())),
             }
-            // (held: taken over only once expired, by CAS on the ETag read)
+            // (there already: taken over by CAS on the ETag read, only once it is released or expired)
             let (etag, modified) = match lease_etag(op) {
                 Ok(x) => x,
-                Err(_) => continue, // (released meanwhile)
+                Err(_) => continue, // (deleted by hand meanwhile)
             };
-            let ttl = rt().block_on(async { op.read_with(LEASE).if_match(&etag).await }).ok()
-                .and_then(|b| serde_json::from_slice::<LeaseBody>(&b.to_vec()).ok())
-                .map(|l| l.ttl.clamp(60, 24 * 3600)).unwrap_or(LEASE_TTL);
+            let old = rt().block_on(async { op.read_with(LEASE).if_match(&etag).await }).ok()
+                .and_then(|b| serde_json::from_slice::<LeaseBody>(&b.to_vec()).ok());
+            let released = old.as_ref().is_some_and(|l| l.released);
+            let ttl = old.map(|l| l.ttl.clamp(60, 24 * 3600)).unwrap_or(LEASE_TTL);
             let expires = modified.map(|m| m.as_second() + ttl);
-            if expires.is_some_and(|x| clock.now().as_second() > x) {
+            if released || expires.is_some_and(|x| clock.now().as_second() > x) {
                 match rt().block_on(async { op.write_with(LEASE, body.clone()).if_match(&etag).await }) {
                     Ok(m) => {
                         let etag = match m.etag() { Some(e) => e.to_string(), None => lease_etag(op)?.0 };
@@ -1112,7 +1140,7 @@ impl Lease {
     /// Still ours, renewed (its expiry moved on): before each delete phase.
     fn renew(&self) -> Result<()> {
         let mut etag = self.etag.lock().unwrap();
-        match rt().block_on(async { self.op.write_with(LEASE, lease_body()).if_match(&etag).await }) {
+        match rt().block_on(async { self.op.write_with(LEASE, lease_body(false)).if_match(&etag).await }) {
             Ok(m) => {
                 *etag = match m.etag() { Some(e) => e.to_string(), None => lease_etag(&self.op)?.0 };
                 Ok(())
@@ -1120,11 +1148,12 @@ impl Lease {
             Err(_) => Err(stop("lease-lost", "the volume's lease was taken over (it expired?); stopped before deleting or writing anything more")),
         }
     }
+    /// Let go: marked released, by CAS, so that one taken over meanwhile (it had expired) stays its new holder's. A delete
+    /// can't be made conditional on every store, and one sent after a check could take the next holder's away.
     fn release(&self) {
         let etag = self.etag.lock().unwrap().clone();
-        if lease_etag(&self.op).is_ok_and(|(e, _)| e == etag) {
-            let _ = rt().block_on(self.op.delete(LEASE));
-        }
+        test_pause("SBCLOUD_TEST_PAUSE_IN_LEASE_RELEASE");
+        let _ = rt().block_on(async { self.op.write_with(LEASE, lease_body(true)).if_match(&etag).await });
     }
 }
 
@@ -1174,7 +1203,7 @@ fn lease_etag(op: &opendal::Operator) -> Result<(String, Option<jiff::Timestamp>
 // ---------- reading the volume ----------
 
 /// Every object under `dir` (recursive): its key under the volume's prefix, LastModified and size.
-fn list_meta(op: &opendal::Operator, dir: &str) -> Result<Vec<(String, Option<jiff::Timestamp>, u64)>> {
+pub(crate) fn list_meta(op: &opendal::Operator, dir: &str) -> Result<Vec<(String, Option<jiff::Timestamp>, u64)>> {
     rt().block_on(async {
         let entries = match op.list_with(dir).recursive(true).await {
             Ok(v) => v,
@@ -1343,7 +1372,15 @@ pub(crate) fn run(s: &Session, keep: Keep, o: &Opts, out: &mut Out) -> Result<i3
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let code = run_leased(s, keep, o, &clock, lease.as_ref(), out)?;
         // (the reclaim runs under the same lease, and only after a prune that finished cleanly)
-        if o.reclaim && code == 0 { reclaim(s, o, &clock, lease.as_ref(), out) } else { Ok(code) }
+        if !o.reclaim || code != 0 {
+            return Ok(code);
+        }
+        let code = reclaim(s, o, &clock, lease.as_ref(), out);
+        // (what is stored now, also when it stopped after some deletes)
+        if o.apply {
+            out.put("repository_bytes", repo_bytes(&s.op).ok());
+        }
+        code
     }));
     if let Some(l) = lease {
         l.release();
@@ -1738,6 +1775,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             Err(e) if refused(&e) => refused_files.push(id.clone()),
             Err(e) => return Err(stop("delete-failed", format!("deleting a snapshot file failed ({}); the repository is readable, run again", e.kind()))),
         }
+        if deleted.len() == 1 {
+            // (tests: one snapshot file deleted, the others not yet)
+            test_pause("SBCLOUD_TEST_PAUSE_AFTER_FIRST_SNAPSHOT_DELETE");
+        }
     }
     // (tombstones of files that are gone: dropped)
     let gone: BTreeSet<String> = deleted.iter().cloned()
@@ -1755,7 +1796,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let mut code = 0;
     if prune {
         lease.renew()?;
-        let popts = prune_options(o, &ages, purge, live_dropped(&deleted.iter().cloned().collect()))?;
+        let dropped = live_dropped(&deleted.iter().cloned().collect());
+        // (a forgotten version whose file is still stored, and which this prune keeps the data of)
+        let held = written.forgotten.iter().any(|t| listed.contains_key(&t.id) && !dropped.iter().any(|d| d.to_hex().to_string() == t.id));
+        let popts = prune_options(o, &ages, purge, dropped)?;
         let (packs, sizes) = pack_ages(&s.op)?;
         let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, clock.now())).count();
         let index = list_meta(&s.op, "repo/index/")?;
@@ -1808,7 +1852,14 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         r.map_err(|e| stop("prune-failed", format!("the prune stopped ({e}); the repository is readable, run again")))?;
         // (unused packs are marked, and deleted only by a later run, unless --immediate)
         pending |= !st.packs_kept.is_empty() || !popts.instant_delete || left_unused;
-        if st.inconclusive && !st.lease_lost && !st.head_moved {
+        if let Some((id, why)) = st.own_unread.clone() {
+            drop(st);
+            out.put("error", "new-index-unread");
+            out.put("new_index_unread", id);
+            crate::say_err(&format!("sb-cloud: an index file this prune wrote isn't stored as it was written ({why}): HEAD wasn't moved, \
+                and no index file or pack was deleted; run it again"));
+            code = 3;
+        } else if st.inconclusive && !st.lease_lost && !st.head_moved {
             drop(st);
             out.put("error", "relist-inconclusive");
             out.say("index/ or HEAD couldn't be read (or HEAD is malformed) right before the pack deletes: every pack was kept; run again");
@@ -1821,9 +1872,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         } else if st.head_moved {
             drop(st);
             code = head_moved(out, "the snapshot files and the index were handled; packs were kept for the next run");
-        } else if written.purge && young == 0 && st.packs_kept.is_empty() {
-            // (the purge a squash left is done: this prune repacked with max-unused 0, and no pack was too young for
-            //  it; else the next prune repacks with max-unused 0 again)
+        } else if written.purge && young == 0 && st.packs_kept.is_empty() && !held && st.index_kept.keys().all(|k| *k == "not-in-head") {
+            // (the purge a squash left is done: this prune repacked with max-unused 0, no pack was too young for it,
+            //  no dropped version's file still kept data, and no index file it replaced is left to name a pack live; else the next prune repacks with max-unused 0 again)
             drop(st);
             let (cur, etag) = read_forgotten(&s.op)?;
             forgotten_update(&s.op, etag, cur, |f| f.purge = false)?;
@@ -1831,7 +1882,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     } else {
         pending = true;
     }
-    say_removal(cmd, &ages, clock.now(), n_forget + lost.len() > 0, !pending, out);
+    // (one that this run would have forgotten, and that a folder or the Trash named meanwhile, wasn't removed)
+    let back = forgotten_now.iter().filter(|id| rescued.contains(*id)).count();
+    say_removal(cmd, &ages, clock.now(), n_forget - back + lost.len() > 0, !pending, out);
     out.put("repository_bytes", repo_bytes(&s.op)?);
     Ok(code)
 }
@@ -1992,31 +2045,30 @@ mod tests {
         let going = set(&["p2"]);
         let none: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         // (p1 named by nothing that stays: a is kept)
-        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &none, false, &going), set(&["a"]));
+        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &none, &going), set(&["a"]));
         // (the control: this prune's own new file names p1: a is retired)
         let mut own: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         own.insert("w".into(), set(&["p1"]));
-        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &own, false, &going), BTreeSet::new());
+        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &own, &going), BTreeSet::new());
         // (b, which stays, names p1: a is retired)
         packs.insert("b".into(), set(&["p1", "p3"]));
-        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &none, false, &going), BTreeSet::new());
+        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &none, &going), BTreeSet::new());
         // (b is retired too: then nothing that stays names p1 or p3, both kept)
-        assert_eq!(still_needed_index(&set(&["a", "b"]), &head, &packs, &none, false, &going), set(&["a", "b"]));
-        // (a file with no recorded packs stays; an unreadable own file keeps every retired one)
-        assert_eq!(still_needed_index(&set(&["c"]), &head, &packs, &own, false, &going), set(&["c"]));
-        assert_eq!(still_needed_index(&set(&["a"]), &head, &packs, &own, true, &going), set(&["a"]));
+        assert_eq!(still_needed_index(&set(&["a", "b"]), &head, &packs, &none, &going), set(&["a", "b"]));
+        // (a file with no recorded packs stays)
+        assert_eq!(still_needed_index(&set(&["c"]), &head, &packs, &own, &going), set(&["c"]));
         // (two retired files covering only each other: both uncovered in the same round, both kept)
         packs.insert("a".into(), set(&["p1", "p4"]));
         packs.insert("c".into(), set(&["p4"]));
         let head2 = vec!["a".to_string(), "c".to_string()];
-        assert_eq!(still_needed_index(&set(&["a", "c"]), &head2, &packs, &none, false, &going), set(&["a", "c"]));
+        assert_eq!(still_needed_index(&set(&["a", "c"]), &head2, &packs, &none, &going), set(&["a", "c"]));
         // (a later round: a kept in the first (p1 uncovered) makes c, which a covers, retireable in the second)
         let head3 = vec!["a".to_string(), "c".to_string()];
         packs.insert("a".into(), set(&["p1", "p4"]));
         packs.insert("c".into(), set(&["p4"]));
         let mut own2: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         own2.insert("w".into(), set(&["p4"]));
-        assert_eq!(still_needed_index(&set(&["a", "c"]), &head3, &packs, &own2, false, &going), set(&["a"]));
+        assert_eq!(still_needed_index(&set(&["a", "c"]), &head3, &packs, &own2, &going), set(&["a"]));
         // (the last file of HEAD's list retired: its live pack covered only by this prune's own file's MARKED
         //  (to-be-deleted) packs, which the caller counts as named: retired; not covered: kept)
         let headl = vec!["l".to_string()];
@@ -2024,8 +2076,8 @@ mod tests {
         pl.insert("l".into(), set(&["q1"]));
         let mut marked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         marked.insert("w".into(), set(&["q1"]));
-        assert_eq!(still_needed_index(&set(&["l"]), &headl, &pl, &marked, false, &BTreeSet::new()), BTreeSet::new());
-        assert_eq!(still_needed_index(&set(&["l"]), &headl, &pl, &none, false, &BTreeSet::new()), set(&["l"]));
+        assert_eq!(still_needed_index(&set(&["l"]), &headl, &pl, &marked, &BTreeSet::new()), BTreeSet::new());
+        assert_eq!(still_needed_index(&set(&["l"]), &headl, &pl, &none, &BTreeSet::new()), set(&["l"]));
     }
 
     #[test]
@@ -2117,14 +2169,14 @@ mod tests {
         let mut ip: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         ip.insert("win".into(), set(&["pw"]));
         ip.insert("lose".into(), set(&["q"]));
-        assert_eq!(still_needed_index(&set(&["win"]), &head, &ip, &coverage_packs(&own, &outside), false, &BTreeSet::new()),
+        assert_eq!(still_needed_index(&set(&["win"]), &head, &ip, &coverage_packs(&own, &outside), &BTreeSet::new()),
                    set(&["win"]));
         // (controls: no file outside HEAD: nothing held, the marked pack covers, "win" retires)
         let mut alone = listed.clone();
         alone.remove("lose");
         let none_out = copies_outside_head(&head, &set(&["win"]), &alone, &none, &marked_pw);
         assert_eq!(none_out, BTreeSet::new());
-        assert_eq!(still_needed_index(&set(&["win"]), &head, &ip, &coverage_packs(&own, &none_out), false, &BTreeSet::new()),
+        assert_eq!(still_needed_index(&set(&["win"]), &head, &ip, &coverage_packs(&own, &none_out), &BTreeSet::new()),
                    BTreeSet::new());
         // (x copied into a pack this prune's file names live: visible, nothing held)
         assert_eq!(copies_outside_head(&head, &set(&["win"]), &listed, &bl(&[("n", &["x"])]), &marked_pw), BTreeSet::new());

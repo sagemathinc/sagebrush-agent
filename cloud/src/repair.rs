@@ -1125,6 +1125,9 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         }
         RawHead::Parsed { etag, head } => (Some(etag.clone()), Some(head.generation), Some(head.clone())),
     };
+    // (later than HEAD's own, every recorded one and the depth of every snapshot: HEAD can have been put back by hand)
+    let next_generation = || old_generation.unwrap_or(0).max(max_depth).max(records.last()).checked_add(1)
+        .ok_or_else(|| anyhow!("HEAD's generation can't go higher"));
     let mut tried: BTreeMap<String, rustic_core::SnapshotVerification> = BTreeMap::new();
     if let Some(h) = &head_snapshot {
         // (what the verdict below was verified against: HEAD's own list, or (a HEAD with none) the listing, which no
@@ -1204,7 +1207,13 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                             return Ok(code);
                         }
                         out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing", "index_source": src}));
-                        let new = Head { snapshot: h.snapshot.clone(), generation: h.generation.checked_add(1).ok_or_else(|| anyhow!("HEAD's generation can't go higher"))?, host: host(), time: now(), index, index_missing: false };
+                        let new = Head { snapshot: h.snapshot.clone(), generation: next_generation()?, host: host(), time: now(), index, index_missing: false };
+                        // (HEAD was put back to an earlier version: it stays there, and the later one is said)
+                        if let Some((id, g)) = records.at.iter().filter(|(id, g)| **g > h.generation && **id != h.snapshot).max_by_key(|(_, g)| **g) {
+                            out.say(format!("(a later version is recorded: {id}, generation {g}. HEAD stays at the one it names; if that is wrong, \
+                                run repair-head --apply --snapshot {id} after this)"));
+                            out.put("later_recorded", serde_json::json!({"snapshot": id, "generation": g}));
+                        }
                         if !apply {
                             out.say(format!("HEAD: generation {}, snapshot {}, verifies, but names no index list: --apply writes it \
                                              (the same snapshot, generation {})", h.generation, short(&h.snapshot), new.generation));
@@ -1212,20 +1221,10 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                             out.put("applied", false);
                             return Ok(0);
                         }
-                        if let Some(l) = &lease {
-                            l.renew()?;
-                        }
-                        race_head(&s.op);
                         // (on exactly the list-less HEAD read above: a writer that moved it meanwhile makes this exit 3,
                         //  with no retry from the listing)
-                        if !cas_head(&s.op, &new, etag.as_deref())? {
-                            out.put("applied", false);
-                            out.put("error", if expect.is_some() { "head_changed" } else { "stale" });
-                            crate::say_err(&format!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again."));
+                        if !move_head(s, &new, etag.as_deref(), lease.as_ref(), &records, &all_parents, expect.is_some(), out)? {
                             return Ok(3);
-                        }
-                        if let Err(e) = record_edit(&s.op, &new, None) {
-                            unrecorded(&e, out);
                         }
                         s.c.save_index_cache(&new.index);
                         out.say(format!("HEAD's index list written ({} index files; snapshot {}, generation {})", new.index.len(), short(&new.snapshot), new.generation));
@@ -1380,17 +1379,18 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         more.retain(|c| seen.insert(c.id.clone()));
     }
     if let Some(p) = pick {
-        // (the prefix is matched against every snapshot, a failed push's included: one it also names makes it ambiguous,
-        //  and one that names only such a snapshot is refused, #1094 Codex)
-        let named = cands.iter().filter(|c| c.id.starts_with(p)).count()
-            + incomplete.iter().chain(&parts).filter(|x| x.id.to_hex().to_string().starts_with(p)).count();
+        // (the prefix is matched against every snapshot stored, also those that are no candidate (a failed push's, a
+        //  forgotten one's), and every forgotten one: one it also names makes it ambiguous, and one that names only such
+        //  a snapshot is refused, #1094 and #1292 Codex)
+        let named = ids.iter().chain(forgotten.forgotten.iter().map(|t| &t.id)).filter(|id| id.starts_with(p)).collect::<BTreeSet<_>>().len();
         let matching: Vec<&Cand> = cands.iter().filter(|c| c.id.starts_with(p)).collect();
         let c = match (named, matching.as_slice()) {
             (1, [c]) => (*c).clone(),
-            (0, _) if forgotten.forgotten.iter().any(|t| t.id.starts_with(p)) => bail!("snapshot {p} was removed from history (forgotten); HEAD can't be set to it"),
+            (1, []) if forgotten.forgotten.iter().any(|t| t.id.starts_with(p)) => bail!("snapshot {p} was removed from history (forgotten); HEAD can't be set to it"),
             (0, _) => bail!("no snapshot {p} in the volume"),
             (1, []) if parts.iter().any(|x| x.id.to_hex().to_string().starts_with(p)) => bail!("snapshot {p} is a sub-path folder's own \
                 backup, with only that part of the volume: it can't be HEAD"),
+            (1, []) if no_volume.iter().any(|id| id.starts_with(p)) => bail!("snapshot {p} holds no /volume: it can't be HEAD"),
             (1, []) => bail!("snapshot {p} is from a push that failed (files it couldn't read are missing from it): it can't be HEAD"),
             (n, _) => bail!("{p} names {n} snapshots; give more of the id"),
         };
@@ -1464,8 +1464,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         bail!("the choice is ambiguous: {why_ask}. HEAD is left as it is; choose \
                one of {named} with `sb-cloud repair-head --apply --snapshot <id>` (without --apply it shows what that does)");
     }
-    let generation = old_generation.unwrap_or(0).max(max_depth).max(records.last()).checked_add(1)
-        .ok_or_else(|| anyhow!("HEAD's generation can't go higher"))?;
+    let generation = next_generation()?;
     // (the list covers every snapshot the volume holds but those this repair rejected (reported): HEAD goes back
     //  past them, and what only they need may be gone; everything else stays covered)
     let (index, dropped) = covering_or_rejected(s, &repo, &scan, &intact, &held, &cands, &depth, &c.id, &mut rejected, out)?;
@@ -1496,12 +1495,27 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
     }
+    if !move_head(s, &new, etag.as_deref(), lease.as_ref(), &records, &all_parents, expect.is_some(), out)? {
+        return Ok(3);
+    }
+    s.c.save_index_cache(&new.index);
+    out.say(format!("HEAD set to {} (generation {})", short(&c.id), generation));
+    out.put("applied", true);
+    out.put("head", &new);
+    Ok(0)
+}
+
+/// Moves HEAD to `new`, by CAS on `etag`, and records it: before (so that one stopped in between isn't undone by the next
+/// repair, which then asks) and after. False: HEAD had changed, or its lease is lost (an error); nothing was written.
+#[allow(clippy::too_many_arguments)]
+fn move_head(s: &Session, new: &Head, etag: Option<&str>, lease: Option<&prune::RepairLease>, records: &Recorded,
+             all_parents: &BTreeMap<String, Option<String>>, expected: bool, out: &mut Out) -> Result<bool> {
     // (what this leaves aside: what was made from the chosen one or from one that is gone, older clients' bases beside it, and
     //  records that can't be read)
-    let on: BTreeSet<String> = line(&all_parents, &c.id).into_iter().collect();
-    let made_from_it = all_parents.iter().filter(|(_, p)| p.as_ref() == Some(&c.id)).map(|(id, _)| id);
+    let on: BTreeSet<String> = line(all_parents, &new.snapshot).into_iter().collect();
+    let made_from_it = all_parents.iter().filter(|(_, p)| p.as_ref() == Some(&new.snapshot)).map(|(id, _)| id);
     let passed: BTreeSet<String> = records.passed.iter().chain(made_from_it).chain(&records.old).chain(records.unread.iter().map(|x| &x.1))
-        .map(String::as_str).chain(cut_off(&all_parents, &c.id, &records.removed)).filter(|id| !on.contains(*id)).map(str::to_string).collect();
+        .map(String::as_str).chain(cut_off(all_parents, &new.snapshot, &records.removed)).filter(|id| !on.contains(*id)).map(str::to_string).collect();
     // (said before HEAD moves: a repair that goes back to an earlier version and stops before it records that would be undone
     //  by the next one)
     //  (told apart from another run's of the same repair: the one that loses the race takes back its own only)
@@ -1526,7 +1540,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         Ok(()) => false,
         Err(e) if e.is::<Refused>() => {
             out.say(format!("(LAST_EDIT couldn't be written, so the repair is recorded in bases/: {})", redact::scrub(&format!("{e:#}"))));
-            record_beside(&s.op, &key, &new, false, &[&next], &passed).context("no record of the repair could be written; HEAD is left as it is")?;
+            record_beside(&s.op, &key, new, false, &[&next], &passed).context("no record of the repair could be written; HEAD is left as it is")?;
             true
         }
         Err(e) => return Err(e.context("LAST_EDIT couldn't be written; HEAD is left as it is")),
@@ -1534,7 +1548,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     // (HEAD wasn't moved by this run)
     let take_back = || {
         let _ = match beside {
-            true => record_beside(&s.op, &key, &new, false, &[], &passed),
+            true => record_beside(&s.op, &key, new, false, &[], &passed),
             false => edit_record(&s.op, |old| {
                 let mut v = old.clone();
                 v["next"].as_array_mut()?.retain(|n| *n != next);
@@ -1544,34 +1558,30 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     };
     // (tests: everything decided, HEAD not yet written; a forget or another repair may try to run here)
     crate::test_pause("SBCLOUD_TEST_PAUSE_REPAIR_BEFORE_CAS");
-    if let Some(l) = &lease {
+    if let Some(l) = lease {
         l.renew().inspect_err(|_| take_back())?;
     }
     race_head(&s.op);
     // (the write is conditional on exactly the version read above, the one --expect-head matched: no retry)
-    if !cas_head(&s.op, &new, etag.as_deref())? {
+    if !cas_head(&s.op, new, etag)? {
         take_back();
         out.put("applied", false);
-        out.put("error", if expect.is_some() { "head_changed" } else { "stale" });
+        out.put("error", if expected { "head_changed" } else { "stale" });
         crate::say_err(&format!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again."));
-        return Ok(3);
+        return Ok(false);
     }
     #[cfg(feature = "test-index-hooks")]
     if beside {
         test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECORD");
     }
     // (also where LAST_EDIT could be created before HEAD moved, and can't be replaced now)
-    let done = if beside { Ok(()) } else { record_edit(&s.op, &new, Some(passed.iter().cloned().collect())) };
+    let done = if beside { Ok(()) } else { record_edit(&s.op, new, Some(passed.iter().cloned().collect())) };
     let refused = done.as_ref().is_err_and(|e| e.is::<Refused>());
-    let done = if beside || refused { record_beside(&s.op, &key, &new, true, &[], &passed) } else { done };
+    let done = if beside || refused { record_beside(&s.op, &key, new, true, &[], &passed) } else { done };
     if let Err(e) = done {
         unrecorded(&e, out);
     }
-    s.c.save_index_cache(&new.index);
-    out.say(format!("HEAD set to {} (generation {})", short(&c.id), generation));
-    out.put("applied", true);
-    out.put("head", &new);
-    Ok(0)
+    Ok(true)
 }
 
 /// A repair's record where the storage refuses `LAST_EDIT`: what that would say, in `bases/` (its `base` keeps the version, as a

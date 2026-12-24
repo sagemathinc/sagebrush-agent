@@ -881,6 +881,8 @@ struct Session<'a> {
     trees: std::sync::OnceLock<TreesRepo>,
     /// The forgotten list (#1082), read when a command first walks history or names a past version.
     forgotten: std::sync::OnceLock<retention::Forgotten>,
+    /// The snapshots stored on the volume, listed when a command first walks history.
+    stored: std::sync::OnceLock<std::collections::BTreeSet<String>>,
 }
 
 impl<'a> Session<'a> {
@@ -898,7 +900,7 @@ impl<'a> Session<'a> {
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
                      head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default(),
-                     forgotten: Default::default() })
+                     forgotten: Default::default(), stored: Default::default() })
     }
     /// The repository at `want` or above: one already open (the highest), else the one opening in parallel if it is
     /// high enough, else opened now at `want`. Each is checked against HEAD's index ids (see `current`).
@@ -982,6 +984,15 @@ impl<'a> Session<'a> {
         }
         let (f, _) = prune::read_forgotten(&self.op)?;
         Ok(self.forgotten.get_or_init(|| f))
+    }
+    /// The snapshots stored on the volume. A removed one's file may linger in this machine's cache, so a walk through
+    /// history asks this first (one listing, not a request for each version).
+    fn stored(&self) -> Result<&std::collections::BTreeSet<String>> {
+        if let Some(l) = self.stored.get() {
+            return Ok(l);
+        }
+        let l = prune::list_meta(&self.op, &format!("{}snapshots/", repair::repo_dir_of(self.c)))?;
+        Ok(self.stored.get_or_init(|| l.iter().filter_map(|(k, _, _)| k.rsplit('/').next()).map(str::to_string).collect()))
     }
     /// Refuse a forgotten snapshot.
     fn not_forgotten(&self, id: &str) -> Result<()> {
@@ -5719,10 +5730,11 @@ fn history_step<S: rustic_core::Open>(s: &Session, repo: &Repository<S>, cur: &S
     let mut found: BTreeMap<String, SnapshotFile> = BTreeMap::new();
     let parent = cur.parent.map(|p| p.to_hex().to_string());
     let (next, gap) = retention::next_in_history(&cur.id.to_hex(), parent.as_deref(), &ids, &f.chain, &mut |id| {
-        match snapshot(repo, id) {
-            Ok(sn) => { found.insert(id.to_string(), sn); Ok(true) }
-            Err(e) => if repair::snapshot_exists(s, id)? { Err(e) } else { Ok(false) },
+        if !s.stored()?.contains(id) {
+            return Ok(false);
         }
+        found.insert(id.to_string(), snapshot(repo, id)?);
+        Ok(true)
     })?;
     Ok((next.map(|n| found.remove(&n).expect("read by the walk")), gap))
 }
@@ -6153,6 +6165,7 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     let i = trash.iter().rposition(|t| norm_rel(&t.path).is_ok_and(|p| p == rel)).ok_or_else(|| anyhow!("/{rel} is not in the Trash"))?;
     let entry = trash[i].clone();
     s.not_forgotten(&entry.snapshot)?;
+    stored(s, &entry.snapshot)?;
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (planning reads trees only; putting the path back needs the full index: `edit_tree_paths` checks the restored
     //  files' blobs and lengths)
@@ -7543,6 +7556,14 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, here: &MadeDir, out: &mut O
     Ok(())
 }
 
+/// Refuse a snapshot that isn't on the volume: a removed one's file may linger in this machine's cache.
+fn stored(s: &Session, id: &str) -> Result<()> {
+    if !repair::snapshot_exists(s, id)? {
+        bail!("snapshot {} isn't in the volume (removed from history?)", short(id));
+    }
+    Ok(())
+}
+
 /// A revision: HEAD, HEAD~N (along parents), base:DIR, or a full/short snapshot id.
 fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     with_trees!(s, repo => {
@@ -7554,6 +7575,7 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
         };
         if id != NO_BASE {
             s.not_forgotten(&id)?;
+            stored(s, &id)?;
             refuse_incomplete(s, &snapshot(repo, &id)?)?;
         }
         return Ok(id);
@@ -7571,11 +7593,8 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
             bail!("bad revision {rev}: use HEAD, HEAD~N, base:DIR or a snapshot id");
         }
         let id = repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string();
-        // (on the volume, not only in a local cache: a removed snapshot's file may linger in one)
         s.not_forgotten(&id)?;
-        if !repair::snapshot_exists(s, &id)? {
-            bail!("snapshot {} isn't in the volume (removed from history?)", short(&id));
-        }
+        stored(s, &id)?;
         id
     };
     s.not_forgotten(&id)?;
@@ -8719,7 +8738,7 @@ mod repo_tests {
         fn session(&self, head: Option<&str>, repo: Option<Repo>) -> Session<'_> {
             let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
                 repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
-                trees: Default::default(), forgotten: Default::default() };
+                trees: Default::default(), forgotten: Default::default(), stored: Default::default() };
             let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![], index_missing: false });
             let _ = s.head.set(HeadRef { head, etag: None });
             if let Some(r) = repo {

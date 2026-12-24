@@ -456,8 +456,7 @@ impl Conf {
             Some(t) => b.session_token(t),
             None => b,
         };
-        // (HTTP through the backup binary's own reqwest client, as its S3 backend does; with the time that a long HEAD needs)
-        let client = s3::http_client_within(self.plain_http(), HEAD_LONGEST).map_err(|e| anyhow!("HTTP client: {e}"))?;
+        let client = http_client(self.plain_http())?;
         let ctx = opendal::OperationContext::new()
             .with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client)));
         Ok(opendal::Operator::new(b)?.with_context(ctx))
@@ -736,6 +735,19 @@ fn committed_snapshots(c: &Conf) -> Result<bool> {
 /// The longest that a request for one of the volume's small objects may take, HEAD's too: enough for a HEAD of 100 MB (more
 /// than a million index files) at 10 kB/s.
 const HEAD_LONGEST: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
+
+/// The HTTP client for the volume's small objects. The rules of the backup binary's own, [`s3::http_client`]: no redirects, https only
+/// (but for a test's server on this machine), and reqwest's verified TLS with the system's roots. But a request may take up to
+/// HEAD_LONGEST while its answer keeps coming; one that brings nothing for 10 minutes ends.
+fn http_client(plain_http: bool) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(!plain_http)
+        .timeout(HEAD_LONGEST)
+        .read_timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| anyhow!("HTTP client: {e}"))
+}
 
 /// How long a request that reads HEAD may take before it is made again, when its answer has `bytes` bytes. HEAD lists the
 /// volume's index files, so it grows: a line of only 10 kB/s still gets it in one try.
@@ -1375,6 +1387,44 @@ mod out_tests {
             assert_eq!(start.elapsed().as_secs(), HEAD_LONGEST.as_secs(), "a byte at a time has an end too");
         });
         assert_eq!(head_answer(u64::MAX), HEAD_LONGEST);
+    }
+
+    /// This client and the backup binary's have the same rules: built by the same calls but for the times, and both refuse the same.
+    #[test]
+    fn the_http_client_has_the_rules_of_the_backup_binarys() {
+        let rules = |src: &str| {
+            let at = src.find("\n        .redirect(").expect("the client is built like that");
+            let calls: String = src[at..].split(".build()").next().unwrap().split_whitespace().collect();
+            calls.replace(".timeout(TIMEOUT)", "").replace(".timeout(HEAD_LONGEST)", "")
+                .replace(".read_timeout(std::time::Duration::from_secs(600))", "")
+        };
+        let ours = rules(&include_str!("main.rs")[include_str!("main.rs").find("\nfn http_client(").unwrap()..]);
+        let theirs = include_str!("../../backup/src/s3.rs");
+        assert_eq!(ours, rules(&theirs[theirs.find("\npub fn http_client(").unwrap()..]));
+        assert_eq!(ours, ".redirect(reqwest::redirect::Policy::none()).https_only(!plain_http)");
+        on_a_fast_clock(async {
+            // (a redirect is the answer, not followed; plain http is refused before anything is sent)
+            for (which, client) in [("ours", http_client as fn(bool) -> Result<reqwest::Client>), ("theirs", |p| s3::http_client(p).map_err(|e| anyhow!("{e}")))] {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/x", l.local_addr().unwrap());
+                let to = url.clone();
+                let served = tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut n = 0;
+                    while let Ok((mut s, _)) = l.accept().await {
+                        n += 1;
+                        let _ = s.read(&mut [0; 4096]).await;
+                        let _ = s.write_all(format!("HTTP/1.1 302 x\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await;
+                        if n == 2 { break }
+                    }
+                    n
+                });
+                assert_eq!(client(true).unwrap().get(&url).send().await.unwrap().status(), 302, "{which}");
+                client(false).unwrap().get(&url).send().await.expect_err(which);
+                assert_eq!(client(true).unwrap().get(&url).send().await.unwrap().status(), 302, "{which}");
+                assert_eq!(served.await.unwrap(), 2, "{which}: only the two that it may send");
+            }
+        });
     }
 
     #[test]

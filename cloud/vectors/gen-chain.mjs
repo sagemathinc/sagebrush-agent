@@ -91,13 +91,6 @@ const rowOf = (k) => ({ ...rings[k].meta, bytes: rings[k].bytes });
 const walked = await E.walkBack({ S: secrets[3], n: 3, expect: final.epoch.keyring.hash, to: 0, account, row: async (k) => rowOf(k), commit: (k) => final.epochs[k]?.commit });
 if (hex(walked) !== hex(secrets[0])) throw new Error("the walk back didn't reach S[0]");
 
-// ---- a volume-key wrap under epoch 3's K_wrap (the reference's deriveEpochKeys), as volume-key-wrap.json
-const VOLUME_KEY_WRAP = "sagebrush.e2e.volume.key-wrap.v1";
-const vw = { volume: "vol_chainvectors0000000000", keyId: "k1", epoch: 3, nonce: seed("wrap nonce").subarray(0, 12), mk: cat(seed("mk encrypt"), seed("mk mac")) };
-const vAad = cat(utf8(VOLUME_KEY_WRAP), name(account, "a"), name(vw.volume, "v"), name(vw.keyId, "k"), u64(vw.epoch));
-const ek = await deriveEpochKeys(secrets[3], account, 3);
-const vWrapped = cat(vw.nonce, new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: vw.nonce, additionalData: vAad }, ek.wrap, vw.mk)));
-
 // ---- the oracle: Node's crypto from the spec alone
 const ED_PKCS8 = Buffer.from("302e020100300506032b657004220420", "hex");
 const X_PKCS8 = Buffer.from("302e020100300506032b656e04220420", "hex");
@@ -138,9 +131,11 @@ for (const n of [0, 1, 2, 3]) {
   if (hex(Buffer.concat([dc.update(r.bytes.subarray(12, 44)), dc.final()])) !== hex(secrets[n - 1])) throw new Error("oracle: a keyring's secret");
 }
 const kWrap = (n) => new Uint8Array(hkdfSync("sha256", secrets[n], new Uint8Array(0), cat(utf8(PR1_LABELS.epochWrap), name(account, "a"), u64(n)), 32));
-{
-  const ci = createCipheriv("aes-256-gcm", kWrap(3), vw.nonce); ci.setAAD(vAad);
-  if (hex(cat(vw.nonce, ci.update(vw.mk), ci.final(), ci.getAuthTag())) !== hex(vWrapped)) throw new Error("oracle: the volume-key wrap");
+// (the reference's K_wrap can't be read out: it must encrypt as the oracle's does)
+for (const n of secrets.keys()) {
+  const iv = new Uint8Array(12), msg = utf8("K_wrap"), c = createCipheriv("aes-256-gcm", kWrap(n), iv);
+  const ref = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, (await deriveEpochKeys(secrets[n], account, n)).wrap, msg);
+  if (hex(cat(c.update(msg), c.final(), c.getAuthTag())) !== hex(new Uint8Array(ref))) throw new Error(`oracle: epoch ${n}'s K_wrap`);
 }
 
 // (the oracle opens B's wrappers with RFC 9180 base mode from the spec: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
@@ -291,7 +286,7 @@ const summary = (s) => ({
 });
 const out = {
   version: 1,
-  description: "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key-wrap.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse. wrappers: B's own sb.e2e-wrap.v1 envelopes; openWrapper with B's kem key against the whole chain must give S[epoch] (HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info = 'sagebrush.e2e.wrap.v1\\n' canon(body without enc, ct); aad = 'sagebrush.e2e.wrap.v1'). wrapperNegatives: opened by B against the chain through stateSeq; each must refuse with expect.",
+  description: "sb cloud chain-replay vectors, from web/workspace/e2e/core with fixed seeds. entries[i].text is the exact UTF-8 of each sb.e2e-chain.v1 envelope; replaying entries[0..=i] under {aud, account} must give entries[i].state; pin = {seq, hash: head, generation}. Each epoch's commit = b64url(HKDF-SHA256(S[n], salt 'sagebrush.e2e.v1', info 'sagebrush.e2e.epoch-commit.v1\\n' account '\\n' n)); keyring n (n >= 1) = nonce(12) || AES-256-GCM(HKDF(S[n], same salt, info 'sagebrush.keyring.v1\\n' account '\\n' n), S[n-1], aad 'sagebrush.keyring.v1\\n' canon({v:2, account, generation, epoch, suite, prev, prev_ring})), its hash = b64url(SHA-256(bytes)). kWrap[n] as in volume-key.json. negatives: replay good entries[0..prefix] then `then` (under `aud` if given, with `pin` if given); each must refuse with `expect`. keyringNegatives: the walk from epoch 3 to 0 with one change; each must refuse. wrappers: B's own sb.e2e-wrap.v1 envelopes; openWrapper with B's kem key against the whole chain must give S[epoch] (HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM; info = 'sagebrush.e2e.wrap.v1\\n' canon(body without enc, ct); aad = 'sagebrush.e2e.wrap.v1'). wrapperNegatives: opened by B against the chain through stateSeq; each must refuse with expect.",
   aud: AUD, account,
   devices: [A, Bd, C, D].map(devOut),
   recovery: rk.map((k, i) => ({ seed: hex(recSeeds[i]), note: "a site recovery seed; the keys are its e2e-recovery-sign and e2e-recovery-kem purposes (recovery.mjs)", sign: b64(k.sign.raw), kem: b64(k.kem.publicRaw), signKey: k.sign.key, kemKey: kid("x25519", k.kem.publicRaw) })),
@@ -299,7 +294,6 @@ const out = {
     keyring: n ? { meta: rings[n].meta, bytes: B64(rings[n].bytes), hash: rings[n].hash } : null })),
   entries: entries.map((e, i) => ({ seq: i, op: JSON.parse(good[i]).body.op, text: good[i], state: summary(e.state) })),
   pin: { seq: final.seq, hash: final.head, generation: final.generation },
-  volumeKeyWrap: { account, volume: vw.volume, keyId: vw.keyId, epoch: vw.epoch, kWrap: hex(kWrap(3)), mk: hex(vw.mk), nonce: hex(vw.nonce), aad: hex(vAad), wrapped: hex(vWrapped) },
   negatives,
   keyringNegatives: ringNeg,
   wrappers,

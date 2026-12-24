@@ -29,6 +29,32 @@ pub fn register(secret: &str) {
 /// in `xyxyx`).
 pub fn scrub(text: &str) -> String {
     let s = SECRETS.lock().unwrap_or_else(|e| e.into_inner());
+    scrub_with(&s, text)
+}
+
+/// `scrub(text)`, or `fallback` when the secrets can't be had: for a panic hook, which may run while this thread
+/// holds the lock (a panic inside `scrub` or `register`), where `scrub` would wait for itself forever. The lock is
+/// tried for a little while (another thread holding it lets go soon), then given up on; `fallback` is a constant
+/// that carries none of `text`.
+pub fn scrub_or(text: &str, fallback: &str) -> String {
+    for _ in 0..50 {
+        match SECRETS.try_lock() {
+            Ok(s) => return scrub_with(&s, text),
+            Err(std::sync::TryLockError::Poisoned(e)) => return scrub_with(&e.into_inner(), text),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(2)),
+        }
+    }
+    fallback.to_string()
+}
+
+/// Run `f` while holding the secrets' lock: the test hooks' way to panic inside the scrubber (a hooks build only).
+#[allow(dead_code)]
+pub fn with_secrets_held<R>(f: impl FnOnce() -> R) -> R {
+    let _held = SECRETS.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+fn scrub_with(s: &[String], text: &str) -> String {
     let t = text.as_bytes();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for i in 0..t.len() {
@@ -55,6 +81,23 @@ pub fn scrub(text: &str) -> String {
     out.extend_from_slice(&t[i..]);
     // (a span starts and ends on a character boundary: a secret is UTF-8, and an encoded byte is ASCII text)
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// `v` as JSON text with every string in it, object keys too, scrubbed (`scrub`); numbers, booleans and null as they
+/// are. Scrubbing the JSON text whole instead could replace part of a number and leave invalid JSON (a bare
+/// `[redacted]`), or reach across a string's quotes; this keeps the output valid JSON of the same shape. (A string's
+/// secret is found in its own value, before it is escaped for JSON; two keys that scrub to the same text are one.)
+pub fn scrub_json(v: &serde_json::Value) -> String {
+    fn walk(v: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match v {
+            Value::String(s) => Value::String(scrub(s)),
+            Value::Array(a) => Value::Array(a.iter().map(walk).collect()),
+            Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (scrub(k), walk(x))).collect()),
+            other => other.clone(),
+        }
+    }
+    walk(v).to_string()
 }
 
 /// The length of a copy of `secret` at the start of `t`, the longest when there are several. Each byte of the secret may
@@ -93,6 +136,53 @@ fn match_at(t: &[u8], secret: &[u8]) -> Option<usize> {
         at = next;
     }
     at.last().copied()
+}
+
+#[cfg(test)]
+mod scrub_or_tests {
+    use super::*;
+
+    /// Free: scrubbed as `scrub` would. Held by this very thread (a panic inside the scrubber): the fallback, at once
+    /// rather than a deadlock, and nothing of the text. (Other tests in this binary take the lock too, and a debug
+    /// build's long-secret test can hold it past scrub_or's wait: so the free case is asked until the lock is had.)
+    #[test]
+    fn scrub_or_scrubs_and_falls_back_when_this_thread_holds_the_lock() {
+        register("HELDsecret-77q");
+        let free = (0..100).map(|_| scrub_or("a HELDsecret-77q b", "F")).find(|s| s != "F");
+        assert_eq!(free.as_deref(), Some("a [redacted] b"));
+        let t0 = std::time::Instant::now();
+        let got = with_secrets_held(|| scrub_or("a HELDsecret-77q b", "FALLBACK"));
+        assert_eq!(got, "FALLBACK");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "gave up promptly");
+    }
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    /// Strings and keys at any depth scrubbed; numbers, booleans and null kept, even a number whose digits are a secret;
+    /// the result parses as JSON of the same shape.
+    #[test]
+    fn scrub_json_scrubs_strings_and_keys_and_keeps_numbers() {
+        register("JSONsecret-93z");
+        register("4242424242");
+        let v = serde_json::json!({
+            "id": "snap JSONsecret-93z", "n": 4242424242u64, "ok": true, "none": null,
+            "JSONsecret-93z": [1, "x/JSONsecret-93z/y", {"deep": "JSONsecret-93z"}],
+        });
+        let out = scrub_json(&v);
+        assert!(!out.contains("JSONsecret-93z"), "{out}");
+        let back: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+        assert_eq!(back["n"], 4242424242u64, "a number stays a number: {out}");
+        assert_eq!(back["id"], "snap [redacted]");
+        assert_eq!(back["ok"], true);
+        assert!(back["none"].is_null());
+        assert_eq!(back["[redacted]"][1], "x/[redacted]/y");
+        assert_eq!(back["[redacted]"][2]["deep"], "[redacted]");
+        // (scrubbing the text whole is what this replaces: it would break the number)
+        assert!(serde_json::from_str::<serde_json::Value>(&scrub(&v.to_string())).is_err());
+    }
 }
 
 #[cfg(test)]

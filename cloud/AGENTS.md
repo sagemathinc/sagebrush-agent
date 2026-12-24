@@ -43,3 +43,10 @@ sb-cloud sync .               # pull, push or merge; exit 0 = done
 - Files larger than `push --skip-larger-than SIZE` (default 1 TB on Linux) aren't read: the snapshot keeps HEAD's
   version (`skipped: [{path, class: too-large, kept}]`), and a later pull lists those files as `stale`. They are
   never dropped silently. Use `--fail-on-skip` to fail the push instead.
+
+## History can be removed (by the hub)
+
+The hub may run `forget`, `prune` or `squash` on a volume (never a VM). A snapshot they remove disappears from `log`
+at once ("history before this point was removed"), and `--rev` refuses it. Only HEAD and what the retention policy,
+`bases/` and the Trash keep stay readable, so copy out anything you need from an old version while you can. HEAD
+itself is never removed, and a push or sync is unaffected (exit 3 at worst: sync and push again).

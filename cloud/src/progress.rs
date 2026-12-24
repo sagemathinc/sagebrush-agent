@@ -51,14 +51,13 @@ fn totals() -> &'static Mutex<(u64, u64)> {
     TOTALS.get_or_init(|| Mutex::new((0, 0)))
 }
 
-/// One JSON line on stderr (the whole line in one write, so lines from threads never interleave).
+/// One JSON line on stderr (under stderr's lock, so lines from threads never interleave), its strings scrubbed like
+/// every other line (the phase names, the ids, HEAD's snapshot) and its numbers kept as numbers (redact::scrub_json).
 fn emit(v: Value) {
     if !on() {
         return;
     }
-    let mut line = v.to_string();
-    line.push('\n');
-    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    let _ = writeln!(std::io::stderr().lock(), "{}", crate::redact::scrub_json(&v)); // scrub-gate: progress
 }
 
 /// A phase of the CLI's own (`plan`, `commit`): its start line.

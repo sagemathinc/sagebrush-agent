@@ -147,13 +147,14 @@ enum Cmd {
     /// compare-and-swap. A dry run by default; nothing is ever deleted or rewritten
     ///
     /// Folders record in bases/ which version HEAD named, with its generation, at each pull and push; rm, restore and
-    /// repair-head do in LAST_EDIT (a repair in bases/ too, if LAST_EDIT can't be written). The one with the highest generation is chosen or, when it fails verification, the
-    /// newest before it that verifies. The output says why any was rejected.
+    /// repair-head do in LAST_EDIT (a repair in bases/, if LAST_EDIT can't be written). The one with the highest generation
+    /// is the last version. It is taken without a person when it verifies.
     ///
-    /// A snapshot made on top of that one may be a version whose record is missing, or one HEAD never named: a push that
-    /// was refused, killed or lost the race for HEAD leaves one. They are listed then (time, files, bytes), and nothing is
-    /// done (exit 1) until --snapshot chooses one. So too when the records don't show what HEAD named last: one is damaged,
-    /// or there are none (only an older sb-cloud wrote to the volume).
+    /// Else a person has to choose: when that one fails verification, a record is damaged or names a version that isn't
+    /// there, there are no records (only an older sb-cloud wrote to the volume), or a snapshot was made on top of the last
+    /// version (one that is incomplete doesn't count). That can be one whose record is missing, or one HEAD never named: a push that was refused, killed or lost
+    /// the race for HEAD leaves one. The versions are listed then (time, files, bytes), and nothing is done (exit 1) until
+    /// --snapshot names one.
     ///
     /// The new HEAD's generation is one more than the broken HEAD's (when readable), every recorded one and the deepest
     /// snapshot's depth. Exit codes: 0 done (or a dry run), 1 no snapshot verifies or a person has to choose, 3 HEAD changed
@@ -163,7 +164,7 @@ enum Cmd {
         #[arg(long)] apply: bool,
         /// full: every object a snapshot uses read and checked; index: its trees, and its packs present at their size
         #[arg(long, value_enum, default_value = "full")] verify: repair::Verify,
-        /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the last version that verifies
+        /// Choose this snapshot (an id or a unique prefix; it must verify) instead of the version that HEAD named last
         #[arg(long)] snapshot: Option<String>,
     },
 }
@@ -1104,7 +1105,7 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
         // (and HEAD as this process saw it last, which `repair-head` goes by (#1272). The base doesn't say it: it can be a
         //  version HEAD never named, from a pull --rev, or this folder's own backup in a merge)
         let head = HEAD_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(g, snap)| serde_json::json!({"snapshot": snap, "generation": g}));
-        let mut rec = serde_json::json!({"base": base, "host": host(), "time": now(), "head": head});
+        let mut rec = serde_json::json!({"base": base, "host": host(), "time": now(), "head": head, "v": 2});
         if let (true, Some(p)) = (is_partial(&f), &f.prefix) {
             rec["prefix"] = serde_json::Value::String(p.clone());
         }
@@ -1714,7 +1715,7 @@ pub(crate) fn incomplete(s: &SnapshotFile) -> bool {
 
 /// Refuses `snap` when it is [`incomplete`]: restoring it, or building on it, would drop the files its push couldn't
 /// read (a pull with --delete deletes them). When it is HEAD's own snapshot (an older repair-head could commit one),
-/// that is a HEAD problem (exit 5): repair-head chooses the newest complete snapshot instead.
+/// that is a HEAD problem (exit 5): repair-head lists the complete snapshots, for a person to choose.
 fn refuse_incomplete(s: &Session, snap: &SnapshotFile) -> Result<()> {
     if !incomplete(snap) {
         return Ok(());

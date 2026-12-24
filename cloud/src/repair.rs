@@ -1,4 +1,4 @@
-//! `repair-head` (#1011): re-point a broken HEAD at the last version that verifies, and exit 5 for a HEAD problem.
+//! `repair-head` (#1011): point a broken HEAD at the version it named last again, and exit 5 for a HEAD problem.
 //!
 //! - **A HEAD problem** (exit 5 from any command): HEAD missing while the volume has snapshots, HEAD that doesn't
 //!   parse, or HEAD naming a snapshot the volume doesn't have, or one from a push that failed ("incomplete": files it
@@ -8,18 +8,17 @@
 //!   can't be trusted), and lists every snapshot. If HEAD names a snapshot that verifies, there is nothing to repair.
 //!   Otherwise the candidates (every snapshot but the incomplete ones) are tried newest first, each verified (`--verify=full`, the default: every object the
 //!   snapshot uses read, decrypted and checked against its id; `--verify=index`: its trees read and checked, its
-//!   blobs in the index, its packs present at the index's size). A snapshot that fails is skipped for the next one,
-//!   and the output says why each was rejected. `--apply` moves HEAD to the chosen one by the same conditional PUT
+//!   blobs in the index, its packs present at the index's size). The output says why each that fails was rejected. `--apply` moves HEAD to the chosen one by the same conditional PUT
 //!   as a push. Nothing is ever deleted or rewritten.
 //! - **Which one:** the version HEAD named last, as far as records show it (`Recorded`). A folder's record in `bases/` says
 //!   which snapshot HEAD named, and at which generation, when the folder was last pulled or pushed; `LAST_EDIT` says it of
-//!   the last rm, restore, merge or repair. The highest generation wins. If that snapshot fails verification, those it was
-//!   made from are tried, one after the other.
+//!   the last rm, restore, merge or repair. The highest generation wins. That one is chosen without a person, and no other: when it
+//!   fails verification, those it was made from are tried, one after the other, and a person chooses.
 //! - **When a person has to choose** (#1272): a snapshot made on top of the recorded one is either a version whose record
 //!   is missing (an older client's, or the record's write failed) or one that HEAD never named. A push that was refused or
 //!   killed once its snapshot was saved, or that lost the race for HEAD, leaves one, and it can lack files. The two can't
 //!   be told apart, so nothing is done: they are listed, and `--snapshot` names one. So too when a record can't be
-//!   read, two disagree, a later version than the newest one here is recorded and its place in history isn't known, the
+//!   read, two disagree, one names a later version than the newest one that is here, the
 //!   damaged HEAD has a later generation than all of them, or an earlier repair was stopped as it moved HEAD (it says so in
 //!   `LAST_EDIT` first). What a person passed over isn't asked about again.
 //!   (A sub-path folder's own backup is marked as such: never a candidate.)
@@ -211,8 +210,8 @@ struct Recorded {
     now: Option<(String, u64)>,
     /// The generation of a HEAD whose snapshot can't be read.
     head: Option<u64>,
-    /// Records that are there and damaged.
-    unread: Vec<String>,
+    /// Records that are there and damaged: the key, and that with a hash of what is in it, which is how one is passed over.
+    unread: Vec<(String, String)>,
     /// The highest generation that can be read in those.
     floor: Option<u64>,
     /// Snapshots that are there and can't be read.
@@ -227,7 +226,9 @@ impl Recorded {
 
     /// Record `key`, whose bytes are `b`, is damaged.
     fn damaged(&mut self, key: String, b: &[u8]) {
-        self.unread.push(key);
+        use sha2::Digest;
+        let hash: String = sha2::Sha256::digest(b).iter().take(8).map(|x| format!("{x:02x}")).collect();
+        self.unread.push((key.clone(), format!("{key} {hash}")));
         self.floor = self.floor.max(readable_generation(b));
     }
 
@@ -262,7 +263,7 @@ pub(crate) fn readable_generation(b: &[u8]) -> Option<u64> {
 /// What `LAST_EDIT` says.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Edit {
-    /// The snapshot HEAD was moved to and its generation; None while a volume's first record only has `next`.
+    /// The snapshot HEAD was moved to and its generation; None in one that only has `next`.
     last: Option<(String, u64)>,
     repair: bool,
     passed: Vec<String>,
@@ -284,29 +285,28 @@ pub(crate) fn mark_damaged(b: &[u8]) -> serde_json::Value {
 }
 
 impl Edit {
-    /// None: damaged, or marked as that ([`mark_damaged`]). Each part is there and whole ([`record_edit`] writes them all), or
-    /// `next` is alone: what a repair writes before it moves HEAD where no record was, and with no entry left once it took its
-    /// own back.
+    /// None: damaged, or marked as that ([`mark_damaged`]). Each part is there and whole: [`record_edit`] and [`record_beside`]
+    /// write them all. `snapshot` and `generation` are both null in one that only says what a repair is about to do.
     pub(crate) fn of(v: &serde_json::Value) -> Option<Edit> {
         let o = v.as_object()?;
-        if o.contains_key(DAMAGED) {
+        if o.contains_key(DAMAGED) || !whole(v) {
             return None;
         }
+        let last = if o.get("snapshot")?.is_null() && o.get("generation")?.is_null() { None } else { Some(named(v)?) };
         let next = o.get("next")?.as_array()?.iter().map(named).collect::<Option<Vec<_>>>()?;
-        if o.len() == 1 {
-            return Some(Edit { last: None, repair: false, passed: vec![], next });
-        }
         let passed = o.get("passed_over")?.as_array()?.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()?;
-        Some(Edit { last: Some(named(v)?), repair: o.get("repair")?.as_bool()?, passed, next })
+        Some(Edit { last, repair: o.get("repair")?.as_bool()?, passed, next })
     }
 
-    /// The same of a repair's own record in `bases/` ([`record_beside`]).
-    fn beside(v: &serde_json::Value) -> Option<Edit> {
-        let (head, next) = (&v["head"], &v["next"]);
-        Edit::of(&if head.is_null() { serde_json::json!({"next": next}) } else {
-            serde_json::json!({"snapshot": head["snapshot"], "generation": head["generation"], "repair": true, "passed_over": v["passed_over"], "next": next})
-        })
+    /// Whether `v` is one, whole or not, and no folder's record.
+    fn is(v: &serde_json::Value) -> bool {
+        ["snapshot", "generation", "repair", "passed_over", "next"].iter().any(|part| v.get(part).is_some())
     }
+}
+
+/// Every record says who wrote it, and when.
+fn whole(v: &serde_json::Value) -> bool {
+    v["host"].is_string() && v["time"].is_u64()
 }
 
 pub(crate) fn strings(v: &serde_json::Value) -> Vec<String> {
@@ -364,7 +364,7 @@ fn recorded(op: &opendal::Operator) -> Result<Recorded> {
             take(&mut out, e);
             continue;
         }
-        // (what is whole in it is for the list a person chooses from: they are asked, unless HEAD can be read and is later)
+        // (what is whole in it is for the list a person chooses from: they are always asked)
         out.next = v["next"].as_array().into_iter().flatten().filter_map(named).collect();
         if let Some((snap, g)) = named(&v) {
             out.add(&snap, g);
@@ -384,13 +384,14 @@ fn recorded(op: &opendal::Operator) -> Result<Recorded> {
     for (key, b) in read(&keys)? {
         let Some(b) = b else { continue };
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
-        if v.get("next").is_some() {
-            match Edit::beside(&v) { Some(e) => take(&mut out, e), None => out.damaged(key, &b) }
+        if Edit::is(&v) {
+            match Edit::of(&v) { Some(e) => take(&mut out, e), None => out.damaged(key, &b) }
             continue;
         }
-        match (named(&v["head"]), v["base"].as_str()) {
-            (Some((snap, g)), _) => out.add(&snap, g),
-            (None, Some(base)) if v["head"].is_null() && is_id(base) => { out.old.insert(base.to_string()); }
+        // (this version's has `v`, and `head`, null when it hadn't seen one; an older client's neither)
+        match (v["base"].as_str().filter(|x| is_id(x) && whole(&v)), named(&v["head"])) {
+            (Some(_), Some((snap, g))) => out.add(&snap, g),
+            (Some(base), None) if v["head"].is_null() && v.get("head").is_some() == v.get("v").is_some() => { out.old.insert(base.to_string()); }
             _ => out.damaged(key, &b),
         }
     }
@@ -453,8 +454,8 @@ struct Order {
     sure: Vec<usize>,
     /// Every other one; all of them when nothing is recorded. None is chosen by itself.
     rest: Vec<usize>,
-    /// Something is recorded.
-    recorded: bool,
+    /// The recorded version, when one is: a candidate or not.
+    last: Option<String>,
     /// Why the records don't show which version was HEAD last, if so.
     doubt: Option<String>,
 }
@@ -466,12 +467,14 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
     // (with nothing recorded of what is here, a version's generation is its place in history)
     let at = top.map(|t| *t.1).or_else(|| cands.iter().map(|c| c.depth).max()).unwrap_or(0);
     let seen = rec.at.values().copied().max().unwrap_or(0);
-    // (HEAD can be read, and no record is later: it says itself what was HEAD last, and nothing else here was)
-    let head_says = rec.now.as_ref().is_some_and(|n| n.1 >= seen && Some(n.1) >= rec.floor);
+    // (the last known version, then those it was made from: none of them was HEAD later)
+    let place: BTreeMap<String, usize> = top.map(|t| line(parents, t.0)).unwrap_or_default().into_iter().enumerate().map(|(n, id)| (id, n)).collect();
+    // (HEAD can be read, and no record is later: what was made on top of its version wasn't HEAD later)
+    let head_says = rec.now.as_ref().is_some_and(|n| n.1 >= seen);
     let mut doubts = vec![
         rec.at.iter().any(|(id, g)| top.is_some_and(|t| *g == at && id != t.0)).then(|| format!("two versions are recorded for generation {at}")),
         // (a snapshot that can't be read could be a later version, unless it is recorded as an earlier one)
-        rec.lost.iter().find(|id| !rec.passed.contains(id) && rec.at.get(*id).map_or(!head_says, |g| *g >= at))
+        rec.lost.iter().find(|id| !place.contains_key(*id) && !rec.passed.contains(id) && rec.at.get(*id).is_none_or(|g| *g >= at))
             .map(|id| format!("snapshot {} can't be read, and it may be a later version", short(id))),
         // (a repair can have gone back to it from any other)
         rec.repair.as_ref().filter(|(id, g)| *g == seen && !parents.contains_key(id))
@@ -486,20 +489,21 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
         rec.next.iter().find(|(id, g)| rec.now.is_none() && *g > seen && top.is_none_or(|t| t.0 != id))
             .map(|(id, g)| format!("a repair was about to move HEAD to {} (generation {g}), and nothing shows whether it did", short(id))),
         rec.head.filter(|g| *g > seen.max(at)).map(|g| format!("the damaged HEAD has generation {g}, and the last version known was HEAD at generation {at}")),
-        // (one more: the version here is the one that the missing one was made from)
-        (seen > 0 && if top.is_some() { seen > at + 1 } else { seen != at + 1 })
+        (seen > if top.is_some() { at } else { 0 })
             .then(|| format!("HEAD named a version at generation {seen} that isn't in the volume, and the last one known that is was HEAD at generation {at}")),
-        rec.unread.iter().find(|key| !head_says && !rec.passed.contains(key)).map(|key| format!("a record of what HEAD named can't be read ({})", key.escape_debug())),
+        // (an older client's record doesn't say when it was)
+        rec.old.iter().find(|id| !parents.contains_key(*id) && !place.contains_key(*id) && !rec.at.contains_key(*id) && !rec.passed.contains(id))
+            .map(|id| format!("a folder's record has version {}, which isn't in the volume, and doesn't say when that was", short(id))),
+        rec.unread.iter().find(|x| !rec.passed.contains(&x.1)).map(|(key, _)| format!("a record of what HEAD named can't be read ({})", key.escape_debug())),
         // (a record that a repair left aside, written again since and damaged again)
-        rec.floor.filter(|g| !head_says && *g > seen).map(|g| format!("a damaged record has the later generation {g}")),
+        rec.floor.filter(|g| *g > seen).map(|g| format!("a damaged record has the later generation {g}")),
     ];
     o.doubt = doubts.iter_mut().find_map(Option::take);
     let Some((top, _)) = top else {
         o.rest = (0..cands.len()).collect();
         return o;
     };
-    o.recorded = true;
-    let place: BTreeMap<String, usize> = line(parents, top).into_iter().enumerate().map(|(n, id)| (id, n)).collect();
+    o.last = Some(top.clone());
     // (what was HEAD earlier than the last version, and what that was made from: a repair moved HEAD back from those that are
     //  above it, so whatever was made on top of them wasn't HEAD later either)
     let mut earlier: BTreeSet<String> = rec.at.iter().filter(|(_, g)| **g < at).map(|(id, _)| id.clone()).collect();
@@ -512,6 +516,9 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
             id = p;
         }
     }
+    // (an older client's base may have been HEAD since then, also one made on what a person passed over)
+    let since = |c: &Cand| c.registered && !earlier.contains(&c.id) && !rec.passed.contains(&c.id);
+    let based: BTreeSet<usize> = (0..cands.len()).filter(|i| since(&cands[*i])).collect();
     let passed: Vec<&str> = rec.passed.iter().map(String::as_str).filter(|id| !place.contains_key(*id)).collect();
     earlier.extend(above(parents, passed.iter().copied(), &BTreeSet::new()));
     earlier.extend(passed.into_iter().map(str::to_string));
@@ -520,7 +527,7 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
     let mut cut_off = self::above(parents, gone.iter().copied(), &earlier);
     cut_off.extend(gone.into_iter().map(str::to_string));
     for (i, c) in cands.iter().enumerate().filter(|(_, c)| !place.contains_key(&c.id)) {
-        let later = above.contains(&c.id) || ((c.registered || cut_off.contains(&c.id)) && !earlier.contains(&c.id)) || c.generation == Some(at);
+        let later = based.contains(&i) || above.contains(&c.id) || (cut_off.contains(&c.id) && !earlier.contains(&c.id)) || c.generation == Some(at);
         if later && !(head_says && o.doubt.is_none()) { o.newer.push(i) } else { o.rest.push(i) }
     }
     o.sure = (0..cands.len()).filter(|i| place.contains_key(&cands[*i].id)).collect();
@@ -712,7 +719,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         }
     }
 
-    // (the choice: the named snapshot, or the first candidate that verifies)
+    // (the choice: the named snapshot, or the version HEAD named last; else the first in the list that a person chooses from)
     let mut rejected = vec![];
     let chosen: Option<Cand>;
     // (what a person chooses from, the newest first: empty when the choice is known to have been HEAD last, or is named)
@@ -770,23 +777,21 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             Ok(None)
         };
         let o = order(&cands, &all_parents, &records);
-        let unnamed = "nothing shows that HEAD named the newest snapshot. It can be a version made by an older sb-cloud, or a \
-                       push that was refused, stopped or lost the race for HEAD; it may lack files then";
         let newer = first(&o.newer, &mut tried, out)?;
         let sure = if newer.is_none() { first(&o.sure, &mut tried, out)? } else { None };
         let rest = if newer.is_none() && sure.is_none() { first(&o.rest, &mut tried, out)? } else { None };
-        let ask = match (&o.doubt, newer, rest) {
-            (Some(d), _, _) => Some(d.as_str()),
-            (None, Some(_), _) => Some(unnamed),
-            // (with no record of what HEAD named too: a folder's base alone at its depth can be what a killed push left, pulled
-            //  with --rev)
-            (None, None, Some(_)) => Some(unnamed),
-            (None, None, None) => None,
+        // (one thing is done without a person: HEAD goes back to the version that it named last, when that is known, and verifies)
+        let ask = match (&o.doubt, &o.last) {
+            (Some(d), _) => Some(d.clone()),
+            (None, Some(last)) if o.newer.is_empty() => sure.is_none_or(|i| cands[i].id != *last)
+                .then(|| format!("the version that HEAD named last, {}, fails verification or lacks files", short(last))),
+            _ => Some("nothing shows that HEAD named the newest snapshot. It can be a version made by an older sb-cloud, or a push that \
+                was refused, stopped or lost the race for HEAD; it may lack files then".to_string()),
         };
         let at = newer.or(sure).or(rest);
         chosen = at.map(|i| cands[i].clone());
         if let (Some(ask), Some(at)) = (ask, at) {
-            why_ask = ask.to_string();
+            why_ask = ask;
             // (beside it: the others that may be later or, without records, those at its depth; the version before, which is
             //  the recorded one or, without records, those that another was made from or a folder has, as any of them can be what
             //  HEAD named; and, when the records are in
@@ -803,12 +808,11 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             let doubt = o.doubt.is_some();
             let lists: [(Vec<usize>, usize); 4] = [
                 (beside, CHECKED),
-                (if o.recorded { o.sure.clone() } else { after(&o.rest).into_iter().filter(known).collect() }, if doubt || !o.recorded { CHECKED } else { 1 }),
+                (if o.last.is_some() { o.sure.clone() } else { after(&o.rest).into_iter().filter(known).collect() }, if doubt || o.last.is_none() { CHECKED } else { 1 }),
                 (if doubt { next } else { vec![] }, CHECKED),
-                (if o.recorded && doubt { o.rest.iter().copied().filter(known).collect() } else { vec![] }, 1),
+                (if o.last.is_some() && (doubt || newer.is_none()) { o.rest.iter().copied().filter(known).collect() } else { vec![] }, 1),
             ];
             // (then none is left out unnamed: HEAD can have named one that nothing was made from)
-            let all = if doubt || !o.recorded { (0..cands.len()).collect::<Vec<_>>() } else { vec![] };
             let mut failed: BTreeSet<String> = tried.iter().filter(|(_, v)| v.problem_count > 0).map(|(id, _)| id.clone()).collect();
             choose.push((cands[at].clone(), tried[&cands[at].id].clone(), verify));
             for (list, most) in lists {
@@ -834,7 +838,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                 }
             }
             let mut seen: BTreeSet<String> = choose.iter().map(|x| x.0.id.clone()).chain(unconfirmed.iter().cloned()).chain(failed).collect();
-            more.extend(all.into_iter().map(|i| cands[i].clone()));
+            more.extend(cands.iter().cloned());
             more.retain(|c| seen.insert(c.id.clone()));
         }
     }
@@ -904,7 +908,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     //  what can't be read)
     let on: BTreeSet<String> = line(&all_parents, &c.id).into_iter().collect();
     let made_from_it = all_parents.iter().filter(|(_, p)| p.as_ref() == Some(&c.id)).map(|(id, _)| id);
-    let passed: BTreeSet<String> = records.passed.iter().chain(made_from_it).chain(&records.old).chain(&records.lost).chain(&records.unread)
+    let passed: BTreeSet<String> = records.passed.iter().chain(made_from_it).chain(&records.old).chain(&records.lost).chain(records.unread.iter().map(|x| &x.1))
         .map(String::as_str).chain(cut_off(&all_parents, &c.id)).filter(|id| !on.contains(*id)).map(str::to_string).collect();
     // (said before HEAD moves: a repair that goes back to an earlier version and stops before it records that would be undone
     //  by the next one)
@@ -912,7 +916,9 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.subsec_nanos());
     let next = serde_json::json!({"snapshot": new.snapshot, "generation": new.generation, "by": format!("{}.{}.{}.{nanos}", new.host, std::process::id(), new.time)});
     let intent = edit_record(&s.op, |old| {
-        let mut v = if old.is_object() { old.clone() } else { serde_json::json!({}) };
+        let mut v = if old.is_object() { old.clone() } else {
+            serde_json::json!({"snapshot": null, "generation": null, "host": new.host, "time": new.time, "repair": false, "passed_over": []})
+        };
         let mut all = v["next"].as_array().cloned().unwrap_or_default();
         if !all.contains(&next) {
             all.push(next.clone());
@@ -966,11 +972,11 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     Ok(0)
 }
 
-/// A repair's record where the storage refuses `LAST_EDIT`: in `bases/`, as a folder's (its `base` keeps the version), with what
-/// `LAST_EDIT` would say. Written before HEAD moves (`next`), and again after it (`moved`) or once the repair lost the race.
+/// A repair's record where the storage refuses `LAST_EDIT`: what that would say, in `bases/` (its `base` keeps the version, as a
+/// folder's does). Written before HEAD moves (`next`), and again after it (`moved`) or once the repair lost the race.
 fn record_beside(op: &opendal::Operator, key: &str, new: &Head, moved: bool, next: &[&serde_json::Value], passed: &BTreeSet<String>) -> Result<()> {
-    let head = moved.then(|| serde_json::json!({"snapshot": new.snapshot, "generation": new.generation}));
-    let rec = serde_json::json!({"base": new.snapshot, "host": new.host, "time": new.time, "head": head, "next": next, "passed_over": passed});
+    let rec = serde_json::json!({"base": new.snapshot, "snapshot": moved.then_some(&new.snapshot), "generation": moved.then_some(new.generation),
+        "host": new.host, "time": new.time, "repair": true, "passed_over": passed, "next": next});
     rt().block_on(async { op.write(key, serde_json::to_vec(&rec)?).await.map_err(|e| anyhow!("{key}: {e}")) })?;
     Ok(())
 }
@@ -1067,14 +1073,26 @@ mod tests {
         assert_eq!(ordered(&abc, &[], Some(("a", 4, &["b"])), &[]), "|a|cb");
         assert_eq!(ordered(&with(&[("m", Some("a"))]), &[], Some(("a", 4, &["b"])), &[]), "m|a|cb");
         // (what it left aside stays aside once HEAD moved on, but what is made from the last version is never aside)
+        // (an older client's folder has one made on what was left aside: it moved HEAD there, maybe)
+        assert_eq!(ordered(&abc, &[], Some(("a", 4, &["b"])), &["c"]), "c|a|b");
+        assert_eq!(ordered(&abc, &[], Some(("a", 4, &["b", "c"])), &["c"]), "|a|cb");
+        assert_eq!(ordered(&abc, &[("a", 5), ("c", 3)], None, &["b"]), "|a|cb");
         assert_eq!(ordered(&with(&[("m", Some("a")), ("n", Some("m"))]), &[("m", 5)], Some(("a", 4, &["b"])), &[]), "n|ma|cb");
         assert_eq!(ordered(&abc, &[("b", 5)], Some(("a", 4, &["b"])), &[]), "c|ba|");
         // (two at one generation, one made from the other or not)
         assert_eq!(ordered(&with(&[("z", Some("a"))]), &[("b", 2), ("z", 2)], None, &[]).chars().last(), Some('?'));
         assert_eq!(ordered(&abc, &[("b", 5), ("c", 5)], None, &[]).chars().last(), Some('?'));
-        // (a later version that is gone: the one before it is known only when no generation is missing between them)
-        assert_eq!(ordered(&abc, &[("c", 3), ("gone", 4)], None, &[]), "|cba|");
-        assert_eq!(ordered(&abc, &[("c", 3), ("gone", 5)], None, &[]), "|cba|?");
+        // (a later version that is gone, right after the last one here too: an rm, say; or two of them; not an earlier one)
+        assert_eq!(ordered(&abc, &[("c", 3), ("gone", 4)], None, &[]), "|cba|?");
+        assert_eq!(ordered(&abc, &[("c", 3), ("gone", 4), ("gone2", 4)], None, &[]), "|cba|?");
+        assert_eq!(ordered(&abc, &[("c", 3), ("gone", 3)], None, &[]), "|cba|?");
+        assert_eq!(ordered(&abc, &[("c", 3), ("gone", 2)], None, &[]), "|cba|");
+        // (what the last version was made from wasn't HEAD later: gone, an older client's base, or a file that can't be read)
+        assert_eq!(ordered(&[("b", Some("gone")), ("c", Some("b"))], &[("c", 3)], None, &["gone"]), "|cb|");
+        assert_eq!(ordered_with(&[("b", Some("gone")), ("c", Some("b"))], &[("c", 3)], None, &[], Recorded { lost: vec!["gone".into()], ..Default::default() }), "|cb|");
+        // (an older client's base that is gone)
+        assert_eq!(ordered(&abc, &[("c", 3)], None, &["gone"]), "|cba|?");
+        assert_eq!(ordered(&abc, &[], Some(("c", 3, &["gone"])), &["gone"]), "|cba|");
         // (an older client's base: on the line it says nothing new, off it it may be later)
         assert_eq!(ordered(&with(&[("y", Some("a"))]), &[("c", 3)], None, &["a", "y"]), "y|cba|");
         // (nothing recorded; a parent that is gone)
@@ -1109,7 +1127,7 @@ mod tests {
         // (it may have, and its version is gone: HEAD says so, or a folder recorded it)
         assert!(doubt(&[], Recorded { now: id("gone", 4), ..next("gone", 4) }));
         assert_eq!(ordered_with(&abc, &[("c", 3), ("gone", 4)], None, &[], next("gone", 4)), "|cba|?");
-        assert_eq!(ordered_with(&abc, &[("c", 3), ("gone", 4)], None, &[], next("a", 2)), "|cba|");
+        assert_eq!(ordered_with(&abc, &[("c", 3)], None, &[], next("a", 2)), "|cba|");
         // (a HEAD with a generation below a recorded one, readable or not)
         assert!(doubt(&[], Recorded { now: id("b", 2), ..Default::default() }) && doubt(&[], Recorded { head: Some(2), ..Default::default() }));
         // (the version a repair went back to is gone: the last one here is what a person passed over)
@@ -1117,23 +1135,24 @@ mod tests {
         // (the same in a volume with no records of what is in it)
         let none = |more: Recorded| ordered_with(&abc, &[], None, &["c"], more).ends_with('?');
         assert!(!none(Recorded::default()) && none(next("a", 4)));
-        assert!(none(Recorded { now: id("gone", 7), ..Default::default() }) && !none(Recorded { now: id("gone", 4), ..Default::default() }));
+        assert!(none(Recorded { now: id("gone", 7), ..Default::default() }) && none(Recorded { now: id("gone", 4), ..Default::default() }));
         assert!(none(Recorded { head: Some(4), ..Default::default() }) && !none(Recorded { head: Some(3), ..Default::default() }));
         // (records and snapshots that can't be read)
-        let unread = || Recorded { unread: vec!["bases/k.json".into()], ..Default::default() };
-        assert!(doubt(&[], unread()) && !doubt(&["bases/k.json"], unread()));
+        let unread = || Recorded { unread: vec![("bases/k.json".into(), "bases/k.json 1".into())], ..Default::default() };
+        assert!(doubt(&[], unread()) && !doubt(&["bases/k.json 1"], unread()));
+        // (that one was passed over, and it has something else in it now)
+        assert!(doubt(&["bases/k.json 2"], unread()) && doubt(&["bases/k.json"], unread()));
         let lost = |at: &[(&str, u64)]| { let mut r = Recorded { lost: vec!["l".into()], ..Default::default() }; for (i, g) in at { r.add(i, *g) } r };
         assert!(doubt(&[], lost(&[])) && doubt(&[], lost(&[("l", 4)])) && !doubt(&[], lost(&[("l", 2)])) && !doubt(&["l"], lost(&[])));
-        // (a HEAD that can be read says itself what was last: what else is there wasn't, but for its own snapshot unread)
+        // (a HEAD that can be read says itself what was last: what is on top of its version wasn't. What can't be read is asked
+        //  about here too)
         let now = |s: &str, n, more: Recorded| ordered_with(&abc, &[], None, &["c"], Recorded { now: id(s, n), ..more });
-        assert_eq!(now("b", 2, unread()), "|ba|c");
-        assert_eq!(now("b", 2, lost(&[])), "|ba|c");
-        // (not one with an earlier generation than can be read in a damaged record, left aside before or not)
+        assert_eq!(now("b", 2, Recorded::default()), "|ba|c");
+        assert_eq!((now("b", 2, unread()).as_str(), now("b", 2, lost(&[])).as_str(), now("b", 2, lost(&[("l", 1)])).as_str()), ("c|ba|?", "c|ba|?", "|ba|c"));
+        assert!(now("gone", 3, Recorded::default()).ends_with('?'));
+        // (a generation that can be read in a damaged record, left aside before or not)
         let floor = |g| Recorded { floor: Some(g), ..unread() };
-        assert_eq!((now("b", 2, floor(2)).as_str(), now("b", 2, floor(3)).as_str()), ("|ba|c", "c|ba|?"));
-        assert!(doubt(&["bases/k.json"], floor(4)) && !doubt(&["bases/k.json"], floor(3)));
-        assert_eq!(now("l", 3, lost(&[("b", 2)])), "c|ba|?");
-        assert_eq!(now("gone", 3, lost(&[("b", 2)])), "|ba|c");
+        assert!(doubt(&["bases/k.json 1"], floor(4)) && !doubt(&["bases/k.json 1"], floor(3)));
         assert_eq!(Recorded { next: vec![("a".into(), 9)], head: Some(4), ..Default::default() }.last(), 9);
     }
 
@@ -1145,8 +1164,15 @@ mod tests {
         let e = Edit::of(&whole).unwrap();
         assert_eq!((e.last, e.repair, e.passed.len(), e.next), (Some((a.clone(), 7)), true, 2, vec![(b.clone(), 8)]));
         // (a repair's, before it moves HEAD where no record was, and what is left when it took its entry back)
-        assert_eq!(Edit::of(&serde_json::json!({"next": [{"snapshot": b, "generation": 8}]})).unwrap().next.len(), 1);
-        assert_eq!(Edit::of(&serde_json::json!({"next": []})), Some(Edit { last: None, repair: false, passed: vec![], next: vec![] }));
+        let first = |next| serde_json::json!({"snapshot": null, "generation": null, "host": "h", "time": 1, "repair": false, "passed_over": [], "next": next});
+        assert_eq!(Edit::of(&first(serde_json::json!([{"snapshot": b, "generation": 8}]))).unwrap().next.len(), 1);
+        assert_eq!(Edit::of(&first(serde_json::json!([]))), Some(Edit { last: None, repair: false, passed: vec![], next: vec![] }));
+        for part in ["snapshot", "generation", "host", "time", "repair", "passed_over", "next"] {
+            for mut v in [first(serde_json::json!([])), whole.clone()] {
+                v.as_object_mut().unwrap().remove(part);
+                assert!(Edit::of(&v).is_none() && Edit::is(&v), "without {part}");
+            }
+        }
         for key in ["snapshot", "generation", "repair", "passed_over", "next"] {
             for bad in [None, Some(serde_json::json!(null)), Some(serde_json::json!("x")), Some(serde_json::json!([5])), Some(serde_json::json!(-1))] {
                 let mut v = whole.clone();
@@ -1160,7 +1186,7 @@ mod tests {
             let mut v = whole.clone();
             v["next"][0].as_object_mut().unwrap().remove(key);
             assert_eq!(Edit::of(&v), None, "an entry of next without its {key}");
-            assert_eq!(Edit::of(&serde_json::json!({"next": v["next"]})), None, "the same, alone");
+            assert_eq!(Edit::of(&first(v["next"].clone())), None, "the same, alone");
         }
         let id = |s: &str, g: u64| named(&serde_json::json!({"snapshot": s, "generation": g}));
         assert!(id(&a, GENERATIONS - 1).is_some() && GENERATIONS < HEAD_GENERATIONS && id(&a, GENERATIONS).is_none() && id(&a, u64::MAX).is_none());
@@ -1182,18 +1208,14 @@ mod tests {
             assert_eq!(mark_damaged(v.to_string().as_bytes()), v, "marked twice");
         }
         assert_eq!(mark_damaged(whole.to_string().as_bytes()), whole);
-        // (a repair's own in bases/, before HEAD moved, after it, when it lost the race, and damaged)
-        let b2 = |head, next, passed| Edit::beside(&serde_json::json!({"base": a, "head": head, "next": next, "passed_over": passed}));
-        let (none, n, h) = (serde_json::json!(null), serde_json::json!([{"snapshot": a, "generation": 5}]), serde_json::json!({"snapshot": a, "generation": 5}));
-        assert_eq!(b2(none.clone(), n.clone(), serde_json::json!([])).unwrap().next, vec![(a.clone(), 5)]);
-        let e = b2(h.clone(), serde_json::json!([]), serde_json::json!(["x"])).unwrap();
-        assert_eq!((e.last, e.repair, e.passed), (Some((a.clone(), 5)), true, vec!["x".to_string()]));
-        assert!(b2(none.clone(), serde_json::json!([]), none.clone()).is_some_and(|e| e.last.is_none()));
-        assert!(b2(h.clone(), none.clone(), serde_json::json!([])).is_none() && b2(h, serde_json::json!([]), none).is_none() && b2(serde_json::json!({}), n, serde_json::json!([])).is_none());
+        // (a folder's isn't one)
+        assert!(!Edit::is(&serde_json::json!({"base": a, "host": "h", "time": 1, "head": {"snapshot": a, "generation": 1}, "prefix": "d"})));
         let mut r = Recorded::default();
         r.damaged("LAST_EDIT".into(), br#"{"generation":9}"#);
         r.damaged("bases/k.json".into(), br#"{"head":{"generation":4}}"#);
         assert_eq!((r.last(), r.unread.len()), (9, 2));
+        let mark = |b: &[u8]| { let mut r = Recorded::default(); r.damaged("k".into(), b); r.unread.remove(0).1 };
+        assert!(mark(b"{") == mark(b"{") && mark(b"{") != mark(b"{}"));
     }
 
     /// 20,000 versions, one repaired back to every 100th: no time to speak of.

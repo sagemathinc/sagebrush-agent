@@ -113,9 +113,9 @@ enum Cmd {
     Pull {
         path: Option<String>,
         #[arg(long)] to: Option<PathBuf>,
-        /// Also remove what the target has that the pulled version doesn't (refused for a single file into a folder,
-        /// for a path into a folder that is synced with another one, with the whole volume or with another volume, or into
-        /// another one's place there, and when another synced folder with files lies in the target). Into a synced folder, or
+        /// Also remove what the target has that the pulled version doesn't (refused for a single file into a folder, into a
+        /// folder that is synced with another path or volume, or into another path's place there, and when a synced folder
+        /// with files lies in the target, unless that has its own place there). Into a synced folder, or
         /// a path inside one, it is refused (base-not-in-head) too when that folder's base can't be used
         #[arg(long)] delete: bool,
         #[arg(long)] plan: bool,
@@ -1668,11 +1668,13 @@ fn others_folders(c: &Conf) -> Result<BTreeMap<String, String>> {
     let mut all = BTreeMap::new();
     for e in std::fs::read_dir(d).with_context(|| format!("can't list {}", d.display()))? {
         let p = e?.path();
-        if p == own || p.extension().is_none_or(|x| x != "json") {
-            continue;
-        }
-        let states = load_state_at(&p).context("which folders are synced with another volume isn't known, so --delete is refused; nothing was changed")?;
-        let name = p.file_stem().unwrap_or_default().to_string_lossy();
+        // (only the names that [`conf`] gives a volume)
+        let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).filter(|n| {
+            let n = n.strip_prefix("v.").unwrap_or(n);
+            p != own && !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        }) else { continue };
+        let states = load_state_at(&p).with_context(|| format!("which folders are synced with the volume {name} isn't known, so --delete is refused; nothing was changed. \
+                                        (Without that file no folder counts as synced with it)"))?;
         all.extend(states.into_keys().map(|k| (k, name.to_string())));
     }
     Ok(all)
@@ -1684,7 +1686,7 @@ fn others_folders(c: &Conf) -> Result<BTreeMap<String, String>> {
 /// volume's too; one synced with both volumes goes by this one. Not refused: the whole volume into a path's own folder, which is
 /// how that becomes a whole one. And refuses it when a synced folder with files lies in `dir`, since those would go too, unless
 /// `dir` is synced and has at that place just what that one is synced with. A `sync`, which has found `dir` as it was pushed or
-/// pulled, looks at this volume's folder only; a `plan` is made with a damaged state too.
+/// pulled, looks at this volume's folders at or above it only; a `plan` is made with a damaged state too.
 fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool) -> Result<()> {
     let states = if plan { load_state(c) } else { load_state_checked(c)? };
     let others = if sync { BTreeMap::new() } else if plan { others_folders(c).unwrap_or_default() } else { others_folders(c)? };
@@ -1710,15 +1712,19 @@ fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool) -> Resu
         // (a path that isn't UTF-8 can't be looked up: its entry counts as a folder with files. A link on the way isn't followed by
         //  a pull, so what it leads to stays)
         let base = PathBuf::from(dir.to_string_lossy().into_owned());
-        let files = |p: &Path| std::fs::canonicalize(p).is_ok_and(|p| p.starts_with(dir) && p.is_dir() && !is_empty(&p));
+        let files = |p: &Path| match std::fs::canonicalize(p) {
+            Ok(p) => p.starts_with(dir) && p.is_dir() && !is_empty(&p),
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+        };
         let lost = states.keys().chain(others.keys()).filter(|_| !sync).find(|k| {
             let Ok(inside) = Path::new(k).strip_prefix(&base) else { return false };
-            let its_own = holder.is_some() && !others.contains_key(*k) && states.get(*k).and_then(synced).is_some_and(|p| p == join(rel, inside));
+            let its_own = holder.is_some() && own == rel && !others.contains_key(*k) && states.get(*k).and_then(synced).is_some_and(|p| p == join(rel, inside));
             !inside.as_os_str().is_empty() && !its_own && (k.contains('\u{FFFD}') || files(Path::new(k)))
         });
         if let Some(lost) = lost {
-            bail!("{lost} is a synced folder and lies in {}: with --delete, pulling {} there would remove files in it, files that were never pushed too; \
-                   nothing was changed. Pull it into a new folder, or move that one elsewhere first", dir.display(), name(rel));
+            let of = others.get(lost).map(|v| format!(" (with the volume {v})")).unwrap_or_default();
+            bail!("{lost} is a synced folder{of} and lies in {}: with --delete, pulling {} there would remove files in it, files that were never pushed too; \
+                   nothing was changed. Pull it into a new folder, or sync that one and remove it first", dir.display(), name(rel));
         }
         return Ok(());
     }

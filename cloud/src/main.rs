@@ -1661,12 +1661,13 @@ fn is_partial(f: &FolderState) -> bool {
     f.prefix.is_some() || f.base == NO_BASE
 }
 
-/// The folders synced with the other volumes, by path: the volume's name for each. A state that can't be read is an error that
-/// names it: which folders it has isn't known.
-fn others_folders(c: &Conf) -> Result<BTreeMap<String, String>> {
+/// The folders synced with the other volumes, by path: the volume's name for each. And the first state that can't be read, by its
+/// name: which folders it has isn't known. (Only a state that isn't there has none: a link that leads nowhere is one that can't be
+/// read, and one that isn't a file isn't opened, since that could wait for ever.)
+fn others_folders(c: &Conf) -> Result<(BTreeMap<String, String>, Option<anyhow::Error>)> {
     let own = state_path(c);
-    let Some(d) = own.parent().filter(|d| d.exists()) else { return Ok(BTreeMap::new()) };
-    let mut all = BTreeMap::new();
+    let (mut all, mut unread) = (BTreeMap::new(), None);
+    let Some(d) = own.parent().filter(|d| d.exists()) else { return Ok((all, unread)) };
     for e in std::fs::read_dir(d).with_context(|| format!("can't list {}", d.display()))? {
         let p = e?.path();
         // (only the names that [`conf`] gives a volume)
@@ -1674,11 +1675,19 @@ fn others_folders(c: &Conf) -> Result<BTreeMap<String, String>> {
             let n = n.strip_prefix("v.").unwrap_or(n);
             p != own && !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         }) else { continue };
-        let states = load_state_at(&p).with_context(|| format!("which folders are synced with the volume {name} isn't known, so --delete is refused; nothing was changed. \
-                                        (Without that file no folder counts as synced with it)"))?;
-        all.extend(states.into_keys().map(|k| (k, name.to_string())));
+        let states = match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() => load_state_at(&p),
+            Ok(_) => Err(anyhow!("the folder state {} isn't a regular file", p.display())),
+            Err(_) if std::fs::symlink_metadata(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => continue,
+            Err(e) => Err(anyhow!("can't read the folder state {}: {e}", p.display())),
+        };
+        match states {
+            Ok(states) => all.extend(states.into_keys().map(|k| (k, name.to_string()))),
+            Err(e) => unread = unread.or_else(|| Some(e.context(format!("which folders are synced with the volume {name} isn't known, so --delete is refused; \
+                                                                        nothing was changed. (Without that file no folder counts as synced with it)")))),
+        }
     }
-    Ok(all)
+    Ok((all, unread))
 }
 
 /// Refuses a pull of /`rel` with --delete into `dir` (its canonical path, with files in it) when `dir` is synced with something else, or
@@ -1687,10 +1696,19 @@ fn others_folders(c: &Conf) -> Result<BTreeMap<String, String>> {
 /// volume's too; one synced with both volumes goes by this one. Not refused: the whole volume into a path's own folder, which is
 /// how that becomes a whole one. And refuses it when a synced folder with files lies in `dir`, since those would go too, unless
 /// `dir` is synced and has at that place just what that one is synced with. A `sync`, which has found `dir` as it was pushed or
-/// pulled, looks at this volume's folders at or above it only; a `plan` is made with a damaged state too.
-fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool) -> Result<()> {
-    let states = if plan { load_state(c) } else { load_state_checked(c)? };
-    let others = if sync { BTreeMap::new() } else if plan { others_folders(c).unwrap_or_default() } else { others_folders(c)? };
+/// pulled, looks at this volume's folders at or above it only; a `plan` is made with a damaged state too, and gets the error that
+/// another volume's gives. With `was`, `dir`'s own entry counts as that: a pull changes it before it writes.
+fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool, was: Option<&Option<FolderState>>) -> Result<Option<anyhow::Error>> {
+    let mut states = if plan { load_state(c) } else { load_state_checked(c)? };
+    if let Some(was) = was {
+        let key = dir.to_string_lossy().into_owned();
+        match was {
+            Some(f) => states.insert(key, f.clone()),
+            None => states.remove(&key),
+        };
+    }
+    let (others, unread) = if sync { (BTreeMap::new(), None) } else { others_folders(c)? };
+    let unread = if plan { unread } else { unread.map_or(Ok(None), Err)? };
     // (None: a path's folder whose entry doesn't say which, as an older version leaves it: none is its own then)
     let synced = |f: &FolderState| match f.prefix.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => Some(p.to_string()),
@@ -1731,7 +1749,7 @@ fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool) -> Resu
             bail!("{lost} is a synced folder{of} and lies in {}: with --delete, pulling {} there would remove files in it, files that were never pushed too; \
                    nothing was changed. Pull it into a new folder", dir.display(), name(rel));
         }
-        return Ok(());
+        return Ok(unread);
     }
     // (where /rel has its place in that folder, if it has one there)
     let place = if prefix.is_empty() { Some(rel) } else { rel.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) }.filter(|r| !r.is_empty())
@@ -5137,7 +5155,9 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             }
         }
         if delete && has_files && node.is_dir() {
-            not_anothers(s.c, &canon, rel, plan, sync)?;
+            if let Some(e) = not_anothers(s.c, &canon, rel, plan, sync, None)? {
+                out.say(format!("this is only a plan; the pull would stop: {e:#}"));
+            }
         }
     }
     let mut before: Option<FolderState> = None;
@@ -5169,7 +5189,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         before = state()?;
         // (looked at once more now that the folder is this command's: another may have pulled into it meanwhile)
         if held.is_some() && delete && at.exists() && !is_empty(&at) {
-            not_anothers(s.c, &at, rel, plan, sync)?;
+            not_anothers(s.c, &at, rel, plan, sync, None)?;
         }
         // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
         //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
@@ -5292,6 +5312,11 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     let refused = std::cell::Cell::new(false);
     let first_write = || -> Result<()> {
         same_yet(["planned", "planned"]).inspect_err(|_| refused.set(true))?;
+        // (once more, the states read again: another command may have pulled into a folder in this one while this pull was planned.
+        //  Only the target is locked, so one that does so from here on isn't seen)
+        if let Some(d) = here.filter(|d| delete && node.is_dir() && !is_empty(&d.path)) {
+            not_anothers(s.c, &d.path, rel, plan, sync, Some(&before)).inspect_err(|_| refused.set(true))?;
+        }
         match here {
             Some(d) if late => forget(s.c, &d.path, rel, before.as_ref()),
             _ => Ok(()),

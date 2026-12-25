@@ -5101,6 +5101,9 @@ p,f,how=sys.argv[1:]; s=json.load(open(p)); e=s[f]; exec(how); json.dump(s,open(
   #  what a link leads to stays, so it refuses nothing)
   refused "d --to Pd|Pd/S" || return 1
   expect 0 $B pull --to H && expect 0 $B pull d --to H/d && echo own > H/d/own && expect 0 $B pull --to H --delete && [ "$(ls -A H/d)" = k ] || { fail "a folder at its own place: $(cat out.txt err.txt)"; return 1; }
+  # (a sync of the folder that has it in it goes, with --plan too: it has pushed those files. A pull with --delete doesn't)
+  expect 0 $B pull e --to H/in && expect 0 $B sync H && expect 0 $B pull --to N && echo n > N/n && expect 0 $B push N && expect 1 $B $FAST pull --to H --delete && grep -qF "$here/H/in is a synced folder" err.txt \
+    && expect 0 $B sync H --plan && expect 0 $B sync H && [ "$(cat H/n)" = n ] && [ -e H/in/k ] || { fail "a sync of a folder with a synced one in it: $(cat out.txt err.txt)"; return 1; }
   mkdir far M && mkdir M/in && expect 0 $B pull e --to M/in/S && mv M/in far/in && ln -s "$here/far/in" M/in && expect 0 $B pull d --to M --delete && [ "$(ls -A M)" = k ] && [ -e far/in/S/k ] || { fail "a folder behind a link: $(cat out.txt err.txt)"; return 1; }
   mkdir Q && expect 0 $B pull e --to Q/S && rm Q/S/k && echo u > Q/u && expect 0 $B pull d --to Q --delete && [ "$(ls -A Q)" = k ] || { fail "with the inner folder empty: $(cat out.txt err.txt)"; return 1; }
   # (folders synced with another volume: into one, into a folder in it, into one that has it in it; and a damaged state of that

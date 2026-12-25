@@ -4411,7 +4411,7 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
                      `sb-cloud push {} --force`, or remove the folder.", short(&head.snapshot), head.generation, dir.display(), dir.display()))));
             }
             out.say(format!("/{prefix} changed in HEAD {} (generation {}); no local changes: pulling", short(&head.snapshot), head.generation));
-            pull_fresh(s, Some(prefix), Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), out)?;
+            pull_fresh(s, Some(prefix), Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), true, out)?;
             Ok(Ok(()))
         }
         (true, true) => Ok(Err(Both(format!(
@@ -4981,7 +4981,7 @@ fn test_fail(name: &str) -> Option<anyhow::Error> {
 }
 
 fn pull(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, out: &mut Out) -> Result<()> {
-    pull_fresh(s, path, to, delete, plan, rev, None, None, out)
+    pull_fresh(s, path, to, delete, plan, rev, None, None, false, out)
 }
 
 /// The folder a sync made to pull into isn't the same one any more, or isn't empty ([`pull_fresh`]).
@@ -5012,8 +5012,9 @@ fn still_fresh(fresh: Option<&MadeDirs<'_>>, when: &str) -> Result<()> {
 /// `pull`; with `fresh`, only into the folder made last there, looked at again before anything is changed in it. A file is
 /// written by its path, so any pull looks, once the folder is filled, whether it is still the same one, before it is
 /// recorded as synced, and once more after that ([`still_there`]). With `seen`, only into that folder, the one a sync compared.
+/// `sync`: a sync's own pull, or the plan of one ([`not_anothers`]).
 #[allow(clippy::too_many_arguments)]
-fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, fresh: Option<&MadeDirs<'_>>, seen: Option<&MadeDir>, out: &mut Out) -> Result<()> {
+fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, fresh: Option<&MadeDirs<'_>>, seen: Option<&MadeDir>, sync: bool, out: &mut Out) -> Result<()> {
     // (the topmost directory this pull makes for the folder, if any: removed again, with those below it, when the pull
     //  is only planned or is refused before changing anything, so either leaves the destination as it found it (#970
     //  item 4))
@@ -5028,7 +5029,7 @@ fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, 
     //  marked, see `Marked::undo`)
     //  (for a plan, the folder it is of, and what the state had for it)
     let mut here: Option<(MadeDir, Option<PlanOf>)> = None;
-    let mut done = pull_into(s, path, to, delete, plan, rev, fresh, seen, &mut held, &mut mark, &mut made, &mut here, out);
+    let mut done = pull_into(s, path, to, delete, plan, rev, fresh, seen, sync, &mut held, &mut mark, &mut made, &mut here, out);
     if mark.is_none() && here.is_some() {
         let (here, was) = here.take().expect("looked at just before");
         done = stopped::<Stale>(s.c, &here, "", was, done.map(Ok)).map(|_| ());
@@ -5050,7 +5051,7 @@ fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, 
 
 /// [`pull_fresh`], up to its cleanup.
 #[allow(clippy::too_many_arguments)]
-fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, fresh: Option<&MadeDirs<'_>>, seen: Option<&MadeDir>, held: &mut Option<FolderLock>, mark: &mut Option<Marked<'a>>, made: &mut MadeDirs<'a>, here: &mut Option<(MadeDir, Option<PlanOf>)>, out: &mut Out) -> Result<()> {
+fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, fresh: Option<&MadeDirs<'_>>, seen: Option<&MadeDir>, sync: bool, held: &mut Option<FolderLock>, mark: &mut Option<Marked<'a>>, made: &mut MadeDirs<'a>, here: &mut Option<(MadeDir, Option<PlanOf>)>, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (the version restored: HEAD's, or with --rev an older one, which becomes the folder's base; `h` stays HEAD, as
     //  reported (#928))
@@ -5124,7 +5125,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             }
         }
         if delete && has_files && node.is_dir() {
-            not_anothers(s.c, &canon, rel, plan, seen.is_some())?;
+            not_anothers(s.c, &canon, rel, plan, sync)?;
         }
     }
     let mut before: Option<FolderState> = None;
@@ -5156,7 +5157,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         before = state()?;
         // (looked at once more now that the folder is this command's: another may have pulled into it meanwhile)
         if held.is_some() && delete && at.exists() && !is_empty(&at) {
-            not_anothers(s.c, &at, rel, plan, seen.is_some())?;
+            not_anothers(s.c, &at, rel, plan, sync)?;
         }
         // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
         //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
@@ -5446,7 +5447,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     // (a folder that someone else put there meanwhile, a disk mounted again say, or put a file into, is synced as any other)
     //  (not on unix: nothing tells whether it is the same one)
     let done = if cfg!(unix) && !deletes && head.is_some() {
-        match pull_fresh(s, sub.as_deref(), Some(&path), false, false, None, Some(&made), None, out) {
+        match pull_fresh(s, sub.as_deref(), Some(&path), false, false, None, Some(&made), None, true, out) {
             Err(e) if e.is::<Replaced>() => {
                 out.obj.remove("setid_cleared"); // (the pull's, which restored nothing)
                 sync_there(s, &path, plan, hash, out)
@@ -5516,7 +5517,7 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
     compared()?;
     if clean {
         out.say(format!("HEAD moved to {} (generation {}); no local changes: pulling", short(&head.snapshot), head.generation));
-        pull_fresh(s, None, Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), out)?;
+        pull_fresh(s, None, Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), true, out)?;
         return Ok(Ok(()));
     }
     // (both changed: merge three-way when no path conflicts, as git's pull would; stop only on real conflicts)

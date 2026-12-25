@@ -5410,8 +5410,8 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     made.keep = matches!(done, Ok(Ok(())));
     drop(made);
     match done {
-        // (the usual advice, to push the folder, doesn't fit one that isn't there)
-        Ok(Err(Both(..))) if deletes && !path.exists() => Ok(Err(Both(None, format!("{} is gone, and HEAD's files there have changed since it was last \
+        // (the usual advice, to push the folder, doesn't fit one that isn't there. One that lost HEAD or was refused says so itself)
+        Ok(Err(Both(None, _))) if deletes && !path.exists() => Ok(Err(Both(None, format!("{} is gone, and HEAD's files there have changed since it was last \
             synced: nothing was removed. Pull them (`sb-cloud pull --help`: PATH and --to), look at the changes, and delete \
             the folder again if they can go", path.display())))),
         done => done,
@@ -7927,10 +7927,11 @@ fn main() {
         Ok(c) => c,
         Err(e) => {
             // (an error may replace a stop already put on `out`, a HEAD problem found after it say (exit 5): only the
-            //  reason of the error itself is left)
+            //  reason of the error itself is left, and none if another folder is in its place by now)
             out.obj.remove("stale_reason");
-            if let Some(Stale(why, _)) = e.downcast_ref::<Stale>() {
-                out.put("stale_reason", why);
+            match e.downcast_ref::<Stale>() {
+                Some(Stale(why, _)) if stopped_by(&e).is_none() => out.put("stale_reason", why),
+                _ => {}
             }
             // (every message through the redaction of the credentials, #1008)
             let full = redact::scrub(&format!("{e:#}"));

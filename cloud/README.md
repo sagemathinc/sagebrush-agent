@@ -80,18 +80,18 @@ incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repai
 **Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a
 program needn't read the text:
 - `moved`: HEAD isn't the version the command began from, or the one the folder last matched. For a `push`: run `sync` (or
-  `push --keep-both`), then go on. `rm`, `restore`, `forget`, `prune`, `squash` and `repair-head` have no folder to sync: run them
-  again, `repair-head --expect-head` after a new review.
-- `age`: the command, or data an earlier one uploaded that it reuses, is older than a prune's grace allows. Nobody need have
-  changed anything: run the same command again. If it says `age` again, its upload takes longer than that grace (about 42
-  hours), and running it a third time won't help.
+  `push --keep-both`, for a folder of the whole volume), then go on. `rm`, `restore`, `forget`, `prune`, `squash` and
+  `repair-head` have no folder to sync: run them again, `repair-head --expect-head` after a new review.
+- `age`: the command, or data an earlier one uploaded that it reuses, began 42 hours ago or more, which is too close to the age at
+  which a prune may delete it. Nobody need have changed anything: run the same command again. A command that needs that
+  long for its upload alone says `age` every time, so a program should give up after a few tries.
 - `other`: only the text says what. Data the command wrote, loaded or reuses isn't stored any more or can't be shown to be, or
   the folder changed while a merge was made (HEAD has the merge by then). Do as for `moved`.
 
 With `error` `stale` or `head_changed`, take a value you don't know, or none, as `moved`. A `sync` that stops for one of these reasons
 has the field too, with its own exit code and `error` (1 with the text, or 4 with `both-changed`): run it again. A `both-changed`
-without `stale_reason` is a real conflict (a file changed on both sides, a folder that HEAD no longer has): running it again
-doesn't help.
+without `stale_reason` is a conflict (a file changed on both sides, a folder of part of the volume that changed on both, one that
+HEAD no longer has): running it again doesn't help.
 
 **A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
 is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a

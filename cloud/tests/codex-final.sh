@@ -5027,8 +5027,8 @@ itemsx1() { # `stale_reason` with --json, on every way out of a refused publish:
             # server's clock says `age` (push, push --keep-both that merges, rm, restore and the push of a sub-path exit 3; a
             # sync that pushes, a whole folder or a sub-path, exits 1, one that merges exits 4), with HEAD unmoved
             # each time; a folder that is behind says `moved`, whole or a sub-path, and so do an rm that loses HEAD to
-            # a push, and one whose own pack is gone when HEAD has moved too; a sync that stops at a file changed on
-            # both sides says none
+            # a push, and one whose own pack is gone when HEAD has moved too; a merge
+            # whose folder changed meanwhile says `other`; a sync that stops at a file changed on both sides says none
   needhooks || return 1
   local hook="$PWD/pause-ix" shift="$PWD/shift" hm="$PWD/other/home" g0 how want rc pid before cmd gone= pack
   mkdir -p A/d "$hm" && chmod 700 "$hm" && echo 1 > A/d/f && echo 1 > A/both && echo 1 > A/gone && expect 0 $B push A || return 1
@@ -5080,7 +5080,23 @@ itemsx1() { # `stale_reason` with --json, on every way out of a refused publish:
   # (again without waiting: the same command goes through, which is what `age` promises)
   $B --json sync A > sx.json 2> sx.err; rc=$?
   [ $rc = 0 ] && [ -z "$(jget sx.json stale_reason)" ] || { tail -n 3 sx.err; fail "the sync run again exited $rc with '$(jget sx.json stale_reason)'"; return 1; }
-  HOME="$hm" expect 0 $B sync Q || return 1
+  # (A changes while its merge is made: HEAD has the merge, and the rest is for another sync)
+  HOME="$hm" expect 0 $B sync Q && echo t > Q/t && HOME="$hm" expect 0 $B push Q && echo m > A/m && g0=$(gen_n) || return 1
+  rm -f "$hook".*; SBCLOUD_TEST_PAUSE_BEFORE_RESTORE="$hook" $SBH --json sync A > sx.json 2> sx.err & pid=$!
+  for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the sync never reached the pause before its restore"; return 1; }
+  echo m2 > A/m2; touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 4 ] && [ "$(jget sx.json stale_reason)" = other ] && grep -q "changed while it was merged" sx.err && [ "$(gen_n)" = $((g0 + 1)) ] \
+    || { tail -n 3 sx.err; fail "a sync whose folder changed meanwhile exited $rc with '$(jget sx.json stale_reason)', wanted 4 and other"; return 1; }
+  # (a gone folder's deletion that is too old: not the advice for files changed on both sides, and no folder left)
+  expect 0 $B sync A && HOME="$hm" expect 0 $B sync Q && rm -rf A && echo t2 > Q/t2 && HOME="$hm" expect 0 $B push Q && g0=$(gen_n) && before=$(packs) || return 1
+  echo 0s > "$shift"; rm -f "$hook".*
+  SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json sync A --delete-gone > sx.json 2> sx.err & pid=$!
+  pausedpack "$hook" $pid "$before" > /dev/null || { kill $pid 2>/dev/null; wait $pid; fail "(--delete-gone) $(tail -n 2 sx.err)"; return 1; }
+  echo 3d > "$shift"; touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 4 ] && [ "$(jget sx.json stale_reason)" = age ] && [ ! -e A ] && [ "$(gen_n)" = "$g0" ] && ! grep -q "have changed since" sx.err \
+    || { tail -n 3 sx.err; fail "sync --delete-gone exited $rc with '$(jget sx.json stale_reason)', wanted 4 and age, HEAD unmoved and no folder"; return 1; }
+  expect 0 $B pull --to A && HOME="$hm" expect 0 $B sync Q || return 1
   echo theirs > Q/both; HOME="$hm" expect 0 $B push Q || return 1
   echo mine > A/both; $B --json sync A > sx.json 2> sx.err; rc=$?
   [ $rc = 4 ] && [ "$(jget sx.json error)" = both-changed ] && [ -z "$(jget sx.json stale_reason)" ] \

@@ -5095,7 +5095,7 @@ itemod3() { # a path, or the whole volume, pulled with --delete into a folder th
   local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local how pid rc part="" st=$HOME/.sb-cloud/$SBCLOUD_NAME.json here; here=$(pwd -P)
   needhooks || return 1
-  mkdir -p A/e P/in Pd && echo e > A/e/k && expect 0 $B push A && expect 0 $B pull --to P/in/E && expect 0 $B pull e --to Pd/S || return 1
+  mkdir -p A/e A/g/s P/in Pd && echo e > A/e/k && echo g > A/g/s/k && expect 0 $B push A && expect 0 $B pull --to P/in/E && expect 0 $B pull e --to Pd/S || return 1
   echo own > P/in/E/own && echo own > P/own && echo own > Pd/S/own || return 1
   refused() { # PULL-ARGS|THE FOLDER IN IT
     cp "$st" st0.json; ls -RA P Pd > ls0.txt
@@ -5143,6 +5143,8 @@ p,f=sys.argv[1:]; s=json.load(open(p)); s[f].pop("prefix"); s[f].pop("prefix_bas
   expect 1 $B $FAST pull d --to X --delete && grep -qF "$s2 is damaged" err.txt && [ "$(ls -A X)" = u ] || { fail "another volume's damaged state: $(cat out.txt err.txt)"; return 1; }
   expect 0 $B pull d --to X --delete --plan && grep -q "the pull would stop: which folders are synced with the volume $v2 isn't known" out.txt err.txt \
     && $B --json pull d --to X --delete --plan > j.json 2> /dev/null && jget j.json would_refuse | grep -q "the volume $v2 isn't known" && expect 0 $B pull d --to Y --delete || { fail "a plan with another volume's damaged state: $(cat out.txt err.txt)"; return 1; }
+  # (nor does a plan pass over the volume's own list)
+  mv "$st" own.json && echo '{' > "$st" && expect 0 $B pull --to X --delete --plan && grep -qF "the pull would stop: the folder state $st is damaged" out.txt err.txt && [ "$(ls -A X)" = u ] && mv own.json "$st" || { fail "a plan with its own state damaged: $(cat out.txt err.txt)"; return 1; }
   # (a list that can't be read doesn't hide the others from a plan)
   mv "$s2" bad.json && cp st2.json "$s2" && cp bad.json "$HOME/.sb-cloud/a.json" && cp bad.json "$HOME/.sb-cloud/zz.json" && expect 1 $B $FAST pull d --to T/V --delete --plan && grep -q "T/V is synced with the volume $v2" err.txt || { fail "a plan with one damaged state and one that says no: $(cat out.txt err.txt)"; return 1; }
   rm "$HOME/.sb-cloud/a.json" "$HOME/.sb-cloud/zz.json" || return 1
@@ -5169,6 +5171,8 @@ json.dump({sys.argv[2]: {"base": "x", "state_version": 2}}, open(sys.argv[1], "w
   if [ "$(id -u)" != 0 ]; then
     mkdir CL && expect 0 $B pull e --to CL/S && chmod 000 CL/S || return 1
     refusedby "CL/S is a synced folder and lies in" d --to CL; rc=$?; chmod 700 CL/S; [ $rc = 0 ] && [ -e CL/S/k ] || return 1
+    mkdir -p CM/in && expect 0 $B pull e --to CM/in/S && chmod 000 CM/in || return 1
+    refusedby "CM/in/S is a synced folder and lies in" d --to CM; rc=$?; chmod 700 CM/in; [ $rc = 0 ] && [ -e CM/in/S/k ] || return 1
   else
     echo "(od3) as root every folder can be looked into: that part is skipped"; part=1
   fi
@@ -5180,6 +5184,28 @@ json.dump({sys.argv[2]: {"base": "x", "state_version": 2}}, open(sys.argv[1], "w
   waitpause lk $pid && SBCLOUD_NAME=$v2 expect 0 $B pull sub --to Q1/S || { kill $pid 2> /dev/null; wait $pid; fail "the pull didn't wait before its plan"; return 1; }
   touch lk.go; wait $pid; rc=$?
   [ $rc = 1 ] && grep -qF "Q1/S is a synced folder (with the volume $v2)" q1.err && [ -e Q1/S/own ] && [ -e Q1/own ] && [ ! -e Q1/k ] && cmp -s "$st" st0.json || { fail "a folder that came into the target meanwhile: exit $rc, $(ls -RA Q1 | xargs), $(cat q1.err)"; return 1; }
+  # (one that comes in at its own place refuses too: the target wasn't synced when the pull began, and that counts, not the entry that
+  #  the pull has made for it since)
+  mkdir -p Q2/s && echo own > Q2/s/own && rm -f lk.* || return 1
+  SBCLOUD_TEST_PAUSE_LOOKED="$here/lk" $SBH $FAST pull g --to Q2 --delete > q2.out 2> q2.err & pid=$!
+  waitpause lk $pid && expect 0 $B pull g/s --to Q2/s || { kill $pid 2> /dev/null; wait $pid; fail "the pull of /g didn't wait before its plan"; return 1; }
+  touch lk.go; wait $pid; rc=$?
+  [ $rc = 1 ] && grep -qF "$here/Q2/s is a synced folder and lies in" q2.err && [ -e Q2/s/own ] || { fail "a folder that came in at its own place meanwhile: exit $rc, $(ls -RA Q2 | xargs), $(cat q2.err)"; return 1; }
+  # (and one that its own volume's pull is just refreshing: its entry is put aside, and it stays a synced folder, also when that
+  #  pull is killed; a sync then merges, and takes nothing as deleted. The other volume's pull, and this one's)
+  local v rf f says
+  for v in "$v2" "$SBCLOUD_NAME"; do
+    if [ "$v" = "$v2" ]; then rf=RF2 f=sub/b says="RF2/d is a synced folder (with the volume $v2) and lies in"; else rf=RF1 f=x says="RF1/d is a synced folder and lies in"; fi
+    expect 0 env SBCLOUD_NAME="$v" $B pull --to $rf/d && echo own > $rf/d/own && rm $rf/d/$f || return 1
+    for how in on kill; do
+      rm -f lk.*; SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_SET_STATE="$here/lk" $SBH pull --to $rf/d > rf.out 2> rf.err & pid=$!
+      waitpause lk $pid || { kill $pid 2> /dev/null; wait $pid; fail "the refresh didn't wait before its entry: $(cat rf.err)"; return 1; }
+      refusedby "$says" d --to $rf && refusedby "$says" d --to $rf --plan || { kill $pid 2> /dev/null; wait $pid; return 1; }
+      if [ $how = on ]; then touch lk.go; wait $pid || { fail "the refresh: $(cat rf.err)"; return 1; }; else kill -9 $pid; wait $pid 2> /dev/null; fi
+      refusedby "$says" d --to $rf && [ "$(cat $rf/d/own)" = own ] || return 1
+    done
+    rm $rf/d/$f && expect 0 env SBCLOUD_NAME="$v" $B sync $rf/d && [ -e $rf/d/$f ] && expect 0 env SBCLOUD_NAME="$v" $B cat $f && expect 0 env SBCLOUD_NAME="$v" $B cat own || { fail "a sync after a killed refresh: $(ls -RA $rf | xargs), $(cat out.txt err.txt)"; return 1; }
+  done
   # (a folder synced with both goes by the volume of the command: once without --delete, then with it)
   expect 0 $B pull d --to T/W && expect 0 $B pull d --to T/W --delete && [ "$(ls -A T/W)" = k ] || { fail "a folder synced with both volumes: $(cat out.txt err.txt)"; return 1; }
   mkdir R && expect 0 $B pull e --to R/S && rm -r R/S && echo u > R/u && expect 0 $B pull d --to R --delete && [ "$(ls -A R)" = k ] || { fail "with the inner folder gone: $(cat out.txt err.txt)"; return 1; }

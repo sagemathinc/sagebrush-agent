@@ -1618,6 +1618,11 @@ struct FolderState {
     /// (see `backup_at_in`): otherwise such a file, never committed again, would be read by every push that changes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unchanged_at: Option<String>,
+    /// A folder of the whole volume that a pull is changing, or was when it stopped ([`put_aside`]): it matches no version, so for
+    /// every command it is as one never synced ([`load_state_checked`] leaves it out), but its files are still a synced folder's
+    /// for [`not_anothers`]. An older version finds no base in the entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    aside: bool,
 }
 
 /// The folder state format written by this CLI (see [`FolderState::state_version`]).
@@ -1631,7 +1636,9 @@ fn load_state(c: &Conf) -> BTreeMap<String, FolderState> {
 /// that doesn't parse, is an error: a reader that took it for empty would miss a sub-path folder's mark (#913 Codex
 /// item 5), and a writer would drop every other folder's state.
 fn load_state_checked(c: &Conf) -> Result<BTreeMap<String, FolderState>> {
-    load_state_at(&state_path(c))
+    let mut states = load_state_at(&state_path(c))?;
+    states.retain(|_, f| !f.aside);
+    Ok(states)
 }
 
 /// (Only a state that isn't there is none: a link that leads nowhere is one that can't be read, and one that isn't a file isn't
@@ -1705,19 +1712,22 @@ fn others_folders(c: &Conf) -> (BTreeMap<String, String>, Option<anyhow::Error>)
 /// volume's too; one synced with both volumes goes by this one. Not refused: the whole volume into a path's own folder, which is
 /// how that becomes a whole one. And refuses it when a synced folder with files lies in `dir`, since those would go too, unless
 /// `dir` is synced and has at that place just what that one is synced with. A `sync`, which has found `dir` as it was pushed or
-/// pulled, looks at this volume's folders at or above it only; a `plan` is made with a damaged state too, and gets the error that
-/// another volume's gives. With `was`, `dir`'s own entry counts as that: a pull changes it before it writes.
+/// pulled, looks at this volume's folders at or above it only; a `plan` is made with damaged states too, and gets the error of
+/// one. With `was`, `dir`'s own entry counts as that: a pull changes it before it writes.
 fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool, was: Option<&Option<FolderState>>) -> Result<Option<anyhow::Error>> {
-    let mut states = if plan { load_state(c) } else { load_state_checked(c)? };
+    let (mut states, own_unread) = match load_state_at(&state_path(c)) {
+        Err(e) if plan => (BTreeMap::new(), Some(e)),
+        states => (states?, None),
+    };
     if let Some(was) = was {
         let key = dir.to_string_lossy().into_owned();
         match was {
-            Some(f) => states.insert(key, f.clone()),
-            None => states.remove(&key),
-        };
+            Some(f) => drop(states.insert(key, f.clone())),
+            None => states.retain(|k, f| *k != key || f.aside),
+        }
     }
     let (others, unread) = if sync { (BTreeMap::new(), None) } else { others_folders(c) };
-    let unread = if plan { unread } else { unread.map_or(Ok(None), Err)? };
+    let unread = if plan { own_unread.or(unread) } else { unread.map_or(Ok(None), Err)? };
     // (None: a path's folder whose entry doesn't say which, as an older version leaves it: none is its own then)
     let synced = |f: &FolderState| match f.prefix.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => Some(p.to_string()),
@@ -4735,6 +4745,10 @@ impl Marked<'_> {
         //  disk's, and a sync refuses either)
         let other = !self.fresh && self.was.as_ref().map_or_else(|| self.dir.exists(), |was| other_there(was) && !(fail_on_empty() && is_empty(&self.dir)));
         if other && self.before.is_some() {
+            // (nor kept as one that this pull was changing)
+            if load_state_at(&state_path(self.c)).is_ok_and(|s| s.get(&*self.dir.to_string_lossy()).is_some_and(|f| f.aside)) {
+                let _ = drop_state(self.c, &self.dir);
+            }
             return Err(Another(format!("another folder is at {} now: it isn't recorded as synced", self.dir.display())).into());
         }
         put_state_back(self.c, &self.dir, self.before.take())
@@ -4760,6 +4774,15 @@ fn forget(c: &Conf, dir: &Path, rel: &str, before: Option<&FolderState>) -> Resu
     }
     let prefix = if rel.is_empty() { part.and_then(|f| f.prefix.clone()) } else { Some(rel.to_string()) };
     set_state(c, dir, FolderState { base: NO_BASE.into(), prefix, ..Default::default() })
+}
+
+/// [`forget`] for a pull that is about to change the folder: one of the whole volume keeps an entry that says so
+/// ([`FolderState::aside`]), until the pull records it as synced or puts back what the state had.
+fn put_aside(c: &Conf, dir: &Path, rel: &str, before: Option<&FolderState>) -> Result<()> {
+    match before.filter(|f| rel.is_empty() && !is_partial(f)) {
+        Some(f) => put_entry(c, dir, Some(serde_json::to_value(FolderState { client: f.client.clone(), state_version: STATE_VERSION, aside: true, ..Default::default() })?)),
+        None => forget(c, dir, rel, before),
+    }
 }
 
 /// Records a version that has what was read from the folder: for one that is gone too, or can't be looked at, or, with
@@ -5224,7 +5247,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             }
             let entry = raw_state(s.c, &at)?;
             *mark = Some(Marked { c: s.c, dir: at.clone(), was, fresh: fresh.is_some() && !before.as_ref().map_or(Ok(false), |f| had_files(s, f))?, before: entry, keep: false });
-            forget(s.c, &at, rel, before.as_ref())?;
+            put_aside(s.c, &at, rel, before.as_ref())?;
         }
         make_dirs(&target, &mut made.dirs)?;
         if !plan {
@@ -5328,7 +5351,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             not_anothers(s.c, &d.path, rel, plan, sync, Some(&before)).inspect_err(|_| refused.set(true))?;
         }
         match here {
-            Some(d) if late => forget(s.c, &d.path, rel, before.as_ref()),
+            Some(d) if late => put_aside(s.c, &d.path, rel, before.as_ref()),
             _ => Ok(()),
         }
     };

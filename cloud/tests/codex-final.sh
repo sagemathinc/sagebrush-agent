@@ -5410,12 +5410,19 @@ itemow2() { # an older CLI's push after a prune finished: it publishes, and HEAD
 }
 
 itemxc1() { # a command ends with its own exit code each time, though threads of the network client still run by then (a refused one aborted,
-            # 134, in up to half of such runs): 160 pushes that have to end with 5, eight at a time
+            # 134, in up to half of such runs): 160 pushes that have to end with 5, eight at a time; then 40 that succeed
+  local rc
   s3 delete HEAD || { fail "deleting HEAD failed"; return 1; }
   seq 160 | xargs -P 8 -I{} sh -c 'mkdir W{} && echo {} > W{}/f && { '"$B"' push W{} > w{}.out 2>&1; echo $?; }' > codes.txt
   [ "$(sort codes.txt | uniq -c | xargs)" = "160 5" ] || { fail "the exit codes: $(sort codes.txt | uniq -c | xargs)"; return 1; }
-  # (and what can't be written out to the end is no success)
-  [ ! -c /dev/full ] || { printf 'no newline' > A/n; expect 0 $B repair-head --apply && expect 0 $B push A && expect 0 $B cat n && ! $B cat n > /dev/full 2> /dev/null; } || { fail "cat to a full disk succeeded"; return 1; }
+  printf 'no newline' > A/n
+  expect 0 $B repair-head --apply && expect 0 $B push A || return 1
+  seq 40 | xargs -P 8 -I{} sh -c "$B"' cat n > c{}.out 2> c{}.err; echo "$? $(cat c{}.out)"' > codes.txt
+  [ "$(sort codes.txt | uniq -c | xargs)" = "40 0 no newline" ] || { fail "cat, exit codes and output: $(sort codes.txt | uniq -c | xargs)"; return 1; }
+  # (and what can't be written out to the end is no success: 1, not an abort's or a panic's code)
+  [ -c /dev/full ] || { echo "(xc1) no /dev/full here: a full disk wasn't tried"; return 78; }
+  $B cat n > /dev/full 2> /dev/null; rc=$?
+  [ $rc = 1 ] || { fail "cat to a full disk ended with $rc"; return 1; }
 }
 
 itemnb1() { # a base a forget removed while a pull registered it: HEAD~2 and HEAD hold the same files (a path removed, then

@@ -1634,10 +1634,15 @@ fn load_state_checked(c: &Conf) -> Result<BTreeMap<String, FolderState>> {
     load_state_at(&state_path(c))
 }
 
+/// (Only a state that isn't there is none: a link that leads nowhere is one that can't be read, and one that isn't a file isn't
+/// opened, since that could wait for ever)
 fn load_state_at(p: &Path) -> Result<BTreeMap<String, FolderState>> {
+    if std::fs::metadata(p).is_ok_and(|m| !m.is_file()) {
+        bail!("the folder state {} isn't a regular file", p.display());
+    }
     let b = match std::fs::read(p) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(p).is_err() => return Ok(BTreeMap::new()),
         Err(e) => bail!("can't read the folder state {}: {e}", p.display()),
     };
     let v: BTreeMap<String, serde_json::Value> =
@@ -1662,32 +1667,36 @@ fn is_partial(f: &FolderState) -> bool {
 }
 
 /// The folders synced with the other volumes, by path: the volume's name for each. And the first state that can't be read, by its
-/// name: which folders it has isn't known. (Only a state that isn't there has none: a link that leads nowhere is one that can't be
-/// read, and one that isn't a file isn't opened, since that could wait for ever.)
-fn others_folders(c: &Conf) -> Result<(BTreeMap<String, String>, Option<anyhow::Error>)> {
+/// name (or that they can't be listed): which folders it has isn't known.
+fn others_folders(c: &Conf) -> (BTreeMap<String, String>, Option<anyhow::Error>) {
     let own = state_path(c);
     let (mut all, mut unread) = (BTreeMap::new(), None);
-    let Some(d) = own.parent().filter(|d| d.exists()) else { return Ok((all, unread)) };
-    for e in std::fs::read_dir(d).with_context(|| format!("can't list {}", d.display()))? {
-        let p = e?.path();
+    let Some(d) = own.parent().filter(|d| d.exists()) else { return (all, unread) };
+    let unlisted = |e| anyhow!("can't list the folder states in {}, so --delete is refused; nothing was changed: {e}", d.display());
+    let entries = match std::fs::read_dir(d) {
+        Ok(entries) => entries,
+        Err(e) => return (all, Some(unlisted(e))),
+    };
+    for e in entries {
+        let p = match e {
+            Ok(e) => e.path(),
+            Err(e) => {
+                unread = unread.or_else(|| Some(unlisted(e)));
+                continue;
+            }
+        };
         // (only the names that [`conf`] gives a volume)
         let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).filter(|n| {
             let n = n.strip_prefix("v.").unwrap_or(n);
             p != own && !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         }) else { continue };
-        let states = match std::fs::metadata(&p) {
-            Ok(m) if m.is_file() => load_state_at(&p),
-            Ok(_) => Err(anyhow!("the folder state {} isn't a regular file", p.display())),
-            Err(_) if std::fs::symlink_metadata(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => continue,
-            Err(e) => Err(anyhow!("can't read the folder state {}: {e}", p.display())),
-        };
-        match states {
+        match load_state_at(&p) {
             Ok(states) => all.extend(states.into_keys().map(|k| (k, name.to_string()))),
             Err(e) => unread = unread.or_else(|| Some(e.context(format!("which folders are synced with the volume {name} isn't known, so --delete is refused; \
                                                                         nothing was changed. (Without that file no folder counts as synced with it)")))),
         }
     }
-    Ok((all, unread))
+    (all, unread)
 }
 
 /// Refuses a pull of /`rel` with --delete into `dir` (its canonical path, with files in it) when `dir` is synced with something else, or
@@ -1707,7 +1716,7 @@ fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool, was: Op
             None => states.remove(&key),
         };
     }
-    let (others, unread) = if sync { (BTreeMap::new(), None) } else { others_folders(c)? };
+    let (others, unread) = if sync { (BTreeMap::new(), None) } else { others_folders(c) };
     let unread = if plan { unread } else { unread.map_or(Ok(None), Err)? };
     // (None: a path's folder whose entry doesn't say which, as an older version leaves it: none is its own then)
     let synced = |f: &FolderState| match f.prefix.as_deref().filter(|p| !p.is_empty()) {
@@ -5157,6 +5166,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if delete && has_files && node.is_dir() {
             if let Some(e) = not_anothers(s.c, &canon, rel, plan, sync, None)? {
                 out.say(format!("this is only a plan; the pull would stop: {e:#}"));
+                out.put("would_refuse", format!("{e:#}"));
             }
         }
     }

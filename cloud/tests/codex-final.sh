@@ -5141,12 +5141,20 @@ p,f=sys.argv[1:]; s=json.load(open(p)); s[f].pop("prefix"); s[f].pop("prefix_bas
   done
   mkdir X Y && echo u > X/u && echo '{' > "$s2" && echo '{' > "$HOME/.sb-cloud/._x.json" || return 1   # (the second isn't a volume's)
   expect 1 $B $FAST pull d --to X --delete && grep -qF "$s2 is damaged" err.txt && [ "$(ls -A X)" = u ] || { fail "another volume's damaged state: $(cat out.txt err.txt)"; return 1; }
-  expect 0 $B pull d --to X --delete --plan && grep -q "the pull would stop: which folders are synced with the volume $v2 isn't known" out.txt err.txt && expect 0 $B pull d --to Y --delete || { fail "a plan with another volume's damaged state: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B pull d --to X --delete --plan && grep -q "the pull would stop: which folders are synced with the volume $v2 isn't known" out.txt err.txt \
+    && $B --json pull d --to X --delete --plan > j.json 2> /dev/null && jget j.json would_refuse | grep -q "the volume $v2 isn't known" && expect 0 $B pull d --to Y --delete || { fail "a plan with another volume's damaged state: $(cat out.txt err.txt)"; return 1; }
   # (a list that can't be read doesn't hide the others from a plan)
   mv "$s2" bad.json && cp st2.json "$s2" && cp bad.json "$HOME/.sb-cloud/a.json" && cp bad.json "$HOME/.sb-cloud/zz.json" && expect 1 $B $FAST pull d --to T/V --delete --plan && grep -q "T/V is synced with the volume $v2" err.txt || { fail "a plan with one damaged state and one that says no: $(cat out.txt err.txt)"; return 1; }
   rm "$HOME/.sb-cloud/a.json" "$HOME/.sb-cloud/zz.json" || return 1
   # (nor one that is a link to a disk that isn't there, nor what isn't a file, which isn't opened: a pipe would wait for ever)
   for how in "ln -s $here/away/gone.json" "mkfifo" "mkdir"; do
+    # (the volume's own list too)
+    mv "$st" own.json && $how "$st" || return 1
+    $B $FAST pull d --to X --delete > out.txt 2> err.txt & pid=$!
+    for _ in $(seq 300); do kill -0 $pid 2> /dev/null || break; sleep 0.1; done
+    ! kill $pid 2> /dev/null || { wait $pid; fail "its own state made with $how: the pull waited on it"; return 1; }
+    wait $pid; rc=$?; rm -r "$st"; mv own.json "$st"
+    [ $rc = 1 ] && grep -q "the folder state $st" err.txt && [ "$(ls -A X)" = u ] || { fail "its own state made with $how: exit $rc, $(cat out.txt err.txt)"; return 1; }
     $how "$HOME/.sb-cloud/odd.json" || return 1
     $B $FAST pull d --to X --delete > out.txt 2> err.txt & pid=$!
     for _ in $(seq 300); do kill -0 $pid 2> /dev/null || break; sleep 0.1; done

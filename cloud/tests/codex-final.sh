@@ -5414,6 +5414,8 @@ itemxc1() { # a command ends with its own exit code each time, though threads of
   s3 delete HEAD || { fail "deleting HEAD failed"; return 1; }
   seq 160 | xargs -P 8 -I{} sh -c 'mkdir W{} && echo {} > W{}/f && { '"$B"' push W{} > w{}.out 2>&1; echo $?; }' > codes.txt
   [ "$(sort codes.txt | uniq -c | xargs)" = "160 5" ] || { fail "the exit codes: $(sort codes.txt | uniq -c | xargs)"; return 1; }
+  # (and what can't be written out to the end is no success)
+  [ ! -c /dev/full ] || { printf 'no newline' > A/n; expect 0 $B repair-head --apply && expect 0 $B push A && expect 0 $B cat n && ! $B cat n > /dev/full 2> /dev/null; } || { fail "cat to a full disk succeeded"; return 1; }
 }
 
 itemnb1() { # a base a forget removed while a pull registered it: HEAD~2 and HEAD hold the same files (a path removed, then

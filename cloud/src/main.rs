@@ -7932,7 +7932,8 @@ fn main() {
 /// closed or synced before, and what was printed is written out here.
 fn leave(code: i32) -> ! {
     let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: exit-flush
-    let _ = scrubbed_out.flush();
+    // (what can't be written out any more, on a full disk say, isn't all said)
+    let code = if scrubbed_out.flush().is_err() && code == 0 { 1 } else { code };
     #[cfg(unix)]
     // SAFETY: _exit ends the process at once; it takes no pointer and has no precondition.
     unsafe {

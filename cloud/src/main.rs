@@ -1690,20 +1690,24 @@ fn others_folders(c: &Conf) -> Result<BTreeMap<String, String>> {
 fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool) -> Result<()> {
     let states = if plan { load_state(c) } else { load_state_checked(c)? };
     let others = if sync { BTreeMap::new() } else if plan { others_folders(c).unwrap_or_default() } else { others_folders(c)? };
+    // (None: a path's folder whose entry doesn't say which, as an older version leaves it: none is its own then)
     let synced = |f: &FolderState| match f.prefix.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => Some(p.to_string()),
-        None => Some(String::new()).filter(|_| !is_partial(f)), // (NO_BASE alone doesn't say which path)
+        None => Some(String::new()).filter(|_| !is_partial(f)),
     };
     let name = |p: &str| if p.is_empty() { "the whole volume".to_string() } else { format!("/{p}") };
     let holder = dir.ancestors().find_map(|p| {
         let k = p.to_string_lossy();
-        states.get(&*k).and_then(synced).map(Ok).or_else(|| others.get(&*k).map(Err)).map(|s| (p, s))
+        states.get(&*k).map(|f| Ok(synced(f))).or_else(|| others.get(&*k).map(Err)).map(|s| (p, s))
     });
     // (by components, joined with `/` as the volume names paths)
     let join = |prefix: &str, p: &Path| Some(prefix.to_string()).filter(|p| !p.is_empty()).into_iter()
         .chain(p.iter().map(|n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join("/");
     let (at, prefix, own) = match &holder {
-        Some((at, Ok(prefix))) => (*at, prefix.as_str(), join(prefix, dir.strip_prefix(at).unwrap_or(Path::new("")))),
+        Some((at, Ok(None))) if rel.is_empty() && *at == dir => (*at, "", String::new()),
+        Some((at, Ok(None))) => bail!("{} is synced with a path of the volume, and its entry doesn't say which (an older sb-cloud wrote it): with --delete, pulling \
+                                       {} into {} could remove files that were never pushed too; nothing was changed. Pull it into a new folder", at.display(), name(rel), dir.display()),
+        Some((at, Ok(Some(prefix)))) => (*at, prefix.as_str(), join(prefix, dir.strip_prefix(at).unwrap_or(Path::new("")))),
         Some((at, Err(v))) => bail!("{} is synced with the volume {v}: with --delete, pulling {} of another volume into {} would remove everything else in it, \
                                      files that were never pushed too; nothing was changed. Pull it into a new folder", at.display(), name(rel), dir.display()),
         None => (dir, "", rel.to_string()),
@@ -5102,8 +5106,9 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     //  new folder has nothing to lose)
     // (a single file goes into a synced folder too (the target the folder, or a path in it): that folder's base is
     //  checked the same way. The folder state is read checked: a damaged one is an error here, before any change)
+    // (`D/gone/..` is D for the pull, though the system doesn't find it: see `path_to_be`)
     let folder = if node.is_dir() || target.is_dir() {
-        std::fs::canonicalize(&target).ok()
+        std::fs::canonicalize(&target).ok().or_else(|| path_to_be(&target).ok().filter(|p| p.exists()))
     } else {
         target.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).or(Some(PathBuf::from(".")))
             .and_then(|p| std::fs::canonicalize(p).ok())

@@ -5035,25 +5035,32 @@ itemod2() { # a path pulled with --delete into a folder that is synced with the 
             # in such a folder: refused before anything is changed, with --plan and by a link too, and when the folder's base
             # isn't known. Its own path, its own place, a folder never synced or emptied, and the whole volume into a path's
             # folder go as before; and one file with --delete is restored where it is missing
-  local HOME; ownhome || { fail "couldn't make the row's HOME"; return 1; }
+  local was=$HOME; local HOME; ownhome && cp -a "$was/.sb-cloud" "$HOME/" || { fail "couldn't make the row's HOME"; return 1; }
   local how pid rc here part="" st=$HOME/.sb-cloud/$SBCLOUD_NAME.json; here=$(pwd -P)
   needhooks || return 1
   mkdir -p A/e A/d/s && echo e > A/e/k && echo s > A/d/s/k && echo x > A/f && expect 0 $B push A && expect 0 $B pull --to E && expect 0 $B pull d --to S || return 1
-  echo own > E/own && echo own > S/own && echo own > E/e/own && mkdir S/s2 E/loose && echo own > S/s2/own && echo own > E/loose/own && ln -s E L || return 1
+  echo own > E/own && echo own > S/own && echo own > E/e/own && mkdir S/s2 E/loose && echo own > S/s2/own && echo own > E/loose/own && ln -s E L && ln -s E/gone/.. LG || return 1
   refuses() { # PULL-ARGS|WHAT THE FOLDER HAS|OWN PLACE
     local a=${1%%|*} r=${1#*|}; cp "$st" st0.json; ls -RA E S > ls0.txt
     expect 1 $B $FAST pull $a --delete && grep -qF "is synced with ${r%%|*}: with --delete" err.txt && grep -q "never pushed too; nothing was changed" err.txt || { fail "pull $a --delete: $(cat out.txt err.txt)"; return 1; }
     [ -z "${r#*|}" ] || grep -qF "its own place ($here/${r#*|})" err.txt || { fail "pull $a --delete gives another place: $(cat err.txt)"; return 1; }
     cmp -s "$st" st0.json && [ "$(ls -RA E S)" = "$(cat ls0.txt)" ] || { fail "the refused pull $a --delete changed something"; return 1; }
   }
-  for how in "d --to E|the whole volume|E/d" "d --to E --plan|the whole volume|E/d" "d --to L|the whole volume|E/d" "d --to E --rev HEAD|the whole volume|E/d" \
+  for how in "d --to E|the whole volume|E/d" "d --to E --plan|the whole volume|E/d" "d --to L|the whole volume|E/d" "d --to E --rev HEAD~1|the whole volume|E/d" "d --to E/gone/..|the whole volume|E/d" "d --to E/gone/.. --plan|the whole volume|E/d" "d --to LG --plan|the whole volume|E/d" \
              "e --to S|/d|" "e --to S --plan|/d|" "d/s --to S|/d|S/s" "d --to E/e|/e|E/d" "e --to E/loose|/loose|E/e" "d/s --to S/s2|/d/s2|S/s" "--to E/e|/e|"; do
     refuses "$how" || return 1
   done
   # (the base isn't known, when recording it failed: the folder is synced all the same)
   cp "$st" st1.json; python3 -I -c 'import json,sys
 p,e,f=sys.argv[1:]; s=json.load(open(p)); s[e]["base"]=""; s[f].pop("prefix_base"); json.dump(s,open(p,"w"))' "$st" "$here/E" "$here/S" && refuses "d --to E|the whole volume|E/d" && refuses "e --to S|/d|" && cp st1.json "$st" || return 1
-  expect 0 $B status E && expect 0 $B status S || return 1
+  # (nor which path it has, when an older version wrote its entry: no path is its own then)
+  python3 -I -c 'import json,sys
+p,f=sys.argv[1:]; s=json.load(open(p)); s[f].pop("prefix"); s[f].pop("prefix_base"); json.dump(s,open(p,"w"))' "$st" "$here/S" || return 1
+  cp "$st" st0.json; ls -RA S > ls0.txt
+  for how in "d --to S" "e --to S" "e --to S --plan" "d/s --to S/s"; do
+    expect 1 $B $FAST pull $how --delete && grep -qF "$here/S is synced with a path of the volume, and its entry doesn't say which" err.txt && cmp -s "$st" st0.json && [ "$(ls -RA S)" = "$(cat ls0.txt)" ] || { fail "pull $how --delete, its path not known: $(cat out.txt err.txt)"; return 1; }
+  done
+  cp st1.json "$st" && expect 0 $B status E && expect 0 $B status S || return 1
   # (a folder that can't be listed may have files; and one that another command pulls into just before this one has it)
   if [ "$(id -u)" != 0 ]; then
     chmod 300 S; $B $FAST pull e --to S --delete > out.txt 2> err.txt; rc=$?; chmod 700 S
@@ -5069,6 +5076,7 @@ p,e,f=sys.argv[1:]; s=json.load(open(p)); s[e]["base"]=""; s[f].pop("prefix_base
   # (what stays allowed)
   expect 0 $B pull d --to E/new --delete --plan && [ ! -e E/new ] && expect 0 $B pull d --to E/new --delete && [ "$(ls -A E/new | xargs)" = "k s" ] || { fail "a folder that isn't there yet: $(cat out.txt err.txt)"; return 1; }
   expect 0 $B pull d --to G && rm -r G E/new && expect 0 $B pull e --to G --delete && [ "$(ls -A G)" = k ] && [ "$(cat G/k)" = e ] || { fail "a folder that is gone: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B pull d --to E/d --rev HEAD~1 --delete && [ "$(ls -A E/d)" = k ] && [ -e E/own ] || { fail "an older version of d to its own place in E: $(ls -A E E/d | xargs)"; return 1; }
   echo more > E/d/more && expect 0 $B pull d --to E/d --delete && [ "$(ls -A E/d | xargs)" = "k s" ] && [ -e E/own ] || { fail "d to its own place in E: $(ls -A E E/d | xargs)"; return 1; }
   expect 0 $B pull d --to S --delete && expect 0 $B pull d --to S --delete && [ "$(ls -A S | xargs)" = "k s" ] || { fail "the path S is synced with: $(ls -A S | xargs)"; return 1; }
   mkdir U && echo u > U/u && expect 0 $B pull e --to U --delete && [ "$(ls -A U)" = k ] && rm U/k && expect 0 $B pull d --to U --delete && [ "$(ls -A U | xargs)" = "k s" ] || { fail "a folder never synced, then emptied: $(ls -A U | xargs)"; return 1; }
@@ -5080,7 +5088,7 @@ p,e,f=sys.argv[1:]; s=json.load(open(p)); s[e]["base"]=""; s[f].pop("prefix_base
 itemod3() { # a path, or the whole volume, pulled with --delete into a folder that was never synced and has a synced one in it, or into one
             # that is synced with another volume: refused before anything is changed, with --plan and when that one's base isn't known. Without --delete, with the inner folder
             # empty or gone, and into a folder beside it, the pull goes
-  local HOME; ownhome || { fail "couldn't make the row's HOME"; return 1; }
+  local was=$HOME; local HOME; ownhome && cp -a "$was/.sb-cloud" "$HOME/" || { fail "couldn't make the row's HOME"; return 1; }
   local how st=$HOME/.sb-cloud/$SBCLOUD_NAME.json here; here=$(pwd -P)
   mkdir -p A/e P/in Pd && echo e > A/e/k && expect 0 $B push A && expect 0 $B pull --to P/in/E && expect 0 $B pull e --to Pd/S || return 1
   echo own > P/in/E/own && echo own > P/own && echo own > Pd/S/own || return 1
@@ -6397,13 +6405,15 @@ if sys.argv[2]: e["prefix"]=sys.argv[2]
 st[os.path.realpath(sys.argv[1])]=e
 json.dump(st, open(p, "w"))' "$1" "$2"; }
 
-itembh5() { # a pull/base interaction (#1210 final review): a folder registered with no base yet is treated exactly as an
-            # unregistered one. A whole folder with a local file, pull d --delete: the same outcome as into an
+itembh5() { # a pull/base interaction (#1210 final review): a folder registered with its path but no base yet is treated exactly
+            # as an unregistered one, and one whose entry doesn't say the path either is refused with --delete. A folder with a local file, pull d --delete: the same outcome as into an
             # unregistered folder with that file (both stated). One nested in a folder whose base HEAD's list doesn't
             # name: pull d --delete into it exits 1, base-not-in-head, the folder unchanged
   local rcn rcu c
   rm -rf N U && mkdir N U && echo mine > N/local && echo mine > U/local || return 1
   nobase N "" || return 1
+  expect 1 $B pull d --to N --delete && [ "$(ls -A N)" = local ] || { fail "registered with neither path nor base: $(ls -A N | xargs), $(cat err.txt)"; return 1; }
+  nobase N d || return 1
   $B --json pull d --to N --delete > bn.json 2> /dev/null; rcn=$?
   $B --json pull d --to U --delete > bu.json 2> /dev/null; rcu=$?
   local on ou
@@ -6416,7 +6426,7 @@ itembh5() { # a pull/base interaction (#1210 final review): a folder registered 
   bhsetup || return 1
   echo unpublished > A/d/new && nobase A/d d || return 1
   rm -rf A.snap && cp -a A A.snap
-  for c in "pull d --to A/d --delete" "pull d --to A/d"; do
+  for c in "pull d --to A/d --delete" "pull d --to A/d" "pull d --to A/d/gone/.. --delete" "pull d --to A/d/gone/.." "pull d --to A/d/gone/.. --delete --plan"; do
     $B --json $c > bh.json 2> /dev/null; rcn=$?
     [ $rcn = 1 ] && [ "$(jget bh.json error)" = base-not-in-head ] || { fail "$c: exit $rcn, error $(jget bh.json error)"; return 1; }
     diff -r A.snap A > /dev/null || { fail "$c changed the folder"; return 1; }

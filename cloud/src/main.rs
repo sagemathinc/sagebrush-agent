@@ -1660,13 +1660,22 @@ fn is_partial(f: &FolderState) -> bool {
 /// Refuses a pull of /`rel` with --delete into `dir` (its canonical path, with files in it) when `dir` is synced with something else, or
 /// lies in a synced folder where that has something else: it would become /`rel`'s copy, and all else in it go, files that were
 /// never pushed too. What a folder is synced with counts, not whether its base is known. Not refused: the whole volume into a
-/// path's own folder, which is how that becomes a whole one.
+/// path's own folder, which is how that becomes a whole one. A `dir` that isn't in any synced folder is refused when one lies in it,
+/// with files: those would go too.
 fn not_anothers(states: &BTreeMap<String, FolderState>, dir: &Path, rel: &str) -> Result<()> {
     let synced = |f: &FolderState| match f.prefix.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => Some(p.to_string()),
         None => Some(String::new()).filter(|_| !is_partial(f)), // (NO_BASE alone doesn't say which path)
     };
-    let Some((at, prefix)) = dir.ancestors().find_map(|p| Some((p, synced(states.get(&*p.to_string_lossy())?)?))) else { return Ok(()) };
+    let Some((at, prefix)) = dir.ancestors().find_map(|p| Some((p, synced(states.get(&*p.to_string_lossy())?)?))) else {
+        // (whatever its entry says of what it is synced with)
+        let lost = |p: &Path| p != dir && p.starts_with(dir) && p.is_dir() && !is_empty(p);
+        if let Some(at) = states.keys().map(Path::new).find(|p| lost(p)) {
+            bail!("{} is a synced folder and lies in {}: with --delete, pulling {} there would remove it, files that were never pushed too; \
+                   nothing was changed. Pull it into a new folder", at.display(), dir.display(), if rel.is_empty() { "the whole volume".into() } else { format!("/{rel}") });
+        }
+        return Ok(());
+    };
     // (by components, joined with `/` as the volume names paths)
     let inside = dir.strip_prefix(at).unwrap_or(Path::new("")).iter().map(|n| n.to_string_lossy());
     let own = Some(prefix.as_str().into()).filter(|_| !prefix.is_empty()).into_iter().chain(inside).collect::<Vec<_>>().join("/");

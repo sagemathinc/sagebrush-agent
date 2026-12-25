@@ -2149,7 +2149,7 @@ itemsp3() { # (#913 Codex 3) the mark is saved before the subtree is written: wh
   # fails and leaves a whole folder as it was, and a push of that folder afterwards keeps everything in HEAD
   expect 0 $B pull --to S || return 1
   mkdir ~/.sb-cloud/$SBCLOUD_NAME.tmp || { fail "couldn't block the state's temporary file"; return 1; }
-  $B pull d --to S --delete >out.txt 2>err.txt; local rc=$?
+  $B pull d --to S >out.txt 2>err.txt; local rc=$?
   rmdir ~/.sb-cloud/$SBCLOUD_NAME.tmp
   [ $rc != 0 ] || { fail "a sub-path pull whose mark couldn't be saved succeeded"; return 1; }
   $B push S >out.txt 2>err.txt   # (whatever it does, HEAD must keep everything)
@@ -5035,13 +5035,14 @@ itemod2() { # a path pulled with --delete into a folder that is synced with the 
             # in such a folder: refused before anything is changed, with --plan and by a link too, and when the folder's base
             # isn't known. Its own path, its own place, a folder never synced or emptied, and the whole volume into a path's
             # folder go as before; and one file with --delete is restored where it is missing
-  local how to st=$HOME/.sb-cloud/$SBCLOUD_NAME.json
+  local how pid rc here st=$HOME/.sb-cloud/$SBCLOUD_NAME.json; here=$(pwd -P)
+  needhooks || return 1
   mkdir -p A/e A/d/s && echo e > A/e/k && echo s > A/d/s/k && echo x > A/f && expect 0 $B push A && expect 0 $B pull --to E && expect 0 $B pull d --to S || return 1
   echo own > E/own && echo own > S/own && echo own > E/e/own && mkdir S/s2 E/loose && echo own > S/s2/own && echo own > E/loose/own && ln -s E L || return 1
   refuses() { # PULL-ARGS|WHAT THE FOLDER HAS|OWN PLACE
     local a=${1%%|*} r=${1#*|}; cp "$st" st0.json; ls -RA E S > ls0.txt
     expect 1 $B $FAST pull $a --delete && grep -qF "is synced with ${r%%|*}: with --delete" err.txt && grep -q "never pushed too; nothing was changed" err.txt || { fail "pull $a --delete: $(cat out.txt err.txt)"; return 1; }
-    [ -z "${r#*|}" ] || grep -qF "its own place ($PWD/${r#*|})" err.txt || { fail "pull $a --delete gives another place: $(cat err.txt)"; return 1; }
+    [ -z "${r#*|}" ] || grep -qF "its own place ($here/${r#*|})" err.txt || { fail "pull $a --delete gives another place: $(cat err.txt)"; return 1; }
     cmp -s "$st" st0.json && [ "$(ls -RA E S)" = "$(cat ls0.txt)" ] || { fail "the refused pull $a --delete changed something"; return 1; }
   }
   for how in "d --to E|the whole volume|E/d" "d --to E --plan|the whole volume|E/d" "d --to L|the whole volume|E/d" "d --to E --rev HEAD|the whole volume|E/d" \
@@ -5050,9 +5051,21 @@ itemod2() { # a path pulled with --delete into a folder that is synced with the 
   done
   # (the base isn't known, when recording it failed: the folder is synced all the same)
   cp "$st" st1.json; python3 -I -c 'import json,sys
-p,e,f=sys.argv[1:]; s=json.load(open(p)); s[e]["base"]=""; s[f].pop("prefix_base"); json.dump(s,open(p,"w"))' "$st" "$PWD/E" "$PWD/S" && refuses "d --to E|the whole volume|E/d" && refuses "e --to S|/d|" && cp st1.json "$st" || return 1
+p,e,f=sys.argv[1:]; s=json.load(open(p)); s[e]["base"]=""; s[f].pop("prefix_base"); json.dump(s,open(p,"w"))' "$st" "$here/E" "$here/S" && refuses "d --to E|the whole volume|E/d" && refuses "e --to S|/d|" && cp st1.json "$st" || return 1
   expect 0 $B status E && expect 0 $B status S || return 1
+  # (a folder that can't be listed may have files; and one that another command pulls into just before this one has it)
+  if [ "$(id -u)" != 0 ]; then
+    chmod 300 S; $B $FAST pull e --to S --delete > out.txt 2> err.txt; rc=$?; chmod 700 S
+    [ $rc = 1 ] && grep -qF "is synced with /d: with --delete" err.txt || { fail "a folder that can't be listed: exit $rc, $(cat err.txt)"; return 1; }
+  fi
+  mkdir R1 && echo own > R1/own || return 1
+  SBCLOUD_TEST_PAUSE_BEFORE_LOCK="$PWD/lk" $SBH $FAST pull e --to R1 --delete > r1.out 2> r1.err & pid=$!
+  waitpause lk $pid && expect 0 $B pull d --to R1 || { kill $pid 2> /dev/null; fail "the pull didn't wait before its lock"; return 1; }
+  touch lk.go; wait $pid; rc=$?
+  [ $rc = 1 ] && grep -qF "is synced with /d: with --delete" r1.err && [ "$(ls -A R1 | xargs)" = "k own s" ] || { fail "a folder another command had pulled into: exit $rc, $(ls -A R1 | xargs), $(cat r1.err)"; return 1; }
   # (what stays allowed)
+  expect 0 $B pull d --to E/new --delete --plan && [ ! -e E/new ] && expect 0 $B pull d --to E/new --delete && [ "$(ls -A E/new | xargs)" = "k s" ] || { fail "a folder that isn't there yet: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B pull d --to G && rm -r G E/new && expect 0 $B pull e --to G --delete && [ "$(ls -A G)" = k ] && [ "$(cat G/k)" = e ] || { fail "a folder that is gone: $(cat out.txt err.txt)"; return 1; }
   echo more > E/d/more && expect 0 $B pull d --to E/d --delete && [ "$(ls -A E/d | xargs)" = "k s" ] && [ -e E/own ] || { fail "d to its own place in E: $(ls -A E E/d | xargs)"; return 1; }
   expect 0 $B pull d --to S --delete && expect 0 $B pull d --to S --delete && [ "$(ls -A S | xargs)" = "k s" ] || { fail "the path S is synced with: $(ls -A S | xargs)"; return 1; }
   mkdir U && echo u > U/u && expect 0 $B pull e --to U --delete && [ "$(ls -A U)" = k ] && rm U/k && expect 0 $B pull d --to U --delete && [ "$(ls -A U | xargs)" = "k s" ] || { fail "a folder never synced, then emptied: $(ls -A U | xargs)"; return 1; }

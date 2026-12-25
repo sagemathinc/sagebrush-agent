@@ -1667,8 +1667,9 @@ fn not_anothers(states: &BTreeMap<String, FolderState>, dir: &Path, rel: &str) -
         None => Some(String::new()).filter(|_| !is_partial(f)), // (NO_BASE alone doesn't say which path)
     };
     let Some((at, prefix)) = dir.ancestors().find_map(|p| Some((p, synced(states.get(&*p.to_string_lossy())?)?))) else { return Ok(()) };
-    let inside = dir.strip_prefix(at).unwrap_or(Path::new("")).to_string_lossy().into_owned();
-    let own = [prefix.as_str(), inside.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+    // (by components, joined with `/` as the volume names paths)
+    let inside = dir.strip_prefix(at).unwrap_or(Path::new("")).iter().map(|n| n.to_string_lossy());
+    let own = Some(prefix.as_str().into()).filter(|_| !prefix.is_empty()).into_iter().chain(inside).collect::<Vec<_>>().join("/");
     if own == rel || (rel.is_empty() && at == dir) {
         return Ok(());
     }
@@ -1677,7 +1678,8 @@ fn not_anothers(states: &BTreeMap<String, FolderState>, dir: &Path, rel: &str) -
     let place = if prefix.is_empty() { Some(rel) } else { rel.strip_prefix(prefix.as_str()).and_then(|r| r.strip_prefix('/')) }.filter(|r| !r.is_empty())
         .map(|r| format!(", or to its own place ({})", at.join(r).display())).unwrap_or_default();
     bail!("{d} is synced with {}: with --delete, pulling {} into it would remove everything else in it, files that were never pushed too; \
-           nothing was changed. Pull it into a new folder{place}. (Without --delete the files stay, but the folder is synced with {} only from then on)",
+           nothing was changed. Pull it into a new folder{place}. (Without --delete, files of the same names are overwritten, and the folder is synced with {} only \
+           from then on: the next sync pushes its other files there)",
         name(&own), name(rel), name(rel), d = dir.display());
 }
 
@@ -5095,6 +5097,8 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         //  mkdir would else leave an empty folder that the state says had files, and the next sync would delete them from
         //  HEAD. The folder is this command's until it returns: see FolderLock. Any other plan changes nothing there, and
         //  runs beside another command)
+        #[cfg(feature = "test-index-hooks")]
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_LOCK");
         if !plan || (!at.exists() && state()?.is_some()) {
             *held = Some(lock_folder(s.c, &at)?);
         }
@@ -5103,7 +5107,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         }
         before = state()?;
         // (looked at once more now that the folder is this command's: another may have pulled into it meanwhile)
-        if held.is_some() && delete && !is_empty(&at) {
+        if held.is_some() && delete && at.exists() && !is_empty(&at) {
             not_anothers(&load_state_checked(s.c)?, &at, rel)?;
         }
         // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that

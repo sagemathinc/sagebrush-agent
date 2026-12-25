@@ -113,7 +113,8 @@ enum Cmd {
     Pull {
         path: Option<String>,
         #[arg(long)] to: Option<PathBuf>,
-        /// Also remove what the target has that the pulled version doesn't (refused for a single file into a folder). Into a synced folder, or a path inside
+        /// Also remove what the target has that the pulled version doesn't (refused for a single file into a folder,
+        /// and for a path into a folder that is synced with another one or with the whole volume, or into another one's place there). Into a synced folder, or a path inside
         /// one, it is refused (base-not-in-head) when that folder's base can't be used; a folder registered with no
         /// base yet (its pull never finished) is treated as an unregistered folder: the pull goes ahead
         #[arg(long)] delete: bool,
@@ -1654,6 +1655,32 @@ fn folder_state(c: &Conf, dir: &Path) -> Option<FolderState> {
 /// when it rewrites the state without the field it doesn't know (#913 Codex item 2).
 fn is_partial(f: &FolderState) -> bool {
     f.prefix.is_some() || f.base == NO_BASE
+}
+
+/// Refuses a pull of /`rel` with --delete into `dir` (its canonical path, with files in it) when `dir` is synced with something else, or
+/// lies in a synced folder where that has something else: it would become /`rel`'s copy, and all else in it go, files that were
+/// never pushed too. What a folder is synced with counts, not whether its base is known. Not refused: the whole volume into a
+/// path's own folder, which is how that becomes a whole one.
+fn not_anothers(states: &BTreeMap<String, FolderState>, dir: &Path, rel: &str) -> Result<()> {
+    let synced = |f: &FolderState| match f.prefix.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => Some(p.to_string()),
+        None => Some(String::new()).filter(|_| !is_partial(f)), // (NO_BASE alone doesn't say which path)
+    };
+    let Some((at, prefix)) = dir.ancestors().find_map(|p| Some((p, synced(states.get(&*p.to_string_lossy())?)?))) else { return Ok(()) };
+    // (by components, joined with `/` as the volume names paths)
+    let inside = dir.strip_prefix(at).unwrap_or(Path::new("")).iter().map(|n| n.to_string_lossy());
+    let own = Some(prefix.as_str().into()).filter(|_| !prefix.is_empty()).into_iter().chain(inside).collect::<Vec<_>>().join("/");
+    if own == rel || (rel.is_empty() && at == dir) {
+        return Ok(());
+    }
+    let name = |p: &str| if p.is_empty() { "the whole volume".to_string() } else { format!("/{p}") };
+    // (where /rel has its place in that folder, if it has one there)
+    let place = if prefix.is_empty() { Some(rel) } else { rel.strip_prefix(prefix.as_str()).and_then(|r| r.strip_prefix('/')) }.filter(|r| !r.is_empty())
+        .map(|r| format!(", or to its own place ({})", at.join(r).display())).unwrap_or_default();
+    bail!("{d} is synced with {}: with --delete, pulling {} into it would remove everything else in it, files that were never pushed too; \
+           nothing was changed. Pull it into a new folder{place}. (Without --delete, files of the same names are overwritten, and the folder is synced with {} only \
+           from then on: the next sync pushes its other files there)",
+        name(&own), name(rel), name(rel), d = dir.display());
 }
 
 /// Refuse a folder pulled from a sub-path (#899): push, sync and status take a folder for the whole volume, so a push
@@ -5027,7 +5054,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             .and_then(|p| std::fs::canonicalize(p).ok())
     };
     if let Some(canon) = folder {
-        let has_files = std::fs::read_dir(&canon).map(|mut d| d.next().is_some()).unwrap_or(false);
+        let has_files = !is_empty(&canon);
         // (the synced folder holding it: the nearest registered one at or above it, so a target nested in a folder
         //  (`pull d/x --to F/d/x`, `pull d --to F/d`) is checked against that folder's base, not skipped because the
         //  directory itself isn't registered)
@@ -5048,6 +5075,9 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
                 return Err(base_not_in_head(&at, &b, &h.snapshot));
             }
         }
+        if delete && has_files && node.is_dir() {
+            not_anothers(&states, &canon, rel)?;
+        }
     }
     let mut before: Option<FolderState> = None;
     let mut was_empty = false;
@@ -5067,6 +5097,8 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         //  mkdir would else leave an empty folder that the state says had files, and the next sync would delete them from
         //  HEAD. The folder is this command's until it returns: see FolderLock. Any other plan changes nothing there, and
         //  runs beside another command)
+        #[cfg(feature = "test-index-hooks")]
+        test_pause("SBCLOUD_TEST_PAUSE_BEFORE_LOCK");
         if !plan || (!at.exists() && state()?.is_some()) {
             *held = Some(lock_folder(s.c, &at)?);
         }
@@ -5074,6 +5106,10 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             still_there(s.c, seen, rel, None, "to-pull")?;
         }
         before = state()?;
+        // (looked at once more now that the folder is this command's: another may have pulled into it meanwhile)
+        if held.is_some() && delete && at.exists() && !is_empty(&at) {
+            not_anothers(&load_state_checked(s.c)?, &at, rel)?;
+        }
         // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
         //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
         //  It records no base, so push, sync and status refuse it instead of taking it for the whole volume. A single file
@@ -5168,7 +5204,8 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         }
     }
     let mut ropts = RestoreOptions::default();
-    ropts.delete = delete;
+    // (the walk for what to remove would stop at a single file that isn't there yet, which has nothing beside it to remove)
+    ropts.delete = delete && (node.is_dir() || std::fs::symlink_metadata(&target).is_ok());
     // (a file with the same size and mtime can still hold other bytes. By default every existing file is read; with
     //  --fast-pull, a whole-folder pull reads only the files that may differ: see restore_folder)
     // (a sub-path folder records it too, its paths relative to the folder (#899 part 2): its next backup, stored under

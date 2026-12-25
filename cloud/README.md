@@ -39,7 +39,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 |---|---|
 | `init` | create the repository (idempotent) |
 | `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip] [--fail-on-empty]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it. When DIR's tree and its record of too-large files equal HEAD's, nothing is committed: no snapshot, HEAD unchanged, exit 0, `--json` `unchanged: true` (a folder just restored from HEAD still differs in its ctimes and inodes, so its first push commits once). Unreadable and too-large files are listed (see below) |
-| `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
+| `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused, and so is `--delete` with a single file into a folder: it would remove everything else there); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
 | `sync DIR [--plan] [--hash] [--delete-gone] [--fail-on-empty]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
 | `log [PATH] [-n N]` | HEAD's history along the snapshot parents, each with its kind; with PATH, only the versions where that file changed (a file's history) |
@@ -455,8 +455,8 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
 - **Folders synced to the old HEAD** see HEAD as moved. Their next sync merges against the repaired HEAD, from their
   base in `bases/`. A base that can't be read through HEAD's list (one this repair rejected, HEAD put back by hand,
   or its snapshot file gone) can't be used: without it a local edit can't be told from a stale copy, nor HEAD's deletion from a local addition. So
-  `pull` (into a folder with files, or into a path inside one: a single file, or a sub-path, with or without
-  `--delete`, is checked against the nearest synced folder at or above the target; a folder registered with no base
+  `pull` (into a folder with files, or into a path inside one: a single file, or a sub-path, with
+  `--delete` too where that is taken, is checked against the nearest synced folder at or above the target; a folder registered with no base
   yet, whose own pull never finished, is treated as an unregistered folder), `sync` and `push --keep-both`
   exit 1 with `error` `base-not-in-head` before
   anything is restored, merged, deleted or written. HEAD moved back past a folder's base usually means someone else

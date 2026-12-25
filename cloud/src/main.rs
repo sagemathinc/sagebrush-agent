@@ -113,7 +113,7 @@ enum Cmd {
     Pull {
         path: Option<String>,
         #[arg(long)] to: Option<PathBuf>,
-        /// Also remove what the target has that the pulled version doesn't. Into a synced folder, or a path inside
+        /// Also remove what the target has that the pulled version doesn't (refused for a single file into a folder). Into a synced folder, or a path inside
         /// one, it is refused (base-not-in-head) when that folder's base can't be used; a folder registered with no
         /// base yet (its pull never finished) is treated as an unregistered folder: the pull goes ahead
         #[arg(long)] delete: bool,
@@ -5047,6 +5047,11 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         .map_err(|e| anyhow!("no /{rel} in {}: {e}", rev.unwrap_or("HEAD")))?;
     if !node.is_dir() {
         single_file_target_ok(s.c, rel, &target)?;
+        // (what --delete removes is what the pulled version doesn't have, and this one has the one file only)
+        if delete && target.is_dir() {
+            bail!("with --delete, pulling the single file /{rel} into the folder {} would remove everything else in it; nothing was \
+                   changed. Pull it without --delete", target.display());
+        }
     }
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;

@@ -7923,7 +7923,23 @@ fn main() {
             if code == 0 { code = 1; }
         }
     }
-    std::process::exit(code);
+    leave(code)
+}
+
+/// Ends the program with `code`, and nothing else first. The usual exit runs what libraries left to do at the end, while the threads of
+/// the network client still run: the TLS library clears its random generators then, and a thread that is just using one aborts the
+/// program (SIGABRT, 134 to a shell), though all was done and said. Nothing here needs that: every file is written and
+/// closed or synced before, and what was printed is written out here.
+fn leave(code: i32) -> ! {
+    let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: exit-flush
+    let _ = scrubbed_out.flush();
+    #[cfg(unix)]
+    // SAFETY: _exit ends the process at once; it takes no pointer and has no precondition.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 #[cfg(test)]

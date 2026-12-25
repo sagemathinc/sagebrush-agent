@@ -115,7 +115,8 @@ enum Cmd {
         #[arg(long)] to: Option<PathBuf>,
         /// Also remove what the target has that the pulled version doesn't (refused for a single file into a folder, into a
         /// folder that is synced with another path or volume, or into another path's place there, and when a synced folder
-        /// with files lies in the target, unless that has its own place there). Into a synced folder, or
+        /// with files lies in the target, unless that has its own place there). Not refused: the whole volume into a path's
+        /// folder, which makes that a whole one and removes its other files. Into a synced folder, or
         /// a path inside one, it is refused (base-not-in-head) too when that folder's base can't be used
         #[arg(long)] delete: bool,
         #[arg(long)] plan: bool,
@@ -1722,13 +1723,13 @@ fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool) -> Resu
         };
         let lost = states.keys().chain(others.keys()).filter(|_| !sync).find(|k| {
             let Ok(inside) = Path::new(k).strip_prefix(&base) else { return false };
-            let its_own = holder.is_some() && own == rel && !others.contains_key(*k) && states.get(*k).and_then(synced).is_some_and(|p| p == join(rel, inside));
+            let its_own = matches!(holder, Some((_, Ok(Some(_))))) && own == rel && !others.contains_key(*k) && states.get(*k).and_then(synced).is_some_and(|p| p == join(rel, inside));
             !inside.as_os_str().is_empty() && !its_own && (k.contains('\u{FFFD}') || files(Path::new(k)))
         });
         if let Some(lost) = lost {
             let of = others.get(lost).map(|v| format!(" (with the volume {v})")).unwrap_or_default();
             bail!("{lost} is a synced folder{of} and lies in {}: with --delete, pulling {} there would remove files in it, files that were never pushed too; \
-                   nothing was changed. Pull it into a new folder, or sync that one and remove it first", dir.display(), name(rel));
+                   nothing was changed. Pull it into a new folder", dir.display(), name(rel));
         }
         return Ok(());
     }
@@ -4426,7 +4427,7 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         }
         (true, true) => Ok(Err(Both(format!(
             "both changed /{prefix}: {} and HEAD {} (generation {}). Merging within a sub-path isn't supported yet; choose \
-             `sb-cloud pull {prefix} --to {} --delete` (take HEAD's), or `sb-cloud push {} --force` (take yours; theirs \
+             `sb-cloud pull {prefix} --to {} --delete` (take HEAD's; into a new folder where that is refused), or `sb-cloud push {} --force` (take yours; theirs \
              stay in history).", dir.display(), short(&head.snapshot), head.generation, dir.display(), dir.display())))),
     }
 }
@@ -6388,7 +6389,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
             out.put("conflicts", &paths);
             return Ok(Err(MergeStop::Conflicts(format!(
                 "both changed, and the merge has {} conflict(s):\n    {}\n  choose: `sb-cloud push {} --keep-both` (keep both versions of each), \
-                 `sb-cloud pull --to {} --delete` (take HEAD), or `sb-cloud push {} --force` (take yours).",
+                 `sb-cloud pull --to {} --delete` (take HEAD; into a new folder where that is refused), or `sb-cloud push {} --force` (take yours).",
                 paths.len(), paths.join("\n    "), dir.display(), dir.display(), dir.display()))));
         }
     }

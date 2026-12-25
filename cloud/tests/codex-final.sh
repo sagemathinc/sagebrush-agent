@@ -1002,6 +1002,8 @@ print(open(rs[-1], "rb").read().split(b"\0")[0].decode() if rs else "")'; }
 # (a state directory of the row's own, so rows that find a leftover probe through the newest record under probes/
 #  never see another run's (#897); call it after `local HOME`, and the caller's HOME comes back when the row returns)
 ownhome() { export HOME="$PWD/home"; mkdir -p "$HOME" && chmod 700 "$HOME"; }
+# (the same, with this volume's folder state from the HOME $1: a row that damages a state, or that reads all of them, runs there)
+ownstate() { ownhome && mkdir -m 700 "$HOME/.sb-cloud" && cp -p "$1/.sb-cloud/$SBCLOUD_NAME.json" "$HOME/.sb-cloud/"; }
 itemp6() { # (#877 TESTS HOLD, #896) cleanup removes only the very file it recorded: a recorded probe replaced by the
   # person's own empty file (another inode), a probe that became non-empty, a record naming another path, a file made
   # under the probe's name that got its inode back, a copy of the probe in its place, the very file holding anything
@@ -2173,6 +2175,7 @@ itemsp4() { # (#913 Codex 4) a file or symlink pulled alone marks no folder: a f
 itemsp5() { # (#913 Codex 5) a folder state that can't be read refuses push and sync: it can't show the folder isn't a
   # sub-path one
   [ "$(id -u)" != 0 ] || { echo "(sp5) skipped as root"; return 77; }
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local g; g=$(gen); local st=~/.sb-cloud/$SBCLOUD_NAME.json c ok=0
   expect 0 $B pull d --to S || return 1
   chmod 000 "$st" || { fail "couldn't make the state unreadable"; return 1; }
@@ -2185,6 +2188,7 @@ itemsp5() { # (#913 Codex 5) a folder state that can't be read refuses push and 
 }
 itemsp5b() { # (#913 Codex round 2) a damaged folder state (cut short, or one folder's entry not a state) refuses
   # push --force, push --keep-both, sync and status of a sub-path folder, and HEAD doesn't move
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local g; g=$(gen); local st=~/.sb-cloud/$SBCLOUD_NAME.json c how
   expect 0 $B pull d --to S || return 1
   cp "$st" state.good || return 1
@@ -5035,7 +5039,7 @@ itemod2() { # a path pulled with --delete into a folder that is synced with the 
             # in such a folder: refused before anything is changed, with --plan and by a link too, and when the folder's base
             # isn't known. Its own path, its own place, a folder never synced or emptied, and the whole volume into a path's
             # folder go as before; and one file with --delete is restored where it is missing
-  local was=$HOME; local HOME; ownhome && cp -a "$was/.sb-cloud" "$HOME/" || { fail "couldn't make the row's HOME"; return 1; }
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local how pid rc here part="" st=$HOME/.sb-cloud/$SBCLOUD_NAME.json; here=$(pwd -P)
   needhooks || return 1
   mkdir -p A/e A/d/s && echo e > A/e/k && echo s > A/d/s/k && echo x > A/f && expect 0 $B push A && expect 0 $B pull --to E && expect 0 $B pull d --to S || return 1
@@ -5088,13 +5092,13 @@ p,f=sys.argv[1:]; s=json.load(open(p)); s[f].pop("prefix"); s[f].pop("prefix_bas
 itemod3() { # a path, or the whole volume, pulled with --delete into a folder that was never synced and has a synced one in it, or into one
             # that is synced with another volume: refused before anything is changed, with --plan and when that one's base isn't known. Without --delete, with the inner folder
             # empty or gone, and into a folder beside it, the pull goes
-  local was=$HOME; local HOME; ownhome && cp -a "$was/.sb-cloud" "$HOME/" || { fail "couldn't make the row's HOME"; return 1; }
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local how st=$HOME/.sb-cloud/$SBCLOUD_NAME.json here; here=$(pwd -P)
   mkdir -p A/e P/in Pd && echo e > A/e/k && expect 0 $B push A && expect 0 $B pull --to P/in/E && expect 0 $B pull e --to Pd/S || return 1
   echo own > P/in/E/own && echo own > P/own && echo own > Pd/S/own || return 1
   refused() { # PULL-ARGS|THE FOLDER IN IT
     cp "$st" st0.json; ls -RA P Pd > ls0.txt
-    expect 1 $B $FAST pull ${1%|*} --delete && grep -qF "$here/${1#*|} is a synced folder and lies in $here/" err.txt && grep -q "sync that one and remove it first" err.txt && grep -q "never pushed too; nothing was changed" err.txt || { fail "pull ${1%|*} --delete: $(cat out.txt err.txt)"; return 1; }
+    expect 1 $B $FAST pull ${1%|*} --delete && grep -qF "$here/${1#*|} is a synced folder and lies in $here/" err.txt && grep -q "never pushed too; nothing was changed" err.txt || { fail "pull ${1%|*} --delete: $(cat out.txt err.txt)"; return 1; }
     cmp -s "$st" st0.json && [ "$(ls -RA P Pd)" = "$(cat ls0.txt)" ] || { fail "the refused pull ${1%|*} --delete changed something"; return 1; }
   }
   for how in "d --to P|P/in/E" "d --to P --plan|P/in/E" "--to P|P/in/E" "d --to P/in|P/in/E" "d --to Pd|Pd/S" "e --to Pd|Pd/S"; do refused "$how" || return 1; done
@@ -5113,6 +5117,8 @@ p,f,how=sys.argv[1:]; s=json.load(open(p)); e=s[f]; exec(how); json.dump(s,open(
   expect 0 $B pull --to H && expect 0 $B pull d --to H/d && echo own > H/d/own && expect 0 $B pull --to H --delete && [ "$(ls -A H/d)" = k ] || { fail "a folder at its own place: $(cat out.txt err.txt)"; return 1; }
   # (that place counts where the target stays what it is, not when a path's folder becomes a whole one)
   expect 0 $B pull d --to F && expect 0 $B pull e --to F/e && echo own > F/e/own && expect 1 $B $FAST pull --to F --delete && grep -qF "$here/F/e is a synced folder" err.txt && [ -e F/e/own ] || { fail "a path's folder made whole, with a synced one in it: $(cat out.txt err.txt)"; return 1; }
+  cp "$st" st1.json; python3 -I -c 'import json,sys
+p,f=sys.argv[1:]; s=json.load(open(p)); s[f].pop("prefix"); s[f].pop("prefix_base"); json.dump(s,open(p,"w"))' "$st" "$here/F" && expect 1 $B $FAST pull --to F --delete && grep -qF "$here/F/e is a synced folder" err.txt && [ -e F/e/own ] && cp st1.json "$st" || { fail "the same, its path not known: $(cat out.txt err.txt)"; return 1; }
   # (a sync of the folder that has it in it goes, with --plan too: it has pushed those files. A pull with --delete doesn't)
   expect 0 $B pull e --to H/in && expect 0 $B sync H && expect 0 $B pull --to N && echo n > N/n && expect 0 $B push N && expect 1 $B $FAST pull --to H --delete && grep -qF "$here/H/in is a synced folder" err.txt \
     && expect 0 $B sync H --plan && expect 0 $B sync H && [ "$(cat H/n)" = n ] && [ -e H/in/k ] && echo n2 > N/n && expect 0 $B push N && echo own > H/in/own && expect 0 $B sync H && [ "$(cat H/n H/in/own | xargs)" = "n2 own" ] || { fail "a sync of a folder with a synced one in it: $(cat out.txt err.txt)"; return 1; }
@@ -7180,6 +7186,7 @@ itemsl1() { # a single file pulled into a synced folder whose base can't be used
 }
 
 itemds1() { # a damaged folder-state file: a whole-folder pull --delete stops with an error before changing anything
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local rc st
   echo local > A/localonly && rm -rf A.snap && cp -a A A.snap
   st=~/.sb-cloud/$SBCLOUD_NAME.json
@@ -7188,7 +7195,6 @@ itemds1() { # a damaged folder-state file: a whole-folder pull --delete stops wi
   $B pull --to A --delete > ds.out 2>&1; rc=$?
   [ $rc != 0 ] || { fail "the pull succeeded with a damaged state file"; return 1; }
   diff -r A.snap A > /dev/null || { fail "the pull changed the folder before reporting the damaged state"; return 1; }
-  rm "$st"   # (a damaged one refuses other rows' pulls with --delete too)
 }
 
 itemfg1() { # a base registered while a forget with a lock age runs: the snapshot is rescued (its tombstone gone) and

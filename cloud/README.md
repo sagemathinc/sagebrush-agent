@@ -8,16 +8,17 @@ Data stays readable by stock restic/rustic with the password: there is no lock-i
 Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/HEAD`, `vols/<name>/TRASH` and
 `vols/<name>/bases/`, and `vols/<name>/LAST_EDIT`.
 
-HEAD also says what its tree holds, so a disk or a pull can be sized from `status --json` alone (`head.declared_bytes` and
-`head.declared_files`), without opening the repository:
+HEAD also says what its tree holds (`status --json`: `head.declared_bytes` and `head.declared_files`), so the space a pull
+needs can be estimated without opening the repository:
 
 - `declared_bytes` is the sum of the regular files' sizes: a sparse file at its full length, a hard link at each of its
-  names, and a file that changed while a push read it at the size that was read. (A snapshot that an older client pushed
-  can be off by such a file, and by the lengths of its symlinks' targets, until the next full push.)
+  names, and a file that changed while a push read it at the size that was read.
 - `declared_files` counts the entries that aren't directories, symlinks included.
+- **It isn't the space on a disk.** A file system rounds each file up to its blocks and needs room for folders and its own
+  records: a million files of 200 bytes are 200 MB here and about 4 GB on ext4. Add a block (4 KiB) for each file, and some for the folders.
 - **Missing means unknown, never 0.** HEAD has both or neither. It has neither after a commit by an older client, or when
-  the size couldn't be told; the next push sets them again, and so does the next `rm`, `restore`, sub-path push or merge
-  after an older client's HEAD.
+  the size couldn't be told. The next push that changes something sets them again, and so does the next `rm`, `restore`,
+  sub-path push or merge after an older client's HEAD (which reads all of its folders once for that).
 - They are what the client that committed says, not a check of what is stored.
 
 ## Setup

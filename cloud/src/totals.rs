@@ -5,11 +5,11 @@
 //!   at each of its names. **Files** are the entries that aren't directories, links and special files included.
 //! - A push takes both from its backup, which counts every entry it stores, a file at the size that was read.
 //! - An edit (`rm`, `restore`, a sub-path push, a merge) adds its [`Change`] to what HEAD declared: only the trees that
-//!   differ are read.
+//!   differ are read. A HEAD that declares nothing has its tree read once.
 //! - What can't be told is left out of HEAD, and a reader must take a missing number as unknown, never as 0.
 
 use anyhow::{anyhow, Result};
-use rustic_core::repofile::{Node, NodeType, SnapshotFile};
+use rustic_core::repofile::{Node, NodeType};
 use rustic_core::{Repository, TreeId};
 use std::collections::HashMap;
 
@@ -50,19 +50,6 @@ pub(crate) fn root(tree: TreeId) -> Node {
     n
 }
 
-/// What `snap` holds: as its summary says, when a backup made it, else by reading every tree.
-pub(crate) fn of_snapshot<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &SnapshotFile) -> Result<Totals> {
-    match &snap.summary {
-        // (a summary without files may be one that never counted: zeros are what a missing field reads as)
-        Some(m) if m.total_files_processed > 0 => Ok(Totals { bytes: m.total_bytes_processed, files: m.total_files_processed }),
-        _ => {
-            #[cfg(feature = "test-index-hooks")]
-            fail_count("walk")?;
-            of_tree(repo, snap.tree)
-        }
-    }
-}
-
 /// Tests: SBCLOUD_TEST_HOOK_COUNT_FAIL names what can't be counted: an edit's `change`, or a `walk` of a whole tree.
 #[cfg(feature = "test-index-hooks")]
 fn fail_count(what: &str) -> Result<()> {
@@ -72,7 +59,11 @@ fn fail_count(what: &str) -> Result<()> {
     }
 }
 
+/// What a tree holds, by reading all of it. (Not by its snapshot's summary: an older client's counted a file that changed while it
+/// was read at another size than the tree has, so an edit that takes the file out would leave too small a number.)
 pub(crate) fn of_tree<S: rustic_core::IndexedTree>(repo: &Repository<S>, tree: TreeId) -> Result<Totals> {
+    #[cfg(feature = "test-index-hooks")]
+    fail_count("walk")?;
     Ok(change(repo, None, Some(&root(tree)))?.added)
 }
 
@@ -114,4 +105,9 @@ pub(crate) fn change<S: rustic_core::IndexedTree>(repo: &Repository<S>, old: Opt
         todo.extend(before.into_values().map(|n| (Some(n), None)));
     }
     Ok(c)
+}
+
+/// A total as HEAD has it. One that isn't a whole number (another writer's mistake) is unknown: it doesn't make HEAD unreadable.
+pub(crate) fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(<serde_json::Value as serde::Deserialize>::deserialize(d)?.as_u64())
 }

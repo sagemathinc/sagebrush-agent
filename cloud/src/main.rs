@@ -728,9 +728,9 @@ struct Head {
     /// What the tree holds: the sum of its files' sizes, and its entries other than directories (see `totals`). None:
     /// not known (an older client committed it, say), never 0. Always both or neither; neither for a browser volume, whose
     /// HEAD gives only the bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "totals::lenient", skip_serializing_if = "Option::is_none")]
     declared_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "totals::lenient", skip_serializing_if = "Option::is_none")]
     declared_files: Option<u64>,
     /// The index field was missing when HEAD was read (an older client's HEAD), told apart from an empty list, which
     /// is authoritative (no index file: never a listing). Never written; set by `parse_head`.
@@ -6004,10 +6004,9 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     // (a commit on HEAD's tree (rm, restore, a sub-path push, a merge) would carry a failed push's missing files over
     //  as deleted, and drop the summary that marks them: refused, #1094)
     refuse_incomplete(s, &snap)?;
-    // (what HEAD's tree held, with the edit's change. A HEAD that doesn't say, an older client's above all, may name a
-    //  push's snapshot, whose summary does; only one that doesn't either is walked. What can't be told is left out: it
-    //  never stops a commit)
-    let held = head.totals().or_else(|| change.and_then(|_| totals::of_snapshot(repo, &snap).ok()));
+    // (what HEAD's tree held, with the edit's change. A HEAD that doesn't say, an older client's above all, has its tree read
+    //  once. What can't be told is left out: it never stops a commit)
+    let held = head.totals().or_else(|| change.and_then(|_| totals::of_tree(repo, snap.tree).ok()));
     let holds = held.zip(change).and_then(|(t, c)| c.applied_to(t));
     snap.tree = tree;
     snap.parent = Some(head.snapshot.parse().map_err(|e| anyhow!("HEAD's snapshot id: {e:?}"))?);
@@ -9148,14 +9147,10 @@ mod repo_tests {
         // (every file of a folder that differs is on both sides, and cancels; the folder that is the same isn't read)
         assert_eq!((c.removed, c.added), (totals::Totals { files: 7, bytes: t1.bytes - 7 }, totals::Totals { files: 7, bytes: t2.bytes - 7 }));
         assert_eq!(totals::change(&repo, Some(&totals::root(one.tree)), Some(&totals::root(one.tree))).unwrap(), Default::default());
-        // (a push's own counters say the same, the unchanged link in the second included; without them, or with the zeros
-        //  of a summary that never counted, the tree is walked)
+        // (a push's own counters say the same, the unchanged link in the second included)
         for (snap, t) in [(&one, t1), (&two, t2)] {
             let m = snap.summary.as_ref().unwrap();
             assert_eq!(totals::Totals { files: m.total_files_processed, bytes: m.total_bytes_processed }, t);
-            for summary in [None, Some(rustic_core::repofile::SnapshotSummary::default()), snap.summary.clone()] {
-                assert_eq!(totals::of_snapshot(&repo, &SnapshotFile { summary, ..snap.clone() }).unwrap(), t);
-            }
         }
         // (totals that can't be right give none, never a wrapped or clamped number)
         assert_eq!(c.applied_to(totals::Totals { files: 2, bytes: 1 << 40 }), None);
@@ -9170,6 +9165,10 @@ mod repo_tests {
         assert_eq!(serde_json::to_string(&h).unwrap(), old, "nothing is written for what isn't known");
         let h: Head = serde_json::from_str(r#"{"snapshot":"ab","generation":3,"host":"h","time":1,"declared_bytes":0}"#).unwrap();
         assert!(h.totals().is_none(), "one alone says nothing");
+        for bad in ["\"12\"", "-1", "1.5", "null", "[]"] {
+            let j = format!(r#"{{"snapshot":"ab","generation":3,"host":"h","time":1,"declared_bytes":{bad},"declared_files":4}}"#);
+            assert!(serde_json::from_str::<Head>(&j).unwrap().totals().is_none(), "{bad} is unknown, and HEAD is still read");
+        }
         let h = Head { declared_files: Some(0), ..h };
         assert_eq!(h.totals(), Some(Default::default()), "an empty volume holds 0, which is known");
         assert!(serde_json::to_string(&h).unwrap().ends_with(r#""declared_bytes":0,"declared_files":0}"#));

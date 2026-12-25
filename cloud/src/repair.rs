@@ -1496,9 +1496,9 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !snapshot_exists(s, &new.snapshot)? {
         bail!("snapshot {} isn't in the volume as named; HEAD is left as it is", short(&new.snapshot));
     }
-    // (from the snapshot's summary; an edit's has none, and only then is its tree walked. What can't be told is left out)
+    // (its tree was verified just now, so reading it once more costs little. What can't be told is left out)
     if let Ok(t) = s.c.open().and_then(|r| r.to_indexed_ids_from_ids(&new.index).map_err(|e| anyhow!("{e}")))
-        .and_then(|r| totals::of_snapshot(&r, &snapshot(&r, &c.id)?)) {
+        .and_then(|r| totals::of_tree(&r, snapshot(&r, &c.id)?.tree)) {
         (new.declared_bytes, new.declared_files) = (Some(t.bytes), Some(t.files));
     }
     if !move_head(s, &new, etag.as_deref(), lease.as_ref(), &records, &all_parents, expect.is_some(), out)? {

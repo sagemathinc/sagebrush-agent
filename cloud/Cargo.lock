@@ -1785,6 +1785,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1864,6 +1873,15 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "mio"
@@ -2554,7 +2572,7 @@ checksum = "fbcebf2228827bc4b61cb54dfd84cf43aacf06ca2dfe4c014b136a0e32b876e2"
 [[package]]
 name = "rustic_core"
 version = "0.13.0"
-source = "git+https://github.com/sagemathinc/rustic_core.git?rev=5d77e15109f886db49d94ccdcd922f0253b70a51#5d77e15109f886db49d94ccdcd922f0253b70a51"
+source = "git+https://github.com/sagemathinc/rustic_core.git?rev=ee7a902358fa4d266e2b462bd9470dfa52d8d64e#ee7a902358fa4d266e2b462bd9470dfa52d8d64e"
 dependencies = [
  "aes256ctr_poly1305aes",
  "backon",
@@ -2611,7 +2629,7 @@ dependencies = [
 [[package]]
 name = "rustic_extents"
 version = "0.1.0"
-source = "git+https://github.com/sagemathinc/rustic_core.git?rev=5d77e15109f886db49d94ccdcd922f0253b70a51#5d77e15109f886db49d94ccdcd922f0253b70a51"
+source = "git+https://github.com/sagemathinc/rustic_core.git?rev=ee7a902358fa4d266e2b462bd9470dfa52d8d64e#ee7a902358fa4d266e2b462bd9470dfa52d8d64e"
 dependencies = [
  "libc",
 ]
@@ -2741,7 +2759,9 @@ version = "0.0.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "base64",
  "bytes",
+ "bytesize",
  "clap",
  "hex",
  "hkdf",
@@ -2749,6 +2769,7 @@ dependencies = [
  "jiff 0.2.46",
  "libc",
  "log",
+ "mimalloc",
  "opendal",
  "opendal-http-transport-reqwest",
  "reqwest",

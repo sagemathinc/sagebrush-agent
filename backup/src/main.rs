@@ -86,7 +86,19 @@ fn main_inner() -> Result<Value> {
     ops::run(&ctx, req)
 }
 
+/// What a panic prints (before the scrubber): its message and where (`panicked at <file>:<line>:<col>:`).
+fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    format!("internal error: {info}")
+}
+
+/// The panic line when the scrubber can't be had (a panic while it was held): no message, so nothing unscrubbed.
+const PANIC_WITHHELD: &str = "internal error (its message is withheld: the scrubber was busy)";
+
 fn main() -> ExitCode {
+    // (first, before anything can panic: a panic's message and where, through the scrubber like every other line)
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(std::io::stderr(), "{}", redact::scrub_or(&panic_text(info), PANIC_WITHHELD)); // scrub-gate: engine-panic
+    }));
     logcap::init();
     let (out, code) = match main_inner() {
         Ok(mut v) => {
@@ -98,8 +110,33 @@ fn main() -> ExitCode {
         // (no destination secret in the message: redact.rs)
         Err(f) => (json!({ "ok": false, "error": { "code": f.code, "message": redact::scrub(&f.message) } }), ExitCode::FAILURE),
     };
-    let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{out}");
-    let _ = stdout.flush();
+    let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: engine-result
+    let _ = writeln!(scrubbed_out, "{}", redact::scrub_json(&out));
+    let _ = scrubbed_out.flush();
     code
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use std::sync::Mutex;
+
+    /// A panic's line carries its message and where it happened, and a registered secret in the message reaches stderr
+    /// only as `[redacted]`: the hook in `main` writes exactly `redact::scrub_or(&panic_text(info), PANIC_WITHHELD)`,
+    /// which this hook records instead (the real binary's own hook: tests/s3.rs, `a_panic_*`).
+    #[test]
+    fn a_panic_line_carries_the_message_and_where_with_no_secret() {
+        static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        crate::redact::register("PANICsecret-41x");
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|info| SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(crate::redact::scrub_or(&super::panic_text(info), super::PANIC_WITHHELD))));
+        let r = std::panic::catch_unwind(|| panic!("boom PANICsecret-41x boom"));
+        std::panic::set_hook(prev);
+        assert!(r.is_err());
+        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let line = seen.iter().find(|l| l.contains("boom")).expect("the panic reached the hook");
+        assert!(line.starts_with("internal error: "), "{line}");
+        assert!(line.contains("boom [redacted] boom"), "the message, its secret redacted: {line}");
+        assert!(line.contains("main.rs:"), "where it panicked: {line}");
+        assert!(!line.contains("PANICsecret-41x"), "{line}");
+    }
 }

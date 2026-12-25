@@ -1,8 +1,13 @@
 #!/bin/sh
-# The backup binary's ONE reproducible build: the bytes a release ships as bin/sagebrush-agent-backup, pinned by
-# lib/fleet/host/backup.sha256, which the root installer and the pinned runner (realBackupBinary) check.
+# The reproducible builds of the backup binary and of sb-cloud. For the backup binary it is the ONE build: the bytes a
+# release ships as bin/sagebrush-agent-backup, pinned by lib/fleet/host/backup.sha256, which the root installer and the
+# pinned runner (realBackupBinary) check.
 #
-#   scripts/backup-build.sh <out>
+#   scripts/backup-build.sh <out> [backup|cloud]
+#
+# With `cloud`, the same recipe builds sb-cloud (cloud/), which uses backup/ too. That one has no pin that a
+# build must match: the cloud-release workflow builds it twice at a given commit and says the sha256, and the commits
+# that others are to use are listed in cloud/static-sha256.
 #
 # The launcher's recipe (scripts/launcher-build.sh): rust 1.99.0, target x86_64-unknown-linux-musl (static), --locked
 # --offline --release; the source, the target directory and cargo's home remapped to fixed names; SOURCE_DATE_EPOCH=0;
@@ -11,7 +16,7 @@
 # (`cargo fetch --locked` first): the build itself never touches the network. Two builds from two directories must be
 # byte-identical (the CI job checks it, and that the result equals the pin). No feature is enabled: in particular not
 # the test-only ones (test-loopback-http, test-pause-before-start, test-tree-counters,
-# test-walk-hooks, test-upload-hooks).
+# test-walk-hooks, test-upload-hooks; cloud's test-index-hooks).
 #
 # Unlike the launcher (pure Rust), the C parts are compiled, and the whole binary linked, by the machine's C toolchain,
 # so the toolchain is pinned too, and nothing the caller's environment or a cargo config file says can choose another:
@@ -26,7 +31,13 @@
 # CI builds on the pinned runner image ubuntu-24.04. A change of any pinned package moves the pin, deliberately.
 set -eu
 
-[ "$#" -eq 1 ] || { echo "usage: scripts/backup-build.sh <out>" >&2; exit 2; }
+usage() { echo "usage: scripts/backup-build.sh <out> [backup|cloud]" >&2; exit 2; }
+[ "$#" -eq 1 ] || [ "$#" -eq 2 ] || usage
+case "${2-backup}" in
+  backup) crate=backup bin=sagebrush-agent-backup ;;
+  cloud) crate=cloud bin=sb-cloud ;;
+  *) usage ;;
+esac
 out=$1
 case "$out" in /*) ;; *) out=$(pwd -P)/$out ;; esac # (absolute before the cd into the source root below)
 root=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -74,6 +85,7 @@ done
 
 maps="-ffile-prefix-map=$root=/sagebrush -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$work=/build"
 cd "$root"
+# (SOURCE_DATE_EPOCH: gcc takes __DATE__ and __TIME__ from it, and mimalloc, in sb-cloud, has both in the program)
 clean \
   RUSTC="$RUSTC" \
   SOURCE_DATE_EPOCH=0 \
@@ -84,9 +96,9 @@ clean \
   CC_x86_64_unknown_linux_musl="$TOOLS/musl-gcc" \
   AR_x86_64_unknown_linux_musl="$TOOLS/ar" \
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$TOOLS/gcc-13" \
-  "$CARGO" build --locked --offline --release --manifest-path "$root/backup/Cargo.toml" --target "$target"
+  "$CARGO" build --locked --offline --release --manifest-path "$root/$crate/Cargo.toml" --bin "$bin" --target "$target"
 
 # static: no dynamic loader (the launcher refuses a binary that names one)
-bash "$root/scripts/backup-static-check.sh" "$work/target/$target/release/sagebrush-agent-backup"
-cp "$work/target/$target/release/sagebrush-agent-backup" "$out"
+bash "$root/scripts/backup-static-check.sh" "$work/target/$target/release/$bin"
+cp "$work/target/$target/release/$bin" "$out"
 chmod 0755 "$out"

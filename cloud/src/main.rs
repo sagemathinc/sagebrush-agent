@@ -114,9 +114,9 @@ enum Cmd {
         path: Option<String>,
         #[arg(long)] to: Option<PathBuf>,
         /// Also remove what the target has that the pulled version doesn't (refused for a single file into a folder,
-        /// and for a path into a folder that is synced with another one or with the whole volume, or into another one's place there). Into a synced folder, or a path inside
-        /// one, it is refused (base-not-in-head) when that folder's base can't be used; a folder registered with no
-        /// base yet (its pull never finished) is treated as an unregistered folder: the pull goes ahead
+        /// for a path into a folder that is synced with another one, with the whole volume or with another volume, or into
+        /// another one's place there, and when another synced folder with files lies in the target). Into a synced folder, or
+        /// a path inside one, it is refused (base-not-in-head) too when that folder's base can't be used
         #[arg(long)] delete: bool,
         #[arg(long)] plan: bool,
         /// A past version: HEAD~N, a snapshot id, base:DIR (default HEAD)
@@ -1630,8 +1630,11 @@ fn load_state(c: &Conf) -> BTreeMap<String, FolderState> {
 /// that doesn't parse, is an error: a reader that took it for empty would miss a sub-path folder's mark (#913 Codex
 /// item 5), and a writer would drop every other folder's state.
 fn load_state_checked(c: &Conf) -> Result<BTreeMap<String, FolderState>> {
-    let p = state_path(c);
-    let b = match std::fs::read(&p) {
+    load_state_at(&state_path(c))
+}
+
+fn load_state_at(p: &Path) -> Result<BTreeMap<String, FolderState>> {
+    let b = match std::fs::read(p) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => bail!("can't read the folder state {}: {e}", p.display()),
@@ -1657,34 +1660,70 @@ fn is_partial(f: &FolderState) -> bool {
     f.prefix.is_some() || f.base == NO_BASE
 }
 
+/// The folders synced with the other volumes, by path: the volume's name for each. A state that can't be read is an error that
+/// names it: which folders it has isn't known.
+fn others_folders(c: &Conf) -> Result<BTreeMap<String, String>> {
+    let own = state_path(c);
+    let Some(d) = own.parent().filter(|d| d.exists()) else { return Ok(BTreeMap::new()) };
+    let mut all = BTreeMap::new();
+    for e in std::fs::read_dir(d).with_context(|| format!("can't list {}", d.display()))? {
+        let p = e?.path();
+        if p == own || p.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let states = load_state_at(&p).context("which folders are synced with another volume isn't known, so --delete is refused; nothing was changed")?;
+        let name = p.file_stem().unwrap_or_default().to_string_lossy();
+        all.extend(states.into_keys().map(|k| (k, name.to_string())));
+    }
+    Ok(all)
+}
+
 /// Refuses a pull of /`rel` with --delete into `dir` (its canonical path, with files in it) when `dir` is synced with something else, or
 /// lies in a synced folder where that has something else: it would become /`rel`'s copy, and all else in it go, files that were
-/// never pushed too. What a folder is synced with counts, not whether its base is known. Not refused: the whole volume into a
-/// path's own folder, which is how that becomes a whole one. A `dir` that isn't in any synced folder is refused when one lies in it,
-/// with files: those would go too.
-fn not_anothers(states: &BTreeMap<String, FolderState>, dir: &Path, rel: &str) -> Result<()> {
+/// never pushed too. What a folder is synced with counts, not whether its base is known. The nearest synced folder decides, another
+/// volume's too; one synced with both volumes goes by this one. Not refused: the whole volume into a path's own folder, which is
+/// how that becomes a whole one. And refuses it when a synced folder with files lies in `dir`, since those would go too, unless
+/// `dir` is synced and has at that place just what that one is synced with. A `sync`, which has found `dir` as it was pushed or
+/// pulled, looks at this volume's folder only; a `plan` is made with a damaged state too.
+fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool) -> Result<()> {
+    let states = if plan { load_state(c) } else { load_state_checked(c)? };
+    let others = if sync { BTreeMap::new() } else if plan { others_folders(c).unwrap_or_default() } else { others_folders(c)? };
     let synced = |f: &FolderState| match f.prefix.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => Some(p.to_string()),
         None => Some(String::new()).filter(|_| !is_partial(f)), // (NO_BASE alone doesn't say which path)
     };
-    let Some((at, prefix)) = dir.ancestors().find_map(|p| Some((p, synced(states.get(&*p.to_string_lossy())?)?))) else {
-        // (whatever its entry says of what it is synced with)
-        let lost = |p: &Path| p != dir && p.starts_with(dir) && p.is_dir() && !is_empty(p);
-        if let Some(at) = states.keys().map(Path::new).find(|p| lost(p)) {
-            bail!("{} is a synced folder and lies in {}: with --delete, pulling {} there would remove it, files that were never pushed too; \
-                   nothing was changed. Pull it into a new folder", at.display(), dir.display(), if rel.is_empty() { "the whole volume".into() } else { format!("/{rel}") });
+    let name = |p: &str| if p.is_empty() { "the whole volume".to_string() } else { format!("/{p}") };
+    let holder = dir.ancestors().find_map(|p| {
+        let k = p.to_string_lossy();
+        states.get(&*k).and_then(synced).map(Ok).or_else(|| others.get(&*k).map(Err)).map(|s| (p, s))
+    });
+    // (by components, joined with `/` as the volume names paths)
+    let join = |prefix: &str, p: &Path| Some(prefix.to_string()).filter(|p| !p.is_empty()).into_iter()
+        .chain(p.iter().map(|n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join("/");
+    let (at, prefix, own) = match &holder {
+        Some((at, Ok(prefix))) => (*at, prefix.as_str(), join(prefix, dir.strip_prefix(at).unwrap_or(Path::new("")))),
+        Some((at, Err(v))) => bail!("{} is synced with the volume {v}: with --delete, pulling {} of another volume into {} would remove everything else in it, \
+                                     files that were never pushed too; nothing was changed. Pull it into a new folder", at.display(), name(rel), dir.display()),
+        None => (dir, "", rel.to_string()),
+    };
+    if own == rel || (rel.is_empty() && at == dir) {
+        // (a path that isn't UTF-8 can't be looked up: its entry counts as a folder with files. A link on the way isn't followed by
+        //  a pull, so what it leads to stays)
+        let base = PathBuf::from(dir.to_string_lossy().into_owned());
+        let files = |p: &Path| std::fs::canonicalize(p).is_ok_and(|p| p.starts_with(dir) && p.is_dir() && !is_empty(&p));
+        let lost = states.keys().chain(others.keys()).filter(|_| !sync).find(|k| {
+            let Ok(inside) = Path::new(k).strip_prefix(&base) else { return false };
+            let its_own = holder.is_some() && !others.contains_key(*k) && states.get(*k).and_then(synced).is_some_and(|p| p == join(rel, inside));
+            !inside.as_os_str().is_empty() && !its_own && (k.contains('\u{FFFD}') || files(Path::new(k)))
+        });
+        if let Some(lost) = lost {
+            bail!("{lost} is a synced folder and lies in {}: with --delete, pulling {} there would remove files in it, files that were never pushed too; \
+                   nothing was changed. Pull it into a new folder, or move that one elsewhere first", dir.display(), name(rel));
         }
         return Ok(());
-    };
-    // (by components, joined with `/` as the volume names paths)
-    let inside = dir.strip_prefix(at).unwrap_or(Path::new("")).iter().map(|n| n.to_string_lossy());
-    let own = Some(prefix.as_str().into()).filter(|_| !prefix.is_empty()).into_iter().chain(inside).collect::<Vec<_>>().join("/");
-    if own == rel || (rel.is_empty() && at == dir) {
-        return Ok(());
     }
-    let name = |p: &str| if p.is_empty() { "the whole volume".to_string() } else { format!("/{p}") };
     // (where /rel has its place in that folder, if it has one there)
-    let place = if prefix.is_empty() { Some(rel) } else { rel.strip_prefix(prefix.as_str()).and_then(|r| r.strip_prefix('/')) }.filter(|r| !r.is_empty())
+    let place = if prefix.is_empty() { Some(rel) } else { rel.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) }.filter(|r| !r.is_empty())
         .map(|r| format!(", or to its own place ({})", at.join(r).display())).unwrap_or_default();
     bail!("{d} is synced with {}: with --delete, pulling {} into it would remove everything else in it, files that were never pushed too; \
            nothing was changed. Pull it into a new folder{place}. (Without --delete, files of the same names are overwritten, and the folder is synced with {} only \
@@ -5085,7 +5124,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             }
         }
         if delete && has_files && node.is_dir() {
-            not_anothers(&states, &canon, rel)?;
+            not_anothers(s.c, &canon, rel, plan, seen.is_some())?;
         }
     }
     let mut before: Option<FolderState> = None;
@@ -5117,7 +5156,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         before = state()?;
         // (looked at once more now that the folder is this command's: another may have pulled into it meanwhile)
         if held.is_some() && delete && at.exists() && !is_empty(&at) {
-            not_anothers(&load_state_checked(s.c)?, &at, rel)?;
+            not_anothers(s.c, &at, rel, plan, seen.is_some())?;
         }
         // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
         //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).

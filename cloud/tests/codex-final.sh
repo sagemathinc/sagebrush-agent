@@ -5547,9 +5547,9 @@ itemod5() { # a pull into a folder in one that another pull removes files in: wh
       [ "$(ls -A O)" = k ] || { fail "($what) after both: $(ls -RA O | xargs)"; return 1; }
     done
     what="$v, path \"$how\""
-    # (the inner one has its entry, and no file yet: the outer one refuses, one into a folder that has no other files too)
+    # (the inner one has its entry, and no file yet: a plan of the outer one goes, and the outer one refuses, one into a folder that has no other files too)
     for e0 in own ""; do
-      rm -rf O; mkdir O && { [ -z "$e0" ] || echo own > O/own; } && inner ENTERED "$v" pull $how --to O/v && rm -f out.txt && expect 1 $B pull d --to O --delete && grep -qF "$within" err.txt && [ -d O/v ] && [ ! -e O/k ] && { [ -z "$e0" ] || [ -e O/own ]; } \
+      rm -rf O; mkdir O && { [ -z "$e0" ] || echo own > O/own; } && inner ENTERED "$v" pull $how --to O/v && expect 0 $B pull d --to O --delete --plan && rm -f out.txt && expect 1 $B pull d --to O --delete && grep -qF "$within" err.txt && [ -d O/v ] && [ ! -e O/k ] && { [ -z "$e0" ] || [ -e O/own ]; } \
         || { fail "($what) the outer pull, with one in it that has begun: $(ls -RA O | xargs), $(cat out.txt err.txt)"; stopall; return 1; }
       goes i 0 "($what) the inner pull" && [ -n "$(ls -A O/v)" ] || return 1
     done
@@ -5625,8 +5625,9 @@ itemod8() { # a merge is put into its folder as a pull --delete is: a pull into 
   expect 0 $B pull --to M && echo mine > M/mine && echo c > A/c && expect 0 $B push A && outer COMPARED push --keep-both M || return 1
   SBCLOUD_NAME=$v2 $B pull --to M/d > out.txt 2> err.txt; rc=$?; touch ou.go; wait $op; e0=$?
   [ $rc = 1 ] && [ $e0 = 0 ] && grep -qF "is making $here/M equal" err.txt && [ "$(ls -A M | xargs)" = "a c d mine" ] || { fail "a pull into M/d while a merge is put into M: inner $rc, outer $e0: $(ls -RA M | xargs), $(cat err.txt o.err)"; return 1; }
-  # (one that has begun when a sync that would merge does: refused before anything is pushed, and so is a push --keep-both)
+  # (one that has begun when a sync that would merge does: a plan goes, and the merge is refused before anything is pushed, and so is a push --keep-both)
   echo mine2 > M/mine2 && echo e > A/e && rm A/c && { expect 0 $B sync A || return 1; } && g=$(gen_n) && inner ENTERED "$v2" pull --to M/n || return 1
+  expect 0 $B sync M --plan && expect 0 $B push --keep-both M --plan || { stopall; return 1; }
   for how in "sync M" "push --keep-both M"; do
     expect 1 $B $how && grep -qF "is pulling into $here/M/n, which lies in $here/M" err.txt && [ "$(gen_n)" = "$g" ] && [ -e M/c ] && [ ! -e M/e ] || { fail "($how) a merge with a pull in its folder: $(ls -RA M | xargs), $(cat out.txt err.txt)"; stopall; return 1; }
   done

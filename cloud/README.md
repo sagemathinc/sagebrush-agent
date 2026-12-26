@@ -52,7 +52,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 |---|---|
 | `init` | create the repository (idempotent) |
 | `push DIR [--plan] [--force] [--hash] [--skip-larger-than SIZE] [--fail-on-skip] [--fail-on-empty]` | back up DIR with HEAD as parent, then CAS HEAD; exit 3 if HEAD moved since DIR last matched it. When DIR's tree and its record of too-large files equal HEAD's, nothing is committed: no snapshot, HEAD unchanged, exit 0, `--json` `unchanged: true` (a folder just restored from HEAD still differs in its ctimes and inodes, so its first push commits once). Unreadable and too-large files are listed (see below) |
-| `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused, and so is `--delete` with a single file into a folder: it would remove everything else there); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
+| `pull [PATH] [--to DIR] [--delete] [--plan] [--rev REV]` | restore HEAD (or one path in it), or an older version; a single file goes to a file path in a directory that exists, or into a folder synced where it lands at its own path (else it is refused, and so is `--delete` with a single file into a folder, or into a folder that is synced with another path or with another volume, or into another path's place there, or when a synced folder with files lies in the target and that isn't its own place there: it would remove everything else there; the whole volume into a path's folder isn't refused: it makes that a whole one and removes its other files. A synced folder that was moved or copied by hand counts as never synced: don't use `pull --delete` into it. A target that is synced with two volumes goes by the volume of the command: `--delete` also removes what was never pushed to the other one. While another volume's list of synced folders in `~/.sb-cloud` can't be read, `--delete` into a folder with files is refused, and a plan says so, in `--json` as `would_refuse`); `--json`: `head` is HEAD, `restored` the version pulled, which becomes the folder's base |
 | `sync DIR [--plan] [--hash] [--delete-gone] [--fail-on-empty]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
 | `log [PATH] [-n N]` | HEAD's history along the snapshot parents, each with its kind; with PATH, only the versions where that file changed (a file's history) |
@@ -89,6 +89,22 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first; for forg
 ran), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have or an
 incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+
+**Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a
+program needn't read the text:
+- `moved`: HEAD isn't the version the command began from, or the one the folder last matched. For a `push`: run `sync` (or
+  `push --keep-both`, for a folder of the whole volume), then go on. `rm`, `restore`, `forget`, `prune`, `squash` and
+  `repair-head` have no folder to sync: run them again, `repair-head --expect-head` after a new review.
+- `age`: the command, or data an earlier one uploaded that it reuses, began 42 hours ago or more, which is too close to the age at
+  which a prune may delete it. Nobody need have changed anything: run the same command again. A command that needs that
+  long for its upload alone says `age` every time, so a program should give up after a few tries.
+- `other`: only the text says what. Data the command wrote, loaded or reuses isn't stored any more or can't be shown to be, or
+  the folder changed while a merge was made (HEAD has the merge by then). Do as for `moved`.
+
+With `error` `stale` or `head_changed`, take a value you don't know, or none, as `moved`. A `sync` that stops for one of these reasons
+has the field too, with its own exit code and `error` (1 with the text, or 4 with `both-changed`): run it again. A `both-changed`
+without `stale_reason` is a conflict (a file changed on both sides, a folder of part of the volume that changed on both, one that
+HEAD no longer has): running it again doesn't help.
 
 **A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
 is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
@@ -454,7 +470,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   or its snapshot file gone) can't be used: without it a local edit can't be told from a stale copy, nor HEAD's deletion from a local addition. So
   `pull` (into a folder with files, or into a path inside one: a single file, or a sub-path, with
   `--delete` too where that is taken, is checked against the nearest synced folder at or above the target; a folder registered with no base
-  yet, whose own pull never finished, is treated as an unregistered folder), `sync` and `push --keep-both`
+  yet, whose own pull never finished, is treated as an unregistered folder, but another path isn't pulled into it with `--delete`, nor any path when its entry, by an older version, doesn't say which it has), `sync` and `push --keep-both`
   exit 1 with `error` `base-not-in-head` before
   anything is restored, merged, deleted or written. HEAD moved back past a folder's base usually means someone else
   changed the volume. The ways out, also in the message:
@@ -674,7 +690,8 @@ Only `--immediate`, after a lift, drops a forgotten snapshot's blobs while its f
   more is deleted and everything left is kept, exit 3 (`error` `lease-lost`). A second `--apply` meanwhile
   exits 1 with `error: lease-held`. (After one that was killed, see "Repairing HEAD".) A dry run takes none. A run that is
   done doesn't delete the lease but marks it `released`, by CAS, and the next one takes it at once: a delete could take away
-  the lease of another run that had taken over an expired one meanwhile.
+  the lease of another run that had taken over an expired one meanwhile. An older `sb-cloud` that doesn't know the mark waits
+  for such a lease to expire (`lease-held`, up to 6 h).
 - A prune reads each index file it wrote back from the storage before HEAD names it. One that is gone or holds other bytes
   stops it: exit 3 (`new-index-unread`), HEAD as it was, no index file or pack deleted. `new_index_unread` names the file; one that holds
   other bytes has to be deleted before the next prune (nothing names it).

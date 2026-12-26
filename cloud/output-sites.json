@@ -100,6 +100,15 @@
       "code": "let owned = (fd > 2).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });"
     },
     {
+      "id": "exit-flush",
+      "file": "cloud/src/main.rs",
+      "treatment": "scrubbed",
+      "why": "the program's end: what the marked writes before it left in the buffer is written out, and nothing is added",
+      "coverage": [
+        "row:3"
+      ]
+    },
+    {
       "id": "progress",
       "file": "cloud/src/progress.rs",
       "treatment": "scrubbed",

@@ -5525,37 +5525,29 @@ itemod5() { # a pull into a folder in one that another pull removes files in: wh
     expect 0 env SBCLOUD_NAME="$v" $B pull $how --to O/v && [ "$(entry "$v" O/v)" != null ] || { fail "($what) once the outer pull has ended"; return 1; }
     # (a plan of the inner one isn't refused; into a folder that is there, since the outer one stops when its own folder has changed)
     rm -rf O; mkdir -p O/v && echo own > O/own && outer FIRST_WRITE pull d --to O --delete && expect 0 env SBCLOUD_NAME="$v" $B pull $how --to O/v --plan && goes o 0 "($what) the outer pull, beside a plan" || { stopall; return 1; }
-    # (both have begun, and the inner one hasn't its entry yet when the outer one looks: the inner one sees it, and leaves its entry as it was)
-    for what in new has emptied; do
+    # (whichever has begun, the other is refused before it makes or changes anything: a folder that isn't there, one with files, one that was
+    #  synced and emptied. Its entry stays as it was)
+    for what in new has emptied; do for e0 in o i; do
       rm -rf O; mkdir O && echo own > O/own || return 1
       case $what in has) mkdir O/v && echo own > O/v/own;; emptied) expect 0 env SBCLOUD_NAME="$v" $B pull $how --to O/v && rm -r O/v/* || return 1;; esac
       [ $what = emptied ] || unsynced || return 1
-      e0=$(entry "$v" O/v); what="$v, path \"$how\", $what"
-      inner LOOKED "$v" pull $how --to O/v || return 1
-      # (a path's folder has its entry by then, and one with files in it stops the outer one)
-      if [ -n "$how" ] && [ "${what##* }" = has ]; then
-        expect 1 $B pull d --to O --delete && grep -qF "O/v is a synced folder" err.txt && goes i 0 "($what) the inner pull" && [ -e O/v/own ] || { fail "($what) the outer pull: $(cat out.txt err.txt)"; stopall; return 1; }
-        continue
-      fi
-      outer FIRST_WRITE pull d --to O --delete && goes i 1 "($what) the inner pull" && grep -qF "$above" i.err || { fail "($what) the inner pull: $(cat i.err)"; stopall; return 1; }
-      [ "$(entry "$v" O/v)" = "$e0" ] || { fail "($what) the refused pull left the entry $(entry "$v" O/v), it was $e0"; stopall; return 1; }
-      # (when the inner one took away the folder it had made, or tried in an empty one whether its disk folds case, the outer one doesn't find it as planned: then
-      #  both stop, and the outer one goes ahead when it is run again)
-      touch ou.go; wait $op; rc=$?
-      if [ $rc = 1 ] && grep -q "changed while the restore was planned" o.err; then expect 0 $B pull d --to O --delete || return 1; rc=0; fi
-      [ $rc = 0 ] || { fail "($what) the outer pull: exit $rc, $(cat o.err)"; return 1; }
-      [ "$(ls -A O)" = k ] || { fail "($what) after both: $(ls -RA O | xargs)"; return 1; }
-    done
+      local was0="$(entry "$v" O/v) $(ls -lAR --time-style=full-iso O)"
+      if [ $e0 = o ]; then
+        outer FIRST_WRITE pull d --to O --delete && expect 1 env SBCLOUD_NAME="$v" $B pull $how --to O/v && grep -qF "$above" err.txt && [ "$(entry "$v" O/v) $(ls -lAR --time-style=full-iso O)" = "$was0" ] && goes o 0 "($v, path \"$how\", $what) the outer pull" && [ "$(ls -A O)" = k ]
+      else
+        inner LOOKED "$v" pull $how --to O/v && expect 1 $B pull d --to O --delete && grep -qF -e "$within" -e "O/v is a synced folder" err.txt && [ ! -e O/k ] && [ -e O/own ] && goes i 0 "($v, path \"$how\", $what) the inner pull" && [ -n "$(ls -A O/v)" ]
+      fi || { fail "($v, path \"$how\", $what, $e0 first): $(ls -RA O | xargs), $(cat out.txt err.txt)"; stopall; return 1; }
+    done; done
     what="$v, path \"$how\""
     # (the inner one has its entry, and no file yet: a plan of the outer one goes, and the outer one refuses, one into a folder that has no other files too)
     for e0 in own ""; do
-      rm -rf O; mkdir O && { [ -z "$e0" ] || echo own > O/own; } && inner ENTERED "$v" pull $how --to O/v && expect 0 $B pull d --to O --delete --plan && rm -f out.txt && expect 1 $B pull d --to O --delete && grep -qF "$within" err.txt && [ -d O/v ] && [ ! -e O/k ] && { [ -z "$e0" ] || [ -e O/own ]; } \
+      rm -rf O; mkdir O && { [ -z "$e0" ] || echo own > O/own; } && inner FIRST_WRITE "$v" pull $how --to O/v && expect 0 $B pull d --to O --delete --plan && rm -f out.txt && expect 1 $B pull d --to O --delete && grep -qF "$within" err.txt && [ -d O/v ] && [ ! -e O/k ] && { [ -z "$e0" ] || [ -e O/own ]; } \
         || { fail "($what) the outer pull, with one in it that has begun: $(ls -RA O | xargs), $(cat out.txt err.txt)"; stopall; return 1; }
       goes i 0 "($what) the inner pull" && [ -n "$(ls -A O/v)" ] || return 1
     done
     # (the same moment: each has said what it does before either looks. Never both go on, whichever looks first)
     for e0 in "o i" "i o" "both"; do
-      rm -rf O; mkdir -p O/v && echo own > O/own && unsynced && inner ENTERED "$v" pull $how --to O/v && outer MARKED pull d --to O --delete || { stopall; return 1; }
+      rm -rf O; mkdir -p O/v && echo own > O/own && unsynced && inner MARKED "$v" pull $how --to O/v && outer MARKED pull d --to O --delete || { stopall; return 1; }
       case $e0 in "o i") touch ou.go; sleep 1; touch in.go;; "i o") touch in.go; sleep 1; touch ou.go;; *) touch in.go ou.go;; esac
       wait $op; rc=$?; wait $ip; e0="$e0: $rc $?"
       case $e0 in *": 0 1"|*": 1 0"|*": 1 1") ;; *) fail "($what) both at the same moment, $e0: $(cat o.err i.err)"; return 1;; esac
@@ -5563,7 +5555,7 @@ itemod5() { # a pull into a folder in one that another pull removes files in: wh
       case $e0 in *" 0") case $v$how in "$v2") [ "$(cat O/v/two O/v/d/k2 | xargs)" = "two k2" ];; "$v1") [ "$(cat O/v/x O/v/d/k | xargs)" = "x k" ];; *) [ "$(cat O/v/k)" = k ];; esac;; *) true;; esac && case $e0 in *": 0 "*) [ "$(ls -A O)" = k ];; *) [ -e O/own ];; esac || { fail "($what) both at the same moment, $e0: $(ls -RA O | xargs)"; return 1; }
     done
     # (an inner one that was killed: before it wrote anything the outer one goes on. After that its files are a synced folder's, od4)
-    rm -rf O; mkdir -p O/v && echo own > O/own && unsynced && inner ENTERED "$v" pull $how --to O/v && ! stopall && expect 0 $B pull d --to O --delete && [ "$(ls -A O)" = k ] || { fail "($what) an outer pull after a killed inner one: $(ls -RA O | xargs), $(cat out.txt err.txt)"; return 1; }
+    rm -rf O; mkdir -p O/v && echo own > O/own && unsynced && inner FIRST_WRITE "$v" pull $how --to O/v && ! stopall && expect 0 $B pull d --to O --delete && [ "$(ls -A O)" = k ] || { fail "($what) an outer pull after a killed inner one: $(ls -RA O | xargs), $(cat out.txt err.txt)"; return 1; }
     # (without --delete neither refuses; and an outer one that was killed is in nobody's way)
     rm -rf O; mkdir -p O/v && echo own > O/own && outer FIRST_WRITE pull d --to O && expect 0 env SBCLOUD_NAME="$v" $B pull $how --to O/v || { stopall; return 1; }
     goes o 0 "($what) an outer pull without --delete" && [ -n "$(ls -A O/v)" ] || return 1
@@ -5580,12 +5572,12 @@ itemod5() { # a pull into a folder in one that another pull removes files in: wh
   # (a path at its own place in the whole volume's folder, too)
   mkdir -p W/d && echo own > W/own && outer FIRST_WRITE pull --to W --delete && expect 1 $B pull d --to W/d && grep -qF "is making $here/W equal" err.txt && goes o 0 "the whole volume's pull" && [ ! -e W/own ] && [ -e W/d/k ] || { stopall; return 1; }
   # (one that is synced there, and has files: the refused pull leaves its entry as it was, not as one of a pull that didn't end)
-  expect 0 $B pull d --to W/d && e0=$(entry "$v1" W/d) && inner LOOKED "$v1" pull d --to W/d && outer FIRST_WRITE pull --to W --delete && goes i 1 "a path's pull in the whole volume's folder" && grep -qF "is making $here/W equal" i.err || { stopall; return 1; }
+  expect 0 $B pull d --to W/d && e0=$(entry "$v1" W/d) && outer FIRST_WRITE pull --to W --delete && expect 1 $B pull d --to W/d && grep -qF "is making $here/W equal" err.txt || { stopall; return 1; }
   [ "$(entry "$v1" W/d)" = "$e0" ] && goes o 0 "the whole volume's pull" && [ -e W/d/k ] || { fail "the refused pull left the entry $(entry "$v1" W/d), it was $e0"; stopall; return 1; }
   # (a `sync` that pulls removes files as well: both ways. A push of a folder in it writes nothing there, and is in nobody's way)
   mkdir -p A/in && expect 0 $B push A && expect 0 $B pull --to S && rm A/x && echo y > A/y && expect 0 $B push A || return 1
   outer FIRST_WRITE sync S && expect 1 env SBCLOUD_NAME=$v2 $B pull --to S/in && grep -qF "is making $here/S equal" err.txt && goes o 0 "the sync" && [ ! -e S/x ] && [ -e S/y ] || { fail "a pull into a folder that is being synced: $(cat out.txt err.txt o.err)"; stopall; return 1; }
-  rm A/y && echo z > A/z && expect 0 $B push A && inner ENTERED "$v2" pull --to S/in && expect 1 $B sync S && grep -qF "is pulling into $here/S/in, which lies in $here/S" err.txt && [ -e S/y ] && goes i 0 "the pull in a synced folder" && [ -e S/in/two ] || { fail "a sync of a folder that is being pulled into: $(cat out.txt err.txt i.err)"; stopall; return 1; }
+  rm A/y && echo z > A/z && expect 0 $B push A && inner FIRST_WRITE "$v2" pull --to S/in && expect 1 $B sync S && grep -qF "is pulling into $here/S/in, which lies in $here/S" err.txt && [ -e S/y ] && goes i 0 "the pull in a synced folder" && [ -e S/in/two ] || { fail "a sync of a folder that is being pulled into: $(cat out.txt err.txt i.err)"; stopall; return 1; }
   rm -r S && expect 0 $B pull --to S && rm A/z && expect 0 $B push A && expect 0 env SBCLOUD_NAME=$v2 $B pull --to T/in || return 1
   echo n > T/in/n && inner BEFORE_BACKUP "$v2" push T/in && rm -r T/in/* && expect 0 $B pull d --to T --delete || { fail "a pull with a push in it: $(cat out.txt err.txt)"; stopall; return 1; }
   touch in.go; wait $ip; return 0
@@ -5626,17 +5618,41 @@ itemod8() { # a merge is put into its folder as a pull --delete is: a pull into 
   SBCLOUD_NAME=$v2 $B pull --to M/d > out.txt 2> err.txt; rc=$?; touch ou.go; wait $op; e0=$?
   [ $rc = 1 ] && [ $e0 = 0 ] && grep -qF "is making $here/M equal" err.txt && [ "$(ls -A M | xargs)" = "a c d mine" ] || { fail "a pull into M/d while a merge is put into M: inner $rc, outer $e0: $(ls -RA M | xargs), $(cat err.txt o.err)"; return 1; }
   # (one that has begun when a sync that would merge does: a plan goes, and the merge is refused before anything is pushed, and so is a push --keep-both)
-  echo mine2 > M/mine2 && echo e > A/e && rm A/c && { expect 0 $B sync A || return 1; } && g=$(gen_n) && inner ENTERED "$v2" pull --to M/n || return 1
+  echo mine2 > M/mine2 && echo e > A/e && rm A/c && { expect 0 $B sync A || return 1; } && g=$(gen_n) && inner FIRST_WRITE "$v2" pull --to M/n || return 1
   expect 0 $B sync M --plan && expect 0 $B push --keep-both M --plan || { stopall; return 1; }
   for how in "sync M" "push --keep-both M"; do
     expect 1 $B $how && grep -qF "is pulling into $here/M/n, which lies in $here/M" err.txt && [ "$(gen_n)" = "$g" ] && [ -e M/c ] && [ ! -e M/e ] || { fail "($how) a merge with a pull in its folder: $(ls -RA M | xargs), $(cat out.txt err.txt)"; stopall; return 1; }
   done
   goes i 0 "the pull into the merge's folder" && outer BEFORE_BACKUP push --keep-both M && expect 1 env SBCLOUD_NAME=$v2 $B pull --to M/n2 && grep -qF "is making $here/M equal" err.txt && goes o 0 "push --keep-both" || { stopall; return 1; }
   [ "$(cat M/n/two M/n/d/k2 M/e M/mine2 | xargs)" = "two k2 e mine2" ] && [ ! -e M/c ] || { fail "after the merge was run again: $(ls -RA M | xargs)"; return 1; }
-  # (a folder that a pull --delete goes on above: one that began before the merge refuses it. One that began while this backed up a folder that was
-  #  never synced has no entry of it to see: then HEAD has the merge, and the folder gets it with the next sync)
+  # (a folder below one that files are removed in, which was never synced: whichever comes second is refused, a merge before it pushes anything)
   mkdir -p T/m && echo t > T/m/t && outer FIRST_WRITE pull d --to T --delete && g=$(gen_n) && expect 1 $B push --keep-both T/m && grep -qF "is making $here/T equal" err.txt && [ "$(gen_n)" = "$g" ] && goes o 0 "the pull above" || { stopall; return 1; }
-  rm -rf T; mkdir -p T/m && echo t > T/m/t && inner BEFORE_BACKUP "$v1" --json push --keep-both T/m && outer FIRST_WRITE pull d --to T --delete && goes i 3 "a merge below a pull --delete" && [ "$(jget i.out stale_reason)" = other ] && grep -qF "is making $here/T equal" i.err && grep -q "HEAD has the merge" i.err && [ "$(gen_n)" = $((g + 1)) ] && [ ! -e T/m/e ] && goes o 0 "the pull above" || { fail "a merge below a pull --delete: $(ls -RA T | xargs), $(cat i.out i.err)"; stopall; return 1; }
+  rm -rf T; mkdir -p T/m && echo t > T/m/t && inner BEFORE_BACKUP "$v1" push --keep-both T/m && expect 1 $B pull d --to T --delete && grep -qF "is pulling into $here/T/m, which lies in $here/T" err.txt && goes i 0 "a merge below a pull --delete" && [ "$(cat T/m/t T/m/e | xargs)" = "t e" ] || { fail "a merge below a pull --delete: $(ls -RA T | xargs), $(cat err.txt i.err)"; stopall; return 1; }
+}
+itemod9() { # a pull that is refused undoes nothing that the one above it has put there: it is refused before it makes or changes anything,
+            # or the one above is
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
+  local v2=$SBCLOUD_NAME-2 v1=$SBCLOUD_NAME here op ip rc what; here=$(pwd -P); odvolumes || return 1
+  local v3=$SBCLOUD_NAME-3; mkdir E && SBCLOUD_NAME=$v3 expect 0 $B init && SBCLOUD_NAME=$v3 expect 0 $B push E || return 1
+  chmod 700 A/d && echo b > A/b && expect 0 $B push A || return 1
+  for what in made mode back; do
+    rm -rf O; mkdir O; rm -f in.* ou.*
+    # (the inner one has made its folder; or has made one of mode 0555 writable: held there by a hook; or is a sync that has made a folder
+    #  again that is gone, and had no files)
+    if [ $what = made ]; then inner LOOKED "$v2" pull --to O/d || return 1
+    elif [ $what = back ]; then
+      SBCLOUD_NAME=$v3 expect 0 $B pull --to O/d && rmdir O/d && echo n > E/n && SBCLOUD_NAME=$v3 expect 0 $B push E && inner BEFORE_LOCK "$v3" sync O/d && [ -d O/d ] || return 1
+    else
+      mkdir -m 555 O/d; env SBCLOUD_NAME=$v2 SBCLOUD_TEST_HOOK=before-probe:none SBCLOUD_TEST_HOOK_SLEEP_MS=12000 $SBH pull d --to O/d > i.out 2> i.err & ip=$!
+      for _ in $(seq 300); do [ "$(stat -c %a O/d)" = 555 ] && kill -0 $ip 2> /dev/null || break; sleep 0.1; done
+    fi
+    # (the outer one to its end, if it goes on; it still says that it removes files there while the inner one is refused)
+    env SBCLOUD_TEST_PAUSE_BEFORE_SET_STATE="$here/ou" $SBH pull --to O --delete > o.out 2> o.err & op=$!
+    waitpause ou $op; touch in.go; wait $ip; rc=$?; touch ou.go; wait $op; rc="$rc $?"
+    if [ "$rc" = "0 1" ]; then
+      grep -qF "is pulling into $here/O/d, which lies in $here/O" o.err && [ ! -e O/a ] && [ -n "$(ls -A O/d)" ]
+    else false; fi || { fail "($what) the inner and the outer one ended with $rc, $(ls -lRA O 2>&1 | xargs), $(cat i.err o.err)"; return 1; }
+  done
 }
 itemrt23() { # (#1184) a push publishes only with every pack it wrote still stored at its size: one of them removed
              # while the push was paused (the clock unmoved) refuses the publish, exit 3, HEAD unmoved and verifying
@@ -8871,7 +8887,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 sx1 sx2 sx3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 sx1 sx2 sx3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -8883,4 +8899,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 sx1 sx2 sx3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 sx1 sx2 sx3})"

@@ -1086,6 +1086,10 @@ async fn reread<T, F: std::future::Future<Output = opendal::Result<T>>>(bytes: u
 fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
     rt().block_on(async {
         // (stat, then a read conditional on that etag: the etag we CAS against names exactly the bytes we read)
+        #[cfg(feature = "test-index-hooks")]
+        if head_unreadable_hook() {
+            return Err(anyhow!("HEAD: SBCLOUD_TEST_HEAD_UNREADABLE"));
+        }
         for _ in 0..5 {
             let meta = match reread(0, || op.stat("HEAD")).await {
                 Ok(m) => m,
@@ -1188,15 +1192,15 @@ fn loaded_for_checks() -> Option<std::collections::BTreeSet<String>> {
 /// So an index file the prune removed is never named again, and one the prune's list left out (written after it
 /// listed) is. Then the
 /// compare-and-swap is made against the ETag just read. Anything else (HEAD at another snapshot, generation or
-/// metadata, gone, first written by someone else, or an index file of this command's gone) is a real conflict or can't
-/// be shown safe: Published::Lost, and nothing is overwritten.
+/// metadata, gone, or first written by someone else) is a real conflict: Published::Lost. A retry that can't be shown safe
+/// (an index file of this command's gone, say), or one more than the bound, is Published::Refused. Nothing is overwritten.
 ///
 /// Before every attempt (the first included, a first HEAD too), [`publish_refusal`]: a push older than the prune
 /// grace allows, or one whose packs aren't all stored, never publishes (Published::Refused).
 fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Result<Published> {
     // (a HEAD names a snapshot, whose root tree at least is in an index file: an empty list is never published)
     if new.index.is_empty() {
-        return Ok(Published::Refused("this command would publish an empty index list for its snapshot, which can't be right".into()));
+        return Ok(refused(s, base, StaleReason::Other, "this command would publish an empty index list for its snapshot, which can't be right".into()));
     }
     let mut etag = base.etag.clone();
     // (the index files this command wrote, as written, not as listed afterwards: a prune may have replaced one of them
@@ -1207,42 +1211,44 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
     let named: std::collections::BTreeSet<String> = base.head.as_ref().map(|h| h.index.iter().cloned().collect()).unwrap_or_default();
     // (the list the new one is built on: the base HEAD's, then on a retry the reread HEAD's)
     let mut list_base = named.clone();
+    // (HEAD's version is the same, as far as this command knows: `other`, unless HEAD is at another one by now)
+    let not_again = |why: String| Ok(refused(s, base, StaleReason::Other, why));
     for attempt in 0..=INDEX_ONLY_RETRIES {
         index_only_rewrite_hook(&s.op, attempt);
-        if let Some(why) = publish_refusal(s, &reused, &named)? {
+        if let Some((reason, why)) = publish_refusal(s, &reused, &named)? {
             out.put("head_retries", attempt);
-            return Ok(Published::Refused(why));
+            return Ok(refused(s, base, reason, why));
         }
         // (every index file the new list adds beyond the base HEAD's: one this command may name (its backup's own, or
         //  one it loaded), every pack it names stored at its size, checked before every attempt. Existence and size
         //  only: an old pack a loaded file names is no reason to refuse here, the age bound above is the orphans' own)
         if let Some(why) = added_index_refusal(s, &new.index, &list_base)? {
             out.put("head_retries", attempt);
-            return Ok(Published::Refused(why));
+            return Ok(refused(s, base, StaleReason::Other, why));
         }
         if cas_head(&s.op, &new, etag.as_deref())? {
             out.put("head_retries", attempt);
             return Ok(Published::Head(new));
         }
         out.put("head_retries", attempt);
+        #[cfg(feature = "test-index-hooks")]
+        test_pause(if attempt == INDEX_ONLY_RETRIES { "SBCLOUD_TEST_PAUSE_LAST_LOST_HEAD" } else { "SBCLOUD_TEST_PAUSE_LOST_HEAD" });
         // (a first HEAD has no base to compare with: whoever wrote one first is a real conflict)
         let Some(b) = &base.head else { return Ok(Published::Lost) };
         if attempt == INDEX_ONLY_RETRIES {
-            out.say(format!("HEAD was rewritten on every one of {} tries; giving up", INDEX_ONLY_RETRIES + 1));
-            return Ok(Published::Lost);
+            return not_again(format!("HEAD was rewritten on every one of {} tries; giving up", INDEX_ONLY_RETRIES + 1));
         }
         let cur = read_head(&s.op, repair::repo_dir_of(s.c), || Ok(true))?;
         let Some(c) = cur.head.as_ref() else { return Ok(Published::Lost) };
         if !same_version(c, b) {
             return Ok(Published::Lost);
         }
-        if !repair::snapshot_exists(s, &b.snapshot)? || !repair::snapshot_exists(s, &new.snapshot)? {
-            return Ok(Published::Lost);
+        if let Some(gone) = first_gone([&b.snapshot, &new.snapshot], |i| repair::snapshot_exists(s, i))? {
+            return not_again(format!("snapshot {} is gone: HEAD isn't retried", short(gone)));
         }
         let listed = repo_index_ids(s)?;
         if let Some(gone) = mine.iter().find(|i| !listed.contains(i)) {
-            out.say(format!("an index file this push wrote ({}) is gone: HEAD isn't retried", short(gone)));
-            return Ok(Published::Lost);
+            return not_again(format!("an index file this push wrote ({}) is gone: HEAD isn't retried", short(gone)));
         }
         // (the new list: HEAD's as it is now, plus this command's own index files; never a relisting, which may still
         //  show files a prune has retired and is deleting)
@@ -1251,12 +1257,10 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         //  repositories loaded (what its backup deduplicated against) is still there. An index file still there
         //  keeps every pack it names from the prune's deletes, #1184)
         let Some(loaded) = loaded_index() else {
-            out.say("the index files this push loaded aren't known: HEAD isn't retried");
-            return Ok(Published::Lost);
+            return not_again("the index files this push loaded aren't known: HEAD isn't retried".into());
         };
         if let Some(gone) = loaded.iter().find(|i| !fresh.contains(i)) {
-            out.say(format!("an index file this push loaded ({}) is no longer in HEAD's list: HEAD isn't retried", short(gone)));
-            return Ok(Published::Lost);
+            return not_again(format!("an index file this push loaded ({}) is no longer in HEAD's list: HEAD isn't retried", short(gone)));
         }
         out.say(format!("index-only HEAD rewrite (same snapshot {}, generation {}): publishing again with the index \
             files there now (retry {} of {INDEX_ONLY_RETRIES})", short(&b.snapshot), b.generation, attempt + 1));
@@ -1268,14 +1272,36 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
     unreachable!("the loop returns on its last attempt")
 }
 
+/// The first of `ids` that isn't `there`. They are asked for one after the other, and none after the first that is gone: its
+/// answer is enough, and another question could fail.
+fn first_gone<'a>(ids: [&'a str; 2], there: impl Fn(&str) -> Result<bool>) -> Result<Option<&'a str>> {
+    for id in ids {
+        if !there(id)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// A publish refused for `reason`. What the command used may be gone because someone published another version and a
+/// prune ran after it: with HEAD at another version than `base`, `Other` is `Moved` (only the reason: the text stays).
+fn refused(s: &Session, base: &HeadRef, reason: StaleReason, why: String) -> Published {
+    let moved = reason == StaleReason::Other
+        && read_head_inner(&s.op).is_ok_and(|cur| match (&cur.head, &base.head) {
+            (Some(c), Some(b)) => !same_version(c, b),
+            (c, b) => c.is_some() != b.is_some(),
+        });
+    Published::Refused(if moved { StaleReason::Moved } else { reason }, why)
+}
+
 /// What became of a publish (see [`publish_head`]).
 enum Published {
     /// `new`, as published.
     Head(Head),
-    /// Someone else moved HEAD, or a retry can't be shown safe.
+    /// HEAD is at another version than the base, or gone: seen, not only supposed.
     Lost,
-    /// This command may not publish at all (see [`publish_refusal`]): why.
-    Refused(String),
+    /// This command may not publish at all (see [`publish_refusal`]), or not try again: why.
+    Refused(StaleReason, String),
 }
 
 /// How much younger than the prune grace a push must be when it publishes: more than the longest gap between this
@@ -1421,18 +1447,18 @@ fn added_index_refusal(s: &Session, new: &[String], named: &std::collections::BT
 /// - a HEAD-named file a prune retires is retired only by its CAS, which this command's CAS (If-Match on the HEAD it
 ///   began from) then loses; a retry needs every loaded file still in HEAD's list.
 /// Outside the argument: a process stalled longer than PUBLISH_AGE_MARGIN between this check and its CAS.
-fn publish_refusal(s: &Session, reused: &[(String, u64)], named: &std::collections::BTreeSet<String>) -> Result<Option<String>> {
+fn publish_refusal(s: &Session, reused: &[(String, u64)], named: &std::collections::BTreeSet<String>) -> Result<Option<(StaleReason, String)>> {
     let listed: std::collections::BTreeSet<String> = repo_index_ids(s)?.into_iter().collect();
     if let Some(gone) = prune::written_index().iter().find(|i| !listed.contains(*i)) {
-        return Ok(Some(format!("an index file this command wrote ({}) is gone", short(gone))));
+        return Ok(Some((StaleReason::Other, format!("an index file this command wrote ({}) is gone", short(gone)))));
     }
     // (every one it loaded, HEAD's included: a file it deduplicated against may have been replaced by one that no
     //  longer names what it used. Loads are always recorded; unknown ones fail closed)
     let Some(loaded) = loaded_for_checks() else {
-        return Ok(Some("the index files this command loaded aren't known".into()));
+        return Ok(Some((StaleReason::Other, "the index files this command loaded aren't known".into())));
     };
     if let Some(gone) = loaded.iter().find(|i| !listed.contains(*i)) {
-        return Ok(Some(format!("an index file this command loaded ({}) is gone", short(gone))));
+        return Ok(Some((StaleReason::Other, format!("an index file this command loaded ({}) is gone", short(gone)))));
     }
     // (and HEAD as it is now must still name every one it loaded that the HEAD it began from named: a prune whose
     //  compare-and-swap won removes the old ones right after, so a HEAD that names them again can't be published)
@@ -1441,32 +1467,38 @@ fn publish_refusal(s: &Session, reused: &[(String, u64)], named: &std::collectio
     // (read raw: before a first HEAD the volume already has this command's snapshot, which isn't a HEAD problem here)
     if let Some(cur) = read_head_inner(&s.op)?.head {
         if let Some(gone) = loaded.iter().find(|i| named.contains(*i) && !cur.index.contains(*i)) {
-            return Ok(Some(format!("an index file this command loaded ({}) is no longer in HEAD's list (a prune replaced it)", short(gone))));
+            return Ok(Some((StaleReason::Other, format!("an index file this command loaded ({}) is no longer in HEAD's list (a prune replaced it)", short(gone)))));
         }
     }
     // (missing ones are a second check: they are named by index files the new HEAD adds, whose packs added_index_refusal
     //  checks too. Their age is checked only here)
     let (gone, oldest) = stat_packs(s, reused, "the packs this command reuses")?;
     if let Some(id) = gone.first() {
-        return Ok(Some(format!("{} of the packs this command reuses (one is {}) aren't stored", gone.len(), short(id))));
+        return Ok(Some((StaleReason::Other, format!("{} of the packs this command reuses (one is {}) aren't stored", gone.len(), short(id)))));
     }
     let Some(own_start) = prune::write_start() else {
-        return Ok(Some("this command's start on the storage server's clock isn't known".into()));
+        return Ok(Some((StaleReason::Other, "this command's start on the storage server's clock isn't known".into())));
     };
     let start = oldest.map_or(own_start, |o| o.min(own_start));
     let now = prune::server_date(&prune::ClockSrc::of(s.c)).map_err(|why| anyhow!("the storage server's clock couldn't be read before publishing ({why}); HEAD wasn't moved"))?;
     let (age, bound) = (now.as_second() - start.as_second(), retention::GRACE_DEFAULT - PUBLISH_AGE_MARGIN);
     if age >= bound {
-        return Ok(Some(format!("this command, counting the packs it reuses, began {} h ago by the storage server's \
+        return Ok(Some((StaleReason::Age, format!("this command, counting the packs it reuses, began {} h ago by the storage server's \
             clock: older than the prune grace allows for publishing ({} h). Push again: data this old is no longer \
-            reused, and the next prune clears it", age / 3600, bound / 3600)));
+            reused, and the next prune clears it", age / 3600, bound / 3600))));
     }
     let own: Vec<(String, u64)> = prune::written_packs().into_iter().collect();
     let (missing, _) = stat_packs(s, &own, "the packs this command wrote")?;
     if let Some(id) = missing.first() {
-        return Ok(Some(format!("{} of the packs this command wrote (one is {}) aren't stored as written", missing.len(), short(id))));
+        return Ok(Some((StaleReason::Other, format!("{} of the packs this command wrote (one is {}) aren't stored as written", missing.len(), short(id)))));
     }
     Ok(None)
+}
+
+/// Tests only: HEAD can't be read while the file that SBCLOUD_TEST_HEAD_UNREADABLE names is there.
+#[cfg(feature = "test-index-hooks")]
+fn head_unreadable_hook() -> bool {
+    std::env::var_os("SBCLOUD_TEST_HEAD_UNREADABLE").is_some_and(|p| Path::new(&p).exists())
 }
 
 /// Tests only: SBCLOUD_TEST_INDEX_ONLY_REWRITE=once (before the first publish attempt) or =always (before every one)
@@ -2428,15 +2460,45 @@ mod out_tests {
     }
 }
 
-struct Stale(String);
-struct Both(String);
+/// The command stopped with something left to do (exit 3): why, for programs (`stale_reason` in --json), and what to
+/// say. As an error (a sync's push, exit 1), its text is what is said.
+#[derive(Debug)]
+struct Stale(StaleReason, String);
+/// A sync that stops with both sides changed (exit 4), with the reason when it isn't a file changed on both.
+struct Both(Option<StaleReason>, String);
+
+impl std::fmt::Display for Stale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.1) }
+}
+impl std::error::Error for Stale {}
+
+/// Why a command stopped as stale. A program must take a value it doesn't know as `moved`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum StaleReason {
+    /// HEAD isn't the version the command began from, or the one the folder last matched.
+    Moved,
+    /// The command, or what it reuses, is older than a prune's grace allows: run it again as it is.
+    Age,
+    /// Anything else, which only the text says: what the command wrote, loaded or reuses isn't stored any more or can't
+    /// be shown to be, or the folder changed while a merge was made.
+    Other,
+}
+
+/// `stale`, as exit 3 reports it.
+fn stale_exit(Stale(why, m): Stale, out: &mut Out) -> i32 {
+    say_err(&format!("sb-cloud: {m}"));
+    out.put("error", "stale");
+    out.put("stale_reason", why);
+    3
+}
 
 impl From<Stale> for String {
-    fn from(Stale(m): Stale) -> String { m }
+    fn from(Stale(_, m): Stale) -> String { m }
 }
 
 impl From<Both> for String {
-    fn from(Both(m): Both) -> String { m }
+    fn from(Both(_, m): Both) -> String { m }
 }
 
 /// A backup of `dir` (stored at VOL), with `parent` as its parent; dry when `plan`.
@@ -3669,7 +3731,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     refuse_incomplete_ids(s, hs.as_deref(), base.as_deref())?;
     if hs.is_some() && base != hs && !force {
         let hh = h.head.as_ref().unwrap();
-        return Ok(Err(Stale(format!(
+        return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone pushed first: HEAD is {} (generation {}, from {}), but {} last matched {}.\n  \
              run `sb-cloud sync {}` to take their changes, push --keep-both to merge, or push --force to replace HEAD\n  \
              (theirs stay in history).",
@@ -3704,7 +3766,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             //  Success would report a HEAD that is no longer HEAD, #1051 Codex)
             test_hook("push-unchanged", dir, None);
             if !head_is(&s.op, h)? {
-                return Ok(Err(Stale(format!(
+                return Ok(Err(Stale(StaleReason::Moved, format!(
                     "someone pushed first (while we checked for changes): {} matches HEAD {} as it was, but HEAD has moved \
                      since. Run sync.", dir.display(), short(hsnap)))));
             }
@@ -3741,10 +3803,10 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     }
     let new = match published {
         Published::Head(new) => new,
-        Published::Lost => return Ok(Err(Stale(format!(
+        Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id))))),
-        Published::Refused(why) => return Ok(Err(Stale(format!(
-            "{why}: snapshot {} is stored but is not HEAD. Push again.", short(&id))))),
+        Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!(
+            "{why}: snapshot {} is not HEAD. Push again.", short(&id))))),
     };
     record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out)?;
     report_skips(out);
@@ -4304,7 +4366,7 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     refuse_incomplete_ids(s, Some(&head.snapshot), Some(pb))?;
     let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
     if theirs != mine && !force {
-        return Ok(Err(Stale(format!(
+        return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone changed /{prefix} since {} last matched it: HEAD is {} (generation {}, from {}), and its /{prefix} \
              isn't the one in {}.\n  run `sb-cloud sync {}` to take their changes, or `sb-cloud push {} --force` to \
              replace /{prefix} with yours (only /{prefix}; theirs stay in history).",
@@ -4363,7 +4425,7 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     }
     let new = match commit_tree(s, &fresh, tree, "push-subtree", out)? {
         Ok(new) => new,
-        Err(Stale(m)) => return Ok(Err(Stale(m))),
+        Err(stale) => return Ok(Err(stale)),
     };
     record_pushed(s.c, here, prefix, prefix_state(prefix, &new.snapshot), out)?;
     out.say(format!("pushed: {}", plan_line(&ours)));
@@ -4428,7 +4490,7 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
     let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
     if let Some((false, _, _)) = theirs {
-        return Ok(Err(Both(format!(
+        return Ok(Err(Both(None, format!(
             "/{prefix} is no longer a directory in HEAD {} (generation {}): someone replaced it, so {} can't follow it, \
              and nothing was changed. `sb-cloud push {} --force` puts the folder back at /{prefix} (the other version \
              stays in history); or pull /{prefix} somewhere else to look at it.",
@@ -4449,12 +4511,12 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
             Ok(Ok(()))
         }
         (true, false) => {
-            sparse_push(s, dir, Some(here).filter(|_| !plan), prefix, pb, plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+            sparse_push(s, dir, Some(here).filter(|_| !plan), prefix, pb, plan, false, hash, out)??;
             Ok(Ok(()))
         }
         (false, true) => {
             if theirs.is_none() {
-                return Ok(Err(Both(format!(
+                return Ok(Err(Both(None, format!(
                     "/{prefix} is gone from HEAD {} (generation {}), and {} has no changes of its own. Keep it with \
                      `sb-cloud push {} --force`, or remove the folder.", short(&head.snapshot), head.generation, dir.display(), dir.display()))));
             }
@@ -4462,7 +4524,7 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
             pull_fresh(s, Some(prefix), Some(dir), true, plan, None, None, Some(here).filter(|_| !plan), true, out)?;
             Ok(Ok(()))
         }
-        (true, true) => Ok(Err(Both(format!(
+        (true, true) => Ok(Err(Both(None, format!(
             "both changed /{prefix}: {} and HEAD {} (generation {}). Merging within a sub-path isn't supported yet; choose \
              `sb-cloud pull {prefix} --to {} --delete` (take HEAD's; into a new folder where that is refused), or `sb-cloud push {} --force` (take yours; theirs \
              stay in history).", dir.display(), short(&head.snapshot), head.generation, dir.display(), dir.display())))),
@@ -5515,7 +5577,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     let sub = load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).filter(|f| is_partial(f)).and_then(|f| f.prefix.clone());
     if let (false, Some(h), Some(p)) = (deletes, &head, &sub) {
         if !with_trees!(s, r => subtree_at(r, &h.snapshot, &format!("{VOL}/{p}"))?).is_some_and(|t| t.0) {
-            return Ok(Err(Both(format!("{} is gone, and HEAD {} (generation {}) has no folder /{p}: there is nothing to sync, \
+            return Ok(Err(Both(None, format!("{} is gone, and HEAD {} (generation {}) has no folder /{p}: there is nothing to sync, \
                 and nothing was changed.", path.display(), short(&h.snapshot), h.generation))));
         }
     }
@@ -5551,8 +5613,8 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     made.keep = matches!(done, Ok(Ok(())));
     drop(made);
     match done {
-        // (the usual advice, to push the folder, doesn't fit one that isn't there)
-        Ok(Err(Both(_))) if deletes && !path.exists() => Ok(Err(Both(format!("{} is gone, and HEAD's files there have changed since it was last \
+        // (the usual advice, to push the folder, doesn't fit one that isn't there. One that lost HEAD or was refused says so itself)
+        Ok(Err(Both(None, _))) if deletes && !path.exists() => Ok(Err(Both(None, format!("{} is gone, and HEAD's files there have changed since it was last \
             synced: nothing was removed. Pull them (`sb-cloud pull --help`: PATH and --to), look at the changes, and delete \
             the folder again if they can go", path.display())))),
         done => done,
@@ -5577,7 +5639,7 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
     let h = s.head()?;
     let Some(head) = h.head.clone() else {
         out.say("no HEAD yet: pushing");
-        push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+        push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)??;
         return Ok(Ok(()));
     };
     // ("up to date" with a failed push's snapshot would be wrong: exit 5, as any other command on it)
@@ -5590,7 +5652,7 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
             out.say(format!("up to date with HEAD {} (generation {})", short(&head.snapshot), head.generation));
             return Ok(Ok(()));
         }
-        push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| anyhow!(m))?;
+        push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)??;
         return Ok(Ok(()));
     }
     let empty = std::fs::read_dir(dir)?.next().is_none();
@@ -5616,7 +5678,8 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
         base.as_deref().map(short).unwrap_or("never synced"), short(&head.snapshot), head.generation));
     match merge_into_head(s, dir, Some(here).filter(|_| !plan), plan, hash, true, out)? {
         Ok(()) => Ok(Ok(())),
-        Err(MergeStop::Conflicts(m)) | Err(MergeStop::Stale(m)) => Ok(Err(Both(m))),
+        Err(MergeStop::Conflicts(m)) => Ok(Err(Both(None, m))),
+        Err(MergeStop::Stale(Stale(why, m))) => Ok(Err(Both(Some(why), m))),
     }
 }
 
@@ -6171,8 +6234,8 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index, index_missing: false };
     let new = match publish_head(s, new, h, out)? {
         Published::Head(new) => new,
-        Published::Lost => return Ok(Err(Stale(format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
-        Published::Refused(why) => return Ok(Err(Stale(format!("{why}: snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
+        Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
+        Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!("{why}: snapshot {} is not HEAD. Retry.", short(&id))))),
     };
     // (a sub-path push records its folder's base next)
     if tag != "push-subtree" {
@@ -6380,19 +6443,20 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
 fn keep_both(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     match merge_into_head(s, dir, None, plan, hash, false, out)? {
         Ok(()) => Ok(Ok(())),
-        Err(MergeStop::Stale(m)) => Ok(Err(Stale(m))),
-        Err(MergeStop::Conflicts(m)) => Ok(Err(Stale(m))),
+        Err(MergeStop::Stale(stale)) => Ok(Err(stale)),
+        // (only a sync stops on conflicts)
+        Err(MergeStop::Conflicts(m)) => Ok(Err(Stale(StaleReason::Other, m))),
     }
 }
 
 enum MergeStop {
-    Stale(String),
+    Stale(Stale),
     Conflicts(String),
 }
 
 impl From<MergeStop> for String {
     fn from(stop: MergeStop) -> String {
-        match stop { MergeStop::Stale(m) | MergeStop::Conflicts(m) => m }
+        match stop { MergeStop::Stale(Stale(_, m)) | MergeStop::Conflicts(m) => m }
     }
 }
 
@@ -6414,10 +6478,10 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     let dir = here.path.as_path();
     let head = s.head()?.head.clone();
     let base = base_of(s.c, dir);
-    let Some(head) = head else { return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m))); };
+    let Some(head) = head else { return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(MergeStop::Stale)); };
     if base.as_deref() == Some(head.snapshot.as_str()) {
         // (HEAD hasn't moved: a plain push)
-        return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(|Stale(m)| MergeStop::Stale(m)));
+        return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(MergeStop::Stale));
     }
     // (a base whose root isn't in the index loaded from HEAD's list can't be merged against: HEAD was moved back past
     //  it, by a repair or by hand, and only what HEAD names is read. Refused before anything is written)
@@ -6510,7 +6574,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     still_there(s.c, here, "", None, "merged").context("the merge isn't committed")?;
     let new = match commit_tree(s, repo, merged, if require_clean { "merge" } else { "keep-both" }, out)? {
         Ok(h) => h,
-        Err(Stale(m)) => return Ok(Err(MergeStop::Stale(m))),
+        Err(stale) => return Ok(Err(MergeStop::Stale(stale))),
     };
     if let Some(m) = &marker {
         let _ = std::fs::remove_file(m);
@@ -6538,9 +6602,9 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     };
     if changed {
         still_there(s.c, here, "", None, "after-compare").with_context(merged_yet)?;
-        return Ok(Err(MergeStop::Stale(format!(
+        return Ok(Err(MergeStop::Stale(Stale(StaleReason::Other, format!(
             "{}, but {} changed while it was merged, so nothing in it was overwritten. \
-             Run `sb-cloud sync {}` again to merge the rest.", merged_yet(), dir.display(), dir.display()))));
+             Run `sb-cloud sync {}` again to merge the rest.", merged_yet(), dir.display(), dir.display())))));
     }
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
     let mut o2 = Out { json: true, obj: Default::default(), opened: false };
@@ -8014,16 +8078,21 @@ fn main() {
             Cmd::Init => { init(c, &mut out)?; 0 }
             Cmd::Push { dir, plan, force: _, hash, keep_both: true, .. } => match keep_both(c, dir, *plan, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
+                Err(stale) => stale_exit(stale, &mut out),
             },
             Cmd::Push { dir, plan, force, hash, .. } => match push(c, dir, None, *plan, *force, *hash, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
+                Err(stale) => stale_exit(stale, &mut out),
             },
             Cmd::Pull { path, to, delete, plan, rev } => { pull(c, path.as_deref(), to.as_deref(), *delete, *plan, rev.as_deref(), &mut out)?; 0 }
             Cmd::Sync { dir, plan, hash, delete_gone, .. } => match sync(c, dir, *plan, *hash, *delete_gone, &mut out)? {
                 Ok(()) => 0,
-                Err(Both(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "both-changed"); 4 }
+                Err(Both(why, m)) => {
+                    say_err(&format!("sb-cloud: {m}"));
+                    out.put("error", "both-changed");
+                    if let Some(why) = why { out.put("stale_reason", why); }
+                    4
+                }
             },
             Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
             Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
@@ -8032,13 +8101,13 @@ fn main() {
             Cmd::Cat { path, range, rev } => { cat(c, path, range.as_deref(), rev.as_deref())?; 0 }
             Cmd::Rm { path, plan } => match rm(c, path, *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
+                Err(stale) => stale_exit(stale, &mut out),
             },
             Cmd::Bases => { bases(c, &mut out)?; 0 }
             Cmd::Diff { from, to } => { diff(c, from.as_deref(), to.as_deref(), &mut out)?; 0 }
             Cmd::Restore { path, plan } => match restore(c, path.as_deref(), *plan, &mut out)? {
                 Ok(()) => 0,
-                Err(Stale(m)) => { say_err(&format!("sb-cloud: {m}")); out.put("error", "stale"); 3 }
+                Err(stale) => stale_exit(stale, &mut out),
             },
             Cmd::RepairHead { .. } | Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. } => unreachable!("handled above"),
         }) })();
@@ -8060,6 +8129,13 @@ fn main() {
     let code = match code {
         Ok(c) => c,
         Err(e) => {
+            // (an error may replace a stop already put on `out`, a HEAD problem found after it say (exit 5): only the
+            //  reason of the error itself is left, and none if another folder is in its place by now)
+            out.obj.remove("stale_reason");
+            match e.downcast_ref::<Stale>() {
+                Some(Stale(why, _)) if stopped_by(&e).is_none() => out.put("stale_reason", why),
+                _ => {}
+            }
             // (every message through the redaction of the credentials, #1008)
             let full = redact::scrub(&format!("{e:#}"));
             match credential_refusal(&full) {
@@ -8096,26 +8172,28 @@ fn main() {
         }
     };
     let mut code = code;
-    // (--progress: the final line, with the HEAD the command ended with, before stdout's object is written)
     let head = out.obj.get("head").cloned();
-    progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
-    if !is_cat {
-        if let Err(e) = out.done() {
-            say_err(&format!("sb-cloud: writing the output failed: {e}"));
-            if code == 0 { code = 1; }
-        }
+    // (what can't be written out any more, on a full disk say, isn't all said: no success)
+    let said = if is_cat {
+        let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: exit-flush
+        scrubbed_out.flush()
+    } else {
+        out.done()
+    };
+    if let Err(e) = said {
+        say_err(&format!("sb-cloud: writing the output failed: {e}"));
+        if code == 0 { code = 1; }
     }
+    // (--progress: the final line, with the HEAD the command ended with; after the output, so that it has the program's own exit code)
+    progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     leave(code)
 }
 
 /// Ends the program with `code`, and nothing else first. The usual exit runs what libraries left to do at the end, while the threads of
 /// the network client still run: the TLS library clears its random generators then, and a thread that is just using one aborts the
 /// program (SIGABRT, 134 to a shell), though all was done and said. Nothing here needs that: every file is written and
-/// closed or synced before, and what was printed is written out here (stdout is only written by this thread, so its lock is free).
+/// closed or synced before, and `main` has written out what was printed.
 fn leave(code: i32) -> ! {
-    let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: exit-flush
-    // (what can't be written out any more, on a full disk say, isn't all said)
-    let code = if scrubbed_out.flush().is_err() && code == 0 { 1 } else { code };
     #[cfg(unix)]
     // SAFETY: _exit ends the process at once; it takes no pointer and has no precondition.
     unsafe {
@@ -9451,6 +9529,18 @@ mod new_volume_password_tests {
         let id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
         assert!(named_by_content(id, b"test"));
         assert!(!named_by_content(id, b"tesT") && !named_by_content(&id[..8], b"test"));
+    }
+
+    #[test]
+    fn no_snapshot_is_asked_for_after_the_first_that_is_gone() {
+        let failed = || Err(anyhow!("the store didn't answer"));
+        // (the first is gone: the push stops for that, whatever a question for the second would have brought)
+        let first = first_gone(["base", "new"], |i| if i == "base" { Ok(false) } else { failed() });
+        assert_eq!(first.unwrap(), Some("base"));
+        assert_eq!(first_gone(["base", "new"], |i| Ok(i == "base")).unwrap(), Some("new"));
+        assert_eq!(first_gone(["base", "new"], |_| Ok(true)).unwrap(), None);
+        assert!(first_gone(["base", "new"], |i| if i == "base" { Ok(true) } else { failed() }).is_err());
+        assert!(first_gone(["base", "new"], |_| failed()).is_err());
     }
 
     #[test]

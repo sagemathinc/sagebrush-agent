@@ -336,7 +336,11 @@ pub(crate) struct Gate {
 #[derive(Default, Debug)]
 struct GateState {
     index_checked: bool,
-    head_moved: bool,
+    /// HEAD isn't, or can't be shown to be, as this prune found or left it: nothing more is deleted, exit 3. `Moved` only when a
+    /// change was seen.
+    head_moved: Option<StaleReason>,
+    /// HEAD's new list of index files would have been empty, with HEAD at the same version.
+    no_list: bool,
     /// The volume's lease was lost after the compare-and-swap (it expired, and someone else took it): nothing more
     /// is deleted, exit 3.
     lease_lost: bool,
@@ -390,7 +394,7 @@ impl Gate {
             _ => return Err(RusticError::new(rustic_core::ErrorKind::Backend, "Prune deletes packs and index files only.")),
         };
         let mut st = self.st.lock().unwrap();
-        if st.head_moved {
+        if st.head_moved.is_some() {
             self.keep(&mut st, kind, &key, "head-moved");
             return Ok(());
         }
@@ -399,8 +403,8 @@ impl Gate {
         if kind == "index" && !st.index_checked {
             st.index_checked = true;
             test_pause("SBCLOUD_TEST_PAUSE_BEFORE_INDEX_DELETES");
-            if !head_unmoved(&self.op, &self.head_etag) {
-                st.head_moved = true;
+            st.head_moved = head_changed(&self.op, &self.head_etag);
+            if st.head_moved.is_some() {
                 self.keep(&mut st, kind, &key, "head-moved");
                 return Ok(());
             }
@@ -468,16 +472,21 @@ impl Gate {
         self.index_packs.iter().any(|(ix, packs)| !st.deleted_index.contains(ix) && packs.contains(hex))
     }
 
-    /// Whether HEAD, read now, is `expect` (snapshot, generation and index list). A read or parse error is "no".
-    fn head_is(&self, expect: &Head) -> bool {
-        rt().block_on(self.op.read("HEAD")).ok()
-            .and_then(|b| crate::parse_head(&b.to_vec()).ok())
-            .is_some_and(|h| {
-                let (mut a, mut b) = (h.index.clone(), expect.index.clone());
-                a.sort();
-                b.sort();
-                h.snapshot == expect.snapshot && h.generation == expect.generation && a == b && !h.index_missing
-            })
+    /// [`head_changed`] by content: None while HEAD, read now, is `expect` (snapshot, generation and index list).
+    fn head_isnt(&self, expect: &Head) -> Option<StaleReason> {
+        let read = match rt().block_on(self.op.read("HEAD")) {
+            Ok(b) => crate::parse_head(&b.to_vec()).ok(),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Some(StaleReason::Moved),
+            Err(_) => None,
+        };
+        #[cfg(feature = "test-index-hooks")]
+        let read = read.filter(|_| !crate::head_unreadable_hook());
+        let Some(h) = read else { return Some(StaleReason::Other) };
+        let (mut a, mut b) = (h.index.clone(), expect.index.clone());
+        a.sort();
+        b.sort();
+        let same = h.snapshot == expect.snapshot && h.generation == expect.generation && a == b && !h.index_missing;
+        (!same).then_some(StaleReason::Moved)
     }
 
     /// Ok(false): the bucket refused (its lock), kept for the next run.
@@ -566,7 +575,7 @@ impl Gate {
         let going: BTreeSet<String> = pending_index.iter().map(|(h, _)| h.clone()).collect();
         let mut rewritten = None;
         test_pause("SBCLOUD_TEST_PAUSE_BEFORE_PACK_DELETES");
-        if !st.head_moved && !head.index.is_empty() {
+        if st.head_moved.is_none() && !head.index.is_empty() {
             // (HEAD's new list: the replaced HEAD's, plus the index files this prune wrote, less those it retires;
             //  never a listing, so no other writer's unpublished index file is adopted)
             let written: Vec<String> = st.written_index.iter().cloned().collect();
@@ -575,30 +584,30 @@ impl Gate {
             // (never an empty list: whatever the plan retired, HEAD's snapshot needs index files. Then nothing is
             //  published and everything is kept, exit 3)
             match new_head_list(&head.index, &written, &going) {
-                None => st.head_moved = true,
+                None => {
+                    let changed = head_changed(&self.op, &self.head_etag);
+                    st.no_list = changed.is_none();
+                    st.head_moved = changed.or(Some(StaleReason::Other));
+                }
                 Some(now) if now != was => {
                     let new = Head { index: now, index_missing: false, ..head.clone() };
                     if cas_head(&self.op, &new, Some(&self.head_etag))? {
                         st.head_index = true;
                         rewritten = Some(new);
                     } else {
-                        st.head_moved = true;
+                        st.head_moved = Some(StaleReason::Moved);
                     }
                 }
-                Some(_) => {
-                    if !head_unmoved(&self.op, &self.head_etag) {
-                        st.head_moved = true;
-                    }
-                }
+                Some(_) => st.head_moved = head_changed(&self.op, &self.head_etag),
             }
-        } else if !st.head_moved && !head_unmoved(&self.op, &self.head_etag) {
-            st.head_moved = true;
+        } else if st.head_moved.is_none() {
+            st.head_moved = head_changed(&self.op, &self.head_etag);
         }
         // (tests: HEAD's list rewritten (or not), the retired index files not yet deleted)
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_HEAD_REWRITE");
         // (the lease still this prune's, before any delete: one taken over (expired) means another process may be
         //  writing HEAD (a repair), so nothing is deleted)
-        if !st.head_moved && !still_ours() {
+        if st.head_moved.is_none() && !still_ours() {
             st.lease_lost = true;
         }
         // (the index files: only now, with HEAD's list no longer naming them (or HEAD as planned), and none if HEAD
@@ -609,7 +618,7 @@ impl Gate {
                 self.keep(&mut st, "index", &key, "lease-lost");
                 continue;
             }
-            if st.head_moved {
+            if st.head_moved.is_some() {
                 st.deleted_index.remove(&hex);
                 self.keep(&mut st, "index", &key, "head-moved");
                 continue;
@@ -636,7 +645,7 @@ impl Gate {
             }
         }
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_INDEX_DELETES");
-        if !st.head_moved && !st.lease_lost && !pending.is_empty() && !still_ours() {
+        if st.head_moved.is_none() && !st.lease_lost && !pending.is_empty() && !still_ours() {
             st.lease_lost = true;
         }
         // (right before the pack deletes: index/ listed again and HEAD read again. An index file this prune didn't
@@ -652,10 +661,10 @@ impl Gate {
         //  left, every pack is kept, exit 3)
         let reduced = self.ages.threshold() < crate::retention::GRACE_DEFAULT;
         let expect = rewritten.clone().unwrap_or_else(|| head.clone());
-        if !st.head_moved && !st.lease_lost && !pending.is_empty() && reduced && !self.head_is(&expect) {
-            st.head_moved = true;
+        if st.head_moved.is_none() && !st.lease_lost && !pending.is_empty() && reduced {
+            st.head_moved = self.head_isnt(&expect);
         }
-        if !st.head_moved && !st.lease_lost && !pending.is_empty() {
+        if st.head_moved.is_none() && !st.lease_lost && !pending.is_empty() {
             match self.unknown_index(&st) {
                 None => keep_all = true,
                 // (and this prune's own new index files: the packs they name stay, whatever rustic planned)
@@ -674,19 +683,19 @@ impl Gate {
         test_pause("SBCLOUD_TEST_PAUSE_AFTER_RELIST");
         // (the lease checked once more after the re-list, right before the first pack delete: one taken over meanwhile
         //  deletes nothing, exit 3)
-        if !st.head_moved && !st.lease_lost && !pending.is_empty() && !still_ours() {
+        if st.head_moved.is_none() && !st.lease_lost && !pending.is_empty() && !still_ours() {
             st.lease_lost = true;
         }
         let mut first = true;
         for (hex, key) in pending {
             // (the reduced wait: HEAD read again before every pack delete, a tripwire for a writer that shouldn't be
             //  there; once it moved, every pack left is kept, exit 3)
-            if !st.head_moved && reduced && !self.head_is(&expect) {
-                st.head_moved = true;
+            if st.head_moved.is_none() && reduced {
+                st.head_moved = self.head_isnt(&expect);
             }
             if st.lease_lost {
                 self.keep(&mut st, "pack", &key, "lease-lost");
-            } else if st.head_moved {
+            } else if st.head_moved.is_some() {
                 self.keep(&mut st, "pack", &key, "head-moved");
             } else if keep_all {
                 self.keep(&mut st, "pack", &key, "index-unread");
@@ -1579,8 +1588,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     // ---- apply: HEAD as planned, then the tombstones, then the deletes ----
     let lease = lease.expect("--apply takes the lease");
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_PLAN");
-    if !head_unmoved(&s.op, &head_etag) {
-        return Ok(head_moved(out, "nothing was written"));
+    if let Some(why) = head_changed(&s.op, &head_etag) {
+        return Ok(head_moved(out, why, "nothing was written"));
     }
     lease.renew()?;
     let written = forgotten_update(&s.op, fl_etag, fl.clone(), |f| {
@@ -1601,8 +1610,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     out.put("applied", true);
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_TOMBSTONES");
     lease.renew()?;
-    if !head_unmoved(&s.op, &head_etag) {
-        return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
+    if let Some(why) = head_changed(&s.op, &head_etag) {
+        return Ok(head_moved(out, why, "the forgotten list was written; nothing was deleted"));
     }
     // (read again now, after the forgotten list was written: a folder that registered one of these snapshots as its
     //  base meanwhile, or a Trash entry naming one, keeps it, and it comes off the forgotten list again. The other way
@@ -1640,8 +1649,10 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     let mut rescue_why: Vec<serde_json::Value> = vec![];
     // (against the index list of HEAD as it is now: HEAD read again, unmoved, right before the verify; its index files
     //  are read at the verify itself)
-    if kept_tombstoned.iter().any(|id| named_now.contains(id)) && !head_unmoved(&s.op, &head_etag) {
-        return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
+    if kept_tombstoned.iter().any(|id| named_now.contains(id)) {
+        if let Some(why) = head_changed(&s.op, &head_etag) {
+            return Ok(head_moved(out, why, "the forgotten list was written; nothing was deleted"));
+        }
     }
     let mut rescued: BTreeSet<String> = forgotten_now.iter().filter(|id| named_now.contains(*id)).cloned().collect();
     for id in kept_tombstoned.iter().filter(|id| named_now.contains(*id)) {
@@ -1714,8 +1725,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BASES_REREAD");
     // (the verifies can be slow: the lease and HEAD are confirmed again right before the completion write)
     lease.renew()?;
-    if !head_unmoved(&s.op, &head_etag) {
-        return Ok(head_moved(out, "the forgotten list was written; nothing was deleted"));
+    if let Some(why) = head_changed(&s.op, &head_etag) {
+        return Ok(head_moved(out, why, "the forgotten list was written; nothing was deleted"));
     }
     // (the completion write, always: the rescued come off the list, and every pending marker is retired, rescued or
     //  not, so an interrupted run's marks are assessed once and a completed run leaves none. Only a run with the hub's
@@ -1859,7 +1870,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             crate::say_err(&format!("sb-cloud: an index file this prune wrote isn't stored as it was written ({why}): HEAD wasn't moved, \
                 and no index file or pack was deleted; run it again"));
             code = 3;
-        } else if st.inconclusive && !st.lease_lost && !st.head_moved {
+        } else if st.inconclusive && !st.lease_lost && st.head_moved.is_none() {
             drop(st);
             out.put("error", "relist-inconclusive");
             out.say("index/ or HEAD couldn't be read (or HEAD is malformed) right before the pack deletes: every pack was kept; run again");
@@ -1869,9 +1880,15 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             out.put("error", "lease-lost");
             out.say("the volume's lease was taken over after this prune's compare-and-swap: nothing more was deleted");
             code = 3;
-        } else if st.head_moved {
+        } else if let Some(why) = st.head_moved {
+            let no_list = st.no_list;
             drop(st);
-            code = head_moved(out, "the snapshot files and the index were handled; packs were kept for the next run");
+            let what = "the snapshot files and the index were handled; packs were kept for the next run";
+            code = if no_list {
+                stale(out, why, &format!("HEAD's new list of index files would have been empty, which can't be right ({what}); run it again"))
+            } else {
+                head_moved(out, why, what)
+            };
         } else if written.purge && young == 0 && st.packs_kept.is_empty() && !held && st.index_kept.keys().all(|k| *k == "not-in-head") {
             // (the purge a squash left is done: this prune repacked with max-unused 0, no pack was too young for it,
             //  no dropped version's file still kept data, and no index file it replaced is left to name a pack live; else the next prune repacks with max-unused 0 again)
@@ -1977,13 +1994,27 @@ fn say_removal(cmd: &str, ages: &Ages, now: jiff::Timestamp, something: bool, do
     out.put("removal", serde_json::json!({"state": "hidden", "bytes_until": until.to_string()}));
 }
 
-fn head_unmoved(op: &opendal::Operator, etag: &str) -> bool {
-    matches!(read_head_inner(op), Ok(HeadRef { etag: Some(e), .. }) if e == etag)
+/// Whether HEAD is still the object with this ETag (None). Else `Moved` when another was read, or none is there, and `Other` when
+/// HEAD couldn't be read: that shows no change, and a prune stops for it all the same.
+fn head_changed(op: &opendal::Operator, etag: &str) -> Option<StaleReason> {
+    match read_head_inner(op) {
+        Ok(HeadRef { etag: Some(e), .. }) if e == etag => None,
+        Ok(_) => Some(StaleReason::Moved),
+        Err(_) => Some(StaleReason::Other),
+    }
 }
 
-fn head_moved(out: &mut Out, what: &str) -> i32 {
-    crate::say_err(&format!("sb-cloud: HEAD moved while this ran ({what}); run it again to plan against the new HEAD"));
+fn head_moved(out: &mut Out, why: StaleReason, what: &str) -> i32 {
+    stale(out, why, &match why {
+        StaleReason::Moved => format!("HEAD moved while this ran ({what}); run it again to plan against the new HEAD"),
+        _ => format!("HEAD couldn't be read again, so whether it moved isn't known ({what}); run it again"),
+    })
+}
+
+fn stale(out: &mut Out, why: StaleReason, text: &str) -> i32 {
+    crate::say_err(&format!("sb-cloud: {text}"));
     out.put("error", "stale");
+    out.put("stale_reason", why);
     3
 }
 

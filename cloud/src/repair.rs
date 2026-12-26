@@ -979,6 +979,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             Some(v) if v != validator => {
                 out.put("applied", false);
                 out.put("error", "head_changed");
+                out.put("stale_reason", crate::StaleReason::Moved);
                 crate::say_err(&format!("sb-cloud: HEAD isn't the version --expect-head gives (it changed since it was reviewed); nothing was written"));
                 return Ok(3);
             }
@@ -1567,6 +1568,7 @@ fn move_head(s: &Session, new: &Head, etag: Option<&str>, lease: Option<&prune::
         take_back();
         out.put("applied", false);
         out.put("error", if expected { "head_changed" } else { "stale" });
+        out.put("stale_reason", crate::StaleReason::Moved);
         crate::say_err(&format!("sb-cloud: HEAD changed while repair-head ran; nothing was written. Run it again."));
         return Ok(false);
     }

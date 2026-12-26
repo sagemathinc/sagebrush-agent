@@ -64,7 +64,10 @@ single object) is unchanged:
   `files_total`), and a smoothed `bytes_per_second`. A total is left out until it is known.
 - Each phase ends with a line carrying `"end": true` and its final counts.
 - A final `{"phase": "done", "exit_code", "bytes", "head": {"generation", "snapshot"}}` names the HEAD the command
-  ended with: the new one after a push or sync, the one it found on a refusal (exit 3).
+  ended with: the new one after a push or sync, the one it began from on a refusal (exit 3), also when another one was seen since:
+  `status` says which HEAD is there now. A `push --keep-both` that stops after its merge was committed names the merge.
+- That line is missing when the program ended without it: it was killed, or its text (without `--json`) couldn't be written, to a full disk
+  or a pipe that nobody reads any more (exit 101 then, wherever the command was). Go by the program's own exit code.
 
 `SBCLOUD_HOST=<id>` sets the host id sb-cloud records: in HEAD (`host`), the `bases/` records, the Trash, and the names
 `--keep-both` gives conflict copies (`NAME.conflict-HOST-TIME`, HOST up to its first `.`). Use it for a stable id, such as a
@@ -76,6 +79,26 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first; for forg
 ran), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have or an
 incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+
+**Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a
+program needn't read the text:
+- `moved`: HEAD was seen at another version than the one the command began from, or the one the folder last matched, or it is gone.
+  For `forget`, `prune`, `squash` and `repair-head` also when only HEAD's list of index files was written anew. For a `push`: run `sync` (or
+  `push --keep-both`, for a folder of the whole volume), then go on. `rm`, `restore`, `forget`, `prune`, `squash` and
+  `repair-head` have no folder to sync: run them again, `repair-head --expect-head` after a new review.
+- `age`: the command, or data an earlier one uploaded that it reuses, began 42 hours ago or more, which is too close to the age at
+  which a prune may delete it. Nobody need have changed anything: run the same command again. A command that needs that
+  long for its upload alone says `age` every time, so a program should give up after a few tries. When this was the volume's first
+  push, its version is stored and no HEAD names it, so the next command says exit 5: `repair-head` shows that version, and
+  `repair-head --apply --snapshot <id>` takes it; then `sync` the folder.
+- `other`: only the text says what. Data the command wrote, loaded or reuses isn't stored any more or can't be shown to be, HEAD
+  couldn't be read again or its list of index files was written anew at every try, with no other version seen, or the folder changed
+  while a merge was made (HEAD has the merge by then). Do as for `moved`.
+
+With `error` `stale` or `head_changed`, take a value you don't know, or none, as `moved`. A `sync` that stops for one of these reasons
+has the field too, with its own exit code and `error` (1 with the text, or 4 with `both-changed`): run it again. A `both-changed`
+without `stale_reason` is a conflict (a file changed on both sides, a folder of part of the volume that changed on both, one that
+HEAD no longer has): running it again doesn't help.
 
 **A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
 is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
@@ -661,7 +684,8 @@ Only `--immediate`, after a lift, drops a forgotten snapshot's blobs while its f
   more is deleted and everything left is kept, exit 3 (`error` `lease-lost`). A second `--apply` meanwhile
   exits 1 with `error: lease-held`. (After one that was killed, see "Repairing HEAD".) A dry run takes none. A run that is
   done doesn't delete the lease but marks it `released`, by CAS, and the next one takes it at once: a delete could take away
-  the lease of another run that had taken over an expired one meanwhile.
+  the lease of another run that had taken over an expired one meanwhile. An older `sb-cloud` that doesn't know the mark waits
+  for such a lease to expire (`lease-held`, up to 6 h).
 - A prune reads each index file it wrote back from the storage before HEAD names it. One that is gone or holds other bytes
   stops it: exit 3 (`new-index-unread`), HEAD as it was, no index file or pack deleted. `new_index_unread` names the file; one that holds
   other bytes has to be deleted before the next prune (nothing names it).

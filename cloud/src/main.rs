@@ -8151,26 +8151,28 @@ fn main() {
         }
     };
     let mut code = code;
-    // (--progress: the final line, with the HEAD the command ended with, before stdout's object is written)
     let head = out.obj.get("head").cloned();
-    progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
-    if !is_cat {
-        if let Err(e) = out.done() {
-            say_err(&format!("sb-cloud: writing the output failed: {e}"));
-            if code == 0 { code = 1; }
-        }
+    // (what can't be written out any more, on a full disk say, isn't all said: no success)
+    let said = if is_cat {
+        let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: exit-flush
+        scrubbed_out.flush()
+    } else {
+        out.done()
+    };
+    if let Err(e) = said {
+        say_err(&format!("sb-cloud: writing the output failed: {e}"));
+        if code == 0 { code = 1; }
     }
+    // (--progress: the final line, with the HEAD the command ended with; after the output, so that it has the program's own exit code)
+    progress::done(code, head.as_ref().and_then(|h| Some((h.get("generation")?.as_u64()?, h.get("snapshot")?.as_str()?.to_string()))));
     leave(code)
 }
 
 /// Ends the program with `code`, and nothing else first. The usual exit runs what libraries left to do at the end, while the threads of
 /// the network client still run: the TLS library clears its random generators then, and a thread that is just using one aborts the
 /// program (SIGABRT, 134 to a shell), though all was done and said. Nothing here needs that: every file is written and
-/// closed or synced before, and what was printed is written out here (stdout is only written by this thread, so its lock is free).
+/// closed or synced before, and `main` has written out what was printed.
 fn leave(code: i32) -> ! {
-    let mut scrubbed_out = std::io::stdout().lock(); // scrub-gate: exit-flush
-    // (what can't be written out any more, on a full disk say, isn't all said)
-    let code = if scrubbed_out.flush().is_err() && code == 0 { 1 } else { code };
     #[cfg(unix)]
     // SAFETY: _exit ends the process at once; it takes no pointer and has no precondition.
     unsafe {

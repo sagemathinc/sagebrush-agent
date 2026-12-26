@@ -5772,12 +5772,18 @@ itemxc1() { # a command ends with its own exit code each time, though threads of
   [ "$(sort codes.txt | uniq -c | xargs)" = "160 5" ] || { fail "the exit codes: $(sort codes.txt | uniq -c | xargs)"; return 1; }
   printf 'no newline' > A/n
   expect 0 $B repair-head --apply && expect 0 $B push A || return 1
-  seq 40 | xargs -P 8 -I{} sh -c "$B"' cat n > c{}.out 2> c{}.err; echo "$? $(cat c{}.out)"' > codes.txt
-  [ "$(sort codes.txt | uniq -c | xargs)" = "40 0 no newline" ] || { fail "cat, exit codes and output: $(sort codes.txt | uniq -c | xargs)"; return 1; }
+  seq 40 | xargs -P 8 -I{} sh -c "$B"' cat n > c{}.out 2> c{}.err; echo "$? $(cmp c{}.out A/n 2>&1 && echo same)"' > codes.txt
+  [ "$(sort codes.txt | uniq -c | xargs)" = "40 0 same" ] || { fail "cat, exit codes and output: $(sort codes.txt | uniq -c | xargs)"; return 1; }
   # (and what can't be written out to the end is no success: 1, not an abort's or a panic's code)
   [ -c /dev/full ] || { echo "(xc1) no /dev/full here: a full disk wasn't tried"; return 78; }
   $B cat n > /dev/full 2> /dev/null; rc=$?
   [ $rc = 1 ] || { fail "cat to a full disk ended with $rc"; return 1; }
+  # (the last progress line has the same code, and stderr says why)
+  local how
+  for how in "cat n" "--json status" "--json ls" "--json forget --show-policy home"; do
+    $B --progress $how > /dev/full 2> p.err; rc=$?
+    [ $rc = 1 ] && grep -q "writing the output failed" p.err && [ "$(tail -n 1 p.err | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["phase"], d["exit_code"])')" = "done 1" ] || { fail "--progress $how to a full disk ended with $rc: $(tail -n 3 p.err)"; return 1; }
+  done
 }
 
 itemnb1() { # a base a forget removed while a pull registered it: HEAD~2 and HEAD hold the same files (a path removed, then

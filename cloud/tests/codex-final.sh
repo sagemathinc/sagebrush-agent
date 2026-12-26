@@ -5438,11 +5438,30 @@ for p in sys.argv[2:]:
         || { fail "($what) the outer pull, with one in it that has begun: $(ls -RA O | xargs), $(cat out.txt err.txt)"; stopall; return 1; }
       goes i 0 "($what) the inner pull" && [ -n "$(ls -A O/v)" ] || return 1
     done
+    # (the same moment: each has said what it does before either looks. Never both go on, whichever looks first)
+    for e0 in "o i" "i o" "both"; do
+      rm -rf O; mkdir -p O/v && echo own > O/own && unsynced && inner ENTERED "$v" pull $how --to O/v && outer MARKED pull d --to O --delete || { stopall; return 1; }
+      case $e0 in "o i") touch ou.go; sleep 1; touch in.go;; "i o") touch in.go; sleep 1; touch ou.go;; *) touch in.go ou.go;; esac
+      wait $op; rc=$?; wait $ip; e0="$e0: $rc $?"
+      case $e0 in *": 0 1"|*": 1 0"|*": 1 1") ;; *) fail "($what) both at the same moment, $e0: $(cat o.err i.err)"; return 1;; esac
+      # (one that went on has its files, all of them)
+      case $e0 in *" 0") [ -e O/v/two ] || [ -e O/v/d/k ] || [ -e O/v/k ];; *) true;; esac && case $e0 in *": 0 "*) [ "$(ls -A O)" = k ];; *) [ -e O/own ];; esac || { fail "($what) both at the same moment, $e0: $(ls -RA O | xargs)"; return 1; }
+    done
+    # (an inner one that was killed: before it wrote anything the outer one goes on. After that its files are a synced folder's, od4)
+    rm -rf O; mkdir -p O/v && echo own > O/own && unsynced && inner ENTERED "$v" pull $how --to O/v && ! stopall && expect 0 $B pull d --to O --delete && [ "$(ls -A O)" = k ] || { fail "($what) an outer pull after a killed inner one: $(ls -RA O | xargs), $(cat out.txt err.txt)"; return 1; }
     # (without --delete neither refuses; and an outer one that was killed is in nobody's way)
     rm -rf O; mkdir -p O/v && echo own > O/own && outer FIRST_WRITE pull d --to O && expect 0 env SBCLOUD_NAME="$v" $B pull $how --to O/v || { stopall; return 1; }
     goes o 0 "($what) an outer pull without --delete" && [ -n "$(ls -A O/v)" ] || return 1
     rm -rf O; mkdir O && echo own > O/own && outer FIRST_WRITE pull d --to O --delete && ! stopall && expect 0 env SBCLOUD_NAME="$v" $B pull $how --to O/v || return 1
   done; done
+  # (and with nothing that waits: what an inner pull that ended well has written is there, whatever the outer one did)
+  for how in "0.6 0" "0.3 0" "0 0" "0 0.2" "0 0.4" "0 0.6" "0 0.9" "0 1.2"; do   # (when the outer one starts, and the inner one)
+    rm -rf O; mkdir O && echo own > O/own && unsynced || return 1
+    { sleep ${how% *}; exec $B pull d --to O --delete; } > o.out 2> o.err & op=$!
+    sleep ${how#* }; SBCLOUD_NAME=$v2 $B pull --to O/v > i.out 2> i.err; rc=$?; wait $op; e0=$?
+    [ $rc != 0 ] || [ "$(cat O/v/two O/v/d/k2 | xargs)" = "two k2" ] || { fail "a pull that ended well lost files (started after $how s; the outer one ended with $e0): $(ls -RA O | xargs)"; return 1; }
+    echo "(od5) started after $how s: outer $e0, inner $rc"
+  done
   # (a path at its own place in the whole volume's folder, too)
   mkdir -p W/d && echo own > W/own && outer FIRST_WRITE pull --to W --delete && expect 1 $B pull d --to W/d && grep -qF "is making $here/W equal" err.txt && goes o 0 "the whole volume's pull" && [ ! -e W/own ] && [ -e W/d/k ] || { stopall; return 1; }
   # (one that is synced there, and has files: the refused pull leaves its entry as it was, not as one of a pull that didn't end)

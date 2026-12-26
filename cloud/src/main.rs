@@ -5492,6 +5492,8 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         let Some(d) = here else { return Ok(()) };
         // (until this pull ends, also for one that begins in this folder, or in one that this one is in, from here on)
         *writing.borrow_mut() = writing_in(s.c, &d.path, delete).inspect_err(|_| refused.set(true))?;
+        #[cfg(feature = "test-index-hooks")]
+        test_pause("SBCLOUD_TEST_PAUSE_MARKED");
         // (once more, the states read again: another command may have pulled into a folder in this one while this pull was planned)
         if delete {
             if !is_empty(&d.path) {

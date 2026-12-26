@@ -337,7 +337,7 @@ overwrite the other. (In a build with the tests' switches, `--features test-inde
 
 A three-way merge needs the folder's base snapshot. Each folder therefore registers its base on every push or pull:
 `vols/<name>/bases/<client>.json` = `{base, host, time, head, v}`, with `v` = 2 and `head` = `{snapshot, generation}` of HEAD at that time, where `<client>` is a random id per folder (no local paths).
-(A record with `repair`, `next` and `passed_over` isn't a folder's: it is a repair's, see below, and says what `LAST_EDIT` can't.)
+(A record with `repair`, `moved`, `next` and `passed_over` isn't a folder's: it is a repair's, see below, and says what `LAST_EDIT` can't.)
 `sb-cloud bases` lists the registry. Retention keeps every base registered within 30 days (by the record's
 LastModified, the server's clock; every push refreshes it). A folder whose base was dropped anyway falls back to a
 two-way merge, where every difference is a conflict and both versions are kept, so nothing is lost silently.

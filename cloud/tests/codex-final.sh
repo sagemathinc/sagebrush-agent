@@ -3209,8 +3209,9 @@ itemrn6() { # (#1272) a storage that refuses LAST_EDIT: an rm says that it isn't
     s3 get "$k" > rec.good && python3 -c 'import json,sys; v=json.load(open("rec.good")); sys.exit([v.get("snapshot"),v.get("generation")]!=[sys.argv[1],int(sys.argv[2])])' "$s0" "$(gen)" && break; k=
   done
   [ -n "$k" ] && sethead garbage && cp head.new head.bad || { fail "the repair has no record of its own in bases/"; return 1; }
-  for i in snapshot generation host time repair passed_over next; do
+  for i in snapshot generation moved host time repair passed_over next both; do
     for how in 'del v[p]' 'v[p]=None'; do
+      [ $i != both ] || how='v["snapshot"]=v["generation"]=None' # (as in one that didn't move HEAD)
       python3 -c "import json,sys; v=json.load(open('rec.good')); p=sys.argv[1]; $how; print(json.dumps(v))" $i > rec && s3 put "$k" rec || return 1
       expect 1 $B repair-head && expect 1 $SBH repair-head --apply && same_head head.bad && grep -q "can't be read ($k)" err.txt || { fail "with its record damaged ($i: $how), a repair took a version, or doesn't say why it stopped"; return 1; }
     done
@@ -8340,7 +8341,7 @@ itemrz1() { # (#1292 Codex) a HEAD put back by hand to an earlier generation, wi
   expect 0 $B --json repair-head --apply || return 1
   [ "$(jget out.txt later_recorded.snapshot)" = "$s3v" ] || { fail "it doesn't say that a later version is recorded"; return 1; }
   [ "$(gen_n)" = 4 ] && [ "$(headsnap)" = "$s1" ] || { fail "HEAD is at generation $(gen_n), snapshot $(headsnap)"; return 1; }
-  s3 get LAST_EDIT | python3 -c 'import json,sys; v=json.load(sys.stdin); sys.exit((v["generation"], v["snapshot"], v["next"]) != (4, sys.argv[1], []))' "$s1" || { fail "the migration isn't recorded: $(s3 get LAST_EDIT)"; return 1; }
+  s3 get LAST_EDIT | python3 -c 'import json,sys; v=json.load(sys.stdin); sys.exit((v["generation"], v["snapshot"], v["moved"], v["next"]) != (4, sys.argv[1], True, []))' "$s1" || { fail "the migration isn't recorded: $(s3 get LAST_EDIT)"; return 1; }
   s3 delete HEAD && expect 0 $B --json repair-head --apply || return 1
   [ "$(headsnap)" = "$s1" ] && [ "$(gen_n)" = 5 ] || { fail "a lost HEAD went to $(headsnap) (generation $(gen_n)), not to the version it named last"; return 1; }
   verified A || return 1

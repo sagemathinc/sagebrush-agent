@@ -8,6 +8,19 @@ Data stays readable by stock restic/rustic with the password: there is no lock-i
 Layout in the bucket: `vols/<name>/repo/` (the restic repository), `vols/<name>/HEAD`, `vols/<name>/TRASH` and
 `vols/<name>/bases/`, and `vols/<name>/LAST_EDIT`.
 
+HEAD also says what its tree holds (`status --json`: `head.declared_bytes` and `head.declared_files`), so the space a pull
+needs can be estimated without opening the repository:
+
+- `declared_bytes` is the sum of the regular files' sizes: a sparse file at its full length, a hard link at each of its
+  names, and a file that changed while a push read it at the size that was read.
+- `declared_files` counts the entries that aren't directories, symlinks included.
+- **It isn't the space on a disk.** A file system rounds each file up to its blocks and needs room for folders and its own
+  records: a million files of 200 bytes are 200 MB here and about 4 GB on ext4. Add a block (4 KiB) for each file, and some for the folders.
+- **Missing means unknown, never 0.** HEAD has both or neither. It has neither after a commit by an older client, or when
+  the size couldn't be told. The next push that changes something sets them again, and so does the next `rm`, `restore`,
+  sub-path push or merge after an older client's HEAD (which reads all of its folders once for that).
+- They are what the client that committed says, not a check of what is stored.
+
 ## Setup
 
 ```bash
@@ -76,6 +89,22 @@ Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first; for forg
 ran), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have or an
 incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+
+**Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a
+program needn't read the text:
+- `moved`: HEAD isn't the version the command began from, or the one the folder last matched. For a `push`: run `sync` (or
+  `push --keep-both`, for a folder of the whole volume), then go on. `rm`, `restore`, `forget`, `prune`, `squash` and
+  `repair-head` have no folder to sync: run them again, `repair-head --expect-head` after a new review.
+- `age`: the command, or data an earlier one uploaded that it reuses, began 42 hours ago or more, which is too close to the age at
+  which a prune may delete it. Nobody need have changed anything: run the same command again. A command that needs that
+  long for its upload alone says `age` every time, so a program should give up after a few tries.
+- `other`: only the text says what. Data the command wrote, loaded or reuses isn't stored any more or can't be shown to be, or
+  the folder changed while a merge was made (HEAD has the merge by then). Do as for `moved`.
+
+With `error` `stale` or `head_changed`, take a value you don't know, or none, as `moved`. A `sync` that stops for one of these reasons
+has the field too, with its own exit code and `error` (1 with the text, or 4 with `both-changed`): run it again. A `both-changed`
+without `stale_reason` is a conflict (a file changed on both sides, a folder of part of the volume that changed on both, one that
+HEAD no longer has): running it again doesn't help.
 
 **A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
 is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
@@ -395,7 +424,7 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   generation is one more than HEAD's own (when it can be read), every recorded one (also one that can still be read in a damaged
   record) and the depth of every snapshot; a HEAD that only gets its index list moves in the same way, and
   `later_recorded` names a later version that a record has, if HEAD was put back to an earlier one. If the storage refuses to write `LAST_EDIT`, the repair has a record of its own in `bases/`. The new HEAD
-  lists the covering set: the index files, all of whose packs are stored, that hold what the volume's snapshots
+  declares what the chosen snapshot's tree holds (a dry run doesn't show it), and lists the covering set: the index files, all of whose packs are stored, that hold what the volume's snapshots
   need (all but those this repair rejected). A needed blob no such file holds stops it with `error` `index-damaged`
   (exit 1), dry run and `--apply` alike, nothing written. (An index file that can't be read stops it too, `read-failed`, before any candidate is judged: it might hold what
   a snapshot needs.) Candidates and the `/volume` check are read
@@ -661,7 +690,8 @@ Only `--immediate`, after a lift, drops a forgotten snapshot's blobs while its f
   more is deleted and everything left is kept, exit 3 (`error` `lease-lost`). A second `--apply` meanwhile
   exits 1 with `error: lease-held`. (After one that was killed, see "Repairing HEAD".) A dry run takes none. A run that is
   done doesn't delete the lease but marks it `released`, by CAS, and the next one takes it at once: a delete could take away
-  the lease of another run that had taken over an expired one meanwhile.
+  the lease of another run that had taken over an expired one meanwhile. An older `sb-cloud` that doesn't know the mark waits
+  for such a lease to expire (`lease-held`, up to 6 h).
 - A prune reads each index file it wrote back from the storage before HEAD names it. One that is gone or holds other bytes
   stops it: exit 3 (`new-index-unread`), HEAD as it was, no index file or pack deleted. `new_index_unread` names the file; one that holds
   other bytes has to be deleted before the next prune (nothing names it).

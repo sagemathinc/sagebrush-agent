@@ -1984,6 +1984,7 @@ fn head_unmoved(op: &opendal::Operator, etag: &str) -> bool {
 fn head_moved(out: &mut Out, what: &str) -> i32 {
     crate::say_err(&format!("sb-cloud: HEAD moved while this ran ({what}); run it again to plan against the new HEAD"));
     out.put("error", "stale");
+    out.put("stale_reason", crate::StaleReason::Moved);
     3
 }
 

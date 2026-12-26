@@ -2670,6 +2670,7 @@ itemnc2() { # (#1051 Codex) a push with no change that races another client's co
   sleep 2; echo b > B/b && expect 0 $B push B || { wait $ap; return 1; }
   wait $ap; rc=$?
   [ $rc = 3 ] || { tail -n 3 nc.err; fail "the racing no-change push exited $rc, wanted 3 ($(head -c 200 nc.json))"; return 1; }
+  [ "$(jget nc.json stale_reason)" = moved ] || { fail "stale_reason is '$(jget nc.json stale_reason)', wanted moved"; return 1; }
   [ "$(gen)" = $((g + 1)) ] || fail "HEAD isn't B's commit"
 }
 
@@ -2787,6 +2788,9 @@ all_exit5() {
   done
   $B --json ls > ls5.json 2>/dev/null
   [ "$(jget ls5.json error)" = head ] || { fail "--json ls on $1 lacks error: head"; return 1; }
+  # (a push that is stale as well, its folder's base being another version: the HEAD problem alone is reported)
+  $B --json push A > ls5.json 2>/dev/null
+  [ "$(jget ls5.json error)" = head ] && [ -z "$(jget ls5.json stale_reason)" ] || { fail "--json push on $1: error $(jget ls5.json error), stale_reason '$(jget ls5.json stale_reason)'"; return 1; }
 }
 
 itemrh1() { # a HEAD of garbage: every command exits 5; repair-head is a dry run; --apply moves HEAD to the newest
@@ -3759,13 +3763,13 @@ itempr4() { # no --json object of a failed push uses a path as a key (the #1081 
   head -c 4000 /dev/urandom > A/old
   expect 0 $B --json push A --skip-larger-than 1K || return 1
   cp out.txt ps.json; [ "$(jget ps.json skipped_total)" -gt 0 ] || { fail "no skipped files reported"; return 1; }
-  keys_only ps.json head summary skipped skipped_total path class kept generation host index snapshot time head_retries \
+  keys_only ps.json head summary skipped skipped_total path class kept generation host index declared_bytes declared_files snapshot time head_retries \
     $(python3 -c 'import json,sys; print(" ".join((json.load(open(sys.argv[1])).get("summary") or {}).keys()))' ps.json) > bad.txt \
     || { fail "push: keys that aren't field names: $(cat bad.txt)"; return 1; }
   expect 0 $B --json pull --to P || return 1
   cp out.txt pl.json; [ "$(jget pl.json stale_total)" -gt 0 ] || { fail "the pull reported no stale files"; return 1; }
   keys_only pl.json head restore_bytes restore_files restored stale stale_total path class generation host index snapshot time \
-    modify restore unchanged verified > bad.txt || fail "pull: keys that aren't field names: $(cat bad.txt)"
+    modify restore unchanged verified declared_bytes declared_files > bad.txt || fail "pull: keys that aren't field names: $(cat bad.txt)"
 }
 itempr5() { # --skip-larger-than: a file over the limit that HEAD has keeps HEAD's version in the new snapshot (never a
             # deletion), a new one is left out; both are reported (`skipped`, too-large, kept true/false), the snapshot
@@ -4621,7 +4625,7 @@ PYC
 head -c 48 /dev/urandom | base64 | tr -d '\n' > "$ROOT/hub.key"
 hub() { SBCLOUD_HUB_KEY_FILE="$ROOT/hub.key" "$@"; }
 # (JSON file $1's keys are all forget/prune/squash summary fields: a path is never a key)
-RETENTION_KEYS="new_index_unread layout server_time applied head snapshot generation host time index plan action reasons counts snapshots rescued not_rescued not_rescued_why reason history_shift
+RETENTION_KEYS="new_index_unread layout server_time applied head snapshot generation host declared_bytes declared_files time index plan action reasons counts snapshots rescued not_rescued not_rescued_why reason history_shift
   kept forget forgotten_earlier bases_expired snapshot_files delete wait after trash_lost removal state bytes_until
   repository_bytes prune used_bytes unused_bytes repack_packs repack_bytes repack_unused_bytes unused_packs
   partly_used_packs kept_packs unreferenced_packs unreferenced_bytes marked_delete_packs marked_delete_bytes
@@ -4823,7 +4827,7 @@ itemrt6() { # a push during a prune: HEAD moved after the plan, exit 3 and nothi
     [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; fail "the prune never reached $point"; return 1; }
     echo "$point" > A/during && expect 0 $B push A || { touch "$hook.go"; wait $pid; return 1; }
     touch "$hook.go"; wait $pid; local rc=$?
-    [ $rc = 3 ] && [ "$(jget pr.json error)" = stale ] || { tail -n 3 pr.err; fail "($point) the prune exited $rc"; return 1; }
+    [ $rc = 3 ] && [ "$(jget pr.json error)" = stale ] && [ "$(jget pr.json stale_reason)" = moved ] || { tail -n 3 pr.err; fail "($point) the prune exited $rc"; return 1; }
     if [ $point = AFTER_PLAN ]; then
       s3 get forgotten.json > fl.after 2>/dev/null; cmp -s fl.before fl.after || { fail "a prune stopped after the plan wrote the forgotten list"; return 1; }
     else
@@ -4907,14 +4911,15 @@ itemrt18() { # (#1183, SA 12592) a real competing save during the pause is never
   mkdir -p "$hm" && chmod 700 "$hm" || return 1
   HOME="$hm" $B pull --to Q > /dev/null 2>&1 || { fail "the other client's pull failed"; return 1; }
   echo mine > A/mine; rm -f "$hook".*
-  SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hook" $SBH --json push A > push.json 2> push.out & local pid=$!
   for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
   [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the push never reached the pause before HEAD"; return 1; }
   echo theirs > Q/theirs
   HOME="$hm" $B push Q > /dev/null 2>&1 || { touch "$hook.go"; wait $pid; fail "the other client's push failed"; return 1; }
   w=$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')
   touch "$hook.go"; wait $pid; local rc=$?
-  [ $rc = 3 ] && ! grep -q "index-only HEAD rewrite" push.out || { fail "the paused push exited $rc after a real competing save, wanted 3 with no retry"; return 1; }
+  [ $rc = 3 ] && [ "$(jget push.json head_retries)" = 0 ] || { fail "the paused push exited $rc after a real competing save, wanted 3 with no retry"; return 1; }
+  [ "$(jget push.json stale_reason)" = moved ] || { fail "stale_reason is '$(jget push.json stale_reason)', wanted moved"; return 1; }
   [ "$(gen_n)" = $((g0 + 1)) ] || { fail "HEAD's generation isn't the other client's"; return 1; }
   [ "$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')" = "$w" ] || { fail "the other client's HEAD was overwritten"; return 1; }
 }
@@ -4951,14 +4956,15 @@ itemrt20() { # (#1184) a lost HEAD is retried only when the prune removed nothin
   local g0 s0 rc hook="$PWD/pause-backup"; g0=$(gen_n) || return 1
   s0=$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')
   cp old.bin A/old; rm -f "$hook".*
-  SBCLOUD_TEST_PAUSE_BEFORE_BACKUP="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  SBCLOUD_TEST_PAUSE_BEFORE_BACKUP="$hook" $SBH --json push A > push.json 2> push.out & local pid=$!
   for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
   [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the push never reached the pause before its backup"; return 1; }
   aged 3d $SBH --json prune "$SBCLOUD_NAME" --immediate --no-push-in-flight --apply > pr.json 2> /dev/null || { touch "$hook.go"; wait $pid; fail "the prune failed"; return 1; }
   [ "$(jget pr.json prune_result.packs_deleted)" -gt 0 ] && [ "$(jget pr.json prune_result.head_index_updated)" = True ] \
     || { touch "$hook.go"; wait $pid; fail "the prune deleted no pack or didn't update HEAD's index list: the case isn't exercised"; return 1; }
   touch "$hook.go"; wait $pid; rc=$?
-  [ $rc = 3 ] && ! grep -q "publishing again" push.out || { fail "the push exited $rc, wanted 3 with no retry (it used a pack the prune deleted)"; return 1; }
+  [ $rc = 3 ] && [ "$(jget push.json head_retries)" = 0 ] || { fail "the push exited $rc, wanted 3 with no retry (it used a pack the prune deleted)"; return 1; }
+  [ "$(jget push.json stale_reason)" = other ] || { fail "stale_reason is '$(jget push.json stale_reason)', wanted other (HEAD is the same version)"; return 1; }
   [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
   [ "$($B --json status | python3 -c 'import json,sys;print(json.load(sys.stdin)["head"]["snapshot"])')" = "$s0" ] || { fail "HEAD names another snapshot"; return 1; }
   expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
@@ -5022,6 +5028,86 @@ itemrt22() { # (#1184) a push older than the prune grace doesn't publish: a push
   [ $rc = 3 ] && grep -q "older than the prune grace" push.out || { fail "the push exited $rc, wanted 3: older than the prune grace"; return 1; }
   [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
   expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
+}
+
+itemsx1() { # `stale_reason` with --json, on every way out of a refused publish: a command that waited 3 days on the storage
+            # server's clock says `age` (push, push --keep-both that merges, rm, restore and the push of a sub-path exit 3; a
+            # sync that pushes, a whole folder or a sub-path, exits 1, one that merges exits 4), with HEAD unmoved
+            # each time; a folder that is behind says `moved`, whole or a sub-path, and so do an rm that loses HEAD to
+            # a push, and one whose own pack is gone when HEAD has moved too; a merge
+            # whose folder changed meanwhile says `other`; a sync that stops at a file changed on both sides says none
+  needhooks || return 1
+  local hook="$PWD/pause-ix" shift="$PWD/shift" hm="$PWD/other/home" g0 how want rc pid before cmd gone= pack
+  mkdir -p A/d "$hm" && chmod 700 "$hm" && echo 1 > A/d/f && echo 1 > A/both && echo 1 > A/gone && expect 0 $B push A || return 1
+  expect 0 $B pull d --to S && HOME="$hm" expect 0 $B pull --to Q || return 1
+  for how in push sync rm restore sub subsync keep merge; do
+    want=3
+    case $how in
+      push)  echo $how > A/$how; cmd="push A" ;;
+      sync)  echo $how > A/$how; cmd="sync A"; want=1 ;;
+      rm)    cmd="rm both" ;;
+      restore) [ -n "$gone" ] || { expect 0 $B rm gone && expect 0 $B sync A && echo $how > A/$how && expect 0 $B push A || return 1; gone=1; }
+             cmd="restore gone" ;; # (the file pushed after the rm: a tree that was stored before would need no pack, and so no pause)
+      sub)   echo $how > S/$how; cmd="push S" ;;
+      subsync) echo $how > S/$how; cmd="sync S"; want=1 ;;
+      keep)  # (from here on both sides have changed: these two merge)
+             HOME="$hm" expect 0 $B sync Q && echo theirs > Q/theirs && HOME="$hm" expect 0 $B push Q || return 1
+             echo $how > A/$how; cmd="push A --keep-both" ;;
+      merge) echo $how > A/$how; cmd="sync A"; want=4 ;;
+    esac
+    g0=$(gen_n) && before=$(packs) || return 1
+    echo 0s > "$shift"; rm -f "$hook".*
+    SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json $cmd > sx.json 2> sx.err & pid=$!
+    pausedpack "$hook" $pid "$before" > /dev/null || { kill $pid 2>/dev/null; wait $pid; fail "($how) $(tail -n 2 sx.err)"; return 1; }
+    echo 3d > "$shift"; touch "$hook.go"; wait $pid; rc=$?
+    [ $rc = $want ] && [ "$(jget sx.json stale_reason)" = age ] \
+      || { tail -n 3 sx.err; fail "($how) exited $rc with stale_reason '$(jget sx.json stale_reason)', wanted $want and age"; return 1; }
+    [ $want != 3 ] || [ "$(jget sx.json error)" = stale ] || { fail "($how) error is $(jget sx.json error)"; return 1; }
+    [ "$(gen_n)" = "$g0" ] || { fail "($how) HEAD moved"; return 1; }
+  done
+  # (A is behind Q's push)
+  $B --json push A > sx.json 2> sx.err; rc=$?
+  [ $rc = 3 ] && [ "$(jget sx.json stale_reason)" = moved ] || { fail "a push of a folder that is behind exited $rc with '$(jget sx.json stale_reason)'"; return 1; }
+  # (rm while Q pushes: it loses the compare-and-swap; and with the pack it wrote deleted as well, it is refused before that,
+  #  and HEAD at another version still says `moved`)
+  for how in lost gone; do
+    before=$(packs) || return 1; rm -f "$hook".*
+    SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json rm both > sx.json 2> sx.err & pid=$!
+    pack=$(pausedpack "$hook" $pid "$before") || { kill $pid 2>/dev/null; wait $pid; fail "(rm, $how) $(tail -n 2 sx.err)"; return 1; }
+    echo $how > Q/$how; HOME="$hm" expect 0 $B push Q || { touch "$hook.go"; wait $pid; return 1; }
+    [ $how = lost ] || s3 delete "$pack" || { touch "$hook.go"; wait $pid; fail "the pack couldn't be removed"; return 1; }
+    touch "$hook.go"; wait $pid; rc=$?
+    [ $rc = 3 ] && [ "$(jget sx.json stale_reason)" = moved ] || { tail -n 3 sx.err; fail "(rm, $how) exited $rc with '$(jget sx.json stale_reason)', wanted 3 and moved"; return 1; }
+    [ $how = lost ] || grep -q "aren't stored as written" sx.err || { tail -n 3 sx.err; fail "(rm, gone) wasn't refused for its pack"; return 1; }
+  done
+  # (and the sub-path: Q changes d)
+  echo theirs > Q/d/f; HOME="$hm" expect 0 $B push Q || return 1
+  $B --json push S > sx.json 2> sx.err; rc=$?
+  [ $rc = 3 ] && [ "$(jget sx.json stale_reason)" = moved ] || { fail "a push of a sub-path that is behind exited $rc with '$(jget sx.json stale_reason)'"; return 1; }
+  # (again without waiting: the same command goes through, which is what `age` promises)
+  $B --json sync A > sx.json 2> sx.err; rc=$?
+  [ $rc = 0 ] && [ -z "$(jget sx.json stale_reason)" ] || { tail -n 3 sx.err; fail "the sync run again exited $rc with '$(jget sx.json stale_reason)'"; return 1; }
+  # (A changes while its merge is made: HEAD has the merge, and the rest is for another sync)
+  HOME="$hm" expect 0 $B sync Q && echo t > Q/t && HOME="$hm" expect 0 $B push Q && echo m > A/m && g0=$(gen_n) || return 1
+  rm -f "$hook".*; SBCLOUD_TEST_PAUSE_BEFORE_RESTORE="$hook" $SBH --json sync A > sx.json 2> sx.err & pid=$!
+  for _ in $(seq 1200); do [ -e "$hook.ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+  [ -e "$hook.ready" ] || { kill $pid 2>/dev/null; wait $pid; fail "the sync never reached the pause before its restore"; return 1; }
+  echo m2 > A/m2; touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 4 ] && [ "$(jget sx.json stale_reason)" = other ] && grep -q "changed while it was merged" sx.err && [ "$(gen_n)" = $((g0 + 1)) ] \
+    || { tail -n 3 sx.err; fail "a sync whose folder changed meanwhile exited $rc with '$(jget sx.json stale_reason)', wanted 4 and other"; return 1; }
+  # (a gone folder's deletion that is too old: not the advice for files changed on both sides, and no folder left)
+  expect 0 $B sync A && HOME="$hm" expect 0 $B sync Q && rm -rf A && echo t2 > Q/t2 && HOME="$hm" expect 0 $B push Q && g0=$(gen_n) && before=$(packs) || return 1
+  echo 0s > "$shift"; rm -f "$hook".*
+  SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json sync A --delete-gone > sx.json 2> sx.err & pid=$!
+  pausedpack "$hook" $pid "$before" > /dev/null || { kill $pid 2>/dev/null; wait $pid; fail "(--delete-gone) $(tail -n 2 sx.err)"; return 1; }
+  echo 3d > "$shift"; touch "$hook.go"; wait $pid; rc=$?
+  [ $rc = 4 ] && [ "$(jget sx.json stale_reason)" = age ] && [ ! -e A ] && [ "$(gen_n)" = "$g0" ] && ! grep -q "have changed since" sx.err \
+    || { tail -n 3 sx.err; fail "sync --delete-gone exited $rc with '$(jget sx.json stale_reason)', wanted 4 and age, HEAD unmoved and no folder"; return 1; }
+  expect 0 $B pull --to A && HOME="$hm" expect 0 $B sync Q || return 1
+  echo theirs > Q/both; HOME="$hm" expect 0 $B push Q || return 1
+  echo mine > A/both; $B --json sync A > sx.json 2> sx.err; rc=$?
+  [ $rc = 4 ] && [ "$(jget sx.json error)" = both-changed ] && [ -z "$(jget sx.json stale_reason)" ] \
+    || { fail "a sync with a real conflict exited $rc with '$(jget sx.json stale_reason)', wanted 4 and none"; return 1; }
 }
 
 itemod1() { # a single file into a folder with --delete, which has nothing else to compare the folder with: refused before anything is
@@ -5291,11 +5377,12 @@ itemrt23() { # (#1184) a push publishes only with every pack it wrote still stor
   local g0 rc hook="$PWD/pause-ix" before gone; g0=$(gen_n) || return 1
   before=$(packs) || return 1
   head -c 300000 /dev/urandom > A/late2; rm -f "$hook".*
-  SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH push A > push.out 2>&1 & local pid=$!
+  SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json push A > push.json 2> push.out & local pid=$!
   gone=$(pausedpack "$hook" $pid "$before") || { kill $pid 2>/dev/null; wait $pid; return 1; }
   s3 delete "$gone" || { touch "$hook.go"; wait $pid; fail "the pack couldn't be removed"; return 1; }
   touch "$hook.go"; wait $pid; rc=$?
   [ $rc = 3 ] && grep -q "aren't stored as written" push.out || { fail "the push exited $rc, wanted 3: a pack it wrote is gone"; return 1; }
+  [ "$(jget push.json stale_reason)" = other ] || { fail "stale_reason is '$(jget push.json stale_reason)', wanted other"; return 1; }
   [ "$(gen_n)" = "$g0" ] || { fail "HEAD moved"; return 1; }
   expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
 }
@@ -5389,7 +5476,7 @@ itemrk10() { # rh7 with --expect-head: the reviewed version matches when compare
     [ -n "$v" ] || { fail "with HEAD $how: no head_validator"; return 1; }
     [ $how = missing ] && [ "$v" != absent ] && { fail "with no HEAD, head_validator is $v"; return 1; }
     SBCLOUD_TEST_HOOK=repair-before-cas:$PWD/racer.head $SBH --json repair-head --apply --expect-head "$v" > rh.json 2> rh.err; rc=$?
-    [ $rc = 3 ] && [ "$(jget rh.json error)" = head_changed ] && [ "$(jget rh.json applied)" = False ] \
+    [ $rc = 3 ] && [ "$(jget rh.json error)" = head_changed ] && [ "$(jget rh.json stale_reason)" = moved ] && [ "$(jget rh.json applied)" = False ] \
       || { tail -n 3 rh.err; fail "with HEAD $how, --expect-head matched, then HEAD moved: exit $rc, $(head -c 200 rh.json)"; return 1; }
     same_head racer.head || { fail "with HEAD $how, the repair overwrote the other writer's HEAD"; return 1; }
   done
@@ -5426,7 +5513,7 @@ itemrk3() { # a mismatch is refused and nothing written: the dry run reviewed on
   $B --json repair-head > dry.json 2> /dev/null; local v rc; v=$(jget dry.json head_validator)
   echo garbage2 > bad2.head && s3 put HEAD bad2.head || return 1
   $B --json repair-head --apply --expect-head "$v" > ap.json 2> /dev/null; rc=$?
-  [ $rc = 3 ] && [ "$(jget ap.json error)" = head_changed ] || { fail "a stale --expect-head exited $rc, wanted 3 head_changed"; return 1; }
+  [ $rc = 3 ] && [ "$(jget ap.json error)" = head_changed ] && [ "$(jget ap.json stale_reason)" = moved ] || { fail "a stale --expect-head exited $rc, wanted 3 head_changed"; return 1; }
   cmp -s bad2.head <(s3 get HEAD) || { fail "HEAD was written"; return 1; }
 }
 
@@ -5685,12 +5772,18 @@ itemxc1() { # a command ends with its own exit code each time, though threads of
   [ "$(sort codes.txt | uniq -c | xargs)" = "160 5" ] || { fail "the exit codes: $(sort codes.txt | uniq -c | xargs)"; return 1; }
   printf 'no newline' > A/n
   expect 0 $B repair-head --apply && expect 0 $B push A || return 1
-  seq 40 | xargs -P 8 -I{} sh -c "$B"' cat n > c{}.out 2> c{}.err; echo "$? $(cat c{}.out)"' > codes.txt
-  [ "$(sort codes.txt | uniq -c | xargs)" = "40 0 no newline" ] || { fail "cat, exit codes and output: $(sort codes.txt | uniq -c | xargs)"; return 1; }
+  seq 40 | xargs -P 8 -I{} sh -c "$B"' cat n > c{}.out 2> c{}.err; echo "$? $(cmp c{}.out A/n 2>&1 && echo same)"' > codes.txt
+  [ "$(sort codes.txt | uniq -c | xargs)" = "40 0 same" ] || { fail "cat, exit codes and output: $(sort codes.txt | uniq -c | xargs)"; return 1; }
   # (and what can't be written out to the end is no success: 1, not an abort's or a panic's code)
   [ -c /dev/full ] || { echo "(xc1) no /dev/full here: a full disk wasn't tried"; return 78; }
   $B cat n > /dev/full 2> /dev/null; rc=$?
   [ $rc = 1 ] || { fail "cat to a full disk ended with $rc"; return 1; }
+  # (the last progress line has the same code, and stderr says why)
+  local how
+  for how in "cat n" "--json status" "--json ls" "--json forget --show-policy home"; do
+    $B --progress $how > /dev/full 2> p.err; rc=$?
+    [ $rc = 1 ] && grep -q "writing the output failed" p.err && [ "$(tail -n 1 p.err | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["phase"], d["exit_code"])')" = "done 1" ] || { fail "--progress $how to a full disk ended with $rc: $(tail -n 3 p.err)"; return 1; }
+  done
 }
 
 itemnb1() { # a base a forget removed while a pull registered it: HEAD~2 and HEAD hold the same files (a path removed, then
@@ -8511,7 +8604,126 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4}; do
+# ---------- HEAD's totals: declared_bytes and declared_files ----------
+# (HEAD's totals against a fresh pull of HEAD: the files' sizes, and the entries that aren't folders. $1 says after what)
+totalsok() {
+  local want got; rm -rf TP && expect 0 $B pull --to TP || return 1
+  want=$(python3 -c 'import os,stat
+b=n=0
+for d,ds,fs in os.walk("TP"):
+    for f in fs+[x for x in ds if os.path.islink(os.path.join(d,x))]:
+        st=os.lstat(os.path.join(d,f)); n+=1; b+=st.st_size if stat.S_ISREG(st.st_mode) else 0
+print(b,n)') || { fail "couldn't count the pulled files"; return 1; }
+  got=$(s3 get HEAD | python3 -c 'import json,sys; h=json.load(sys.stdin); print(h.get("declared_bytes"), h.get("declared_files"))')
+  [ "$got" = "$want" ] || { fail "after $1, HEAD declares $got (bytes, files), and holds $want"; return 1; }
+}
+# (HEAD as an older client writes it: the same, without the totals)
+forgettotals() {
+  s3 get HEAD | python3 -c 'import json,sys; h=json.load(sys.stdin); del h["declared_bytes"], h["declared_files"]; print(json.dumps(h))' > old.head && s3 put HEAD old.head
+}
+itemht1() { # HEAD declares what it holds after each command that moves it: push, a sub-path push, rm, restore, a merging
+            # sync, --keep-both, push --force
+  # (with an empty file, a symlink that stays, a file with two names and one that is mostly hole)
+  mkdir -p A/t/u && head -c 5000 /dev/urandom > A/t/u/f && head -c 70000 /dev/urandom > A/t/g && : > A/zero || return 1
+  ln -s some/long/target A/t/link && ln A/t/g A/hard && python3 -c 'open("A/sparse","wb").truncate(3000000)' || return 1
+  expect 0 $B push A && totalsok "a push" || return 1
+  # (the next push reads the files written just before the last one again, and a file it must read can't be kept: that is
+  #  over with once a push began 2 s after they were written)
+  sleep 2.2; expect 0 $B push A || return 1
+  head -c 90000 /dev/urandom > A/t/g; echo small > A/s
+  expect 0 $B push A --skip-larger-than 60000 && totalsok "a push that keeps HEAD's version of a skipped file" || return 1
+  head -c 90000 /dev/urandom > A/big; expect 0 $B push A --skip-larger-than 60000 && totalsok "a push that leaves out a file HEAD doesn't have" && rm A/big || return 1
+  rm A/t/g; echo grown >> A/t/u/f; expect 0 $B push A && totalsok "a push that removes and grows files" || return 1
+  expect 0 $B pull t --to S || return 1
+  head -c 1234 /dev/urandom > S/new; rm S/u/f; expect 0 $B push S && totalsok "a sub-path push" || return 1
+  expect 0 $B rm t && totalsok "rm" || return 1
+  expect 0 $B push S --force && totalsok "a sub-path push of a folder HEAD lacks" || return 1
+  expect 0 $B rm t && expect 0 $B restore t && totalsok "restore" || return 1
+  expect 0 $B sync A || return 1
+  rm -rf B2 && expect 0 $B pull --to B2 || return 1
+  head -c 999 /dev/urandom > B2/theirs; expect 0 $B push B2 || return 1
+  head -c 777 /dev/urandom > A/ours; expect 0 $B sync A && totalsok "a merge" || return 1
+  echo b2 > B2/both; expect 0 $B sync B2 || return 1
+  echo "a longer line" > A/both; expect 0 $B push --keep-both A && totalsok "a merge that keeps both" || return 1
+  echo one > B2/last; expect 0 $B push --force B2 && totalsok "push --force" || return 1
+  rm -rf B2/t && echo "a file now" > B2/t && expect 0 $B push B2 && totalsok "a folder that became a file" || return 1
+  echo s > S/s && expect 0 $B push S --force && totalsok "a sub-path push over that file" || return 1
+}
+itemht2() { # an older client's HEAD has no totals: every command still works; status shows none, never 0; and the next
+            # rm, sub-path push or push writes the right ones. A HEAD whose totals are too small gives none after an rm
+            # that takes out more, not a wrapped number
+  local c
+  mkdir -p A/t A/v && head -c 5000 /dev/urandom > A/t/f && echo v > A/v/f && expect 0 $B push A && expect 0 $B pull t --to S || return 1
+  for c in "rm v" "push S" "push A --force"; do
+    forgettotals || return 1
+    $B --json status > st.json 2> /dev/null && ! grep -q declared_ st.json || { fail "status shows totals HEAD doesn't have"; return 1; }
+    echo "$c" > S/for-s; expect 0 $B $c && totalsok "$c on an older client's HEAD" || return 1
+  done
+  s3 get HEAD | python3 -c 'import json,sys; h=json.load(sys.stdin); h["declared_bytes"]=1; print(json.dumps(h))' > low.head && s3 put HEAD low.head || return 1
+  expect 0 $B rm t || return 1
+  s3 get HEAD > now.head && grep -q '"generation"' now.head && ! grep -q declared_ now.head || { fail "HEAD declares totals made from wrong ones"; return 1; }
+}
+itemht3() { # repair-head --apply counts the snapshot it chooses; and of two pushes that race, HEAD declares the winner's
+  local i p1 p2 r1 r2
+  head -c 4321 /dev/urandom > A/r && expect 0 $B push A || return 1
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  expect 0 $B repair-head --apply && totalsok "repair-head" || return 1
+  # (an edit's snapshot, which has no summary; and a HEAD that lacks only its list of index files)
+  mkdir -p A/e && echo e > A/e/f && expect 0 $B push A && expect 0 $B rm e && s3 put HEAD bad.head && expect 0 $B repair-head --apply && totalsok "repair-head that chooses an edit" || return 1
+  s3 get HEAD | python3 -c 'import json,sys; h=json.load(sys.stdin); del h["index"]; print(json.dumps(h))' > nolist.head && s3 put HEAD nolist.head && expect 0 $B repair-head --apply && totalsok "repair-head that writes the list" || return 1
+  expect 0 $B sync A || return 1
+  rm -rf B2 && expect 0 $B pull --to B2 && expect 0 $B pull --to A --delete || return 1
+  for i in 1 2 3; do
+    head -c $((1000 * i)) /dev/urandom > A/race$i; head -c $((333 * i)) /dev/urandom > B2/other$i
+    $B push A > r1.out 2>&1 & p1=$!; $B push B2 > r2.out 2>&1 & p2=$!
+    wait $p1; r1=$?; wait $p2; r2=$?
+    case "$r1 $r2" in "0 3"|"3 0"|"0 0") ;; *) fail "the racing pushes exited $r1 and $r2: $(tail -n 1 r1.out r2.out)"; return 1;; esac
+    totalsok "two racing pushes" && expect 0 $B sync A && expect 0 $B sync B2 && expect 0 $B sync A || return 1
+  done
+}
+itemht4() { # what can't be counted never stops a command: an edit whose change can't be counted, and one on a HEAD without
+            # totals whose tree can't be walked, both commit, and declare nothing. A HEAD that has totals needs no walk:
+            # there the same failure changes nothing. So with repair-head
+  needhooks || return 1
+  local c
+  mkdir -p A/t A/v A/w && echo t > A/t/f && echo v > A/v/f && echo w > A/w/f && expect 0 $B push A || return 1
+  nototals() { s3 get HEAD > now.head && grep -q '"generation"' now.head && ! grep -q declared_ now.head || { fail "after $1, HEAD declares what couldn't be counted"; return 1; }; }
+  SBCLOUD_TEST_HOOK_COUNT_FAIL=walk expect 0 $SBH rm t && totalsok "rm on a HEAD with totals, which needs no walk" || return 1
+  SBCLOUD_TEST_HOOK_COUNT_FAIL=change expect 0 $SBH rm v && nototals "an rm whose change can't be counted" || return 1
+  SBCLOUD_TEST_HOOK_COUNT_FAIL=walk expect 0 $SBH restore v && nototals "a restore whose HEAD can't be walked" || return 1
+  printf 'not json' > bad.head && s3 put HEAD bad.head || return 1
+  SBCLOUD_TEST_HOOK_COUNT_FAIL=walk expect 0 $SBH repair-head --apply && nototals "a repair-head that can't walk the tree" || return 1
+  expect 0 $B rm w && totalsok "the next edit" || return 1
+}
+
+itemht6() { # a file that grows, and one that shrinks, between a push's look at it and its reading: HEAD declares what was read, as the
+            # snapshot has it. An rm of it on a HEAD without totals then leaves the right ones
+  needhooks || return 1
+  local how pid hook="$PWD/pause-open"
+  echo keep > A/keep && expect 0 $B push A || return 1
+  for how in grow shrink; do
+    rm -f "$hook".*; head -c 400000 /dev/urandom > A/log
+    SBCLOUD_TEST_PAUSE_AFTER_OPEN="$hook" $SBH push A > p.out 2>&1 & pid=$!
+    waitpause "$hook" $pid || { kill $pid 2> /dev/null; wait $pid; fail "($how) the push never opened the file"; return 1; }
+    [ $how = grow ] && head -c 300000 /dev/urandom >> A/log || truncate -s 1000 A/log
+    touch "$hook.go"; wait $pid || { tail -n 2 p.out; fail "($how) the push failed"; return 1; }
+    totalsok "a push of a file that $how""s" || return 1
+  done
+  forgettotals && expect 0 $B rm log && totalsok "an rm of it on an older client's HEAD"
+}
+
+itemht5() { # a prune that writes HEAD's list of index files anew leaves the totals as they are (HEAD's snapshot is the same)
+  needhooks || return 1
+  local i was now
+  for i in 1 2 3 4; do head -c 300000 /dev/urandom > A/h && echo $i > A/i$i && expect 0 $B push A || return 1; done
+  was=$(s3 get HEAD | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin)["index"]))')
+  expect 0 aged 3d $SBH forget "$SBCLOUD_NAME" --keep-last 1 --apply && expect 0 aged 3d $SBH prune "$SBCLOUD_NAME" --apply && expect 0 aged 6d $SBH prune "$SBCLOUD_NAME" --apply || return 1
+  now=$(s3 get HEAD | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin)["index"]))')
+  [ -n "$now" ] && [ "$now" != "$was" ] || { fail "the prunes didn't change HEAD's list: the row checks nothing"; return 1; }
+  totalsok "prunes that rewrote HEAD's list"
+}
+
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 ht1 ht2 ht3 ht4 ht5 ht6 od2 od3 xc1 od4 sx1}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -8523,4 +8735,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 ht1 ht2 ht3 ht4 ht5 ht6 od2 od3 xc1 od4 sx1})"

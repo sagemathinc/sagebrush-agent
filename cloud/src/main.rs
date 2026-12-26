@@ -885,6 +885,8 @@ struct Session<'a> {
     forgotten: std::sync::OnceLock<retention::Forgotten>,
     /// The snapshots stored on the volume, listed when a command first walks history.
     stored: std::sync::OnceLock<std::collections::BTreeSet<String>>,
+    /// The folder this command removes files in, and what says so (see [`Session::removing`]).
+    removes: std::sync::Mutex<Option<(PathBuf, Vec<std::fs::File>)>>,
 }
 
 impl<'a> Session<'a> {
@@ -902,7 +904,19 @@ impl<'a> Session<'a> {
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
                      head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default(),
-                     forgotten: Default::default(), stored: Default::default() })
+                     forgotten: Default::default(), stored: Default::default(), removes: Default::default() })
+    }
+    /// Says that this command removes files in `dir`, until it ends ([`writing_in`]), and refuses if another one is pulling into a
+    /// folder in it. Called before anything is looked at that says what may go: a pull into a folder in `dir` that begins later is
+    /// refused, one that is still at it refuses this, and what one that has ended wrote is there to be seen. `dir` is locked.
+    fn removing(&self, dir: &Path) -> Result<()> {
+        let mut r = self.removes.lock().unwrap_or_else(|e| e.into_inner());
+        if r.as_ref().is_none_or(|(d, _)| d != dir) {
+            *r = Some((dir.to_path_buf(), writing_in(self.c, dir, true)?));
+            #[cfg(feature = "test-index-hooks")]
+            test_pause("SBCLOUD_TEST_PAUSE_MARKED");
+        }
+        none_writing_in(self.c, dir).inspect_err(|_| *r = None)
     }
     /// The repository at `want` or above: one already open (the highest), else the one opening in parallel if it is
     /// high enough, else opened now at `want`. Each is checked against HEAD's index ids (see `current`).
@@ -1983,7 +1997,7 @@ fn none_deleting_above(c: &Conf, dir: &Path) -> Result<()> {
     for above in dir.ancestors().skip(1) {
         if is_marked(c, above, "delete")? {
             return Err(Busy(format!("another sb-cloud command is making {} equal to a version and removes the other files in it, so what is pulled into {} now \
-                                     could go too; nothing was changed. Wait for it to finish, then run this again", above.display(), dir.display())).into());
+                                     could go too; nothing there was changed. Wait for it to finish, then run this again", above.display(), dir.display())).into());
         }
     }
     Ok(())
@@ -1998,7 +2012,7 @@ fn none_writing_in(c: &Conf, dir: &Path) -> Result<()> {
         let p = Path::new(k);
         if p != dir && p.starts_with(dir) && is_marked(c, p, "pull")? {
             return Err(Busy(format!("another sb-cloud command is pulling into {k}, which lies in {}, and this one would remove what it writes there; \
-                                     nothing was changed. Wait for it to finish, then run this again", dir.display())).into());
+                                     nothing there was changed. Wait for it to finish, then run this again", dir.display())).into());
         }
     }
     Ok(())
@@ -4575,6 +4589,10 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
              stays in history); or pull /{prefix} somewhere else to look at it.",
             short(&head.snapshot), head.generation, dir.display(), dir.display()))));
     }
+    // (before it is compared, as in `sync_held`)
+    if !plan && theirs != mine {
+        s.removing(dir)?;
+    }
     let local = sparse_changed(s, dir, &root, pb, hash)?;
     if !plan {
         // (what was compared: another in its place would be pushed, or lose its files to a pull)
@@ -5224,6 +5242,8 @@ fn still_fresh(fresh: Option<&MadeDirs<'_>>, when: &str) -> Result<()> {
 /// `sync`: a sync's own pull, or the plan of one ([`not_anothers`]).
 #[allow(clippy::too_many_arguments)]
 fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, fresh: Option<&MadeDirs<'_>>, seen: Option<&MadeDir>, sync: bool, out: &mut Out) -> Result<()> {
+    // (tests: a sync has compared its folder, and takes HEAD's version)
+    test_pause("SBCLOUD_TEST_PAUSE_COMPARED");
     // (the topmost directory this pull makes for the folder, if any: removed again, with those below it, when the pull
     //  is only planned or is refused before changing anything, so either leaves the destination as it found it (#970
     //  item 4))
@@ -5371,6 +5391,9 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if let Some(seen) = seen {
             still_there(s.c, seen, rel, None, "to-pull")?;
         }
+        if delete && !plan {
+            s.removing(&at)?;
+        }
         before = state()?;
         // (looked at once more now that the folder is this command's: another may have pulled into it meanwhile)
         if held.is_some() && delete && at.exists() && !is_empty(&at) {
@@ -5511,16 +5534,16 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     let first_write = || -> Result<()> {
         same_yet(["planned", "planned"]).inspect_err(|_| refused.set(true))?;
         let Some(d) = here else { return Ok(()) };
-        // (until this pull ends, also for one that begins in this folder, or in one that this one is in, from here on)
-        *writing.borrow_mut() = writing_in(s.c, &d.path, delete).inspect_err(|_| refused.set(true))?;
-        #[cfg(feature = "test-index-hooks")]
-        test_pause("SBCLOUD_TEST_PAUSE_MARKED");
-        // (once more, the states read again: another command may have pulled into a folder in this one while this pull was planned)
         if delete {
+            // (said since before this pull looked at the folder. Looked at once more, the states read again, for an older sb-cloud or a
+            //  system without these locks: another command may have pulled into a folder in this one while this pull was planned)
+            s.removing(&d.path).inspect_err(|_| refused.set(true))?;
             if !is_empty(&d.path) {
                 not_anothers(s.c, &d.path, rel, plan, sync, Some(&before)).inspect_err(|_| refused.set(true))?;
             }
-            none_writing_in(s.c, &d.path).inspect_err(|_| refused.set(true))?;
+        } else {
+            // (until this pull ends, for one that removes files in a folder that this one is in)
+            *writing.borrow_mut() = writing_in(s.c, &d.path, false).inspect_err(|_| refused.set(true))?;
         }
         let entry = if late { raw_state(s.c, &d.path).inspect_err(|_| refused.set(true))? } else { None };
         if late {
@@ -5758,6 +5781,10 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
         }
         push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)??;
         return Ok(Ok(()));
+    }
+    // (before the folder is compared: without local changes it takes HEAD's version, and what that doesn't have goes)
+    if !plan {
+        s.removing(dir)?;
     }
     let empty = std::fs::read_dir(dir)?.next().is_none();
     // (a base HEAD's list doesn't name: neither "no local changes" nor a merge can be decided against it, refused
@@ -6599,6 +6626,10 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     // (and the base: a folder that last matched a failed push's snapshot lacks its missing files, which the merge would
     //  take for deleted by us, #1094 Codex)
     refuse_incomplete_ids(s, Some(&head.snapshot), base.as_deref())?;
+    // (what the merge doesn't have goes from the folder. Said and looked at before anything is uploaded)
+    if !plan {
+        s.removing(dir).and_then(|()| none_deleting_above(s.c, dir))?;
+    }
     // (against the base: files the folder never had aren't deleted by a merge)
     check_empty(s, dir, base.as_deref(), VOL, None, out)?;
     // (a push that lost HEAD says to sync: what it uploaded is reused here as by the next push; and what a merge
@@ -6692,6 +6723,14 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     record_read(s.c, here, FolderState { base: ours_id.clone(), ..Default::default() }).with_context(merged_yet)?;
     #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
+    // (looked at again now that the folder has its entry: one that removes files above it may have begun before that)
+    if let Err(e) = s.removing(dir).and_then(|()| none_deleting_above(s.c, dir)) {
+        still_there(s.c, here, "", None, "after-compare").with_context(merged_yet)?;
+        if !e.is::<Busy>() {
+            return Err(e.context(format!("{}, but nothing in {} was changed", merged_yet(), dir.display())));
+        }
+        return Ok(Err(MergeStop::Stale(Stale(StaleReason::Other, format!("{}, but the folder hasn't yet: {e:#}", merged_yet())))));
+    }
     mkdir_race_hook("to-compare", dir);
     // (the folder may have changed since our backup read it: restoring the merge would overwrite or delete those
     //  changes. Compare it with our backup first (racy files re-read); if anything changed, leave the folder as it
@@ -6710,6 +6749,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
             "{}, but {} changed while it was merged, so nothing in it was overwritten. \
              Run `sb-cloud sync {}` again to merge the rest.", merged_yet(), dir.display(), dir.display())))));
     }
+    test_pause("SBCLOUD_TEST_PAUSE_COMPARED");
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
     let mut o2 = Out { json: true, obj: Default::default(), opened: false };
     s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, here, &mut o2)).with_context(|| format!(
@@ -9119,7 +9159,7 @@ mod repo_tests {
         fn session(&self, head: Option<&str>, repo: Option<Repo>) -> Session<'_> {
             let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
                 repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
-                trees: Default::default(), forgotten: Default::default(), stored: Default::default() };
+                trees: Default::default(), forgotten: Default::default(), stored: Default::default(), removes: Default::default() };
             let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![], index_missing: false });
             let _ = s.head.set(HeadRef { head, etag: None });
             if let Some(r) = repo {

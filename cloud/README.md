@@ -123,10 +123,13 @@ into another place, or get that one back. While a pull writes there is no protec
 that a pull is writing.
 
 **Two pulls at once, one into a folder inside the other's**, of the same volume or of two: when the outer one removes files (`--delete`, or
-a `sync` that pulls), the two are never both let through, since it could remove what the inner one has just written. The one that comes
-second is refused before it writes anything (exit 1), and in rare cases both are; run it again when the other has finished. A pull that was killed
-is in nobody's way. This holds for pulls by one user on one machine (they see each other in `~/.sb-cloud`), and between versions that have
-it: an older `sb-cloud` neither says that it is pulling nor looks. A single file that is pulled into a folder inside isn't looked at.
+a `sync` or `push --keep-both` that takes in what others pushed), the two are never both let through, since it could remove what the inner one has just
+written. The one that comes second is refused before it writes anything there (exit 1), and in rare cases both are; run it again when the other
+has finished. That goes for the whole time that the outer one works on the folder, from before it compares or plans until it ends. A merge
+into a folder that was never synced can be refused when HEAD has it already (exit 4, or 3 from `push --keep-both`, with `stale_reason` `other`):
+the folder is as it was, and gets the merge when the command is run again. A pull that was killed is in nobody's way. This holds on Linux and
+macOS, for pulls by one user on one machine (they see each other in `~/.sb-cloud`), and between versions that have it: an older `sb-cloud`
+neither says that it is pulling nor looks. A single file that is pulled into a folder inside isn't looked at.
 
 **A folder that is replaced while a command works on it**, by a rename or a mount say, isn't recorded as synced (on Windows this can't be
 told). The command stops (exit 1), and it says the same when something else stops it, such as a file that can't be read, and another folder

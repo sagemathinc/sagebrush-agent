@@ -1086,6 +1086,10 @@ async fn reread<T, F: std::future::Future<Output = opendal::Result<T>>>(bytes: u
 fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
     rt().block_on(async {
         // (stat, then a read conditional on that etag: the etag we CAS against names exactly the bytes we read)
+        #[cfg(feature = "test-index-hooks")]
+        if head_unreadable_hook() {
+            return Err(anyhow!("HEAD: SBCLOUD_TEST_HEAD_UNREADABLE"));
+        }
         for _ in 0..5 {
             let meta = match reread(0, || op.stat("HEAD")).await {
                 Ok(m) => m,
@@ -1188,15 +1192,15 @@ fn loaded_for_checks() -> Option<std::collections::BTreeSet<String>> {
 /// So an index file the prune removed is never named again, and one the prune's list left out (written after it
 /// listed) is. Then the
 /// compare-and-swap is made against the ETag just read. Anything else (HEAD at another snapshot, generation or
-/// metadata, gone, first written by someone else, or an index file of this command's gone) is a real conflict or can't
-/// be shown safe: Published::Lost, and nothing is overwritten.
+/// metadata, gone, or first written by someone else) is a real conflict: Published::Lost. A retry that can't be shown safe
+/// (an index file of this command's gone, say), or one more than the bound, is Published::Refused. Nothing is overwritten.
 ///
 /// Before every attempt (the first included, a first HEAD too), [`publish_refusal`]: a push older than the prune
 /// grace allows, or one whose packs aren't all stored, never publishes (Published::Refused).
 fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Result<Published> {
     // (a HEAD names a snapshot, whose root tree at least is in an index file: an empty list is never published)
     if new.index.is_empty() {
-        return Ok(Published::Refused(StaleReason::Other, "this command would publish an empty index list for its snapshot, which can't be right".into()));
+        return Ok(refused(s, base, StaleReason::Other, "this command would publish an empty index list for its snapshot, which can't be right".into()));
     }
     let mut etag = base.etag.clone();
     // (the index files this command wrote, as written, not as listed afterwards: a prune may have replaced one of them
@@ -1207,6 +1211,8 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
     let named: std::collections::BTreeSet<String> = base.head.as_ref().map(|h| h.index.iter().cloned().collect()).unwrap_or_default();
     // (the list the new one is built on: the base HEAD's, then on a retry the reread HEAD's)
     let mut list_base = named.clone();
+    // (HEAD's version is the same, as far as this command knows: `other`, unless HEAD is at another one by now)
+    let not_again = |why: String| Ok(refused(s, base, StaleReason::Other, why));
     for attempt in 0..=INDEX_ONLY_RETRIES {
         index_only_rewrite_hook(&s.op, attempt);
         if let Some((reason, why)) = publish_refusal(s, &reused, &named)? {
@@ -1225,24 +1231,24 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
             return Ok(Published::Head(new));
         }
         out.put("head_retries", attempt);
+        #[cfg(feature = "test-index-hooks")]
+        test_pause(if attempt == INDEX_ONLY_RETRIES { "SBCLOUD_TEST_PAUSE_LAST_LOST_HEAD" } else { "SBCLOUD_TEST_PAUSE_LOST_HEAD" });
         // (a first HEAD has no base to compare with: whoever wrote one first is a real conflict)
         let Some(b) = &base.head else { return Ok(Published::Lost) };
         if attempt == INDEX_ONLY_RETRIES {
-            out.say(format!("HEAD was rewritten on every one of {} tries; giving up", INDEX_ONLY_RETRIES + 1));
-            return Ok(Published::Lost);
+            return not_again(format!("HEAD was rewritten on every one of {} tries; giving up", INDEX_ONLY_RETRIES + 1));
         }
         let cur = read_head(&s.op, repair::repo_dir_of(s.c), || Ok(true))?;
         let Some(c) = cur.head.as_ref() else { return Ok(Published::Lost) };
         if !same_version(c, b) {
             return Ok(Published::Lost);
         }
-        if !repair::snapshot_exists(s, &b.snapshot)? || !repair::snapshot_exists(s, &new.snapshot)? {
-            return Ok(Published::Lost);
+        if let Some(gone) = first_gone([&b.snapshot, &new.snapshot], |i| repair::snapshot_exists(s, i))? {
+            return not_again(format!("snapshot {} is gone: HEAD isn't retried", short(gone)));
         }
         let listed = repo_index_ids(s)?;
         if let Some(gone) = mine.iter().find(|i| !listed.contains(i)) {
-            out.say(format!("an index file this push wrote ({}) is gone: HEAD isn't retried", short(gone)));
-            return Ok(Published::Lost);
+            return not_again(format!("an index file this push wrote ({}) is gone: HEAD isn't retried", short(gone)));
         }
         // (the new list: HEAD's as it is now, plus this command's own index files; never a relisting, which may still
         //  show files a prune has retired and is deleting)
@@ -1251,12 +1257,10 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         //  repositories loaded (what its backup deduplicated against) is still there. An index file still there
         //  keeps every pack it names from the prune's deletes, #1184)
         let Some(loaded) = loaded_index() else {
-            out.say("the index files this push loaded aren't known: HEAD isn't retried");
-            return Ok(Published::Lost);
+            return not_again("the index files this push loaded aren't known: HEAD isn't retried".into());
         };
         if let Some(gone) = loaded.iter().find(|i| !fresh.contains(i)) {
-            out.say(format!("an index file this push loaded ({}) is no longer in HEAD's list: HEAD isn't retried", short(gone)));
-            return Ok(Published::Lost);
+            return not_again(format!("an index file this push loaded ({}) is no longer in HEAD's list: HEAD isn't retried", short(gone)));
         }
         out.say(format!("index-only HEAD rewrite (same snapshot {}, generation {}): publishing again with the index \
             files there now (retry {} of {INDEX_ONLY_RETRIES})", short(&b.snapshot), b.generation, attempt + 1));
@@ -1266,6 +1270,17 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         etag = cur.etag;
     }
     unreachable!("the loop returns on its last attempt")
+}
+
+/// The first of `ids` that isn't `there`. They are asked for one after the other, and none after the first that is gone: its
+/// answer is enough, and another question could fail.
+fn first_gone<'a>(ids: [&'a str; 2], there: impl Fn(&str) -> Result<bool>) -> Result<Option<&'a str>> {
+    for id in ids {
+        if !there(id)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// A publish refused for `reason`. What the command used may be gone because someone published another version and a
@@ -1283,9 +1298,9 @@ fn refused(s: &Session, base: &HeadRef, reason: StaleReason, why: String) -> Pub
 enum Published {
     /// `new`, as published.
     Head(Head),
-    /// Someone else moved HEAD, or a retry can't be shown safe.
+    /// HEAD is at another version than the base, or gone: seen, not only supposed.
     Lost,
-    /// This command may not publish at all (see [`publish_refusal`]): why.
+    /// This command may not publish at all (see [`publish_refusal`]), or not try again: why.
     Refused(StaleReason, String),
 }
 
@@ -1478,6 +1493,12 @@ fn publish_refusal(s: &Session, reused: &[(String, u64)], named: &std::collectio
         return Ok(Some((StaleReason::Other, format!("{} of the packs this command wrote (one is {}) aren't stored as written", missing.len(), short(id)))));
     }
     Ok(None)
+}
+
+/// Tests only: HEAD can't be read while the file that SBCLOUD_TEST_HEAD_UNREADABLE names is there.
+#[cfg(feature = "test-index-hooks")]
+fn head_unreadable_hook() -> bool {
+    std::env::var_os("SBCLOUD_TEST_HEAD_UNREADABLE").is_some_and(|p| Path::new(&p).exists())
 }
 
 /// Tests only: SBCLOUD_TEST_INDEX_ONLY_REWRITE=once (before the first publish attempt) or =always (before every one)
@@ -3785,7 +3806,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id))))),
         Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!(
-            "{why}: snapshot {} is stored but is not HEAD. Push again.", short(&id))))),
+            "{why}: snapshot {} is not HEAD. Push again.", short(&id))))),
     };
     record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out)?;
     report_skips(out);
@@ -6214,7 +6235,7 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let new = match publish_head(s, new, h, out)? {
         Published::Head(new) => new,
         Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
-        Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!("{why}: snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
+        Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!("{why}: snapshot {} is not HEAD. Retry.", short(&id))))),
     };
     // (a sub-path push records its folder's base next)
     if tag != "push-subtree" {
@@ -9508,6 +9529,18 @@ mod new_volume_password_tests {
         let id = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
         assert!(named_by_content(id, b"test"));
         assert!(!named_by_content(id, b"tesT") && !named_by_content(&id[..8], b"test"));
+    }
+
+    #[test]
+    fn no_snapshot_is_asked_for_after_the_first_that_is_gone() {
+        let failed = || Err(anyhow!("the store didn't answer"));
+        // (the first is gone: the push stops for that, whatever a question for the second would have brought)
+        let first = first_gone(["base", "new"], |i| if i == "base" { Ok(false) } else { failed() });
+        assert_eq!(first.unwrap(), Some("base"));
+        assert_eq!(first_gone(["base", "new"], |i| Ok(i == "base")).unwrap(), Some("new"));
+        assert_eq!(first_gone(["base", "new"], |_| Ok(true)).unwrap(), None);
+        assert!(first_gone(["base", "new"], |i| if i == "base" { Ok(true) } else { failed() }).is_err());
+        assert!(first_gone(["base", "new"], |_| failed()).is_err());
     }
 
     #[test]

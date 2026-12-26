@@ -1002,6 +1002,8 @@ print(open(rs[-1], "rb").read().split(b"\0")[0].decode() if rs else "")'; }
 # (a state directory of the row's own, so rows that find a leftover probe through the newest record under probes/
 #  never see another run's (#897); call it after `local HOME`, and the caller's HOME comes back when the row returns)
 ownhome() { export HOME="$PWD/home"; mkdir -p "$HOME" && chmod 700 "$HOME"; }
+# (the same, with this volume's folder state from the HOME $1: a row that damages a state, or that reads all of them, runs there)
+ownstate() { ownhome && mkdir -m 700 "$HOME/.sb-cloud" && cp -p "$1/.sb-cloud/$SBCLOUD_NAME.json" "$HOME/.sb-cloud/"; }
 itemp6() { # (#877 TESTS HOLD, #896) cleanup removes only the very file it recorded: a recorded probe replaced by the
   # person's own empty file (another inode), a probe that became non-empty, a record naming another path, a file made
   # under the probe's name that got its inode back, a copy of the probe in its place, the very file holding anything
@@ -2149,7 +2151,7 @@ itemsp3() { # (#913 Codex 3) the mark is saved before the subtree is written: wh
   # fails and leaves a whole folder as it was, and a push of that folder afterwards keeps everything in HEAD
   expect 0 $B pull --to S || return 1
   mkdir ~/.sb-cloud/$SBCLOUD_NAME.tmp || { fail "couldn't block the state's temporary file"; return 1; }
-  $B pull d --to S --delete >out.txt 2>err.txt; local rc=$?
+  $B pull d --to S >out.txt 2>err.txt; local rc=$?
   rmdir ~/.sb-cloud/$SBCLOUD_NAME.tmp
   [ $rc != 0 ] || { fail "a sub-path pull whose mark couldn't be saved succeeded"; return 1; }
   $B push S >out.txt 2>err.txt   # (whatever it does, HEAD must keep everything)
@@ -2173,6 +2175,7 @@ itemsp4() { # (#913 Codex 4) a file or symlink pulled alone marks no folder: a f
 itemsp5() { # (#913 Codex 5) a folder state that can't be read refuses push and sync: it can't show the folder isn't a
   # sub-path one
   [ "$(id -u)" != 0 ] || { echo "(sp5) skipped as root"; return 77; }
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local g; g=$(gen); local st=~/.sb-cloud/$SBCLOUD_NAME.json c ok=0
   expect 0 $B pull d --to S || return 1
   chmod 000 "$st" || { fail "couldn't make the state unreadable"; return 1; }
@@ -2185,6 +2188,7 @@ itemsp5() { # (#913 Codex 5) a folder state that can't be read refuses push and 
 }
 itemsp5b() { # (#913 Codex round 2) a damaged folder state (cut short, or one folder's entry not a state) refuses
   # push --force, push --keep-both, sync and status of a sub-path folder, and HEAD doesn't move
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local g; g=$(gen); local st=~/.sb-cloud/$SBCLOUD_NAME.json c how
   expect 0 $B pull d --to S || return 1
   cp "$st" state.good || return 1
@@ -5030,6 +5034,183 @@ itemod1() { # a single file into a folder with --delete, which has nothing else 
   [ "$(ls -A E | xargs)" = "d f own x z" ] && [ "$(cat E/f E/d/k E/own | xargs)" = "y keep own" ] && [ "$(ls -A S | xargs)" = "k own" ] || { fail "after one file was pulled: $(ls -A E S | xargs)"; return 1; }
   expect 0 $B sync E && expect 0 $B pull --to N && [ "$(ls -A N | xargs)" = "d f own x z" ] && [ "$(cat N/f N/d/k N/own | xargs)" = "y keep own" ] || { fail "the volume after a sync: $(ls -A N | xargs)"; return 1; }
 }
+
+itemod2() { # a path pulled with --delete into a folder that is synced with the whole volume or with another path, or into another one's place
+            # in such a folder: refused before anything is changed, with --plan and by a link too, and when the folder's base
+            # isn't known. Its own path, its own place, a folder never synced or emptied, and the whole volume into a path's
+            # folder go as before; and one file with --delete is restored where it is missing
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
+  local how pid rc here part="" st=$HOME/.sb-cloud/$SBCLOUD_NAME.json; here=$(pwd -P)
+  needhooks || return 1
+  mkdir -p A/e A/d/s && echo e > A/e/k && echo s > A/d/s/k && echo x > A/f && expect 0 $B push A && expect 0 $B pull --to E && expect 0 $B pull d --to S || return 1
+  echo own > E/own && echo own > S/own && echo own > E/e/own && mkdir S/s2 E/loose && echo own > S/s2/own && echo own > E/loose/own && ln -s E L && ln -s E/gone/.. LG || return 1
+  refuses() { # PULL-ARGS|WHAT THE FOLDER HAS|OWN PLACE
+    local a=${1%%|*} r=${1#*|}; cp "$st" st0.json; ls -RA E S > ls0.txt
+    expect 1 $B $FAST pull $a --delete && grep -qF "is synced with ${r%%|*}: with --delete" err.txt && grep -q "never pushed too; nothing was changed" err.txt || { fail "pull $a --delete: $(cat out.txt err.txt)"; return 1; }
+    [ -z "${r#*|}" ] || grep -qF "its own place ($here/${r#*|})" err.txt || { fail "pull $a --delete gives another place: $(cat err.txt)"; return 1; }
+    cmp -s "$st" st0.json && [ "$(ls -RA E S)" = "$(cat ls0.txt)" ] || { fail "the refused pull $a --delete changed something"; return 1; }
+  }
+  for how in "d --to E|the whole volume|E/d" "d --to E --plan|the whole volume|E/d" "d --to L|the whole volume|E/d" "d --to E --rev HEAD~1|the whole volume|E/d" "d --to E/gone/..|the whole volume|E/d" "d --to E/gone/.. --plan|the whole volume|E/d" "d --to LG --plan|the whole volume|E/d" \
+             "e --to S|/d|" "e --to S --plan|/d|" "d/s --to S|/d|S/s" "d --to E/e|/e|E/d" "e --to E/loose|/loose|E/e" "d/s --to S/s2|/d/s2|S/s" "--to E/e|/e|"; do
+    refuses "$how" || return 1
+  done
+  # (the base isn't known, when recording it failed: the folder is synced all the same)
+  cp "$st" st1.json; python3 -I -c 'import json,sys
+p,e,f=sys.argv[1:]; s=json.load(open(p)); s[e]["base"]=""; s[f].pop("prefix_base"); json.dump(s,open(p,"w"))' "$st" "$here/E" "$here/S" && refuses "d --to E|the whole volume|E/d" && refuses "e --to S|/d|" && cp st1.json "$st" || return 1
+  # (nor which path it has, when an older version wrote its entry: no path is its own then)
+  python3 -I -c 'import json,sys
+p,f=sys.argv[1:]; s=json.load(open(p)); s[f].pop("prefix"); s[f].pop("prefix_base"); json.dump(s,open(p,"w"))' "$st" "$here/S" || return 1
+  cp "$st" st0.json; ls -RA S > ls0.txt
+  for how in "d --to S" "e --to S" "e --to S --plan" "d/s --to S/s"; do
+    expect 1 $B $FAST pull $how --delete && grep -qF "$here/S is synced with a path of the volume, and its entry doesn't say which" err.txt && cmp -s "$st" st0.json && [ "$(ls -RA S)" = "$(cat ls0.txt)" ] || { fail "pull $how --delete, its path not known: $(cat out.txt err.txt)"; return 1; }
+  done
+  cp st1.json "$st" && expect 0 $B status E && expect 0 $B status S || return 1
+  # (a folder that can't be listed may have files; and one that another command pulls into just before this one has it)
+  if [ "$(id -u)" != 0 ]; then
+    chmod 300 S; $B $FAST pull e --to S --delete > out.txt 2> err.txt; rc=$?; chmod 700 S
+    [ $rc = 1 ] && grep -qF "is synced with /d: with --delete" err.txt || { fail "a folder that can't be listed: exit $rc, $(cat err.txt)"; return 1; }
+  else
+    echo "(od2) as root every folder can be listed: that part is skipped"; part=1
+  fi
+  mkdir R1 && echo own > R1/own || return 1
+  SBCLOUD_TEST_PAUSE_BEFORE_LOCK="$PWD/lk" $SBH $FAST pull e --to R1 --delete > r1.out 2> r1.err & pid=$!
+  waitpause lk $pid && expect 0 $B pull d --to R1 || { kill $pid 2> /dev/null; fail "the pull didn't wait before its lock"; return 1; }
+  touch lk.go; wait $pid; rc=$?
+  [ $rc = 1 ] && grep -qF "is synced with /d: with --delete" r1.err && [ "$(ls -A R1 | xargs)" = "k own s" ] || { fail "a folder another command had pulled into: exit $rc, $(ls -A R1 | xargs), $(cat r1.err)"; return 1; }
+  # (what stays allowed)
+  expect 0 $B pull d --to E/new --delete --plan && [ ! -e E/new ] && expect 0 $B pull d --to E/new --delete && [ "$(ls -A E/new | xargs)" = "k s" ] || { fail "a folder that isn't there yet: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B pull d --to G && rm -r G E/new && expect 0 $B pull e --to G --delete && [ "$(ls -A G)" = k ] && [ "$(cat G/k)" = e ] || { fail "a folder that is gone: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B pull d --to E/d --rev HEAD~1 --delete && [ "$(ls -A E/d)" = k ] && [ -e E/own ] || { fail "an older version of d to its own place in E: $(ls -A E E/d | xargs)"; return 1; }
+  echo more > E/d/more && expect 0 $B pull d --to E/d --delete && [ "$(ls -A E/d | xargs)" = "k s" ] && [ -e E/own ] || { fail "d to its own place in E: $(ls -A E E/d | xargs)"; return 1; }
+  expect 0 $B pull d --to S --delete && expect 0 $B pull d --to S --delete && [ "$(ls -A S | xargs)" = "k s" ] || { fail "the path S is synced with: $(ls -A S | xargs)"; return 1; }
+  mkdir U && echo u > U/u && expect 0 $B pull e --to U --delete && [ "$(ls -A U)" = k ] && rm U/k && expect 0 $B pull d --to U --delete && [ "$(ls -A U | xargs)" = "k s" ] || { fail "a folder never synced, then emptied: $(ls -A U | xargs)"; return 1; }
+  expect 0 $B pull --to S --delete && [ "$(ls -A S | xargs)" = "d e f x z" ] || { fail "the whole volume into S: $(ls -A S | xargs)"; return 1; }
+  rm E/f && expect 0 $B pull f --to E/f --delete --plan && [ ! -e E/f ] && expect 0 $B pull f --to E/f --delete && [ "$(cat E/f)" = x ] && [ -e E/own ] || { fail "one file that was missing: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B sync E && expect 0 $B pull --to N && [ "$(ls -A N | xargs)" = "d e f loose own x z" ] || { fail "the volume after a sync: $(ls -A N | xargs)"; return 1; }
+  [ -z "$part" ] || return 78
+}
+itemod3() { # a path, or the whole volume, pulled with --delete into a folder that was never synced and has a synced one in it, or into one
+            # that is synced with another volume: refused before anything is changed, with --plan and when that one's base isn't known. Without --delete, with the inner folder
+            # empty or gone, and into a folder beside it, the pull goes
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
+  local how pid rc part="" st=$HOME/.sb-cloud/$SBCLOUD_NAME.json here; here=$(pwd -P)
+  needhooks || return 1
+  mkdir -p A/e A/g/s P/in Pd && echo e > A/e/k && echo g > A/g/s/k && expect 0 $B push A && expect 0 $B pull --to P/in/E && expect 0 $B pull e --to Pd/S || return 1
+  echo own > P/in/E/own && echo own > P/own && echo own > Pd/S/own || return 1
+  refused() { # PULL-ARGS|THE FOLDER IN IT
+    cp "$st" st0.json; ls -RA P Pd > ls0.txt
+    expect 1 $B $FAST pull ${1%|*} --delete && grep -qF "$here/${1#*|} is a synced folder and lies in $here/" err.txt && grep -q "never pushed too; nothing was changed" err.txt || { fail "pull ${1%|*} --delete: $(cat out.txt err.txt)"; return 1; }
+    cmp -s "$st" st0.json && [ "$(ls -RA P Pd)" = "$(cat ls0.txt)" ] || { fail "the refused pull ${1%|*} --delete changed something"; return 1; }
+  }
+  refusedby() { # WHAT IT SAYS|PULL-ARGS
+    local w=$1; shift
+    expect 1 $B $FAST pull "$@" --delete && grep -qF "$here/$w" err.txt || { fail "pull $* --delete: $(cat out.txt err.txt)"; return 1; }
+  }
+  for how in "d --to P|P/in/E" "d --to P --plan|P/in/E" "--to P|P/in/E" "d --to P/in|P/in/E" "d --to Pd|Pd/S" "e --to Pd|Pd/S"; do refused "$how" || return 1; done
+  # (synced with a path whose base isn't known, and as an older version leaves it, which doesn't say the path)
+  cp "$st" st1.json
+  for how in 'e.pop("prefix_base")' 'e.pop("prefix"); e.pop("prefix_base")'; do
+    python3 -I -c 'import json,sys
+p,f,how=sys.argv[1:]; s=json.load(open(p)); e=s[f]; exec(how); json.dump(s,open(p,"w"))' "$st" "$here/Pd/S" "$how" && refused "d --to Pd|Pd/S" && cp st1.json "$st" || return 1
+  done
+  # (what goes: into a folder beside it, one whose name begins the same, without --delete, and once the inner one is empty or gone)
+  mkdir P/in/E2 P/i && echo u > P/in/E2/u && echo u > P/i/u && expect 0 $B pull d --to P/in/E2 --delete && expect 0 $B pull d --to P/i --delete && [ "$(ls -A P/in/E2)" = k ] && [ "$(ls -A P/i)" = k ] || { fail "a folder beside it: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B pull d --to Pd && [ -e Pd/k ] && [ -e Pd/S/own ] || { fail "without --delete: $(ls -A Pd | xargs)"; return 1; }
+  # (Pd is synced with /d now, and still has the folder of /e in it; one that has its own place in the target goes with it; and
+  #  what a link leads to stays, so it refuses nothing)
+  refused "d --to Pd|Pd/S" || return 1
+  expect 0 $B pull --to H && expect 0 $B pull d --to H/d && echo own > H/d/own && expect 0 $B pull --to H --delete && [ "$(ls -A H/d)" = k ] || { fail "a folder at its own place: $(cat out.txt err.txt)"; return 1; }
+  # (that place counts where the target stays what it is, not when a path's folder becomes a whole one)
+  expect 0 $B pull d --to F && expect 0 $B pull e --to F/e && echo own > F/e/own && expect 1 $B $FAST pull --to F --delete && grep -qF "$here/F/e is a synced folder" err.txt && [ -e F/e/own ] || { fail "a path's folder made whole, with a synced one in it: $(cat out.txt err.txt)"; return 1; }
+  cp "$st" st1.json; python3 -I -c 'import json,sys
+p,f=sys.argv[1:]; s=json.load(open(p)); s[f].pop("prefix"); s[f].pop("prefix_base"); json.dump(s,open(p,"w"))' "$st" "$here/F" && expect 1 $B $FAST pull --to F --delete && grep -qF "$here/F/e is a synced folder" err.txt && [ -e F/e/own ] && cp st1.json "$st" || { fail "the same, its path not known: $(cat out.txt err.txt)"; return 1; }
+  # (a sync of the folder that has it in it goes, with --plan too: it has pushed those files. A pull with --delete doesn't)
+  expect 0 $B pull e --to H/in && expect 0 $B sync H && expect 0 $B pull --to N && echo n > N/n && expect 0 $B push N && expect 1 $B $FAST pull --to H --delete && grep -qF "$here/H/in is a synced folder" err.txt \
+    && expect 0 $B sync H --plan && expect 0 $B sync H && [ "$(cat H/n)" = n ] && [ -e H/in/k ] && echo n2 > N/n && expect 0 $B push N && echo own > H/in/own && expect 0 $B sync H && [ "$(cat H/n H/in/own | xargs)" = "n2 own" ] || { fail "a sync of a folder with a synced one in it: $(cat out.txt err.txt)"; return 1; }
+  mkdir far M && mkdir M/in && expect 0 $B pull e --to M/in/S && mv M/in far/in && ln -s "$here/far/in" M/in && expect 0 $B pull d --to M --delete && [ "$(ls -A M)" = k ] && [ -e far/in/S/k ] || { fail "a folder behind a link: $(cat out.txt err.txt)"; return 1; }
+  mkdir Q && expect 0 $B pull e --to Q/S && rm Q/S/k && echo u > Q/u && expect 0 $B pull d --to Q --delete && [ "$(ls -A Q)" = k ] || { fail "with the inner folder empty: $(cat out.txt err.txt)"; return 1; }
+  # (folders synced with another volume: into one, into a folder in it, into one that has it in it; and a damaged state of that
+  #  volume refuses by name, but not a plan, nor a pull into an empty folder)
+  local v2=$SBCLOUD_NAME-other s2; s2=$HOME/.sb-cloud/$v2.json
+  SBCLOUD_NAME=$v2 expect 0 $B init && mkdir -p B/sub T && echo b > B/sub/b && SBCLOUD_NAME=$v2 expect 0 $B push B && SBCLOUD_NAME=$v2 expect 0 $B pull --to T/V && SBCLOUD_NAME=$v2 expect 0 $B pull sub --to T/W || return 1
+  echo own > T/V/own && echo own > T/V/sub/own && echo own > T/W/own || return 1; cp "$st" st0.json; cp "$s2" st2.json; ls -RA T > ls0.txt
+  for how in "d --to T/V|T/V is synced with the volume $v2" "d --to T/V --plan|T/V is synced with the volume $v2" "--to T/V|T/V is synced with the volume $v2" \
+             "d --to T/V/sub|T/V is synced with the volume $v2" "d --to T/W|T/W is synced with the volume $v2" "d --to T|T/V is a synced folder (with the volume $v2) and lies in"; do
+    expect 1 $B $FAST pull ${how%%|*} --delete && grep -qF "$here/${how#*|}" err.txt && grep -q "with the volume $v2" err.txt && grep -q "never pushed too; nothing was changed" err.txt || { fail "another volume's folder: pull ${how%%|*} --delete: $(cat out.txt err.txt)"; return 1; }
+    cmp -s "$st" st0.json && cmp -s "$s2" st2.json && [ "$(ls -RA T)" = "$(cat ls0.txt)" ] || { fail "the refused pull ${how%%|*} --delete changed something"; return 1; }
+  done
+  mkdir X Y && echo u > X/u && echo '{' > "$s2" && echo '{' > "$HOME/.sb-cloud/._x.json" || return 1   # (the second isn't a volume's)
+  expect 1 $B $FAST pull d --to X --delete && grep -qF "$s2 is damaged" err.txt && [ "$(ls -A X)" = u ] || { fail "another volume's damaged state: $(cat out.txt err.txt)"; return 1; }
+  expect 0 $B pull d --to X --delete --plan && grep -q "the pull would stop: which folders are synced with the volume $v2 isn't known" out.txt err.txt \
+    && $B --json pull d --to X --delete --plan > j.json 2> /dev/null && jget j.json would_refuse | grep -q "the volume $v2 isn't known" && expect 0 $B pull d --to Y --delete || { fail "a plan with another volume's damaged state: $(cat out.txt err.txt)"; return 1; }
+  # (nor does a plan pass over the volume's own list)
+  mv "$st" own.json && echo '{' > "$st" && expect 0 $B pull --to X --delete --plan && grep -qF "the pull would stop: the folder state $st is damaged" out.txt err.txt && [ "$(ls -A X)" = u ] && mv own.json "$st" || { fail "a plan with its own state damaged: $(cat out.txt err.txt)"; return 1; }
+  # (a list that can't be read doesn't hide the others from a plan)
+  mv "$s2" bad.json && cp st2.json "$s2" && cp bad.json "$HOME/.sb-cloud/a.json" && cp bad.json "$HOME/.sb-cloud/zz.json" && expect 1 $B $FAST pull d --to T/V --delete --plan && grep -q "T/V is synced with the volume $v2" err.txt || { fail "a plan with one damaged state and one that says no: $(cat out.txt err.txt)"; return 1; }
+  rm "$HOME/.sb-cloud/a.json" "$HOME/.sb-cloud/zz.json" || return 1
+  # (nor one that is a link to a disk that isn't there, nor what isn't a file, which isn't opened: a pipe would wait for ever)
+  for how in "ln -s $here/away/gone.json" "mkfifo" "mkdir"; do
+    # (the volume's own list too)
+    mv "$st" own.json && $how "$st" || return 1
+    $B $FAST pull d --to X --delete > out.txt 2> err.txt & pid=$!
+    for _ in $(seq 300); do kill -0 $pid 2> /dev/null || break; sleep 0.1; done
+    ! kill $pid 2> /dev/null || { wait $pid; fail "its own state made with $how: the pull waited on it"; return 1; }
+    wait $pid; rc=$?; rm -r "$st"; mv own.json "$st"
+    [ $rc = 1 ] && grep -q "the folder state $st" err.txt && [ "$(ls -A X)" = u ] || { fail "its own state made with $how: exit $rc, $(cat out.txt err.txt)"; return 1; }
+    $how "$HOME/.sb-cloud/odd.json" || return 1
+    $B $FAST pull d --to X --delete > out.txt 2> err.txt & pid=$!
+    for _ in $(seq 300); do kill -0 $pid 2> /dev/null || break; sleep 0.1; done
+    ! kill $pid 2> /dev/null || { wait $pid; fail "a state made with $how: the pull waited on it"; return 1; }
+    wait $pid; rc=$?; rm -r "$HOME/.sb-cloud/odd.json"
+    [ $rc = 1 ] && grep -q "synced with the volume odd isn't known" err.txt && [ "$(ls -A X)" = u ] || { fail "a state made with $how: exit $rc, $(cat out.txt err.txt)"; return 1; }
+  done
+  expect 0 $B pull d --to Y --delete && cp st2.json "$s2" && expect 0 $B pull d --to X --delete && [ "$(ls -A X)" = k ] || { fail "with another volume's state damaged, then whole: $(cat out.txt err.txt)"; return 1; }
+  # (a folder of a volume that a browser wrote; and one that can't be looked into may have files)
+  mkdir -p BV/S && echo own > BV/S/own && python3 -I -c 'import json,sys
+json.dump({sys.argv[2]: {"base": "x", "state_version": 2}}, open(sys.argv[1], "w"))' "$HOME/.sb-cloud/v.abcdefghijklmnopqrstuvwxyz.json" "$here/BV/S" && refusedby "BV/S is a synced folder (with the volume v.abcdefghijklmnopqrstuvwxyz)" d --to BV && rm "$HOME/.sb-cloud/v.abcdefghijklmnopqrstuvwxyz.json" || return 1
+  if [ "$(id -u)" != 0 ]; then
+    mkdir CL && expect 0 $B pull e --to CL/S && chmod 000 CL/S || return 1
+    refusedby "CL/S is a synced folder and lies in" d --to CL; rc=$?; chmod 700 CL/S; [ $rc = 0 ] && [ -e CL/S/k ] || return 1
+    mkdir -p CM/in && expect 0 $B pull e --to CM/in/S && chmod 000 CM/in || return 1
+    refusedby "CM/in/S is a synced folder and lies in" d --to CM; rc=$?; chmod 700 CM/in; [ $rc = 0 ] && [ -e CM/in/S/k ] || return 1
+  else
+    echo "(od3) as root every folder can be looked into: that part is skipped"; part=1
+  fi
+  # (one at its own place in the target, synced with both volumes)
+  expect 0 $B pull --to TB && expect 0 $B pull d --to TB/d && SBCLOUD_NAME=$v2 expect 0 $B pull sub --to TB/d && echo own > TB/d/own && refusedby "TB/d is a synced folder (with the volume $v2)" --to TB && [ -e TB/d/own ] || return 1
+  # (one that another volume's pull puts into the target once this pull has looked, while it is planned)
+  mkdir -p Q1/S && echo own > Q1/S/own && echo own > Q1/own && cp "$st" st0.json || return 1
+  SBCLOUD_TEST_PAUSE_LOOKED="$here/lk" $SBH $FAST pull d --to Q1 --delete > q1.out 2> q1.err & pid=$!
+  waitpause lk $pid && SBCLOUD_NAME=$v2 expect 0 $B pull sub --to Q1/S || { kill $pid 2> /dev/null; wait $pid; fail "the pull didn't wait before its plan"; return 1; }
+  touch lk.go; wait $pid; rc=$?
+  [ $rc = 1 ] && grep -qF "Q1/S is a synced folder (with the volume $v2)" q1.err && [ -e Q1/S/own ] && [ -e Q1/own ] && [ ! -e Q1/k ] && cmp -s "$st" st0.json || { fail "a folder that came into the target meanwhile: exit $rc, $(ls -RA Q1 | xargs), $(cat q1.err)"; return 1; }
+  # (one that comes in at its own place refuses too: the target wasn't synced when the pull began, and that counts, not the entry that
+  #  the pull has made for it since)
+  mkdir -p Q2/s && echo own > Q2/s/own && rm -f lk.* || return 1
+  SBCLOUD_TEST_PAUSE_LOOKED="$here/lk" $SBH $FAST pull g --to Q2 --delete > q2.out 2> q2.err & pid=$!
+  waitpause lk $pid && expect 0 $B pull g/s --to Q2/s || { kill $pid 2> /dev/null; wait $pid; fail "the pull of /g didn't wait before its plan"; return 1; }
+  touch lk.go; wait $pid; rc=$?
+  [ $rc = 1 ] && grep -qF "$here/Q2/s is a synced folder and lies in" q2.err && [ -e Q2/s/own ] || { fail "a folder that came in at its own place meanwhile: exit $rc, $(ls -RA Q2 | xargs), $(cat q2.err)"; return 1; }
+  # (and one that its own volume's pull is just refreshing: its entry is put aside, and it stays a synced folder, also when that
+  #  pull is killed; a sync then merges, and takes nothing as deleted. The other volume's pull, and this one's)
+  local v rf f says
+  for v in "$v2" "$SBCLOUD_NAME"; do
+    if [ "$v" = "$v2" ]; then rf=RF2 f=sub/b says="RF2/d is a synced folder (with the volume $v2) and lies in"; else rf=RF1 f=x says="RF1/d is a synced folder and lies in"; fi
+    expect 0 env SBCLOUD_NAME="$v" $B pull --to $rf/d && echo own > $rf/d/own && rm $rf/d/$f || return 1
+    for how in on kill; do
+      rm -f lk.*; SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_SET_STATE="$here/lk" $SBH pull --to $rf/d > rf.out 2> rf.err & pid=$!
+      waitpause lk $pid || { kill $pid 2> /dev/null; wait $pid; fail "the refresh didn't wait before its entry: $(cat rf.err)"; return 1; }
+      refusedby "$says" d --to $rf && refusedby "$says" d --to $rf --plan || { kill $pid 2> /dev/null; wait $pid; return 1; }
+      if [ $how = on ]; then touch lk.go; wait $pid || { fail "the refresh: $(cat rf.err)"; return 1; }; else kill -9 $pid; wait $pid 2> /dev/null; fi
+      refusedby "$says" d --to $rf && [ "$(cat $rf/d/own)" = own ] || return 1
+    done
+    rm $rf/d/$f && expect 0 env SBCLOUD_NAME="$v" $B sync $rf/d && [ -e $rf/d/$f ] && expect 0 env SBCLOUD_NAME="$v" $B cat $f && expect 0 env SBCLOUD_NAME="$v" $B cat own || { fail "a sync after a killed refresh: $(ls -RA $rf | xargs), $(cat out.txt err.txt)"; return 1; }
+  done
+  # (a folder synced with both goes by the volume of the command: once without --delete, then with it)
+  expect 0 $B pull d --to T/W && expect 0 $B pull d --to T/W --delete && [ "$(ls -A T/W)" = k ] || { fail "a folder synced with both volumes: $(cat out.txt err.txt)"; return 1; }
+  mkdir R && expect 0 $B pull e --to R/S && rm -r R/S && echo u > R/u && expect 0 $B pull d --to R --delete && [ "$(ls -A R)" = k ] || { fail "with the inner folder gone: $(cat out.txt err.txt)"; return 1; }
+  [ -z "$part" ] || return 78
+}
 itemrt23() { # (#1184) a push publishes only with every pack it wrote still stored at its size: one of them removed
              # while the push was paused (the clock unmoved) refuses the publish, exit 3, HEAD unmoved and verifying
   needhooks || return 1
@@ -6316,13 +6497,15 @@ if sys.argv[2]: e["prefix"]=sys.argv[2]
 st[os.path.realpath(sys.argv[1])]=e
 json.dump(st, open(p, "w"))' "$1" "$2"; }
 
-itembh5() { # a pull/base interaction (#1210 final review): a folder registered with no base yet is treated exactly as an
-            # unregistered one. A whole folder with a local file, pull d --delete: the same outcome as into an
+itembh5() { # a pull/base interaction (#1210 final review): a folder registered with its path but no base yet is treated exactly
+            # as an unregistered one, and one whose entry doesn't say the path either is refused with --delete. A folder with a local file, pull d --delete: the same outcome as into an
             # unregistered folder with that file (both stated). One nested in a folder whose base HEAD's list doesn't
             # name: pull d --delete into it exits 1, base-not-in-head, the folder unchanged
   local rcn rcu c
   rm -rf N U && mkdir N U && echo mine > N/local && echo mine > U/local || return 1
   nobase N "" || return 1
+  expect 1 $B pull d --to N --delete && [ "$(ls -A N)" = local ] || { fail "registered with neither path nor base: $(ls -A N | xargs), $(cat err.txt)"; return 1; }
+  nobase N d || return 1
   $B --json pull d --to N --delete > bn.json 2> /dev/null; rcn=$?
   $B --json pull d --to U --delete > bu.json 2> /dev/null; rcu=$?
   local on ou
@@ -6335,7 +6518,7 @@ itembh5() { # a pull/base interaction (#1210 final review): a folder registered 
   bhsetup || return 1
   echo unpublished > A/d/new && nobase A/d d || return 1
   rm -rf A.snap && cp -a A A.snap
-  for c in "pull d --to A/d --delete" "pull d --to A/d"; do
+  for c in "pull d --to A/d --delete" "pull d --to A/d" "pull d --to A/d/gone/.. --delete" "pull d --to A/d/gone/.." "pull d --to A/d/gone/.. --delete --plan"; do
     $B --json $c > bh.json 2> /dev/null; rcn=$?
     [ $rcn = 1 ] && [ "$(jget bh.json error)" = base-not-in-head ] || { fail "$c: exit $rcn, error $(jget bh.json error)"; return 1; }
     diff -r A.snap A > /dev/null || { fail "$c changed the folder"; return 1; }
@@ -7089,6 +7272,7 @@ itemsl1() { # a single file pulled into a synced folder whose base can't be used
 }
 
 itemds1() { # a damaged folder-state file: a whole-folder pull --delete stops with an error before changing anything
+  local was=$HOME; local HOME; ownstate "$was" || { fail "couldn't make the row's HOME"; return 1; }
   local rc st
   echo local > A/localonly && rm -rf A.snap && cp -a A A.snap
   st=~/.sb-cloud/$SBCLOUD_NAME.json
@@ -8253,7 +8437,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 xc1 od1}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -8265,4 +8449,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 xc1 od1})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1})"

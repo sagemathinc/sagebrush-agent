@@ -93,18 +93,41 @@ impl Guarded {
 }
 
 /// Tests, hooks build only: SBCLOUD_TEST_FAIL_READ=<pack id prefix> makes every read of such a pack fail, as a network
-/// error would.
+/// error would. `any@N`: only the command's Nth read of a pack, whichever that is, and stderr says that it did.
 #[cfg(feature = "test-index-hooks")]
 fn injected_read_failure(tpe: FileType, id: &Id) -> RusticResult<()> {
-    match std::env::var("SBCLOUD_TEST_FAIL_READ") {
-        Ok(p) if tpe == FileType::Pack && !p.is_empty() && id.to_hex().starts_with(p.as_str()) =>
-            Err(RusticError::new(rustic_core::ErrorKind::Backend, "injected read failure (a test)")),
-        _ => Ok(()),
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let fails = match std::env::var("SBCLOUD_TEST_FAIL_READ") {
+        Ok(p) if tpe == FileType::Pack && !p.is_empty() => match p.strip_prefix("any@") {
+            Some(n) => n.parse() == Ok(READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1),
+            None => id.to_hex().starts_with(p.as_str()),
+        },
+        _ => false,
+    };
+    if !fails {
+        return Ok(());
     }
+    crate::say_err(&format!("(test: a read of pack {} fails)", &id.to_hex()[..8]));
+    Err(RusticError::new(rustic_core::ErrorKind::Backend, "injected read failure (a test)"))
 }
 #[cfg(not(feature = "test-index-hooks"))]
 fn injected_read_failure(_: FileType, _: &Id) -> RusticResult<()> {
     Ok(())
+}
+
+/// The error of this process's last failed read of a pack: the library passes over one while a backup compares with its parent.
+static FAILED_READ: Mutex<Option<String>> = Mutex::new(None);
+
+/// Takes the last failed read's error (see [`FAILED_READ`]).
+pub(crate) fn take_failed_read() -> Option<String> {
+    FAILED_READ.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn noted<T>(tpe: FileType, r: RusticResult<T>) -> RusticResult<T> {
+    if let (Err(e), FileType::Pack) = (&r, tpe) {
+        *FAILED_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+    }
+    r
 }
 
 impl ReadBackend for Guarded {
@@ -121,12 +144,10 @@ impl ReadBackend for Guarded {
         Ok(filter_index_ids(all, INDEX_ALLOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref()))
     }
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<bytes::Bytes> {
-        injected_read_failure(tpe, id)?;
-        self.inner.read_full(tpe, id)
+        noted(tpe, injected_read_failure(tpe, id).and_then(|()| self.inner.read_full(tpe, id)))
     }
     fn read_partial(&self, tpe: FileType, id: &Id, cacheable: bool, offset: u32, length: u32) -> RusticResult<bytes::Bytes> {
-        injected_read_failure(tpe, id)?;
-        self.inner.read_partial(tpe, id, cacheable, offset, length)
+        noted(tpe, injected_read_failure(tpe, id).and_then(|()| self.inner.read_partial(tpe, id, cacheable, offset, length)))
     }
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
         self.inner.warmup_path(tpe, id)

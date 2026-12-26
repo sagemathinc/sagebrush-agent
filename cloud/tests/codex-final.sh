@@ -1852,7 +1852,7 @@ fakecreds() { printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\
 # dropper N KIND [SKIP]: a relay in front of the S3 server (DROPPER, its port in dropper.port) that closes the connection on N
 # requests of KIND for the volume's HEAD (-1: all) once it has the request, unanswered; SKIP: after that many of them.
 # KIND: r (a read, S3's HEAD or GET), g (a GET), w (a write), a (a write that is done, only its answer is lost), s (a GET, but its answer stops one byte before the end and the
-# connection stays open).
+# connection stays open), p (a GET of a pack, instead of requests for HEAD).
 # dropper.seen has one line per request for HEAD: r, g or w (r: S3's HEAD), and "dropped" or "relayed"
 dropper() { rm -f dropper.port dropper.seen; touch dropper.seen; python3 - "$1" "$2" "${3:-0}" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > dropper.port 2>/dev/null <<'PYD' &
 import os, re, socket, sys, threading
@@ -1882,9 +1882,9 @@ def serve(c):
     try:
         while (b := c.recv(65536)):
             # (HTTP/1.1: the next request comes only after the last answer, so a request starts what is read)
-            m = re.match(rb"(HEAD|GET|PUT) [^ ?]*/HEAD[ ?]", b)
+            m = re.match(rb"(GET) [^ ?]*/data/[0-9a-f/]+[ ?]" if kind == "p" else rb"(HEAD|GET|PUT) [^ ?]*/HEAD[ ?]", b)
             if m:
-                k = {b"HEAD": "r", b"GET": "g", b"PUT": "w"}[m[1]]
+                k = "p" if kind == "p" else {b"HEAD": "r", b"GET": "g", b"PUT": "w"}[m[1]]
                 with lock:
                     drop = (k == kind or kind in "rs" and k == "g" or kind == "a" and k == "w") and left != 0
                     if drop and skip: skip -= 1; drop = False
@@ -6047,6 +6047,76 @@ itemow2() { # an older CLI's push after a prune finished: it publishes, and HEAD
   verified A
 }
 
+# a read that fails doesn't mean "it isn't there": each command, with its 1st, 2nd, 3rd... read of a pack failing once (by a client
+# whose cache can't be used), stops with an error about that read, HEAD unchanged, and gives no other reason. The one exception: a
+# push's backup that can't read one of the folders of its base down to S reads the files again, and ends as it does without the failure
+# (the folders for them, and in hm the home of that client; HEAD and TRASH are kept to go back to)
+readsfail_start() {
+  local hm="$PWD/hm" n
+  mkdir -p A/p/q && echo side > A/p/side && echo f > A/p/q/f && echo z > A/z && expect 0 $B push A && expect 0 $B rm x && rm A/x && expect 0 $B sync A && echo newer > A/x && expect 0 $B push A && expect 0 $B rm z || return 1
+  mkdir -p "$hm" && chmod 700 "$hm" && HOME="$hm" expect 0 $B pull --to V || return 1
+  for n in S E M Z; do HOME="$hm" expect 0 $B pull p/q --to $n || return 1; done
+  # (S has a new file, E no change, M only a new mode, and Z is empty now; V, the whole volume, lacks a file, and HEAD's snapshot is an rm's,
+  #  which has no summary, so its files are counted)
+  echo mine > S/mine; chmod 600 M/f; rm Z/f V/p/side; rm -rf "$hm/.cache/rustic" && : > "$hm/.cache/rustic" && s3 get HEAD > head.was && s3 get TRASH > trash.was || return 1
+}
+# (HEAD's files: contents, sizes, times and modes)
+held() { rm -rf got; expect 0 $B pull --to got && listing got | grep -v '^\. ' && ls -lR got; }
+# $@: the commands
+readsfail() {
+  needhooks && readsfail_start || return 1
+  local hm="$PWD/hm" how n rc hit good
+  for how; do
+    rm -rf h1 && cp -a "$hm" h1 && HOME="$PWD/h1" $SBH $how > lk.good 2> lk.err; rc=$?
+    [ $rc = $([ "$how" = "restore x" ] && echo 1 || echo 0) ] || { fail "$how exited $rc: $(tail -n 2 lk.err)"; return 1; }
+    held > want.txt || { cat want.txt; return 1; }
+    hit=0; good=0
+    for n in $(seq 200); do
+      s3 put HEAD head.was && s3 put TRASH trash.was && rm -rf h1 && cp -a "$hm" h1 || return 1
+      HOME="$PWD/h1" SBCLOUD_TEST_FAIL_READ=any@$n $SBH $how > lk.out 2> lk.err; rc=$?
+      grep -q "^(test: a read of pack" lk.err || break
+      hit=$((hit + 1))
+      if [ $rc != 0 ]; then
+        cmp -s head.was <(s3 get HEAD) || { fail "$how, read $n failing, exited $rc and moved HEAD: $(tail -n 2 lk.err)"; return 1; }
+        [ $rc = 1 ] && grep -q "injected read failure" lk.err || { fail "$how, read $n failing, exited $rc and doesn't say so: $(cat lk.err)"; return 1; }
+        continue
+      fi
+      good=$((good + 1))
+      [ "$how" != "restore x" ] || { fail "$how, read $n failing, ended with 0, though x is in HEAD"; return 1; }
+      case $how in
+        log*|*--plan) cmp -s lk.good lk.out || { fail "$how, read $n failing, says: $(cat lk.out)"; return 1; } ;;
+        status*) [ "$(grep -o "^  [-+M] /.*\|; some files deleted" lk.good)" = "$(grep -o "^  [-+M] /.*\|; some files deleted" lk.out)" ] || { fail "$how, read $n failing, says: $(cat lk.out)"; return 1; } ;;
+        *) held > now.txt && cmp -s want.txt now.txt || { fail "$how, read $n failing, exited 0, and HEAD isn't what it should be: $(diff want.txt now.txt)"; return 1; } ;;
+      esac
+    done
+    [ $hit -ge 2 ] && [ $n -lt 200 ] || { fail "$how: only $hit reads failed, or it never ended"; return 1; }
+    # (the folders the backup of a push, or of a sync with changes, opens in its base: 4 down to p/q; d too for the whole volume; only the
+    #  topmost for Z, which is empty. --fast-sync: a failed read of its shortcut (4 more) proves nothing, and isn't one of the comparison that is made then)
+    case $how in "push S"|"sync S"|"sync M") n=4 ;; "sync V") n=5 ;; --fast*) n=9 ;; "push Z") n=1 ;; *) n=0 ;; esac
+    [ $good = $n ] || { fail "$how ended with 0 after $good different failed reads, not $n"; return 1; }
+    echo "($ITEM) $how: each of its $hit reads failed once, $good of them made up for"
+    s3 put HEAD head.was && s3 put TRASH trash.was || return 1
+  done
+}
+itemlk1() { readsfail "push S" "push Z" "sync S"; }
+itemlk2() { readsfail "sync E" "sync M" "rm p/side" "restore x" "status S" "log x" "log none"; }
+itemlk3() { readsfail "status V" "sync V" "--fast-sync sync V" "push V --plan" "push S --plan"; }
+itemlk4() { # a read of a pack whose connection drops, and that is answered when it is made again, isn't a failed one: the same answers
+  needhooks && readsfail_start || return 1
+  grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS" || { echo "(lk4) needs a local S3 server: skipped"; return 77; }
+  local how n
+  for how in "status S" "status V" "push V --plan"; do
+    rm -rf h1 && cp -a hm h1 && HOME="$PWD/h1" expect 0 $SBH $how && cp out.txt lk.good || return 1
+    for n in $(seq 0 99); do
+      rm -rf h1 && cp -a hm h1 && HOME="$PWD/h1" dropped 1 p $n 0 $how || return 1
+      grep -q "p dropped" dropper.seen || break
+      cmp -s lk.good out.txt || { fail "$how, read $((n + 1)) dropped once, says: $(cat out.txt)"; return 1; }
+    done
+    [ $n -ge 5 ] && [ $n -lt 99 ] || { fail "$how: only $n reads dropped, or it never ended"; return 1; }
+    echo "(lk4) $how: each of its $n reads dropped once"
+  done
+}
+
 itemxc1() { # a command ends with its own exit code each time, though threads of the network client still run by then (a refused one aborted,
             # 134, in up to half of such runs): 160 pushes that have to end with 5, eight at a time; then 40 that succeed
   local rc
@@ -8901,7 +8971,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 sx1 sx2 sx3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 sx1 sx2 sx3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -8913,4 +8983,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 sx1 sx2 sx3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 sx1 sx2 sx3})"

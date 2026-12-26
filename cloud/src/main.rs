@@ -1244,7 +1244,8 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
             return Ok(Published::Lost);
         }
         if let Some(gone) = first_gone([&b.snapshot, &new.snapshot], |i| repair::snapshot_exists(s, i))? {
-            return not_again(format!("snapshot {} is gone: HEAD isn't retried", short(gone)));
+            // (the version it began from, or this command's own, which then isn't stored any more)
+            return not_again(if gone == new.snapshot { GONE.into() } else { format!("snapshot {}, which HEAD names, is gone: HEAD isn't retried", short(gone)) });
         }
         let listed = repo_index_ids(s)?;
         if let Some(gone) = mine.iter().find(|i| !listed.contains(i)) {
@@ -1270,6 +1271,14 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         etag = cur.etag;
     }
     unreachable!("the loop returns on its last attempt")
+}
+
+/// Why a publish is refused whose own snapshot is gone: the one refusal that can't say that it is stored.
+const GONE: &str = "the snapshot this command wrote is gone: HEAD isn't retried";
+
+/// The end of a refusal's text: what became of the command's snapshot, `id`.
+fn not_head(why: &str, id: &str) -> String {
+    format!("{why}: snapshot {} is {}", short(id), if why == GONE { "not HEAD" } else { "stored but is not HEAD" })
 }
 
 /// The first of `ids` that isn't `there`. They are asked for one after the other, and none after the first that is gone: its
@@ -3892,7 +3901,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id))))),
         Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!(
-            "{why}: snapshot {} is not HEAD. Push again.", short(&id))))),
+            "{}. {}", not_head(&why, &id), if reason == StaleReason::Moved { "Run sync." } else { "Push again." })))),
     };
     record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out)?;
     report_skips(out);
@@ -6346,7 +6355,7 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let new = match publish_head(s, new, h, out)? {
         Published::Head(new) => new,
         Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
-        Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!("{why}: snapshot {} is not HEAD. Retry.", short(&id))))),
+        Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!("{}. Retry.", not_head(&why, &id))))),
     };
     // (a sub-path push records its folder's base next)
     if tag != "push-subtree" {
@@ -8231,7 +8240,13 @@ fn main() {
         if check {
             if let Ok(HeadRef { head: Some(h), .. }) = c.head() {
                 if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
-                    return Err(absent_snapshot(&h).into());
+                    // (the HEAD the command began from: another version may be there by now, and this one's snapshot
+                    //  removed since. Asked only here, so a command that couldn't read HEAD doesn't try again)
+                    let now = read_head_inner(&c.op).ok().and_then(|n| n.head).filter(|n| n.snapshot != h.snapshot);
+                    match now {
+                        Some(n) if repair::snapshot_exists(c, &n.snapshot).unwrap_or(true) => {}
+                        now => return Err(absent_snapshot(now.as_ref().unwrap_or(h)).into()),
+                    }
                 }
             }
         }

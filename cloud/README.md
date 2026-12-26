@@ -66,6 +66,8 @@ single object) is unchanged:
 - A final `{"phase": "done", "exit_code", "bytes", "head": {"generation", "snapshot"}}` names the HEAD the command
   ended with: the new one after a push or sync, the one it began from on a refusal (exit 3), also when another one was seen since:
   `status` says which HEAD is there now. A `push --keep-both` that stops after its merge was committed names the merge.
+  `head` is left out when there was none to begin from, or the command looked at it in another way: a volume's first push that stops,
+  a `repair-head` that refuses.
 - That line is missing when the program was killed or stderr couldn't be written. Go by the program's own exit code.
 
 `SBCLOUD_HOST=<id>` sets the host id sb-cloud records: in HEAD (`host`), the `bases/` records, the Trash, and the names
@@ -91,7 +93,8 @@ program needn't read the text:
   which a prune may delete it. Nobody need have changed anything: run the same command again. A command that needs that
   long for its upload alone says `age` every time, so a program should give up after a few tries. When this was the volume's first
   push, its version is stored and no HEAD names it, so the next command says exit 5: `repair-head` shows that version, and
-  `repair-head --apply --snapshot <id>` takes it; then `sync` the folder.
+  `repair-head --apply --snapshot <id>` takes it; then `sync` the folder. (If another first push won meanwhile, there is a HEAD, and
+  the next push says what to do.)
 - `other`: only the text says what. Data the command wrote, loaded or reuses isn't stored any more or can't be shown to be, HEAD
   couldn't be read again or its list of index files was written anew at every try, with no other version seen, or the folder changed
   while a merge was made (HEAD has the merge by then). Do as for `moved`.
@@ -513,8 +516,8 @@ These are the hub's commands (#1082): a VM never runs them.
 
 **Index files are retired, then deleted, in that order.** A prune writes its new index files, moves HEAD's index list
 to them by compare-and-swap, and deletes the old ones only if that compare-and-swap won; if HEAD moved meanwhile, it
-deletes no index file in that run. A push publishes only while every index file it loaded is still listed and still in
-HEAD's list, so no order of a prune and a push leaves a HEAD naming a removed index file.
+deletes no index file in that run (kept as `head-moved`, or `head-unread` when HEAD couldn't be read again). A push
+publishes only while every index file it loaded is still listed and still in HEAD's list, so no order of a prune and a push leaves a HEAD naming a removed index file.
 
 **Packs go last, and only those nothing names.** Right before its pack deletes, a prune lists `index/` again and reads
 HEAD again. An index file written since it planned (a push's, or an add-only repair's) is read, and every pack it names

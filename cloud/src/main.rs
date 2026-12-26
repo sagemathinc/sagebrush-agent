@@ -1904,6 +1904,85 @@ fn lock_folder(_: &Conf, dir: &Path) -> Result<FolderLock> {
     Ok(FolderLock { file: None, dir: dir.to_path_buf() })
 }
 
+/// The file `~/.sb-cloud/locks/<hash of the folder's path>.<kind>` (see [`writing_in`]).
+#[cfg(unix)]
+fn mark_file(c: &Conf, dir: &Path, kind: &str) -> PathBuf {
+    state_path(c).with_file_name("locks").join(format!("{}.{kind}", folder_id(dir)))
+}
+
+/// Says, as long as the result lives, that this pull writes into `dir`, and with `delete` that it removes files there too: for a
+/// pull of another folder, in this one or that this one is in ([`none_writing_in`], [`none_deleting_above`]), of any volume. Each
+/// says so first and looks second, so at least one of two sees the other. (Locks, gone with the process, even killed)
+#[cfg(unix)]
+fn writing_in(c: &Conf, dir: &Path, delete: bool) -> Result<Vec<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    ["pull", "delete"].into_iter().take(if delete { 2 } else { 1 }).map(|kind| {
+        let l = mark_file(c, dir, kind);
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+            .open(&l).with_context(|| format!("can't open {}", l.display()))?;
+        // (no other pull has it, since the folder is locked: at most one that looks, for a moment)
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            bail!("can't lock {}: {}", l.display(), std::io::Error::last_os_error());
+        }
+        Ok(f)
+    }).collect()
+}
+#[cfg(not(unix))]
+fn writing_in(_: &Conf, _: &Path, _: bool) -> Result<Vec<std::fs::File>> {
+    Ok(vec![])
+}
+
+/// Whether a pull says so of `dir` ([`writing_in`]). One that can't be looked at is an error.
+#[cfg(unix)]
+fn is_marked(c: &Conf, dir: &Path, kind: &str) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let l = mark_file(c, dir, kind);
+    let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&l) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("can't open {}", l.display())),
+    };
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(true) } else { Err(e).with_context(|| format!("can't lock {}", l.display())) }
+}
+#[cfg(not(unix))]
+fn is_marked(_: &Conf, _: &Path, _: &str) -> Result<bool> {
+    Ok(false)
+}
+
+/// Refuses a pull into `dir` while another one removes files in a folder that `dir` is in: what this one writes could go too.
+fn none_deleting_above(c: &Conf, dir: &Path) -> Result<()> {
+    for above in dir.ancestors().skip(1) {
+        if is_marked(c, above, "delete")? {
+            return Err(Busy(format!("another sb-cloud command is making {} equal to a version and removes the other files in it, so what is pulled into {} now \
+                                     could go too; nothing was changed. Wait for it to finish, then run this again", above.display(), dir.display())).into());
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a pull that removes files in `dir` while another one writes into a folder in it, of any volume (each has its entry
+/// before it looks). What a list that can't be read has isn't known: [`not_anothers`] refuses for one.
+fn none_writing_in(c: &Conf, dir: &Path) -> Result<()> {
+    let own = load_state_at(&state_path(c))?;
+    let (others, _) = others_folders(c);
+    for k in own.keys().chain(others.keys()) {
+        let p = Path::new(k);
+        if p != dir && p.starts_with(dir) && is_marked(c, p, "pull")? {
+            return Err(Busy(format!("another sb-cloud command is pulling into {k}, which lies in {}, and this one would remove what it writes there; \
+                                     nothing was changed. Wait for it to finish, then run this again", dir.display())).into());
+        }
+    }
+    Ok(())
+}
+
 /// A folder that another command has locked ([`lock_folder`]).
 #[derive(Debug)]
 struct Busy(String);
@@ -5276,6 +5355,10 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if held.is_some() && delete && at.exists() && !is_empty(&at) {
             not_anothers(s.c, &at, rel, plan, sync, None)?;
         }
+        // (before a folder is made here. It is looked at again before the first file is written)
+        if !plan {
+            none_deleting_above(s.c, &at)?;
+        }
         // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
         //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
         //  It records no base, so push, sync and status refuse it instead of taking it for the whole volume. A single file
@@ -5403,17 +5486,36 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         }
     };
     let refused = std::cell::Cell::new(false);
+    let writing = std::cell::RefCell::new(vec![]);
     let first_write = || -> Result<()> {
         same_yet(["planned", "planned"]).inspect_err(|_| refused.set(true))?;
-        // (once more, the states read again: another command may have pulled into a folder in this one while this pull was planned.
-        //  Only the target is locked, so one that does so from here on isn't seen)
-        if let Some(d) = here.filter(|d| delete && node.is_dir() && !is_empty(&d.path)) {
-            not_anothers(s.c, &d.path, rel, plan, sync, Some(&before)).inspect_err(|_| refused.set(true))?;
+        let Some(d) = here else { return Ok(()) };
+        // (until this pull ends, also for one that begins in this folder, or in one that this one is in, from here on)
+        *writing.borrow_mut() = writing_in(s.c, &d.path, delete).inspect_err(|_| refused.set(true))?;
+        // (once more, the states read again: another command may have pulled into a folder in this one while this pull was planned)
+        if delete {
+            if !is_empty(&d.path) {
+                not_anothers(s.c, &d.path, rel, plan, sync, Some(&before)).inspect_err(|_| refused.set(true))?;
+            }
+            none_writing_in(s.c, &d.path).inspect_err(|_| refused.set(true))?;
         }
-        match here {
-            Some(d) if late => put_aside(s.c, &d.path, rel, before.as_ref()),
-            _ => Ok(()),
+        let entry = if late { raw_state(s.c, &d.path).inspect_err(|_| refused.set(true))? } else { None };
+        if late {
+            put_aside(s.c, &d.path, rel, before.as_ref())?;
         }
+        #[cfg(feature = "test-index-hooks")]
+        test_pause("SBCLOUD_TEST_PAUSE_ENTERED");
+        // (with the entry there, which one that removes files looks for)
+        if let Err(e) = none_deleting_above(s.c, &d.path) {
+            refused.set(true);
+            if late {
+                put_state_back(s.c, &d.path, entry).map_err(|u| anyhow!("{e:#}; and the folder's state couldn't be put back as it was: {u:#}"))?;
+            }
+            return Err(e);
+        }
+        #[cfg(feature = "test-index-hooks")]
+        test_pause("SBCLOUD_TEST_PAUSE_FIRST_WRITE");
+        Ok(())
     };
     // (files may be in it from here on: only a refusal that wrote nothing takes the mark back, never a panic)
     if let Some(mark) = mark.as_mut() {

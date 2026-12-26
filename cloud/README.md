@@ -792,5 +792,6 @@ The old gcc-13 comes from Ubuntu's snapshot service, checked by hash. No copy of
 
 The workflow `cloud-release` does this twice for a commit of `main`, compares the two, and gives the program with its SHA-256. The program is kept
 for 7 days only. For a commit that others are to use, add its line to `cloud/static-sha256` (a PR), which stays: that is what a rebuild is
-compared with. The static program uses mimalloc, since musl's allocator makes a push much slower. It needs more memory than the normal
+compared with. Its Linux arm64 and macOS programs are built once only, so for those nothing shows that a rebuild gives the same bytes, and they
+have no line there. The static program uses mimalloc, since musl's allocator makes a push much slower. It needs more memory than the normal
 build: about 0.8 GB at most for a push and 1.0 GB for a pull of 20,000 small files and 600 MB, instead of 0.5 and 0.7 GB.

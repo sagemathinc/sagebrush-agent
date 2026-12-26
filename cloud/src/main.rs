@@ -1920,7 +1920,7 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     let key = dir.to_string_lossy().to_string();
     let p = state_path(c);
     private_dir(p.parent().unwrap())?;
-    let client = load_state_checked(c)?.get(&key).map(|o| o.client.clone()).filter(|x| !x.is_empty());
+    let client = load_state_at(&state_path(c))?.get(&key).map(|o| o.client.clone()).filter(|x| !x.is_empty());
     // (an entry that was taken out for a pull keeps its own id, so its record in the registry is replaced, not added to)
     f.client = client.or_else(|| Some(std::mem::take(&mut f.client)).filter(|x| !x.is_empty())).unwrap_or_else(|| {
         let mut b = [0u8; 16];
@@ -4745,8 +4745,8 @@ impl Marked<'_> {
         //  disk's, and a sync refuses either)
         let other = !self.fresh && self.was.as_ref().map_or_else(|| self.dir.exists(), |was| other_there(was) && !(fail_on_empty() && is_empty(&self.dir)));
         if other && self.before.is_some() {
-            // (nor kept as one that this pull was changing)
-            if load_state_at(&state_path(self.c)).is_ok_and(|s| s.get(&*self.dir.to_string_lossy()).is_some_and(|f| f.aside)) {
+            // (nor kept as one that this pull was changing, nor marked as a path's if it was as one never synced)
+            if self.before.as_ref().is_some_and(|e| e.get("aside").is_some_and(|a| a == true)) || is_aside(self.c, &self.dir) {
                 let _ = drop_state(self.c, &self.dir);
             }
             return Err(Another(format!("another folder is at {} now: it isn't recorded as synced", self.dir.display())).into());
@@ -4776,13 +4776,20 @@ fn forget(c: &Conf, dir: &Path, rel: &str, before: Option<&FolderState>) -> Resu
     set_state(c, dir, FolderState { base: NO_BASE.into(), prefix, ..Default::default() })
 }
 
-/// [`forget`] for a pull that is about to change the folder: one of the whole volume keeps an entry that says so
-/// ([`FolderState::aside`]), until the pull records it as synced or puts back what the state had.
+/// Whether `dir`'s entry is one that a pull has marked ([`put_aside`]).
+fn is_aside(c: &Conf, dir: &Path) -> bool {
+    load_state_at(&state_path(c)).is_ok_and(|s| s.get(&*dir.to_string_lossy()).is_some_and(|f| f.aside))
+}
+
+/// [`forget`] for a pull that is about to change the folder: one of the whole volume, or that this makes one, keeps or gets an
+/// entry that says so ([`FolderState::aside`]), until the pull records it as synced or puts back what the state had.
 fn put_aside(c: &Conf, dir: &Path, rel: &str, before: Option<&FolderState>) -> Result<()> {
-    match before.filter(|f| rel.is_empty() && !is_partial(f)) {
-        Some(f) => put_entry(c, dir, Some(serde_json::to_value(FolderState { client: f.client.clone(), state_version: STATE_VERSION, aside: true, ..Default::default() })?)),
-        None => forget(c, dir, rel, before),
+    if !rel.is_empty() || before.is_some_and(is_partial) {
+        return forget(c, dir, rel, before);
     }
+    // (the folder's id stays, that of an earlier pull that stopped too)
+    let client = load_state_at(&state_path(c))?.remove(&*dir.to_string_lossy()).map(|f| f.client).unwrap_or_default();
+    put_entry(c, dir, Some(serde_json::to_value(FolderState { client, state_version: STATE_VERSION, aside: true, ..Default::default() })?))
 }
 
 /// Records a version that has what was read from the folder: for one that is gone too, or can't be looked at, or, with
@@ -5096,6 +5103,10 @@ fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, 
         done = stopped::<Stale>(s.c, &here, "", was, done.map(Ok)).map(|_| ());
     } else if let (Some((here, _)), Err(_)) = (&here, &done) {
         mkdir_race_hook("stopped", &here.path);
+        // (files were written, so the mark stays, see below: not on another folder)
+        if other_there(here) && !(fail_on_empty() && is_empty(&here.path)) && is_aside(s.c, &here.path) {
+            let _ = drop_state(s.c, &here.path);
+        }
     }
     made.clean();
     match (done, mark.as_mut().filter(|mark| !mark.keep).map_or(Ok(()), |mark| mark.undo())) {
@@ -5341,7 +5352,15 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     //  there is a deletion, and an older version's files are edits. Any other base stays: a sync that stopped half-way in an
     //  unchanged folder then merges three-way without conflicts. A file that was missing before the pull is still a deletion
     //  there)
-    let late = !plan && rel.is_empty() && mark.is_none() && before.as_ref().is_some_and(|f| rev.is_some() || f.base == version);
+    // (a folder never synced is marked then too: it is a synced folder from its first file on, though this has no version of it yet)
+    let late = !plan && rel.is_empty() && mark.is_none() && before.as_ref().is_none_or(|f| rev.is_some() || f.base == version);
+    // (and not any more when it was empty and still is, unless an earlier pull left it so)
+    let first = late && before.is_none() && here.is_some_and(|d| raw_state(s.c, &d.path).is_ok_and(|e| e.is_none()));
+    let unmark = || {
+        if let Some(d) = here.filter(|_| first && untouched()) {
+            let _ = drop_state(s.c, &d.path);
+        }
+    };
     let refused = std::cell::Cell::new(false);
     let first_write = || -> Result<()> {
         same_yet(["planned", "planned"]).inspect_err(|_| refused.set(true))?;
@@ -5372,6 +5391,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if let Some(mark) = mark.as_mut() {
             mark.keep = false;
         }
+        unmark();
     }
     let (counts, bytes, stamp) = restored?;
     out.put("restore_files", counts);
@@ -5404,6 +5424,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if let Some(mark) = mark.as_mut().filter(|_| untouched()) {
             mark.keep = false;
         }
+        unmark();
         return Err(e);
     }
     if plan {

@@ -10,10 +10,10 @@ import { checkTree, rustFiles, violations } from "../scripts/scrub-gate.mjs";
 const F = "cloud/src/a.rs";
 // (the two helpers every inventory needs, as the tree has them)
 const HELPERS = `pub(crate) fn say_err(line: &str) {
-    eprintln!("{}", redact::scrub(line)); // scrub-gate: say-err
+    let _ = writeln!(std::io::stderr(), "{}", redact::scrub(line)); // scrub-gate: say-err
 }
 pub(crate) fn say_out(line: &str) {
-    println!("{}", redact::scrub(line)); // scrub-gate: say-out
+    let said = writeln!(std::io::stdout(), "{}", redact::scrub(line)); // scrub-gate: say-out
 }
 `;
 const site = (id, treatment, extra = {}) => ({ id, file: F, treatment, why: "a reviewed reason for this site", coverage: ["row:x"], ...extra });
@@ -91,7 +91,7 @@ fn s() -> &'static str { "http://x//y" }
   passes(src, [site("s", "scrubbed"), site("t", "scrubbed"), site("h", "scrubbed")]);
 });
 
-test("a print macro anywhere but the two helpers, by its bare name", () => {
+test("a print macro anywhere, by its bare name", () => {
   for (const line of [
     `    eprintln!("x {e}");`,
     `    println!("{}", redact::scrub(x));`,
@@ -103,9 +103,10 @@ test("a print macro anywhere but the two helpers, by its bare name", () => {
     `use std::eprintln as say;`,
     `use std::eprintln as e;`,
     `macro_rules! p { ($x:expr) => { eprintln!("{}", $x) } }`,
-  ]) flags(`fn f() {\n${line}\n}\n`, [], /print macro outside the two helpers/);
-  // (marked as scrubbed does not let a print macro through: only the helpers may print)
-  flags(`fn f() {\n    eprintln!("{}", redact::scrub(x)); // scrub-gate: s\n}\n`, S(), /print macro outside the two helpers/);
+  ]) flags(`fn f() {\n${line}\n}\n`, [], /a print macro/);
+  // (no mark lets a print macro through)
+  flags(`fn f() {\n    eprintln!("{}", redact::scrub(x)); // scrub-gate: s\n}\n`, S(), /a print macro/);
+  flags(`fn f() {\n    eprintln!("{}", redact::scrub(x)); // scrub-gate: h3\n}\n`, [site("h3", "helper")], /a print macro/);
 });
 
 test("any mention of stdout or stderr, a raw descriptor or a raw write, with no marker", () => {
@@ -271,9 +272,16 @@ test("a single scrubbed-marked write to a handle is held to the rule", () => {
 });
 
 test("the helpers: exactly two, each exactly the scrubbed form", () => {
-  flags(`fn third(l: &str) {\n    eprintln!("{}", redact::scrub(l)); // scrub-gate: h3\n}\n`, [site("h3", "helper")], /not exactly two/);
-  const bad = { [F]: HELPERS.replace(`eprintln!("{}", redact::scrub(line));`, `eprintln!("{} {}", redact::scrub(line), more);`) };
-  assert.ok(violations(bad, { sites: BASE }).some((x) => /a helper that isn't exactly/.test(x)));
+  flags(`fn third(l: &str) {\n    let _ = writeln!(std::io::stderr(), "{}", redact::scrub(l)); // scrub-gate: h3\n}\n`, [site("h3", "helper")], /not exactly two/);
+  for (const [was, now] of [
+    [`"{}", redact::scrub(line)); // scrub-gate: say-err`, `"{} {}", redact::scrub(line), more); // scrub-gate: say-err`],
+    [`"{}", redact::scrub(line)); // scrub-gate: say-out`, `"{}", line); // scrub-gate: say-out`],
+    [`let _ = writeln!(std::io::stderr(), "{}", redact::scrub(line));`, `eprintln!("{}", redact::scrub(line));`],
+    [`let said = writeln!(std::io::stdout(),`, `let _ = writeln!(std::io::stdout(),`],
+  ]) {
+    assert.ok(HELPERS.includes(was), was);
+    assert.ok(violations({ [F]: HELPERS.replace(was, now) }, { sites: BASE }).some((x) => /a helper that isn't exactly/.test(x)), now);
+  }
   const one = { [F]: HELPERS.replace(" // scrub-gate: say-out", "") };
   assert.ok(violations(one, { sites: BASE }).some((x) => /not exactly two/.test(x)));
 });
@@ -298,7 +306,7 @@ test("one reviewed site per id, and a raw site bound to its exact code", () => {
   // (the raw site changed, the inventory not)
   flags(`fn f() {\n    std::io::stdout().write_all(&secret_bytes)?; // scrub-gate: b\n}\n`, B, /isn't the code the inventory allows/);
   // (another statement on the exception's line is read like any other)
-  flags(`fn f() {\n    std::io::stdout().write_all(&bytes)?; eprintln!("{s}"); // scrub-gate: b\n}\n`, B, /print macro outside the two helpers/);
+  flags(`fn f() {\n    std::io::stdout().write_all(&bytes)?; eprintln!("{s}"); // scrub-gate: b\n}\n`, B, /a print macro/);
   // (a not-output site naming a handle)
   flags(`fn f() {\n    let mut f = std::io::stdout(); // scrub-gate: n\n}\n`, [site("n", "not-output", { code: "let mut f = std::io::stdout();" })], /a not-output site that names stdout/);
   flags(`fn f() {\n${cat}}\n`, [site("b", "bytes")], /without the code it allows/);

@@ -66,8 +66,7 @@ single object) is unchanged:
 - A final `{"phase": "done", "exit_code", "bytes", "head": {"generation", "snapshot"}}` names the HEAD the command
   ended with: the new one after a push or sync, the one it began from on a refusal (exit 3), also when another one was seen since:
   `status` says which HEAD is there now. A `push --keep-both` that stops after its merge was committed names the merge.
-- That line is missing when the program ended without it: it was killed, or its text (without `--json`) couldn't be written, to a full disk
-  or a pipe that nobody reads any more (exit 101 then, wherever the command was). Go by the program's own exit code.
+- That line is missing when the program was killed or stderr couldn't be written. Go by the program's own exit code.
 
 `SBCLOUD_HOST=<id>` sets the host id sb-cloud records: in HEAD (`host`), the `bases/` records, the Trash, and the names
 `--keep-both` gives conflict copies (`NAME.conflict-HOST-TIME`, HOST up to its first `.`). Use it for a stable id, such as a
@@ -78,7 +77,9 @@ anything is read or written. The snapshots' own host stays `sbcloud`.
 Exit codes: 0 ok, 1 error, 2 usage, 3 stale base (someone pushed first; for forget, prune and squash: HEAD moved while they
 ran), 4 both changed, 5 a HEAD problem (HEAD
 missing while the volume has snapshots, HEAD that doesn't parse, or HEAD naming a snapshot the volume doesn't have or an
-incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`.
+incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repair-head`. When its output can't be written (a full
+disk, a pipe that nobody reads any more), a command still does all its work; it then ends with 1 instead of 0, and stderr says why. So a
+1 alone doesn't say that nothing was changed.
 
 **Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a
 program needn't read the text:

@@ -5865,10 +5865,24 @@ itemxc1() { # a command ends with its own exit code each time, though threads of
   [ $rc = 1 ] || { fail "cat to a full disk ended with $rc"; return 1; }
   # (the last progress line has the same code, and stderr says why)
   local how
-  for how in "cat n" "--json status" "--json ls" "--json forget --show-policy home"; do
+  for how in "cat n" status log ls "forget --show-policy home" "pull --to F1" "push A" "--json status" "--json log" "--json ls" "--json forget --show-policy home"; do
     $B --progress $how > /dev/full 2> p.err; rc=$?
-    [ $rc = 1 ] && grep -q "writing the output failed" p.err && [ "$(tail -n 1 p.err | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["phase"], d["exit_code"])')" = "done 1" ] || { fail "--progress $how to a full disk ended with $rc: $(tail -n 3 p.err)"; return 1; }
+    [ $rc = 1 ] && grep -Eq "writing the output failed|No space left" p.err && [ "$(tail -n 1 p.err | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["phase"], d["exit_code"])')" = "done 1" ] || { fail "--progress $how to a full disk ended with $rc: $(tail -n 3 p.err)"; return 1; }
   done
+  # (nor does a command stop half-way for it: all is done, to a full disk and into a pipe that nobody reads, and with stderr there as well, which
+  #  doesn't count as a failure)
+  [ -e F1/n ] && expect 0 $B status F1 || { fail "a pull whose output couldn't be written didn't end"; return 1; }
+  echo more > A/more; $B push A > /dev/full 2> p.err; rc=$?
+  [ $rc = 1 ] && expect 0 $B cat more && [ "$(cat out.txt)" = more ] || { fail "a push whose output couldn't be written ended with $rc: $(cat p.err)"; return 1; }
+  for how in log status "pull --to F1" ls; do
+    { sleep 0.2; $B $how 2> p.err; echo $? > rc.txt; } | true
+    [ "$(cat rc.txt)" = 1 ] && grep -Eq "writing the output failed|Broken pipe" p.err || { fail "$how into a closed pipe ended with $(cat rc.txt): $(cat p.err)"; return 1; }
+  done
+  [ "$(cat F1/more)" = more ] || { fail "a pull into a closed pipe didn't end"; return 1; }
+  echo again > A/more; $B --progress push A > push.out 2> /dev/full; rc=$?
+  [ $rc = 0 ] && expect 0 $B cat more && [ "$(cat out.txt)" = again ] || { fail "a push whose messages couldn't be written ended with $rc"; return 1; }
+  $B cat none > /dev/null 2> /dev/full; rc=$?
+  [ $rc = 1 ] || { fail "a cat of what isn't there, its message not written, ended with $rc"; return 1; }
 }
 
 itemnb1() { # a base a forget removed while a pull registered it: HEAD~2 and HEAD hold the same files (a path removed, then

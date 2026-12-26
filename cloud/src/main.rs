@@ -2191,7 +2191,8 @@ struct Out {
 /// gate (scripts/scrub-gate.mjs, against the inventory cloud/output-sites.json) fails on any other stderr or stdout
 /// writer.
 pub(crate) fn say_err(line: &str) {
-    eprintln!("{}", redact::scrub(line)); // scrub-gate: say-err
+    // (one that can't be written, to a full disk or a closed pipe, is lost: the command goes on, and its exit code says how it ended)
+    let _ = writeln!(std::io::stderr(), "{}", redact::scrub(line)); // scrub-gate: say-err
 }
 
 /// What a panic prints, before the scrubber: its message and where (the hook that prints it, scrubbed, is the first
@@ -2217,9 +2218,15 @@ fn own_opened_fd(fd: libc::c_int) -> Option<std::os::fd::OwnedFd> {
 /// The panic line when the scrubber can't be had (a panic while it was held): no message, so nothing unscrubbed.
 const PANIC_WITHHELD: &str = "sb-cloud: internal error (its message is withheld: the scrubber was busy)";
 
+/// The first line that couldn't be written to stdout ([`say_out`]): the command goes on, and ends without success.
+static UNSAID: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::new(None);
+
 /// Every plain line the binary writes to stdout goes through here, scrubbed as `say_err` is.
 pub(crate) fn say_out(line: &str) {
-    println!("{}", redact::scrub(line)); // scrub-gate: say-out
+    let said = writeln!(std::io::stdout(), "{}", redact::scrub(line)); // scrub-gate: say-out
+    if let Err(e) = said {
+        UNSAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+    }
 }
 
 impl Out {
@@ -8261,7 +8268,8 @@ fn main() {
     } else {
         out.done()
     };
-    if let Err(e) = said {
+    let unsaid = UNSAID.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Err(e) = unsaid.map_or(said, Err) {
         say_err(&format!("sb-cloud: writing the output failed: {e}"));
         if code == 0 { code = 1; }
     }

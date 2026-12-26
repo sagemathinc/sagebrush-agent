@@ -17,8 +17,9 @@
 //     or rustix write, or the io::Write trait outside a `use` (a generic writer a handle can be passed to). A marked
 //     statement begins on a line that ends `// scrub-gate: <id>`, where <id> is an entry of the inventory for that
 //     file; EXACTLY one statement per id. The entry's treatment says what the statement may be:
-//       helper      one of the two helpers (say_err, say_out): exactly `eprintln!("{}", redact::scrub(x));` or the
-//                   println form. There are exactly two, and they are the only statements a print macro may be in.
+//       helper      one of the two helpers (say_err, say_out): exactly `let _ = writeln!(std::io::stderr(), "{}",
+//                   redact::scrub(x));` or `let said = writeln!(std::io::stdout(), ...);` (not a print macro, which ends
+//                   the program when the line can't be written). There are exactly two; no statement may have a print macro.
 //       scrubbed    one of three forms the gate can follow, and nothing else:
 //                   - a binding of a handle: `let [mut] w = <h>;`, where <h> is stdout() or stderr(), maybe locked,
 //                     maybe in a BufWriter or LineWriter; `w` becomes a TRACKED writer in that file;
@@ -67,7 +68,7 @@ const WRITE_TRAIT = /\bWrite\b/;
 // sb-cloud's one way to the scrubber: the backup crate's file, by this exact attribute
 const REDACT_PATH = '#[path = "../../backup/src/redact.rs"]';
 const MARKER = /^\/\/\s*scrub-gate:\s*([A-Za-z0-9_-]+)\s*$/;
-const HELPER = /^e?println!\("\{\}", redact::scrub\([a-z_]+\)\);$/;
+const HELPER = /^let (?:_ = writeln!\(std::io::stderr|said = writeln!\(std::io::stdout)\(\), "\{\}", redact::scrub\([a-z_]+\)\);$/;
 // a handle: stdout() or stderr(), any path to it, maybe locked
 const HANDLE = String.raw`(?:(?:std::)?(?:io::)?(?:stdout|stderr)\(\s*\)(?:\s*\.\s*lock\(\s*\))?)`;
 const HANDLE_RE = new RegExp(`^${HANDLE}$`);
@@ -486,10 +487,10 @@ export function violations(files, inventory, exists = () => true) {
       const sink = STD.test(stmt) || PRINT.test(stmt) || RAW.test(stmt) || WRITE_TRAIT.test(stmt) || writes.some((w) => w.at >= mk.from && w.at < mk.to);
       if (!sink) out.push(`${at}: a marker on a statement with nothing to mark`);
       const t = mk.site.treatment;
-      if (PRINT.test(stmt) && t !== "helper") out.push(`${at}: a print macro outside the two helpers`);
+      if (PRINT.test(stmt)) out.push(`${at}: a print macro`);
       if (t === "helper") {
         helpers++;
-        if (!HELPER.test(s)) out.push(`${at}: a helper that isn't exactly \`eprintln!("{}", redact::scrub(line));\` (or println!)`);
+        if (!HELPER.test(s)) out.push(`${at}: a helper that isn't exactly \`let _ = writeln!(std::io::stderr(), "{}", redact::scrub(line));\` (or \`let said =\` and stdout)`);
       } else if (t === "bytes" || t === "not-output") {
         if (mk.site.code && s !== norm(mk.site.code)) out.push(`${at}: ${mk.id} isn't the code the inventory allows (${norm(mk.site.code)})`);
         if (t === "not-output" && (STD.test(stmt) || PRINT.test(stmt))) out.push(`${at}: a not-output site that names stdout, stderr or a print macro`);
@@ -544,7 +545,7 @@ export function violations(files, inventory, exists = () => true) {
       const t = rest.slice(starts[l], l + 1 < starts.length ? starts[l + 1] - 1 : rest.length);
       const sink = STD.test(t) || PRINT.test(t) || RAW.test(t) || (WRITE_TRAIT.test(t) && !useLines.has(l));
       if (sink) out.push(`${path}:${l + 1}: writes to stdout or stderr (or can) with no scrub-gate marker`);
-      if (PRINT.test(t)) out.push(`${path}:${l + 1}: a print macro outside the two helpers`);
+      if (PRINT.test(t)) out.push(`${path}:${l + 1}: a print macro`);
     }
   }
   if (helpers !== 2) out.push(`${helpers} statements marked as a helper, not exactly two`);

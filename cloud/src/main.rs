@@ -885,6 +885,8 @@ struct Session<'a> {
     forgotten: std::sync::OnceLock<retention::Forgotten>,
     /// The snapshots stored on the volume, listed when a command first walks history.
     stored: std::sync::OnceLock<std::collections::BTreeSet<String>>,
+    /// The folder this command removes files in, and what says so (see [`Session::removing`]).
+    removes: std::sync::Mutex<Option<(PathBuf, Vec<std::fs::File>)>>,
 }
 
 impl<'a> Session<'a> {
@@ -902,7 +904,19 @@ impl<'a> Session<'a> {
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
                      head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default(),
-                     forgotten: Default::default(), stored: Default::default() })
+                     forgotten: Default::default(), stored: Default::default(), removes: Default::default() })
+    }
+    /// Says that this command removes files in `dir`, until it ends ([`writing_in`]), and refuses if another one is pulling into a
+    /// folder in it. Called before anything is looked at that says what may go: a pull into a folder in `dir` that begins later is
+    /// refused, one that is still at it refuses this, and what one that has ended wrote is there to be seen. `dir` is locked.
+    fn removing(&self, dir: &Path) -> Result<()> {
+        let mut r = self.removes.lock().unwrap_or_else(|e| e.into_inner());
+        if r.as_ref().is_none_or(|(d, _)| d != dir) {
+            *r = Some((dir.to_path_buf(), writing_in(self.c, dir, true)?));
+            #[cfg(feature = "test-index-hooks")]
+            test_pause("SBCLOUD_TEST_PAUSE_MARKED");
+        }
+        none_writing_in(self.c, dir).inspect_err(|_| *r = None)
     }
     /// The repository at `want` or above: one already open (the highest), else the one opening in parallel if it is
     /// high enough, else opened now at `want`. Each is checked against HEAD's index ids (see `current`).
@@ -1923,6 +1937,85 @@ fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
 #[cfg(not(unix))]
 fn lock_folder(_: &Conf, dir: &Path) -> Result<FolderLock> {
     Ok(FolderLock { file: None, dir: dir.to_path_buf() })
+}
+
+/// The file `~/.sb-cloud/locks/<hash of the folder's path>.<kind>` (see [`writing_in`]).
+#[cfg(unix)]
+fn mark_file(c: &Conf, dir: &Path, kind: &str) -> PathBuf {
+    state_path(c).with_file_name("locks").join(format!("{}.{kind}", folder_id(dir)))
+}
+
+/// Says, as long as the result lives, that this pull writes into `dir`, and with `delete` that it removes files there too: for a
+/// pull of another folder, in this one or that this one is in ([`none_writing_in`], [`none_deleting_above`]), of any volume. Each
+/// says so first and looks second, so at least one of two sees the other. (Locks, gone with the process, even killed)
+#[cfg(unix)]
+fn writing_in(c: &Conf, dir: &Path, delete: bool) -> Result<Vec<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    ["pull", "delete"].into_iter().take(if delete { 2 } else { 1 }).map(|kind| {
+        let l = mark_file(c, dir, kind);
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+            .open(&l).with_context(|| format!("can't open {}", l.display()))?;
+        // (no other pull has it, since the folder is locked: at most one that looks, for a moment)
+        // SAFETY: flock on a descriptor this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            bail!("can't lock {}: {}", l.display(), std::io::Error::last_os_error());
+        }
+        Ok(f)
+    }).collect()
+}
+#[cfg(not(unix))]
+fn writing_in(_: &Conf, _: &Path, _: bool) -> Result<Vec<std::fs::File>> {
+    Ok(vec![])
+}
+
+/// Whether a pull says so of `dir` ([`writing_in`]). One that can't be looked at is an error.
+#[cfg(unix)]
+fn is_marked(c: &Conf, dir: &Path, kind: &str) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let l = mark_file(c, dir, kind);
+    let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&l) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("can't open {}", l.display())),
+    };
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(true) } else { Err(e).with_context(|| format!("can't lock {}", l.display())) }
+}
+#[cfg(not(unix))]
+fn is_marked(_: &Conf, _: &Path, _: &str) -> Result<bool> {
+    Ok(false)
+}
+
+/// Refuses a pull into `dir` while another one removes files in a folder that `dir` is in: what this one writes could go too.
+fn none_deleting_above(c: &Conf, dir: &Path) -> Result<()> {
+    for above in dir.ancestors().skip(1) {
+        if is_marked(c, above, "delete")? {
+            return Err(Busy(format!("another sb-cloud command is making {} equal to a version and removes the other files in it, so what is pulled into {} now \
+                                     could go too; nothing there was changed. Wait for it to finish, then run this again", above.display(), dir.display())).into());
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a pull that removes files in `dir` while another one writes into a folder in it, of any volume (each has its entry
+/// before it looks). What a list that can't be read has isn't known: [`not_anothers`] refuses for one.
+fn none_writing_in(c: &Conf, dir: &Path) -> Result<()> {
+    let own = load_state_at(&state_path(c))?;
+    let (others, _) = others_folders(c);
+    for k in own.keys().chain(others.keys()) {
+        let p = Path::new(k);
+        if p != dir && p.starts_with(dir) && is_marked(c, p, "pull")? {
+            return Err(Busy(format!("another sb-cloud command is pulling into {k}, which lies in {}, and this one would remove what it writes there; \
+                                     nothing there was changed. Wait for it to finish, then run this again", dir.display())).into());
+        }
+    }
+    Ok(())
 }
 
 /// A folder that another command has locked ([`lock_folder`]).
@@ -4496,6 +4589,10 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
              stays in history); or pull /{prefix} somewhere else to look at it.",
             short(&head.snapshot), head.generation, dir.display(), dir.display()))));
     }
+    // (before it is compared, as in `sync_held`)
+    if !plan && theirs != mine {
+        s.removing(dir)?;
+    }
     let local = sparse_changed(s, dir, &root, pb, hash)?;
     if !plan {
         // (what was compared: another in its place would be pushed, or lose its files to a pull)
@@ -5145,6 +5242,8 @@ fn still_fresh(fresh: Option<&MadeDirs<'_>>, when: &str) -> Result<()> {
 /// `sync`: a sync's own pull, or the plan of one ([`not_anothers`]).
 #[allow(clippy::too_many_arguments)]
 fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, plan: bool, rev: Option<&str>, fresh: Option<&MadeDirs<'_>>, seen: Option<&MadeDir>, sync: bool, out: &mut Out) -> Result<()> {
+    // (tests: a sync has compared its folder, and takes HEAD's version)
+    test_pause("SBCLOUD_TEST_PAUSE_COMPARED");
     // (the topmost directory this pull makes for the folder, if any: removed again, with those below it, when the pull
     //  is only planned or is refused before changing anything, so either leaves the destination as it found it (#970
     //  item 4))
@@ -5292,10 +5391,17 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if let Some(seen) = seen {
             still_there(s.c, seen, rel, None, "to-pull")?;
         }
+        if delete && !plan {
+            s.removing(&at)?;
+        }
         before = state()?;
         // (looked at once more now that the folder is this command's: another may have pulled into it meanwhile)
         if held.is_some() && delete && at.exists() && !is_empty(&at) {
             not_anothers(s.c, &at, rel, plan, sync, None)?;
+        }
+        // (before a folder is made here. It is looked at again before the first file is written)
+        if !plan {
+            none_deleting_above(s.c, &at)?;
         }
         // (#899: a folder about to hold a subtree is marked as one before anything is written into it, so a pull that
         //  fails part-way, or whose state can't be saved, never leaves it looking like a whole folder (#913 Codex item 3).
@@ -5424,17 +5530,38 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         }
     };
     let refused = std::cell::Cell::new(false);
+    let writing = std::cell::RefCell::new(vec![]);
     let first_write = || -> Result<()> {
         same_yet(["planned", "planned"]).inspect_err(|_| refused.set(true))?;
-        // (once more, the states read again: another command may have pulled into a folder in this one while this pull was planned.
-        //  Only the target is locked, so one that does so from here on isn't seen)
-        if let Some(d) = here.filter(|d| delete && node.is_dir() && !is_empty(&d.path)) {
-            not_anothers(s.c, &d.path, rel, plan, sync, Some(&before)).inspect_err(|_| refused.set(true))?;
+        let Some(d) = here else { return Ok(()) };
+        if delete {
+            // (said since before this pull looked at the folder. Looked at once more, the states read again, for an older sb-cloud or a
+            //  system without these locks: another command may have pulled into a folder in this one while this pull was planned)
+            s.removing(&d.path).inspect_err(|_| refused.set(true))?;
+            if !is_empty(&d.path) {
+                not_anothers(s.c, &d.path, rel, plan, sync, Some(&before)).inspect_err(|_| refused.set(true))?;
+            }
+        } else {
+            // (until this pull ends, for one that removes files in a folder that this one is in)
+            *writing.borrow_mut() = writing_in(s.c, &d.path, false).inspect_err(|_| refused.set(true))?;
         }
-        match here {
-            Some(d) if late => put_aside(s.c, &d.path, rel, before.as_ref()),
-            _ => Ok(()),
+        let entry = if late { raw_state(s.c, &d.path).inspect_err(|_| refused.set(true))? } else { None };
+        if late {
+            put_aside(s.c, &d.path, rel, before.as_ref())?;
         }
+        #[cfg(feature = "test-index-hooks")]
+        test_pause("SBCLOUD_TEST_PAUSE_ENTERED");
+        // (with the entry there, which one that removes files looks for)
+        if let Err(e) = none_deleting_above(s.c, &d.path) {
+            refused.set(true);
+            if late {
+                put_state_back(s.c, &d.path, entry).map_err(|u| anyhow!("{e:#}; and the folder's state couldn't be put back as it was: {u:#}"))?;
+            }
+            return Err(e);
+        }
+        #[cfg(feature = "test-index-hooks")]
+        test_pause("SBCLOUD_TEST_PAUSE_FIRST_WRITE");
+        Ok(())
     };
     // (files may be in it from here on: only a refusal that wrote nothing takes the mark back, never a panic)
     if let Some(mark) = mark.as_mut() {
@@ -5654,6 +5781,10 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
         }
         push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)??;
         return Ok(Ok(()));
+    }
+    // (before the folder is compared: without local changes it takes HEAD's version, and what that doesn't have goes)
+    if !plan {
+        s.removing(dir)?;
     }
     let empty = std::fs::read_dir(dir)?.next().is_none();
     // (a base HEAD's list doesn't name: neither "no local changes" nor a merge can be decided against it, refused
@@ -6495,6 +6626,10 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     // (and the base: a folder that last matched a failed push's snapshot lacks its missing files, which the merge would
     //  take for deleted by us, #1094 Codex)
     refuse_incomplete_ids(s, Some(&head.snapshot), base.as_deref())?;
+    // (what the merge doesn't have goes from the folder. Said and looked at before anything is uploaded)
+    if !plan {
+        s.removing(dir).and_then(|()| none_deleting_above(s.c, dir))?;
+    }
     // (against the base: files the folder never had aren't deleted by a merge)
     check_empty(s, dir, base.as_deref(), VOL, None, out)?;
     // (a push that lost HEAD says to sync: what it uploaded is reused here as by the next push; and what a merge
@@ -6588,6 +6723,14 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     record_read(s.c, here, FolderState { base: ours_id.clone(), ..Default::default() }).with_context(merged_yet)?;
     #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RESTORE");
+    // (looked at again now that the folder has its entry: one that removes files above it may have begun before that)
+    if let Err(e) = s.removing(dir).and_then(|()| none_deleting_above(s.c, dir)) {
+        still_there(s.c, here, "", None, "after-compare").with_context(merged_yet)?;
+        if !e.is::<Busy>() {
+            return Err(e.context(format!("{}, but nothing in {} was changed", merged_yet(), dir.display())));
+        }
+        return Ok(Err(MergeStop::Stale(Stale(StaleReason::Other, format!("{}, but the folder hasn't yet: {e:#}", merged_yet())))));
+    }
     mkdir_race_hook("to-compare", dir);
     // (the folder may have changed since our backup read it: restoring the merge would overwrite or delete those
     //  changes. Compare it with our backup first (racy files re-read); if anything changed, leave the folder as it
@@ -6606,6 +6749,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
             "{}, but {} changed while it was merged, so nothing in it was overwritten. \
              Run `sb-cloud sync {}` again to merge the rest.", merged_yet(), dir.display(), dir.display())))));
     }
+    test_pause("SBCLOUD_TEST_PAUSE_COMPARED");
     // (the folder now takes the merged tree; files theirs deleted that ours left alone go too)
     let mut o2 = Out { json: true, obj: Default::default(), opened: false };
     s.c.indexed().and_then(|fresh3| pull_snapshot(s, &fresh3, &new.snapshot, here, &mut o2)).with_context(|| format!(
@@ -9015,7 +9159,7 @@ mod repo_tests {
         fn session(&self, head: Option<&str>, repo: Option<Repo>) -> Session<'_> {
             let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
                 repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
-                trees: Default::default(), forgotten: Default::default(), stored: Default::default() };
+                trees: Default::default(), forgotten: Default::default(), stored: Default::default(), removes: Default::default() };
             let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![], index_missing: false });
             let _ = s.head.set(HeadRef { head, etag: None });
             if let Some(r) = repo {

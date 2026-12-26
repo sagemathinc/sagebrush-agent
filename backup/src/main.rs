@@ -129,11 +129,18 @@ mod panic_tests {
         crate::redact::register("PANICsecret-41x");
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(|info| SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(crate::redact::scrub_or(&super::panic_text(info), super::PANIC_WITHHELD))));
-        let r = std::panic::catch_unwind(|| panic!("boom PANICsecret-41x boom"));
+        // (other tests in this binary take the scrubber's lock too, and a debug build's long-secret test can hold it past scrub_or's
+        //  wait: the line then has no message, as it should. So the panic is repeated until the lock is had)
+        for _ in 0..100 {
+            let r = std::panic::catch_unwind(|| panic!("boom PANICsecret-41x boom"));
+            assert!(r.is_err());
+            if SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.contains("boom")) {
+                break;
+            }
+        }
         std::panic::set_hook(prev);
-        assert!(r.is_err());
         let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        let line = seen.iter().find(|l| l.contains("boom")).expect("the panic reached the hook");
+        let line = seen.iter().find(|l| l.contains("boom")).unwrap_or_else(|| panic!("no line has the message; the hook's lines: {seen:?}"));
         assert!(line.starts_with("internal error: "), "{line}");
         assert!(line.contains("boom [redacted] boom"), "the message, its secret redacted: {line}");
         assert!(line.contains("main.rs:"), "where it panicked: {line}");

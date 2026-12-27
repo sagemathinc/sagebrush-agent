@@ -2748,12 +2748,14 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     //  folder last matched (#899 part 2))
     let matched = |f: FolderState| if root == VOL { !is_partial(&f) && f.base == parent.unwrap_or_default() } else { f.prefix_base.as_deref() == parent };
     let restored = parent.filter(|_| folder_state(s.c, dir).is_some_and(matched)).and_then(|_| restored_by_index(s, dir, root));
+    let mut parent_id = None;
     match parent {
         Some(p) => {
             opts.parent_opts.parents = vec![p.to_string()];
             // (an older client stored a snapshot in any case)
             opts.parent_opts.skip_if_unchanged = skip_unchanged && !plan && !old_client();
             let psnap = snapshot(repo, p)?;
+            parent_id = Some(psnap.id);
             opts.parent_opts.racy_since = if hash {
                 // (the earliest time, not the Unix epoch: a file can carry an mtime before 1970)
                 Some(jiff::Timestamp::MIN)
@@ -2851,7 +2853,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         Ok(repo.archive(&opts, &src, snap, &paths))
     };
     progress::collect_start(dir);
-    prune::take_failed_read();
+    take_unread_parent();
     let r = match (&skips, restored) {
         (Some(k), _) => wrapped(snap, k)?,
         // (without the local index's trust: the wrapper, so a whole folder's volume root is always there, and the end of
@@ -2891,10 +2893,17 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         return Err(FileReport { kind: ReportKind::Unreadable, report: failed }.into());
     }
     let r = r.map_err(|e| anyhow!("backup: {e}"))?;
-    // (the library takes every file under a tree of the parent that it can't read for a new one. A backup is right all the same: it
+    // (the library takes every file under a tree of the parent that it can't load for a new one. A backup is right all the same: it
     //  reads them again. A dry one's answer, what is new or gone, would be wrong)
-    if let (true, Some(p), Some(e)) = (plan, parent, prune::take_failed_read()) {
+    if plan && !logger_on(log::LevelFilter::Off) {
+        bail!("the folder can't be compared: the library's warnings don't arrive");
+    }
+    if let (true, Some(p), Some(e)) = (plan, parent, take_unread_parent()) {
         bail!("couldn't read all of snapshot {} to compare the folder with it: {e}", short(p));
+    }
+    // (and when it can't read the parent's snapshot file, it goes on with no parent: a version stored like that would have no history)
+    if let (Some(p), true) = (parent, r.parent != parent_id) {
+        bail!("couldn't read snapshot {} to compare the folder with it; nothing was committed", short(p));
     }
     *LAST_SKIPS.lock().unwrap_or_else(|e| e.into_inner()) = skips;
     // (strict refuses any error before it saves; kept as a second check)
@@ -8026,11 +8035,22 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     })
 }
 
+/// `base:.`, or None when there is none: a folder never synced here, or its base was removed from history or the volume. One that
+/// can't be read is an error.
+fn base_here(s: &Session) -> Result<Option<String>> {
+    let Ok(d) = std::fs::canonicalize(".") else { return Ok(None) };
+    let Some(id) = sparse_of(s.c, &d)?.map(|(_, pb)| pb).or_else(|| base_of(s.c, &d)) else { return Ok(None) };
+    if id != NO_BASE && (s.forgotten()?.contains(&id) || !repair::snapshot_exists(s, &id)?) {
+        return Ok(None);
+    }
+    resolve_rev(s, "base:.").map(Some)
+}
+
 fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Result<()> {
     let to = resolve_rev(s, to.unwrap_or("HEAD"))?;
     let from = match from {
         Some(f) => resolve_rev(s, f)?,
-        None => resolve_rev(s, "base:.").or_else(|_| resolve_rev(s, "HEAD~1"))?,
+        None => base_here(s)?.map_or_else(|| resolve_rev(s, "HEAD~1"), Ok)?,
     };
     with_trees!(s, repo => {
     let (a, b) = (snapshot(repo, &from)?.tree, snapshot(repo, &to)?.tree);
@@ -8079,14 +8099,44 @@ fn bases(s: &Session, out: &mut Out) -> Result<()> {
 
 /// The log lines `SBCLOUD_LOG` turns on, on stderr: every one passed through the credentials' redaction, and none from the
 /// request signer (reqsign, any target under it) below info, whose debug and trace lines print the key id, the secret
-/// and the session token (#1009 Codex).
+/// and the session token (#1009 Codex). And, whatever is turned on: the library's word that a backup passed over a tree of its
+/// parent is kept (see [`UNREAD_PARENT`]).
 struct ScrubLogger(log::LevelFilter);
+
+/// What the library logged last when a backup couldn't load a tree of its parent, for whatever reason: a read that failed, damaged
+/// data (in the store or the local cache), a tree no index file names. It has no other sign of it, and goes on as if nothing were there.
+/// (This hangs on the module, the level and two words of a log line in the library: rows lk2, lk3 and lk6 are red when a new commit changes them)
+static UNREAD_PARENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn take_unread_parent() -> Option<String> {
+    UNREAD_PARENT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Installs the logger, once, with the lines up to `lf` shown. False: there is another one, and [`UNREAD_PARENT`] is never set.
+fn logger_on(lf: log::LevelFilter) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = log::set_boxed_logger(Box::new(ScrubLogger(lf))).is_ok();
+        if on {
+            // (warnings always arrive: one of them is needed)
+            log::set_max_level(lf.max(log::LevelFilter::Warn));
+        }
+        on
+    })
+}
 
 impl log::Log for ScrubLogger {
     fn enabled(&self, m: &log::Metadata) -> bool {
         m.level() <= self.0 && !(m.target().starts_with("reqsign") && m.level() > log::Level::Info)
     }
     fn log(&self, r: &log::Record) {
+        // (its other warnings there are none of this: a file that is a folder now, or whose contents are read again)
+        if r.level() == log::Level::Warn && r.target() == "rustic_core::archiver::parent" {
+            let m = r.args().to_string();
+            if m.contains("parent tree") {
+                *UNREAD_PARENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+            }
+        }
         if self.enabled(r.metadata()) {
             let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
             say_err(&format!("{line}"));
@@ -8102,14 +8152,12 @@ fn main() {
         let _ = writeln!(std::io::stderr(), "{}", redact::scrub_or(&panic_text(info), PANIC_WITHHELD)); // scrub-gate: panic-hook
     }));
     trace("start");
-    if let Ok(level) = std::env::var("SBCLOUD_LOG") {
-        // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
-        //  and the request signer's capped at info, since its debug lines hold them)
-        let lf = match level.as_str() { "debug" => log::LevelFilter::Debug, "trace" => log::LevelFilter::Trace, _ => log::LevelFilter::Info };
-        if log::set_boxed_logger(Box::new(ScrubLogger(lf))).is_ok() {
-            log::set_max_level(lf);
-        }
-    }
+    // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
+    //  and the request signer's capped at info, since its debug lines hold them)
+    let lf = std::env::var("SBCLOUD_LOG").map_or(log::LevelFilter::Off, |level| {
+        match level.as_str() { "debug" => log::LevelFilter::Debug, "trace" => log::LevelFilter::Trace, _ => log::LevelFilter::Info }
+    });
+    logger_on(lf);
     let cli = Cli::parse();
     // (sb cloud ships for unix only: the local index that per-file trust needs is unix-only. Elsewhere every pull reads
     //  every file, and an edit made during a pull that keeps size and mtime can still be taken for the pull's write)

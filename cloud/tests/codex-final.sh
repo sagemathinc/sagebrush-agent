@@ -5154,7 +5154,8 @@ itemsx2() { # `stale_reason` says what the command has seen: a publish that may 
     [ $how = snapshot ] || expect 0 $B sync A || return 1
   done
   # (first pushes whose index files are gone by the time they would publish: another one is there, or none)
-  for how in won alone; do
+  # (`bare`: its own version is gone as well, and isn't said to be stored)
+  for how in won alone bare; do
     v=$SBCLOUD_NAME-$how h1="$PWD/p1-$how" h2="$PWD/p2-$how"; mkdir -p F1 F2 && echo one > F1/one && echo two > F2/two
     SBCLOUD_NAME=$v expect 0 $B init || return 1
     HOME="$hm" SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$h1" $SBH push F1 > f1.out 2>&1 & p1=$!
@@ -5167,9 +5168,11 @@ itemsx2() { # `stale_reason` says what the command has seen: a publish that may 
       SBCLOUD_NAME=$v s3 get HEAD | python3 -I -c 'import json,sys; print("\n".join(json.load(sys.stdin)["index"]))' > named
     fi
     for id in $(SBCLOUD_NAME=$v s3 list repo/index/ | sed 's# .*##; s#.*/##' | grep -vxFf named); do SBCLOUD_NAME=$v s3 delete "repo/index/$id" || { kill $p1 $p2 2> /dev/null; return 1; }; done
+    [ $how != bare ] || for id in $(SBCLOUD_NAME=$v s3 list repo/snapshots/ | sed 's# .*##; s#.*/##'); do SBCLOUD_NAME=$v s3 delete "repo/snapshots/$id" || { kill $p1 $p2 2> /dev/null; return 1; }; done
     touch "$h2.go"; wait $p2; rc=$?
     [ $how = won ] || { kill $p1; wait $p1 2> /dev/null; }
     sxreason sx.json $want && grep -q "empty index list" sx.err || { fail "($how) said: $(tail -n 3 sx.err)"; return 1; }
+    if [ $how = bare ]; then ! grep -q "is stored" sx.err; else grep -q "is stored but is not HEAD" sx.err; fi || { fail "($how) says the wrong thing of its snapshot: $(tail -n 3 sx.err)"; return 1; }
   done
   # (a first push that is too old: its version is there, and no HEAD, as the README says)
   v=$SBCLOUD_NAME-old how=old; SBCLOUD_NAME=$v expect 0 $B init || return 1
@@ -5199,6 +5202,17 @@ itemsx2() { # `stale_reason` says what the command has seen: a publish that may 
     else sxreason sx.json moved || return 1; fi
     expect 0 $B sync A || return 1
   done
+  # (`status` alone, when another version became HEAD just after it had read it, and the old one's snapshot is gone: it says the new one)
+  HOME="$hm" expect 0 $B sync Q && echo st > Q/st && id=$(headsnap) && rm -f "$hook".* || return 1
+  SBCLOUD_TEST_PAUSE_STATUS="$hook" $SBH --json --progress status > sx.json 2> sx.err & pid=$!
+  waitpause "$hook" $pid && HOME="$hm" expect 0 $B push Q && v=$(headsnap) && s3 get "repo/snapshots/$id" > snap.was && s3 delete "repo/snapshots/$id" || { touch "$hook.go"; wait $pid; fail "(status) couldn't be set up"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?; s3 put "repo/snapshots/$id" snap.was || return 1
+  [ $rc = 0 ] && [ "$(jget sx.json head.snapshot)" = "$v" ] && grep '"phase":"done"' sx.err | grep -q "$v" || { fail "status, when HEAD was replaced, exited $rc: $(cat sx.json; tail -n 2 sx.err)"; return 1; }
+  # (and when the snapshot of the HEAD that is there is gone, a HEAD problem, with that HEAD in the answer)
+  s3 get "repo/snapshots/$v" > snap.new && s3 delete "repo/snapshots/$v" || return 1
+  $B --json status > sx.json 2> sx.err; rc=$?; s3 put "repo/snapshots/$v" snap.new || return 1
+  [ $rc = 5 ] && [ "$(jget sx.json error)" = head ] && [ "$(jget sx.json head.snapshot)" = "$v" ] || { fail "status of a HEAD whose snapshot is gone exited $rc: $(cat sx.json)"; return 1; }
+  expect 0 $B sync A || return 1
   # (a push from an older version, when the newer one's snapshot is gone: that is a HEAD problem, and the stop's reason goes)
   HOME="$hm" expect 0 $B sync Q && echo t2 > Q/t2 && HOME="$hm" expect 0 $B push Q && echo mine > A/mine && id=$(headsnap) && s3 get "repo/snapshots/$id" > snap.was && s3 delete "repo/snapshots/$id" || return 1
   $B --json push A > sx.json 2> sx.err; rc=$?; s3 put "repo/snapshots/$id" snap.was || return 1

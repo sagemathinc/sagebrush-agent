@@ -1592,9 +1592,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let why = match parent_of(end) {
             None => "which has no parent, though the volume had more versions before it".into(),
             Some(_) if fl.chain.iter().any(|c| c.id == *end && c.gap) =>
-                "and the version that a forget recorded as the next one isn't stored, though it wasn't removed".into(),
+                "and the version that a forget recorded as the next one isn't stored, and nothing says that it was removed".into(),
             Some(p) if forgotten_ids.contains(&p) => format!("whose parent {p} was removed, though no forget recorded that this history had it"),
-            Some(p) => format!("whose parent {p} isn't stored, though it wasn't removed"),
+            Some(p) => format!("whose parent {p} isn't stored, and nothing says that it was removed"),
         };
         let what = format!("HEAD's history {} at version {end}, {why}, and {} is stored beside it that is older",
             if goes_on { "has a hole" } else { "ends" }, if older.len() == 1 { "one".into() } else { format!("each of {}", older.len()) });
@@ -2171,8 +2171,11 @@ fn depths(history: &[String], old: &BTreeMap<String, u64>) -> Vec<u64> {
 /// snapshot next to a gap (a parent that is forgotten or gone). `gap` says that the parent was removed from this history: it is on the list of
 /// `forgotten` ones that this run leaves, or was a gap in the `old` record. One whose parent is gone though nobody removed it stays without
 /// the mark, one at which the history was `cut` off before this run too, and an old entry that is gone so stays, as it was: the next run sees
-/// again that the history was cut off there ([`cuts`]). Its place is where this history came past it: behind the last version that had an entry
-/// above it or was made on it, and what was pushed since the last record is above that. (Without one it isn't of this history: HEAD was moved.)
+/// again that the history was cut off there ([`cuts`]). So do the recorded ones below it that this history doesn't come to now, though they are
+/// stored: without them that gap would say, once the version is back, that nothing kept came after it.
+///
+/// An old entry's place is where this history came past it: behind the last version that had an entry above it or was made on it, and behind
+/// those that follow that one by their parents. (Without one it isn't of this history: HEAD was moved.)
 fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: &BTreeMap<String, SnapshotFile>,
                     old: &[retention::ChainEntry], forgotten: &BTreeSet<String>, cut: &BTreeSet<String>,
                     also_kept: &BTreeSet<String>) -> Vec<retention::ChainEntry> {
@@ -2196,11 +2199,15 @@ fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: 
     let mut past: Option<usize> = None;
     for c in old {
         past = past.max(place.get(&c.id).copied()).max(made_on.get(&c.id).copied());
-        if let Some(i) = past.filter(|_| !all.contains_key(&c.id) && !forgotten.contains(&c.id)) {
+        // (and past those that follow by their parents, which may have no entry: were it between two of them, the upper one's parent would be another)
+        while let Some(i) = past.filter(|i| history.get(i + 1).is_some_and(|next| parent(&history[*i]).as_ref() == Some(next))) {
+            past = Some(i + 1);
+        }
+        if let Some(i) = past.filter(|_| !place.contains_key(&c.id) && !forgotten.contains(&c.id)) {
             rec.push((i, c.clone()));
         }
     }
-    // (stable: the ones that are gone come after the one that they were passed at, in their old order)
+    // (stable: the old ones come after the one that they were passed at, in their old order)
     rec.sort_by_key(|x| x.0);
     rec.into_iter().map(|x| x.1).collect()
 }
@@ -2470,8 +2477,16 @@ mod tests {
         };
         // (2 is lost, which was passed after 4. 5 has been pushed since, and is newer: 2 comes after it, though 8 and 4, its old neighbours, are removed now)
         assert_eq!(rec(&[10, 8, 7, 6, 5, 4], &[], &[10, 5], &[(10, true), (8, false), (4, true), (2, false)], &[9, 8, 7, 6, 4, 3], &[]), [(10, true), (5, true), (2, false)]);
-        // (8 is lost, on which 9 was made after the last record, and 6, that the walk didn't come to: both after 9, which gets no mark)
-        assert_eq!(rec(&[10, 9], &[3], &[10, 9], &[(8, true), (6, true), (3, true)], &[7, 5, 4, 2, 1], &[9]), [(9, false), (8, true), (6, true)]);
+        // (8 is lost, on which 9 was made after the last record, and 6, that the walk didn't come to: all after 9, which gets no mark)
+        assert_eq!(rec(&[10, 9], &[3], &[10, 9], &[(8, true), (6, true), (3, true)], &[7, 5, 4, 2, 1], &[9]), [(9, false), (8, true), (6, true), (3, true)]);
+        // (3 is stored, and stays too: 6 has a gap under it, and 3 is what comes after that. Not when this run removes it)
+        assert_eq!(rec(&[10, 9], &[3], &[10, 9], &[(8, true), (6, true), (3, true)], &[7, 5, 4, 3, 2, 1], &[9]), [(9, false), (8, true), (6, true)]);
+        // (nor one that is stored and not of this history: HEAD was moved back, or to a line from 3 on)
+        assert_eq!(rec(&[4, 3], &[8, 6], &[4, 3], &[(8, true), (6, false), (3, true)], &[7, 2], &[]), [(3, true)]);
+        // (the second write, after a folder registered 9 while the forget ran, so that 8 is removed and 9 isn't: 7 is lost, on which 8 was made, and 5 below it stays with it)
+        assert_eq!(rec(&[10, 9, 8], &[5], &[10, 9], &[(7, true), (5, true)], &[8, 6, 4, 3, 2, 1], &[]), [(9, true), (7, true), (5, true)]);
+        // (4 and 3 are lost. 5 has no entry, and follows 6 by its parent: 3 comes after it, though 6 is removed now. 1 is stored, and stays behind 3)
+        assert_eq!(rec(&[8, 6, 5], &[1], &[8, 5], &[(8, true), (6, false), (3, true), (1, false)], &[7, 6, 2], &[5]), [(8, true), (5, false), (3, true), (1, false)]);
         // (between two that are kept; and one above all that this history has, as when HEAD was moved back: it isn't of this history)
         assert_eq!(rec(&[10, 9, 8, 3], &[], &[10, 9, 8, 3], &[(8, true), (6, false), (3, true)], &[7, 2], &[8]), [(8, true), (6, false), (3, true)]);
         assert_eq!(rec(&[4, 3], &[], &[4, 3], &[(8, true), (3, true)], &[7, 2], &[]), [(3, true)]);

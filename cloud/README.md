@@ -783,11 +783,16 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
   or no more than its history has, isn't stopped for this. Stopped for, though nothing was lost: two first pushes at once,
   and later a repair of HEAD, look the same as a history that was cut off.
 - A person who has looked runs the same command with `--allow-orphaned-history`. That doesn't make a removed version of
-  one that was lost: the next run needs the option again, until the older versions are past their waits and gone. But not
-  when a run with it removes the version above the cut itself: no later run sees the cut then, and the older versions go
-  after their waits. If the lost file can be had, put it back before using the option: the history then goes on as it did.
-  Put back later, it does so too as long as the version above the cut is there, but older versions that were forgotten
-  meanwhile don't come back.
+  one that was lost: the next run needs the option again, until the older versions are past their waits and gone. Older
+  versions that the last forget recorded are in the history again after an applied run with it that didn't remove them.
+  But a later run sees no cut when a run with the option, or one that found nothing older beside the cut, removed the
+  version above it: older versions that are there then, or are put back, go after their waits. If the lost file can be
+  had, put it back before using the option, and before any prune runs: the history then goes on as it did. Put back
+  later, it does so too as long as the version above the cut is there, but older versions that were forgotten meanwhile
+  don't come back; and if the lost version was pushed after the last forget, the runs keep stopping until a person
+  decides. A prune past the waits may delete data that only the lost version had: with its file back after that, that
+  version can't be restored, and every prune stops with "Tree ID ... not found in index" until the retention has
+  dropped it and its file is gone.
 
 **The forgotten list** (`vols/<name>/forgotten.json`, moved by CAS like HEAD) holds every forgotten snapshot id with
 the date its file may be deleted after, plus the kept snapshots next to removed history (with their depth). Every

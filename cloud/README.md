@@ -107,7 +107,11 @@ as they are, in all these cases: it is for somebody who has looked at them. `sta
 A volume's first push stores its version before the disk is asked. When that push ends with `not-on-disk`, the volume has a version and no HEAD:
 `stored` in the answer names it, in full. The marked folder's next push makes HEAD all the same, as long as every version that is stored is one of
 its own; with any other one, or one that can't be read, it ends with exit 5 and `repair-head` is needed. So it is for a first push that was stopped
-between the two without a mark.
+between the two without a mark. Once `repair-head --apply` has made its version HEAD, `sb-cloud` may know that the folder had that version (the
+push was stopped after it had noted it): then the next `push` goes on. If it doesn't, `push` ends with exit 3: `push --force` makes the folder HEAD
+as it is, with what was changed and deleted in it since, and the older version stays in `log`; somebody else's HEAD that arrives while it runs isn't
+replaced (exit 3). `push --keep-both` merges instead, which brings back what was deleted in the folder since, and gives a file that was changed
+since HEAD's contents, with the folder's own beside it as `.conflict-...`; a `sync` stops at such a file with exit 4 and changes nothing.
 
 What the mark can't do: the system may drop from memory at any time what the disk didn't take, and read the disk again, so what such a push saves
 is likely right, not for certain; a disk that was unmounted and mounted again has lost it too, without a new start of the machine; on a full or
@@ -151,8 +155,8 @@ program needn't read the text:
   which a prune may delete it. Nobody need have changed anything: run the same command again. A command that needs that
   long for its upload alone says `age` every time, so a program should give up after a few tries. When this was the volume's first
   push, its version is stored and no HEAD names it, so the next command says exit 5: `repair-head` shows that version, and
-  `repair-head --apply --snapshot <id>` takes it; then `sync` the folder. (If another first push won meanwhile, there is a HEAD, and
-  the next push says what to do.)
+  `repair-head --apply --snapshot <id>` takes it; then `push` the folder, with `--force` when that says exit 3 (see `--last-save` above).
+  (If another first push won meanwhile, there is a HEAD, and the next push says what to do.)
 - `other`: only the text says what. Data the command wrote, loaded or reuses isn't stored any more or can't be shown to be, HEAD
   couldn't be read again or its list of index files was written anew at every try, with no other version seen, or the folder changed
   while a merge was made (HEAD has the merge by then). Do as for `moved`.

@@ -85,12 +85,21 @@ disk, a pipe that nobody reads any more), a command still does all its work; it 
 what couldn't be written. Trying again doesn't help before there is room. Nobody else has pushed, and HEAD is as it was, except when a merge
 says that HEAD has it: the next `sync` brings the rest to the folder then.
 
+**The folder's files are on the disk first.** Before a push moves HEAD, and before a folder is recorded as holding another version, `sb-cloud`
+has the filesystems that lie in the folder written out (`syncfs`): so a power failure doesn't leave a record of files that never got to the
+disk, which the next `sync` would take for your own change. It waits for what other programs have written there too. When the disk reports an
+error, the command ends with exit 1, and `error` is `not-on-disk` (`disk-full` for want of room): a push hasn't moved HEAD then, and a pull hasn't
+recorded the folder; pull into a new one, on a disk that is all right. This is Linux's: before version 5.8 it waits, and isn't told of errors, and
+other systems don't promise the order.
+
 **A push that is stopped just when it has moved HEAD,** or finds no room then to record that in `~/.sb-cloud`, is no push of somebody
 else's: before HEAD moves, `sb-cloud` writes down there, synced to the disk, which version it is about to publish, and without room for that it
 uploads nothing. The next command in the folder goes by that note if HEAD is that very version, or was since, and if the folder is the same one
-and has no other record by then, from another volume's pull either. A note that is damaged or can't be read doesn't count, and a warning says
-so; the push then looks like somebody else's (exit 3), and a `sync` merges. When versions were removed from the history meanwhile (`forget`), it can
-be unknown whether HEAD has had the noted one: a command that would have to guess stops (exit 1), changes nothing, and says what to do.
+and has no other record by then. Else that push looks like somebody else's (exit 3, and a `sync` merges); so it does with a damaged note, and
+a warning says so. A command that would have to guess stops instead (exit 1), changes nothing, and says what to do: when versions were
+removed from the history meanwhile (`forget`), when another volume was pulled into the folder since, or when the note or another volume's list of
+folders in `~/.sb-cloud` can't be read. `pull` and `push --force` don't go by what the folder last matched, so they go on. To `pull --delete` such
+a folder counts as synced, also as another volume's.
 A push that couldn't record what it had pushed is done all the same: exit 0, a warning, and `record_pending` in
 `--json`. Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
 with a version and no HEAD, and the next command says exit 5 (for that, see `age` below).

@@ -1739,12 +1739,11 @@ fn is_partial(f: &FolderState) -> bool {
     f.prefix.is_some() || f.base == NO_BASE
 }
 
-/// The folders synced with the other volumes, by path: for each the volume's name, and when its entry was written (the latest of
-/// several, or None when one doesn't say). And the first state that can't be read, by its name (or that they can't be listed): which
-/// folders it has isn't known.
-fn others_folders(c: &Conf) -> (BTreeMap<String, (String, Option<i64>)>, Option<anyhow::Error>) {
+/// The files in the state directory that a volume has under `ending`: each with the volume's name, for one that [`conf`] gives, and its
+/// path. And what couldn't be listed.
+fn state_files(c: &Conf, ending: &str) -> (Vec<(String, PathBuf)>, Option<anyhow::Error>) {
     let own = state_path(c);
-    let (mut all, mut unread) = (BTreeMap::new(), None);
+    let (mut all, mut unread) = (vec![], None);
     let Some(d) = own.parent().filter(|d| d.exists()) else { return (all, unread) };
     let unlisted = |e| anyhow!("can't list the folder states in {}, so --delete is refused; nothing was changed: {e}", d.display());
     let entries = match std::fs::read_dir(d) {
@@ -1752,25 +1751,71 @@ fn others_folders(c: &Conf) -> (BTreeMap<String, (String, Option<i64>)>, Option<
         Err(e) => return (all, Some(unlisted(e))),
     };
     for e in entries {
-        let p = match e {
-            Ok(e) => e.path(),
-            Err(e) => {
-                unread = unread.or_else(|| Some(unlisted(e)));
-                continue;
-            }
-        };
-        // (only the names that [`conf`] gives a volume)
-        let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).filter(|n| {
-            let n = n.strip_prefix("v.").unwrap_or(n);
-            p != own && !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        }) else { continue };
-        match load_state_at(&p) {
-            Ok(states) => for (k, f) in states {
-                let stamp = all.get(&k).map_or(f.stamp, |(_, other): &(String, Option<i64>)| Some((*other)?.max(f.stamp?)));
-                all.insert(k, (name.to_string(), stamp));
+        match e {
+            Ok(e) => if let Some(name) = e.path().file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(ending)).filter(|n| {
+                let n = n.strip_prefix("v.").unwrap_or(n);
+                // (a note's name has the folder's id too)
+                !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' && ending == NOTE)
+            }) {
+                all.push((name.to_string(), e.path()));
             },
+            Err(e) => unread = unread.or_else(|| Some(unlisted(e))),
+        }
+    }
+    (all, unread)
+}
+
+/// The folders synced with the other volumes, by path, each with that volume's name. And the first state that can't be read, by its name
+/// (or that they can't be listed): which folders it has isn't known.
+fn others_folders(c: &Conf) -> (BTreeMap<String, String>, Option<anyhow::Error>) {
+    let (files, mut unread) = state_files(c, ".json");
+    let mut all = BTreeMap::new();
+    for (name, p) in files.into_iter().filter(|(_, p)| *p != state_path(c)) {
+        match load_state_at(&p) {
+            Ok(states) => all.extend(states.into_keys().map(|k| (k, name.clone()))),
             Err(e) => unread = unread.or_else(|| Some(e.context(format!("which folders are synced with the volume {name} isn't known, so --delete is refused; \
                                                                         nothing was changed. (Without that file no folder counts as synced with it)")))),
+        }
+    }
+    (all, unread)
+}
+
+/// What the other volumes' states have for the folder `dir`, by their names, as it is there ([`Publishing`]).
+fn others_entries(c: &Conf, dir: &Path) -> Result<BTreeMap<String, serde_json::Value>> {
+    let (files, unread) = state_files(c, ".json");
+    unread.map_or(Ok(()), Err)?;
+    let mut all = BTreeMap::new();
+    for (name, p) in files.into_iter().filter(|(_, p)| *p != state_path(c)) {
+        // (it says of a damaged one what to do)
+        load_state_at(&p)?;
+        let read = || -> Result<Option<serde_json::Value>> {
+            let mut st: BTreeMap<String, serde_json::Value> = match std::fs::read(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                b => serde_json::from_slice(&b?)?,
+            };
+            Ok(st.remove(&*dir.to_string_lossy()))
+        };
+        if let Some(e) = read().with_context(|| p.display().to_string())? {
+            all.insert(name, e);
+        }
+    }
+    Ok(all)
+}
+
+/// The folders that are noted as about to be published ([`Publishing`]), whatever came of it: with the volume's name, and what its record
+/// is then. The first push of one has no entry yet, and its files are a synced folder's all the same for [`not_anothers`]. `dir`'s own
+/// note for this volume is left out when it says nothing ([`settle`] speaks of that).
+fn noted_folders(c: &Conf, dir: &Path) -> (Vec<(String, Publishing)>, Option<anyhow::Error>) {
+    let (files, mut unread) = state_files(c, NOTE);
+    let mut all = vec![];
+    for (name, p) in files {
+        let name = name.rsplit_once('.').map_or(name.as_str(), |(volume, _)| volume).to_string();
+        match read_note(&p) {
+            Ok(Some(n)) if p != note_path(c, dir) || which(std::fs::metadata(dir)) == Some(n.is) => all.push((name, n)),
+            Err(_) if p == note_path(c, dir) => {}
+            Ok(_) => {}
+            Err(e) => unread = unread.or_else(|| Some(anyhow!("which folder of the volume {name} was being pushed isn't known, since {} {e}, so --delete is refused; \
+                                                               nothing was changed. A sync of that folder settles it. (Without that file, a folder whose first push was stopped doesn't count as synced)", p.display()))),
         }
     }
     (all, unread)
@@ -1796,7 +1841,19 @@ fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool, was: Op
             None => states.retain(|k, f| *k != key || f.aside),
         }
     }
-    let (others, unread) = if sync { (BTreeMap::new(), None) } else { others_folders(c) };
+    let (mut others, mut unread) = if sync { (BTreeMap::new(), None) } else { others_folders(c) };
+    if !sync {
+        let (noted, e) = noted_folders(c, dir);
+        unread = unread.or(e);
+        let own = state_path(c).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        for (volume, n) in noted {
+            if volume == own {
+                states.entry(n.dir).or_insert(n.then);
+            } else {
+                others.entry(n.dir).or_insert(volume);
+            }
+        }
+    }
     let unread = if plan { own_unread.or(unread) } else { unread.map_or(Ok(None), Err)? };
     // (None: a path's folder whose entry doesn't say which, as an older version leaves it: none is its own then)
     let synced = |f: &FolderState| match f.prefix.as_deref().filter(|p| !p.is_empty()) {
@@ -1806,7 +1863,7 @@ fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool, was: Op
     let name = |p: &str| if p.is_empty() { "the whole volume".to_string() } else { format!("/{p}") };
     let holder = dir.ancestors().find_map(|p| {
         let k = p.to_string_lossy();
-        states.get(&*k).map(|f| Ok(synced(f))).or_else(|| others.get(&*k).map(|(v, _)| Err(v))).map(|s| (p, s))
+        states.get(&*k).map(|f| Ok(synced(f))).or_else(|| others.get(&*k).map(Err)).map(|s| (p, s))
     });
     // (by components, joined with `/` as the volume names paths)
     let join = |prefix: &str, p: &Path| Some(prefix.to_string()).filter(|p| !p.is_empty()).into_iter()
@@ -1834,7 +1891,7 @@ fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool, was: Op
             !inside.as_os_str().is_empty() && !its_own && (k.contains('\u{FFFD}') || files(Path::new(k)))
         });
         if let Some(lost) = lost {
-            let of = others.get(lost).map(|(v, _)| format!(" (with the volume {v})")).unwrap_or_default();
+            let of = others.get(lost).map(|v| format!(" (with the volume {v})")).unwrap_or_default();
             bail!("{lost} is a synced folder{of} and lies in {}: with --delete, pulling {} there would remove files in it, files that were never pushed too; \
                    nothing was changed. Pull it into a new folder", dir.display(), name(rel));
         }
@@ -2145,9 +2202,13 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
         return Err(Other.into());
     }
     f.stamp = Some(index::now_ns());
+    let has_base = if is_partial(&f) { f.prefix_base.is_some() } else { !f.base.is_empty() };
     st.insert(key, serde_json::to_value(f)?);
     write_states(&p, &st)?;
-    drop_note(c, dir);
+    // (a mark that a pull has begun doesn't: the entry can be put back as it was, and then the note says what it said)
+    if has_base {
+        drop_note(c, dir);
+    }
     test_step("recorded");
     Ok(())
 }
@@ -2172,7 +2233,12 @@ fn write_whole(p: &Path, tmp: &Path, b: &[u8]) -> Result<()> {
         test_step("renamed");
         #[cfg(unix)]
         if let Some(d) = p.parent() {
-            std::fs::File::open(d)?.sync_all()?;
+            // (not every filesystem can do that for a directory, and then there is nothing more to do)
+            if let Err(e) = std::fs::File::open(d)?.sync_all() {
+                if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
+                    return Err(e.into());
+                }
+            }
         }
         Ok(())
     };
@@ -2195,8 +2261,9 @@ struct Publishing {
     /// The full id of the version, and its generation as HEAD.
     snapshot: String,
     generation: u64,
-    /// When this was noted, in ns. An entry of the folder in another volume's records from then on: what that one's pull brought is there.
-    at: i64,
+    /// The folder's entries in the other volumes' states as they were then. Any other by now: that one's pull may have brought its files.
+    /// None: they couldn't be read.
+    others: Option<BTreeMap<String, serde_json::Value>>,
     /// The folder's entry as it was then ([`raw_state`]). Any other by now, and the note says nothing any more.
     was: Option<serde_json::Value>,
     /// The folder's record, once HEAD has that version.
@@ -2206,13 +2273,59 @@ struct Publishing {
 /// The folders' records that a note says and the state file doesn't have ([`settle`]).
 static SETTLED: std::sync::Mutex<BTreeMap<String, FolderState>> = std::sync::Mutex::new(BTreeMap::new());
 
+/// How the name of a note ends.
+const NOTE: &str = ".publishing";
+
 fn note_path(c: &Conf, dir: &Path) -> PathBuf {
-    state_path(c).with_extension(format!("{}.publishing", folder_id(dir)))
+    state_path(c).with_extension(format!("{}{NOTE}", folder_id(dir)))
 }
 
-/// Which folder is at `dir`, for [`Publishing`] (the time only where the filesystem keeps it: an inode's number is used again).
-fn which(dir: &Path) -> Option<(u64, Option<u64>)> {
-    let md = std::fs::metadata(dir).ok()?;
+/// A note as it is written: a line with the SHA-256 of the rest, and the rest.
+fn note_bytes(n: &Publishing) -> Result<Vec<u8>> {
+    use sha2::Digest;
+    let b = serde_json::to_vec(n)?;
+    let mut out = sha2::Sha256::digest(&b).iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes();
+    out.push(b'\n');
+    out.extend(b);
+    Ok(out)
+}
+
+/// The note `p`; None: there is none. The error says what is wrong with it.
+fn read_note(p: &Path) -> std::result::Result<Option<Publishing>, NoteError> {
+    use sha2::Digest;
+    let unread = |e: std::io::Error| NoteError::Unread(e.to_string());
+    match std::fs::metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // (opening a named pipe would wait for somebody to write into it)
+        Ok(md) if !md.is_file() => return Err(NoteError::Damaged),
+        Ok(_) => {}
+        Err(e) => return Err(unread(e)),
+    }
+    let b = std::fs::read(p).map_err(unread)?;
+    let (sum, rest) = b.split_at_checked(65).ok_or(NoteError::Damaged)?;
+    if sha2::Sha256::digest(rest).iter().map(|b| format!("{b:02x}")).chain(["\n".into()]).collect::<String>().as_bytes() != sum {
+        return Err(NoteError::Damaged);
+    }
+    serde_json::from_slice(rest).map(Some).map_err(|_| NoteError::Damaged)
+}
+
+enum NoteError {
+    Damaged,
+    Unread(String),
+}
+
+impl std::fmt::Display for NoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoteError::Damaged => f.write_str("is damaged"),
+            NoteError::Unread(e) => write!(f, "can't be read ({e})"),
+        }
+    }
+}
+
+/// Which folder `md` is of, for [`Publishing`] (the time only where the filesystem keeps it: an inode's number is used again).
+fn which(md: std::io::Result<std::fs::Metadata>) -> Option<(u64, Option<u64>)> {
+    let md = md.ok()?;
     #[cfg(unix)]
     let ino = std::os::unix::fs::MetadataExt::ino(&md);
     #[cfg(not(unix))]
@@ -2221,25 +2334,35 @@ fn which(dir: &Path) -> Option<(u64, Option<u64>)> {
     Some((ino, made))
 }
 
+/// The room that [`reserve_note`] took, given back when the push ends without a note.
+struct Room(PathBuf);
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// The room for the note, taken before anything is uploaded: a push that finds none then has stored nothing yet, and once its version is
 /// stored the note is written over this.
-fn reserve_note(c: &Conf, here: &MadeDir) -> Result<()> {
+#[must_use = "the room is given back when this is dropped"]
+fn reserve_note(c: &Conf, here: &MadeDir) -> Result<Room> {
     let p = note_path(c, &here.path);
     let id = "0".repeat(64);
     // (the record as large as it can get: a version's id, and the path of a folder of part of the volume)
     let prefix = load_state_at(&state_path(c))?.get(&*here.path.to_string_lossy()).and_then(|f| f.prefix.clone());
     let then = FolderState { base: id.clone(), prefix_base: Some(id.clone()), prefix, ..Default::default() };
     test_step("reserve");
+    let room = Room(p.with_extension("publishing-tmp"));
     (|| -> Result<()> {
         private_dir(p.parent().unwrap())?;
         stamp_entry(c, &here.path)?;
         let len = note_of(c, here, &id, u64::MAX, then)?.len();
-        let mut f = std::fs::File::create(p.with_extension("publishing-tmp"))?;
+        let mut f = std::fs::File::create(&room.0)?;
         f.write_all(&vec![b' '; len])?;
         Ok(f.sync_all()?)
-    })().inspect_err(|_| {
-        let _ = std::fs::remove_file(p.with_extension("publishing-tmp"));
-    }).context("there is no way to note which version this folder is about to be pushed as; nothing was uploaded")
+    })().context("there is no way to note which version this folder is about to be pushed as; nothing was uploaded")?;
+    Ok(room)
 }
 
 /// Gives the entry of `dir` a stamp ([`FolderState::stamp`]) when an older version wrote it: only then does the note say of which.
@@ -2257,80 +2380,115 @@ fn stamp_entry(c: &Conf, dir: &Path) -> Result<()> {
 fn note_of(c: &Conf, here: &MadeDir, id: &str, generation: u64, mut then: FolderState) -> Result<Vec<u8>> {
     then.state_version = STATE_VERSION;
     let (dir, was) = (here.path.to_string_lossy().into_owned(), raw_state(c, &here.path)?);
-    Ok(serde_json::to_vec(&Publishing { is: which(&here.path).unwrap_or_default(), dir, snapshot: id.to_string(), generation, at: index::now_ns(), was, then })?)
+    // (the folder that was read, held since, whatever is at its path by now)
+    let is = which(here.held.as_ref().map_or_else(|| std::fs::metadata(&here.path), |held| held.metadata())).unwrap_or_default();
+    note_bytes(&Publishing { is, dir, snapshot: id.to_string(), generation, others: others_entries(c, &here.path).ok(), was, then })
 }
 
 /// Notes that the folder `here` is about to be published as `new`, after which its record is `then` (see [`Publishing`]). When this
-/// fails, HEAD must not be moved.
-fn note_publishing(c: &Conf, here: &MadeDir, new: &Head, then: FolderState) -> Result<()> {
+/// fails, HEAD must not be moved. Returns the note that was there, for [`unnote`].
+fn note_publishing(c: &Conf, here: &MadeDir, new: &Head, then: FolderState) -> Result<Option<Vec<u8>>> {
     let p = note_path(c, &here.path);
+    mkdir_race_hook("noted", &here.path);
+    if other_there(here) {
+        let rel = then.prefix.clone().unwrap_or_default();
+        return Err(replaced(c, here, &rel, None).context("nothing was pushed"));
+    }
+    mkdir_race_hook("noting", &here.path);
+    // (after the last read: what the version has of each file is there from now on. Whatever was written since is only newer)
+    files_on_disk(here).context("HEAD isn't moved; nothing was committed")?;
     test_step("note");
+    let earlier = std::fs::read(&p).ok().filter(|_| matches!(read_note(&p), Ok(Some(_))));
     note_of(c, here, &new.snapshot, new.generation, then)
         .and_then(|note| write_whole(&p, &p.with_extension("publishing-tmp"), &note))
-        .context("HEAD isn't moved, since it couldn't be noted that this folder is about to be; nothing was committed")
+        .context("HEAD isn't moved, since it couldn't be noted that this folder is about to be; nothing was committed")?;
+    Ok(earlier)
 }
 
-/// The note of `dir` says nothing any more: its record was written, or nothing was published. (One that stays says nothing either, once
-/// the record is another: see [`settle`])
+/// The version that was noted didn't become HEAD: an earlier note that nothing had settled yet (see [`settle`]) is there again.
+/// (Not when the command is killed before it knows: then the later note is there, of a version that HEAD never was)
+fn unnote(c: &Conf, here: &MadeDir, earlier: Option<Vec<u8>>) {
+    let p = note_path(c, &here.path);
+    if !earlier.is_some_and(|b| write_whole(&p, &p.with_extension("publishing-tmp"), &b).is_ok()) {
+        drop_note(c, &here.path);
+    }
+}
+
+/// The note of `dir` says nothing any more: the folder has a new record, with a version. ([`settle`] deletes it too.)
 fn drop_note(c: &Conf, dir: &Path) {
     SETTLED.lock().unwrap_or_else(|e| e.into_inner()).remove(&*dir.to_string_lossy());
-    let p = note_path(c, dir);
-    for f in [p.with_extension("publishing-tmp"), p] {
-        let _ = std::fs::remove_file(f);
-    }
+    let _ = std::fs::remove_file(note_path(c, dir));
 }
 
 /// Goes by the note that an earlier command left of the folder `dir` ([`Publishing`]), if HEAD has, or had since, the very version it
 /// names, by its full id: the folder is recorded as that command would have done it, with `write` (the caller holds the folder's lock)
 /// in the state file, else for this command only. A note of a version that was never published says nothing: whatever HEAD is now is
-/// somebody else's. Nor does one that can't be read, and then this says so. `anew`: the command doesn't go by what the folder last
-/// matched (a pull, or a push that takes the folder's files whatever HEAD has).
+/// somebody else's. Nor does one that is damaged, and then this says so. `anew`: the command doesn't go by what the folder last matched
+/// (a pull, or a push that takes the folder's files whatever HEAD has).
+///
+/// What can pass stops a command that would go by the older record, since it would take out again what others have put back since that
+/// push; and it leaves the note, which is deleted only when it can't say anything any more: damaged, or with another entry for the
+/// folder. (No pull's mark is there then that may still be taken back: that one has the folder's lock)
 fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<()> {
     let p = note_path(s.c, dir);
-    let nothing = |why: String| {
+    let warn = |why: String| {
         say_err(&format!("sb-cloud: warning: what an earlier push of this folder noted ({}) {why}, so it isn't gone by: if HEAD has that push, it \
                           counts as somebody else's", p.display()));
     };
-    let note = match std::fs::read(&p) {
-        Ok(b) => serde_json::from_slice::<Publishing>(&b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        // (it stays, for a time when it can be)
-        Err(e) => {
-            nothing(format!("can't be read ({e})"));
+    // (one that only reads says it, and goes on)
+    let unread = |why: String| {
+        if write && !anew {
+            bail!("an earlier push of {} was stopped before it was recorded here, and what it noted can't be used now: {why}. Nothing was \
+                   changed. Run it again once that is put right", dir.display());
+        }
+        warn(format!("can't be used now ({why})"));
+        Ok(())
+    };
+    let note = match read_note(&p) {
+        Ok(None) => return Ok(()),
+        Err(NoteError::Unread(e)) => return unread(format!("{} can't be read ({e})", p.display())),
+        Ok(Some(n)) if n.dir == dir.to_string_lossy() && raw_state(s.c, dir)? == n.was => n,
+        void => {
+            if void.is_err() {
+                warn("is damaged".into());
+            }
+            if write {
+                drop_note(s.c, dir);
+            }
             return Ok(());
         }
     };
-    let counts = match &note {
-        Err(_) => {
-            nothing("is damaged".into());
-            false
-        }
-        Ok(n) => n.dir == dir.to_string_lossy() && which(dir) == Some(n.is) && raw_state(s.c, dir)? == n.was && {
-            let (others, unread) = others_folders(s.c);
-            if let Some(e) = &unread {
-                nothing(format!("may be older than another volume's pull into it ({e:#})"));
-            }
-            unread.is_none() && others.get(&n.dir).is_none_or(|(_, stamp)| stamp.is_some_and(|t| t < n.at))
-        },
-    };
-    let (Ok(note), true) = (note, counts) else {
-        if write {
-            drop_note(s.c, dir);
-        }
+    // (the disk that the folder is on may be away, and an empty place there)
+    if which(std::fs::metadata(dir)) != Some(note.is) {
         return Ok(());
-    };
+    }
     let had = was_head(s, &note.snapshot, note.generation).with_context(|| format!("an earlier push of {} was stopped before it was recorded here, \
                        and it couldn't be read whether HEAD has had its version {}; nothing was changed. Run it again", dir.display(), short(&note.snapshot)))?;
+    // (gone on with the version from before that push, what others have put back since would be taken out again)
+    let untold = |why: &str| {
+        if anew {
+            return Ok(());
+        }
+        bail!("an earlier push of {} was stopped before it was recorded here, and whether HEAD and this folder have had its version {} since can't be told: \
+               {why}. Nothing was changed. Pull HEAD into a new folder (`sb-cloud pull{} --to NEW`), compare the two, copy there what only this one \
+               has, and go on in the new one",
+              dir.display(), short(&note.snapshot), note.then.prefix.as_ref().map(|p| format!(" {p}")).unwrap_or_default())
+    };
     match had {
         Some(true) => {}
         // (not published yet: the note stays, for a write of HEAD that is still under way)
         Some(false) => return Ok(()),
-        None if anew => return Ok(()),
-        // (gone on with the version from before that push, what others have put back since would be taken out again)
-        None => bail!("an earlier push of {} was stopped before it was recorded here, and whether HEAD has had its version {} can't be told: HEAD's \
-                       history doesn't go back to it, or versions were removed from it. Nothing was changed. Pull HEAD into a new folder \
-                       (`sb-cloud pull{} --to NEW`), compare the two, copy there what only this one has, and go on in the new one",
-                      dir.display(), short(&note.snapshot), note.then.prefix.as_ref().map(|p| format!(" {p}")).unwrap_or_default()),
+        None => return untold("HEAD's history doesn't go back to it, or versions were removed from it"),
+    }
+    let others = match others_entries(s.c, dir) {
+        Ok(now) => now,
+        Err(e) => return unread(format!("whether another volume was pulled into the folder since isn't known: {e:#}")),
+    };
+    match &note.others {
+        None => return untold("which folders were synced with the other volumes couldn't be read then, so another could have been pulled into this one"),
+        // (an older version's entry has no stamp, and is the same when that one pulls the same version once more)
+        Some(then) if *then != others || then.values().any(|e| e.get("stamp").is_none()) => return untold("another volume was pulled into this folder, or may have been"),
+        Some(_) => {}
     }
     if write {
         return set_state(s.c, dir, note.then);
@@ -2340,6 +2498,9 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<()> {
 }
 
 /// Whether HEAD is the version `id`, or was at `generation`: another version stands there, or its place in HEAD's history has that id.
+/// After a repair of HEAD (an older version with a new generation) the count leads further back than that place. Every version on the way
+/// is compared, so one that is in the history is found; one that the repair has left out isn't in it any more, and what it had counts as
+/// not published: the folder's changes since its last record are merged again. A walk that ends before the count does can't tell.
 /// None: that can't be told, since the history doesn't go back so far, or versions were removed from it on the way.
 fn was_head(s: &Session, id: &str, generation: u64) -> Result<Option<bool>> {
     let Some(h) = &s.head()?.head else { return Ok(Some(false)) };
@@ -2368,8 +2529,16 @@ fn was_head(s: &Session, id: &str, generation: u64) -> Result<Option<bool>> {
 /// Whether `e` is for want of room on a disk here: none left, for bytes or for files, or a quota's.
 fn no_space(e: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    // (a pull that found too little before it began)
+    if e.is::<NothingChanged>() {
+        return true;
+    }
     if e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), StorageFull | QuotaExceeded))) {
         return true;
+    }
+    // (what the system says of something else, of a file with such a name, say)
+    if e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.raw_os_error().is_some())) {
+        return false;
     }
     // (the library's errors arrive as text; and so do the local index's, which says it of some of its files only in general)
     let text = format!("{e:#}");
@@ -2392,6 +2561,152 @@ fn none_free(at: &Path) -> bool {
 #[cfg(not(unix))]
 fn none_free(_: &Path) -> bool {
     false
+}
+
+/// What the folder's files hold is on their disks when this returns, whoever wrote them: before a record says which version the folder
+/// has. After a power failure a file that isn't could be gone or empty beside that record, and the next sync would take that for the user's
+/// own change. (The record is synced too, see [`write_whole`].)
+///
+/// Every filesystem that lies in the folder, as a whole: which files were written lately isn't known, and a million of them would be a
+/// million calls. So this also waits for what other programs have written there.
+///
+/// What it can't tell: syncfs(2) says since Linux 5.8 that a write failed, and only waits before that; it says so once to each descriptor, of
+/// what failed since that was opened, or before if nobody was told yet (`errseq_t` in the kernel's documentation). So it is asked through
+/// descriptors from before this command's first write ([`open_disks`]), and a write that failed earlier, and that another program was told
+/// of, isn't seen. On other systems than Linux nothing here promises the order.
+fn files_on_disk(here: &MadeDir) -> Result<()> {
+    test_step("files");
+    test_errno("SBCLOUD_TEST_FAIL_SYNCFS").map_or_else(|| filesystems_on_disk(here), |e| Err(e.into()))
+        .with_context(|| NotOnDisk(here.path.clone()))
+}
+
+/// [`files_on_disk`] before `here` is recorded as `version` without a push of it, unless it is recorded as that already.
+fn files_on_disk_for(c: &Conf, here: &MadeDir, version: &str) -> Result<()> {
+    let was = load_state_checked(c)?.remove(&*here.path.to_string_lossy());
+    if was.is_some_and(|f| if is_partial(&f) { f.prefix_base.as_deref() == Some(version) } else { f.base == version }) {
+        return Ok(());
+    }
+    files_on_disk(here).context(NOT_RECORDED)
+}
+
+const NOT_RECORDED: &str = "the folder isn't recorded as synced";
+
+/// The disk of the folder didn't say that it has the files ([`files_on_disk`]): `not-on-disk` in --json, but for want of room.
+#[derive(Debug)]
+struct NotOnDisk(PathBuf);
+
+impl std::fmt::Display for NotOnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it couldn't be made sure that the files of {} are on the disk", self.0.display())
+    }
+}
+
+/// A filesystem that lies in a folder: a descriptor open for reading, which syncfs(2) wants, or none if it can't be opened.
+struct Disk {
+    #[cfg(target_os = "linux")]
+    at: PathBuf,
+    #[cfg(target_os = "linux")]
+    of: Option<std::fs::File>,
+}
+
+/// Opens the filesystems of `here` for [`files_on_disk`]: before the command writes anything there, and before it reads what it pushes.
+/// Without its own nothing is begun.
+#[cfg(target_os = "linux")]
+fn open_disks(here: &MadeDir) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let held = here.held.as_ref().ok_or_else(|| anyhow!("{} isn't held open", here.path.display()))?;
+    let dev = held.metadata()?.dev();
+    // (a folder that may not be read: the directory that it is in, if that is on the same filesystem)
+    let open = |name: &std::ffi::CStr| -> std::io::Result<std::fs::File> {
+        // SAFETY: a descriptor that is open, and a NUL-terminated name.
+        let fd = unsafe { libc::openat(held.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        let f = std::fs::File::from(own_opened_fd(fd).ok_or_else(std::io::Error::last_os_error)?);
+        if f.metadata()?.dev() == dev { Ok(f) } else { Err(std::io::Error::other("it is on another filesystem")) }
+    };
+    let own = open(c".").or_else(|e| open(c"..").map_err(|_| e))
+        .with_context(|| format!("{} can't be opened for reading, so it couldn't be made sure later that its files are on the disk; nothing was changed", here.path.display()))?;
+    let mut disks = vec![Disk { at: here.path.clone(), of: Some(own) }];
+    disks.extend(disks_below(&here.path).into_iter().map(|at| Disk { of: open_disk(&at), at }));
+    let _ = here.disks.set(disks);
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn open_disks(here: &MadeDir) -> Result<()> {
+    let _ = here.disks.set(vec![]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_disk(at: &Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // (a folder, or a file with a mount of its own: a device's or a pipe's open can do more than open it)
+    std::fs::symlink_metadata(at).ok().filter(|m| m.is_dir() || m.is_file())?;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(at).ok()
+}
+
+/// The places in the folder `dir` where another filesystem is mounted. Without /proc, an empty path, which can't be opened: all are waited for.
+#[cfg(target_os = "linux")]
+fn disks_below(dir: &Path) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let Ok(mounts) = std::fs::read("/proc/self/mountinfo") else { return vec![PathBuf::new()] };
+    let mut found = vec![];
+    for line in mounts.split(|b| *b == b'\n') {
+        // (the fifth field, where a blank, a tab, a newline and a backslash are written as \ooo)
+        let Some(at) = line.split(|b| *b == b' ').nth(4) else { continue };
+        let (mut path, mut rest) = (vec![], at);
+        while let Some((b, tail)) = rest.split_first() {
+            let code = tail.get(..3).and_then(|t| std::str::from_utf8(t).ok()).and_then(|t| u8::from_str_radix(t, 8).ok()).filter(|_| *b == b'\\');
+            path.push(code.unwrap_or(*b));
+            rest = if code.is_some() { &tail[3..] } else { tail };
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_vec(path));
+        if path != dir && path.starts_with(dir) && !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn filesystems_on_disk(here: &MadeDir) -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let disks = here.disks.get();
+    #[cfg(feature = "test-index-hooks")]
+    assert!(disks.is_some(), "the filesystems of {} weren't opened before the first write", here.path.display());
+    let disks = disks.ok_or_else(|| anyhow!("its filesystems weren't opened"))?;
+    let (mut done, mut unopened) = (std::collections::BTreeSet::new(), false);
+    let mut sync = |at: &Path, of: Option<&std::fs::File>| -> Result<()> {
+        let Some(of) = of else {
+            unopened = true;
+            return Ok(());
+        };
+        // SAFETY: a descriptor that is open.
+        if done.insert(of.metadata()?.dev()) && unsafe { libc::syncfs(of.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("the filesystem at {}", at.display()));
+        }
+        Ok(())
+    };
+    for d in disks {
+        sync(&d.at, d.of.as_ref())?;
+    }
+    // (and what was mounted there since)
+    for at in disks_below(&here.path).iter().filter(|at| !disks.iter().any(|d| d.at == **at)) {
+        sync(at, open_disk(at).as_ref())?;
+    }
+    // (one that may not be opened, say, whose files are hardly this command's: all filesystems are waited for then, without a word of
+    //  what failed)
+    if unopened {
+        // SAFETY: no arguments.
+        unsafe { libc::sync() };
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn filesystems_on_disk(_: &MadeDir) -> Result<()> {
+    // SAFETY: no arguments. (macOS begins to write, and doesn't wait for the end)
+    #[cfg(unix)]
+    unsafe { libc::sync() };
+    Ok(())
 }
 
 /// Another folder is at the path of the one that was held ([`set_state_of`]).
@@ -2443,7 +2758,7 @@ fn put_entry(c: &Conf, dir: &Path, entry: Option<serde_json::Value>) -> Result<(
     if !was {
         write_states(&p, &st)?;
     }
-    drop_note(c, dir);
+    SETTLED.lock().unwrap_or_else(|e| e.into_inner()).remove(&*dir.to_string_lossy());
     Ok(())
 }
 
@@ -4117,6 +4432,9 @@ fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool
     }
     whole_folder(s.c, &dir)?;
     let here = hold_seen(s.c, &dir, "", seen)?;
+    if !plan {
+        open_disks(&here)?;
+    }
     stopped(s.c, &here, "", plan_of(s.c, &here.path, plan), push_held(s, &here, plan, force, hash, out))
 }
 
@@ -4149,7 +4467,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         report_skips(out);
         return Ok(Ok(()));
     }
-    reserve_note(s.c, here)?;
+    let _room = reserve_note(s.c, here)?;
     let (snap, marker) = backup_resuming(s, dir, hs.as_deref(), hash, true, out)?;
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
     // (refused as empty first, which changes no state; said to be emptied only when it is still the folder that was read)
@@ -4181,6 +4499,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             //  time and writes it again if it is gone, so retention keeps an active folder's base, #1051 Codex)
             let unchanged_at = snap.summary.as_ref().map(|m| m.backup_start.timestamp().to_string());
             // (another folder in its place by now isn't recorded, and this says so, as after a push that commits, #1271)
+            files_on_disk_for(s.c, here, hsnap)?;
             record_pushed(s.c, here, "", FolderState { base: hsnap.to_string(), unchanged_at, ..Default::default() }, out)?;
             // (what an unfinished push uploaded is of no use to this folder any more)
             let _ = std::fs::remove_file(&marker);
@@ -4197,10 +4516,10 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index, index_missing: false };
-    note_publishing(s.c, here, &new, FolderState { base: id.clone(), ..Default::default() })?;
+    let earlier = note_publishing(s.c, here, &new, FolderState { base: id.clone(), ..Default::default() })?;
     let published = publish_head(s, new, h, out)?;
     if !matches!(published, Published::Head(_)) {
-        drop_note(s.c, dir);
+        unnote(s.c, here, earlier);
     }
     // (only now: a push that stops before this, or loses HEAD, uploaded everything, and the next one must reuse it)
     if let Published::Head(_) = published {
@@ -4213,7 +4532,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!(
             "{why}: snapshot {} is not HEAD. Push again.", short(&id))))),
     };
-    recorded_or_noted(record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out), out)?;
+    recorded_or_noted(here, record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out), out)?;
     report_skips(out);
     out.say(format!("pushed: {}", plan_line(&snap)));
     out.put("summary", &snap.summary);
@@ -4773,6 +5092,9 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
 /// the folder last matched (unless `force`); changes elsewhere in the volume never are.
 fn sparse_push(s: &Session, dir: &Path, seen: Option<&MadeDir>, prefix: &str, pb: &str, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     let here = hold_seen(s.c, dir, prefix, seen)?;
+    if !plan {
+        open_disks(&here)?;
+    }
     stopped(s.c, &here, prefix, plan_of(s.c, &here.path, plan), sparse_push_held(s, &here, prefix, pb, plan, force, hash, out))
 }
 
@@ -4807,7 +5129,7 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         out.put("prefix", prefix);
         return Ok(Ok(()));
     }
-    reserve_note(s.c, here)?;
+    let _room = reserve_note(s.c, here)?;
     let ours = backup_at(s, dir, &root, Some(pb), false, hash)?;
     #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
@@ -4838,6 +5160,7 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     };
     let tree = graft(s.c, &fresh, &head.snapshot, prefix, &ours, dir)?;
     if same {
+        files_on_disk_for(s.c, here, &head.snapshot)?;
         if record_pushed(s.c, here, prefix, prefix_state(prefix, &head.snapshot), out)? {
             out.say(format!("{} matches HEAD's /{prefix}: nothing to push (HEAD {}, generation {})", dir.display(), short(&head.snapshot), head.generation));
         }
@@ -4848,7 +5171,7 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         Ok(new) => new,
         Err(stale) => return Ok(Err(stale)),
     };
-    recorded_or_noted(record_pushed(s.c, here, prefix, prefix_state(prefix, &new.snapshot), out), out)?;
+    recorded_or_noted(here, record_pushed(s.c, here, prefix, prefix_state(prefix, &new.snapshot), out), out)?;
     out.say(format!("pushed: {}", plan_line(&ours)));
     out.put("summary", &ours.summary);
     out.put("prefix", prefix);
@@ -4900,6 +5223,9 @@ fn sparse_changed(s: &Session, dir: &Path, root: &str, pb: &str, hash: bool) -> 
 /// HEAD's subtree: a pull of it with --delete; both: stop (a merge within the subtree is #899's part B).
 fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
     let here = hold_dir(dir).with_context(|| format!("can't open {}", dir.display()))?;
+    if !plan {
+        open_disks(&here)?;
+    }
     stopped(s.c, &here, prefix, plan_of(s.c, &here.path, plan), sparse_sync_held(s, &here, prefix, pb, plan, hash, out))
 }
 
@@ -4929,6 +5255,9 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     out.put("prefix", prefix);
     match (local, theirs != mine) {
         (false, false) => {
+            if !plan {
+                files_on_disk_for(s.c, here, &head.snapshot)?;
+            }
             if !plan && pb != head.snapshot && !record_pushed(s.c, here, prefix, prefix_state(prefix, &head.snapshot), out)? {
                 return Ok(Ok(()));
             }
@@ -5043,6 +5372,8 @@ fn single_file_target_ok(c: &Conf, rel: &str, target: &Path) -> Result<()> {
 struct MadeDir {
     path: PathBuf,
     held: Option<std::fs::File>,
+    /// Its filesystems, opened by [`open_disks`] before anything is written there.
+    disks: std::sync::OnceLock<Vec<Disk>>,
 }
 
 /// Make the directory `target` and any missing parents, one level at a time, and add the levels this call's own
@@ -5132,7 +5463,7 @@ fn hold_dir(p: &Path) -> std::io::Result<MadeDir> {
     };
     #[cfg(not(unix))]
     let held = None;
-    Ok(MadeDir { path: p.to_path_buf(), held })
+    Ok(MadeDir { path: p.to_path_buf(), held, disks: Default::default() })
 }
 
 /// Whether what is at `d`'s path is still the directory held open (same device and inode, which no other can have while it is held).
@@ -5321,6 +5652,8 @@ fn still_read(c: &Conf, here: &MadeDir, rel: &str) -> Result<()> {
 /// Records `f` as the state of the folder `here`, if it is still that one before, while and after it is recorded.
 fn record_of(c: &Conf, here: &MadeDir, rel: &str, before: Option<&FolderState>, f: FolderState) -> Result<()> {
     still_there(c, here, rel, before, "filled")?;
+    files_on_disk(here).with_context(|| format!("{NOT_RECORDED}. Don't go on with it there: what was written may not be what the disk holds. \
+        Pull into a new folder, on a disk that is all right"))?;
     set_state_of(c, &here.path, Some(here), f).map_err(|e| if e.is::<Other>() { replaced(c, here, rel, before) } else { e })?;
     still_there(c, here, rel, before, "recorded")
 }
@@ -5347,10 +5680,11 @@ fn record_pushed(c: &Conf, here: &MadeDir, prefix: &str, f: FolderState, out: &m
 }
 
 /// What a push ends with once HEAD has it: when its folder can't be recorded for want of room, the note from before HEAD moved
-/// ([`Publishing`]) says the same to the next command, so the push is done.
-fn recorded_or_noted(done: Result<bool>, out: &mut Out) -> Result<()> {
+/// ([`Publishing`]) says the same to the next command, so the push is done. Not when another folder is in its place: the note isn't of
+/// that one, whose record may still say an older version.
+fn recorded_or_noted(here: &MadeDir, done: Result<bool>, out: &mut Out) -> Result<()> {
     match done {
-        Err(e) if no_space(&e) => {
+        Err(e) if no_space(&e) && same_dir(here) => {
             say_err(&format!("sb-cloud: warning: HEAD has the push, but there is no room to record it for the folder ({}): it is noted, and the next \
                 command here records it", redact::scrub(&format!("{e:#}"))));
             out.put("record_pending", true);
@@ -5566,6 +5900,15 @@ fn test_step(name: &str) {
     if how == "inodes" {
         while std::fs::File::create(format!("{file}.{}", STEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst))).is_ok() {}
     }
+}
+#[cfg(not(feature = "test-index-hooks"))]
+fn test_errno(_: &str) -> Option<std::io::Error> {
+    None
+}
+/// The error whose number the environment gives.
+#[cfg(feature = "test-index-hooks")]
+fn test_errno(name: &str) -> Option<std::io::Error> {
+    std::env::var(name).ok()?.parse().ok().map(std::io::Error::from_raw_os_error)
 }
 #[cfg(feature = "test-index-hooks")]
 fn test_fail(name: &str) -> Option<anyhow::Error> {
@@ -5802,6 +6145,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             mkdir_race_hook("held", &at);
             #[cfg(feature = "test-index-hooks")]
             test_pause("SBCLOUD_TEST_PAUSE_HELD");
+            open_disks(d)?;
             // (the one just made, if it was made here, and the one that was looked at)
             let another = |made: Option<&MadeDir>| made.is_some_and(|m| !same_held(m, d));
             if std::fs::canonicalize(&target).with_context(|| format!("can't look at {}", target.display()))? != at || !same_dir(d)
@@ -5896,6 +6240,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         }
     };
     let refused = std::cell::Cell::new(false);
+    let mark_none = mark.is_none();
     let first_write = || -> Result<()> {
         same_yet(["planned", "planned"]).inspect_err(|_| refused.set(true))?;
         let Some(d) = here else { return Ok(()) };
@@ -5904,8 +6249,14 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if delete && !is_empty(&d.path) {
             not_anothers(s.c, &d.path, rel, plan, sync, Some(&before)).inspect_err(|_| refused.set(true))?;
         }
-        if late {
+        // (what an earlier push noted, and [`settle`] left open, is of the files as they were. And the folder's record from before that push
+        //  is then no longer one to go by either, should this pull stop half-way)
+        let noted = std::fs::symlink_metadata(note_path(s.c, &d.path)).is_ok();
+        if late || noted && rel.is_empty() && mark_none {
             put_aside(s.c, &d.path, rel, before.as_ref())?;
+        }
+        if noted {
+            drop_note(s.c, &d.path);
         }
         #[cfg(feature = "test-index-hooks")]
         test_pause("SBCLOUD_TEST_PAUSE_FIRST_WRITE");
@@ -6107,6 +6458,9 @@ fn sync_there(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) ->
     whole_folder(s.c, &dir)?;
     // (the folder this compares: another in its place would be pushed, or lose its files to a pull)
     let here = hold_dir(&dir).with_context(|| format!("can't open {}", dir.display()))?;
+    if !plan {
+        open_disks(&here)?;
+    }
     stopped(s.c, &here, "", plan_of(s.c, &here.path, plan), sync_held(s, &here, plan, hash, out))
 }
 
@@ -6715,12 +7069,10 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index, index_missing: false };
-    if let Some((here, then)) = of {
-        note_publishing(s.c, here, &new, then(&id))?;
-    }
+    let noted = of.map(|(here, then)| note_publishing(s.c, here, &new, then(&id)).map(|earlier| (here, earlier))).transpose()?;
     let published = publish_head(s, new, h, out)?;
-    if let (Some((here, _)), Published::Lost | Published::Refused(..)) = (of, &published) {
-        drop_note(s.c, &here.path);
+    if let (Some((here, earlier)), Published::Lost | Published::Refused(..)) = (noted, &published) {
+        unnote(s.c, here, earlier);
     }
     let new = match published {
         Published::Head(new) => new,
@@ -6962,6 +7314,9 @@ fn merge_into_head(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, 
     whole_folder(s.c, &dir)?;
     // (the folder this backs up, until the merge is in it and recorded)
     let here = hold_seen(s.c, &dir, "", seen)?;
+    if !plan {
+        open_disks(&here)?;
+    }
     stopped(s.c, &here, "", plan_of(s.c, &here.path, plan), merge_held(s, &here, plan, hash, require_clean, out))
 }
 
@@ -6997,7 +7352,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     let (ours, marker) = if plan {
         (backup(s, dir, base.as_deref(), true, hash)?, None)
     } else {
-        reserve_note(s.c, here)?;
+        let _room = reserve_note(s.c, here)?;
         let (ours, marker) = backup_resuming(s, dir, base.as_deref(), hash, false, out)?;
         (ours, Some(marker))
     };
@@ -8703,7 +9058,7 @@ fn main() {
                 1
             } else {
                 // (a disk here without room is a class of its own: trying again doesn't help, and nobody else has pushed)
-                out.put("error", if no_space(&e) { "disk-full".into() } else { redact::scrub(&e.to_string()) });
+                out.put("error", if no_space(&e) { "disk-full".into() } else if e.is::<NotOnDisk>() { "not-on-disk".into() } else { redact::scrub(&e.to_string()) });
                 if let Some(why) = credential_refusal(&full) {
                     out.put("credentials_refused", why);
                 }

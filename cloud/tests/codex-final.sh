@@ -6536,7 +6536,11 @@ t, v = sys.argv[1:]; out = ""; good = set(); begun = {}
 for l in open(t, errors="replace"):
     # (a call that another thread's came in between is on two lines)
     pid, half = l.split(" ")[0], l.find(" <unfinished ...>")
-    if half >= 0: begun[pid] = l[:half]; continue
+    if half >= 0:
+        # (a close counts from its first line: another thread's open may have the number again before the second)
+        if shut := re.match(r"\d+ +close\((\d+)", l): good.discard(shut[1])
+        else: begun[pid] = l[:half]
+        continue
     if again := re.match(r"\d+ +<\.\.\. \w+ resumed>(.*)", l): l = begun.pop(pid, pid) + again[1]
     call = re.match(r"\d+ +(\w+)\(", l)
     if not call or "= -1" in l: continue

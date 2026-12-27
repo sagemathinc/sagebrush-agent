@@ -2766,6 +2766,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hostname",
+ "http",
  "jiff 0.2.46",
  "libc",
  "log",

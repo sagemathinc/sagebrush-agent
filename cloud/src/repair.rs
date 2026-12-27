@@ -1208,7 +1208,8 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                             return Ok(code);
                         }
                         out.put("head_found", serde_json::json!({"state": "ok", "snapshot": h.snapshot, "generation": h.generation, "index_list": "missing", "index_source": src}));
-                        let new = Head { snapshot: h.snapshot.clone(), generation: next_generation()?, host: host(), time: now(), index, index_missing: false };
+                        // (the same version, but without the id of a --last-save push: whoever looks for that one finds none, and has to look at the version)
+                        let new = Head { snapshot: h.snapshot.clone(), generation: next_generation()?, host: host(), time: now(), index, index_missing: false, last_save: None };
                         // (HEAD was put back to an earlier version: it stays there, and the later one is said)
                         if let Some((id, g)) = records.at.iter().filter(|(id, g)| **g > h.generation && **id != h.snapshot).max_by_key(|(_, g)| **g) {
                             out.say(format!("(a later version is recorded: {id}, generation {g}. HEAD stays at the one it names; if that is wrong, \
@@ -1473,7 +1474,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
         out.say(format!("left out of the list: {} index file(s) no snapshot needs, or naming packs that are gone or another size", dropped.len()));
     }
     out.put("index_dropped", &dropped);
-    let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index, index_missing: false };
+    let new = Head { snapshot: c.id.clone(), generation, host: host(), time: now(), index, index_missing: false, last_save: None };
     let v = &tried[&c.id];
     out.say(format!("chosen: {} (depth {}, from {}, t={}): verifies ({} verify: {} trees, {} packs, {})",
         short(&c.id), c.depth, c.host, c.time, verify.name(), v.trees, v.packs, human(v.pack_bytes)));

@@ -1067,7 +1067,17 @@ impl ClockSrc {
 /// The storage server's time now, read afresh (never this host's clock, which may be wrong, or stopped while the
 /// machine slept). Err: why it couldn't be read.
 pub(crate) fn server_date(src: &ClockSrc) -> std::result::Result<jiff::Timestamp, String> {
-    let client = s3::http_client(src.plain).map_err(|e| format!("HTTP client: {e}"))?;
+    // (made once, for the first write at the latest: that reads the system's certificates, and a push with --last-save touches no disk of this
+    //  machine while it moves HEAD)
+    static CLIENTS: [std::sync::OnceLock<reqwest::Client>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    let made = &CLIENTS[usize::from(src.plain)];
+    let client = match made.get() {
+        Some(c) => c,
+        None => {
+            let c = s3::http_client(src.plain).map_err(|e| format!("HTTP client: {e}"))?;
+            made.get_or_init(|| c)
+        }
+    };
     let url = format!("{}/{}", src.endpoint.trim_end_matches('/'), src.bucket);
     // (an unsigned HEAD of the bucket: whatever its status, the response carries the server's Date)
     let date = rt().block_on(async { client.head(&url).send().await.ok()?.headers().get("date")?.to_str().ok().map(str::to_string) })

@@ -68,6 +68,15 @@ pub fn phase(name: &str) {
 /// The final line: the exit code, the bytes and files every phase counted, and `head` ({generation, snapshot}): the
 /// HEAD the command ended with (`ended`, the new one after a push or sync), else the last one it read (a refusal's).
 pub fn done(exit_code: i32, ended: Option<(u64, String)>) {
+    emit(last(exit_code, ended));
+}
+
+/// The same, scrubbed, for somebody else to print; empty without --progress.
+pub fn done_line(exit_code: i32, ended: Option<(u64, String)>) -> String {
+    if on() { crate::redact::scrub_json(&last(exit_code, ended)) + "\n" } else { String::new() }
+}
+
+fn last(exit_code: i32, ended: Option<(u64, String)>) -> Value {
     let (bytes, files) = *totals().lock().unwrap_or_else(|e| e.into_inner());
     let mut v = json!({ "phase": "done", "exit_code": exit_code, "bytes": bytes });
     // (files only where a phase counted them: a restore and a backup count bytes)
@@ -80,7 +89,7 @@ pub fn done(exit_code: i32, ended: Option<(u64, String)>) {
     if let (Some((generation, snapshot)), Some(m)) = (ended.or(seen), v.as_object_mut()) {
         m.insert("head".into(), json!({ "generation": generation, "snapshot": snapshot }));
     }
-    emit(v);
+    v
 }
 
 // ---------- the files a backup couldn't read (#1082) ----------

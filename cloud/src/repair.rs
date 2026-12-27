@@ -83,7 +83,7 @@ pub(crate) fn snapshot_exists(s: &Session, id: &str) -> Result<bool> {
         match s.op.stat(&key).await {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(anyhow!("snapshot {}: {e}", short(id))),
+            Err(e) => Err(said!(e, "snapshot {}: {e}", short(id))),
         }
     })
 }
@@ -95,7 +95,7 @@ pub(crate) fn has_snapshots(op: &opendal::Operator, repo_dir: &str) -> Result<bo
         match op.list(&dir).await {
             Ok(list) => Ok(list.iter().any(|e| e.path() != dir && !e.path().ends_with('/'))),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(anyhow!("listing snapshots: {e}")),
+            Err(e) => Err(said!(e, "listing snapshots: {e}")),
         }
     })
 }
@@ -114,7 +114,7 @@ fn read_raw_head(op: &opendal::Operator) -> Result<RawHead> {
             let meta = match reread(0, || op.stat("HEAD")).await {
                 Ok(m) => m,
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(RawHead::Missing),
-                Err(e) => return Err(anyhow!("HEAD: {e}")),
+                Err(e) => return Err(said!(e, "HEAD: {e}")),
             };
             let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("HEAD has no etag"))?;
             match reread(meta.content_length(), || async { op.read_with("HEAD").if_match(&etag).await }).await {
@@ -130,7 +130,7 @@ fn read_raw_head(op: &opendal::Operator) -> Result<RawHead> {
                     });
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
-                Err(e) => return Err(anyhow!("HEAD: {e}")),
+                Err(e) => return Err(said!(e, "HEAD: {e}")),
             }
         }
         Err(anyhow!("HEAD kept changing while read"))
@@ -329,7 +329,7 @@ pub(crate) fn strings(v: &serde_json::Value) -> Vec<String> {
 /// a record that wasn't read says would be ignored.
 fn recorded(op: &opendal::Operator) -> Result<Recorded> {
     const TRIES: u64 = 4;
-    let failed = |key: &str, e: opendal::Error| anyhow!("{key} can't be read now: {e}. HEAD is left as it is; run this again");
+    let failed = |key: &str, e: opendal::Error| said!(e, "{key} can't be read now: {e}. HEAD is left as it is; run this again");
     // (None: it isn't there)
     let read = |keys: &[String]| -> Result<Vec<(String, Option<Vec<u8>>)>> {
         rt().block_on(async {
@@ -566,7 +566,7 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
 }
 
 fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify) -> Result<rustic_core::SnapshotVerification> {
-    repo.verify_snapshot(c.tree, verify == Verify::Full).map_err(|e| anyhow!("verifying {}: {e}", short(&c.id)))
+    repo.verify_snapshot(c.tree, verify == Verify::Full).map_err(|e| said!(e, "verifying {}: {e}", short(&c.id)))
 }
 
 /// The snapshot verified against exactly `index` (the list about to be published), at `level`: the one function the dry
@@ -653,8 +653,8 @@ fn holds<S: rustic_core::IndexedTree>(repo: &Repository<S>, c: &Cand) -> Result<
     let mut o = LsOptions::default();
     o.recursive = true;
     let (mut files, mut bytes) = (0, 0);
-    for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
-        let (_, n) = item.map_err(|e| anyhow!("{e}"))?;
+    for item in repo.ls(&root, &o).map_err(|e| said!(e, "{e}"))? {
+        let (_, n) = item.map_err(|e| said!(e, "{e}"))?;
         if !n.is_dir() {
             files += 1;
             bytes += n.meta.size;
@@ -679,7 +679,7 @@ struct IndexScan {
 fn scan_index(s: &Session) -> Result<IndexScan> {
     let dir = format!("{}data/", repo_dir(s.c));
     let stored: BTreeMap<String, u64> = rt().block_on(async {
-        s.op.list_with(&dir).recursive(true).await.map_err(|e| anyhow!("listing packs: {}", e.kind()))
+        s.op.list_with(&dir).recursive(true).await.map_err(|e| said!(e, "listing packs: {}", e.kind()))
     })?
     .into_iter()
     .filter(|e| !e.path().ends_with('/'))
@@ -688,10 +688,10 @@ fn scan_index(s: &Session) -> Result<IndexScan> {
     prune::set_index_allow(None);
     let repo = s.c.open_uncached()?;
     let mut files = vec![];
-    for id in repo.list_index_ids().map_err(|e| anyhow!("listing index files: {e}"))? {
+    for id in repo.list_index_ids().map_err(|e| said!(e, "listing index files: {e}"))? {
         let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
         let ix = repo.get_file::<rustic_core::repofile::IndexFile>(&rustic_core::repofile::IndexId::from(iid))
-            .map_err(|e| prune::stop_err("read-failed", format!("index file {} can't be read ({e}); nothing was written. \
+            .map_err(|e| prune::stop_for("read-failed", &e, format!("index file {} can't be read ({e}); nothing was written. \
                 Run it again; one that never reads is for a person to look at", short(&id))))?;
         let packs = ix.packs.iter().map(|p| IndexedPack {
             id: p.id.to_hex().to_string(),
@@ -719,7 +719,7 @@ fn intact_ids(scan: &IndexScan) -> Vec<String> {
 fn covering_index(s: &Session, scan: &IndexScan, intact: &[String], snaps: &[SnapshotFile]) -> Result<(Vec<String>, Vec<String>)> {
     let damaged = |m: String| prune::stop_err("index-damaged", m);
     prune::set_index_allow(None);
-    let trees_repo = s.c.open_uncached()?.to_indexed_ids_from_ids(intact).map_err(|e| anyhow!("loading the index: {e}"))?;
+    let trees_repo = s.c.open_uncached()?.to_indexed_ids_from_ids(intact).map_err(|e| said!(e, "loading the index: {e}"))?;
     let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut todo: Vec<rustic_core::TreeId> = snaps.iter().map(|sn| sn.tree).collect();
     while let Some(t) = todo.pop() {
@@ -812,7 +812,7 @@ fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, i
         Ok(vl) if vl.problem_count > 0 => vl,
         Ok(_) => return Err(prune::stop_err("index-damaged", format!("snapshot {} shows missing data through the intact \
             index files but verifies through the listing: nothing was written and nothing rejected; a person should look", short(&c.id)))),
-        Err(e) => return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be read through the listing \
+        Err(e) => return Err(prune::stop_for("read-failed", &e, format!("snapshot {} couldn't be read through the listing \
             ({e}): nothing was written and nothing rejected. Run it again", short(&c.id)))),
     };
     // (the verdict is the intact read's: never "verified" from the listing)
@@ -995,7 +995,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("verify", verify.name());
 
     // (every snapshot: all at once, else one by one, so one that can't be read is reported, not fatal)
-    let ids: Vec<String> = repo.list::<rustic_core::repofile::SnapshotId>().map_err(|e| anyhow!("listing snapshots: {e}"))?
+    let ids: Vec<String> = repo.list::<rustic_core::repofile::SnapshotId>().map_err(|e| said!(e, "listing snapshots: {e}"))?
         .map(|i| i.to_hex().to_string()).collect();
     let mut unreadable = vec![];
     let snaps: Vec<SnapshotFile> = match repo.get_all_snapshots() {
@@ -1038,7 +1038,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("part_snapshots", parts.len());
     let mut records = recorded(&s.op).map_err(|e| {
         out.put("applied", false);
-        prune::stop_err("read-failed", format!("what the records say of HEAD couldn't all be read, and the choice goes by it: {e:#}. Nothing was \
+        prune::stop_for("read-failed", &e, format!("what the records say of HEAD couldn't all be read, and the choice goes by it: {e:#}. Nothing was \
             written and nothing rejected"))
     })?;
     match &raw {
@@ -1074,7 +1074,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     let mut unconfirmed = BTreeSet::new();
     // (read through the intact index files only: a root they don't hold is unconfirmed, and that candidate's own
     //  verdict (judge) then says whether it is missing data or a damaged index)
-    match s.c.open_uncached().and_then(|r| r.to_indexed_ids_from_ids(&intact).map_err(|e| anyhow!("{e}"))) {
+    match s.c.open_uncached().and_then(|r| r.to_indexed_ids_from_ids(&intact).map_err(|e| said!(e, "{e}"))) {
         Ok(ix) => {
             for x in &snaps {
                 let id = x.id.to_hex().to_string();
@@ -1431,7 +1431,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     if !choose.is_empty() {
         // (their trees through the local cache: it fetches each pack of trees once, where the uncached repository fetches
         //  each tree. The numbers only inform)
-        let ix = s.c.open()?.to_indexed_ids_from_ids(&intact).map_err(|e| anyhow!("{e}"))?;
+        let ix = s.c.open()?.to_indexed_ids_from_ids(&intact).map_err(|e| said!(e, "{e}"))?;
         // (each named in full, the newest first, so that one can be passed to --snapshot as it is)
         out.say(format!("a person has to choose: {why_ask}."));
         let mut list = vec![];
@@ -1592,7 +1592,7 @@ fn move_head(s: &Session, new: &Head, etag: Option<&str>, lease: Option<&prune::
 fn record_beside(op: &opendal::Operator, key: &str, new: &Head, moved: bool, next: &[&serde_json::Value], passed: &BTreeSet<String>) -> Result<()> {
     let rec = serde_json::json!({"base": new.snapshot, "snapshot": moved.then_some(&new.snapshot), "generation": moved.then_some(new.generation),
         "host": new.host, "time": new.time, "repair": true, "passed_over": passed, "next": next});
-    rt().block_on(async { op.write(key, serde_json::to_vec(&rec)?).await.map_err(|e| anyhow!("{key}: {e}")) })?;
+    rt().block_on(async { op.write(key, serde_json::to_vec(&rec)?).await.map_err(|e| said!(e, "{key}: {e}")) })?;
     Ok(())
 }
 

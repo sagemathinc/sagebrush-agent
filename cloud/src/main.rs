@@ -40,6 +40,8 @@ mod repair;
 use repair::HeadProblem;
 mod retention;
 mod prune;
+mod refusal;
+use refusal::{said, told_at, Destination, Paths, Refusal};
 use rustic_core::{
     repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination, LsOptions,
     PathList, Repository, RepositoryOptions, RestoreOptions, SnapshotOptions,
@@ -367,25 +369,10 @@ fn warn_if_shared(path: &Path) {
     let _ = path;
 }
 
-/// An S3 refusal of the credentials themselves, said plainly (#1008): expired, invalid or unknown temporary
-/// credentials, or access denied (outside the credential's scope, or revoked). None for any other error.
-fn credential_refusal(text: &str) -> Option<&'static str> {
-    if ["ExpiredToken", "InvalidToken", "InvalidAccessKeyId", "TokenRefreshRequired"].iter().any(|c| text.contains(c)) {
-        Some("the S3 credentials were refused: expired or invalid (temporary credentials?); get fresh ones")
-    } else if text.contains("AccessDenied") {
-        Some("the S3 credentials were refused: outside the credential's scope, or revoked")
-    } else if text.contains("PermissionDenied") || text.contains("status: 403") {
-        // (a response with no body to say why, as to a HEAD request: no guess at which)
-        Some("the S3 credentials were refused (the response gave no reason: expired, revoked, or outside their scope)")
-    } else {
-        None
-    }
-}
-
 fn conf() -> Result<Conf> {
     let path = std::env::var("SBCLOUD_CREDS").map_err(|_| anyhow!("set SBCLOUD_CREDS (an S3 credential file of key=value lines)"))?;
     warn_if_shared(Path::new(&path));
-    let creds = parse_creds(&std::fs::read_to_string(&path).with_context(|| format!("can't read the credential file {path}"))?)?;
+    let creds = parse_creds(&std::fs::read_to_string(&path).at("can't read the credential file", Path::new(&path))?)?;
     // (none of them is ever shown: the access key id isn't secret, but nothing needs it in the output, #1008)
     for k in ["secret_access_key", "session_token", "access_key_id"] {
         if let Some(v) = creds.get(k) {
@@ -413,7 +400,7 @@ fn conf() -> Result<Conf> {
     let password = match std::env::var("SBCLOUD_PASSWORD") {
         Ok(p) if !p.is_empty() => p,
         _ => match std::env::var("SBCLOUD_PASSWORD_FILE") {
-            Ok(f) => std::fs::read_to_string(f)?.trim().to_string(),
+            Ok(f) => std::fs::read_to_string(&f).at("can't read the password file", Path::new(&f))?.trim().to_string(),
             Err(_) => bail!("set SBCLOUD_PASSWORD or SBCLOUD_PASSWORD_FILE"),
         },
     };
@@ -508,7 +495,7 @@ impl Conf {
     }
     fn open_with_password(&self, r: Repository<()>) -> Result<Repository<rustic_core::OpenStatus>> {
         trace("repo: open with the password (config, keys, scrypt)");
-        let o = r.open(&self.creds()).map_err(|e| anyhow!("{e}"))?;
+        let o = r.open(&self.creds()).map_err(|e| said!(e, "{e}"))?;
         trace("repo: opened");
         if std::env::var_os("SBCLOUD_NO_KEY_CACHE").is_none() && !disk_hangs() {
             let p = self.key_cache();
@@ -581,8 +568,8 @@ impl Conf {
             return Ok(AnyRepo::Full(r));
         }
         let from_ids = |ids: &[String]| match level {
-            Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees).map_err(|e| anyhow!("{e}")),
-            _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids).map_err(|e| anyhow!("{e}")),
+            Level::Trees => self.open()?.to_indexed_trees_from_ids(ids).map(AnyRepo::Trees).map_err(|e| said!(e, "{e}")),
+            _ => self.open()?.to_indexed_ids_from_ids(ids).map(AnyRepo::Ids).map_err(|e| said!(e, "{e}")),
         };
         // (exactly `ids` (HEAD's list as the session read it), else HEAD's list read now: the volume's authoritative
         //  membership. Never a listing or a cache, so an index file a prune has retired (and deletes once HEAD no
@@ -635,14 +622,14 @@ impl Conf {
             Ok(h) => h.head,
             // (a HEAD problem is the command's to report (exit 5, when it reads HEAD, before any write): the load lists)
             Err(e) if e.downcast_ref::<repair::HeadProblem>().is_some() => {
-                return self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}"));
+                return self.open()?.list_index_ids().map_err(|e| said!(e, "list index: {e}"));
             }
             Err(e) => return Err(e),
         };
         let mut ids = match head {
             // (the field missing (an older client's HEAD): reads list; writers refused it already. An empty list is
             //  authoritative: no index file, never a listing)
-            Some(h) if h.index_missing => return self.open()?.list_index_ids().map_err(|e| anyhow!("list index: {e}")),
+            Some(h) if h.index_missing => return self.open()?.list_index_ids().map_err(|e| said!(e, "list index: {e}")),
             Some(h) => h.index,
             None => vec![],
         };
@@ -680,7 +667,7 @@ impl Conf {
     }
     /// The same, and nothing here is written or read for it.
     fn no_cache(&self) -> Result<Repository<rustic_core::OpenStatus>> {
-        self.repo_with(RepositoryOptions::default().no_cache(true))?.open(&self.creds()).map_err(|e| anyhow!("{e}"))
+        self.repo_with(RepositoryOptions::default().no_cache(true))?.open(&self.creds()).map_err(|e| said!(e, "{e}"))
     }
     fn repo_with(&self, options: RepositoryOptions) -> Result<Repository<()>> {
         self.repo_with_backend(options, None)
@@ -704,7 +691,7 @@ impl Conf {
         let plan = s3::UploadPlan { create_only: true, ..s3::UploadPlan::default() };
         let be = s3::S3Backend::new(&d, plan).map_err(|e| anyhow!("S3 backend: {e}"))?;
         let backends = rustic_core::RepositoryBackends::new(std::sync::Arc::new(prune::Guarded::new(be, gate, prune::ClockSrc::of(self))), None);
-        Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| anyhow!("{e}"))
+        Repository::new_with_progress(&options, &backends, progress::JsonBars).map_err(|e| said!(e, "{e}"))
     }
     fn op(&self) -> Result<opendal::Operator> {
         let b = opendal::services::S3::default()
@@ -1223,7 +1210,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
             let meta = match reread(0, || op.stat("HEAD")).await {
                 Ok(m) => m,
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(HeadRef { head: None, etag: None }),
-                Err(e) => return Err(anyhow!("HEAD: {e}")),
+                Err(e) => return Err(said!(e, "HEAD: {e}")),
             };
             let etag = meta.etag().map(str::to_string).ok_or_else(|| anyhow!("HEAD has no etag"))?;
             match reread(meta.content_length(), || async { op.read_with("HEAD").if_match(&etag).await }).await {
@@ -1233,7 +1220,7 @@ fn read_head_inner(op: &opendal::Operator) -> Result<HeadRef> {
                     return Ok(HeadRef { head: Some(head), etag: Some(etag) });
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
-                Err(e) => return Err(anyhow!("HEAD: {e}")),
+                Err(e) => return Err(said!(e, "HEAD: {e}")),
             }
         }
         Err(anyhow!("HEAD kept changing while read"))
@@ -1466,7 +1453,7 @@ fn reused_packs(s: &Session, base: &HeadRef) -> Result<Vec<(String, u64)>> {
     for id in ids {
         let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
         let ix: rustic_core::repofile::IndexFile = with_files!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
-            .map_err(|e| anyhow!("reading index file {} (this command reuses what it names): {e}", short(&id)))?;
+            .map_err(|e| said!(e, "reading index file {} (this command reuses what it names): {e}", short(&id)))?;
         for p in &ix.packs {
             let pid = p.id.to_hex().to_string();
             if !own.contains_key(&pid) {
@@ -1504,7 +1491,7 @@ fn stat_packs_in(op: &opendal::Operator, dir: &str, packs: &[(String, u64)], wha
                         Ok(m) if m.content_length() == size => Ok((None, m.last_modified().map(|t| t.into_inner()))),
                         Ok(_) => Ok((Some(id), None)),
                         Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok((Some(id), None)),
-                        Err(e) => Err(anyhow!("checking {what}: {}", e.kind())),
+                        Err(e) => Err(said!(e, "checking {what}: {}", e.kind())),
                     }
                 });
             }
@@ -1557,7 +1544,7 @@ fn added_index_refusal(s: &Session, new: &[String], named: &std::collections::BT
     for id in added {
         let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(id)))?;
         let ix: rustic_core::repofile::IndexFile = with_files!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
-            .map_err(|e| anyhow!("reading index file {} (the new HEAD names it): {e}", short(id)))?;
+            .map_err(|e| said!(e, "reading index file {} (the new HEAD names it): {e}", short(id)))?;
         for p in &ix.packs {
             packs.insert(p.id.to_hex().to_string(), u64::from(p.pack_size()));
         }
@@ -1665,7 +1652,7 @@ fn head_is(op: &opendal::Operator, read: &HeadRef) -> Result<bool> {
     let meta = rt().block_on(reread(0, || op.stat("HEAD")));
     match meta {
         Ok(m) if read.etag.is_some() && m.etag() == read.etag.as_deref() => Ok(true),
-        Err(e) if e.kind() != opendal::ErrorKind::NotFound => Err(anyhow!("HEAD: {e}")),
+        Err(e) if e.kind() != opendal::ErrorKind::NotFound => Err(said!(e, "HEAD: {e}")),
         _ => Ok(match (read_head_inner(op)?.head, &read.head) {
             (Some(now), Some(then)) => same_version(&now, then),
             (now, then) => now.is_none() && then.is_none(),
@@ -1707,7 +1694,7 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
             }
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
             Err(e) if may_be_written(HEAD_WRITE.load(std::sync::atomic::Ordering::SeqCst)) => Err(HeadUnknown(format!("HEAD write: {e}")).into()),
-            Err(e) => Err(anyhow!("HEAD write: {e}")),
+            Err(e) => Err(said!(e, "HEAD write: {e}")),
         }
     })
 }
@@ -1718,12 +1705,12 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
 /// directory holds the local index, which is refused when others can write to it (#823). An existing `d` that group
 /// or others can write to is made 0700 (chmod succeeds only for its owner; one owned by someone else stays as it is,
 /// and the index still refuses it).
-fn private_dir(d: &Path) -> std::io::Result<()> {
+fn private_dir(d: &Path) -> Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(d)?;
+    b.create(d).at("can't create", d)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1827,7 +1814,7 @@ fn load_state_at(p: &Path) -> Result<BTreeMap<String, FolderState>> {
     let b = match std::fs::read(p) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(p).is_err() => return Ok(BTreeMap::new()),
-        Err(e) => bail!("can't read the folder state {}: {e}", p.display()),
+        Err(e) => return Err(told_at(p, format!("can't read the folder state {}: {e}", p.display()), &e)),
     };
     let v: BTreeMap<String, serde_json::Value> =
         serde_json::from_slice(&b).with_context(|| format!("the folder state {} is damaged; fix or remove it", p.display()))?;
@@ -1856,7 +1843,7 @@ fn state_files(c: &Conf, ending: &str) -> (Vec<(String, PathBuf)>, Option<anyhow
     let own = state_path(c);
     let (mut all, mut unread) = (vec![], None);
     let Some(d) = own.parent().filter(|d| d.exists()) else { return (all, unread) };
-    let unlisted = |e| anyhow!("can't list the folder states in {}: {e}", d.display());
+    let unlisted = |e| told_at(d, format!("can't list the folder states in {}: {e}", d.display()), &e);
     let entries = match std::fs::read_dir(d) {
         Ok(entries) => entries,
         Err(e) => return (all, Some(unlisted(e))),
@@ -1927,7 +1914,7 @@ fn noted_folders(c: &Conf, dir: &Path) -> (Vec<(String, Publishing)>, Option<any
             Ok(Some(n)) if p != note_path(c, dir) || which(std::fs::metadata(dir)) == Some(n.is) => all.push((name, n)),
             Err(_) if p == note_path(c, dir) => {}
             Ok(_) => {}
-            Err(e) => unread = unread.or_else(|| Some(anyhow!("which folder of the volume {name} was being pushed isn't known, since {} {e}, so --delete is refused; \
+            Err(e) => unread = unread.or_else(|| Some(said!(e, "which folder of the volume {name} was being pushed isn't known, since {} {e}, so --delete is refused; \
                                                                nothing was changed. A sync of that folder settles it. (Without that file, a folder whose first push was stopped doesn't count as synced)", p.display()))),
         }
     }
@@ -1952,8 +1939,8 @@ fn not_marked_ones(c: &Conf, dir: &Path) -> Result<()> {
             Ok(None) => continue,
             Ok(Some(mark)) => mark,
             Err(_) if own => continue,
-            Err(e) => bail!("the disk of a folder of the volume {volume} didn't say that it has the files, and which folder that is can't be told, since {} {e}. So --delete is \
-                refused; nothing was changed. (Pull into a new folder without --delete; or, if that folder is gone for good, delete that one file)", p.display()),
+            Err(e) => return Err(said!(e, "the disk of a folder of the volume {volume} didn't say that it has the files, and which folder that is can't be told, since {} {e}. So --delete is \
+                refused; nothing was changed. (Pull into a new folder without --delete; or, if that folder is gone for good, delete that one file)", p.display())),
         };
         let its = Path::new(&mark.dir);
         let there = !matches!(std::fs::symlink_metadata(its), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory));
@@ -1973,7 +1960,7 @@ fn not_marked_ones(c: &Conf, dir: &Path) -> Result<()> {
     }
     let mut left = if moved.is_empty() { vec![] } else { vec![dir.to_path_buf()] };
     while let Some(d) = left.pop() {
-        let unlisted = |e: std::io::Error| anyhow!("a folder that --delete mustn't reach was moved, and {} can't be looked at for it ({e}); nothing was changed. Pull into a new folder", d.display());
+        let unlisted = |e: std::io::Error| told_at(&d, format!("a folder that --delete mustn't reach was moved, and {} can't be looked at for it ({e}); nothing was changed. Pull into a new folder", d.display()), &e);
         for e in std::fs::read_dir(&d).map_err(unlisted)? {
             let e = e.map_err(unlisted)?;
             if e.file_type().map_err(unlisted)?.is_dir() {
@@ -2025,7 +2012,7 @@ fn not_anothers(c: &Conf, dir: &Path, rel: &str, plan: bool, sync: bool, was: Op
     // (a path's --delete into a folder whose own note says nothing any more: a first push of it, say, that was stopped, and it has no entry.
     //  All that it has besides would go)
     if let (false, true, None, Err(e)) = (sync, !rel.is_empty(), states.get(&*dir.to_string_lossy()), read_note(&note_path(c, dir))) {
-        unread = unread.or_else(|| Some(anyhow!("what an earlier push of {} noted ({}) {e}, so what the folder was synced with isn't known, and \
+        unread = unread.or_else(|| Some(said!(e, "what an earlier push of {} noted ({}) {e}, so what the folder was synced with isn't known, and \
             --delete is refused; nothing was changed. Pull into a new folder", dir.display(), note_path(c, dir).display())));
     }
     let unread = if plan { own_unread.or(unread) } else { unread.map_or(Ok(None), Err)? };
@@ -2119,11 +2106,11 @@ fn state_lock(p: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let l = p.with_extension("lock");
     let f = std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
-        .open(&l).with_context(|| format!("can't open the folder state lock {}", l.display()))?;
+        .open(&l).at("can't open the folder state lock", &l)?;
     use std::os::fd::AsRawFd;
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        bail!("can't lock the folder state {}: {}", l.display(), std::io::Error::last_os_error());
+        return Err(std::io::Error::last_os_error()).at("can't lock the folder state", &l).map_err(Into::into);
     }
     Ok(f)
 }
@@ -2173,7 +2160,7 @@ fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
     private_dir(&d)?;
     let l = d.join(format!("{}.lock", folder_id(dir)));
     let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
-        .open(&l).with_context(|| format!("can't open the folder lock {}", l.display()))?;
+        .open(&l).at("can't open the folder lock", &l)?;
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
@@ -2182,7 +2169,7 @@ fn lock_folder(c: &Conf, dir: &Path) -> Result<FolderLock> {
             return Err(Busy(format!("another sb-cloud command{} is working on {}; wait for it to finish, then run this again",
                 who.map(|p| format!(" (process {p})")).unwrap_or_default(), dir.display())).into());
         }
-        bail!("can't lock {}: {e}", l.display());
+        return Err(e).at("can't lock", &l).map_err(Into::into);
     }
     // (written over, at a length that no older one had: ext4 has a file that was emptied and written again on the disk before its last close
     //  returns, and that can be the end of this command)
@@ -2209,11 +2196,11 @@ fn mark(l: &Path, dir: &Path) -> Result<Option<std::fs::File>> {
     use std::os::fd::AsRawFd;
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW)
-        .open(l).with_context(|| format!("can't open {}", l.display()))?;
+        .open(l).at("can't open", l)?;
     // (no other pull has it, since the folder is locked: at most one that looks, for a moment)
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        bail!("can't lock {}: {}", l.display(), std::io::Error::last_os_error());
+        return Err(std::io::Error::last_os_error()).at("can't lock", l).map_err(Into::into);
     }
     let (mut had, path) = (vec![], dir.as_os_str().as_bytes());
     (|| {
@@ -2225,7 +2212,7 @@ fn mark(l: &Path, dir: &Path) -> Result<Option<std::fs::File>> {
             f.set_len(path.len() as u64)?;
         }
         Ok(())
-    })().map_err(|e: std::io::Error| anyhow!("can't write {}: {e}", l.display()))?;
+    })().map_err(|e: std::io::Error| told_at(l, format!("can't write {}: {e}", l.display()), &e))?;
     Ok(Some(f))
 }
 #[cfg(not(unix))]
@@ -2242,14 +2229,14 @@ fn is_marked(c: &Conf, dir: &Path, kind: &str) -> Result<bool> {
     let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&l) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("can't open {}", l.display())),
+        Err(e) => return Err(e).at("can't open", &l).map_err(Into::into),
     };
     // SAFETY: flock on a descriptor this function owns.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
         return Ok(false);
     }
     let e = std::io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(true) } else { Err(e).with_context(|| format!("can't lock {}", l.display())) }
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(true) } else { Err(e).at("can't lock", &l).map_err(Into::into) }
 }
 #[cfg(not(unix))]
 fn is_marked(_: &Conf, _: &Path, _: &str) -> Result<bool> {
@@ -2273,12 +2260,12 @@ fn none_deleting_above(c: &Conf, dir: &Path) -> Result<()> {
 fn none_writing_in(c: &Conf, dir: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStringExt;
     let locks = state_path(c).with_file_name("locks");
-    for e in std::fs::read_dir(&locks).with_context(|| format!("can't read {}", locks.display()))? {
-        let l = e.with_context(|| format!("can't read {}", locks.display()))?.path();
+    for e in std::fs::read_dir(&locks).at("can't read", &locks)? {
+        let l = e.at("can't read", &locks)?.path();
         if l.extension().is_none_or(|x| x != "pull") {
             continue;
         }
-        let p = PathBuf::from(std::ffi::OsString::from_vec(std::fs::read(&l).with_context(|| format!("can't read {}", l.display()))?));
+        let p = PathBuf::from(std::ffi::OsString::from_vec(std::fs::read(&l).at("can't read", &l)?));
         if p != dir && p.starts_with(dir) && is_marked(c, &p, "pull")? {
             return Err(Busy(format!("another sb-cloud command is pulling into {}, which lies in {}, and this one would remove what it writes there; \
                                      nothing there was changed. Wait for it to finish, then run this again", p.display(), dir.display())).into());
@@ -2432,7 +2419,7 @@ fn write_whole(p: &Path, tmp: &Path, b: &[u8]) -> Result<()> {
     };
     write().inspect_err(|_| {
         let _ = std::fs::remove_file(tmp);
-    }).with_context(|| format!("can't write {}", p.display()))
+    }).at("can't write", p).map_err(Into::into)
 }
 
 /// What a command that publishes a folder writes down before it moves HEAD, synced to the disk: the folder's record can only be written
@@ -2486,7 +2473,7 @@ fn read_note(p: &Path) -> std::result::Result<Option<Publishing>, NoteError> {
 
 fn read_noted<T: serde::de::DeserializeOwned>(p: &Path) -> std::result::Result<Option<T>, NoteError> {
     use sha2::Digest;
-    let unread = |e: std::io::Error| NoteError::Unread(e.to_string());
+    let unread = |e| NoteError::Unread(told_at(p, format!("{e}"), &e));
     match std::fs::metadata(p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         // (opening a named pipe would wait for somebody to write into it)
@@ -2504,7 +2491,7 @@ fn read_noted<T: serde::de::DeserializeOwned>(p: &Path) -> std::result::Result<O
 
 enum NoteError {
     Damaged,
-    Unread(String),
+    Unread(anyhow::Error),
 }
 
 impl std::fmt::Display for NoteError {
@@ -2546,9 +2533,8 @@ fn reserve_note(c: &Conf, here: &MadeDir) -> Result<Room> {
     let p = note_path(c, &here.path);
     let id = "0".repeat(64);
     let reserve = |room: Room, len: usize| -> Result<Room> {
-        let mut f = std::fs::File::create(&room.0)?;
-        f.write_all(&vec![b' '; len])?;
-        f.sync_all()?;
+        let mut f = std::fs::File::create(&room.0).at("can't create", &room.0)?;
+        f.write_all(&vec![b' '; len]).and_then(|()| f.sync_all()).at("can't write", &room.0)?;
         Ok(room)
     };
     const NO_ROOM: &str = "there is no way to note which version this folder is about to be pushed as; nothing was uploaded";
@@ -2823,9 +2809,12 @@ fn ended_by(e: &anyhow::Error, last: Option<&Path>, deleting: bool, out: &mut Ou
     let unknown = last.filter(|_| e.is::<HeadUnknown>()).map(|dir| put_unknown(dir, &format!("{e:#}"), out));
     // (every message through the redaction of the credentials, #1008)
     let full = redact::scrub(&unknown.clone().unwrap_or_else(|| format!("{e:#}")));
-    let said = match credential_refusal(&full) {
-        Some(why) => format!("sb-cloud: {why}\nsb-cloud: {full}"),
-        None => format!("sb-cloud: {full}"),
+    let by = refusal::of(e);
+    let said = match &by {
+        Some(Refusal::Storage(why)) => format!("sb-cloud: {why}\nsb-cloud: {full}"),
+        // (the path is said, whatever the words are)
+        Some(Refusal::Local(Some(p))) if !full.contains(&*p.to_string_lossy()) => format!("sb-cloud: {full} ({})", plain_path(&refusal::full(p).to_string_lossy())),
+        _ => format!("sb-cloud: {full}"),
     };
     // (the files: only on stdout, the list or the plain summary; the message above names none)
     let line = e.downcast_ref::<FileReport>().map(|r| r.put(out));
@@ -2845,9 +2834,20 @@ fn ended_by(e: &anyhow::Error, last: Option<&Path>, deleting: bool, out: &mut Ou
             out.put("error", st.class);
         } else if unknown.is_none() {
             // (a disk here without room is a class of its own: trying again doesn't help, and nobody else has pushed)
-            out.put("error", local_class(e).map_or_else(|| redact::scrub(&e.to_string()), str::to_string));
-            if let Some(why) = credential_refusal(&full) {
-                out.put("credentials_refused", why);
+            let by = e.downcast_ref::<FileReport>().and_then(|r| r.refused()).map(|p| Refusal::Local(Some(p))).or(by);
+            match (local_class(e), by) {
+                (Some(class), _) => out.put("error", class),
+                (_, Some(Refusal::Local(Some(p)))) => {
+                    // (this machine's own system refused: getting other credentials doesn't help)
+                    out.put("error", "local-refused");
+                    out.put("path", redact::scrub(&refusal::full(&p).to_string_lossy()));
+                }
+                (_, by) => {
+                    out.put("error", redact::scrub(&e.to_string()));
+                    if let Some(Refusal::Storage(why)) = by {
+                        out.put("credentials_refused", why);
+                    }
+                }
             }
         }
         put_stopped(e, out);
@@ -3014,17 +3014,17 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
                           counts as somebody else's", p.display()));
     };
     // (one that only reads says it, and goes on)
-    let unread = |why: String| {
+    let unread = |why: anyhow::Error| {
         if write && !anew {
-            bail!("an earlier push of {} was stopped before it was recorded here, and what it noted can't be used now: {why}. Nothing was \
-                   changed. Run it again once that is put right", dir.display());
+            return Err(said!(why, "an earlier push of {} was stopped before it was recorded here, and what it noted can't be used now: {why}. Nothing \
+                                   was changed. Run it again once that is put right", dir.display()));
         }
         warn(format!("can't be used now ({why})"));
         Ok(true)
     };
     let note = match read_note(&p) {
         Ok(None) => return Ok(false),
-        Err(NoteError::Unread(e)) => return unread(format!("{} can't be read ({e})", p.display())),
+        Err(NoteError::Unread(e)) => return unread(said!(e, "{} can't be read ({e})", p.display())),
         Ok(Some(n)) if n.dir == dir.to_string_lossy() && raw_state(s.c, dir)? == n.was => n,
         void => {
             if void.is_err() {
@@ -3060,7 +3060,7 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
     }
     let others = match others_entries(s.c, dir) {
         Ok(now) => now,
-        Err(e) => return unread(format!("whether another volume was pulled into the folder since isn't known: {e:#}")),
+        Err(e) => return unread(said!(e, "whether another volume was pulled into the folder since isn't known: {e:#}")),
     };
     match &note.others {
         None => return untold("which folders were synced with the other volumes couldn't be read then, so another could have been pulled into this one"),
@@ -3411,7 +3411,7 @@ fn last_stored(s: &Session, mark: &Mark) -> Result<Option<String>> {
     if s.head()?.head.is_some() || mark.had != Some(Was::NoHead) {
         return Ok(None);
     }
-    let versions = s.c.open()?.get_all_snapshots().map_err(|e| anyhow!("{e}"))?;
+    let versions = s.c.open()?.get_all_snapshots().map_err(|e| said!(e, "{e}"))?;
     Ok(versions.into_iter().filter(|v| mark.stored_it(v)).max_by_key(|v| v.time.timestamp()).map(|v| v.id.to_hex().to_string()))
 }
 
@@ -3654,7 +3654,7 @@ fn disk_has_within(fd: std::os::fd::RawFd, writable: bool, all: bool, wait: std:
 fn open_disks(here: &MadeDir) -> Result<()> {
     use std::os::{fd::AsRawFd, unix::{ffi::OsStrExt, fs::MetadataExt}};
     let held = here.held.as_ref().ok_or_else(|| anyhow!("{} isn't held open", here.path.display()))?;
-    let dev = held.metadata()?.dev();
+    let dev = held.metadata().at("can't look at", &here.path)?.dev();
     let open = |at: std::os::fd::RawFd, path: &std::ffi::CStr| -> std::io::Result<std::fs::File> {
         // SAFETY: a descriptor that is open, or none, and a NUL-terminated path.
         let fd = unsafe { libc::openat(at, path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -3666,7 +3666,7 @@ fn open_disks(here: &MadeDir) -> Result<()> {
     let above = here.path.parent().and_then(|dir| std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()).unwrap_or_default();
     let itself = std::ffi::CString::new(format!("/proc/self/fd/{}", held.as_raw_fd()))?;
     let own = open(held.as_raw_fd(), c".").or_else(|e| open(libc::AT_FDCWD, &itself).or_else(|_| open(libc::AT_FDCWD, &above)).map_err(|_| e))
-        .with_context(|| format!("{} can't be opened for reading, so it couldn't be made sure later that its files are on the disk; nothing was changed", here.path.display()))?;
+        .at_with(&here.path, || format!("{} can't be opened for reading, so it couldn't be made sure later that its files are on the disk; nothing was changed", here.path.display()))?;
     let mut disks = vec![Disk::new(here.path.clone(), Some(own))];
     disks.extend(disks_below(&here.path).into_iter().map(|at| Disk::new(at.clone(), open_disk(&at))));
     let _ = here.disks.set(disks);
@@ -3739,7 +3739,7 @@ fn filesystems_on_disk(here: &MadeDir) -> Result<()> {
             return Ok(());
         };
         if done.insert(of.metadata()?.dev()) {
-            ask(of.as_raw_fd(), d.writable, false).with_context(|| format!("the filesystem at {}", d.at.display()))?;
+            ask(of.as_raw_fd(), d.writable, false).at("the filesystem at", &d.at)?;
         }
         Ok(())
     };
@@ -3754,7 +3754,7 @@ fn filesystems_on_disk(here: &MadeDir) -> Result<()> {
     //  what failed)
     if let (true, Some(own)) = (unopened, disks.first()) {
         if let Some(of) = &own.of {
-            ask(of.as_raw_fd(), own.writable, true).with_context(|| format!("the filesystem at {}", own.at.display()))?;
+            ask(of.as_raw_fd(), own.writable, true).at("the filesystem at", &own.at)?;
         }
     }
     Ok(())
@@ -3791,7 +3791,7 @@ fn raw_states(c: &Conf) -> Result<BTreeMap<String, serde_json::Value>> {
     match std::fs::read(state_path(c)) {
         Ok(b) => Ok(serde_json::from_slice(&b)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(told_at(&state_path(c), format!("{e}"), &e)),
     }
 }
 
@@ -4290,15 +4290,15 @@ fn backup_at(s: &Session, dir: &Path, root: &str, parent: Option<&str>, plan: bo
 fn unusable_index_packs<S: rustic_core::Open>(s: &Session, repo: &Repository<S>) -> Result<usize> {
     let dir = format!("{}data/", if s.c.vid.is_some() { "" } else { "repo/" });
     let listed: BTreeMap<String, u64> = rt().block_on(async {
-        s.op.list_with(&dir).recursive(true).await.map_err(|e| anyhow!("listing packs: {}", e.kind()))
+        s.op.list_with(&dir).recursive(true).await.map_err(|e| said!(e, "listing packs: {}", e.kind()))
     })?
     .into_iter()
     .filter(|e| !e.path().ends_with('/'))
     .filter_map(|e| e.path().rsplit('/').next().map(|n| (n.to_string(), e.metadata().content_length())))
     .collect();
     let mut bad = 0;
-    for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| anyhow!("reading the index: {e}"))? {
-        let (_, ix) = f.map_err(|e| anyhow!("reading the index: {e}"))?;
+    for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| said!(e, "reading the index: {e}"))? {
+        let (_, ix) = f.map_err(|e| said!(e, "reading the index: {e}"))?;
         for p in &ix.packs {
             if listed.get(&p.id.to_hex().to_string()) != Some(&u64::from(p.pack_size())) {
                 bad += 1;
@@ -4434,14 +4434,14 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         }
         None => opts.parent_opts.force = true,
     }
-    let source = PathList::from_string(source_root(dir)?).map_err(|e| anyhow!("{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
+    let source = PathList::from_string(source_root(dir)?).map_err(|e| said!(e, "{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
     // (a sub-path folder's backup holds only its part of the volume and is never a version: marked so)
     let mut tags = if root == VOL { "sbcloud" } else { "sbcloud,part" }.to_string();
     if let Some(word) = going(dir).and_then(|m| m.then.word) {
         tags = format!("{tags},{word}");
     }
     let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags(&tags).map_err(|e| anyhow!("{e}"))?
-        .to_snapshot().map_err(|e| anyhow!("{e}"))?;
+        .to_snapshot().map_err(|e| said!(e, "{e}"))?;
     trace(if plan { "backup: dry run" } else { "backup" });
     // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone: the
     //  backup is strict (#1082). rustic_core then still reads everything else and reports every file it couldn't read
@@ -4490,14 +4490,14 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     let wrapped = |snap: SnapshotFile, keep: &Skips| -> Result<rustic_core::RusticResult<SnapshotFile>> {
         walk_checked.set(true);
         let local = rustic_core::LocalSource::new(opts.ignore_save_opts, &opts.excludes, &opts.ignore_filter_opts, &paths)
-            .map_err(|e| anyhow!("backup: {e}"))?;
+            .map_err(|e| said!(e, "backup: {e}"))?;
         // (the same node the fork makes for the volume's root when an entry below needs it)
         let root_node = (root == VOL).then(|| rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(&VOL[1..]),
             rustic_core::repofile::NodeType::Dir, rustic_core::repofile::Metadata { mode: Some(0o755), ..Default::default() }));
         let src = KeepSkipped { inner: local, root: paths[0].clone(), root_node, watch, skip: std::sync::Arc::new(keep.by_source_path(&paths[0])) };
         Ok(repo.archive(&opts, &src, snap, &paths))
     };
-    progress::collect_start(dir);
+    progress::collect_start(dir, root);
     take_unread_parent();
     let r = match (&skips, restored) {
         (Some(k), _) => wrapped(snap, k)?,
@@ -4535,9 +4535,9 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         }
     }
     if failed.total > 0 {
-        return Err(FileReport { kind: ReportKind::Unreadable, report: failed }.into());
+        return Err(FileReport { kind: ReportKind::Unreadable, report: failed, dir: dir.into() }.into());
     }
-    let r = r.map_err(|e| anyhow!("backup: {e}"))?;
+    let r = r.map_err(|e| said!(e, "backup: {e}"))?;
     // (the library takes every file under a tree of the parent that it can't load for a new one. A backup is right all the same: it
     //  reads them again. A dry one's answer, what is new or gone, would be wrong)
     if plan && !logger_on(log::LevelFilter::Off) {
@@ -4618,7 +4618,7 @@ fn refuse_incomplete_ids(s: &Session, head: Option<&str>, base: Option<&str>) ->
 /// Snapshot `id`; none when its file is gone, or damaged: its content no longer hashes to its name. One that is there and
 /// whole but can't be read is an error, never "none": a check that a passing network failure turns off is no check.
 fn snapshot_if_readable(s: &Session, id: &str) -> Result<Option<SnapshotFile>> {
-    let couldnt = |e: String| anyhow!("couldn't read snapshot {} to check it: {e}; nothing was changed", short(id));
+    let couldnt = |by: &dyn refusal::Cause, e: String| refusal::told(format!("couldn't read snapshot {} to check it: {e}; nothing was changed", short(id)), by);
     // (hooks build only: SBCLOUD_TEST_SNAPSHOT_READ_FAIL=STEP:ID makes the first read of that snapshot fail, then STEP,
     //  which is `fetch` or `again`)
     #[cfg(feature = "test-index-hooks")]
@@ -4653,10 +4653,10 @@ fn snapshot_if_readable(s: &Session, id: &str) -> Result<Option<SnapshotFile>> {
     match fetched {
         // (only a full id names a file)
         Err(e) if e.kind() == opendal::ErrorKind::NotFound && id.len() == 64 => Ok(None),
-        Err(e) => Err(couldnt(e.kind().to_string())),
+        Err(e) => Err(couldnt(&e, e.kind().to_string())),
         Ok(data) if !named_by_content(id, &data.to_vec()) => Ok(None),
         // (the file is whole, so the first read failed for another reason: once more, and now its error counts)
-        Ok(_) => again().map(Some).map_err(|e| couldnt(format!("{e:#}"))),
+        Ok(_) => again().map(Some).map_err(|e| couldnt(&e, format!("{e:#}"))),
     }
 }
 
@@ -4671,8 +4671,10 @@ fn named_by_content(id: &str, data: &[u8]) -> bool {
 /// source as a string: a path that isn't UTF-8 would be read lossily, as another folder (one whose name has U+FFFD
 /// where this one's has the byte), while the size limit's walk reads this one (#1093). The messages name no path.
 fn source_root(dir: &Path) -> Result<&str> {
-    if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
-        bail!("the folder to back up isn't a folder (a file, or gone); nothing was committed");
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(told_at(dir, format!("the folder to back up can't be looked at ({e}); nothing was committed"), &e)),
+        _ => bail!("the folder to back up isn't a folder (a file, or gone); nothing was committed"),
     }
     dir.to_str().ok_or_else(|| anyhow!("the folder's path isn't valid UTF-8, which isn't supported; nothing was committed. \
         Rename it (or the folder holding it)"))
@@ -4824,7 +4826,7 @@ fn plan_skips<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, roo
         for f in &big.files {
             r.add(progress::Entry { path: Some(f.0.to_string_lossy().into_owned()), class: progress::Class::TooLarge });
         }
-        return Err(FileReport { kind: ReportKind::Skipped, report: r.sorted() }.into());
+        return Err(FileReport { kind: ReportKind::Skipped, report: r.sorted(), dir: dir.into() }.into());
     }
     let psnap = parent.map(|p| snapshot(repo, p)).transpose()?;
     let mut files = Vec::with_capacity(big.files.len());
@@ -4854,7 +4856,7 @@ fn head_file_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &Snap
     for c in path.components() {
         let std::path::Component::Normal(name) = c else { continue };
         let Some(id) = subtree else { return Ok(None) };
-        let tree = repo.get_tree(&id).map_err(|e| anyhow!("couldn't read HEAD's tree to keep a skipped file: {e}"))?;
+        let tree = repo.get_tree(&id).map_err(|e| said!(e, "couldn't read HEAD's tree to keep a skipped file: {e}"))?;
         let Some(n) = tree.nodes.into_iter().find(|n| n.name() == name) else { return Ok(None) };
         subtree = n.subtree;
         node = Some(n);
@@ -5132,6 +5134,8 @@ enum ReportKind {
 struct FileReport {
     kind: ReportKind,
     report: progress::Report,
+    /// The folder that the paths are in.
+    dir: PathBuf,
 }
 
 /// The paths the plain summary names; the rest are counted.
@@ -5152,6 +5156,11 @@ impl std::fmt::Display for FileReport {
 impl std::error::Error for FileReport {}
 
 impl FileReport {
+    /// The first that this user may not read, if there is one: that alone stops the command.
+    fn refused(&self) -> Option<PathBuf> {
+        let e = self.report.entries.iter().find(|e| matches!((self.kind, e.class), (ReportKind::Unreadable, progress::Class::Permission)))?;
+        Some(e.path.as_deref().filter(|p| *p != ".").map_or_else(|| self.dir.clone(), |p| self.dir.join(p)))
+    }
     fn keys(&self) -> (&'static str, &'static str) {
         match self.kind {
             ReportKind::Unreadable => ("unreadable", "unreadable_total"),
@@ -5231,7 +5240,7 @@ fn root_outside_index<S: rustic_core::IndexedTree>(repo: &Repository<S>, sn: &Sn
     match repo.get_tree(&sn.tree) {
         Ok(_) => Ok(false),
         Err(e) if e.to_string().contains("not found in index") => Ok(true),
-        Err(e) => Err(anyhow!("reading the base's root tree: {e}")),
+        Err(e) => Err(said!(e, "reading the base's root tree: {e}")),
     }
 }
 
@@ -5265,7 +5274,7 @@ fn base_not_in_head(dir: &Path, base: &str, head: &str) -> anyhow::Error {
 }
 
 fn snapshot<S: rustic_core::Open>(repo: &Repository<S>, id: &str) -> Result<SnapshotFile> {
-    repo.get_snapshots(&[id]).map_err(|e| anyhow!("{e}"))?.pop().ok_or_else(|| anyhow!("snapshot {id} not found"))
+    repo.get_snapshots(&[id]).map_err(|e| said!(e, "{e}"))?.pop().ok_or_else(|| anyhow!("snapshot {id} not found"))
 }
 
 fn plan_line(s: &SnapshotFile) -> String {
@@ -5364,7 +5373,7 @@ fn failed_create(found_now: Result<bool>, error: anyhow::Error) -> Result<()> {
 fn init(s: &Session, out: &mut Out) -> Result<()> {
     writable()?;
     let repo = s.c.repo()?;
-    let found = repo.config_id().map(|c| c.is_some()).map_err(|e| anyhow!("init: {e}"));
+    let found = repo.config_id().map(|c| c.is_some()).map_err(|e| said!(e, "init: {e}"));
     // (hooks build only: a test removes the volume's config here, between the check and any create)
     #[cfg(feature = "test-index-hooks")]
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_INIT_CHECK");
@@ -5379,13 +5388,13 @@ fn init(s: &Session, out: &mut Out) -> Result<()> {
             let forced: Option<String> = None;
             let created = match forced {
                 Some(text) => Err(anyhow!("{text}")),
-                None => create_volume(repo, &s.c.creds()).map(|_| ()).map_err(|e| anyhow!("init: {e}")),
+                None => create_volume(repo, &s.c.creds()).map(|_| ()).map_err(|e| said!(e, "init: {e}")),
             };
             match created {
                 Ok(()) => out.say(format!("volume {:?}: repository created at r2://{}{}/repo", s.c.name, s.c.bucket, s.c.prefix())),
                 Err(e) => {
                     // (another init may have created it first, between our read and this create: read the store again)
-                    let found_now = s.c.repo().and_then(|r| r.config_id().map(|c| c.is_some()).map_err(|e| anyhow!("init: {e}")));
+                    let found_now = s.c.repo().and_then(|r| r.config_id().map(|c| c.is_some()).map_err(|e| said!(e, "init: {e}")));
                     failed_create(found_now, e)?;
                     out.say(format!("volume {:?}: repository already there", s.c.name));
                 }
@@ -5414,7 +5423,7 @@ fn resume(s: &Session, marker: &Path, out: &mut Out) -> Result<Repository<rustic
     //  saved index, or a snapshot would reference blobs readers can't find. An in-memory adoption isn't enough)
     let open = s.c.open()?;
     // (only add: a new index file for the packs no index names; no existing index file is rewritten or removed, #1044)
-    open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| anyhow!("repair index: {e}"))?;
+    open.repair_index(&rustic_core::RepairIndexOptions::default().only_add(true), false).map_err(|e| said!(e, "repair index: {e}"))?;
     // (it indexed every such pack of the volume, another folder's unfinished push's included)
     marker::record_in_others(marker, &prune::written_index());
     // (a command that resumed is never retried after a lost HEAD, #1184: its loads count as unknown there, and
@@ -5426,7 +5435,7 @@ fn resume(s: &Session, marker: &Path, out: &mut Out) -> Result<Repository<rustic
     let mut ids = s.c.head_index_ids()?;
     // (and the index files the unfinished pushes wrote, as their marker records them: the repair above passed over the
     //  packs they name, so without them those packs would be uploaded again. Only ones still stored)
-    let stored = open.list_index_ids().map_err(|e| anyhow!("list index: {e}"))?;
+    let stored = open.list_index_ids().map_err(|e| said!(e, "list index: {e}"))?;
     let recorded: Vec<String> = marker::recorded(marker).into_iter().filter(|r| stored.contains(r) && !ids.contains(r)).collect();
     ids.extend(recorded.iter().cloned());
     let (ids, (files, packs)) = s.c.without_old_orphans(ids)?;
@@ -5449,7 +5458,7 @@ fn resume(s: &Session, marker: &Path, out: &mut Out) -> Result<Repository<rustic
                reuse what they held and store a snapshot that can't be restored. Nothing was committed; the volume \
                needs an index repair that can rewrite index files");
     }
-    let fresh = open.to_indexed_from_ids(&ids).map_err(|e| anyhow!("{e}"))?;
+    let fresh = open.to_indexed_from_ids(&ids).map_err(|e| said!(e, "{e}"))?;
     resume_loaded_set(ids.into_iter().collect());
     Ok(fresh)
 }
@@ -5496,7 +5505,7 @@ fn backup_resuming(s: &Session, dir: &Path, parent: Option<&str>, hash: bool, sk
 
 fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     writable()?;
-    let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    let dir = std::fs::canonicalize(dir).at("no folder", dir)?;
     let _held = if plan { None } else { or_given_up(lock_folder(s.c, &dir))? };
     let marked = go_by_mark(s, &dir, force, false)?;
     if !marked {
@@ -5786,7 +5795,7 @@ fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Op
         // (emptied while it was read: the versions are read without the cache, which can be on a disk that hangs)
         let ids = s.head()?.head.as_ref().map(|h| h.index.clone()).unwrap_or_default();
         storage_only(|| -> Result<bool> {
-            let r = s.c.no_cache()?.to_indexed_ids_from_ids(&ids).map_err(|e| anyhow!("loading the index: {e}"))?;
+            let r = s.c.no_cache()?.to_indexed_ids_from_ids(&ids).map_err(|e| said!(e, "loading the index: {e}"))?;
             deletes_files(s, &r, over, root)
         })
     } else {
@@ -5805,10 +5814,10 @@ fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Op
 /// The path `dir`, which isn't there, would have (a folder's state is recorded under its canonical path): that of its
 /// nearest ancestor that exists, and the rest, where a link that leads nowhere is followed too, and `..` is the folder before.
 fn path_to_be(dir: &Path) -> Result<PathBuf> {
-    let mut path = std::path::absolute(dir)?;
+    let mut path = std::path::absolute(dir).at("can't look at", dir)?;
     'link: for _ in 0..40 {
         let there = path.ancestors().find(|a| a.exists()).unwrap_or(Path::new("/"));
-        let mut real = std::fs::canonicalize(there)?;
+        let mut real = std::fs::canonicalize(there).at("can't look at", there)?;
         let mut rest = path.strip_prefix(there).unwrap_or(Path::new("")).components();
         while let Some(part) = rest.next() {
             // (as the system would: `file/../D` isn't D)
@@ -5859,7 +5868,7 @@ fn node_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, sn: &SnapshotFile,
     for name in path.split('/').filter(|n| !n.is_empty()) {
         // (what is on the way isn't a directory: nothing is below it)
         let Some(t) = tree else { return Ok(None) };
-        let nodes = repo.get_tree(&t).map_err(|e| anyhow!("couldn't read the tree of snapshot {}: {e}", short(sn.id.to_hex().as_str())))?.nodes;
+        let nodes = repo.get_tree(&t).map_err(|e| said!(e, "couldn't read the tree of snapshot {}: {e}", short(sn.id.to_hex().as_str())))?.nodes;
         let Some(n) = nodes.into_iter().find(|n| &*n.name() == std::ffi::OsStr::new(name)) else { return Ok(None) };
         tree = n.subtree;
         at = Some(n);
@@ -5873,7 +5882,7 @@ fn has_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, ro
         None => false,
         Some(n) if !n.is_dir() => true,
         Some(n) => match n.subtree {
-            Some(t) => !repo.get_tree(&t).map_err(|e| anyhow!("couldn't read snapshot {}'s tree: {e}", short(snap)))?.nodes.is_empty(),
+            Some(t) => !repo.get_tree(&t).map_err(|e| said!(e, "couldn't read snapshot {}'s tree: {e}", short(snap)))?.nodes.is_empty(),
             None => false,
         },
     })
@@ -5914,7 +5923,7 @@ fn subtree_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, roo
 
 /// Whether the folder's own mode, mtime or extended attributes differ from the directory node `n` it stands for.
 fn folder_meta_differs(dir: &Path, n: &rustic_core::repofile::Node) -> Result<bool> {
-    let md = std::fs::metadata(dir)?;
+    let md = std::fs::metadata(dir).at("can't look at", dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -6018,7 +6027,7 @@ fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, d
         }
         let node = prefix_node(repo, &hsnap, prefix, ours, dir)?;
         let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{prefix}", &VOL[1..])), node: Some(node) };
-        return repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"));
+        return repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| said!(e, "{e}"));
     }
     let names: Vec<&str> = prefix.split('/').collect();
     for i in 1..=names.len() {
@@ -6036,15 +6045,15 @@ fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, d
                 //  with the folder's node at its end)
                 if i == names.len() {
                     let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{at}", &VOL[1..])), node: Some(prefix_node(repo, &hsnap, prefix, ours, dir)?) };
-                    return repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"));
+                    return repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| said!(e, "{e}"));
                 }
-                let mut n = repo.node_from_snapshot_and_path(ours, &path).map_err(|e| anyhow!("our backup has no /{at}: {e}"))?;
+                let mut n = repo.node_from_snapshot_and_path(ours, &path).map_err(|e| said!(e, "our backup has no /{at}: {e}"))?;
                 let edit = rustic_core::PathEdit { path: PathBuf::from(names[i..].join("/")), node: Some(prefix_node(repo, &hsnap, prefix, ours, dir)?) };
-                n.subtree = Some(repo.edit_tree_paths(n.subtree.ok_or_else(|| anyhow!("/{at} in our backup isn't a directory"))?, &[edit]).map_err(|e| anyhow!("{e}"))?);
+                n.subtree = Some(repo.edit_tree_paths(n.subtree.ok_or_else(|| anyhow!("/{at} in our backup isn't a directory"))?, &[edit]).map_err(|e| said!(e, "{e}"))?);
                 // (the chain's new trees were just written: a fresh open reads them)
                 let again = c.indexed()?;
                 let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{at}", &VOL[1..])), node: Some(n) };
-                return again.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"));
+                return again.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| said!(e, "{e}"));
             }
         }
     }
@@ -6063,7 +6072,7 @@ fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &Snapsh
     if let Some(h) = node_at(repo, hsnap, &root)?.filter(|h| h.is_dir()) {
         node.meta = h.meta;
     }
-    let md = std::fs::metadata(dir)?;
+    let md = std::fs::metadata(dir).at("can't look at", dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -6187,13 +6196,13 @@ fn utime_parts(t: jiff::Timestamp) -> libc::timespec {
 /// owner-writable while its extended attributes change (a read-only directory keeps its tags too), tags HEAD's node
 /// lacks removed, the mtime set by path (no open, so a mode without owner read doesn't stop it), and the mode last.
 fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Result<()> {
-    let target = std::fs::canonicalize(target)?;
+    let target = std::fs::canonicalize(target).at("can't look at", target)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let now = std::fs::metadata(&target)?.permissions().mode() & 0o7777;
+        let now = std::fs::metadata(&target).at("can't look at", &target)?.permissions().mode() & 0o7777;
         if now & 0o700 != 0o700 {
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700))?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700)).at("can't set the mode of", &target)?;
         }
     }
     #[cfg(target_os = "linux")]
@@ -6227,13 +6236,13 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
         ];
         // SAFETY: a NUL-terminated path and two timespecs, all owned here.
         if unsafe { libc::utimensat(libc::AT_FDCWD, p.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(std::io::Error::last_os_error()).at("can't set the time of", &target).map_err(Into::into);
         }
     }
     #[cfg(not(unix))]
     if let Some(t) = node.meta.mtime {
-        let t = std::time::SystemTime::try_from(t).map_err(|e| anyhow!("{e}"))?;
-        std::fs::File::open(&target)?.set_modified(t)?;
+        let t = std::time::SystemTime::try_from(t).map_err(|e| said!(e, "{e}"))?;
+        std::fs::File::open(&target).and_then(|f| f.set_modified(t)).at("can't set the time of", &target)?;
     }
     #[cfg(unix)]
     if let Some(mode) = node.meta.mode {
@@ -6241,8 +6250,8 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
         // (as root, no setuid or setgid bit: as for files, #910)
         // (only when it differs: an unchanged folder keeps its ctime)
         let want = recorded_mode_bits(mode);
-        if std::fs::metadata(&target)?.permissions().mode() & 0o7777 != want {
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(want))?;
+        if std::fs::metadata(&target).at("can't look at", &target)?.permissions().mode() & 0o7777 != want {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(want)).at("can't set the mode of", &target)?;
         }
     }
     Ok(())
@@ -6369,8 +6378,8 @@ fn same_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, a: rustic_cor
         let mut o = LsOptions::default();
         o.recursive = true;
         let mut m = BTreeMap::new();
-        for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
-            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+        for item in repo.ls(&root, &o).map_err(|e| said!(e, "{e}"))? {
+            let (p, n) = item.map_err(|e| said!(e, "{e}"))?;
             let _ = m.insert(p, entry_key(&n));
         }
         Ok(m)
@@ -6399,7 +6408,7 @@ fn sparse_changed(s: &Session, dir: &Path, root: &str, pb: &str, hash: bool) -> 
 /// Neither: up to date (and HEAD, if it moved elsewhere, is what it now matches); only the folder: a sparse push; only
 /// HEAD's subtree: a pull of it with --delete; both: stop (a merge within the subtree is #899's part B).
 fn sparse_sync(s: &Session, dir: &Path, prefix: &str, pb: &str, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
-    let here = hold_dir(dir).with_context(|| format!("can't open {}", dir.display()))?;
+    let here = hold_dir(dir).at("can't open", dir)?;
     if !plan {
         open_disks(&here)?;
     }
@@ -6521,7 +6530,7 @@ fn single_file_target_ok(c: &Conf, rel: &str, target: &Path) -> Result<()> {
                Pull it to a file path, or pull the file's directory ({pull_dir})");
     }
     if target.is_dir() {
-        let canon = std::fs::canonicalize(target)?;
+        let canon = std::fs::canonicalize(target).at("can't look at", target)?;
         let here = load_state_checked(c)?.get(&canon.to_string_lossy().to_string()).map(|f| f.prefix.clone().unwrap_or_default());
         if here.as_deref() == Some(dir) {
             return Ok(());
@@ -6557,7 +6566,7 @@ struct MadeDir {
 /// `mkdir` made to `made`, outermost first (those above one that fails too). A level already there (EEXIST) is not this call's, whoever made it; and once one is
 /// found under a level made here (another process got there between two mkdirs), nothing below it is taken as this
 /// call's either (#1005 Codex).
-fn make_dirs(target: &Path, made: &mut Vec<MadeDir>) -> std::io::Result<()> {
+fn make_dirs(target: &Path, made: &mut Vec<MadeDir>) -> std::result::Result<(), refusal::At> {
     let mut foreign = false;
     let mut p = PathBuf::new();
     for c in target.components() {
@@ -6572,14 +6581,14 @@ fn make_dirs(target: &Path, made: &mut Vec<MadeDir>) -> std::io::Result<()> {
                     // (one that can't be opened can't be told from another later: it goes at once, still empty)
                     made.push(hold_dir(&p).inspect_err(|_| {
                         let _ = std::fs::remove_dir(&p);
-                    })?);
+                    }).at("can't open", &p)?);
                 }
                 mkdir_race_hook("after", &p);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => {
                 foreign |= !made.is_empty();
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e).at("can't create", &p),
         }
     }
     Ok(())
@@ -6700,7 +6709,7 @@ fn hold_seen(c: &Conf, dir: &Path, rel: &str, seen: Option<&MadeDir>) -> Result<
     if seen.is_some() {
         mkdir_race_hook("to-push", dir);
     }
-    let here = hold_dir(dir).with_context(|| format!("can't open {}", dir.display()))?;
+    let here = hold_dir(dir).at("can't open", dir)?;
     match seen {
         Some(seen) if !same_held(seen, &here) => Err(replaced(c, seen, rel, None)),
         _ => Ok(here),
@@ -6812,7 +6821,7 @@ fn still_there(c: &Conf, here: &MadeDir, rel: &str, before: Option<&FolderState>
     match std::fs::symlink_metadata(&here.path) {
         Ok(_) => Err(replaced(c, here, rel, before)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{} was removed meanwhile", here.path.display()),
-        Err(e) => Err(e).with_context(|| format!("{} can't be looked at any more", here.path.display())),
+        Err(e) => Err(e).at_with(&here.path, || format!("{} can't be looked at any more", here.path.display())).map_err(Into::into),
     }
 }
 
@@ -7181,7 +7190,7 @@ fn pull_fresh(s: &Session, path: Option<&str>, to: Option<&Path>, delete: bool, 
         (Err(e), Err(u)) if u.is::<Another>() && !e.is::<Replaced>() => Err(e.context(Another(format!("{u:#}")))),
         // (no `Replaced`, after which a sync would go on with the other folder)
         (Err(e), Err(u)) if u.is::<Another>() => Err(Another(format!("{e:#}; and {u:#}")).into()),
-        (Err(e), Err(u)) => Err(anyhow!("{e:#}; and the folder's state couldn't be put back as it was: {u:#}")),
+        (Err(e), Err(u)) => Err(said!(e, "{e:#}; and the folder's state couldn't be put back as it was: {u:#}")),
     }
 }
 
@@ -7215,7 +7224,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     skip_record(&snap)?;
     dest_root(&target)?;
     let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
-        .map_err(|e| anyhow!("no /{rel} in {}: {e}", rev.unwrap_or("HEAD")))?;
+        .map_err(|e| said!(e, "no /{rel} in {}: {e}", rev.unwrap_or("HEAD")))?;
     if !node.is_dir() {
         single_file_target_ok(s.c, rel, &target)?;
         // (what --delete removes is what the pulled version doesn't have, and this one has the one file only)
@@ -7226,7 +7235,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     }
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;
-    let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
+    let ls = repo.ls(&node, &ls_opts).map_err(|e| said!(e, "{e}"))?;
     // (a folder with files whose base HEAD's list doesn't name (its whole-folder base, or for a pull of the sub-path it
     //  holds, that one's) is refused before anything is made, restored or deleted: see base_not_in_head. An empty or
     //  new folder has nothing to lose)
@@ -7322,7 +7331,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             Some(f) => !rel.is_empty() || is_partial(f) || is_empty(&at),
         };
         if set_aside {
-            let was = if missing { None } else { Some(hold_dir(&at).with_context(|| format!("can't open {}", at.display()))?) };
+            let was = if missing { None } else { Some(hold_dir(&at).at("can't open", &at)?) };
             if let (Some(seen), Some(was)) = (seen, &was) {
                 if !same_held(seen, was) {
                     return Err(replaced(s.c, seen, rel, None));
@@ -7336,14 +7345,14 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         if !plan {
             mkdir_race_hook("reopened", &at);
             // (kept from here on, so that a pull that stops in what follows leaves no record on another folder: see `stopped`)
-            let d = &here.insert((hold_dir(&at).with_context(|| format!("can't open {}", at.display()))?, None)).0;
+            let d = &here.insert((hold_dir(&at).at("can't open", &at)?, None)).0;
             mkdir_race_hook("held", &at);
             #[cfg(feature = "test-index-hooks")]
             test_pause("SBCLOUD_TEST_PAUSE_HELD");
             open_disks(d)?;
             // (the one just made, if it was made here, and the one that was looked at)
             let another = |made: Option<&MadeDir>| made.is_some_and(|m| !same_held(m, d));
-            if std::fs::canonicalize(&target).with_context(|| format!("can't look at {}", target.display()))? != at || !same_dir(d)
+            if std::fs::canonicalize(&target).at("can't look at", &target)? != at || !same_dir(d)
                 || another(made.dirs.last().filter(|m| m.path == target)) || another(mark.as_ref().and_then(|mark| mark.was.as_ref())) {
                 // (a state that wasn't set aside doesn't stay on another folder. When only a link points elsewhere now, or the
                 //  folder is gone, it does)
@@ -7370,7 +7379,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     }
     // (a plan changes nothing there, so it needs no look on the way)
     let here = here.as_ref().filter(|_| !plan).map(|(d, _)| d);
-    let dest = LocalDestination::new(dest_root(&target)?, true, !node.is_dir()).map_err(|e| anyhow!("{e}"))?;
+    let dest = Destination::new(dest_root(&target)?, !node.is_dir())?;
     // (what this folder last matched of /<rel>, if it is a folder of that same path: a fast pull's trust rule diffs HEAD
     //  there against it)
     let last_base = before.as_ref().filter(|f| f.prefix.as_deref().unwrap_or("") == rel)
@@ -7395,9 +7404,9 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
     #[cfg(unix)]
     if let (Some(d), false) = (here, rel.is_empty()) {
         use std::os::unix::fs::PermissionsExt;
-        let now = d.held.as_ref().map(|f| f.metadata()).transpose()?.map_or(0o700, |m| m.permissions().mode() & 0o7777);
+        let now = d.held.as_ref().map(|f| f.metadata()).transpose().at("can't look at", &d.path)?.map_or(0o700, |m| m.permissions().mode() & 0o7777);
         if now & 0o700 != 0o700 {
-            chmod_held(d, now | 0o700)?;
+            chmod_held(d, now | 0o700).at("can't set the mode of", &d.path)?;
             writable_from = Some(now);
         }
     }
@@ -7552,8 +7561,8 @@ fn deleted_since_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &st
             o.recursive = true;
             let mut n = 0;
             // (every entry but a directory, as the backup's summary counts them: symlinks too)
-            for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-                if !item.map_err(|e| anyhow!("{e}"))?.1.is_dir() {
+            for item in repo.ls(&node, &o).map_err(|e| said!(e, "{e}"))? {
+                if !item.map_err(|e| said!(e, "{e}"))?.1.is_dir() {
                     n += 1;
                 }
             }
@@ -7645,7 +7654,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
 }
 
 fn sync_there(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) -> Result<Result<(), Both>> {
-    let dir = std::fs::canonicalize(dir)?;
+    let dir = std::fs::canonicalize(dir).at("can't look at", dir)?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     trusted(s.c, &dir)?;
     settle(s, &dir, !plan, false)?;
@@ -7654,7 +7663,7 @@ fn sync_there(s: &Session, dir: &Path, plan: bool, hash: bool, out: &mut Out) ->
     }
     whole_folder(s.c, &dir)?;
     // (the folder this compares: another in its place would be pushed, or lose its files to a pull)
-    let here = hold_dir(&dir).with_context(|| format!("can't open {}", dir.display()))?;
+    let here = hold_dir(&dir).at("can't open", &dir)?;
     if !plan {
         open_disks(&here)?;
     }
@@ -7687,7 +7696,7 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
     if !plan {
         s.writing(dir, true)?;
     }
-    let empty = std::fs::read_dir(dir)?.next().is_none();
+    let empty = std::fs::read_dir(dir).at("can't read", dir)?.next().is_none();
     // (a base HEAD's list doesn't name: neither "no local changes" nor a merge can be decided against it, refused
     //  before anything is read or written)
     if let Some(b) = base.as_deref().filter(|_| !empty) {
@@ -7752,7 +7761,7 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
         return Err(e);
     }
     if let Some(d) = dir {
-        let d = std::fs::canonicalize(d)?;
+        let d = std::fs::canonicalize(d).at("can't look at", d)?;
         settle(s, &d, false, false)?;
         if let Some(mark) = mark_of(s.c, &d) {
             let restarted = mark.restarted();
@@ -7813,8 +7822,8 @@ fn mode_changed_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
     let Some(node) = node_at(repo, &sn, root)? else { return Ok(false) }; // (nothing there to compare)
     let mut o = LsOptions::default();
     o.recursive = true;
-    for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-        let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+    for item in repo.ls(&node, &o).map_err(|e| said!(e, "{e}"))? {
+        let (p, n) = item.map_err(|e| said!(e, "{e}"))?;
         let (Some(mode), false) = (n.meta.mode, matches!(n.node_type, rustic_core::repofile::NodeType::Symlink { .. })) else { continue };
         let Ok(md) = std::fs::symlink_metadata(dir.join(&p)) else { continue }; // (gone: the comparison's business)
         if md.file_type().is_symlink() {
@@ -7860,7 +7869,7 @@ fn proven_unchanged<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<
     let mut open: Vec<(PathBuf, std::collections::HashSet<std::ffi::OsString>, usize)> = vec![(PathBuf::new(), n0, 0)];
     let mut o = LsOptions::default();
     o.recursive = true;
-    for item in repo.ls(&root, &o).map_err(|e| anyhow!("{e}"))? {
+    for item in repo.ls(&root, &o).map_err(|e| said!(e, "{e}"))? {
         let Ok((p, n)) = item else { return Ok(false) };
         let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
         while open.last().is_some_and(|(d, _, _)| *d != parent) {
@@ -7957,17 +7966,17 @@ fn paths_differ_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
     if let Some(node) = node_at(repo, &sn, root)? {
         let mut o = LsOptions::default();
         o.recursive = true;
-        for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
-            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+        for item in repo.ls(&node, &o).map_err(|e| said!(e, "{e}"))? {
+            let (p, n) = item.map_err(|e| said!(e, "{e}"))?;
             let _ = remote.insert((p.to_string_lossy().to_string(), kind(n.is_dir(), n.is_symlink())));
         }
     }
     let mut local = std::collections::BTreeSet::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)? {
-            let e = e?;
-            let md = std::fs::symlink_metadata(e.path())?;
+        for e in std::fs::read_dir(&d).at("can't read", &d)? {
+            let e = e.at("can't read", &d)?;
+            let md = std::fs::symlink_metadata(e.path()).at("can't look at", &e.path())?;
             let rel = e.path().strip_prefix(dir).unwrap().to_string_lossy().to_string();
             let _ = local.insert((rel, kind(md.is_dir(), md.file_type().is_symlink())));
             if md.is_dir() {
@@ -7993,8 +8002,8 @@ fn local_changes_at(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<V
     o.recursive = true;
     let mut remote: BTreeMap<String, (u64, Option<jiff::Timestamp>)> = BTreeMap::new();
     if let Some(node) = &node {
-        for item in repo.ls(node, &o).map_err(|e| anyhow!("{e}"))? {
-            let (p, n) = item.map_err(|e| anyhow!("{e}"))?;
+        for item in repo.ls(node, &o).map_err(|e| said!(e, "{e}"))? {
+            let (p, n) = item.map_err(|e| said!(e, "{e}"))?;
             if !n.is_dir() {
                 remote.insert(p.to_string_lossy().to_string(), (n.meta.size, n.meta.mtime));
             }
@@ -8003,9 +8012,9 @@ fn local_changes_at(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<V
     let mut local: BTreeMap<String, (u64, Option<jiff::Timestamp>)> = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)? {
-            let e = e?;
-            let md = std::fs::symlink_metadata(e.path())?;
+        for e in std::fs::read_dir(&d).at("can't read", &d)? {
+            let e = e.at("can't read", &d)?;
+            let md = std::fs::symlink_metadata(e.path()).at("can't look at", &e.path())?;
             if md.is_dir() {
                 stack.push(e.path());
                 continue;
@@ -8140,10 +8149,10 @@ fn ls(s: &Session, path: Option<&str>, recursive: bool, rev: Option<&str>, out: 
     let snap = snapshot(repo, &h.snapshot)?;
     let rel = norm_rel(path.unwrap_or(""))?;
     let node = repo.node_from_snapshot_and_path(&snap, format!("{VOL}/{rel}").trim_end_matches('/'))
-        .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
+        .map_err(|e| said!(e, "no /{rel} in HEAD: {e}"))?;
     let mut o = LsOptions::default();
     o.recursive = recursive;
-    let items = repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))?.map(|i| i.map_err(|e| anyhow!("{e}")));
+    let items = repo.ls(&node, &o).map_err(|e| said!(e, "{e}"))?.map(|i| i.map_err(|e| said!(e, "{e}")));
     out.stream(
         "items",
         items,
@@ -8162,7 +8171,7 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
     let rel = norm_rel(path)?;
     if rel.is_empty() { bail!("cat needs a file path"); }
     let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}"))
-        .map_err(|e| anyhow!("no /{rel} in HEAD: {e}"))?;
+        .map_err(|e| said!(e, "no /{rel} in HEAD: {e}"))?;
     let size = node.meta.size as usize;
     let (lo, hi) = match range {
         Some(r) => {
@@ -8173,10 +8182,10 @@ fn cat(s: &Session, path: &str, range: Option<&str>, rev: Option<&str>) -> Resul
         }
         None => (0, size),
     };
-    let f = repo.open_file(&node).map_err(|e| anyhow!("{e}"))?;
+    let f = repo.open_file(&node).map_err(|e| said!(e, "{e}"))?;
     // (only the chunks under [lo, hi) are fetched: a range read, not the whole file)
     if hi > lo {
-        let bytes = repo.read_file_at(&f, lo, hi - lo).map_err(|e| anyhow!("{e}"))?;
+        let bytes = repo.read_file_at(&f, lo, hi - lo).map_err(|e| said!(e, "{e}"))?;
         std::io::stdout().write_all(&bytes)?; // scrub-gate: cat-bytes
     }
     Ok(())
@@ -8212,7 +8221,7 @@ fn publish_list(base: &[String], usable: &std::collections::BTreeSet<String>, li
 
 /// The index files now (one listing, on writes only).
 fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
-    let ids = with_files!(s, r => r.list_index_ids()).map_err(|e| anyhow!("list index: {e}"))?;
+    let ids = with_files!(s, r => r.list_index_ids()).map_err(|e| said!(e, "list index: {e}"))?;
     if s.uncached.get().is_none() {
         s.c.save_index_cache(&ids);
     }
@@ -8299,7 +8308,7 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     snap.tags.add("sbcloud".to_string());
     snap.tags.add(tag.to_string());
     snap.summary = None;
-    let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
+    let id = repo.save_snapshot(&snap).map_err(|e| said!(e, "save snapshot: {e}"))?.to_hex().to_string();
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index, index_missing: false, last_save: None };
     let noted = of.map(|(here, then)| note_publishing(s.c, here, Some(&head.snapshot), &new, then(&id)).map(|noted| (here, noted))).transpose()?;
@@ -8369,11 +8378,11 @@ fn read_obj<T: serde::de::DeserializeOwned + Default>(op: &opendal::Operator, na
     rt().block_on(async {
         match op.stat(name).await {
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok((T::default(), None)),
-            Err(e) => Err(anyhow!("{name}: {e}")),
+            Err(e) => Err(said!(e, "{name}: {e}")),
             Ok(m) => {
                 let etag = m.etag().map(str::to_string);
                 let r = match &etag { Some(e) => op.read_with(name).if_match(e).await, None => op.read(name).await };
-                let buf = r.map_err(|e| anyhow!("{name}: {e}"))?;
+                let buf = r.map_err(|e| said!(e, "{name}: {e}"))?;
                 Ok((serde_json::from_slice(&buf.to_vec())?, etag))
             }
         }
@@ -8410,7 +8419,7 @@ fn cas_obj<T: Serialize>(op: &opendal::Operator, name: &str, v: &T, etag: Option
             Ok(_) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
             Err(e) if e.kind() == opendal::ErrorKind::PermissionDenied => Err(Refused(format!("{name}: {e}")).into()),
-            Err(e) => Err(anyhow!("{name}: {e}")),
+            Err(e) => Err(said!(e, "{name}: {e}")),
         }
     })
 }
@@ -8422,8 +8431,8 @@ fn node_size<S: rustic_core::IndexedTree>(repo: &Repository<S>, node: &rustic_co
     let mut o = LsOptions::default();
     o.recursive = true;
     let mut n = 0;
-    for item in repo.ls(node, &o).map_err(|e| anyhow!("{e}"))? {
-        let (_, nd) = item.map_err(|e| anyhow!("{e}"))?;
+    for item in repo.ls(node, &o).map_err(|e| said!(e, "{e}"))? {
+        let (_, nd) = item.map_err(|e| said!(e, "{e}"))?;
         if !nd.is_dir() { n += nd.meta.size; }
     }
     Ok(n)
@@ -8444,7 +8453,7 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     out.put("bytes", size);
     if plan { return Ok(Ok(())); }
     let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{rel}", &VOL[1..])), node: None };
-    let tree = repo.edit_tree_paths(snap.tree, &[edit]).map_err(|e| anyhow!("{e}"))?;
+    let tree = repo.edit_tree_paths(snap.tree, &[edit]).map_err(|e| said!(e, "{e}"))?;
     // (the Trash entry first, then HEAD: if the Trash can't be read or written, nothing is removed. If HEAD then
     //  doesn't move, the entry is taken out again; one left behind is harmless, since restore refuses a path HEAD has)
     let entry = TrashEntry { path: rel.clone(), snapshot: head.snapshot.clone(), time: now(), host: host() };
@@ -8501,11 +8510,11 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     }
     let from = snapshot(repo, &entry.snapshot)?;
     refuse_incomplete(s, &from)?;
-    let node = repo.node_from_snapshot_and_path(&from, &format!("{VOL}/{rel}")).map_err(|e| anyhow!("{e}"))?;
+    let node = repo.node_from_snapshot_and_path(&from, &format!("{VOL}/{rel}")).map_err(|e| said!(e, "{e}"))?;
     out.say(format!("plan: put /{rel} ({}) back from snapshot {}", human(node_size(repo, &node)?), short(&entry.snapshot)));
     if plan { return Ok(Ok(())); }
     let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{rel}", &VOL[1..])), node: Some(node) };
-    let tree = repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| anyhow!("{e}"))?;
+    let tree = repo.edit_tree_paths(hsnap.tree, &[edit]).map_err(|e| said!(e, "{e}"))?;
     let r = commit_tree(s, repo, tree, "restore", None, out)?;
     if r.is_ok() {
         trash.remove(i);
@@ -8540,7 +8549,7 @@ impl From<MergeStop> for String {
 
 fn merge_into_head(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, hash: bool, require_clean: bool, out: &mut Out) -> Result<Result<(), MergeStop>> {
     writable()?;
-    let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    let dir = std::fs::canonicalize(dir).at("no folder", dir)?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
     let marked = go_by_mark(s, &dir, false, true)?;
     if !marked {
@@ -8612,7 +8621,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     let suffix = format!(".conflict-{}-{}", host().split('.').next().unwrap_or("host").chars().take(16).collect::<String>(),
         jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
     if require_clean {
-        let (_, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, true).map_err(|e| anyhow!("merge: {e}"))?;
+        let (_, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, true).map_err(|e| said!(e, "merge: {e}"))?;
         let conflicts: Vec<_> = conflicts.into_iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).collect();
         if !conflicts.is_empty() {
             let paths: Vec<String> = conflicts.iter().map(|c| match c {
@@ -8628,7 +8637,7 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
                 paths.len(), paths.join("\n    "), dir.display(), dir.display(), dir.display()))));
         }
     }
-    let (merged, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, false).map_err(|e| anyhow!("merge: {e}"))?;
+    let (merged, conflicts) = repo.merge3_trees(base_tree, ours.tree, theirs, &suffix, false).map_err(|e| said!(e, "merge: {e}"))?;
     // (a copy name longer than filesystems allow (255 bytes) couldn't be restored: refuse before HEAD moves)
     for c in &conflicts {
         if let rustic_core::MergeConflict::BothChanged { path, ours_at } = c {
@@ -8833,8 +8842,8 @@ fn check_case_collisions(repo: &Repo, node: &rustic_core::repofile::Node, dir: &
     o.recursive = true;
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     let mut clashes = vec![];
-    for item in repo.ls(node, &o).map_err(|e| anyhow!("{e}"))? {
-        let (p, _) = item.map_err(|e| anyhow!("{e}"))?;
+    for item in repo.ls(node, &o).map_err(|e| said!(e, "{e}"))? {
+        let (p, _) = item.map_err(|e| said!(e, "{e}"))?;
         let p = p.to_string_lossy().to_string();
         if let Some(prev) = seen.insert(p.to_lowercase(), p.clone()) {
             clashes.push(format!("{prev} / {p}"));
@@ -9007,7 +9016,7 @@ fn changed_since_base(s: &Session, repo: &Repo, dir: &Path, target: &SnapshotFil
     // (the diff's paths start with the volume's folder; the restore's are relative to it)
     let rel = |p: PathBuf| p.strip_prefix(VOL.trim_start_matches('/')).or_else(|_| p.strip_prefix(VOL)).map(Path::to_path_buf).unwrap_or(p);
     let (mut changed, mut gone) = (std::collections::BTreeSet::new(), vec![]);
-    for c in repo.diff_trees(Some(bsnap.tree), target.tree).map_err(|e| anyhow!("{e}"))? {
+    for c in repo.diff_trees(Some(bsnap.tree), target.tree).map_err(|e| said!(e, "{e}"))? {
         match c {
             rustic_core::TreeChange::Added(p) | rustic_core::TreeChange::Modified(p) => { changed.insert(rel(p)); }
             rustic_core::TreeChange::Renamed { from, to } => { changed.insert(rel(to)); gone.push(rel(from)); }
@@ -9028,7 +9037,7 @@ fn changed_since_subtree(repo: &Repo, prefix: &str, pb: Option<&str>, target: &S
     let sub = |sn: &SnapshotFile| repo.node_from_snapshot_and_path(sn, root).ok().filter(|n| n.is_dir()).and_then(|n| n.subtree);
     let (Some(b), Some(t)) = (sub(&bsnap), sub(target)) else { return Ok(None) };
     let (mut changed, mut gone) = (std::collections::BTreeSet::new(), vec![]);
-    for c in repo.diff_trees(Some(b), t).map_err(|e| anyhow!("{e}"))? {
+    for c in repo.diff_trees(Some(b), t).map_err(|e| said!(e, "{e}"))? {
         match c {
             rustic_core::TreeChange::Added(p) | rustic_core::TreeChange::Modified(p) => { changed.insert(p); }
             rustic_core::TreeChange::Renamed { from, to } => { changed.insert(to); gone.push(from); }
@@ -9208,7 +9217,7 @@ fn running_as_root() -> bool {
 /// `sub`: the path pulled and what the folder last matched of it (see `changed_since_subtree`); None: the whole volume, and
 /// what the folder state says.
 /// `first_write` is called after the planning, just before anything is changed, and can still refuse.
-fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &LocalDestination, ropts: &mut RestoreOptions, dry: bool, extra_setid: usize, first_write: &dyn Fn() -> Result<()>, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
+fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&str, Option<&str>)>, space_at: &Path, target: &SnapshotFile, ls: impl Iterator<Item = rustic_core::RusticResult<(PathBuf, rustic_core::repofile::Node)>> + Clone, dest: &Destination, ropts: &mut RestoreOptions, dry: bool, extra_setid: usize, first_write: &dyn Fn() -> Result<()>, out: &mut Out) -> Result<(serde_json::Value, u64, Option<jiff::Timestamp>)> {
     // (every pull and sync restores through here: never a failed push's snapshot, whichever way it was reached)
     refuse_incomplete(s, target)?;
     progress::phase("plan");
@@ -9243,7 +9252,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
     let Some(dir) = whole.filter(|_| cfg!(unix)) else {
         ropts.verify_existing = true;
         // (planned dry, then checked, then the planner's changes made: see space_or_refuse)
-        let plan = repo.prepare_restore(ropts, ls.clone(), dest, true).map_err(|e| anyhow!("{e}"))?;
+        let plan = repo.prepare_restore(ropts, ls.clone(), dest, true).map_err(|e| dest.said("", e))?;
         let r = (restore_counts(&plan), plan.restore_size);
         space_or_refuse(space_at, plan.restore_size, dry, out)?;
         if !dry {
@@ -9251,8 +9260,8 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
             if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_APPLY") {
                 return Err(e);
             }
-            plan.apply_pending(dest, ropts).map_err(|e| anyhow!("{e}"))?;
-            repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
+            plan.apply_pending(dest, ropts).map_err(|e| dest.said("", e))?;
+            repo.restore(plan, ropts, ls, dest).map_err(|e| dest.said("restore: ", e))?;
             // (no local index on this system: the folder-wide stamp for the next backup)
             if whole.is_some() {
                 return Ok((r.0, r.1, Some(pull_done())));
@@ -9301,7 +9310,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
             false
         }),
     }
-    .map_err(|e| anyhow!("{e}"))?;
+    .map_err(|e| dest.said("", e))?;
     if damaged.get() {
         let why = "the local index is damaged: the files it couldn't vouch for are read, and it is rebuilt";
         out.say(why);
@@ -9316,7 +9325,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
     if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_APPLY") {
         return Err(e);
     }
-    plan.apply_pending(dest, ropts).map_err(|e| anyhow!("{e}"))?;
+    plan.apply_pending(dest, ropts).map_err(|e| dest.said("", e))?;
     // (a damaged or missing index is replaced by a new one, filled by this pull)
     let mut ix = match ix.filter(|_| !damaged.get()) {
         Some(ix) => ix,
@@ -9327,7 +9336,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
                 //  read every file already, and restores without recording; the next one reads every file again)
                 out.say(format!("not keeping a local index: {why}; every pull into this folder reads every file"));
                 out.put("index_unusable", &why);
-                repo.restore(plan, ropts, ls, dest).map_err(|e| anyhow!("restore: {e}"))?;
+                repo.restore(plan, ropts, ls, dest).map_err(|e| dest.said("restore: ", e))?;
                 // (and no folder-wide stamp either: the next backup reads every file it can't vouch for)
                 return Ok((r.0, r.1, None));
             }
@@ -9388,7 +9397,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
             failed = Some(e);
         }
     };
-    repo.restore_recording(plan, ropts, ls, dest, &mut on_file).map_err(|e| anyhow!("restore: {e}"))?;
+    repo.restore_recording(plan, ropts, ls, dest, &mut on_file).map_err(|e| dest.said("restore: ", e))?;
     // (the restore is done; recording what it proved can still fail on a damaged index: then the index is dropped and
     //  the pull completes, and the next backup, with nothing to vouch, reads every file)
     let recorded = match failed {
@@ -9881,13 +9890,13 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, here: &MadeDir, out: &mut O
     // (a malformed skipped-files record refuses before anything is changed, #1093)
     skip_record(&snap)?;
     dest_root(dir)?;
-    let node = repo.node_from_snapshot_and_path(&snap, VOL).map_err(|e| anyhow!("{e}"))?;
+    let node = repo.node_from_snapshot_and_path(&snap, VOL).map_err(|e| said!(e, "{e}"))?;
     let mut ls_opts = LsOptions::default();
     ls_opts.recursive = true;
-    let ls = repo.ls(&node, &ls_opts).map_err(|e| anyhow!("{e}"))?;
+    let ls = repo.ls(&node, &ls_opts).map_err(|e| said!(e, "{e}"))?;
     still_there(s.c, here, "", None, "to-restore")?;
     check_case_collisions(repo, &node, dir, true)?;
-    let dest = LocalDestination::new(dest_root(dir)?, true, false).map_err(|e| anyhow!("{e}"))?;
+    let dest = Destination::new(dest_root(dir)?, false)?;
     let mut ropts = RestoreOptions::default();
     ropts.delete = true;
     let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, 0, &|| still_there(s.c, here, "", None, "to-write"), out)?;
@@ -9910,7 +9919,8 @@ fn stored(s: &Session, id: &str) -> Result<()> {
 fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     with_trees!(s, repo => {
     if let Some(d) = rev.strip_prefix("base:") {
-        let d = std::fs::canonicalize(if d.is_empty() { "." } else { d })?;
+        let d = if d.is_empty() { "." } else { d };
+        let d = std::fs::canonicalize(d).at("can't look at", Path::new(d))?;
         settle(s, &d, false, false)?;
         let id = match sparse_of(s.c, &d)? {
             Some((_, pb)) => pb,
@@ -9935,7 +9945,7 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
         if head_part.is_empty() || !head_part.bytes().all(|b| b.is_ascii_hexdigit()) {
             bail!("bad revision {rev}: use HEAD, HEAD~N, base:DIR or a snapshot id");
         }
-        let id = repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| anyhow!("{e}"))?.id.to_hex().to_string();
+        let id = repo.get_snapshot_from_str(head_part, |_| true).map_err(|e| said!(e, "{e}"))?.id.to_hex().to_string();
         s.not_forgotten(&id)?;
         stored(s, &id)?;
         id
@@ -9974,7 +9984,7 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
     };
     with_trees!(s, repo => {
     let (a, b) = (snapshot(repo, &from)?.tree, snapshot(repo, &to)?.tree);
-    let changes = repo.diff_trees(Some(a), b).map_err(|e| anyhow!("{e}"))?;
+    let changes = repo.diff_trees(Some(a), b).map_err(|e| said!(e, "{e}"))?;
     out.say(format!("{} -> {}: {} change(s)", short(&from), short(&to), changes.len()));
     let mut rows = vec![];
     for c in changes {
@@ -9997,7 +10007,7 @@ fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Res
 fn bases(s: &Session, out: &mut Out) -> Result<()> {
     let rows: Vec<serde_json::Value> = rt().block_on(async {
         let mut rows = vec![];
-        let list = s.op.list("bases/").await.map_err(|e| anyhow!("{e}"))?;
+        let list = s.op.list("bases/").await.map_err(|e| said!(e, "{e}"))?;
         for e in list {
             if !e.path().ends_with(".json") { continue; }
             if let Ok(b) = s.op.read(e.path()).await {
@@ -10138,7 +10148,7 @@ fn main() {
         let mut c = conf()?;
         // (a deleting command names its volume: it must be the one the environment names, if any)
         if let Cmd::Forget { name, .. } | Cmd::Prune { name, .. } | Cmd::Squash { name, .. } = &cli.cmd {
-            let usage = |msg: &str| -> anyhow::Error { prune::Stop { class: "usage", msg: msg.into() }.into() };
+            let usage = |msg: &str| -> anyhow::Error { prune::Stop { class: "usage", msg: msg.into(), by: None }.into() };
             if c.vid.is_some() {
                 return Err(usage("this is a browser volume (SBCLOUD_VID): forget, prune and squash work on named volumes"));
             }
@@ -10199,7 +10209,7 @@ fn main() {
                     if let Some(v) = v { *slot = *v; }
                 }
                 if p.is_empty() {
-                    return Err(prune::Stop { class: "usage", msg: "forget needs --policy or a --keep-* rule that keeps something (squash keeps only HEAD)".into() }.into());
+                    return Err(prune::Stop { class: "usage", msg: "forget needs --policy or a --keep-* rule that keeps something (squash keeps only HEAD)".into(), by: None }.into());
                 }
                 let o = prune::Opts { apply: d.apply, prune: *prune, ages: d.ages()?, max_unused: max_unused.clone(), allow_orphaned_history: d.allow_orphaned_history, reclaim: false };
                 return prune::run(c, retention::Keep::Policy(p), &o, &mut out);
@@ -10382,15 +10392,6 @@ mod path_tests {
     }
 
     #[test]
-    fn credential_refusals_are_told_apart() {
-        assert!(credential_refusal("S3 error: ExpiredToken: The provided token has expired").unwrap().contains("expired"));
-        assert!(credential_refusal("<Code>InvalidAccessKeyId</Code>").unwrap().contains("expired"));
-        assert!(credential_refusal("<Code>AccessDenied</Code>").unwrap().contains("scope"));
-        assert!(credential_refusal("PermissionDenied (permanent) at stat, response: Parts { status: 403 }").unwrap().contains("no reason"));
-        assert!(credential_refusal("connection reset").is_none());
-    }
-
-    #[test]
     fn a_folders_own_xattrs_sync_in_the_user_namespace_only() {
         let a = |n: &str, v: &str| (n.to_string(), v.as_bytes().to_vec());
         let head = vec![a("security.selinux", "label"), a("system.posix_acl_access", "acl"), a("user.xdg.tags", "old")];
@@ -10569,7 +10570,7 @@ mod report_tests {
         for p in paths {
             r.add(Entry { path: Some(p.to_string()), class });
         }
-        FileReport { kind, report: r.sorted() }
+        FileReport { kind, report: r.sorted(), dir: "/home/user".into() }
     }
 
     /// The output a failed command writes: main's handling of the error, then `done`.
@@ -10809,7 +10810,7 @@ mod report_tests {
     #[test]
     fn a_kept_file_the_push_refuses_is_recorded_with_its_class() {
         let _g = progress::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        progress::collect_start(Path::new("/f"));
+        progress::collect_start(Path::new("/f"), VOL);
         let e = refuse_kept("/f/big".into());
         assert_eq!(e.context_value("path"), Some("/f/big"));
         let _ = kept_vanished(Path::new("/f/gone"));
@@ -11102,10 +11103,10 @@ mod repo_tests {
             let backends = rustic_core::RepositoryBackends::new(be.clone(), None);
             Repository::new_with_progress(&RepositoryOptions::default().no_cache(true), &backends, progress::JsonBars).unwrap()
         }
-        let there = |be: &std::sync::Arc<Mem>| open(be).config_id().map(|c| c.is_some()).map_err(|e| anyhow!("{e}"));
+        let there = |be: &std::sync::Arc<Mem>| open(be).config_id().map(|c| c.is_some()).map_err(|e| said!(e, "{e}"));
         let create = |be: &std::sync::Arc<Mem>| {
             let key = Credentials::Masterkey(rustic_core::repofile::MasterKey::new());
-            open(be).init(&key, &rustic_core::KeyOptions::default(), &rustic_core::ConfigOptions::default()).map(|_| ()).map_err(|e| anyhow!("{e}"))
+            open(be).init(&key, &rustic_core::KeyOptions::default(), &rustic_core::ConfigOptions::default()).map(|_| ()).map_err(|e| said!(e, "{e}"))
         };
         let be = std::sync::Arc::new(Mem::default());
         assert!(!there(&be).unwrap(), "an empty store holds no config");

@@ -88,6 +88,12 @@ disk, a pipe that nobody reads any more), a command still does all its work; it 
 what couldn't be written. Trying again doesn't help before there is room. Nobody else has pushed, and HEAD is as it was, except when a merge
 says that HEAD has it: the next `sync` brings the rest to the folder then.
 
+**This machine's own system refused** (a file or folder that you may not read, write or enter): exit 1, and with `--json` `error` is
+`local-refused` and `path` the file or folder, always in full, from `/`; it may be one of `sb-cloud`'s own, as the credential file or
+`~/.sb-cloud`. Other credentials don't help. A push that ends for want of a file that it may not read has the list `unreadable` as well, and `path`
+is the first of them. `credentials_refused` is there only when the storage refused, whatever a file is called. `disk-full` and `not-on-disk` come
+before both.
+
 **The folder's files are on the disk first.** Before a push moves HEAD, and before a folder is recorded as holding another version, `sb-cloud`
 has the filesystems that lie in the folder written out (`syncfs`): so a power failure doesn't leave a record of files that never got to the
 disk, which the next `sync` would take for your own change. It waits for what other programs have written there too. When the disk reports an

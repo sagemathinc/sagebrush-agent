@@ -22,6 +22,7 @@
 //! from `repo_op()`, and `--lock-age` goes.
 
 use super::*;
+use crate::refusal::{of_storage, Cause};
 use crate::retention::{self, Ages, Decision, Forgotten, Keep, PlanIn, Snap, Tombstone};
 use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend};
 use std::collections::BTreeSet;
@@ -32,6 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) struct Stop {
     pub class: &'static str,
     pub msg: String,
+    /// Who refused, when it stopped for that.
+    pub by: Option<Refusal>,
 }
 
 impl std::fmt::Display for Stop {
@@ -48,7 +51,12 @@ pub(crate) fn stop_err(class: &'static str, msg: impl Into<String>) -> anyhow::E
 }
 
 fn stop(class: &'static str, msg: impl Into<String>) -> anyhow::Error {
-    Stop { class, msg: msg.into() }.into()
+    Stop { class, msg: msg.into(), by: None }.into()
+}
+
+/// [`stop`] for the error `e`.
+pub(crate) fn stop_for(class: &'static str, e: &(impl Cause + ?Sized), msg: impl Into<String>) -> anyhow::Error {
+    Stop { class, msg: msg.into(), by: e.by() }.into()
 }
 
 // ---------- the repository's backend: deletes only through a plan's gate ----------
@@ -147,7 +155,7 @@ impl ReadBackend for Guarded {
 
 impl WriteBackend for Guarded {
     fn create(&self) -> RusticResult<()> {
-        self.inner.create()
+        self.inner.create().map_err(of_storage)
     }
     fn write_bytes(&self, tpe: FileType, id: &Id, cacheable: bool, content: BytesList) -> RusticResult<()> {
         if self.gate.is_some() && matches!(tpe, FileType::Pack | FileType::Index) {
@@ -168,7 +176,7 @@ impl WriteBackend for Guarded {
             crate::marker::record_index(id.to_hex().as_str());
         }
         let size = content.size() as u64;
-        self.inner.write_bytes(tpe, id, cacheable, content)?;
+        self.inner.write_bytes(tpe, id, cacheable, content).map_err(of_storage)?;
         match tpe {
             FileType::Index => {
                 WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_hex().to_string());
@@ -487,7 +495,7 @@ impl Gate {
     /// repository's own read can come from this machine's cache, which has what was written).
     fn stored_index(&self, id: &str) -> Result<()> {
         use sha2::Digest;
-        let b = rt().block_on(self.op.read(&format!("repo/index/{id}"))).map_err(|e| anyhow!("repo/index/{id} can't be read: {}", e.kind()))?;
+        let b = rt().block_on(self.op.read(&format!("repo/index/{id}"))).map_err(|e| said!(e, "repo/index/{id} can't be read: {}", e.kind()))?;
         let hash = hex::encode(sha2::Sha256::digest(b.to_vec()));
         if hash == id { Ok(()) } else { Err(anyhow!("repo/index/{id} holds other bytes: nothing names it, so delete it first")) }
     }
@@ -656,7 +664,7 @@ impl Gate {
                 self.keep(&mut st, "index", &key, "lease-lost");
                 continue;
             }
-            match self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
+            match self.delete(&key).map_err(|e| stop_for("delete-failed", &e, format!("{e}; the repository is readable, run again")))? {
                 true => {
                     st.index_deleted += 1;
                     if st.index_deleted == 1 {
@@ -734,7 +742,7 @@ impl Gate {
                 // (the lease checked (renewed) right before EVERY pack delete: one taken over deletes nothing more)
                 st.lease_lost = true;
                 self.keep(&mut st, "pack", &key, "lease-lost");
-            } else if self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
+            } else if self.delete(&key).map_err(|e| stop_for("delete-failed", &e, format!("{e}; the repository is readable, run again")))? {
                 st.packs_deleted += 1;
                 st.pack_bytes_deleted += self.sizes.get(&key).copied().unwrap_or(0);
                 if first {
@@ -940,7 +948,7 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
             Ok(()) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(true),
             Err(e) if refused(&e) => Ok(false),
-            Err(e) => Err(stop("delete-failed", format!("deleting {key}: {e}; run again"))),
+            Err(e) => Err(stop_for("delete-failed", &e, format!("deleting {key}: {e}; run again"))),
         }
     };
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_INDEX");
@@ -1155,7 +1163,7 @@ impl Lease {
                 Err(e) if e.kind() == opendal::ErrorKind::PermissionDenied => return Err(stop("lease-refused",
                     "this credential can't take the volume's lease: forget, prune, squash and repair-head --apply must \
                      be run by the volume's owner or the hub. Nothing was done")),
-                Err(e) => return Err(anyhow!("the prune lease couldn't be written: {}", e.kind())),
+                Err(e) => return Err(said!(e, "the prune lease couldn't be written: {}", e.kind())),
             }
             // (there already: taken over by CAS on the ETag read, only once it is released or expired)
             let (etag, modified) = match lease_etag(op) {
@@ -1174,7 +1182,7 @@ impl Lease {
                         return Ok(Lease { op: op.clone(), etag: Mutex::new(etag) });
                     }
                     Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
-                    Err(e) => return Err(anyhow!("the prune lease couldn't be taken over: {}", e.kind())),
+                    Err(e) => return Err(said!(e, "the prune lease couldn't be taken over: {}", e.kind())),
                 }
             }
             let until = expires.and_then(|x| jiff::Timestamp::from_second(x).ok()).map(|t| t.to_string()).unwrap_or_else(|| "?".into());
@@ -1241,7 +1249,7 @@ impl Drop for RepairLease {
 }
 
 fn lease_etag(op: &opendal::Operator) -> Result<(String, Option<jiff::Timestamp>)> {
-    let m = rt().block_on(op.stat(LEASE)).map_err(|e| anyhow!("the prune lease: {}", e.kind()))?;
+    let m = rt().block_on(op.stat(LEASE)).map_err(|e| said!(e, "the prune lease: {}", e.kind()))?;
     let etag = m.etag().map(str::to_string).ok_or_else(|| anyhow!("the prune lease has no ETag"))?;
     Ok((etag, m.last_modified().map(|t| t.into_inner())))
 }
@@ -1254,7 +1262,7 @@ pub(crate) fn list_meta(op: &opendal::Operator, dir: &str) -> Result<Vec<(String
         let entries = match op.list_with(dir).recursive(true).await {
             Ok(v) => v,
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(anyhow!("listing {dir}: {}", e.kind())),
+            Err(e) => return Err(said!(e, "listing {dir}: {}", e.kind())),
         };
         Ok(entries.into_iter().filter(|e| !e.path().ends_with('/'))
             .map(|e| (e.path().to_string(), e.metadata().last_modified().map(|t| t.into_inner()), e.metadata().content_length()))
@@ -1269,16 +1277,16 @@ pub(crate) fn read_forgotten(op: &opendal::Operator) -> Result<(Forgotten, Optio
             let m = match op.stat(retention::FORGOTTEN_FILE).await {
                 Ok(m) => m,
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok((Forgotten::default(), None)),
-                Err(e) => return Err(anyhow!("the forgotten list: {}", e.kind())),
+                Err(e) => return Err(said!(e, "the forgotten list: {}", e.kind())),
             };
             let etag = m.etag().map(str::to_string).ok_or_else(|| anyhow!("the forgotten list has no ETag"))?;
             match op.read_with(retention::FORGOTTEN_FILE).if_match(&etag).await {
                 Ok(b) => {
-                    let f = Forgotten::parse(&b.to_vec()).map_err(|e| stop("forgotten-list", format!("{e:#}; nothing was done")))?;
+                    let f = Forgotten::parse(&b.to_vec()).map_err(|e| stop_for("forgotten-list", &e, format!("{e:#}; nothing was done")))?;
                     return Ok((f, Some(etag)));
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
-                Err(e) => return Err(anyhow!("the forgotten list: {}", e.kind())),
+                Err(e) => return Err(said!(e, "the forgotten list: {}", e.kind())),
             }
         }
         Err(anyhow!("the forgotten list kept changing while read"))
@@ -1294,7 +1302,7 @@ fn read_bases(op: &opendal::Operator, now: jiff::Timestamp) -> Result<(BTreeSet<
         if !key.ends_with(".json") {
             continue;
         }
-        let b = rt().block_on(op.read(&key)).map_err(|e| anyhow!("a bases/ record: {}", e.kind()))?;
+        let b = rt().block_on(op.read(&key)).map_err(|e| said!(e, "a bases/ record: {}", e.kind()))?;
         let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()
             .and_then(|v| v.get("base").and_then(|x| x.as_str()).map(str::to_string))
             .filter(|s| retention::is_snapshot_id(s)) else { continue };
@@ -1340,7 +1348,7 @@ pub(crate) struct Opts {
 /// it, every tombstone of an earlier run counts as unsigned.
 fn hub_key() -> Result<Option<Vec<u8>>> {
     let Some(p) = std::env::var_os("SBCLOUD_HUB_KEY_FILE") else { return Ok(None) };
-    let k = std::fs::read_to_string(&p).map_err(|_| stop("usage", "SBCLOUD_HUB_KEY_FILE can't be read"))?;
+    let k = std::fs::read_to_string(&p).map_err(|e| Stop { class: "usage", msg: "SBCLOUD_HUB_KEY_FILE can't be read".into(), by: told_at(Path::new(&p), String::new(), &e).by() })?;
     let k = k.trim();
     if k.len() < 32 {
         return Err(stop("usage", "the hub key (SBCLOUD_HUB_KEY_FILE) must be at least 32 bytes"));
@@ -1605,7 +1613,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let mut left_unused = false;
         if prune {
             let popts = prune_options(o, &ages, purge, live_dropped(&files_go.iter().cloned().collect()))?;
-            let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
+            let plan = repo.prune_plan(&popts).map_err(|e| said!(e, "planning the prune: {e}"))?;
             let (packs, _) = pack_ages(&s.op)?;
             let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, now)).count();
             put_prune_plan(&plan.stats, young, out);
@@ -1821,7 +1829,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             Ok(()) => deleted.push(id.clone()),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => deleted.push(id.clone()),
             Err(e) if refused(&e) => refused_files.push(id.clone()),
-            Err(e) => return Err(stop("delete-failed", format!("deleting a snapshot file failed ({}); the repository is readable, run again", e.kind()))),
+            Err(e) => return Err(stop_for("delete-failed", &e, format!("deleting a snapshot file failed ({}); the repository is readable, run again", e.kind()))),
         }
         if deleted.len() == 1 {
             // (tests: one snapshot file deleted, the others not yet)
@@ -1853,8 +1861,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let index = list_meta(&s.op, "repo/index/")?;
         let mut index_packs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut index_blobs: BTreeMap<String, BTreeMap<String, Vec<rustic_core::BlobId>>> = BTreeMap::new();
-        for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| anyhow!("reading the index: {e}"))? {
-            let (id, ix) = f.map_err(|e| anyhow!("reading the index: {e}"))?;
+        for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| said!(e, "reading the index: {e}"))? {
+            let (id, ix) = f.map_err(|e| said!(e, "reading the index: {e}"))?;
             index_packs.insert(id.to_hex().to_string(), ix.packs.iter().map(|p| p.id.to_hex().to_string()).collect());
             index_blobs.insert(id.to_hex().to_string(), pack_blobs(&ix.packs));
         }
@@ -1863,7 +1871,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let gate = Gate { op: s.op.clone(), head_etag: head_etag.clone(), clock: *clock, ages, modified, sizes,
                           index_packs, index_blobs, st: Mutex::new(GateState::default()) };
         let _ = slot.set(gate);
-        let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
+        let plan = repo.prune_plan(&popts).map_err(|e| said!(e, "planning the prune: {e}"))?;
         put_prune_plan(&plan.stats, young, out);
         let r = repo.prune(&popts, plan);
         let g = slot.get().unwrap();
@@ -1872,7 +1880,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             let read_index = |id: &str| -> Result<IndexRead> {
                 let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {id}: {e:?}"))?;
                 let ix: rustic_core::repofile::IndexFile = repo.get_file(&rustic_core::repofile::IndexId::from(iid))
-                    .map_err(|e| anyhow!("reading index file {id}: {e}"))?;
+                    .map_err(|e| said!(e, "reading index file {id}: {e}"))?;
                 // (live and marked apart: both are named (kept by this run), only live ones are found by readers)
                 Ok(IndexRead { live: pack_blobs(&ix.packs), marked: pack_blobs(&ix.packs_to_delete) })
             };
@@ -1897,7 +1905,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         out.say(format!("prune: {} pack(s) ({}) deleted, {} kept ({}){}; {} index file(s) deleted, {} kept{}",
             st.packs_deleted, human(st.pack_bytes_deleted), st.packs_kept.values().sum::<u64>(), human(st.pack_bytes_kept),
             reasons(&st.packs_kept), st.index_deleted, st.index_kept.values().sum::<u64>(), reasons(&st.index_kept)));
-        r.map_err(|e| stop("prune-failed", format!("the prune stopped ({e}); the repository is readable, run again")))?;
+        r.map_err(|e| stop_for("prune-failed", &e, format!("the prune stopped ({e}); the repository is readable, run again")))?;
         // (unused packs are marked, and deleted only by a later run, unless --immediate)
         pending |= !st.packs_kept.is_empty() || !popts.instant_delete || left_unused;
         if let Some((id, why)) = st.own_unread.clone() {

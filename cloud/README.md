@@ -43,6 +43,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `sync DIR [--plan] [--hash] [--delete-gone] [--fail-on-empty]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
 | `log [PATH] [-n N]` | HEAD's history along the snapshot parents, each with its kind; with PATH, only the versions where that file changed (a file's history) |
+| `log --all [-n N]` | every stored version that wasn't removed from history, newest first, also those that HEAD's history doesn't reach: pushes that lost the race for HEAD, or what was before a history that was cut off. `--json`: each has its `parent` and its `place` (`head`, `history`, `beside`, `incomplete`), and `stored` is how many there are |
 | `ls [PATH] [-r] [--rev REV]` | list HEAD's tree (or an older version's) |
 | `cat PATH [--range a:b] [--rev REV]` | a file or a byte range; only the chunks under the range are fetched |
 | `rm PATH [--plan]` | a new snapshot without PATH; the Trash (an R2 object moved by CAS) records where it was |
@@ -747,7 +748,9 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
   `--json`, by path in the plain output), and takes them out of the Trash.
 - Orphans (not in HEAD's history: a push that lost the race for HEAD, or one about to move it) until their file is
   older than max(7 days, `--grace`, lock age + 48 h), by LastModified, even with `--immediate`. A failed push's
-  snapshot (its summary counts errors) is never kept. Neither ever fills a policy slot. Snapshots written after the
+  snapshot (its summary counts errors) is never kept. Neither ever fills a policy slot. A version that a push stored
+  before the volume had a HEAD, stopped by its folder's disk, is an orphan too: it can have a file that the disk lost
+  since, so look at it in time (`log --all`, `pull --rev`): no option keeps a single version. Snapshots written after the
   plan's listing aren't in it, and stay.
 
 **VM-writable state never drives an early drop.** HEAD and `forgotten.json` are writable by a VM, so:
@@ -764,6 +767,16 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
   nor failed, and more of them than its history holds; or more than half of the history the last forget recorded), a
   run stops with exit 1 and `error: history-orphaned`, changing nothing, for a person to look at.
   `--allow-orphaned-history` plans anyway (the waits above still apply).
+- The same when HEAD's history ends at a version that has no parent, or whose parent isn't stored and was never
+  removed from history, though the volume had more versions than its history has now (HEAD's generation counts them),
+  and one stored version or more is older than that one: history may have been cut off there. A push that lost the
+  race for HEAD on top of this history doesn't count, whatever its clock said. `--json` has `history_ends`, that
+  version, and `older_beside`, how many there are; `sb-cloud log --all` lists them, and `ls`, `cat` and `pull` take
+  their ids with `--rev`. A volume's first version rightly has no parent. Two first pushes at once, and later a repair
+  of HEAD, look the same as a history that was cut off: that stops too. HEAD's generation is written by the volume's
+  machines: a HEAD that claims to be the first, or no more than its history has, isn't stopped for this. A person who
+  has looked runs the same command with `--allow-orphaned-history`, once more when the older versions are past their
+  waits; when they are gone, none is needed.
 
 **The forgotten list** (`vols/<name>/forgotten.json`, moved by CAS like HEAD) holds every forgotten snapshot id with
 the date its file may be deleted after, plus the kept snapshots next to removed history (with their depth). Every

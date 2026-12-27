@@ -1412,6 +1412,37 @@ fn orphaned_history(history: &[String], snaps: &BTreeMap<String, Snap>, forgotte
     (older >= 2 && older > history.len()) || lost * 2 > recorded_now.len()
 }
 
+/// HEAD's history, which ends at a version that has no parent, or one that isn't there and that nobody removed, was cut off there: the versions beside it that are older than that one
+/// (not forgotten, no failed push), one that isn't is enough. Empty when it wasn't:
+/// - A volume's first version rightly has no parent. HEAD's generation says how many there were: `depth`, that of HEAD, is as many then.
+/// - What was stored on top of a version of this history isn't from before it: a push that lost the race for HEAD, or was stopped.
+///
+/// Two first pushes at once leave the one that lost beside the volume's first version, and when the generation has gone on without a
+/// version since (a repair), the two can't be told apart: then it is stopped for, too. Older by one of the two clocks is older, that of
+/// the machine that pushed or the server's.
+fn cut_off<'a>(history: &[String], depth: u64, generation: u64, snaps: &'a BTreeMap<String, Snap>, forgotten: &BTreeSet<String>,
+               parent_of: &dyn Fn(&str) -> Option<String>) -> Vec<&'a String> {
+    let Some(first) = history.last().and_then(|id| snaps.get(id)) else { return vec![] };
+    if depth >= generation {
+        return vec![];
+    }
+    let mut mine: BTreeSet<String> = history.iter().cloned().collect();
+    let mut on_top = |id: &String| {
+        let (mut way, mut cur) = (vec![], Some(id.clone()));
+        while let Some(id) = cur.take().filter(|id| !way.contains(id)) {
+            if mine.contains(&id) {
+                mine.extend(way);
+                return true;
+            }
+            cur = parent_of(&id);
+            way.push(id);
+        }
+        false
+    };
+    snaps.iter().filter(|(id, x)| !forgotten.contains(*id) && !x.failed && !on_top(id)
+        && (x.time < first.time || x.modified.zip(first.modified).is_none_or(|(a, b)| a < b))).map(|(id, _)| id).collect()
+}
+
 fn when(t: jiff::Timestamp) -> String {
     t.strftime("%Y-%m-%d %H:%M UTC").to_string()
 }
@@ -1497,14 +1528,15 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     // (HEAD's visible history, newest first)
     let mut history = vec![head.snapshot.clone()];
     let mut seen: BTreeSet<String> = history.iter().cloned().collect();
-    loop {
+    // (whether nothing says why it ends there: the last one has no parent, or one that isn't stored and that nobody removed from history)
+    let unexplained = loop {
         let cur = history.last().unwrap().clone();
         let (next, _) = retention::next_in_history(&cur, parent_of(&cur).as_deref(), &forgotten_ids, &fl.chain, &mut |p| Ok(all.contains_key(p)))?;
         match next {
             Some(n) if seen.insert(n.clone()) => history.push(n),
-            _ => break,
+            _ => break parent_of(&cur).is_none_or(|p| !forgotten_ids.contains(&p) && !fl.chain.iter().any(|c| c.id == cur && c.gap)),
         }
-    }
+    };
     let (bases, bases_expired) = read_bases(&s.op, now)?;
     let (trash, _): (Vec<TrashEntry>, _) = read_obj(&s.op, "TRASH")?;
     let trash_ids: BTreeSet<String> = trash.iter().map(|t| t.snapshot.clone()).collect();
@@ -1515,6 +1547,21 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     })).collect();
     let key = hub_key()?;
     let unsigned: BTreeSet<String> = fl.forgotten.iter().filter(|t| !signed(key.as_deref(), &s.c.name, t)).map(|t| t.id.clone()).collect();
+    let cut = if unexplained { cut_off(&history, depths(&history, &fl.depths())[0], head.generation, &snaps, &forgotten_ids, &parent_of) } else { vec![] };
+    if !cut.is_empty() {
+        let end = history.last().unwrap();
+        out.put("history_orphaned", true);
+        out.put("history_ends", end);
+        out.put("older_beside", cut.len());
+        let why = parent_of(end).map_or("which has no parent".into(), |p| format!("whose parent {p} isn't stored"));
+        let what = format!("HEAD's history ends at version {end}, {why}, though the volume had more versions before it, and {} \
+            is stored beside it that is older", if cut.len() == 1 { "one".into() } else { format!("each of {}", cut.len()) });
+        if !o.allow_orphaned_history {
+            return Err(stop("history-orphaned", format!("{what}: history may have been cut off there, and this would delete what was before. Nothing \
+                was done. A person should look: `sb-cloud log --all` lists every stored version; --allow-orphaned-history plans anyway")));
+        }
+        out.say(format!("warning: {what} (--allow-orphaned-history: planning anyway)"));
+    }
     if orphaned_history(&history, &snaps, &forgotten_ids, &fl.chain) {
         out.put("history_orphaned", true);
         if !o.allow_orphaned_history {
@@ -2063,12 +2110,8 @@ fn stale(out: &mut Out, why: StaleReason, text: &str) -> i32 {
     3
 }
 
-/// The kept part of HEAD's history the next walk needs to cross gaps, newest first, with depths: every kept
-/// snapshot next to a gap (a parent that is forgotten or gone).
-fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: &BTreeMap<String, SnapshotFile>,
-                    old: &BTreeMap<String, u64>, also_kept: &BTreeSet<String>) -> Vec<retention::ChainEntry> {
-    let parent = |id: &str| all.get(id).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
-    // (depths, from the oldest up: a recorded one as recorded, else one more than the next older)
+/// The depth of each version of `history`, from the oldest up: a recorded one as recorded, else one more than the next older.
+fn depths(history: &[String], old: &BTreeMap<String, u64>) -> Vec<u64> {
     let mut depth = vec![0u64; history.len()];
     for i in (0..history.len()).rev() {
         depth[i] = match old.get(&history[i]) {
@@ -2077,6 +2120,15 @@ fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: 
             None => 1,
         };
     }
+    depth
+}
+
+/// The kept part of HEAD's history the next walk needs to cross gaps, newest first, with depths: every kept
+/// snapshot next to a gap (a parent that is forgotten or gone).
+fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: &BTreeMap<String, SnapshotFile>,
+                    old: &BTreeMap<String, u64>, also_kept: &BTreeSet<String>) -> Vec<retention::ChainEntry> {
+    let parent = |id: &str| all.get(id).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
+    let depth = depths(history, old);
     let kept: Vec<usize> = (0..history.len())
         .filter(|i| also_kept.contains(&history[*i]) || by_id.get(history[*i].as_str()).is_some_and(|d| d.keep)).collect();
     let mut rec: Vec<retention::ChainEntry> = vec![];
@@ -2389,6 +2441,36 @@ mod tests {
         t.id = id(1);
         t.pending = None;
         assert!(!pending_valid(Some(key), "vol", &t, s0));
+    }
+
+    #[test]
+    fn a_history_that_was_cut_off_is_told_from_a_whole_one() {
+        let t = |d: u32| format!("2026-12-{d:02}T00:00:00Z").parse::<jiff::Timestamp>().unwrap();
+        let snap = |d: u32| Snap { time: t(d), failed: false, modified: Some(t(d)) };
+        let none = BTreeSet::new();
+        // (HEAD 9 on 8, which has no parent; 1 is older)
+        let history = [9, 8].map(id);
+        let parents: BTreeMap<String, String> = [(9, 8), (5, 8), (4, 5), (3, 1)].iter().map(|(a, b)| (id(*a), id(*b))).collect();
+        let parent_of = |i: &str| parents.get(i).cloned();
+        let of = |days: &[(u32, u32)]| days.iter().map(|(i, d)| (id(*i), snap(*d))).collect::<BTreeMap<_, _>>();
+        let cut = |snaps: &BTreeMap<String, Snap>, depth, generation, forgotten: &BTreeSet<String>| cut_off(&history, depth, generation, snaps, forgotten, &parent_of).len();
+        let one = of(&[(9, 9), (8, 8), (1, 1)]);
+        assert_eq!(cut(&one, 2, 12, &none), 1);
+        // (HEAD's generation says that there were no more; or they were forgotten, or failed)
+        assert_eq!((cut(&one, 2, 2, &none), cut(&one, 12, 12, &none), cut(&one, 2, 12, &BTreeSet::from([id(1)]))), (0, 0, 0));
+        let mut failed = one.clone();
+        failed.get_mut(&id(1)).unwrap().failed = true;
+        assert_eq!(cut(&failed, 2, 12, &none), 0);
+        // (stored on top of this history, though a clock says that they are older; newer ones beside it; one older than that on an old one)
+        assert_eq!(cut(&of(&[(9, 9), (8, 8), (5, 1), (4, 2)]), 2, 12, &none), 0);
+        assert_eq!(cut(&of(&[(9, 9), (8, 8), (1, 10)]), 2, 12, &none), 0);
+        assert_eq!(cut(&of(&[(9, 9), (8, 8), (1, 1), (3, 2)]), 2, 12, &none), 2);
+        // (older by one clock alone, or one that isn't known)
+        for (time, modified) in [(1, Some(t(10))), (10, Some(t(1))), (10, None)] {
+            let mut snaps = of(&[(9, 9), (8, 8)]);
+            snaps.insert(id(1), Snap { time: t(time), failed: false, modified });
+            assert_eq!(cut(&snaps, 2, 12, &none), 1);
+        }
     }
 
     #[test]

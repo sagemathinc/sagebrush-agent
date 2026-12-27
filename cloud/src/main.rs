@@ -149,7 +149,13 @@ enum Cmd {
     Status { dir: Option<PathBuf>, #[arg(long)] hash: bool },
     /// HEAD's history along parents
     /// HEAD's history; with PATH, only the versions where PATH changed (a file's history)
-    Log { path: Option<String>, #[arg(short, default_value_t = 20)] n: usize },
+    Log {
+        path: Option<String>,
+        /// At most this many versions (with --all, all of them unless this says otherwise)
+        #[arg(short, default_value_t = 20, default_value_if("all", clap::builder::ArgPredicate::IsPresent, "18446744073709551615"))] n: usize,
+        /// Every stored version, newest first, also those that HEAD's history doesn't reach
+        #[arg(long, conflicts_with = "path")] all: bool,
+    },
     /// List HEAD's tree at PATH
     Ls { path: Option<String>, #[arg(short, long)] recursive: bool, #[arg(long)] rev: Option<String> },
     /// Print a file (or a byte range a:b) from HEAD: the stored file's own bytes, raw (the one output not passed
@@ -8110,6 +8116,19 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     })
 }
 
+/// A version in `log`: its line, and its object in --json.
+fn log_row(sn: &SnapshotFile) -> (String, serde_json::Value) {
+    let id = sn.id.to_hex().to_string();
+    let kind = ["rm", "restore", "keep-both", "merge"].into_iter().find(|t| sn.tags.contains(t)).unwrap_or("push");
+    let what = match &sn.summary {
+        Some(m) => format!("{} files  +{}", m.total_files_processed, human(m.data_added)),
+        None => "(tree edit: no data read or uploaded)".into(),
+    };
+    (format!("{}  {}  {:<9} {}", short(&id), sn.time.strftime("%Y-%m-%d %H:%M:%S"), kind, what),
+        serde_json::json!({"snapshot": id, "time": sn.time.to_string(), "kind": kind,
+            "files": sn.summary.as_ref().map(|m| m.total_files_processed), "added": sn.summary.as_ref().map(|m| m.data_added)}))
+}
+
 fn log(s: &Session, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     with_trees!(s, repo => {
@@ -8119,16 +8138,8 @@ fn log(s: &Session, n: usize, out: &mut Out) -> Result<()> {
         if rows.len() >= n {
             break;
         }
-        let id = sn.id.to_hex().to_string();
-        let kind = ["rm", "restore", "keep-both", "merge"].into_iter().find(|t| sn.tags.contains(t)).unwrap_or("push");
-        let what = match &sn.summary {
-            Some(m) => format!("{} files  +{}", m.total_files_processed, human(m.data_added)),
-            None => "(tree edit: no data read or uploaded)".into(),
-        };
-        out.say(format!("{}  {}  {:<9} {}{}", short(&id), sn.time.strftime("%Y-%m-%d %H:%M:%S"), kind, what,
-            if rows.is_empty() { "  [HEAD]" } else { "" }));
-        let mut row = serde_json::json!({"snapshot": id.clone(), "time": sn.time.to_string(), "kind": kind,
-            "files": sn.summary.as_ref().map(|m| m.total_files_processed), "added": sn.summary.as_ref().map(|m| m.data_added)});
+        let (line, mut row) = log_row(&sn);
+        out.say(format!("{line}{}", if rows.is_empty() { "  [HEAD]" } else { "" }));
         // (the walk stops cleanly at removed history, or goes on at the next kept version)
         let (next, gap) = history_step(s, repo, &sn)?;
         if gap {
@@ -8139,6 +8150,51 @@ fn log(s: &Session, n: usize, out: &mut Out) -> Result<()> {
         cur = next;
     }
     out.put("log", rows);
+    Ok(())
+    })
+}
+
+/// Every version that is stored and wasn't removed from history, newest first, and how it stands to HEAD: what a person looks at when
+/// HEAD's history may have been cut off (`history-orphaned`).
+fn log_all(s: &Session, n: usize, out: &mut Out) -> Result<()> {
+    let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
+    let gone = s.forgotten()?.ids();
+    with_trees!(s, repo => {
+    let mut history = std::collections::BTreeSet::new();
+    let mut cur = Some(snapshot(repo, &h.snapshot)?);
+    while let Some(sn) = cur.take().filter(|sn| history.insert(sn.id.to_hex().to_string())) {
+        cur = history_step(s, repo, &sn)?.0;
+    }
+    let mut all = repo.get_all_snapshots().map_err(|e| said!(e, "not every stored version could be read: {e}"))?;
+    let stored = all.len();
+    all.retain(|sn| !gone.contains(&sn.id.to_hex().to_string()));
+    let removed = stored - all.len();
+    all.sort_by(|a, b| b.time.timestamp().cmp(&a.time.timestamp()));
+    let (total, mut rows) = (all.len(), vec![]);
+    for sn in all.iter().take(n) {
+        let (line, mut row) = log_row(sn);
+        let id = sn.id.to_hex().to_string();
+        let place = if id == h.snapshot { "head" } else if history.contains(&id) { "history" } else if incomplete(sn) { "incomplete" } else { "beside" };
+        let parent = sn.parent.map(|p| p.to_hex().to_string());
+        out.say(format!("{line}{}{}", match place {
+            "head" => "  [HEAD]",
+            "history" => "",
+            "incomplete" => "  [not in HEAD's history: a push that couldn't read everything]",
+            _ => "  [not in HEAD's history]",
+        }, if parent.is_none() { "  [no parent]" } else { "" }));
+        row["place"] = place.into();
+        row["parent"] = parent.into();
+        rows.push(row);
+    }
+    if total > n {
+        out.say(format!("... and {} older", total - n));
+    }
+    if removed > 0 {
+        out.say(format!("({removed} more were removed from history, and their files aren't deleted yet)"));
+    }
+    out.put("log", rows);
+    out.put("stored", total);
+    out.put("removed", removed);
     Ok(())
     })
 }
@@ -10260,8 +10316,9 @@ fn main() {
                 }
             },
             Cmd::Status { dir, hash } => if status(c, dir.as_deref(), *hash, &mut out)? { 0 } else { 4 },
-            Cmd::Log { path: None, n } => { log(c, *n, &mut out)?; 0 }
-            Cmd::Log { path: Some(p), n } => { file_log(c, p, *n, &mut out)?; 0 }
+            Cmd::Log { all: true, n, .. } => { log_all(c, *n, &mut out)?; 0 }
+            Cmd::Log { path: None, n, .. } => { log(c, *n, &mut out)?; 0 }
+            Cmd::Log { path: Some(p), n, .. } => { file_log(c, p, *n, &mut out)?; 0 }
             Cmd::Ls { path, recursive, rev } => { ls(c, path.as_deref(), *recursive, rev.as_deref(), &mut out)?; 0 }
             Cmd::Cat { path, range, rev } => { cat(c, path, range.as_deref(), rev.as_deref())?; 0 }
             Cmd::Rm { path, plan } => match rm(c, path, *plan, &mut out)? {

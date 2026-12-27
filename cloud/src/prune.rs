@@ -93,14 +93,26 @@ impl Guarded {
 }
 
 /// Tests, hooks build only: SBCLOUD_TEST_FAIL_READ=<pack id prefix> makes every read of such a pack fail, as a network
-/// error would.
+/// error would. `any@N`: only the command's Nth read of a pack, whichever that is, and stderr says that it did; `snapshot@N`:
+/// of a snapshot file.
 #[cfg(feature = "test-index-hooks")]
 fn injected_read_failure(tpe: FileType, id: &Id) -> RusticResult<()> {
-    match std::env::var("SBCLOUD_TEST_FAIL_READ") {
-        Ok(p) if tpe == FileType::Pack && !p.is_empty() && id.to_hex().starts_with(p.as_str()) =>
-            Err(RusticError::new(rustic_core::ErrorKind::Backend, "injected read failure (a test)")),
-        _ => Ok(()),
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let fails = match std::env::var("SBCLOUD_TEST_FAIL_READ") {
+        Ok(p) if !p.is_empty() => match p.split_once('@') {
+            Some((kind, n)) => {
+                tpe == (if kind == "snapshot" { FileType::Snapshot } else { FileType::Pack })
+                    && n.parse() == Ok(READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+            }
+            None => tpe == FileType::Pack && id.to_hex().starts_with(p.as_str()),
+        },
+        _ => false,
+    };
+    if !fails {
+        return Ok(());
     }
+    crate::say_err(&format!("(test: a read of {} {} fails)", if tpe == FileType::Pack { "pack" } else { "snapshot" }, &id.to_hex()[..8]));
+    Err(RusticError::new(rustic_core::ErrorKind::Backend, "injected read failure (a test)"))
 }
 #[cfg(not(feature = "test-index-hooks"))]
 fn injected_read_failure(_: FileType, _: &Id) -> RusticResult<()> {

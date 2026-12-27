@@ -2748,12 +2748,14 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     //  folder last matched (#899 part 2))
     let matched = |f: FolderState| if root == VOL { !is_partial(&f) && f.base == parent.unwrap_or_default() } else { f.prefix_base.as_deref() == parent };
     let restored = parent.filter(|_| folder_state(s.c, dir).is_some_and(matched)).and_then(|_| restored_by_index(s, dir, root));
+    let mut parent_id = None;
     match parent {
         Some(p) => {
             opts.parent_opts.parents = vec![p.to_string()];
             // (an older client stored a snapshot in any case)
             opts.parent_opts.skip_if_unchanged = skip_unchanged && !plan && !old_client();
             let psnap = snapshot(repo, p)?;
+            parent_id = Some(psnap.id);
             opts.parent_opts.racy_since = if hash {
                 // (the earliest time, not the Unix epoch: a file can carry an mtime before 1970)
                 Some(jiff::Timestamp::MIN)
@@ -2801,8 +2803,8 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     //  through the progress hook (collected, with a fixed class each), but refuses before it saves the snapshot file:
     //  a failed push leaves no snapshot, so no orphan. The packs and index it uploaded before refusing stay in the
     //  repository, named by no snapshot; that's safe, and `prune` collects them once past its grace window.
-    //  Strict also makes an extended attribute that can't be read, and a parent tree that can't be read, a failure
-    //  rather than a silent loss)
+    //  Strict also makes an extended attribute that can't be read a failure rather than a silent loss. A tree of the
+    //  parent that can't be read isn't one: see the end)
     opts.strict = !old_client();
     // (push --skip-larger-than (and its default ceiling): the files over the limit, found by a metadata-only walk
     //  first, recorded in the snapshot's description, and kept at HEAD's version (#1082))
@@ -2851,6 +2853,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         Ok(repo.archive(&opts, &src, snap, &paths))
     };
     progress::collect_start(dir);
+    take_unread_parent();
     let r = match (&skips, restored) {
         (Some(k), _) => wrapped(snap, k)?,
         // (without the local index's trust: the wrapper, so a whole folder's volume root is always there, and the end of
@@ -2890,6 +2893,18 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         return Err(FileReport { kind: ReportKind::Unreadable, report: failed }.into());
     }
     let r = r.map_err(|e| anyhow!("backup: {e}"))?;
+    // (the library takes every file under a tree of the parent that it can't load for a new one. A backup is right all the same: it
+    //  reads them again. A dry one's answer, what is new or gone, would be wrong)
+    if plan && !logger_on(log::LevelFilter::Off) {
+        bail!("the folder can't be compared: the library's warnings don't arrive");
+    }
+    if let (true, Some(p), Some(e)) = (plan, parent, take_unread_parent()) {
+        bail!("couldn't read all of snapshot {} to compare the folder with it: {e}", short(p));
+    }
+    // (and when it can't read the parent's snapshot file, it goes on with no parent: a version stored like that would have no history)
+    if let (Some(p), true) = (parent, r.parent != parent_id) {
+        bail!("couldn't read snapshot {} to compare the folder with it; nothing was committed", short(p));
+    }
     *LAST_SKIPS.lock().unwrap_or_else(|e| e.into_inner()) = skips;
     // (strict refuses any error before it saves; kept as a second check)
     let errors = r.summary.as_ref().map_or(0, |m| m.error_count);
@@ -4092,19 +4107,32 @@ fn had_files(s: &Session, f: &FolderState) -> Result<bool> {
     Ok(with_trees!(s, r => base.is_none_or(|b| has_entries(r, &b, &root).unwrap_or(true))))
 }
 
-/// Whether snapshot `snap` has any entry at volume path `root`. (Each tree on the way is read here: one that can't be read
-/// is an error, not "nothing there")
-fn has_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, root: &str) -> Result<bool> {
-    let nodes = |t: &rustic_core::TreeId| Ok::<_, anyhow::Error>(repo.get_tree(t).map_err(|e| anyhow!("couldn't read snapshot {}'s tree: {e}", short(snap)))?.nodes);
-    let mut tree = snapshot(repo, snap)?.tree;
-    for name in root.split('/').filter(|n| !n.is_empty()) {
-        match nodes(&tree)?.into_iter().find(|n| &*n.name() == std::ffi::OsStr::new(name)) {
-            Some(n) if n.is_dir() => match n.subtree { Some(t) => tree = t, None => return Ok(false) },
-            Some(_) => return Ok(true),
-            None => return Ok(false),
-        }
+/// What snapshot `sn` holds at `path` (below its root, as `/volume/a`): None only when it isn't there. A tree on the way that
+/// can't be read is an error. (The library's `node_from_snapshot_and_path` has one error for both, so whoever does something else
+/// for a path that isn't there asks here.)
+fn node_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, sn: &SnapshotFile, path: &str) -> Result<Option<rustic_core::repofile::Node>> {
+    let (mut tree, mut at) = (Some(sn.tree), None);
+    for name in path.split('/').filter(|n| !n.is_empty()) {
+        // (what is on the way isn't a directory: nothing is below it)
+        let Some(t) = tree else { return Ok(None) };
+        let nodes = repo.get_tree(&t).map_err(|e| anyhow!("couldn't read the tree of snapshot {}: {e}", short(sn.id.to_hex().as_str())))?.nodes;
+        let Some(n) = nodes.into_iter().find(|n| &*n.name() == std::ffi::OsStr::new(name)) else { return Ok(None) };
+        tree = n.subtree;
+        at = Some(n);
     }
-    Ok(!nodes(&tree)?.is_empty())
+    Ok(at)
+}
+
+/// Whether snapshot `snap` has any entry at volume path `root`.
+fn has_entries<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, root: &str) -> Result<bool> {
+    Ok(match node_at(repo, &snapshot(repo, snap)?, root)? {
+        None => false,
+        Some(n) if !n.is_dir() => true,
+        Some(n) => match n.subtree {
+            Some(t) => !repo.get_tree(&t).map_err(|e| anyhow!("couldn't read snapshot {}'s tree: {e}", short(snap)))?.nodes.is_empty(),
+            None => false,
+        },
+    })
 }
 
 // ---------- sub-path folders: push and sync as one subtree (#899 part 2) ----------
@@ -4137,7 +4165,7 @@ fn subtree_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, snap: &str, roo
     let sn = snapshot(repo, snap)?;
     // (the prefix directory itself compared on what a sub-path folder syncs of it: its user attributes, not ACLs or
     //  labels (#987))
-    Ok(repo.node_from_snapshot_and_path(&sn, root).ok().map(|n| (n.is_dir(), n.subtree, folder_key(&n))))
+    Ok(node_at(repo, &sn, root)?.map(|n| (n.is_dir(), n.subtree, folder_key(&n))))
 }
 
 /// Whether the folder's own mode, mtime or extended attributes differ from the directory node `n` it stands for.
@@ -4238,10 +4266,11 @@ fn prefix_state(prefix: &str, snap: &str) -> FolderState {
 /// folder's backup holds no path at all (its root tree is empty): /<prefix> becomes an empty directory, that tree.
 fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, dir: &Path) -> Result<rustic_core::TreeId> {
     let hsnap = snapshot(repo, head)?;
-    if repo.node_from_snapshot_and_path(ours, VOL).is_err() {
-        let parent = prefix.rsplit_once('/').map(|(p, _)| p);
-        if let Some(p) = parent.filter(|p| !repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{p}")).is_ok_and(|n| n.is_dir())) {
-            bail!("/{p} is gone from HEAD (or isn't a directory there), and the folder is empty: there is nothing to put back; nothing was changed");
+    if node_at(repo, ours, VOL)?.is_none() {
+        if let Some((p, _)) = prefix.rsplit_once('/') {
+            if !node_at(repo, &hsnap, &format!("{VOL}/{p}"))?.is_some_and(|n| n.is_dir()) {
+                bail!("/{p} is gone from HEAD (or isn't a directory there), and the folder is empty: there is nothing to put back; nothing was changed");
+            }
         }
         let node = prefix_node(repo, &hsnap, prefix, ours, dir)?;
         let edit = rustic_core::PathEdit { path: PathBuf::from(format!("{}/{prefix}", &VOL[1..])), node: Some(node) };
@@ -4251,12 +4280,13 @@ fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, d
     for i in 1..=names.len() {
         let at = names[..i].join("/");
         let path = format!("{VOL}/{at}");
-        match repo.node_from_snapshot_and_path(&hsnap, &path) {
-            Ok(n) if i < names.len() && !n.is_dir() => {
+        // (one that couldn't be read isn't one HEAD lacks)
+        match node_at(repo, &hsnap, &path)? {
+            Some(n) if i < names.len() && !n.is_dir() => {
                 bail!("/{at} is not a directory in HEAD (someone replaced it), so /{prefix} can't go there; nothing was changed. \
                        Take HEAD's version with `sb-cloud pull {prefix} --to DIR --delete`, or move it aside first")
             }
-            Ok(_) if i < names.len() => continue,
+            Some(_) if i < names.len() => continue,
             _ => {
                 // (at the prefix itself, the folder's own node; higher up (a directory HEAD lacks), the backup's chain,
                 //  with the folder's node at its end)
@@ -4283,10 +4313,10 @@ fn graft(c: &Conf, repo: &Repo, head: &str, prefix: &str, ours: &SnapshotFile, d
 /// ctime, inode), is HEAD's when HEAD has a directory there.
 fn prefix_node<S: rustic_core::IndexedTree>(repo: &Repository<S>, hsnap: &SnapshotFile, prefix: &str, ours: &SnapshotFile, dir: &Path) -> Result<rustic_core::repofile::Node> {
     let root = format!("{VOL}/{prefix}");
-    let subtree = repo.node_from_snapshot_and_path(ours, &root).ok().and_then(|n| n.subtree).unwrap_or(ours.tree);
+    let subtree = node_at(repo, ours, &root)?.and_then(|n| n.subtree).unwrap_or(ours.tree);
     let name = prefix.rsplit('/').next().unwrap_or(prefix);
     let mut node = rustic_core::repofile::Node::new_node(std::ffi::OsStr::new(name), rustic_core::repofile::NodeType::Dir, Default::default());
-    if let Some(h) = repo.node_from_snapshot_and_path(hsnap, &root).ok().filter(|h| h.is_dir()) {
+    if let Some(h) = node_at(repo, hsnap, &root)?.filter(|h| h.is_dir()) {
         node.meta = h.meta;
     }
     let md = std::fs::metadata(dir)?;
@@ -4535,7 +4565,7 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     let hsnap = snapshot(&fresh, &head.snapshot)?;
     refuse_incomplete(s, &hsnap)?;
     let our_node = prefix_node(&fresh, &hsnap, prefix, &ours, dir)?;
-    let same = match (theirs, fresh.node_from_snapshot_and_path(&hsnap, &root).ok()) {
+    let same = match (theirs, node_at(&fresh, &hsnap, &root)?) {
         (Some((true, Some(t), _)), Some(h)) => {
             folder_key(&h) == folder_key(&our_node) && same_entries(&fresh, t, our_node.subtree.unwrap_or(ours.tree))?
         }
@@ -4589,8 +4619,8 @@ fn sparse_changed(s: &Session, dir: &Path, root: &str, pb: &str, hash: bool) -> 
     // (the folder's own mode, mtime and extended attributes too, against /<prefix>'s own node in `pb`)
     let own = with_trees!(s, r => {
         let sn = snapshot(r, pb)?;
-        match r.node_from_snapshot_and_path(&sn, root) {
-            Ok(n) if n.is_dir() => folder_meta_differs(dir, &n)?,
+        match node_at(r, &sn, root)? {
+            Some(n) if n.is_dir() => folder_meta_differs(dir, &n)?,
             _ => false,
         }
     });
@@ -5664,7 +5694,7 @@ fn deleted_since_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, base: &st
     let before = match snap.summary.as_ref().filter(|_| root == VOL) {
         Some(m) => m.total_files_processed,
         None => {
-            let Ok(node) = repo.node_from_snapshot_and_path(&snap, root) else { return Ok(false) }; // (nothing there)
+            let Some(node) = node_at(repo, &snap, root)? else { return Ok(false) }; // (nothing there)
             let mut o = LsOptions::default();
             o.recursive = true;
             let mut n = 0;
@@ -5886,7 +5916,7 @@ fn mode_changed_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
 fn mode_changed_at<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path, snap: &str, root: &str) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let sn = snapshot(repo, snap)?;
-    let Ok(node) = repo.node_from_snapshot_and_path(&sn, root) else { return Ok(false) }; // (nothing there to compare)
+    let Some(node) = node_at(repo, &sn, root)? else { return Ok(false) }; // (nothing there to compare)
     let mut o = LsOptions::default();
     o.recursive = true;
     for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
@@ -6030,7 +6060,7 @@ fn paths_differ_in<S: rustic_core::IndexedTree>(repo: &Repository<S>, dir: &Path
     let kind = |is_dir: bool, is_link: bool| if is_dir { 'd' } else if is_link { 'l' } else { 'f' };
     let mut remote = std::collections::BTreeSet::new();
     let sn = snapshot(repo, snap)?;
-    if let Ok(node) = repo.node_from_snapshot_and_path(&sn, root) {
+    if let Some(node) = node_at(repo, &sn, root)? {
         let mut o = LsOptions::default();
         o.recursive = true;
         for item in repo.ls(&node, &o).map_err(|e| anyhow!("{e}"))? {
@@ -6064,7 +6094,7 @@ fn local_changes(s: &Session, dir: &Path, snap: &str) -> Result<Vec<(char, Strin
 fn local_changes_at(s: &Session, dir: &Path, snap: &str, root: &str) -> Result<Vec<(char, String)>> {
     with_trees!(s, repo => {
     let sn = snapshot(repo, snap)?;
-    let node = repo.node_from_snapshot_and_path(&sn, root).ok();
+    let node = node_at(repo, &sn, root)?;
     let mut o = LsOptions::default();
     o.recursive = true;
     let mut remote: BTreeMap<String, (u64, Option<jiff::Timestamp>)> = BTreeMap::new();
@@ -6135,19 +6165,19 @@ fn file_log(s: &Session, path: &str, n: usize, out: &mut Out) -> Result<()> {
     with_trees!(s, repo => {
     let rel = norm_rel(path)?;
     let rel = rel.as_str();
-    let content = |snap: &SnapshotFile| -> Option<(Option<Vec<String>>, u64)> {
-        repo.node_from_snapshot_and_path(snap, &format!("{VOL}/{rel}")).ok().map(|n| {
+    let content = |snap: &SnapshotFile| -> Result<Option<(Option<Vec<String>>, u64)>> {
+        Ok(node_at(repo, snap, &format!("{VOL}/{rel}"))?.map(|n| {
             (n.content.as_ref().map(|c| c.iter().map(|i| i.to_hex().to_string()).collect()), n.meta.size)
-        })
+        }))
     };
     let mut cur = snapshot(repo, &h.snapshot)?;
     let mut rows = vec![];
     let mut walked = 0;
     loop {
-        let here = content(&cur);
+        let here = content(&cur)?;
         // (the next older visible version: across removed history, the change is against the next kept version)
         let (parent, gap) = history_step(s, repo, &cur)?;
-        let before = parent.as_ref().and_then(|p| content(p));
+        let before = match &parent { Some(p) => content(p)?, None => None };
         if here.as_ref().map(|x| &x.0) != before.as_ref().map(|x| &x.0) || (parent.is_none() && here.is_some()) {
             let what = match (&before, &here) {
                 (None, Some((_, sz))) if gap => format!("present ({})", human(*sz)),
@@ -6503,7 +6533,7 @@ fn rm(s: &Session, path: &str, plan: bool, out: &mut Out) -> Result<Result<(), S
     let snap = snapshot(repo, &head.snapshot)?;
     // (before the Trash is written: a failed push's snapshot as HEAD is a HEAD problem, #1094)
     refuse_incomplete(s, &snap)?;
-    let node = repo.node_from_snapshot_and_path(&snap, &format!("{VOL}/{rel}")).map_err(|_| anyhow!("no /{rel} in HEAD"))?;
+    let node = node_at(repo, &snap, &format!("{VOL}/{rel}"))?.ok_or_else(|| anyhow!("no /{rel} in HEAD"))?;
     let size = node_size(repo, &node)?;
     out.say(format!("plan: move /{rel} ({}) to the Trash", human(size)));
     out.put("bytes", size);
@@ -6561,7 +6591,7 @@ fn restore(s: &Session, path: Option<&str>, plan: bool, out: &mut Out) -> Result
     with_trees!(s, repo => {
     let hsnap = snapshot(repo, &head.snapshot)?;
     refuse_incomplete(s, &hsnap)?;
-    if repo.node_from_snapshot_and_path(&hsnap, &format!("{VOL}/{rel}")).is_ok() {
+    if node_at(repo, &hsnap, &format!("{VOL}/{rel}"))?.is_some() {
         bail!("/{rel} exists in HEAD; move it aside first");
     }
     let from = snapshot(repo, &entry.snapshot)?;
@@ -8005,11 +8035,22 @@ fn resolve_rev(s: &Session, rev: &str) -> Result<String> {
     })
 }
 
+/// `base:.`, or None when there is none: a folder never synced here, or its base was removed from history or the volume. One that
+/// can't be read is an error.
+fn base_here(s: &Session) -> Result<Option<String>> {
+    let Ok(d) = std::fs::canonicalize(".") else { return Ok(None) };
+    let Some(id) = sparse_of(s.c, &d)?.map(|(_, pb)| pb).or_else(|| base_of(s.c, &d)) else { return Ok(None) };
+    if id != NO_BASE && (s.forgotten()?.contains(&id) || !repair::snapshot_exists(s, &id)?) {
+        return Ok(None);
+    }
+    resolve_rev(s, "base:.").map(Some)
+}
+
 fn diff(s: &Session, from: Option<&str>, to: Option<&str>, out: &mut Out) -> Result<()> {
     let to = resolve_rev(s, to.unwrap_or("HEAD"))?;
     let from = match from {
         Some(f) => resolve_rev(s, f)?,
-        None => resolve_rev(s, "base:.").or_else(|_| resolve_rev(s, "HEAD~1"))?,
+        None => base_here(s)?.map_or_else(|| resolve_rev(s, "HEAD~1"), Ok)?,
     };
     with_trees!(s, repo => {
     let (a, b) = (snapshot(repo, &from)?.tree, snapshot(repo, &to)?.tree);
@@ -8058,14 +8099,44 @@ fn bases(s: &Session, out: &mut Out) -> Result<()> {
 
 /// The log lines `SBCLOUD_LOG` turns on, on stderr: every one passed through the credentials' redaction, and none from the
 /// request signer (reqsign, any target under it) below info, whose debug and trace lines print the key id, the secret
-/// and the session token (#1009 Codex).
+/// and the session token (#1009 Codex). And, whatever is turned on: the library's word that a backup passed over a tree of its
+/// parent is kept (see [`UNREAD_PARENT`]).
 struct ScrubLogger(log::LevelFilter);
+
+/// What the library logged last when a backup couldn't load a tree of its parent, for whatever reason: a read that failed, damaged
+/// data (in the store or the local cache), a tree no index file names. It has no other sign of it, and goes on as if nothing were there.
+/// (This hangs on the module, the level and two words of a log line in the library: rows lk2, lk3 and lk6 are red when a new commit changes them)
+static UNREAD_PARENT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn take_unread_parent() -> Option<String> {
+    UNREAD_PARENT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Installs the logger, once, with the lines up to `lf` shown. False: there is another one, and [`UNREAD_PARENT`] is never set.
+fn logger_on(lf: log::LevelFilter) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = log::set_boxed_logger(Box::new(ScrubLogger(lf))).is_ok();
+        if on {
+            // (warnings always arrive: one of them is needed)
+            log::set_max_level(lf.max(log::LevelFilter::Warn));
+        }
+        on
+    })
+}
 
 impl log::Log for ScrubLogger {
     fn enabled(&self, m: &log::Metadata) -> bool {
         m.level() <= self.0 && !(m.target().starts_with("reqsign") && m.level() > log::Level::Info)
     }
     fn log(&self, r: &log::Record) {
+        // (its other warnings there are none of this: a file that is a folder now, or whose contents are read again)
+        if r.level() == log::Level::Warn && r.target() == "rustic_core::archiver::parent" {
+            let m = r.args().to_string();
+            if m.contains("parent tree") {
+                *UNREAD_PARENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(m);
+            }
+        }
         if self.enabled(r.metadata()) {
             let line = redact::scrub(&format!("{} [{}] {}: {}", jiff::Timestamp::now(), r.level(), r.target(), r.args()));
             say_err(&format!("{line}"));
@@ -8081,14 +8152,12 @@ fn main() {
         let _ = writeln!(std::io::stderr(), "{}", redact::scrub_or(&panic_text(info), PANIC_WITHHELD)); // scrub-gate: panic-hook
     }));
     trace("start");
-    if let Ok(level) = std::env::var("SBCLOUD_LOG") {
-        // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
-        //  and the request signer's capped at info, since its debug lines hold them)
-        let lf = match level.as_str() { "debug" => log::LevelFilter::Debug, "trace" => log::LevelFilter::Trace, _ => log::LevelFilter::Info };
-        if log::set_boxed_logger(Box::new(ScrubLogger(lf))).is_ok() {
-            log::set_max_level(lf);
-        }
-    }
+    // (local debugging only: rustic_core's and opendal's own log lines, with times; each scrubbed of the credentials,
+    //  and the request signer's capped at info, since its debug lines hold them)
+    let lf = std::env::var("SBCLOUD_LOG").map_or(log::LevelFilter::Off, |level| {
+        match level.as_str() { "debug" => log::LevelFilter::Debug, "trace" => log::LevelFilter::Trace, _ => log::LevelFilter::Info }
+    });
+    logger_on(lf);
     let cli = Cli::parse();
     // (sb cloud ships for unix only: the local index that per-file trust needs is unix-only. Elsewhere every pull reads
     //  every file, and an edit made during a pull that keeps size and mtime can still be taken for the pull's write)

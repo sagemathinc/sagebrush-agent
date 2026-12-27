@@ -101,11 +101,17 @@ change nothing. **Go on in a new folder,** on a disk that is all right. Until th
 files to HEAD, time and again, as long as nobody else has pushed (else exit 3, and `--keep-both` stops with `not-on-disk`: nothing is merged with
 such a folder). It ends with 0 then, and says with `not_recorded` that the folder isn't recorded as having that version. After a new start (or when
 that can't be told) a push stops with `not-on-disk` too, and so does everything when the mark is damaged. `--force` makes the folder's files HEAD
-as they are, in all these cases: it is for somebody who has looked at them. `status` says that a folder is marked, and `status --json` has
+as they are, in all these cases: it is for somebody who has looked at them. After a new start that counts for the pushes after it only once HEAD
+has moved: one that is refused or killed before that, or just after, or that can't note it then (a warning says so), leaves the mark as it was, and
+the next push asks for `--force` once more. `status` says that a folder is marked, and `status --json` has
 `not_on_disk: {"restarted_since_mark": true | false}`.
 
+A mark that is damaged or can't be read doesn't say which folder it is for either, so any folder at that path counts as it: a `pull` that would
+make one there stops before it writes anything (`not-on-disk`), and names the file. Another path works; and if the folder that was there is gone for
+good, that one file may be deleted by hand, and the pull run again. `sb-cloud` doesn't delete it by itself.
+
 A volume's first push stores its version before the disk is asked. When that push ends with `not-on-disk`, the volume has a version and no HEAD:
-`stored` in the answer names it, in full. The marked folder's next push makes HEAD all the same, as long as every version that is stored is one of
+`stored` in the answer names it, in full (so it does when that push is refused before HEAD moves, exit 3, and there is still no HEAD). The marked folder's next push makes HEAD all the same, as long as every version that is stored is one of
 its own; with any other one, or one that can't be read, it ends with exit 5 and `repair-head` is needed. So it is for a first push that was stopped
 between the two without a mark. Once `repair-head --apply` has made its version HEAD, `sb-cloud` may know that the folder had that version (the
 push was stopped after it had noted it): then the next `push` goes on. If it doesn't, `push` ends with exit 3: `push --force` makes the folder HEAD
@@ -116,7 +122,9 @@ since HEAD's contents, with the folder's own beside it as `.conflict-...`; a `sy
 What the mark can't do: the system may drop from memory at any time what the disk didn't take, and read the disk again, so what such a push saves
 is likely right, not for certain; a disk that was unmounted and mounted again has lost it too, without a new start of the machine; on a full or
 read-only disk there may be no room for a mark at all; a disk that was read-only before the command began isn't noticed; when a folder or a file of
-the volume is pulled into a place inside a synced folder, that folder isn't marked by it (and nobody asks the disk about a single file); a pull
+the volume is pulled into a place inside a synced folder, that folder isn't marked by it (and nobody asks the disk about a single file); a folder
+that is synced with two volumes is marked only for the one whose command met the error, and the other's next command asks the disk again, hears that
+all is well, and records the folder; a pull
 that broke off half-way makes no mark, since the folder isn't recorded then either: pull again. And an older `sb-cloud` doesn't know the mark: it
 syncs the folder, and records it.
 

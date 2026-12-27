@@ -2567,24 +2567,22 @@ fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, the
     if marked.is_none() || last_save().is_some() {
         let said = files_on_disk(here);
         if let (Err(e), None) = (&said, last_save()) {
-            // (that version is stored, with what this folder has: a repair can make it HEAD, that of a volume that had none, say)
-            set_mark(c, here, e, Mark::new(here, then.prefix.clone(), had_now(c, here, head)).before(&new.snapshot));
+            // (what this folder has is stored: a repair can make it HEAD, that of a volume that had none, say. For a merge that is the folder's
+            //  own side: the merged version has others' changes too, which the folder doesn't)
+            set_mark(c, here, e, Mark::new(here, then.prefix.clone(), had_now(c, here, head)).before(then.prefix_base.as_ref().unwrap_or(&then.base)));
         }
         let had_all = or_given_up(said.context(if last_save().is_some() { "the folder's own disk" } else { "HEAD isn't moved; nothing was committed" }))?.is_some();
         if had_all && marked.is_none() {
             return note_push(c, here, new, then, &p);
         }
     }
-    // (HEAD's next version stands in the mark before it is HEAD: a push that is killed right after goes on from there)
-    let (earlier, mark) = match marked {
-        Some(m) => (m.now, m.then),
-        None => {
-            let mark = Mark::new(here, then.prefix, had_now(c, here, head));
-            (mark.clone(), mark)
-        }
-    };
+    // (HEAD's next version stands in the mark before it is HEAD: a push that is killed right after goes on from there. Nothing else of
+    //  what only a push that gets to HEAD may change: see `pushed`)
+    let (next, mark) = marked.map_or_else(|| (None, Mark::new(here, then.prefix, had_now(c, here, head))), |m| (m.now.next, m.then));
+    let mark = mark.before(&new.snapshot);
+    let earlier = Mark { next, ..mark.clone() };
     test_step("mark");
-    let done = write_mark(c, here, &mark.before(&new.snapshot))
+    let done = write_mark(c, here, &mark)
         .context(if last_save().is_some() { "it couldn't be noted what was pushed" } else {
             "HEAD isn't moved, since it couldn't be noted that this folder is about to be; nothing was committed" });
     // (as in `note_push`)
@@ -2615,7 +2613,8 @@ enum Noted {
     Yes(Option<Vec<u8>>),
     /// It couldn't be written
     No,
-    /// The folder is marked, and isn't recorded: with the mark as it was before
+    /// The folder is marked, and isn't recorded: with the mark as it is when the version doesn't become HEAD, which names the version
+    /// that the push before was about to make HEAD, and still has what is stored
     Marked(Box<Mark>),
 }
 
@@ -2924,8 +2923,7 @@ fn write_mark(c: &Conf, here: &MadeDir, mark: &Mark) -> Result<()> {
     write_whole(&p, &p.with_extension("tmp"), &note_bytes(mark)?)
 }
 
-/// The version that a push was about to make HEAD ([`note_publishing`]) didn't become it: the mark is as it was, with the version that
-/// the push before was about to.
+/// The version that a push was about to make HEAD ([`note_publishing`]) didn't become it.
 fn put_mark_back(c: &Conf, here: &MadeDir, earlier: &Mark) {
     let _ = write_mark(c, here, earlier);
 }
@@ -2954,8 +2952,10 @@ fn had_now(c: &Conf, here: &MadeDir, head: Option<&str>) -> Option<Was> {
 #[derive(Clone)]
 struct Going {
     now: Mark,
-    /// (but for `next`)
+    /// What a push writes before HEAD moves (but for `next`, `stored` and `word`): true whatever becomes of it
     then: Mark,
+    /// With --force
+    force: bool,
     /// The machine was started anew since, or a push with --last-save has said so before
     restarted: bool,
 }
@@ -3032,16 +3032,14 @@ fn go_by_mark(s: &Session, dir: &Path, force: bool, merge: bool) -> Result<bool>
     let stored_before = if first { last_stored(s, &now)? } else { now.stored_before.clone() };
     let then = Mark {
         is: which(std::fs::metadata(dir)).or(now.is),
-        start: if force { system_start() } else { now.start.clone() },
         prefix: now.prefix.clone().or_else(|| folder_state(s.c, dir).filter(|_| !known).and_then(|f| f.prefix)),
         had: if mine || head.is_none() { Some(Was::at(head)) } else { now.had.clone() },
-        // (somebody who has looked at the files has the versions to look at too; a program that gives the folder up has the answer alone)
-        head_before: head_before.clone().filter(|_| !force || last_save().is_some()),
-        stored_before: stored_before.filter(|_| !force || last_save().is_some()),
+        head_before: head_before.clone(),
+        stored_before,
         ..now.clone()
     };
     let restarted = restarted || head_before.is_some();
-    GOING.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf(), Going { now, then, restarted });
+    GOING.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf(), Going { now, then, force, restarted });
     Ok(true)
 }
 
@@ -3054,18 +3052,42 @@ fn last_stored(s: &Session, mark: &Mark) -> Result<Option<String>> {
     Ok(versions.into_iter().filter(|v| mark.stored_it(v)).max_by_key(|v| v.time.timestamp()).map(|v| v.id.to_hex().to_string()))
 }
 
+/// A push with --force of the marked folder `here` has made `head` HEAD, or found that HEAD, that version, has all of it: the next push needs no
+/// --force then. (Not before: a push that didn't get to HEAD, however it ended, isn't somebody's word for the files after another start of
+/// the machine. One that is killed between HEAD and this leaves a mark that says so: the next push asks for --force once more. Without
+/// --force nothing is to change: `next` is HEAD)
+fn pushed(c: &Conf, here: &MadeDir, head: &str) -> Result<()> {
+    let Some(m) = going(&here.path).filter(|m| m.force) else { return Ok(()) };
+    test_step("pushed");
+    // (somebody who has looked at the files has the versions to look at too; a program that gives the folder up has the answer alone)
+    let kept = last_save().is_some();
+    write_mark(c, here, &Mark {
+        start: system_start(),
+        had: Some(Was::Version(head.to_string())),
+        next: None,
+        head_before: m.then.head_before.filter(|_| kept),
+        stored_before: m.then.stored_before.filter(|_| kept),
+        stored: vec![],
+        word: None,
+        ..m.then
+    })
+}
+
+/// [`pushed`], once HEAD has moved: that is done, whatever becomes of this.
+fn head_moved(c: &Conf, here: &MadeDir, head: &str) {
+    test_pause("SBCLOUD_TEST_PAUSE_HEAD_MOVED");
+    if let Err(e) = pushed(c, here, head) {
+        say_err(&format!("sb-cloud: warning: HEAD has the folder, but it couldn't be noted that it was pushed with --force, so the next push may need it once more: {e:#}"));
+    }
+}
+
 /// A push of the marked folder `here` finds that HEAD, the version `head`, has all of it.
-fn nothing_new(c: &Conf, here: &MadeDir, force: bool, head: &str) -> Result<()> {
+fn nothing_new(c: &Conf, here: &MadeDir, head: &str) -> Result<()> {
     if last_save().is_some() {
         // (whether it answers: see `note_publishing`)
         or_given_up(files_on_disk(here).context("the folder's own disk"))?;
     }
-    match going(&here.path) {
-        // (the next push needs no --force then)
-        Some(m) if force => write_mark(c, here, &Mark { had: Some(Was::Version(head.to_string())), next: None, ..m.then })
-            .context("HEAD has all of the folder, but it couldn't be noted that it was pushed with --force"),
-        _ => Ok(()),
-    }
+    pushed(c, here, head).context("HEAD has all of the folder, but it couldn't be noted that it was pushed with --force")
 }
 
 /// The folder can't be gone by ([`Mark`]): `not-on-disk` in --json.
@@ -3086,6 +3108,8 @@ enum Why {
     Unknown,
     /// Somebody else has pushed since: no merge with it
     Moved,
+    /// This mark doesn't say which folder it is for
+    Whichever(PathBuf),
 }
 
 /// The way on from a marked folder, one of the volume's path `prefix`.
@@ -3099,14 +3123,22 @@ const FORCE: &str = "(A push with --force makes the folder's files HEAD as they 
 impl std::fmt::Display for Unsure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "an earlier command wrote into {}, and its disk didn't say that it has all of that: ", self.dir.display())?;
+        if let Why::Whichever(p) = &self.why {
+            write!(f, "the file that says so can't be used, {}, so any folder there is taken for that one", p.display())?;
+        }
         f.write_str(match self.why {
+            Why::Whichever(_) => "",
             Why::Stands => "files there can be old, empty or gone after the machine's next start, whatever they show now",
             Why::Restarted => "the machine was started anew since, or that can't be told, so files there can be old, empty or gone",
             Why::Unknown => "what was noted about it can't be used, so which version the folder had isn't known",
             Why::Moved => "it isn't merged with what others have pushed since",
         })?;
         write!(f, ". Nothing was changed. {}", new_folder(self.prefix.as_deref()))?;
-        if self.why == Why::Stands { Ok(()) } else { write!(f, " {FORCE}") }
+        match self.why {
+            Why::Stands => Ok(()),
+            Why::Whichever(_) => f.write_str(" (Or, if that folder is gone for good, delete that one file, and run this again)"),
+            _ => write!(f, " {FORCE}"),
+        }
     }
 }
 
@@ -3115,9 +3147,19 @@ impl std::error::Error for Unsure {}
 /// Refuses to go on with a folder that is marked.
 fn trusted(c: &Conf, dir: &Path) -> Result<()> {
     match mark_of(c, dir) {
-        Some(m) => Err(Unsure { dir: dir.to_path_buf(), prefix: m.prefix, why: Why::Stands }.into()),
+        Some(m) => Err(Unsure { dir: dir.to_path_buf(), prefix: m.prefix, why: if m.is.is_some() { Why::Stands } else { Why::Whichever(mark_path(c, dir)) } }.into()),
         None => Ok(()),
     }
+}
+
+/// Refuses to make the folder `dir` where a mark doesn't say which folder it is for, being damaged, say: any one at that place counts as it, so this
+/// one could never be recorded, once it is there with all its files. The mark stays: the folder may come back, with its disk.
+fn none_marks_any(c: &Conf, dir: &Path) -> Result<()> {
+    let p = mark_path(c, dir);
+    if dir.exists() || read_noted::<Mark>(&p).is_ok_and(|m| m.is_none_or(|m| m.is.is_some())) {
+        return Ok(());
+    }
+    Err(Unsure { dir: dir.to_path_buf(), prefix: None, why: Why::Whichever(p) }.into())
 }
 
 /// The disk of the folder didn't say that it has the files ([`files_on_disk`]): `not-on-disk` in --json, but for want of room.
@@ -5156,7 +5198,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             //  time and writes it again if it is gone, so retention keeps an active folder's base, #1051 Codex)
             let unchanged_at = snap.summary.as_ref().map(|m| m.backup_start.timestamp().to_string());
             // (another folder in its place by now isn't recorded, and this says so, as after a push that commits, #1271)
-            let recorded = if marked { nothing_new(s.c, here, force, hsnap).map(|()| false) } else {
+            let recorded = if marked { nothing_new(s.c, here, hsnap).map(|()| false) } else {
                 files_on_disk_for(s.c, here, hsnap)
                     .and_then(|()| record_pushed(s.c, here, "", FolderState { base: hsnap.to_string(), unchanged_at, ..Default::default() }, out))
             };
@@ -5189,8 +5231,15 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         }
     })?;
     let published = publish_head(s, new, h, out)?;
-    if !matches!(published, Published::Head(_)) {
-        noted.undo(s.c, here);
+    match &published {
+        Published::Head(new) => head_moved(s.c, here, &new.snapshot),
+        _ => noted.undo(s.c, here),
+    }
+    // (as where the mark is written: the volume has a version, and still no HEAD)
+    if let (None, Published::Refused(reason, _)) = (&hs, &published) {
+        if *reason != StaleReason::Moved {
+            out.put("stored", &id);
+        }
     }
     // (only now: a push that stops before this, or loses HEAD, uploaded everything, and the next one must reuse it)
     if let (Published::Head(_), false) = (&published, disk_hangs()) {
@@ -5846,7 +5895,7 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     let tree = graft(s.c, &fresh, &head.snapshot, prefix, &ours, dir)?;
     if same {
         if marked {
-            nothing_new(s.c, here, force, &head.snapshot)?;
+            nothing_new(s.c, here, &head.snapshot)?;
             say_not_recorded(dir, out);
         } else {
             files_on_disk_for(s.c, here, &head.snapshot)?;
@@ -6807,6 +6856,7 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
             still_there(s.c, seen, rel, None, "to-pull")?;
         }
         trusted(s.c, &at)?;
+        none_marks_any(s.c, &at)?;
         // (whether the folder's record can be gone by, should this pull stop half-way: see `first_write`)
         untold = settle(s, &at, held.is_some() && !plan, true)?;
         if !plan {
@@ -7103,6 +7153,7 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
         return Err(gone.into());
     }
     none_gone_above(s, &path)?;
+    none_marks_any(s.c, &path)?;
     // (one that isn't there and had no files: HEAD's is pulled, below, and nothing is removed for it. Made here and synced, a
     //  sub-path folder's own mode and time would count as local changes)
     let sub = load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).filter(|f| is_partial(f)).and_then(|f| f.prefix.clone());
@@ -7811,8 +7862,11 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index, index_missing: false, last_save: None };
     let noted = of.map(|(here, then)| note_publishing(s.c, here, Some(&head.snapshot), &new, then(&id)).map(|noted| (here, noted))).transpose()?;
     let published = publish_head(s, new, h, out)?;
-    if let (Some((here, noted)), Published::Lost | Published::Refused(..)) = (&noted, &published) {
-        noted.undo(s.c, here);
+    if let Some((here, noted)) = &noted {
+        match &published {
+            Published::Head(new) => head_moved(s.c, here, &new.snapshot),
+            _ => noted.undo(s.c, here),
+        }
     }
     let new = match published {
         Published::Head(new) => new,

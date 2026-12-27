@@ -8160,12 +8160,19 @@ fn log_all(s: &Session, n: usize, out: &mut Out) -> Result<()> {
     let h = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     let gone = s.forgotten()?.ids();
     with_trees!(s, repo => {
-    let mut history = std::collections::BTreeSet::new();
-    let mut cur = Some(snapshot(repo, &h.snapshot)?);
-    while let Some(sn) = cur.take().filter(|sn| history.insert(sn.id.to_hex().to_string())) {
-        cur = history_step(s, repo, &sn)?.0;
-    }
+    // (all of them at once, not one after the other along HEAD's history: that can be thousands of requests)
     let mut all = repo.get_all_snapshots().map_err(|e| said!(e, "not every stored version could be read: {e}"))?;
+    let parents: BTreeMap<String, Option<String>> = all.iter().map(|x| (x.id.to_hex().to_string(), x.parent.map(|p| p.to_hex().to_string()))).collect();
+    if !parents.contains_key(&h.snapshot) {
+        // (it says why)
+        snapshot(repo, &h.snapshot)?;
+        bail!("HEAD names version {}, which wasn't there when the stored ones were read: run this again", h.snapshot);
+    }
+    let mut history = std::collections::BTreeSet::new();
+    let mut cur = Some(h.snapshot.clone());
+    while let Some(id) = cur.take().filter(|id| history.insert(id.clone())) {
+        cur = retention::next_in_history(&id, parents[&id].as_deref(), &gone, &s.forgotten()?.chain, &mut |p| Ok(parents.contains_key(p)))?.0;
+    }
     let stored = all.len();
     all.retain(|sn| !gone.contains(&sn.id.to_hex().to_string()));
     let removed = stored - all.len();

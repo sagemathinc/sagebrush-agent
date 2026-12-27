@@ -767,16 +767,27 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
   nor failed, and more of them than its history holds; or more than half of the history the last forget recorded), a
   run stops with exit 1 and `error: history-orphaned`, changing nothing, for a person to look at.
   `--allow-orphaned-history` plans anyway (the waits above still apply).
-- The same when HEAD's history ends at a version that has no parent, or whose parent isn't stored and was never
-  removed from history, though the volume had more versions than its history has now (HEAD's generation counts them),
-  and one stored version or more is older than that one: history may have been cut off there. A push that lost the
-  race for HEAD on top of this history doesn't count, whatever its clock said. `--json` has `history_ends`, that
-  version, and `older_beside`, how many there are; `sb-cloud log --all` lists them, and `ls`, `cat` and `pull` take
-  their ids with `--rev`. A volume's first version rightly has no parent. Two first pushes at once, and later a repair
-  of HEAD, look the same as a history that was cut off: that stops too. HEAD's generation is written by the volume's
-  machines: a HEAD that claims to be the first, or no more than its history has, isn't stopped for this. A person who
-  has looked runs the same command with `--allow-orphaned-history`, once more when the older versions are past their
-  waits; when they are gone, none is needed.
+- The same when HEAD's history was cut off at one version, and one stored version or more is older than that one and not
+  in this history. It was cut off
+  - where a version's parent isn't stored, or was removed, and the history that the last forget recorded has no gap there
+    (a forget records one with what it removes), also when the history goes on after that at a version that was recorded;
+  - where a version that the last forget recorded isn't stored, though it was never removed;
+  - at a version that has no parent, though the volume had more versions than its history has now (HEAD's generation
+    counts them). A volume's first version rightly has none.
+
+  Versions that this history still reaches don't count, nor what was stored on top of its part above the cut: a push that
+  lost the race for HEAD, whatever its clock said. `--json` has `history_ends`, the version above the cut, and
+  `older_beside`, how many there are; `sb-cloud log --all` lists them, and `ls`, `cat` and `pull` take their ids with
+  `--rev`.
+- Not seen: HEAD's generation is written by the volume's machines, so a HEAD without a parent that claims to be the first,
+  or no more than its history has, isn't stopped for this. Stopped for, though nothing was lost: two first pushes at once,
+  and later a repair of HEAD, look the same as a history that was cut off.
+- A person who has looked runs the same command with `--allow-orphaned-history`. That doesn't make a removed version of
+  one that was lost: the next run needs the option again, until the older versions are past their waits and gone. But not
+  when a run with it removes the version above the cut itself: no later run sees the cut then, and the older versions go
+  after their waits. If the lost file can be had, put it back before using the option: the history then goes on as it did.
+  Put back later, it does so too as long as the version above the cut is there, but older versions that were forgotten
+  meanwhile don't come back.
 
 **The forgotten list** (`vols/<name>/forgotten.json`, moved by CAS like HEAD) holds every forgotten snapshot id with
 the date its file may be deleted after, plus the kept snapshots next to removed history (with their depth). Every

@@ -6586,6 +6586,10 @@ itemnt19() { # what a version has of the folder's files is on the disk before a 
   note_start path && expect 0 v push V && expect 0 $B sync A && echo a3 > A/beside && expect 0 $B push A && expect 0 v sync V && echo a4 > A/beside && expect 0 $B push A && cp h/.sb-cloud/"$SBCLOUD_NAME".json rec.was || return 1
   SBCLOUD_TEST_FAIL_SYNCFS=5 expect 1 v sync V && ! grep -q "into a new folder" err.txt && cmp -s rec.was h/.sb-cloud/"$SBCLOUD_NAME".json && SBCLOUD_TEST_FAIL_SYNCFS=5 expect 1 v push V && cmp -s rec.was h/.sb-cloud/"$SBCLOUD_NAME".json \
     && expect 0 v sync V && ! cmp -s rec.was h/.sb-cloud/"$SBCLOUD_NAME".json || { cat out.txt err.txt; fail "a path that HEAD changed beside"; return 1; }
+  # (a path's folder that its owner may not enter, or not read, is pulled into all the same: the pull gives it the rights first)
+  for f in 600 300 000; do
+    rm -rf N && expect 0 $B pull d --to N && echo "more $f" > A/d/more && expect 0 $B push A && chmod $f N && expect 0 $B pull d --to N && [ "$(cat N/more)" = "more $f" ] || { chmod 700 N; cat out.txt err.txt; fail "a path's folder with the mode $f"; return 1; }
+  done
 }
 itemlk6() { # damaged data in the store, or in the client's cache: a comparison with a version never takes what it can't load for "not there".
             # Every pack with folders damaged in turn, HEAD at the folder's version and moved: the same answer as before, or an error

@@ -2613,17 +2613,20 @@ struct Disk {
 /// Without its own nothing is begun.
 #[cfg(target_os = "linux")]
 fn open_disks(here: &MadeDir) -> Result<()> {
-    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    use std::os::{fd::AsRawFd, unix::{ffi::OsStrExt, fs::MetadataExt}};
     let held = here.held.as_ref().ok_or_else(|| anyhow!("{} isn't held open", here.path.display()))?;
     let dev = held.metadata()?.dev();
-    // (a folder that may not be read: the directory that it is in, if that is on the same filesystem)
-    let open = |name: &std::ffi::CStr| -> std::io::Result<std::fs::File> {
-        // SAFETY: a descriptor that is open, and a NUL-terminated name.
-        let fd = unsafe { libc::openat(held.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let open = |at: std::os::fd::RawFd, path: &std::ffi::CStr| -> std::io::Result<std::fs::File> {
+        // SAFETY: a descriptor that is open, or none, and a NUL-terminated path.
+        let fd = unsafe { libc::openat(at, path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
         let f = std::fs::File::from(own_opened_fd(fd).ok_or_else(std::io::Error::last_os_error)?);
         if f.metadata()?.dev() == dev { Ok(f) } else { Err(std::io::Error::other("it is on another filesystem")) }
     };
-    let own = open(c".").or_else(|e| open(c"..").map_err(|_| e))
+    // (a folder that its owner may not enter, or not read: by the descriptor itself, which needs no way in; or the directory that it is in,
+    //  if that is on the same filesystem. A pull gives it the rights back before it writes there)
+    let above = here.path.parent().and_then(|dir| std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()).unwrap_or_default();
+    let itself = std::ffi::CString::new(format!("/proc/self/fd/{}", held.as_raw_fd()))?;
+    let own = open(held.as_raw_fd(), c".").or_else(|e| open(libc::AT_FDCWD, &itself).or_else(|_| open(libc::AT_FDCWD, &above)).map_err(|_| e))
         .with_context(|| format!("{} can't be opened for reading, so it couldn't be made sure later that its files are on the disk; nothing was changed", here.path.display()))?;
     let mut disks = vec![Disk { at: here.path.clone(), of: Some(own) }];
     disks.extend(disks_below(&here.path).into_iter().map(|at| Disk { of: open_disk(&at), at }));

@@ -110,6 +110,16 @@ A mark that is damaged or can't be read doesn't say which folder it is for eithe
 make one there stops before it writes anything (`not-on-disk`), and names the file. Another path works; and if the folder that was there is gone for
 good, that one file may be deleted by hand, and the pull run again. `sb-cloud` doesn't delete it by itself.
 
+Such a folder may have files that are nowhere else, and no record. So no `pull --delete`, of any volume, reaches it: into it, into a folder above it
+or one that lies in it. It stops before it changes anything (exit 1) and names the folder. (When one isn't at its path any more, the folders in the
+target are looked at for it first.) Its path counts as well: with another folder there by now, a pull into that one without `--delete`, or a `sync`
+of it, with the volume of the mark takes the mark away; or, if the marked folder is gone for good, delete the file that the message names. After that
+nothing protects a marked folder that was only moved. A mark that is damaged or can't be read stops every `pull --delete` that would remove
+something, and is named.
+
+When the mark itself can't be written, a warning says so and `--json` has `"not_marked": true`: the next command will find all well, so don't go on in
+that folder.
+
 A volume's first push stores its version before the disk is asked. When that push ends with `not-on-disk`, the volume has a version and no HEAD:
 `stored` in the answer names it, in full (so it does when that push is refused before HEAD moves, exit 3, and there is still no HEAD). The marked folder's next push makes HEAD all the same, as long as every version that is stored is one of
 its own; with any other one, or one that can't be read, it ends with exit 5 and `repair-head` is needed. So it is for a first push that was stopped
@@ -120,7 +130,8 @@ replaced (exit 3). `push --keep-both` merges instead, which brings back what was
 since HEAD's contents, with the folder's own beside it as `.conflict-...`; a `sync` stops at such a file with exit 4 and changes nothing.
 
 What the mark can't do: the system may drop from memory at any time what the disk didn't take, and read the disk again, so what such a push saves
-is likely right, not for certain; a disk that was unmounted and mounted again has lost it too, without a new start of the machine; on a full or
+is likely right, not for certain; a disk that was unmounted and mounted again has lost it too, without a new
+start of the machine (the HEAD that a push makes then can lack files that the one before has, and that one is still in `log`); on a full or
 read-only disk there may be no room for a mark at all; a disk that was read-only before the command began isn't noticed; when a folder or a file of
 the volume is pulled into a place inside a synced folder, that folder isn't marked by it (and nobody asks the disk about a single file); a folder
 that is synced with two volumes is marked only for the one whose command met the error, and the other's next command asks the disk again, hears that
@@ -132,14 +143,21 @@ syncs the folder, and records it.
 SECONDS`. Then a full, failing or read-only disk here doesn't keep HEAD from moving. All files must still be read, and else the push fails as
 always. When everything can be written the push is the same as without the option. When not, it ends with 0, and `not_recorded` in the answer says
 why (`{"error": "disk-full" | "not-on-disk" | "other", "why": "..."}`): HEAD has the version, and the folder isn't recorded as having it. The disk
-gets `SECONDS` to say that it has the files, and after that nothing on it is touched any more; one that hangs already while the files are read
-isn't helped by this. A marked folder (see above) is pushed with this option after a new start of the machine too, unless somebody else has moved
-HEAD: the answer has `restarted_since_mark: {"head_before": "<id>"}` then, the version that was HEAD before the first push since, in full (`null`:
-there was none; `stored_before` names the last version that was stored then, if there is one), to compare with, since what this one took from the
-folder can be old, empty or missing. ID goes into HEAD as `last_save` (`status --json`), so that whoever never got the answer can tell whether that
-very push moved HEAD: it belongs to that version only, and a push that finds nothing new leaves HEAD, and the ID in it, as they are. Should the
-machine be kept after all: when the disk was the reason, the folder is marked, and the way on is a new one; when it was only `~/.sb-cloud` that
-couldn't be written, `sync` the folder.
+gets `SECONDS` to say that it has the files. A marked folder (see above) is pushed with this option after a new start of the machine too, unless
+somebody else has moved HEAD: the answer has `restarted_since_mark: {"head_before": "<id>"}` then, the version that was HEAD before the first push
+since, in full (`null`: there was none; `stored_before` names the last version that was stored then, if there is one), to compare with, since what
+this one took from the folder can be old, empty or missing. ID goes into HEAD as `last_save` (`status --json`), so that whoever never got the answer
+can tell whether that very push moved HEAD: it belongs to that version only, and a push that finds nothing new leaves HEAD, and the ID in it, as they
+are. Should the machine be kept after all: when the disk was the reason, the folder is marked, and the way on is a new one; when it was only
+`~/.sb-cloud` that couldn't be written, `sync` the folder.
+
+The answer comes within `SECONDS` and a few more, and the command has ended then, even when the disk of the folder, that of `~/.sb-cloud`, or both
+hang (on Linux; the time that the network takes isn't counted). When the folder's disk doesn't answer, HEAD moves, with `not_recorded`. When that of
+`~/.sb-cloud` hangs before it is noted what is about to be pushed, HEAD isn't moved, now or later: exit 1, `not-on-disk`. A second process does the work,
+and may be left behind until the disk answers; it does nothing more then, but the folder counts as in use until it is gone (`another sb-cloud
+command is working on it`). If that process is ended before it said how it went, by the system for want of memory, say, `error` is `ended` when HEAD
+isn't moved, and `head-unknown` when it may be: then HEAD's `last_save` tells. A disk that hangs already before the files are read, or while they
+are, isn't helped by any of this, nor is a program that lies on the disk that hangs itself: keep `sb-cloud` on another one where you can.
 
 **A push that is stopped just when it has moved HEAD,** or finds no room then to record that in `~/.sb-cloud`, is no push of somebody
 else's: before HEAD moves, `sb-cloud` writes down there, synced to the disk, which version it is about to publish, and without room for that it

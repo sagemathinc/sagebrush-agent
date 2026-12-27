@@ -109,6 +109,16 @@
       ]
     },
     {
+      "id": "passed-on",
+      "file": "cloud/src/limit.rs",
+      "treatment": "bytes",
+      "why": "push --last-save: the first process passes on what its worker, a copy of the same program, wrote through the sites above, and the answers that the worker gave it, scrubbed there (instead in main.rs); it has no text of its own but one fixed line",
+      "code": "let n = unsafe { libc::write(self.to, b.as_ptr().cast(), b.len()) };",
+      "coverage": [
+        "row:ls16"
+      ]
+    },
+    {
       "id": "progress",
       "file": "cloud/src/progress.rs",
       "treatment": "scrubbed",

@@ -1852,7 +1852,7 @@ fakecreds() { printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\
 # dropper N KIND [SKIP]: a relay in front of the S3 server (DROPPER, its port in dropper.port) that closes the connection on N
 # requests of KIND for the volume's HEAD (-1: all) once it has the request, unanswered; SKIP: after that many of them.
 # KIND: r (a read, S3's HEAD or GET), g (a GET), w (a write), a (a write that is done, only its answer is lost), s (a GET, but its answer stops one byte before the end and the
-# connection stays open).
+# connection stays open), p (a GET of a pack, instead of requests for HEAD).
 # dropper.seen has one line per request for HEAD: r, g or w (r: S3's HEAD), and "dropped" or "relayed"
 dropper() { rm -f dropper.port dropper.seen; touch dropper.seen; python3 - "$1" "$2" "${3:-0}" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > dropper.port 2>/dev/null <<'PYD' &
 import os, re, socket, sys, threading
@@ -1882,9 +1882,9 @@ def serve(c):
     try:
         while (b := c.recv(65536)):
             # (HTTP/1.1: the next request comes only after the last answer, so a request starts what is read)
-            m = re.match(rb"(HEAD|GET|PUT) [^ ?]*/HEAD[ ?]", b)
+            m = re.match(rb"(GET) [^ ?]*/data/[0-9a-f/]+[ ?]" if kind == "p" else rb"(HEAD|GET|PUT) [^ ?]*/HEAD[ ?]", b)
             if m:
-                k = {b"HEAD": "r", b"GET": "g", b"PUT": "w"}[m[1]]
+                k = "p" if kind == "p" else {b"HEAD": "r", b"GET": "g", b"PUT": "w"}[m[1]]
                 with lock:
                     drop = (k == kind or kind in "rs" and k == "g" or kind == "a" and k == "w") and left != 0
                     if drop and skip: skip -= 1; drop = False
@@ -6078,6 +6078,606 @@ itemow2() { # an older CLI's push after a prune finished: it publishes, and HEAD
   verified A
 }
 
+# a read that fails doesn't mean "it isn't there": each command, with its 1st, 2nd, 3rd... read of a pack failing once (by a client
+# whose cache can't be used), stops with an error about that read, HEAD unchanged, and gives no other reason. The one exception: a
+# push's backup that can't read one of the folders of its base down to S reads the files again, and ends as it does without the failure
+# (the folders for them, and in hm the home of that client; HEAD and TRASH are kept to go back to)
+readsfail_start() {
+  local hm="$PWD/hm" n
+  mkdir -p A/p/q && echo side > A/p/side && echo f > A/p/q/f && echo z > A/z && expect 0 $B push A && expect 0 $B rm x && rm A/x && expect 0 $B sync A && echo newer > A/x && expect 0 $B push A || return 1
+  mkdir -p "$hm" && chmod 700 "$hm" && HOME="$hm" expect 0 $B pull --to G && expect 0 $B rm z && HOME="$hm" expect 0 $B pull --to V || return 1
+  for n in S E M Z; do HOME="$hm" expect 0 $B pull p/q --to $n || return 1; done
+  # (S has a new file, E no change, M only a new mode, and Z is empty now; V, the whole volume, lacks a file, and HEAD's snapshot is an rm's,
+  #  which has no summary, so its files are counted. G has a new file and the version before that)
+  echo mine > S/mine; echo mine > G/mine; chmod 600 M/f; rm Z/f V/p/side; cp -a G G.was && rm -rf "$hm/.cache/rustic" && : > "$hm/.cache/rustic" && s3 get HEAD > head.was && s3 get TRASH > trash.was || return 1
+}
+# (what $1 leaves. HEAD's files: contents, sizes, times and modes; for the sync that brings something, its folder's too. And how many
+#  versions HEAD's history has, and the files' names in the one before)
+files() { rm -rf got; expect 0 $B pull --to got && listing got | grep -v '^\. ' && ls -lR got && if [ "$1" = "sync G" ]; then listing G | grep -v '^\. '; fi; }
+left() { files "$1" && logids | wc -w && $B ls -r --rev HEAD~1; }
+# (all as it was before $1)
+before() {
+  s3 put HEAD head.was && s3 put TRASH trash.was && rm -rf h1 P && cp -a "$PWD/hm" h1 || return 1
+  if [ "$1" = "sync G" ]; then find G -mindepth 1 -delete && cp -a G.was/. G/; fi
+}
+# (diff's default is the folder it runs in. $CACHE: the folder for the client's cache, on a disk that is full)
+sbh() { ( [ "$1" != diff ] || cd V; [ -z "${CACHE:-}" ] || export XDG_CACHE_HOME=$CACHE; exec "$SBH" "$@" ); }
+# (what a pull brought)
+pulled() { listing P | grep -v '^\. '; }
+# $@: the commands
+readsfail() {
+  needhooks && readsfail_start || return 1
+  local how n rc hit good moved
+  for how; do
+    before "$how" && HOME="$PWD/h1" sbh $how > lk.good 2> lk.err; rc=$?
+    [ $rc = $([ "$how" = "restore x" ] && echo 1 || echo 0) ] || { fail "$how exited $rc: $(tail -n 2 lk.err)"; return 1; }
+    left "$how" > want.txt && files "$how" > want.f || { cat want.txt; return 1; }
+    [[ $how != pull* ]] || pulled > want.txt
+    # (with a cache that works, all is the same)
+    if [[ $how =~ ^(push|sync|status|pull) ]]; then
+      before "$how" && rm h1/.cache/rustic && HOME="$PWD/h1" expect 0 $SBH $how && [ -d h1/.cache/rustic ] || return 1
+      case $how in status*) cp out.txt now.txt && cp lk.good want.txt ;; pull*) pulled > now.txt ;; *) left "$how" > now.txt ;; esac
+      cmp -s want.txt now.txt || { fail "$how, with and without a cache: $(diff now.txt want.txt)"; return 1; }
+    fi
+    hit=0; good=0
+    for n in $(seq 200); do
+      before "$how" || return 1
+      HOME="$PWD/h1" SBCLOUD_TEST_FAIL_READ=${KIND:-any}@$n sbh $how > lk.out 2> lk.err; rc=$?
+      grep -q "^(test: a read of" lk.err || break
+      hit=$((hit + 1))
+      if [ $rc != 0 ]; then
+        # (HEAD unchanged; or a sync says that HEAD has its merge, and the folder not all of it: the next one brings the rest)
+        moved=0; cmp -s head.was <(s3 get HEAD) || { moved=1; [ "$how" = "sync G" ] && grep -q "HEAD has the merge" lk.err && { ! grep -q "nothing in it was overwritten" lk.err || cmp -s <(listing G.was) <(listing G); }; } ||
+          { fail "$how, read $n failing, exited $rc and moved HEAD: $(tail -n 2 lk.err)"; return 1; }
+        [ $rc = 1 ] && grep -Eq "injected read failure|couldn't read snapshot" lk.err || { fail "$how, read $n failing, exited $rc and doesn't say so: $(cat lk.err)"; return 1; }
+        # (and the same command works after it)
+        case "${KIND:-}$moved $how" in "snapshot0 push"*|"snapshot0 sync"*|*"1 "*)
+          # (after a merge that came to the folder only in part, it can store one more version, with the same files)
+          HOME="$PWD/h1" expect 0 $SBH $how && if [ $moved = 1 ]; then files "$how" > now.txt && cmp -s want.f now.txt; else left "$how" > now.txt && cmp -s want.txt now.txt; fi ||
+            { fail "$how again, after read $n failed: $(diff want.txt now.txt)"; return 1; } ;;
+        esac
+        continue
+      fi
+      good=$((good + 1))
+      [ "$how" != "restore x" ] || { fail "$how, read $n failing, ended with 0, though x is in HEAD"; return 1; }
+      case $how in
+        log*|diff|*--plan) cmp -s lk.good lk.out || { fail "$how, read $n failing, says: $(cat lk.out)"; return 1; } ;;
+        status*) [ "$(grep -o "^  [-+M] /.*\|; some files deleted" lk.good)" = "$(grep -o "^  [-+M] /.*\|; some files deleted" lk.out)" ] || { fail "$how, read $n failing, says: $(cat lk.out)"; return 1; } ;;
+        pull*) pulled > now.txt; cmp -s want.txt now.txt || { fail "$how, read $n failing, exited 0, and brought: $(diff want.txt now.txt)"; return 1; } ;;
+        *) left "$how" > now.txt && cmp -s want.txt now.txt || { fail "$how, read $n failing, exited 0, and HEAD isn't what it should be: $(diff want.txt now.txt)"; return 1; } ;;
+      esac
+    done
+    [ $hit -ge 1 ] && [ $n -lt 200 ] || { fail "$how: only $hit reads failed, or it never ended"; return 1; }
+    # (the folders the backup of a push, or of a sync with changes, opens in its base: 4 down to p/q; d too for the whole volume; only the
+    #  topmost for Z, which is empty. --fast-sync: a failed read of its shortcut (4 more) proves nothing, and isn't one of the comparison that is made then.
+    #  G: the 5, and the base's topmost for the pull after the merge, which reads every file in the folder when it can't have that.
+    #  A snapshot file: a push that failed isn't built on, so HEAD's is looked at first, by a sync again before its merge, with the folder's
+    #  version, and its merge's before it is brought to the folder; and that look reads it a second time, another way, when it can't at first)
+    case ${KIND:-}$how in "push S"|"sync S"|"sync M") n=4 ;; "sync V"|"push V") n=5 ;; --fast*) n=9 ;; "push Z") n=1 ;; "sync G") n=6 ;;
+      "snapshotsync G") n=4 ;; "snapshotsync G --plan") n=3 ;; snapshotsync*) n=2 ;; snapshotpush*) n=1 ;; *) n=0 ;; esac
+    [ $good = $n ] || { fail "$how ended with 0 after $good different failed reads, not $n"; return 1; }
+    echo "($ITEM) $how: each of its $hit reads failed once, $good of them made up for"
+    before "$how" || return 1
+  done
+}
+itemlk1() { readsfail "push S" "push Z" "sync S"; }
+itemlk2() { readsfail "sync E" "sync M" "rm p/side" "restore x" "status S" "log x" "log none"; }
+itemlk3() { readsfail "status V" "sync V" "--fast-sync sync V" "push V --plan" "push S --plan" "pull --to P"; }
+itemlk5() { # and a read of a snapshot file: HEAD never moves to a version without its parent, where its history would end
+  KIND=snapshot readsfail "push V" "push V --force" "push S" "sync V" "sync S" "sync G" "status V" "push V --plan" "sync G --plan" diff "log none" "pull --to P" || return 1
+  # (as it was: a volume's first push has no parent, and the second one has that; so has a push after the history before HEAD was removed)
+  export SBCLOUD_NAME=$SBCLOUD_NAME-n; mkdir F && echo 1 > F/one && expect 0 $B init && expect 0 $B push F && [ "$(logids | wc -w)" = 1 ] || { fail "a first push: $(logids)"; return 1; }
+  echo 2 > F/two && expect 0 $B push F && [ "$(logids | wc -w)" = 2 ] && [ "$($B ls -r --rev HEAD~1 | grep -c .)" = 1 ] || { fail "a second push: $(logids)"; return 1; }
+  expect 0 aged 3d $SBH forget "$SBCLOUD_NAME" --keep-last 1 --apply && [ "$(logids | wc -w)" = 1 ] || { fail "forget left $(logids): $(cat out.txt err.txt)"; return 1; }
+  echo 3 > F/three && expect 0 $B push F && [ "$(logids | wc -w)" = 2 ] && [ "$($B ls -r --rev HEAD~1 | grep -c .)" = 2 ] || { fail "a push after a forget: $(logids)"; return 1; }
+}
+# the client's disk is full: its cache can't be written. All is as with one, and with a read failing after that as well: the same again, or an
+# error with HEAD unchanged. Needs passwordless sudo (else skipped)
+fulldisk() {
+  sudo -n true 2> /dev/null || { echo "($ITEM) skipped: no passwordless sudo"; return 77; }
+  local rc CACHE="$PWD/full"
+  mkdir full && sudo -n mount -t tmpfs -o size=256k,mode=700,uid=$(id -u) tmpfs full || return 1
+  dd if=/dev/zero of=full/rest bs=4k 2> dd.err; mkdir full/rustic
+  if grep -q "No space" dd.err && ! echo x 2> /dev/null > full/rustic/x; then
+    readsfail "push V" "sync G" "status V" "pull --to P"; rc=$?
+  else fail "the disk isn't full"; rc=1; fi
+  sudo -n umount full; return $rc
+}
+itemlk7() { fulldisk; }
+itemlk8() { KIND=snapshot fulldisk; }
+itemlk9() { # diff without arguments compares with the folder's own version: where a pull from a path didn't finish that isn't known, and
+            # it says so, rather than show what the last push changed. (A folder never synced here has none: HEAD~1 then)
+  needhooks || return 1
+  echo more > A/more && expect 0 $B push A && mkdir N || return 1
+  (cd N && $B diff) > out.txt 2> err.txt && grep -q "1 change" out.txt && grep -q "+ /more" out.txt || { fail "in a folder never synced here: $(cat out.txt err.txt)"; return 1; }
+  local how; for how in RESTORE=panic RECORD=1; do
+    rm -rf S; env SBCLOUD_TEST_FAIL_$how $SBH pull d --to S > out.txt 2> err.txt && { fail "the pull ended with 0"; return 1; }
+    mkdir -p S; (cd S && $B diff) > out.txt 2> err.txt; [ $? = 1 ] && [ ! -s out.txt ] && grep -q "pull" err.txt || { fail "after a pull that didn't finish ($how): $(cat out.txt err.txt)"; return 1; }
+  done
+}
+# what a command writes from before it moves HEAD to after it (the note, HEAD, the folder's record), stopped at every step, or with the disk
+# full from that step on: the next command knows its own version, and nobody else's
+# $1: push (the whole volume), first (its first push), path (a folder pulled from a path), merge. V: the folder, mine: its new file;
+# in A, whose pushes are somebody else's, z is there and V has removed it. h: the home of V's client, kept in h.was
+note_start() {
+  how=$1; rm -rf h/* h/.sb-cloud h.was V V.was; mkdir -p h h.was && chmod 700 h; export XDG_CACHE_HOME="$PWD/cache"
+  case $how in
+    first) export SBCLOUD_NAME=$SBCLOUD_NAME-n; expect 0 $B init && mkdir V && echo 1 > V/one || return 1; again="push V" ;;
+    path) HOME="$PWD/h" expect 0 $B pull d --to V || return 1; again="push V" ;;
+    *) HOME="$PWD/h" expect 0 $B pull --to V && rm -f V/z || return 1; again="push V" ;;
+  esac
+  [ $how != merge ] || { rm -rf T && expect 0 $B pull --to T && echo theirs > T/theirs-$RANDOM && expect 0 $B push T || return 1; again="sync V"; }
+  echo mine > V/mine; cp -a h/. h.was/ && cp -a V V.was && { s3 get HEAD > head.was 2> /dev/null || rm -f head.was; }
+  versions=$([ -f head.was ] && logids | wc -w || echo 0)
+}
+note_back() { # all as it was before the command
+  if [ -f head.was ]; then s3 put HEAD head.was; else s3 delete HEAD; for k in $(s3 list repo/snapshots/); do s3 delete $k; done; fi || return 1
+  rm -rf h/* h/.sb-cloud V got && cp -a h.was/. h/ && cp -a V.was V
+}
+moved() { if [ -f head.was ]; then ! cmp -s head.was <(s3 get HEAD); else s3 get HEAD > /dev/null 2>&1; fi; }
+v() { HOME="$PWD/h" $SBH "$@"; }
+# (the same command again. A volume's first version that is stored and that no HEAD names is a HEAD problem: repair-head takes it)
+onwards() {
+  [ $how = first ] && ! moved && [ "$(nsnaps)" -gt 0 ] || { expect 0 v $again; return; }
+  expect 5 v $again && expect 0 v repair-head --apply --snapshot "$(s3 list repo/snapshots/ | sed 's#.*/##; s# .*##')" && expect 0 v sync V || { cat out.txt; fail "$how, $where: after repair-head"; }
+}
+note_done() { # HEAD and V's folder are the same, all of it is there, and the note is gone. $1: the most versions HEAD's history may have
+  local at=.; [ $how != path ] || at=d
+  rm -rf got; expect 0 $B pull --to got && [ -z "$(diff -r got/$at V)" ] && [ -f V/mine ] || { fail "$how, $where: HEAD and the folder differ: $(diff -r got/$at V)"; return 1; }
+  [ $how != merge ] || ls V/theirs-* > /dev/null || { fail "$how, $where: theirs is missing"; return 1; }
+  [ -z "$(ls h/.sb-cloud/*.publishing* 2> /dev/null)" ] || { fail "$how, $where: $(ls h/.sb-cloud) is left"; return 1; }
+  [ $(($(logids | wc -w) - versions)) -le $1 ] || { fail "$how, $where: $(logids | wc -w) versions, $versions before"; return 1; }
+  v --json status V > st.json && { [ "$(jget st.json base)$(jget st.json prefix)" != "" ]; } && ! grep -q "HEAD has moved" st.json || { cat st.json; fail "$how, $where: status"; return 1; }
+}
+killed() { # $1: killed at every step: the same command again ends well, and stores nothing twice once HEAD has it
+  needhooks || return 1
+  local how again versions where n was
+  note_start $1 || return 1; was=0
+  for n in $(seq 40); do
+    note_back || return 1
+    where="stopped at $n"; SBCLOUD_TEST_STEP=stop@$n v $again > nt.out 2> nt.err; [ $? != 0 ] || break
+    grep -q "^(test: stop at" nt.err || { fail "$how, $where: $(cat nt.err)"; return 1; }
+    where="$where ($(grep -o "the step.*" nt.err | tr -d ')'))"
+    if moved; then
+      was=$((was + 1)); expect 0 v status V || return 1
+      [ $how = merge ] || ! grep -q "HEAD has moved" out.txt || { cat out.txt; fail "$how, $where: status takes HEAD for somebody else's"; return 1; }
+      expect 0 v $again && note_done $([ $how = merge ] && echo 2 || echo 1) || return 1
+    # (after repair-head, a folder with no record yet is merged with HEAD, though both are the same: one more version)
+    else onwards && note_done $([ $how = first ] && echo 2 || echo 1) || return 1; fi
+  done
+  [ $n -ge 9 ] && [ $n -lt 40 ] && [ $was -ge 5 ] || { fail "$how: only $n steps, $was of them after HEAD had moved"; return 1; }
+  echo "($ITEM) $how: stopped at each of $((n - 1)) steps, $was of them after HEAD had moved"
+}
+itemnt1() { killed push; }
+itemnt2() { killed path; }
+itemnt3() { killed merge; }
+itemnt4() { killed first; }
+noroom() { # $1: no room from every step on, for bytes or for files: HEAD moves only when that is noted. The same command again, still without
+            # room, never takes HEAD for somebody else's, and with room ends well. Needs passwordless sudo (else skipped)
+  needhooks || return 1
+  sudo -n true 2> /dev/null || { echo "($ITEM) skipped: no passwordless sudo"; return 77; }
+  local rc; mkdir h && sudo -n mount -t tmpfs -o size=2m,nr_inodes=400,mode=700,uid=$(id -u) tmpfs h || return 1
+  nofill $1; rc=$?; sudo -n umount h; return $rc
+}
+nofill() {
+  local how again versions where n kind rc full pending
+  for kind in fill inodes; do
+    note_start $1 || return 1; full=0; pending=0
+    for n in $(seq 40); do
+      note_back || return 1
+      where="$kind at $n"; SBCLOUD_TEST_STEP=$kind@$n:$PWD/h/rest v --json $again > nt.out 2> nt.err; rc=$?
+      grep -q "^(test: $kind at" nt.err || break
+      where="$where ($(grep -o "the step.*" nt.err | head -1 | tr -d ')'))"
+      if [ $rc = 0 ]; then
+        moved || { fail "$how, $where: exit 0, and HEAD is as it was"; return 1; }
+        [ -z "$(jget nt.out record_pending)" ] || { pending=$((pending + 1)); grep -q "no room to record it" nt.err || { fail "$how, $where: $(cat nt.err)"; return 1; }; }
+      else
+        full=$((full + 1))
+        # (the first version of a volume, stored with no HEAD, would need a person)
+        [ $how != first ] || [ "$(nsnaps)" = 0 ] || { fail "$how, $where: a version is stored, and HEAD isn't there"; return 1; }
+        [ $rc = 1 ] && [ "$(jget nt.out error)" = disk-full ] || { fail "$how, $where: exit $rc: $(cat nt.out nt.err)"; return 1; }
+        ! moved || { [ $how = merge ] && grep -q "HEAD has the merge" nt.err; } || { fail "$how, $where: exit $rc, and HEAD moved: $(cat nt.err)"; return 1; }
+      fi
+      s3 get HEAD > head.now 2> /dev/null; v --json $again > nt.out 2> nt.err; rc=$?
+      [ $rc = 0 ] || { [ $rc = 1 ] && [ "$(jget nt.out error)" = disk-full ] && { [ $how = merge ] || cmp -s head.now <(s3 get HEAD 2> /dev/null); }; } || { fail "$how, $where, again without room: exit $rc: $(cat nt.out nt.err)"; return 1; }
+      rm -f h/rest*; onwards && note_done $([ $how = merge ] && echo 3 || echo 1) || return 1
+    done
+    [ $n -ge 9 ] && [ $n -lt 40 ] && [ $full -ge 1 ] && { [ $how = merge ] || [ $pending -ge 1 ]; } || { fail "$how, $kind: $n steps, $full without room, $pending pending"; return 1; }
+    echo "($ITEM) $how, $kind: no room from each of $((n - 1)) steps on, $full times an error, $pending times noted only"
+  done
+}
+itemnt5() { noroom push; }
+itemnt6() { noroom path; }
+itemnt7() { noroom merge; }
+itemnt8() { noroom first; }
+theirs() { # $1: killed at every step, and then somebody else pushes: their HEAD is never taken for one's own, whatever the note says, and nothing
+            # of theirs is undone
+  needhooks || return 1
+  local how again versions where n
+  note_start $1 || return 1
+  for n in $(seq 40); do
+    note_back || return 1
+    where="stopped at $n"; SBCLOUD_TEST_STEP=stop@$n v $again > nt.out 2> nt.err; [ $? != 0 ] || break
+    # (counted before that push: whether HEAD had V's version)
+    moved && echo 1 > z.back || echo 0 > z.back
+    # (z, which V has removed, is put back once that is in HEAD, by somebody else)
+    rm -rf T; expect 0 $B pull --to T && echo z > T/z && echo new > T/new && expect 0 $B push T || return 1
+    expect 3 v push V && expect 0 v sync V && [ -f V/new ] && [ -f V/mine ] || { fail "$how, $where, then somebody's push: $(ls V)"; return 1; }
+    [ $(cat z.back) = $([ -f V/z ] && echo 1 || echo 0) ] || { fail "$how, $where: z, put back after it was removed ($(cat z.back)): $(ls V)"; return 1; }
+    rm -rf got; expect 0 $B pull --to got && [ -z "$(diff -r got V)" ] || { fail "$how, $where: HEAD and the folder differ: $(diff -r got V)"; return 1; }
+  done
+  [ $n -ge 9 ] && [ $n -lt 40 ] || { fail "$how: only $n steps"; return 1; }
+  echo "($ITEM) $how: stopped at each of $((n - 1)) steps, and somebody pushed"
+}
+itemnt9() { theirs push; }
+itemnt10() { theirs merge; }
+v_entry() { # V's entry must have a stamp. $1: older, it is taken out, as an older client leaves the entry
+  python3 -I -c 'import json,sys
+p,how=sys.argv[1:]; s=json.load(open(p)); e=next(e for k,e in s.items() if k.endswith("/V")); assert "stamp" in e
+if how == "older": del e["stamp"]
+open(p,"w").write(json.dumps(s))' h/.sb-cloud/$SBCLOUD_NAME.json $1; }
+v_base() { v --json status V > st.json && jget st.json base; }
+stopat() { # everything as it was before, and V's command $2... is killed at the step $1. (The number that was right the last time is tried first)
+  local w=$1 n; shift
+  for n in ${stopn:-} $(seq 40); do
+    note_back && { [ -z "${entry:-}" ] || v_entry $entry; } && ! SBCLOUD_TEST_STEP=stop@$n v "$@" > nt.out 2> nt.err || return 1
+    ! grep -q "the step $w" nt.err || { stopn=$n; return 0; }
+  done
+  fail "$* never got to the step $w: $(cat nt.err)"
+}
+# (a push killed when HEAD has just moved: not recorded, and the note is there, and kept aside. $1: older, the folder's entry is an older client's)
+unrecorded() {
+  entry=${1:-} stopat "HEAD moved" push V || return 1
+  rm -rf kept; mkdir kept && cp h/.sb-cloud/*.publishing kept/ || { fail "no note is left: $(ls h/.sb-cloud; cat nt.err)"; return 1; }
+  id=$(headsnap); [ "$(v_base)" = "$id" ] || { fail "status, HEAD moved and not recorded: $(jget st.json base)"; return 1; }
+}
+renote() { # changes V's note by the Python statement $1 (the note is n), with the sum that belongs to it
+  python3 -I -c 'import hashlib,json,os,sys,glob
+p=glob.glob("h/.sb-cloud/*.publishing")[0]; n=json.loads(open(p,"rb").read().split(b"\n",1)[1]); exec(sys.argv[1])
+b=json.dumps(n).encode(); open(p,"wb").write(hashlib.sha256(b).hexdigest().encode()+b"\n"+b)' "$1"; }
+notes() { rm -f h/.sb-cloud/*.publishing; cp kept/* h/.sb-cloud/; }
+itemnt11() { # a note says nothing of another version, of another folder in its place, or once the folder's entry was written again
+  needhooks || return 1
+  local how again versions id n
+  note_start push && unrecorded || return 1
+  # (with one digit of the version's id another, or with another folder in its place, it says nothing)
+  renote 'pass' && [ "$(v_base)" = "$id" ] || { fail "a note written by the row doesn't count"; return 1; }
+  renote 'i=n["snapshot"]; n["snapshot"]=i[:-1]+("0" if i[-1]!="0" else "1")'
+  [ "$(v_base)" != "$id" ] || { fail "a note of another version counts"; return 1; }
+  # (nor a damaged one, and that is said. Its sum shows it: also with one letter of it another)
+  for how in cut empty other nosum letter fifo; do
+    notes; n=$(ls h/.sb-cloud/*.publishing)
+    case $how in cut) head -c 100 kept/* > "$n" ;; empty) : > "$n" ;; other) echo '{"dir": 1}' > "$n" ;; nosum) tail -n +2 kept/* > "$n" ;; letter) sed 's/"generation"/"generatiom"/' kept/* > "$n" ;; fifo) rm "$n"; mkfifo "$n" ;; esac
+    expect 0 timeout 60 env HOME="$PWD/h" $SBH status V && grep -q "noted.*is damaged, so it isn't gone by" err.txt && [ "$(v_base)" != "$id" ] && expect 3 v push V && grep -q "is damaged, so it isn't gone by" err.txt && [ ! -e "$n" ] || { cat out.txt err.txt; fail "a note that is $how"; return 1; }
+  done
+  how=push; notes; mv V V.old && cp -a V.old V && [ "$(v_base)" != "$id" ] || { fail "a note of another folder counts"; return 1; }
+  # (one made anew with the same inode's number: a filesystem gives that out again)
+  renote 'n["is"][0]=os.stat("V").st_ino'
+  [ "$(v_base)" != "$id" ] || { fail "a note of a folder that was made anew counts"; return 1; }
+  cp kept/* h/.sb-cloud/; rm -r V && mv V.old V && [ "$(v_base)" = "$id" ] || { fail "the note of this folder doesn't count"; return 1; }
+  # (an older client doesn't know the note, and leaves no stamp in the entry it writes, here for the very same version)
+  v_entry older && [ "$(v_base)" != "$id" ] && expect 3 v push V || { fail "a note counts, though an older client wrote the folder's entry since"; return 1; }
+  # (and a push of a folder whose entry is an older client's gives it a stamp first)
+  unrecorded older && v_entry older && [ "$(v_base)" != "$id" ] || { fail "a note counts, though older clients wrote the entry before and since"; return 1; }
+  # (a pull of the version before, that doesn't finish: its older files don't go over HEAD's as changes)
+  unrecorded || return 1
+  SBCLOUD_TEST_FAIL_RECORD=1 v pull --rev HEAD~1 --delete --to V > out.txt 2> err.txt && return 1
+  [ -f V/z ] && [ ! -f V/mine ] || { fail "an unfinished pull brought nothing: $(ls V h/.sb-cloud; cat err.txt)"; return 1; }
+  [ "$(v_base)" != "$id" ] && expect 0 v sync V && [ "$(cat V/mine)" = mine ] && [ "$($B cat mine)" = mine ] || { fail "older files over HEAD's, after a pull that didn't finish: $(ls V)"; return 1; }
+  # (the folder is brought to another version, and then the note is there once more)
+  unrecorded && rm -rf T && expect 0 $B pull --to T && echo later > T/later && expect 0 $B push T && expect 0 v pull --delete --to V && [ -f V/later ] || return 1
+  [ -z "$(ls h/.sb-cloud/*.publishing* 2> /dev/null)" ] || { fail "a pull leaves the note: $(ls h/.sb-cloud)"; return 1; }
+  cp kept/* h/.sb-cloud/; [ "$(v_base)" = "$(headsnap)" ] || { fail "an old note counts, though the folder was pulled since"; return 1; }
+  expect 0 v push V && rm -rf got && expect 0 $B pull --to got && [ -f got/later ] && [ -z "$(diff -r got V)" ] || { fail "a push after that: $(diff -r got V)"; return 1; }
+}
+itemnt12() { # versions were removed from the history since the kill, somebody else having put a file back that V had removed: V's version is known as
+             # HEAD's parent, or the sync stops and says what to do, and never takes that file out again. And another volume's pull into V
+  needhooks || return 1
+  local how again versions id n name k
+  for n in parent older cut; do
+    note_start push && unrecorded || return 1
+    if [ $n = cut ]; then
+      # (HEAD's version names no parent: a client from before the check of that made it, when it couldn't read its parent's file)
+      rm -rf T hm; mkdir -p hm/.cache && chmod 700 hm && : > hm/.cache/rustic && XDG_CACHE_HOME="$PWD/hm/.cache" HOME="$PWD/hm" expect 0 $B pull --to T && echo z > T/z && cp -a hm hm.was && s3 get HEAD > t.was || return 1
+      for k in $(seq 8); do
+        rm -rf hm; cp -a hm.was hm && s3 put HEAD t.was || return 1
+        XDG_CACHE_HOME="$PWD/hm/.cache" HOME="$PWD/hm" SBCLOUD_TEST_OLD_CLIENT=1 SBCLOUD_TEST_FAIL_READ=snapshot@$k $SBH push T > out.txt 2> err.txt; [ "$(logids | wc -w)" != 1 ] || break
+      done
+      [ "$(logids | wc -w)" = 1 ] || { fail "no version without a parent"; return 1; }
+    else
+      rm -rf T; expect 0 $B pull --to T && echo z > T/z && expect 0 $B push T || return 1
+      [ $n = parent ] || { echo more > T/more && expect 0 $B push T || return 1; }
+      # (the versions of the pushes that the row undid are there too, more than HEAD's own)
+      expect 0 aged 3d $SBH forget "$SBCLOUD_NAME" --keep-last 1 --allow-orphaned-history --apply && ! logids | grep -q "$id" && ! s3 get "repo/snapshots/$id" > /dev/null 2>&1 || { fail "forget left $(logids), and V's version"; return 1; }
+    fi
+    if [ $n = parent ]; then expect 0 v sync V; else
+      s3 get HEAD > head.now; listing V > v.now
+      for how in "sync V" "push V" "status V" "push V --keep-both"; do
+        expect 1 v $how && grep -q "can't be told.*sb-cloud pull --to NEW" err.txt && cmp -s head.now <(s3 get HEAD) && cmp -s v.now <(listing V) || { cat err.txt; fail "$how, with V's version gone from the history"; return 1; }
+      done
+      # (what it says to do; and a folder without a note, or whose note is void, isn't stopped)
+      rm -rf NEW; expect 0 v pull --to NEW && [ -f NEW/z ] && expect 0 $B sync A && [ -f A/mine ] || { fail "what the error says, or another folder"; return 1; }
+      cp h/.sb-cloud/$SBCLOUD_NAME.json st.now; v_entry older && expect 0 v status V && cp st.now h/.sb-cloud/$SBCLOUD_NAME.json || { fail "a void note stops the folder"; return 1; }
+      # (a pull and a push --force don't go by what the folder last matched)
+      rm -rf h.now; cp -a h h.now; expect 0 v pull --delete --to V
+    fi && [ -f V/z ] && [ "$($B cat z)" = z ] || { fail "($n) z, put back by somebody, is gone again: $(ls V)"; return 1; }
+    [ $n = parent ] || { rm -rf h/.sb-cloud && cp -a h.now/.sb-cloud h/ && expect 0 v push V --force; } || return 1
+  done
+  # (another volume's folder has V's place since: that one's files aren't changes of this)
+  note_start push && unrecorded && name=$SBCLOUD_NAME && export SBCLOUD_NAME=$name-o && mkdir O && echo o > O/o && expect 0 $B init && expect 0 $B push O && expect 0 v pull --to V || return 1
+  export SBCLOUD_NAME=$name; for how in "status V" "push V" "sync V"; do expect 1 v $how && grep -q "can't be told.*another volume was pulled" err.txt || break; done
+  [ "$how" = "sync V" ] && [ -f V/o ] && [ -f V/mine ] || { cat out.txt err.txt; fail "a note counts, though another volume was pulled into the folder"; return 1; }
+  # (which folders another volume has can't be read)
+  note_start push && unrecorded && echo x > h/.sb-cloud/other.json && expect 0 v status V && grep -q "noted.*other.json is damaged; fix or remove it" err.txt && [ "$(v_base)" != "$id" ] || { cat err.txt; fail "a note counts, though another volume's folders can't be read"; return 1; }
+}
+itemnt13() { # HEAD was repaired since the kill: an older version was taken, under a new generation, and V's version, which was HEAD, isn't in HEAD's
+             # history. V's changes count as not pushed yet: a sync merges them, and nobody's change is lost
+  needhooks || return 1
+  local how again versions id n old z
+  for n in short alone pushed changed; do
+    # (versions enough before V's: without them, where the count of generations leads is before the first)
+    [ $n = short ] || { expect 0 $B sync A && rm -f A/mine A/new && echo z > A/z && echo $n > A/older && expect 0 $B push A && echo $n-2 > A/older && expect 0 $B push A || return 1; }
+    note_start push && old=$(headsnap) && unrecorded && expect 0 $B repair-head --apply --snapshot "$old" && [ "$(headsnap)" = "$old" ] || { cat out.txt err.txt; fail "($n) repair-head"; return 1; }
+    if [ $n != alone ]; then
+      rm -rf T; expect 0 $B pull --to T && [ -f T/z ] && [ ! -e T/mine ] && echo new > T/new && { [ $n != changed ] || echo theirs > T/z; } && expect 0 $B push T || return 1
+    fi
+    case $n in
+      changed) # (V removed z, and somebody else changed it)
+        s3 get HEAD > head.now; listing V > v.now
+        expect 4 v sync V && grep -q "z" err.txt out.txt && cmp -s head.now <(s3 get HEAD) && cmp -s v.now <(listing V) || { cat out.txt err.txt; fail "($n) z, removed here and changed there"; return 1; } ;;
+      short)
+        s3 get HEAD > head.now; listing V > v.now
+        expect 1 v sync V && grep -q "can't be told" err.txt && cmp -s head.now <(s3 get HEAD) && cmp -s v.now <(listing V) || { cat out.txt err.txt; fail "($n) a history that ends before"; return 1; } ;;
+      *)
+        [ $n = alone ] || expect 3 v push V || return 1
+        expect 0 v sync V && [ -f V/mine ] && [ ! -e V/z ] && { [ $n = alone ] || [ -f V/new ]; } && [ "$(v_base)" != "$id" ] || { ls V; cat out.txt; fail "($n) the sync lost a change"; return 1; }
+        rm -rf got; expect 0 $B pull --to got && [ -z "$(diff -r got V)" ] || { fail "($n) HEAD and the folder differ: $(diff -r got V)"; return 1; } ;;
+    esac
+  done
+}
+itemnt14() { # a pull --delete doesn't take away the files of a folder whose push was stopped before it was recorded, one of another volume or of this
+             # one, at the target, above it or in it; nor while a note can't be read. The room for a note that was never written is no note
+  needhooks || return 1
+  local how again versions id n name=$SBCLOUD_NAME own
+  # (V's first push, of a volume of its own: nothing but the note says that the folder is synced)
+  note_start first && unrecorded && own=$SBCLOUD_NAME && export SBCLOUD_NAME=$name && mkdir -p V/in && echo i > V/in/i && echo unpushed > V/mine2 || return 1
+  for n in "pull --to V" "pull d --to V/in" "pull d --to V" "pull --to ."; do
+    expect 1 v $n --delete && grep -q "nothing was changed" err.txt && [ "$(cat V/mine2)" = unpushed ] || { cat out.txt err.txt; fail "$n --delete over a folder of another volume"; return 1; }
+    expect 1 v $n --delete --plan && grep -q "nothing was changed" err.txt || { cat out.txt err.txt; fail "$n --delete --plan"; return 1; }
+  done
+  # (into a folder beside it there is nothing in the way; and a note that can't be read or is damaged refuses, with its name)
+  mkdir W && echo w > W/w && expect 0 v pull --delete --to W && echo w > W/w || return 1
+  n=$(ls h/.sb-cloud/*.publishing); : > "$n.x"; mv "$n.x" "$n"; expect 1 v pull --delete --to W && grep -qF "$n is damaged" err.txt && [ -f W/w ] || { cat err.txt; fail "a damaged note of another folder"; return 1; }
+  mv "$n" "$n-tmp" && expect 0 v pull --delete --to W && [ ! -f W/w ] || { fail "the room for a note is taken for one"; return 1; }
+  # (the way on from "can't be told", with a note alone; and not with a path of the volume into the folder of all of it)
+  rm -rf h/.sb-cloud V W; export SBCLOUD_NAME=$name-b; note_start first && unrecorded && expect 1 v pull d --delete --to V && echo x > h/.sb-cloud/other.json && expect 1 v sync V && rm h/.sb-cloud/other.json && expect 0 v pull --delete --to V && [ ! -f V/z ] || { cat out.txt err.txt; fail "pull --delete into a folder with a note alone"; return 1; }
+  export SBCLOUD_NAME=$name
+  # (this volume's: a path's folder in the target that has no record yet)
+  rm -rf h/.sb-cloud V && mkdir -p h P && expect 0 v pull d --to P/V && echo mine > P/V/mine && python3 -I -c 'import glob, json
+p = glob.glob("h/.sb-cloud/*.json"); [open(f, "w").write("{}") for f in p]' || return 1
+  for n in $(seq 40); do rm -rf h/.sb-cloud/*.publishing*; SBCLOUD_TEST_STEP=stop@$n v push P/V --force > nt.out 2> nt.err; ls h/.sb-cloud/*.publishing > /dev/null 2>&1 && break; done
+  echo unpushed > P/V/mine2; expect 1 v pull --delete --to P && [ -f P/V/mine2 ] || { cat nt.err out.txt err.txt; fail "a folder of this volume in the target"; return 1; }
+}
+itemnt15() { # the note is of the folder that was read: with another in its place meanwhile HEAD isn't moved, or, just after that look, the note isn't of
+             # the other one. And a push that can't be recorded is only done when its folder is still there
+  needhooks || return 1
+  local how again versions id n rc
+  note_start push || return 1; s3 get HEAD > head.now
+  SBCLOUD_TEST_MKDIR_RACE=noted:$PWD/V expect 1 v push V && grep -q "nothing was pushed" err.txt && cmp -s head.now <(s3 get HEAD) || { cat err.txt; fail "a folder that was replaced before the note"; return 1; }
+  rm -rf V.moved; note_back || return 1
+  for n in $(seq 40); do
+    rm -rf V.moved; note_back || return 1
+    SBCLOUD_TEST_MKDIR_RACE=noting:$PWD/V SBCLOUD_TEST_STEP=stop@$n v push V > nt.out 2> nt.err; ! grep -q "step HEAD moved" nt.err || break
+  done
+  id=$(headsnap); [ -d V.moved ] && [ "$(v_base)" != "$id" ] || { cat nt.err; fail "the note is of the folder that was put in the place"; return 1; }
+  rm -rf V && mv V.moved V && [ "$(v_base)" = "$id" ] && expect 0 v sync V && [ -f V/mine ] || { fail "back in its place, the folder's note doesn't count"; return 1; }
+  # (replaced once HEAD has moved, and then there is no room to record that)
+  sudo -n true 2> /dev/null || { echo "(nt15) a part skipped: no passwordless sudo"; return 78; }
+  rm -rf h; mkdir h && sudo -n mount -t tmpfs -o size=2m,nr_inodes=400,mode=700,uid=$(id -u) tmpfs h || return 1
+  note_start push && for n in $(seq 40); do
+    rm -rf V.moved h/rest*; note_back || break
+    SBCLOUD_TEST_MKDIR_RACE=pushed:$PWD/V SBCLOUD_TEST_STEP=fill@$n:$PWD/h/rest v --json push V > nt.out 2> nt.err; rc=$?; ! moved || ! grep -q "step register" nt.err || break
+  done
+  rm -f h/rest*; sudo -n umount h
+  [ $rc = 1 ] && [ -d V.moved ] && [ -z "$(jget nt.out record_pending)" ] || { cat nt.out nt.err; fail "a push whose folder was replaced, with no room to say so: exit $rc"; return 1; }
+}
+itemnt16() { # a note that says another path of the volume than its push had is damaged; and another volume's pull makes it void whatever the clock says
+  needhooks || return 1
+  local how again versions id n name
+  mkdir A/e && echo e > A/e/k && expect 0 $B push A && note_start path || return 1
+  stopat "HEAD moved" push V || return 1
+  expect 0 v --json push V --plan && [ "$(jget out.txt prefix)" = d ] && sed -i 's/"prefix":"d"/"prefix":"e"/' h/.sb-cloud/*.publishing && grep -q '"prefix":"e"' h/.sb-cloud/*.publishing || return 1
+  v --json push V --plan > out.txt 2> err.txt; [ "$(jget out.txt prefix)" != e ] && grep -q "is damaged" err.txt || { cat out.txt err.txt; fail "a note of /e is gone by, and V is /d"; return 1; }
+  note_start push && unrecorded && name=$SBCLOUD_NAME && export SBCLOUD_NAME=$name-o && mkdir O && echo o > O/o && expect 0 $B init && expect 0 $B push O || return 1
+  SBCLOUD_TEST_CLOCK_OFFSET_MS=-60000 expect 0 v pull --to V && export SBCLOUD_NAME=$name && expect 1 v push V && grep -q "can't be told.*another volume was pulled" err.txt || { fail "a note counts, though another volume was pulled into the folder, with the clock set back"; return 1; }
+}
+putback() { rm -rf T; expect 0 $B pull --to T && echo z > T/z && expect 0 $B push T; }
+stands() { # $1: a sync of V stops, with these words, and nothing is changed
+  s3 get HEAD > head.now; listing V > v.now
+  expect 1 v sync V && grep -q "$1" err.txt && cmp -s head.now <(s3 get HEAD) && cmp -s v.now <(listing V) || { cat out.txt err.txt; fail "$where: the sync goes on"; return 1; }
+}
+settled() { # then it goes on, and what somebody put back stays
+  expect 0 v sync V && [ -f V/z ] && [ -f V/mine ] && [ "$($B cat z)" = z ] || { fail "$where: z, put back by somebody, is gone again: $(ls V)"; return 1; }
+}
+itemnt17() { # what stands against a note and can pass stops the sync, and the note stays: then nothing that others have put back is taken out. (The
+             # folder is away, another volume's folders or the note can't be read, a pull that was refused)
+  needhooks || return 1
+  local how again versions id n where p
+  where="the folder was away"; note_start push && unrecorded && mv V V.away && mkdir V && expect 1 v sync V --fail-on-empty && rmdir V && mv V.away V && putback && settled || return 1
+  where="another volume's state"; note_start push && unrecorded && putback && echo x > h/.sb-cloud/other.json && stands "other.json is damaged; fix or remove it.*Run it again" && expect 1 v push V --keep-both && expect 0 v status V && grep -q "isn't gone by" err.txt && [ -f h/.sb-cloud/other.json ] && rm h/.sb-cloud/other.json && settled || return 1
+  if [ "$(id -u)" != 0 ]; then
+    where="the note"; note_start push && unrecorded && putback && p=$(ls h/.sb-cloud/*.publishing) && chmod 000 "$p" && stands "Run it again" && expect 0 v status V && grep -q "isn't gone by" err.txt && [ -f "$p" ] && chmod 600 "$p" && settled || return 1
+  fi
+  # (a version that HEAD never had is of no weight, whatever can't be read)
+  where="never published"; note_start push || return 1
+  stopat "move HEAD" push V || return 1
+  ! moved && [ -n "$(ls h/.sb-cloud/*.publishing)" ] && echo x > h/.sb-cloud/other.json && putback && expect 0 v sync V && [ ! -f V/z ] && [ -f V/mine ] || { cat out.txt err.txt; fail "$where: $(ls V)"; return 1; }
+  # (B's files in V: a z like the one that V removed is B's, and the sync doesn't take it out)
+  where="another volume's z"; note_start push && unrecorded && export SBCLOUD_NAME=$SBCLOUD_NAME-o && mkdir -p O && cp -p A/z O/z && expect 0 $B init && expect 0 $B push O && expect 0 v pull --to V && export SBCLOUD_NAME=${SBCLOUD_NAME%-o} && [ -f V/z ] && stands "can't be told" && [ -f V/z ] || return 1
+  # (a pull that had begun to write its files, and stopped with another folder in the place: V comes back with older files, and they are no changes)
+  where="a pull that began"; note_start push && rm -f h/.sb-cloud/*.json h.was/.sb-cloud/*.json && echo v2 > V/x && cp -p V/x V.was/x || return 1
+  stopat "HEAD moved" push V --force || return 1
+  [ "$(v_base)" = "$(headsnap)" ] && echo x > h/.sb-cloud/other.json || { fail "$where: the note doesn't count"; return 1; }
+  SBCLOUD_TEST_MKDIR_RACE=filled:$PWD/V v pull --rev HEAD~1 --to V > out.txt 2> err.txt && return 1
+  rm h/.sb-cloud/other.json && [ -d V.moved ] && rm -rf V && mv V.moved V && [ "$(cat V/x)" = AAAA ] || { cat err.txt; fail "$where: V has $(cat V/x)"; return 1; }
+  v sync V > out.txt 2> err.txt; [ "$($B cat x)" = v2 ] || { cat out.txt err.txt; fail "$where: older files over HEAD's"; return 1; }
+  # (one that had begun, over a record from before the push, and was killed: nothing is taken out by that record.
+  #  HEAD needs z before it for V to have removed it)
+  where="a pull that was killed"; putback && note_start push && unrecorded && putback && echo x > h/.sb-cloud/other.json && SBCLOUD_TEST_FAIL_APPLY=panic expect_fail v pull --to V && rm h/.sb-cloud/other.json || return 1
+  grep -q SBCLOUD_TEST_FAIL_APPLY err.txt && [ ! -e V/z ] && [ -z "$(ls h/.sb-cloud/*.publishing 2> /dev/null)" ] || { cat err.txt; fail "$where: it didn't get so far"; return 1; }
+  v sync V > out.txt 2> err.txt; [ "$($B cat z)" = z ] || { cat out.txt err.txt; fail "$where: z, put back by somebody, is gone again"; return 1; }
+  # (a pull and a push --force go on: they don't go by what the folder last matched)
+  where="pull and push --force"; for n in "pull --delete --to V" "push V --force"; do note_start push && unrecorded && p=$(ls h/.sb-cloud/*.publishing) && echo x > "$p" && expect 0 v $n && [ ! -e "$p" ] || return 1; done
+  # (it couldn't be read when the note was written: what came since can't be told, and it isn't "again" that helps)
+  where="unread when it was noted"; note_start push && echo x > h/.sb-cloud/other.json && cp h/.sb-cloud/other.json h.was/.sb-cloud/ || return 1
+  stopat "HEAD moved" push V || return 1
+  putback && rm h/.sb-cloud/other.json && stands "can't be told.*sb-cloud pull --to NEW" || return 1
+  # (HEAD's history can't tell; a pull into the folder is refused, and one into a path's folder; the folder is as it was, and so is what is known of it)
+  for how in whole path; do
+    where="$how, a pull that was refused"; if [ $how = whole ]; then note_start push; else note_start path; fi || return 1
+    stopat "HEAD moved" push V || return 1
+    id=$(headsnap); putback && echo "more $how" > T/d/more && expect 0 $B push T && expect 0 aged 3d $SBH forget "$SBCLOUD_NAME" --keep-last 1 --allow-orphaned-history --apply || return 1
+    p="pull --to V"; [ $how = whole ] || p="pull d --to V"
+    stands "can't be told" && SBCLOUD_TEST_FREE_BYTES=0 expect 1 v $p --rev HEAD && stands "can't be told" || return 1
+    [ $how = path ] || { SBCLOUD_TEST_FREE_BYTES=0 expect 1 v pull d --to V && stands "can't be told"; } || return 1
+  done
+  # (a push --force that loses HEAD: what couldn't be told before still can't be)
+  where="a push --force that lost HEAD"; note_start push && unrecorded && putback && echo more > T/more && expect 0 $B push T && expect 0 aged 3d $SBH forget "$SBCLOUD_NAME" --keep-last 1 --allow-orphaned-history --apply || return 1
+  rm -f lost.*; SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$PWD/lost" v push V --force > nt.out 2> nt.err & n=$!
+  waitpause "$PWD/lost" $n || { kill $n 2> /dev/null; wait $n; fail "the push never got to its pause"; return 1; }
+  echo again > T/more && expect 0 $B push T; touch lost.go; wait $n; [ $? = 3 ] || { cat nt.err; fail "the push didn't lose HEAD"; return 1; }
+  stands "can't be told"
+}
+itemnt18() { # `disk-full` in --json for a pull that finds too little room before it begins, with nothing changed, and never for what a file's name says
+  needhooks || return 1
+  expect 0 $B pull --to F && listing F > f.was && head -c 100000 /dev/urandom > A/big && expect 0 $B push A || return 1
+  for how in "pull --to N" "pull --to F" "sync F"; do
+    SBCLOUD_TEST_FREE_BYTES=0 expect 1 $SBH --json $how && [ "$(jget out.txt error)" = disk-full ] && [ -n "$(jget out.txt too_big)" ] && [ ! -e N ] && cmp -s f.was <(listing F) || { cat out.txt err.txt; fail "$how without room"; return 1; }
+  done
+  # (and the room for a note is given back by a push that is refused before it uploads)
+  head -c 5000 /dev/urandom > A/large; expect_fail $B push A --skip-larger-than 4000 --fail-on-skip && [ -z "$(ls ~/.sb-cloud/$SBCLOUD_NAME.*.publishing* 2> /dev/null)" ] || { ls ~/.sb-cloud; fail "a refused push leaves the room for its note"; return 1; }
+  expect_fail $B --json push "none (os error 28)" --plan && [ "$(jget out.txt error)" != disk-full ] || { cat out.txt; fail "a file's name makes it disk-full"; return 1; }
+}
+order() { # $1: a trace. The calls that count, one letter each: r, V's file `mine` is read; w, a file in V is written, or takes its place; s, syncfs of V's
+          # filesystem; m, of one in V; n, the note takes its place; R, the record does; o, V's filesystem is opened for syncfs, and one opened
+          # after the first `w` is `late`, not `s` (it may not be told of what failed before)
+  python3 -I - "$1" "$PWD/V" <<'EOF'
+import re, sys
+t, v = sys.argv[1:]; out = ""; good = set(); begun = {}
+for l in open(t, errors="replace"):
+    # (a call that another thread's came in between is on two lines)
+    pid, half = l.split(" ")[0], l.find(" <unfinished ...>")
+    if half >= 0:
+        # (a close counts from its first line: another thread's open may have the number again before the second)
+        if shut := re.match(r"\d+ +close\((\d+)", l): good.discard(shut[1])
+        else: begun[pid] = l[:half]
+        continue
+    if again := re.match(r"\d+ +<\.\.\. \w+ resumed>(.*)", l): l = begun.pop(pid, pid) + again[1]
+    call = re.match(r"\d+ +(\w+)\(", l)
+    if not call or "= -1" in l: continue
+    call = call[1]
+    if call.startswith("open") or call == "close":
+        fd = (re.search(r"= (\d+)<", l) if call != "close" else re.search(r"close\((\d+)", l)); fd = fd and fd[1]
+        if call != "close" and "w" not in out and "O_PATH" not in l: good.add(fd)
+        else: good.discard(fd)
+        if call == "openat" and re.search(r'/V>, "\.", ', l): out += "o"
+    elif call == "syncfs": out += "m" if "<" + v + "/mnt" in l else "s" if re.search(r"\((\d+)", l)[1] in good else "late"
+    elif call.startswith("rename"):
+        to = re.findall(r'"([^"]*)"', l)[-1]
+        out += "n" if to.endswith(".publishing") else "R" if re.search(r"/\.sb-cloud/[^/]*\.json$", to) else "w" if re.search(r"/V(/|>)", l) else ""
+    elif "write" in call and "<" + v + "/" in l.split(",")[0]: out += "w"
+    elif "read" in call and "/mine>" in l or "/mnt/" in l and "read" in call: out += "r"
+print(re.sub(r"(.)\1+", r"\1", out))
+EOF
+}
+traced() { HOME="$PWD/h" strace -f -y -e trace=openat,close,syncfs,rename,renameat,renameat2,linkat,read,pread64,readv,write,pwrite64 -o st.txt $B "$@" > out.txt 2> err.txt; }
+itemnt19() { # what a version has of the folder's files is on the disk before a note or a record says that the folder has that version: a push has read
+             # them by then, a pull and a merge have written them. When that fails, nothing is recorded. (The order of the calls; no power is cut)
+  needhooks || return 1
+  local how again versions o f
+  if command -v strace > /dev/null; then
+    note_start push && traced push V && o=$(order st.txt) && [[ $o =~ o.*r[^n]*s[^r]*n.*R ]] || { cat err.txt; fail "a push: $o"; return 1; }
+    traced push V && o=$(order st.txt) && [[ ! $o =~ s ]] || { cat err.txt; fail "a push with nothing new: $o"; return 1; }
+    rm -f h/.sb-cloud/*.json; traced push V --force && grep -q "nothing to push" out.txt && o=$(order st.txt) && [[ $o =~ s.*R ]] || { cat out.txt err.txt; fail "a folder that is HEAD's already, and wasn't recorded: $o"; return 1; }
+    rm -rf T; expect 0 $B pull --to T && echo t > T/theirs && expect 0 $B push T && traced sync V && o=$(order st.txt) && [ -f V/theirs ] && [[ $o =~ o.*w[^s]*s[^s]*R$ ]] || { cat out.txt err.txt; fail "a pull: $o"; return 1; }
+    echo t2 > T/theirs && expect 0 $B push T && echo mine2 > V/mine && traced sync V && o=$(order st.txt) && [ "$(cat V/theirs)" = t2 ] && [[ $o =~ o.*r[^n]*s[^r]*n.*R.*w.*s[^s]*R$ ]] || { cat out.txt err.txt; fail "a merge: $o"; return 1; }
+    note_start path && traced push V && o=$(order st.txt) && [[ $o =~ r[^n]*s[^r]*n.*R ]] || { cat err.txt; fail "a push of a path: $o"; return 1; }
+    if sudo -n true 2> /dev/null; then
+      # (another filesystem in the folder, at a place with a blank in its name)
+      note_start push && mkdir "V/mnt a" && sudo -n mount -t tmpfs -o size=1m,mode=700,uid=$(id -u) tmpfs "V/mnt a" && echo m > "V/mnt a/f" && traced push V; o=$(order st.txt); sudo -n umount "V/mnt a"
+      [[ $o =~ r.*sm.*n.*R ]] || { cat err.txt; fail "a push of a folder with another filesystem in it: $o"; return 1; }
+    fi
+  else echo "(nt19) without strace"; fi
+  # (it fails: HEAD, or the folder's record, stays)
+  # (5, EIO: a word of its own in --json. 28, ENOSPC: for want of room, as anywhere)
+  for f in "5 not-on-disk" "28 disk-full"; do
+    note_start push && s3 get HEAD > head.now && SBCLOUD_TEST_FAIL_SYNCFS=${f% *} expect 1 v --json push V && [ "$(jget out.txt error)" = "${f#* }" ] && grep -q "nothing was committed.*sure that the files of .* are on the disk" err.txt \
+      && cmp -s head.now <(s3 get HEAD) && [ ! -e "$(echo h/.sb-cloud/*.publishing)" ] && expect 0 v push V || { cat out.txt err.txt; fail "$f: a push whose files don't get to the disk"; return 1; }
+    expect 0 $B sync A && echo "a $f" > A/x && expect 0 $B push A && SBCLOUD_TEST_FAIL_SYNCFS=${f% *} expect 1 v --json sync V && [ "$(jget out.txt error)" = "${f#* }" ] && grep -q "isn't recorded as synced.*into a new folder" err.txt \
+      && [ "$(v_base)" != "$(headsnap)" ] && expect 0 v sync V && [ "$(v_base)" = "$(headsnap)" ] && [ "$(cat V/x)" = "a $f" ] || { cat out.txt err.txt; fail "$f: a pull whose files don't get to the disk"; return 1; }
+  done
+  # (and where the folder becomes another version's without a push or a pull: it holds HEAD's files already, or its path didn't change)
+  rm -f h/.sb-cloud/*.json; SBCLOUD_TEST_FAIL_SYNCFS=5 expect 1 v push V --force && [ ! -e h/.sb-cloud/"$SBCLOUD_NAME".json ] && expect 0 v push V --force && [ "$(v_base)" = "$(headsnap)" ] || { cat out.txt err.txt; fail "a folder that is HEAD's already"; return 1; }
+  note_start path && expect 0 v push V && expect 0 $B sync A && echo a3 > A/beside && expect 0 $B push A && expect 0 v sync V && echo a4 > A/beside && expect 0 $B push A && cp h/.sb-cloud/"$SBCLOUD_NAME".json rec.was || return 1
+  SBCLOUD_TEST_FAIL_SYNCFS=5 expect 1 v sync V && ! grep -q "into a new folder" err.txt && cmp -s rec.was h/.sb-cloud/"$SBCLOUD_NAME".json && SBCLOUD_TEST_FAIL_SYNCFS=5 expect 1 v push V && cmp -s rec.was h/.sb-cloud/"$SBCLOUD_NAME".json \
+    && expect 0 v sync V && ! cmp -s rec.was h/.sb-cloud/"$SBCLOUD_NAME".json || { cat out.txt err.txt; fail "a path that HEAD changed beside"; return 1; }
+  # (a path's folder that its owner may not enter, or not read, is pulled into all the same: the pull gives it the rights first)
+  for f in 600 300 000; do
+    rm -rf N && expect 0 $B pull d --to N && echo "more $f" > A/d/more && expect 0 $B push A && chmod $f N && expect 0 $B pull d --to N && [ "$(cat N/more)" = "more $f" ] || { chmod 700 N; cat out.txt err.txt; fail "a path's folder with the mode $f"; return 1; }
+  done
+}
+itemlk6() { # damaged data in the store, or in the client's cache: a comparison with a version never takes what it can't load for "not there".
+            # Every pack with folders damaged in turn, HEAD at the folder's version and moved: the same answer as before, or an error
+  needhooks && readsfail_start || return 1
+  local cmds=("status S" "status V" "push V --plan" "sync V --plan" "sync S --plan") at where f i rc stopped key
+  # (hc: the home with a cache that works)
+  rm hm/.cache/rustic && cp -a hm hc && : > hm/.cache/rustic || return 1
+  spoil() { python3 -I -c 'import sys; b=open(sys.argv[1],"rb").read(); open(sys.argv[1],"wb").write(bytes(x^255 for x in b))' "$1"; }
+  for at in same moved; do
+    # (more files where V and S have some, so that HEAD's folders are others than theirs)
+    [ $at = same ] || { expect 0 $B sync A && echo more > A/p/more && echo more > A/d/more && expect 0 $B push A; } || return 1
+    for i in ${!cmds[@]}; do HOME="$PWD/hc" $SBH ${cmds[i]} > good.$i 2> lk.err; echo $? > rc.$i; done
+    for where in store cache; do
+      stopped=()
+      for f in $(cd hc/.cache/rustic && find . -path '*/data/*' -type f); do
+        key=repo/data/$(basename "$(dirname "$f")")/$(basename "$f")
+        [ $where = cache ] || { s3 get $key > pack.was && cp pack.was pack.bad && spoil pack.bad && s3 put $key pack.bad; } || return 1
+        for i in ${!cmds[@]}; do
+          rm -rf h1; if [ $where = store ]; then cp -a hm h1; else cp -a hc h1 && spoil "h1/.cache/rustic/$f"; fi || return 1
+          HOME="$PWD/h1" $SBH ${cmds[i]} > lk.out 2> lk.err; rc=$?
+          if [ $rc = 1 ] && [ "$(cat rc.$i)" != 1 ]; then
+            ! grep -Eq "someone changed|both changed|is gone from HEAD" lk.err || { fail "$at, $where, ${cmds[i]}: $(cat lk.err)"; return 1; }
+            # (and no line of the log is shown, unless it is asked for. What stops doesn't hang on that)
+            ! grep -q "WARN" lk.err && { SBCLOUD_LOG=info HOME="$PWD/h1" $SBH ${cmds[i]} > lk.out 2> lk.err; [ $? = 1 ] && grep -q " \[INFO\] " lk.err; } || { fail "$at, $where, ${cmds[i]}, with $f damaged, and SBCLOUD_LOG: $(cat lk.err)"; return 1; }
+            stopped[i]=$((${stopped[i]:-0} + 1))
+          else
+            [ $rc = "$(cat rc.$i)" ] && cmp -s good.$i lk.out || { fail "$at, $where, ${cmds[i]}, with $f damaged, exited $rc (was $(cat rc.$i)) and says: $(diff good.$i lk.out; tail -n 2 lk.err)"; return 1; }
+          fi
+        done
+        [ $where = cache ] || s3 put $key pack.was || return 1
+      done
+      echo "(lk6) HEAD $at, $where: stopped with $(for i in ${!cmds[@]}; do echo -n "${cmds[i]}: ${stopped[i]:-0}, "; done)of $(cd hc/.cache/rustic && find . -path '*/data/*' -type f | wc -l) packs"
+      # (each of them needs some pack, but for a push of a folder that HEAD has moved on from: it is refused before it reads any)
+      for i in ${!cmds[@]}; do [ "${stopped[i]:-0}" -ge 1 ] || [ "$(cat rc.$i)" = 3 ] || { fail "$at, $where: ${cmds[i]} never stopped"; return 1; }; done
+    done
+  done
+}
+itemlk4() { # a read of a pack whose connection drops, and that is answered when it is made again, isn't a failed one: the same answers
+  needhooks && readsfail_start || return 1
+  grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS" || { echo "(lk4) needs a local S3 server: skipped"; return 77; }
+  local how n
+  for how in "status S" "status V" "push V --plan"; do
+    rm -rf h1 && cp -a hm h1 && HOME="$PWD/h1" expect 0 $SBH $how && cp out.txt lk.good || return 1
+    for n in $(seq 0 99); do
+      rm -rf h1 && cp -a hm h1 && HOME="$PWD/h1" dropped 1 p $n 0 $how || return 1
+      grep -q "p dropped" dropper.seen || break
+      cmp -s lk.good out.txt || { fail "$how, read $((n + 1)) dropped once, says: $(cat out.txt)"; return 1; }
+    done
+    [ $n -ge 5 ] && [ $n -lt 99 ] || { fail "$how: only $n reads dropped, or it never ended"; return 1; }
+    echo "(lk4) $how: each of its $n reads dropped once"
+  done
+}
+
 itemxc1() { # a command ends with its own exit code each time, though threads of the network client still run by then (a refused one aborted,
             # 134, in up to half of such runs): 160 pushes that have to end with 5, eight at a time; then 40 that succeed
   local rc
@@ -8932,7 +9532,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 sx1 sx2 sx3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 sx1 sx2 sx3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -8944,4 +9544,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 sx1 sx2 sx3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 sx1 sx2 sx3})"

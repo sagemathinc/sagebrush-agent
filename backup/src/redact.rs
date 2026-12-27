@@ -150,10 +150,13 @@ mod scrub_or_tests {
         register("HELDsecret-77q");
         let free = (0..100).map(|_| scrub_or("a HELDsecret-77q b", "F")).find(|s| s != "F");
         assert_eq!(free.as_deref(), Some("a [redacted] b"));
-        let t0 = std::time::Instant::now();
-        let got = with_secrets_held(|| scrub_or("a HELDsecret-77q b", "FALLBACK"));
+        // (timed from when this thread has the lock: it may have to wait for another test's first)
+        let (got, took) = with_secrets_held(|| {
+            let t0 = std::time::Instant::now();
+            (scrub_or("a HELDsecret-77q b", "FALLBACK"), t0.elapsed())
+        });
         assert_eq!(got, "FALLBACK");
-        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "gave up promptly");
+        assert!(took < std::time::Duration::from_secs(2), "gave up promptly, not after {took:?}");
     }
 }
 

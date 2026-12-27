@@ -9471,7 +9471,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
         // (planned dry, then checked, then the planner's changes made: see space_or_refuse)
         let plan = repo.prepare_restore(ropts, ls.clone(), dest, true).map_err(|e| dest.said("", e))?;
         let r = (restore_counts(&plan), plan.restore_size);
-        space_or_refuse(space_at, plan.restore_size, dry, out)?;
+        space_or_refuse(space_at, plan.restore_size.saturating_add(plan.anew_size), dry, out)?;
         if !dry {
             first_write()?;
             if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_APPLY") {
@@ -9534,7 +9534,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
         out.put("verify_all", why);
     }
     let r = (restore_counts(&plan), plan.restore_size);
-    space_or_refuse(space_at, plan.restore_size, dry, out)?;
+    space_or_refuse(space_at, plan.restore_size.saturating_add(plan.anew_size), dry, out)?;
     if dry {
         return Ok((r.0, r.1, None));
     }

@@ -5079,15 +5079,17 @@ itemsx1() { # `stale_reason` with --json, on every way out of a refused publish:
   [ $rc = 3 ] && [ "$(jget sx.json stale_reason)" = moved ] || { fail "a push of a folder that is behind exited $rc with '$(jget sx.json stale_reason)'"; return 1; }
   # (rm while Q pushes: it loses the compare-and-swap; and with the pack it wrote deleted as well, it is refused before that,
   #  and HEAD at another version still says `moved`)
-  for how in lost gone; do
-    before=$(packs) || return 1; rm -f "$hook".*
-    SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json rm both > sx.json 2> sx.err & pid=$!
+  # (`old`: too old as well, which stays `age`: the command run again says what else there is)
+  for how in lost gone old; do
+    before=$(packs) || return 1; rm -f "$hook".*; echo 0s > "$shift"; want=moved
+    SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json rm both > sx.json 2> sx.err & pid=$!
     pack=$(pausedpack "$hook" $pid "$before") || { kill $pid 2>/dev/null; wait $pid; fail "(rm, $how) $(tail -n 2 sx.err)"; return 1; }
     echo $how > Q/$how; HOME="$hm" expect 0 $B push Q || { touch "$hook.go"; wait $pid; return 1; }
-    [ $how = lost ] || s3 delete "$pack" || { touch "$hook.go"; wait $pid; fail "the pack couldn't be removed"; return 1; }
+    [ $how != old ] || { want=age; echo 3d > "$shift"; }
+    [ $how != gone ] || s3 delete "$pack" || { touch "$hook.go"; wait $pid; fail "the pack couldn't be removed"; return 1; }
     touch "$hook.go"; wait $pid; rc=$?
-    [ $rc = 3 ] && [ "$(jget sx.json stale_reason)" = moved ] || { tail -n 3 sx.err; fail "(rm, $how) exited $rc with '$(jget sx.json stale_reason)', wanted 3 and moved"; return 1; }
-    [ $how = lost ] || grep -q "aren't stored as written" sx.err || { tail -n 3 sx.err; fail "(rm, gone) wasn't refused for its pack"; return 1; }
+    [ $rc = 3 ] && [ "$(jget sx.json stale_reason)" = $want ] || { tail -n 3 sx.err; fail "(rm, $how) exited $rc with '$(jget sx.json stale_reason)', wanted 3 and $want"; return 1; }
+    [ $how != gone ] || grep -q "aren't stored as written" sx.err || { tail -n 3 sx.err; fail "(rm, gone) wasn't refused for its pack"; return 1; }
   done
   # (and the sub-path: Q changes d)
   echo theirs > Q/d/f; HOME="$hm" expect 0 $B push Q || return 1
@@ -5127,11 +5129,11 @@ itemsx2() { # `stale_reason` says what the command has seen: a publish that may 
   local hook="$PWD/pause-lh" hm="$PWD/other/home" how want says rc pid v h1 h2 p1 p2 id shift="$PWD/shift"
   mkdir -p "$hm" && chmod 700 "$hm" && pushes 3 && HOME="$hm" expect 0 $B pull --to Q || return 1
   # (HEAD's index list is written anew once, and before the push looks again something else happens. `last`: at every try, and somebody pushes
-  #  right before the push gives up)
-  for how in own loaded snapshot unknown theirs nohead last; do
+  #  right before the push gives up; `blind`: the same, and HEAD can't be read then)
+  for how in own loaded snapshot unknown theirs nohead last blind; do
     echo "$how" > "A/$how"; rm -f "$hook".*; s3 list repo/index/ | sort > ix0; s3 list repo/snapshots/ | sort > sn0
-    v="once SBCLOUD_TEST_PAUSE_LOST_HEAD"; [ $how != last ] || v="always SBCLOUD_TEST_PAUSE_LAST_LOST_HEAD"
-    env SBCLOUD_TEST_INDEX_ONLY_REWRITE=$v="$hook" $SBH --json push A > sx.json 2> sx.err & pid=$!
+    v="once SBCLOUD_TEST_PAUSE_LOST_HEAD"; [[ $how != last && $how != blind ]] || v="always SBCLOUD_TEST_PAUSE_LAST_LOST_HEAD"
+    env SBCLOUD_TEST_HEAD_UNREADABLE="$PWD/unread" SBCLOUD_TEST_INDEX_ONLY_REWRITE=$v="$hook" $SBH --json push A > sx.json 2> sx.err & pid=$!
     waitpause "$hook" $pid || { kill $pid 2> /dev/null; wait $pid; fail "($how) the push didn't lose HEAD: $(tail -n 2 sx.err)"; return 1; }
     want=other; s3 get HEAD > head.was || return 1
     case $how in
@@ -5140,17 +5142,20 @@ itemsx2() { # `stale_reason` says what the command has seen: a publish that may 
       snapshot) says="is gone"; id=$(comm -13 sn0 <(s3 list repo/snapshots/ | sort) | head -1 | sed 's# .*##; s#.*/##'); [ -n "$id" ] && s3 delete "repo/snapshots/$id" ;;
       unknown) says="aren't known" ;; # (the push before this one stopped, so this one resumes it)
       theirs|last) says="someone pushed first" want=moved; [ $how = theirs ] || says="giving up"; HOME="$hm" expect 0 $B sync Q && echo t > Q/t && HOME="$hm" expect 0 $B push Q ;;
+      blind) says="giving up"; touch unread ;;
       nohead) says="HEAD is missing" want=; s3 delete HEAD ;; # (a HEAD problem, exit 5, as for every command)
     esac || { touch "$hook.go"; wait $pid; fail "($how) couldn't be set up"; return 1; }
-    touch "$hook.go"; wait $pid; rc=$?
+    touch "$hook.go"; wait $pid; rc=$?; rm -f unread
     case $how in loaded|nohead) s3 put HEAD head.was || return 1 ;; esac
     if [ -n "$want" ]; then sxreason sx.json $want; else [ $rc = 5 ] && [ "$(jget sx.json error)" = head ] && noreason sx.json; fi && grep -qF "$says" sx.err || { fail "($how) said: $(tail -n 3 sx.err)"; return 1; }
     [ "$want" = moved ] || ! grep -q "someone pushed first" sx.err || { fail "($how) says that someone pushed"; return 1; }
-    [ $how != snapshot ] || ! grep -q "is stored" sx.err || { fail "($how) says that a snapshot that is gone is stored: $(tail -n 3 sx.err)"; return 1; }
+    case $how in last) grep -q "Run sync" sx.err ;; own|blind) grep -q "Push again" sx.err ;; esac || { fail "($how) gives the wrong advice: $(tail -n 3 sx.err)"; return 1; }
+    case $how in snapshot) ! grep -q "is stored" sx.err ;; nohead) ;; *) grep -q "is stored but is not HEAD" sx.err ;; esac || { fail "($how) says the wrong thing of its snapshot: $(tail -n 3 sx.err)"; return 1; }
     [ $how = snapshot ] || expect 0 $B sync A || return 1
   done
   # (first pushes whose index files are gone by the time they would publish: another one is there, or none)
-  for how in won alone; do
+  # (`bare`: its own version is gone as well, and isn't said to be stored)
+  for how in won alone bare; do
     v=$SBCLOUD_NAME-$how h1="$PWD/p1-$how" h2="$PWD/p2-$how"; mkdir -p F1 F2 && echo one > F1/one && echo two > F2/two
     SBCLOUD_NAME=$v expect 0 $B init || return 1
     HOME="$hm" SBCLOUD_NAME=$v SBCLOUD_TEST_PAUSE_BEFORE_SNAPSHOT="$h1" $SBH push F1 > f1.out 2>&1 & p1=$!
@@ -5163,20 +5168,51 @@ itemsx2() { # `stale_reason` says what the command has seen: a publish that may 
       SBCLOUD_NAME=$v s3 get HEAD | python3 -I -c 'import json,sys; print("\n".join(json.load(sys.stdin)["index"]))' > named
     fi
     for id in $(SBCLOUD_NAME=$v s3 list repo/index/ | sed 's# .*##; s#.*/##' | grep -vxFf named); do SBCLOUD_NAME=$v s3 delete "repo/index/$id" || { kill $p1 $p2 2> /dev/null; return 1; }; done
+    [ $how != bare ] || for id in $(SBCLOUD_NAME=$v s3 list repo/snapshots/ | sed 's# .*##; s#.*/##'); do SBCLOUD_NAME=$v s3 delete "repo/snapshots/$id" || { kill $p1 $p2 2> /dev/null; return 1; }; done
     touch "$h2.go"; wait $p2; rc=$?
     [ $how = won ] || { kill $p1; wait $p1 2> /dev/null; }
     sxreason sx.json $want && grep -q "empty index list" sx.err || { fail "($how) said: $(tail -n 3 sx.err)"; return 1; }
+    if [ $how = bare ]; then ! grep -q "is stored" sx.err; else grep -q "is stored but is not HEAD" sx.err; fi || { fail "($how) says the wrong thing of its snapshot: $(tail -n 3 sx.err)"; return 1; }
   done
   # (a first push that is too old: its version is there, and no HEAD, as the README says)
   v=$SBCLOUD_NAME-old how=old; SBCLOUD_NAME=$v expect 0 $B init || return 1
   echo 0s > "$shift"; rm -f "$hook".*
-  SBCLOUD_NAME=$v SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json push F1 > sx.json 2> sx.err & pid=$!
+  SBCLOUD_NAME=$v SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE="$shift" SBCLOUD_TEST_PAUSE_BEFORE_INDEX="$hook" $SBH --json --progress push F1 > sx.json 2> sx.err & pid=$!
   waitpause "$hook" $pid || { kill $pid 2> /dev/null; wait $pid; fail "the first push never paused"; return 1; }
   echo 3d > "$shift"; touch "$hook.go"; wait $pid; rc=$?; sxreason sx.json age || return 1
+  grep '"phase":"done"' sx.err > done.json && ! grep -q '"head"' done.json || { fail "the last line of a first push that stopped: $(tail -n 2 sx.err)"; return 1; }
   SBCLOUD_NAME=$v $B --json push F1 > sx.json 2> sx.err; rc=$?
   [ $rc = 5 ] && [ "$(jget sx.json error)" = head ] && noreason sx.json || { fail "the push after it exited $rc: $(cat sx.json)"; return 1; }
   SBCLOUD_NAME=$v expect 1 $B repair-head --apply && id=$(SBCLOUD_NAME=$v s3 list repo/snapshots/ | sed 's# .*##; s#.*/##') && grep -q "choose one of $id" err.txt || { fail "repair-head doesn't name the version to choose: $(cat err.txt)"; return 1; }
   SBCLOUD_NAME=$v expect 0 $B repair-head --apply --snapshot "$id" && SBCLOUD_NAME=$v expect 0 $B sync F1 && SBCLOUD_NAME=$v expect 0 $B push F1 || return 1
+  # (the last progress line names the HEAD a refused push began from, and none for a refused repair-head, as the README says)
+  echo Q > Q/pl && HOME="$hm" expect 0 $B sync Q && $B --json --progress push A > sx.json 2> sx.err; rc=$?; how="behind"; id=$(gen_n)
+  sxreason sx.json moved && [ "$(grep '"phase":"done"' sx.err | python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["head"]["generation"])')" = "$id" ] || { fail "the last line of a push that is behind: $(tail -n 2 sx.err)"; return 1; }
+  $B --json --progress repair-head --apply --expect-head nope > sx.json 2> sx.err; rc=$?
+  [ $rc = 3 ] && [ "$(jget sx.json error)" = head_changed ] && grep '"phase":"done"' sx.err > done.json && ! grep -q '"head"' done.json || { fail "the last line of a refused repair-head (exit $rc): $(tail -n 2 sx.err)"; return 1; }
+  # (a push that loses HEAD, when the snapshot of the version it began from is gone by then: HEAD names another one, which is there. When
+  #  that one is gone too, it is a HEAD problem, and it names the new one)
+  for how in "its old version gone" "both versions gone"; do
+    expect 0 $B sync A && HOME="$hm" expect 0 $B sync Q && echo "$how" > A/lost && id=$(headsnap) && rm -f "$hook".* || return 1
+    SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$hook" $SBH --json push A > sx.json 2> sx.err & pid=$!
+    waitpause "$hook" $pid && echo "$how" > Q/t3 && HOME="$hm" expect 0 $B push Q && v=$(headsnap) && s3 get "repo/snapshots/$id" > snap.was && s3 get "repo/snapshots/$v" > snap.new && s3 delete "repo/snapshots/$id" || { touch "$hook.go"; wait $pid; fail "($how) couldn't be set up"; return 1; }
+    [ "$how" != "both versions gone" ] || s3 delete "repo/snapshots/$v" || { touch "$hook.go"; wait $pid; return 1; }
+    touch "$hook.go"; wait $pid; rc=$?; s3 put "repo/snapshots/$id" snap.was && s3 put "repo/snapshots/$v" snap.new || return 1
+    if [ "$how" = "both versions gone" ]; then [ $rc = 5 ] && [ "$(jget sx.json error)" = head ] && noreason sx.json && grep -q "names snapshot ${v:0:8}" sx.err || { fail "($how) exited $rc: $(tail -n 2 sx.err)"; return 1; }
+    else sxreason sx.json moved || return 1; fi
+    expect 0 $B sync A || return 1
+  done
+  # (`status` alone, when another version became HEAD just after it had read it, and the old one's snapshot is gone: it says the new one)
+  HOME="$hm" expect 0 $B sync Q && echo st > Q/st && id=$(headsnap) && rm -f "$hook".* || return 1
+  SBCLOUD_TEST_PAUSE_STATUS="$hook" $SBH --json --progress status > sx.json 2> sx.err & pid=$!
+  waitpause "$hook" $pid && HOME="$hm" expect 0 $B push Q && v=$(headsnap) && s3 get "repo/snapshots/$id" > snap.was && s3 delete "repo/snapshots/$id" || { touch "$hook.go"; wait $pid; fail "(status) couldn't be set up"; return 1; }
+  touch "$hook.go"; wait $pid; rc=$?; s3 put "repo/snapshots/$id" snap.was || return 1
+  [ $rc = 0 ] && [ "$(jget sx.json head.snapshot)" = "$v" ] && grep '"phase":"done"' sx.err | grep -q "$v" || { fail "status, when HEAD was replaced, exited $rc: $(cat sx.json; tail -n 2 sx.err)"; return 1; }
+  # (and when the snapshot of the HEAD that is there is gone, a HEAD problem, with that HEAD in the answer)
+  s3 get "repo/snapshots/$v" > snap.new && s3 delete "repo/snapshots/$v" || return 1
+  $B --json status > sx.json 2> sx.err; rc=$?; s3 put "repo/snapshots/$v" snap.new || return 1
+  [ $rc = 5 ] && [ "$(jget sx.json error)" = head ] && [ "$(jget sx.json head.snapshot)" = "$v" ] || { fail "status of a HEAD whose snapshot is gone exited $rc: $(cat sx.json)"; return 1; }
+  expect 0 $B sync A || return 1
   # (a push from an older version, when the newer one's snapshot is gone: that is a HEAD problem, and the stop's reason goes)
   HOME="$hm" expect 0 $B sync Q && echo t2 > Q/t2 && HOME="$hm" expect 0 $B push Q && echo mine > A/mine && id=$(headsnap) && s3 get "repo/snapshots/$id" > snap.was && s3 delete "repo/snapshots/$id" || return 1
   $B --json push A > sx.json 2> sx.err; rc=$?; s3 put "repo/snapshots/$id" snap.was || return 1
@@ -5184,12 +5220,13 @@ itemsx2() { # `stale_reason` says what the command has seen: a publish that may 
   expect 0 $B sync A || return 1
 }
 itemsx3() { # a prune that can't read HEAD again at some point stops there, with nothing more deleted: `stale_reason` is `other`, and no line says that
-            # HEAD moved. (AFTER_HEAD_REWRITE comes after the prune's own write of HEAD; a push at that point is seen, and says `moved`)
+            # HEAD moved. (AFTER_HEAD_REWRITE comes after the prune's own write of HEAD; a push at that point is seen, and says `moved`, and so
+            # is a HEAD that is gone). What it kept for that is counted as `head-unread` or `head-moved`
   needhooks || return 1
   local hook="$PWD/pause-lh" how want rc pid v point before id
   pushes 3 || return 1
-  for point in idle AFTER_PLAN AFTER_TOMBSTONES AFTER_BASES_REREAD BEFORE_INDEX_DELETES BEFORE_PACK_DELETES AFTER_HEAD_REWRITE AFTER_RELIST push; do
-    how="prune, $point"; v=$point; [ $point != push ] || v=AFTER_HEAD_REWRITE
+  for point in idle AFTER_PLAN AFTER_TOMBSTONES AFTER_BASES_REREAD BEFORE_INDEX_DELETES BEFORE_PACK_DELETES AFTER_HEAD_REWRITE AFTER_RELIST push gone; do
+    how="prune, $point"; v=$point; [[ $point != push && $point != gone ]] || v=AFTER_HEAD_REWRITE
     if [ $point = idle ]; then # (one with nothing left to do, so HEAD's list stays as it is)
       v=BEFORE_PACK_DELETES; expect 0 $B forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
       for id in 1 2 3; do expect 0 aged 3d $SBH --json prune "$SBCLOUD_NAME" --immediate --no-push-in-flight --apply || return 1; [ "$(jget out.txt prune_result.head_index_updated)" = True ] || break; done
@@ -5200,9 +5237,17 @@ itemsx3() { # a prune that can't read HEAD again at some point stops there, with
     before=$(packs); rm -f "$hook".* unread
     env "SBCLOUD_TEST_PAUSE_$v=$hook" SBCLOUD_TEST_HEAD_UNREADABLE="$PWD/unread" SBCLOUD_TEST_SERVER_CLOCK_SHIFT=3d $SBH --json prune "$SBCLOUD_NAME" --immediate --no-push-in-flight --apply > sx.json 2> sx.err & pid=$!
     waitpause "$hook" $pid || { kill $pid 2> /dev/null; wait $pid; fail "($how) never got there: $(tail -n 2 sx.err)"; return 1; }
-    if [ $point = push ]; then want=moved; echo p > A/p; expect 0 $B push A || { touch "$hook.go"; wait $pid; return 1; }; else want=other; touch unread; fi
-    touch "$hook.go"; wait $pid; rc=$?; rm -f unread
+    case $point in
+      push) want=moved; echo p > A/p; expect 0 $B push A || { touch "$hook.go"; wait $pid; return 1; } ;;
+      gone) want=moved; s3 get HEAD > head.was && s3 delete HEAD || { touch "$hook.go"; wait $pid; return 1; } ;;
+      *) want=other; touch unread ;;
+    esac
+    touch "$hook.go"; wait $pid; rc=$?; rm -f unread; [ $point != gone ] || s3 put HEAD head.was || return 1
     sxreason sx.json $want || return 1
+    case $point in
+      BEFORE_INDEX_DELETES|BEFORE_PACK_DELETES|AFTER_RELIST) grep -q '"head-unread"' sx.json && ! grep -q '"head-moved"' sx.json ;;
+      push|gone) grep -q '"head-moved"' sx.json && ! grep -q '"head-unread"' sx.json ;;
+    esac || { fail "($how) counts what it kept under another reason: $(cat sx.json)"; return 1; }
     [ $point != idle ] || [ "$(jget sx.json prune_result.head_index_updated)" != True ] || { fail "($how) wrote HEAD's list anew"; return 1; }
     if [ $want = other ]; then grep -q "HEAD couldn't be read again" sx.err && ! grep -q "HEAD moved" sx.err; else grep -q "HEAD moved while" sx.err; fi || { fail "($how) said: $(tail -n 3 sx.err)"; return 1; }
     [ -z "$(comm -13 <(packs) <(echo "$before"))" ] || { fail "($how) a pack is gone"; return 1; }

@@ -379,6 +379,17 @@ struct GateState {
     index_kept: BTreeMap<&'static str, u64>,
 }
 
+impl GateState {
+    /// Why something is kept once `head_moved` is set.
+    fn head_stop(&self) -> &'static str {
+        match self.head_moved {
+            Some(StaleReason::Moved) => "head-moved",
+            _ if self.no_list => "no-index-list",
+            _ => "head-unread",
+        }
+    }
+}
+
 impl Gate {
     fn create_only(&self, tpe: FileType, id: &Id, content: BytesList) -> RusticResult<()> {
         let key = repo_key(tpe, &id.to_hex()).expect("a pack or index");
@@ -407,7 +418,8 @@ impl Gate {
         };
         let mut st = self.st.lock().unwrap();
         if st.head_moved.is_some() {
-            self.keep(&mut st, kind, &key, "head-moved");
+            let why = st.head_stop();
+            self.keep(&mut st, kind, &key, why);
             return Ok(());
         }
         // (HEAD re-read before the first index file is deleted: a push that moved it meanwhile may use what was
@@ -417,7 +429,8 @@ impl Gate {
             test_pause("SBCLOUD_TEST_PAUSE_BEFORE_INDEX_DELETES");
             st.head_moved = head_changed(&self.op, &self.head_etag);
             if st.head_moved.is_some() {
-                self.keep(&mut st, kind, &key, "head-moved");
+                let why = st.head_stop();
+                self.keep(&mut st, kind, &key, why);
                 return Ok(());
             }
         }
@@ -632,7 +645,8 @@ impl Gate {
             }
             if st.head_moved.is_some() {
                 st.deleted_index.remove(&hex);
-                self.keep(&mut st, "index", &key, "head-moved");
+                let why = st.head_stop();
+                self.keep(&mut st, "index", &key, why);
                 continue;
             }
             // (the lease checked (renewed) right before EVERY index delete too)
@@ -708,7 +722,8 @@ impl Gate {
             if st.lease_lost {
                 self.keep(&mut st, "pack", &key, "lease-lost");
             } else if st.head_moved.is_some() {
-                self.keep(&mut st, "pack", &key, "head-moved");
+                let why = st.head_stop();
+                self.keep(&mut st, "pack", &key, why);
             } else if keep_all {
                 self.keep(&mut st, "pack", &key, "index-unread");
             } else if named_after.contains(&hex) {

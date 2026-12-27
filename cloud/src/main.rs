@@ -1071,13 +1071,26 @@ fn read_head(op: &opendal::Operator, repo_dir: &str, committed: impl FnOnce() ->
 }
 
 /// Whether the volume holds a snapshot that isn't [`incomplete`]: one a push committed, or meant to. A snapshot that
-/// can't be read counts as one (the safe answer: HEAD is then a problem, and repair-head reports what it finds).
+/// can't be read counts as one (the safe answer: HEAD is then a problem, and repair-head reports what it finds). Not, for a push from a
+/// folder whose mark says that the volume had no HEAD, those that this very folder's pushes have stored ([`OWN`]).
 fn committed_snapshots(c: &Conf) -> Result<bool> {
     let repo = c.open()?;
+    let own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(match repo.get_all_snapshots() {
-        Ok(v) => v.iter().any(|x| !incomplete(x)),
+        Ok(v) => v.iter().any(|x| !incomplete(x) && !own.as_ref().is_some_and(|m| m.stored_it(x))),
         Err(_) => true,
     })
+}
+
+/// For a push of a marked folder whose volume had no HEAD: that mark. It goes on without a HEAD although versions are stored ([`read_head`]), if
+/// each of them is one that a push of this very folder has stored. Its first push stores its version, and then the disk doesn't say that it
+/// has the files: without this no later push would get to HEAD, not even the last one of the folder. Another version, or one that can't be
+/// read, stays a person's to decide. (HEAD is still made only if there is none.)
+static OWN: std::sync::Mutex<Option<Mark>> = std::sync::Mutex::new(None);
+
+fn know_own(c: &Conf, dir: &Path) {
+    let mark = std::fs::canonicalize(dir).ok().and_then(|dir| mark_of(c, &dir)).filter(|m| m.had == Some(Was::NoHead));
+    *OWN.lock().unwrap_or_else(|e| e.into_inner()) = mark;
 }
 
 /// The longest that a request for one of the volume's small objects may take, HEAD's too: enough for a HEAD of 100 MB (more
@@ -2165,6 +2178,12 @@ fn set_state(c: &Conf, dir: &Path, f: FolderState) -> Result<()> {
     set_state_of(c, dir, None, f)
 }
 
+fn random_name() -> String {
+    let mut b = [0u8; 16];
+    let _ = std::fs::File::open("/dev/urandom").and_then(|mut r| { use std::io::Read; r.read_exact(&mut b) });
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// [`set_state`]; with `here`, only while no other folder is at its path, looked at once more under the state's lock (one that is
 /// gone is recorded: a sync refuses it as that).
 fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState) -> Result<()> {
@@ -2174,11 +2193,7 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     private_dir(p.parent().unwrap())?;
     let client = load_state_at(&state_path(c))?.get(&key).map(|o| o.client.clone()).filter(|x| !x.is_empty());
     // (an entry that was taken out for a pull keeps its own id, so its record in the registry is replaced, not added to)
-    f.client = client.or_else(|| Some(std::mem::take(&mut f.client)).filter(|x| !x.is_empty())).unwrap_or_else(|| {
-        let mut b = [0u8; 16];
-        let _ = std::fs::File::open("/dev/urandom").and_then(|mut r| { use std::io::Read; r.read_exact(&mut b) });
-        b.iter().map(|x| format!("{x:02x}")).collect()
-    });
+    f.client = client.or_else(|| Some(std::mem::take(&mut f.client)).filter(|x| !x.is_empty())).unwrap_or_else(random_name);
     // (a browser volume has no base registry here, and a sub-path folder registers the snapshot its subtree last
     //  matched, with its prefix (#899 part 2), or nothing before its pull finished. The registry is written before the
     //  lock is taken, so no network call holds it)
@@ -2231,14 +2246,21 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     if here.is_some_and(other_there) {
         return Err(Other.into());
     }
-    f.stamp = Some(index::now_ns());
     let has_base = if is_partial(&f) { f.prefix_base.is_some() } else { !f.base.is_empty() };
+    if has_base {
+        // (nothing in a folder that is marked takes that away: every command has looked before)
+        trusted(c, dir)?;
+    }
+    f.stamp = Some(index::now_ns());
     st.insert(key, serde_json::to_value(f)?);
     write_states(&p, &st)?;
     // (a mark that a pull has begun doesn't: the entry can be put back as it was, and then the note says what it said)
     if has_base {
         drop_note(c, dir);
-        let _ = std::fs::remove_file(unsure_path(c, dir));
+        // (what is left there is of another folder, one that was at this place before. One that is gone may come back)
+        if dir.exists() {
+            let _ = std::fs::remove_file(mark_path(c, dir));
+        }
     }
     test_step("recorded");
     Ok(())
@@ -2311,8 +2333,8 @@ fn note_path(c: &Conf, dir: &Path) -> PathBuf {
     state_path(c).with_extension(format!("{}{NOTE}", folder_id(dir)))
 }
 
-/// A note as it is written: a line with the SHA-256 of the rest, and the rest.
-fn note_bytes(n: &Publishing) -> Result<Vec<u8>> {
+/// A note as it is written, a [`Publishing`] or a [`Mark`]: a line with the SHA-256 of the rest, and the rest.
+fn note_bytes<T: Serialize>(n: &T) -> Result<Vec<u8>> {
     use sha2::Digest;
     let b = serde_json::to_vec(n)?;
     let mut out = sha2::Sha256::digest(&b).iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes();
@@ -2323,6 +2345,10 @@ fn note_bytes(n: &Publishing) -> Result<Vec<u8>> {
 
 /// The note `p`; None: there is none. The error says what is wrong with it.
 fn read_note(p: &Path) -> std::result::Result<Option<Publishing>, NoteError> {
+    read_noted(p)
+}
+
+fn read_noted<T: serde::de::DeserializeOwned>(p: &Path) -> std::result::Result<Option<T>, NoteError> {
     use sha2::Digest;
     let unread = |e: std::io::Error| NoteError::Unread(e.to_string());
     match std::fs::metadata(p) {
@@ -2382,20 +2408,30 @@ impl Drop for Room {
 fn reserve_note(c: &Conf, here: &MadeDir) -> Result<Room> {
     let p = note_path(c, &here.path);
     let id = "0".repeat(64);
+    let reserve = |room: Room, len: usize| -> Result<Room> {
+        let mut f = std::fs::File::create(&room.0)?;
+        f.write_all(&vec![b' '; len])?;
+        f.sync_all()?;
+        Ok(room)
+    };
+    const NO_ROOM: &str = "there is no way to note which version this folder is about to be pushed as; nothing was uploaded";
+    // (a marked folder's push writes the mark instead)
+    if let Some(m) = going(&here.path) {
+        let at = || Some(Was::Version(id.clone()));
+        let len = note_bytes(&Mark { head_before: at(), stored_before: Some(id.clone()), word: Some(id.clone()), ..m.then.before(&id) })?.len();
+        return reserve(Room(mark_path(c, &here.path).with_extension("tmp")), len).context(NO_ROOM);
+    }
     // (the record as large as it can get: a version's id, and the path of a folder of part of the volume)
     let prefix = load_state_at(&state_path(c))?.get(&*here.path.to_string_lossy()).and_then(|f| f.prefix.clone());
     let then = FolderState { base: id.clone(), prefix_base: Some(id.clone()), prefix, ..Default::default() };
     test_step("reserve");
     let room = Room(p.with_extension("publishing-tmp"));
-    (|| -> Result<()> {
+    (|| -> Result<Room> {
         private_dir(p.parent().unwrap())?;
         stamp_entry(c, &here.path)?;
         let len = note_of(c, here, &id, u64::MAX, then)?.len();
-        let mut f = std::fs::File::create(&room.0)?;
-        f.write_all(&vec![b' '; len])?;
-        Ok(f.sync_all()?)
-    })().context("there is no way to note which version this folder is about to be pushed as; nothing was uploaded")?;
-    Ok(room)
+        reserve(room, len)
+    })().context(NO_ROOM)
 }
 
 /// `push --last-save`: the folder is given up after this push, with the disk that it is on.
@@ -2447,12 +2483,40 @@ fn disk_hangs() -> bool {
     UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).hung
 }
 
-/// Says that a push with --last-save hasn't recorded the folder, and the first thing that stood in the way.
-fn say_not_recorded(out: &mut Out) {
-    let (class, why) = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).why.take().unwrap_or(("other", String::new()));
-    say_err(&format!("sb-cloud: warning: HEAD has all of the folder, but this machine's disk doesn't, or not for certain, so the folder isn't recorded as having \
-        that version: {why}. This was its last push (--last-save): go on in a new folder, pulled from HEAD"));
+/// Says that a push hasn't recorded the folder: with --last-save the first thing that stood in the way, or that the folder is marked ([`Mark`]).
+fn say_not_recorded(dir: &Path, out: &mut Out) {
+    let mark = going(dir);
+    let why = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).why.take();
+    let (class, why) = why.unwrap_or_else(|| if mark.is_some() {
+        ("not-on-disk", "an earlier command wrote into it, and its disk didn't say that it has all of that".to_string())
+    } else {
+        ("other", String::new())
+    });
+    let (has, then) = if last_save().is_some() {
+        ("HEAD has all of the folder, but this machine's disk doesn't, or not for certain, so the folder", "This was its last push (--last-save): go on")
+    } else {
+        ("HEAD has all of the folder, but the folder", "It can't be synced any more: go on")
+    };
+    say_err(&format!("sb-cloud: warning: {has} isn't recorded as having that version: {why}. {then} in a new folder, pulled from HEAD"));
     out.put("not_recorded", serde_json::json!({"error": class, "why": why}));
+    if let Some(m) = mark.filter(|m| last_save().is_some() && m.restarted).map(|m| m.then) {
+        let head = match m.head_before {
+            Some(Was::Version(id)) => Some(id),
+            _ => None,
+        };
+        let was = match (&head, &m.stored_before) {
+            (Some(id), _) => format!("The version before it is {id}"),
+            (_, Some(id)) => format!("The volume had no HEAD before it; the last version that was stored is {id}"),
+            _ => "There was no version before it".into(),
+        };
+        say_err(&format!("sb-cloud: warning: the machine was started anew since that was written, or that can't be told: files that this push took from the folder can \
+            be old, empty or gone. {was}"));
+        let mut since = serde_json::json!({"head_before": head});
+        if let (None, Some(id)) = (head, m.stored_before) {
+            since["stored_before"] = id.into();
+        }
+        out.put("restarted_since_mark", since);
+    }
 }
 
 /// The class in `error` of a failure of this machine's own disks.
@@ -2487,9 +2551,9 @@ fn note_of(c: &Conf, here: &MadeDir, id: &str, generation: u64, mut then: Folder
     note_bytes(&Publishing { is, dir, snapshot: id.to_string(), generation, others: others_entries(c, &here.path).ok(), was, then })
 }
 
-/// Notes that the folder `here` is about to be published as `new`, after which its record is `then` (see [`Publishing`]). When this
-/// fails, HEAD must not be moved, but for a push with --last-save.
-fn note_publishing(c: &Conf, here: &MadeDir, new: &Head, then: FolderState) -> Result<Noted> {
+/// Notes that the folder `here` is about to be published as `new` in place of the version `head`, after which its record is `then` (see
+/// [`Publishing`]; for a marked folder in its [`Mark`]). When this fails, HEAD must not be moved, but for a push with --last-save.
+fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, then: FolderState) -> Result<Noted> {
     let p = note_path(c, &here.path);
     mkdir_race_hook("noted", &here.path);
     if other_there(here) {
@@ -2497,18 +2561,49 @@ fn note_publishing(c: &Conf, here: &MadeDir, new: &Head, then: FolderState) -> R
         return Err(replaced(c, here, &rel, None).context("nothing was pushed"));
     }
     mkdir_race_hook("noting", &here.path);
-    // (after the last read: what the version has of each file is there from now on. Whatever was written since is only newer)
-    if or_given_up(files_on_disk(here).context(if last_save().is_some() { "the folder's own disk" } else { "HEAD isn't moved; nothing was committed" }))?.is_none() {
-        return Ok(Noted::NotOnDisk);
+    let marked = going(&here.path);
+    // (after the last read: what the version has of each file is there from now on. Whatever was written since is only newer. What the
+    //  disk of a marked folder says changes nothing: with --last-save it is asked for whether it answers at all)
+    if marked.is_none() || last_save().is_some() {
+        let said = files_on_disk(here);
+        if let (Err(e), None) = (&said, last_save()) {
+            // (that version is stored, with what this folder has: a repair can make it HEAD, that of a volume that had none, say)
+            set_mark(c, here, e, Mark::new(here, then.prefix.clone(), had_now(c, here, head)).before(&new.snapshot));
+        }
+        let had_all = or_given_up(said.context(if last_save().is_some() { "the folder's own disk" } else { "HEAD isn't moved; nothing was committed" }))?.is_some();
+        if had_all && marked.is_none() {
+            return note_push(c, here, new, then, &p);
+        }
     }
+    // (HEAD's next version stands in the mark before it is HEAD: a push that is killed right after goes on from there)
+    let (earlier, mark) = match marked {
+        Some(m) => (m.now, m.then),
+        None => {
+            let mark = Mark::new(here, then.prefix, had_now(c, here, head));
+            (mark.clone(), mark)
+        }
+    };
+    test_step("mark");
+    let done = write_mark(c, here, &mark.before(&new.snapshot))
+        .context(if last_save().is_some() { "it couldn't be noted what was pushed" } else {
+            "HEAD isn't moved, since it couldn't be noted that this folder is about to be; nothing was committed" });
+    // (as in `note_push`)
+    if done.is_err() {
+        put_mark_back(c, here, &earlier);
+    }
+    or_given_up(done)?;
+    Ok(Noted::Marked(Box::new(earlier)))
+}
+
+fn note_push(c: &Conf, here: &MadeDir, new: &Head, then: FolderState, p: &Path) -> Result<Noted> {
     test_step("note");
-    let earlier = std::fs::read(&p).ok().filter(|_| matches!(read_note(&p), Ok(Some(_))));
+    let earlier = std::fs::read(p).ok().filter(|_| matches!(read_note(p), Ok(Some(_))));
     let done = note_of(c, here, &new.snapshot, new.generation, then)
-        .and_then(|note| write_whole(&p, &p.with_extension("publishing-tmp"), &note))
+        .and_then(|note| write_whole(p, &p.with_extension("publishing-tmp"), &note))
         .context(if last_save().is_some() { "it couldn't be noted what was pushed" } else {
             "HEAD isn't moved, since it couldn't be noted that this folder is about to be; nothing was committed" });
     // (it can be there all the same, when only the directory couldn't be synced: HEAD never was that)
-    if done.is_err() && matches!(read_note(&p), Ok(Some(n)) if n.snapshot == new.snapshot) {
+    if done.is_err() && matches!(read_note(p), Ok(Some(n)) if n.snapshot == new.snapshot) {
         unnote(c, here, earlier.as_deref());
     }
     Ok(if or_given_up(done)?.is_some() { Noted::Yes(earlier) } else { Noted::No })
@@ -2520,8 +2615,19 @@ enum Noted {
     Yes(Option<Vec<u8>>),
     /// It couldn't be written
     No,
-    /// Nor may it be: the folder's disk didn't say that it has the files
-    NotOnDisk,
+    /// The folder is marked, and isn't recorded: with the mark as it was before
+    Marked(Box<Mark>),
+}
+
+impl Noted {
+    /// The version didn't become HEAD.
+    fn undo(&self, c: &Conf, here: &MadeDir) {
+        match self {
+            Noted::Yes(earlier) => unnote(c, here, earlier.as_deref()),
+            Noted::Marked(earlier) => put_mark_back(c, here, earlier),
+            Noted::No => {}
+        }
+    }
 }
 
 /// The version that was noted didn't become HEAD: an earlier note that nothing had settled yet (see [`settle`]) is there again.
@@ -2550,6 +2656,11 @@ fn drop_note(c: &Conf, dir: &Path) {
 /// folder. (No pull's mark is there then that may still be taken back: that one has the folder's lock)
 /// Returns whether that push may be in HEAD, though this couldn't tell: then the folder's record may say an older version than the folder has.
 fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
+    // (a marked folder isn't recorded, and what is noted stays as it is)
+    if let Some(mark) = mark_of(s.c, dir) {
+        by_mark(s, dir, &mark)?;
+        return Ok(false);
+    }
     let p = note_path(s.c, dir);
     let warn = |why: String| {
         say_err(&format!("sb-cloud: warning: what an earlier push of this folder noted ({}) {why}, so it isn't gone by: if HEAD has that push, it \
@@ -2706,57 +2817,307 @@ fn files_on_disk_for(c: &Conf, here: &MadeDir, version: &str) -> Result<()> {
     if was.is_some_and(|f| if is_partial(&f) { f.prefix_base.as_deref() == Some(version) } else { f.base == version }) {
         return Ok(());
     }
-    files_on_disk(here).context(NOT_RECORDED).map_err(|e| distrust(c, here, e))
+    files_on_disk(here).inspect_err(|e| distrust(c, here, e, Some(Was::Version(version.to_string())))).context(NOT_RECORDED)
 }
 
 const NOT_RECORDED: &str = "the folder isn't recorded as synced";
 
-/// Where it is noted that the disk of the folder `dir` didn't say that it has what this program wrote there.
-fn unsure_path(c: &Conf, dir: &Path) -> PathBuf {
+/// The mark of a folder that a command wrote into, or read, and whose disk didn't say that it has all of it ([`files_on_disk`]). The system
+/// tells of a write that failed once: the same command again would find all well, and record the folder, while its files can be old, empty or
+/// gone after the machine's next start. So the folder isn't recorded any more, by no command: a sync, a merge and a pull into it stop. What it
+/// shows now is still likely right, so a push brings it to HEAD, by this in place of the record, until the machine was started anew.
+///
+/// The mark stays as long as that folder is there; the first record of another one at its place takes it away.
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Mark {
+    /// As in [`Publishing`]. None: not known, so any folder at the place is taken for it.
+    is: Option<(u64, Option<u64>)>,
+    /// Which start of the machine it was ([`system_start`]). None: not known, and counts as another one.
+    start: Option<String>,
+    /// The path of the volume that the folder is for (None: all of it)
+    prefix: Option<String>,
+    /// What the folder had: only ever a version that it matched, or that it made HEAD itself. None: not known
+    had: Option<Was>,
+    /// The version that a push of the folder was about to make HEAD
+    next: Option<String>,
+    /// HEAD before the first push since the machine was started anew
+    head_before: Option<Was>,
+    /// While the volume has no HEAD: the versions that this folder's pushes have stored, and what the later ones carry as a tag, so that
+    /// one that is killed before it is in this list is known too ([`own_versions`])
+    stored: Vec<String>,
+    word: Option<String>,
+    /// The last of them from before the first push since the machine was started anew
+    stored_before: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+enum Was {
+    /// Its full id
+    Version(String),
+    /// The volume had no HEAD
+    NoHead,
+}
+
+impl Was {
+    fn at(head: Option<&str>) -> Self {
+        head.map_or(Was::NoHead, |id| Was::Version(id.to_string()))
+    }
+}
+
+impl Mark {
+    fn new(here: &MadeDir, prefix: Option<String>, had: Option<Was>) -> Self {
+        Mark { is: here.held.as_ref().and_then(|f| which(f.metadata())), start: system_start(), prefix, had, ..Default::default() }
+    }
+
+    /// With the version `id`, which is stored and is about to be HEAD
+    fn before(mut self, id: &str) -> Self {
+        self.next = Some(id.to_string());
+        if self.had == Some(Was::NoHead) {
+            self.stored.push(id.to_string());
+            self.word.get_or_insert_with(random_name);
+        } else {
+            (self.stored, self.word, self.stored_before) = Default::default();
+        }
+        self
+    }
+
+    /// Whether a push of the marked folder stored `v`, while the volume had no HEAD
+    fn stored_it(&self, v: &SnapshotFile) -> bool {
+        self.stored.iter().any(|id| *id == v.id.to_hex().as_str()) || self.word.as_ref().is_some_and(|w| v.tags.contains(w))
+    }
+
+    fn restarted(&self) -> bool {
+        self.start.is_none() || self.start != system_start()
+    }
+}
+
+/// The machine's start as the system names it: another id each time.
+fn system_start() -> Option<String> {
+    #[cfg(feature = "test-index-hooks")]
+    if let Ok(id) = std::env::var("SBCLOUD_TEST_BOOT_ID") {
+        return Some(id).filter(|id| !id.is_empty());
+    }
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
+}
+
+fn mark_path(c: &Conf, dir: &Path) -> PathBuf {
     state_path(c).with_extension(format!("{}.not-on-disk", folder_id(dir)))
 }
 
-/// The folder can't be gone by ([`unsure_path`]): `not-on-disk` in --json.
+/// The mark that stands for the folder `dir`, if there is one. One that can't be read says nothing, and is of this folder for all that is known.
+fn mark_of(c: &Conf, dir: &Path) -> Option<Mark> {
+    let mark = read_noted::<Mark>(&mark_path(c, dir)).unwrap_or(Some(Mark::default()))?;
+    let now = std::fs::metadata(dir);
+    if now.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    let now = which(now);
+    Some(mark).filter(|m| m.is.is_none() || now.is_none() || m.is == now)
+}
+
+/// (Not once the disk didn't answer in time: nothing there is touched any more then)
+fn write_mark(c: &Conf, here: &MadeDir, mark: &Mark) -> Result<()> {
+    if disk_hangs() {
+        return Ok(());
+    }
+    let p = mark_path(c, &here.path);
+    write_whole(&p, &p.with_extension("tmp"), &note_bytes(mark)?)
+}
+
+/// The version that a push was about to make HEAD ([`note_publishing`]) didn't become it: the mark is as it was, with the version that
+/// the push before was about to.
+fn put_mark_back(c: &Conf, here: &MadeDir, earlier: &Mark) {
+    let _ = write_mark(c, here, earlier);
+}
+
+/// Marks `here` when that is why `e` stopped a command. (Best effort: `e` says it in any case)
+fn set_mark(c: &Conf, here: &MadeDir, e: &anyhow::Error, mark: Mark) {
+    if e.is::<NotOnDisk>() {
+        let _ = write_mark(c, here, &mark);
+    }
+}
+
+/// [`set_mark`], for a folder that is synced as its record says.
+fn distrust(c: &Conf, here: &MadeDir, e: &anyhow::Error, had: Option<Was>) {
+    set_mark(c, here, e, Mark::new(here, folder_state(c, &here.path).and_then(|f| f.prefix), had));
+}
+
+/// What the folder of a push has while HEAD is `head`, by its record: whatever HEAD is, only a version that this folder matched.
+fn had_now(c: &Conf, here: &MadeDir, head: Option<&str>) -> Option<Was> {
+    if head.is_none() {
+        return Some(Was::NoHead);
+    }
+    folder_state(c, &here.path).and_then(|f| if is_partial(&f) { f.prefix_base } else { Some(f.base) }).filter(|b| !b.is_empty()).map(Was::Version)
+}
+
+/// What a push of a marked folder goes by, and leaves.
+#[derive(Clone)]
+struct Going {
+    now: Mark,
+    /// (but for `next`)
+    then: Mark,
+    /// The machine was started anew since, or a push with --last-save has said so before
+    restarted: bool,
+}
+
+static GOING: std::sync::Mutex<BTreeMap<PathBuf, Going>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// None: the folder isn't marked, or no push has asked ([`go_by_mark`]).
+fn going(dir: &Path) -> Option<Going> {
+    GOING.lock().unwrap_or_else(|e| e.into_inner()).get(dir).cloned()
+}
+
+/// What the mark of `dir` says that the folder has goes in place of its record, for this command: `next` if that is HEAD, else `had`. For a
+/// path's folder, HEAD is any version that has the same at that path. Returns whether HEAD is one of the two, and whether that can be told.
+fn by_mark(s: &Session, dir: &Path, mark: &Mark) -> Result<(bool, bool)> {
+    let had = match &mark.had {
+        Some(Was::Version(id)) => Some(id),
+        _ => None,
+    };
+    let base = match &s.head()?.head {
+        None => return Ok((mark.had.is_some(), mark.had.is_some())),
+        Some(h) => {
+            let mut mine = None;
+            for id in mark.next.iter().chain(had) {
+                let same = *id == h.snapshot || match &mark.prefix {
+                    None => false,
+                    Some(p) => {
+                        let root = format!("{VOL}/{p}");
+                        // (a version that never became HEAD may not be in the index that HEAD names)
+                        !base_outside_head(s, id)? && with_trees!(s, r => subtree_at(r, &h.snapshot, &root)? == subtree_at(r, id, &root)?)
+                    }
+                };
+                if same {
+                    mine = Some(id);
+                    break;
+                }
+            }
+            mine
+        }
+    };
+    let (mine, known) = (base.is_some(), base.is_some() || mark.had.is_some());
+    if known {
+        let id = base.or(had).cloned().unwrap_or_default();
+        let f = match &mark.prefix {
+            Some(p) => prefix_state(p, &id),
+            None => FolderState { base: id, ..Default::default() },
+        };
+        SETTLED.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_string_lossy().into_owned(), f);
+    }
+    Ok((mine, known))
+}
+
+/// For a push of the folder `dir`, whether it is marked; and refuses where such a folder isn't pushed: when the machine was started anew since
+/// (but with --last-save, which says so), when what it had isn't known, and, for a `merge`, when HEAD has moved. --force goes on, always:
+/// somebody has looked at the files.
+fn go_by_mark(s: &Session, dir: &Path, force: bool, merge: bool) -> Result<bool> {
+    let Some(now) = mark_of(s.c, dir) else { return Ok(false) };
+    let (mine, known) = by_mark(s, dir, &now)?;
+    let restarted = now.restarted();
+    if !force {
+        let stop = |why| Err(Unsure { dir: dir.to_path_buf(), prefix: now.prefix.clone(), why }.into());
+        if !known {
+            return stop(Why::Unknown);
+        }
+        if restarted && last_save().is_none() {
+            return stop(Why::Restarted);
+        }
+        if merge && !mine {
+            return stop(Why::Moved);
+        }
+    }
+    let head = s.head()?.head.as_ref().map(|h| h.snapshot.as_str());
+    let first = restarted && now.head_before.is_none();
+    let head_before = now.head_before.clone().or_else(|| first.then(|| Was::at(head)));
+    let stored_before = if first { last_stored(s, &now)? } else { now.stored_before.clone() };
+    let then = Mark {
+        is: which(std::fs::metadata(dir)).or(now.is),
+        start: if force { system_start() } else { now.start.clone() },
+        prefix: now.prefix.clone().or_else(|| folder_state(s.c, dir).filter(|_| !known).and_then(|f| f.prefix)),
+        had: if mine || head.is_none() { Some(Was::at(head)) } else { now.had.clone() },
+        // (somebody who has looked at the files has the versions to look at too; a program that gives the folder up has the answer alone)
+        head_before: head_before.clone().filter(|_| !force || last_save().is_some()),
+        stored_before: stored_before.filter(|_| !force || last_save().is_some()),
+        ..now.clone()
+    };
+    let restarted = restarted || head_before.is_some();
+    GOING.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf(), Going { now, then, restarted });
+    Ok(true)
+}
+
+/// While the volume has no HEAD: the last version that a push of the marked folder has stored.
+fn last_stored(s: &Session, mark: &Mark) -> Result<Option<String>> {
+    if s.head()?.head.is_some() || mark.had != Some(Was::NoHead) {
+        return Ok(None);
+    }
+    let versions = s.c.open()?.get_all_snapshots().map_err(|e| anyhow!("{e}"))?;
+    Ok(versions.into_iter().filter(|v| mark.stored_it(v)).max_by_key(|v| v.time.timestamp()).map(|v| v.id.to_hex().to_string()))
+}
+
+/// A push of the marked folder `here` finds that HEAD, the version `head`, has all of it.
+fn nothing_new(c: &Conf, here: &MadeDir, force: bool, head: &str) -> Result<()> {
+    if last_save().is_some() {
+        // (whether it answers: see `note_publishing`)
+        or_given_up(files_on_disk(here).context("the folder's own disk"))?;
+    }
+    match going(&here.path) {
+        // (the next push needs no --force then)
+        Some(m) if force => write_mark(c, here, &Mark { had: Some(Was::Version(head.to_string())), next: None, ..m.then })
+            .context("HEAD has all of the folder, but it couldn't be noted that it was pushed with --force"),
+        _ => Ok(()),
+    }
+}
+
+/// The folder can't be gone by ([`Mark`]): `not-on-disk` in --json.
 #[derive(Debug)]
-struct Unsure(PathBuf);
+struct Unsure {
+    dir: PathBuf,
+    prefix: Option<String>,
+    why: Why,
+}
+
+#[derive(Debug, PartialEq)]
+enum Why {
+    /// A sync, or a pull into it
+    Stands,
+    /// The machine was started anew since
+    Restarted,
+    /// What it had isn't known
+    Unknown,
+    /// Somebody else has pushed since: no merge with it
+    Moved,
+}
+
+/// The way on from a marked folder, one of the volume's path `prefix`.
+fn new_folder(prefix: Option<&str>) -> String {
+    format!("Pull into a new folder, on a disk that is all right (`sb-cloud pull{} --to NEW`), and copy there what only this one has.",
+        prefix.map(|p| format!(" {p}")).unwrap_or_default())
+}
+
+const FORCE: &str = "(A push with --force makes the folder's files HEAD as they are: for somebody who has looked at them)";
 
 impl std::fmt::Display for Unsure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "an earlier command wrote into {0}, and its disk didn't say that it has all of that: files there can be old, empty or gone after the \
-            machine's next start, whatever they show now. Nothing was changed. Pull into a new folder, on a disk that is all right (`sb-cloud pull \
-            --to NEW`), and copy there what only this one has. Or, when its files are as they should be, push them (`sb-cloud push {0}`, with \
-            --force if HEAD has moved)", self.0.display())
+        write!(f, "an earlier command wrote into {}, and its disk didn't say that it has all of that: ", self.dir.display())?;
+        f.write_str(match self.why {
+            Why::Stands => "files there can be old, empty or gone after the machine's next start, whatever they show now",
+            Why::Restarted => "the machine was started anew since, or that can't be told, so files there can be old, empty or gone",
+            Why::Unknown => "what was noted about it can't be used, so which version the folder had isn't known",
+            Why::Moved => "it isn't merged with what others have pushed since",
+        })?;
+        write!(f, ". Nothing was changed. {}", new_folder(self.prefix.as_deref()))?;
+        if self.why == Why::Stands { Ok(()) } else { write!(f, " {FORCE}") }
     }
 }
 
 impl std::error::Error for Unsure {}
 
-/// Notes that `here` can't be gone by, when that is why `e` stopped a command that had written there. The system tells of a write that failed
-/// once: the same command again would find all well, and record the folder. (Best effort: `e` says it in any case)
-fn distrust(c: &Conf, here: &MadeDir, e: anyhow::Error) -> anyhow::Error {
-    if e.is::<NotOnDisk>() {
-        let p = unsure_path(c, &here.path);
-        let is = here.held.as_ref().and_then(|f| which(f.metadata()));
-        let _ = serde_json::to_vec(&is).map_err(anyhow::Error::from).and_then(|b| write_whole(&p, &p.with_extension("tmp"), &b));
-    }
-    e
-}
-
-/// Refuses to go on with a folder that is noted as one that can't be gone by. (Another folder in its place isn't. The note goes once a push
-/// has read the folder's files, and they are on the disk.)
+/// Refuses to go on with a folder that is marked.
 fn trusted(c: &Conf, dir: &Path) -> Result<()> {
-    let p = unsure_path(c, dir);
-    let is: Option<(u64, Option<u64>)> = match std::fs::read(&p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        // (one that says nothing is of this folder, for all that is known)
-        b => b.ok().and_then(|b| serde_json::from_slice(&b).ok()).flatten(),
-    };
-    let now = std::fs::metadata(dir);
-    if now.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(());
+    match mark_of(c, dir) {
+        Some(m) => Err(Unsure { dir: dir.to_path_buf(), prefix: m.prefix, why: Why::Stands }.into()),
+        None => Ok(()),
     }
-    let now = which(now);
-    if is.is_some() && now.is_some() && is != now { Ok(()) } else { Err(Unsure(dir.to_path_buf()).into()) }
 }
 
 /// The disk of the folder didn't say that it has the files ([`files_on_disk`]): `not-on-disk` in --json, but for want of room.
@@ -2827,6 +3188,9 @@ fn disk_has_within(fd: std::os::fd::RawFd, writable: bool, all: bool, wait: std:
     let until = std::time::Instant::now() + wait;
     #[cfg(feature = "test-index-hooks")]
     let hang = std::env::var_os("SBCLOUD_TEST_HANG_SYNCFS").is_some();
+    // (whoever started this command may have had it ignore its children's end: then nobody could ask how this one ended)
+    // SAFETY: no handler, but what the system does by itself.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     // SAFETY: the child only calls the system, on memory that is there, and never returns.
     let child = unsafe { libc::fork() };
     if child < 0 {
@@ -3639,7 +4003,11 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     }
     let source = PathList::from_string(source_root(dir)?).map_err(|e| anyhow!("{e}"))?.sanitize().map_err(|e| anyhow!("{e}"))?;
     // (a sub-path folder's backup holds only its part of the volume and is never a version: marked so)
-    let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags(if root == VOL { "sbcloud" } else { "sbcloud,part" }).map_err(|e| anyhow!("{e}"))?
+    let mut tags = if root == VOL { "sbcloud" } else { "sbcloud,part" }.to_string();
+    if let Some(word) = going(dir).and_then(|m| m.then.word) {
+        tags = format!("{tags},{word}");
+    }
+    let snap = SnapshotOptions::default().host(Some("sbcloud".to_string())).add_tags(&tags).map_err(|e| anyhow!("{e}"))?
         .to_snapshot().map_err(|e| anyhow!("{e}"))?;
     trace(if plan { "backup: dry run" } else { "backup" });
     // (a file or folder that couldn't be read would be missing from the snapshot, and so deleted for everyone: the
@@ -4697,7 +5065,10 @@ fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool
     writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let _held = if plan { None } else { or_given_up(lock_folder(s.c, &dir))? };
-    settle(s, &dir, !plan, force)?;
+    let marked = go_by_mark(s, &dir, force, false)?;
+    if !marked {
+        settle(s, &dir, !plan, force)?;
+    }
     if let Some((prefix, pb)) = sparse_of(s.c, &dir)? {
         if last_save().is_some() {
             bail!("{} holds only part of the volume (/{prefix}): --last-save is for a whole one", dir.display());
@@ -4706,7 +5077,7 @@ fn push(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, force: bool
     }
     whole_folder(s.c, &dir)?;
     let here = hold_seen(s.c, &dir, "", seen)?;
-    if !plan {
+    if !plan && (!marked || last_save().is_some()) {
         open_disks(&here)?;
     }
     stopped(s.c, &here, "", plan_of(s.c, &here.path, plan), push_held(s, &here, plan, force, hash, out))
@@ -4717,12 +5088,20 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     let h = s.head()?;
     let hs = h.head.as_ref().map(|h| h.snapshot.clone());
     let base = base_of(s.c, dir);
+    let marked = going(dir).is_some();
+    let then = if marked { new_folder(None) } else { "Run sync.".into() };
     // (nothing is pushed on top of a failed push's snapshot, nor from a folder that last matched one (pulled from it):
     //  such a folder lacks the files that push couldn't read, and a push of it would commit them as deleted. --force
     //  too. Before anything is read or stored, #1094 Codex and SEC)
     refuse_incomplete_ids(s, hs.as_deref(), base.as_deref())?;
     if hs.is_some() && base != hs && !force {
         let hh = h.head.as_ref().unwrap();
+        if marked {
+            return Ok(Err(Stale(StaleReason::Moved, format!(
+                "someone pushed first: HEAD is {} (generation {}, from {}), but {} last matched {}, and it can't be synced or merged any more: an earlier \
+                 command wrote into it, and its disk didn't say that it has all of that. Nothing was changed. {then} {FORCE}",
+                short(&hh.snapshot), hh.generation, hh.host, dir.display(), base.as_deref().map(short).unwrap_or("nothing")))));
+        }
         return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone pushed first: HEAD is {} (generation {}, from {}), but {} last matched {}.\n  \
              run `sb-cloud sync {}` to take their changes, push --keep-both to merge, or push --force to replace HEAD\n  \
@@ -4742,6 +5121,10 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         return Ok(Ok(()));
     }
     let _room = or_given_up(reserve_note(s.c, here))?;
+    // (what this stores isn't from before it, should it be killed)
+    if let Some(m) = going(dir).filter(|m| m.now.stored_before != m.then.stored_before) {
+        or_given_up(write_mark(s.c, here, &Mark { head_before: m.then.head_before, stored_before: m.then.stored_before, ..m.now }))?;
+    }
     let (snap, marker) = backup_resuming(s, dir, hs.as_deref(), hash, true, out)?;
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
     // (refused as empty first, which changes no state; said to be emptied only when it is still the folder that was read)
@@ -4761,7 +5144,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             if !head_is(&s.op, h)? {
                 return Ok(Err(Stale(StaleReason::Moved, format!(
                     "someone pushed first (while we checked for changes): {} matches HEAD {} as it was, but HEAD has moved \
-                     since. Run sync.", dir.display(), short(hsnap)))));
+                     since. {then}", dir.display(), short(hsnap)))));
             }
             // (the backup compared the folder with HEAD's snapshot as the local cache holds it: the snapshot itself
             //  must still be in the volume, or HEAD names one that is gone, a HEAD problem (exit 5), as every command
@@ -4773,10 +5156,12 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             //  time and writes it again if it is gone, so retention keeps an active folder's base, #1051 Codex)
             let unchanged_at = snap.summary.as_ref().map(|m| m.backup_start.timestamp().to_string());
             // (another folder in its place by now isn't recorded, and this says so, as after a push that commits, #1271)
-            let recorded = files_on_disk_for(s.c, here, hsnap)
-                .and_then(|()| record_pushed(s.c, here, "", FolderState { base: hsnap.to_string(), unchanged_at, ..Default::default() }, out));
-            if or_given_up(recorded)?.is_none() {
-                say_not_recorded(out);
+            let recorded = if marked { nothing_new(s.c, here, force, hsnap).map(|()| false) } else {
+                files_on_disk_for(s.c, here, hsnap)
+                    .and_then(|()| record_pushed(s.c, here, "", FolderState { base: hsnap.to_string(), unchanged_at, ..Default::default() }, out))
+            };
+            if or_given_up(recorded)?.is_none() || marked {
+                say_not_recorded(dir, out);
             }
             // (what an unfinished push uploaded is of no use to this folder any more)
             if !disk_hangs() {
@@ -4796,10 +5181,16 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
     let new = Head { snapshot: id.clone(), generation: h.head.as_ref().map(|h| h.generation).unwrap_or(0) + 1, host: host(), time: now(), index, index_missing: false,
         last_save: last_save().map(|l| l.id.clone()) };
-    let noted = note_publishing(s.c, here, &new, FolderState { base: id.clone(), ..Default::default() })?;
+    let noted = note_publishing(s.c, here, hs.as_deref(), &new, FolderState { base: id.clone(), ..Default::default() }).inspect_err(|_| {
+        // (a stored version and no HEAD: a person may have to make it that)
+        if hs.is_none() {
+            say_err(&format!("sb-cloud: what was read is stored as the version {id}, but the volume has no HEAD yet"));
+            out.put("stored", &id);
+        }
+    })?;
     let published = publish_head(s, new, h, out)?;
-    if let (Noted::Yes(earlier), false) = (&noted, matches!(published, Published::Head(_))) {
-        unnote(s.c, here, earlier.as_deref());
+    if !matches!(published, Published::Head(_)) {
+        noted.undo(s.c, here);
     }
     // (only now: a push that stops before this, or loses HEAD, uploaded everything, and the next one must reuse it)
     if let (Published::Head(_), false) = (&published, disk_hangs()) {
@@ -4808,17 +5199,17 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     let new = match published {
         Published::Head(new) => new,
         Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!(
-            "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id))))),
+            "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. {then}", short(&id))))),
         Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!(
-            "{why}: {}. {}", not_head(s, &id), if reason == StaleReason::Moved { "Run sync." } else { "Push again." })))),
+            "{why}: {}. {}", not_head(s, &id), if reason == StaleReason::Moved { &then } else { "Push again." })))),
     };
     // (with --last-save, files that may not be on the disk: no record says that the folder has this version)
-    let recorded = if matches!(noted, Noted::NotOnDisk) { None } else {
+    let recorded = if matches!(noted, Noted::Marked(_)) { None } else {
         let done = record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out);
         or_given_up(if matches!(noted, Noted::Yes(_)) { recorded_or_noted(here, done, out) } else { done.map(drop) })?
     };
     if recorded.is_none() {
-        say_not_recorded(out);
+        say_not_recorded(dir, out);
     }
     report_skips(out);
     out.say(format!("pushed: {}", plan_line(&snap)));
@@ -5379,7 +5770,7 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
 /// the folder last matched (unless `force`); changes elsewhere in the volume never are.
 fn sparse_push(s: &Session, dir: &Path, seen: Option<&MadeDir>, prefix: &str, pb: &str, plan: bool, force: bool, hash: bool, out: &mut Out) -> Result<Result<(), Stale>> {
     let here = hold_seen(s.c, dir, prefix, seen)?;
-    if !plan {
+    if !plan && going(dir).is_none() {
         open_disks(&here)?;
     }
     stopped(s.c, &here, prefix, plan_of(s.c, &here.path, plan), sparse_push_held(s, &here, prefix, pb, plan, force, hash, out))
@@ -5394,7 +5785,14 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     // (before the sub-path's backup stores anything, #1094 Codex)
     refuse_incomplete_ids(s, Some(&head.snapshot), Some(pb))?;
     let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
+    let marked = going(dir).is_some();
     if theirs != mine && !force {
+        if marked {
+            return Ok(Err(Stale(StaleReason::Moved, format!(
+                "someone changed /{prefix} since {} last matched it: HEAD is {} (generation {}, from {}), and its /{prefix} isn't the one in {}. The folder can't be \
+                 synced any more: an earlier command wrote into it, and its disk didn't say that it has all of that. Nothing was changed. {} {FORCE}",
+                dir.display(), short(&head.snapshot), head.generation, head.host, short(pb), new_folder(Some(prefix))))));
+        }
         return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone changed /{prefix} since {} last matched it: HEAD is {} (generation {}, from {}), and its /{prefix} \
              isn't the one in {}.\n  run `sb-cloud sync {}` to take their changes, or `sb-cloud push {} --force` to \
@@ -5447,8 +5845,13 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     };
     let tree = graft(s.c, &fresh, &head.snapshot, prefix, &ours, dir)?;
     if same {
-        files_on_disk_for(s.c, here, &head.snapshot)?;
-        if record_pushed(s.c, here, prefix, prefix_state(prefix, &head.snapshot), out)? {
+        if marked {
+            nothing_new(s.c, here, force, &head.snapshot)?;
+            say_not_recorded(dir, out);
+        } else {
+            files_on_disk_for(s.c, here, &head.snapshot)?;
+        }
+        if marked || record_pushed(s.c, here, prefix, prefix_state(prefix, &head.snapshot), out)? {
             out.say(format!("{} matches HEAD's /{prefix}: nothing to push (HEAD {}, generation {})", dir.display(), short(&head.snapshot), head.generation));
         }
         out.put("head", &head);
@@ -5458,7 +5861,11 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
         Ok(new) => new,
         Err(stale) => return Ok(Err(stale)),
     };
-    recorded_or_noted(here, record_pushed(s.c, here, prefix, prefix_state(prefix, &new.snapshot), out), out)?;
+    if marked {
+        say_not_recorded(dir, out);
+    } else {
+        recorded_or_noted(here, record_pushed(s.c, here, prefix, prefix_state(prefix, &new.snapshot), out), out)?;
+    }
     out.say(format!("pushed: {}", plan_line(&ours)));
     out.put("summary", &ours.summary);
     out.put("prefix", prefix);
@@ -5939,8 +6346,11 @@ fn still_read(c: &Conf, here: &MadeDir, rel: &str) -> Result<()> {
 /// Records `f` as the state of the folder `here`, if it is still that one before, while and after it is recorded.
 fn record_of(c: &Conf, here: &MadeDir, rel: &str, before: Option<&FolderState>, f: FolderState) -> Result<()> {
     still_there(c, here, rel, before, "filled")?;
-    files_on_disk(here).with_context(|| format!("{NOT_RECORDED}. Don't go on with it there: what was written may not be what the disk holds. \
-        Pull into a new folder, on a disk that is all right")).map_err(|e| distrust(c, here, e))?;
+    files_on_disk(here).inspect_err(|e| {
+        let version = f.prefix_base.as_ref().unwrap_or(&f.base).clone();
+        set_mark(c, here, e, Mark::new(here, f.prefix.clone(), Some(Was::Version(version))));
+    }).with_context(|| format!("{NOT_RECORDED}. Don't go on with it there: what was written may not be what the disk holds. \
+        Pull into a new folder, on a disk that is all right"))?;
     set_state_of(c, &here.path, Some(here), f).map_err(|e| if e.is::<Other>() { replaced(c, here, rel, before) } else { e })?;
     still_there(c, here, rel, before, "recorded")
 }
@@ -6853,6 +7263,12 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
     if let Some(d) = dir {
         let d = std::fs::canonicalize(d)?;
         settle(s, &d, false, false)?;
+        if let Some(mark) = mark_of(s.c, &d) {
+            let restarted = mark.restarted();
+            out.say(format!("folder {}  can't be synced any more: an earlier command wrote into it, and its disk didn't say that it has all of that{}", d.display(),
+                if restarted { ". The machine was started anew since, or that can't be told: files there can be old, empty or gone" } else { "" }));
+            out.put("not_on_disk", serde_json::json!({"restarted_since_mark": restarted}));
+        }
         if let Some((prefix, pb)) = sparse_of(s.c, &d)? {
             return sparse_status(s, &d, &prefix, &pb, hash, out);
         }
@@ -7393,10 +7809,10 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let id = repo.save_snapshot(&snap).map_err(|e| anyhow!("save snapshot: {e}"))?.to_hex().to_string();
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
     let new = Head { snapshot: id.clone(), generation: head.generation + 1, host: host(), time: now(), index, index_missing: false, last_save: None };
-    let noted = of.map(|(here, then)| note_publishing(s.c, here, &new, then(&id)).map(|earlier| (here, earlier))).transpose()?;
+    let noted = of.map(|(here, then)| note_publishing(s.c, here, Some(&head.snapshot), &new, then(&id)).map(|noted| (here, noted))).transpose()?;
     let published = publish_head(s, new, h, out)?;
-    if let (Some((here, Noted::Yes(earlier))), Published::Lost | Published::Refused(..)) = (&noted, &published) {
-        unnote(s.c, here, earlier.as_deref());
+    if let (Some((here, noted)), Published::Lost | Published::Refused(..)) = (&noted, &published) {
+        noted.undo(s.c, here);
     }
     let new = match published {
         Published::Head(new) => new,
@@ -7630,7 +8046,10 @@ fn merge_into_head(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, 
     writable()?;
     let dir = std::fs::canonicalize(dir).with_context(|| format!("no folder {}", dir.display()))?;
     let _held = if plan { None } else { Some(lock_folder(s.c, &dir)?) };
-    settle(s, &dir, !plan, false)?;
+    let marked = go_by_mark(s, &dir, false, true)?;
+    if !marked {
+        settle(s, &dir, !plan, false)?;
+    }
     if sparse_of(s.c, &dir)?.is_some() {
         bail!("{} holds only part of the volume; merging within a sub-path isn't supported yet. Choose `sb-cloud sync {}`                (when only one side changed), or `sb-cloud push {} --force` (take yours; theirs stay in history).",
               dir.display(), dir.display(), dir.display());
@@ -7638,7 +8057,7 @@ fn merge_into_head(s: &Session, dir: &Path, seen: Option<&MadeDir>, plan: bool, 
     whole_folder(s.c, &dir)?;
     // (the folder this backs up, until the merge is in it and recorded)
     let here = hold_seen(s.c, &dir, "", seen)?;
-    if !plan {
+    if !plan && !marked {
         open_disks(&here)?;
     }
     stopped(s.c, &here, "", plan_of(s.c, &here.path, plan), merge_held(s, &here, plan, hash, require_clean, out))
@@ -9236,6 +9655,10 @@ fn main() {
             Cmd::Status { .. } | Cmd::Push { keep_both: false, .. } => Some(Level::Ids),
             Cmd::Push { .. } | Cmd::Pull { .. } | Cmd::Sync { .. } | Cmd::Cat { .. } => Some(Level::Full),
         };
+        if let Cmd::Push { dir, .. } = &cli.cmd {
+            // (before HEAD is read)
+            know_own(&c, dir);
+        }
         let s = Session::new(&c, level)?;
         let c = &s;
         // (a writer never starts from a HEAD with no index list (an older client's): what it would name can't be

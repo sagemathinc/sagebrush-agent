@@ -10400,15 +10400,19 @@ itemls22() { # what is said when it isn't known what came of HEAD: within the li
 }
 
 # denier KIND N: a relay in front of the S3 server (DENIER) that answers the Nth request of KIND (r: GET and HEAD, w: the others) and
-# all of KIND after it with S3's "AccessDenied". denier.seen has a line for each of these
-denier() { rm -f denier.port denier.seen denier.held; touch denier.seen; python3 - "$1" "$2" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > denier.port 2>/dev/null <<'PYN' &
+# all of KIND after it with S3's "AccessDenied". denier.seen has a line for each of these. ALSO="N REGEX|ANSWER": the Nth request that
+# REGEX matches (0: each) gets this other answer, and denier.also has a line for it
+denier() { rm -f denier.port denier.seen denier.held denier.also; touch denier.seen denier.also; python3 - "$1" "$2" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > denier.port 2>/dev/null <<'PYN' &
 import http.client, http.server, os, re, socketserver, sys, threading, time
 kind, left, up, parent, lock = sys.argv[1], int(sys.argv[2]), sys.argv[3].strip("/"), os.getppid(), threading.Lock()
 held = 0
+also, _, other = os.environ.get("ALSO", "").partition("|")
+nth, _, also = also.partition(" ")
+nth = int(nth or 0)
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def _r(self):
-        global left
+        global left, nth
         sent = self.rfile.read(int(self.headers.get("content-length") or 0))
         with lock:
             deny = False
@@ -10416,6 +10420,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 left -= 1; deny = left == 0 if os.environ.get("ONLY") else left <= 0
             if deny:
                 with open("denier.seen", "a") as f: f.write(self.command + " " + self.path + "\n")
+            answer = os.environ.get("ANSWER", "403 AccessDenied")
+            if not deny and also and re.search(also, self.command + " " + self.path):
+                nth -= 1
+                if nth <= 0 and (nth == 0 or os.environ["ALSO"][0] == "0"):
+                    deny, answer = True, other
+                    with open("denier.also", "a") as f: f.write(self.command + " " + self.path + "\n")
         # (HOLD: each such request waits so long, and denier.held has how many of them were there at that time, this one too)
         if os.environ.get("HOLD") and (self.command in ("GET", "HEAD")) == (kind == "r") and re.search(os.environ.get("WHERE", ""), self.command + " " + self.path):
             global held
@@ -10424,7 +10434,6 @@ class H(http.server.BaseHTTPRequestHandler):
                 with open("denier.held", "a") as f: f.write("%d %s\n" % (held, self.path))
             time.sleep(float(os.environ["HOLD"]))
             with lock: held -= 1
-        answer = os.environ.get("ANSWER", "403 AccessDenied")
         if deny and answer == "none":
             self.close_connection = True; return
         if deny and answer != "damaged":
@@ -10613,6 +10622,121 @@ itemlr10() { # repair-head says on the screen that the storage refused, also whe
   echo "(lr10) $seen refusals by the storage, $verify in a verify"
 }
 
+# relayed ARGS: repair-head ARGS through the relay that was just started, without a cache; "exit|error (text: no class)|whether it speaks of
+# refused credentials|versions rejected" in $got. HEAD must be what head.was has
+relayed() { local rc
+  rm -rf fresh; SBCLOUD_CREDS=$PWD/deny.creds XDG_CACHE_HOME=$PWD/fresh $SBH --json repair-head "$@" > lr.json 2> lr.err; rc=$?; kill $DENIER; wait $DENIER 2>/dev/null
+  got="$rc|$(python3 -c 'import json; d = json.load(open("lr.json")); e = str(d.get("error", "-")); print(("text" if " " in e else e) + "|" + str(len(d.get("rejected") or [])))')"
+  got="${got%|*}|$(grep -q "credentials were refused" lr.err && echo refused || echo -)|${got##*|}"
+  s3 get HEAD > head.now; cmp -s head.was head.now || { fail "HEAD moved: $got"; return 1; }; }
+# versions N: whose folders differ, and are in packs of their own
+versions() { local i
+  grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS" || { echo "($ITEM) needs a local S3 server: skipped"; return 77; }
+  needhooks || return 1
+  for i in $(seq 2 $1); do mkdir -p A/v$i; echo $i > A/v$i/f; expect 0 $B push A || return 1; done; }
+itemlr13() { # repair-head with a HEAD that can't be read, and one read of a pack refused, whichever it is: it ends as a read that failed and
+             # says that the storage refused, never as a damaged index, and rejects nothing
+  versions 2 || return; sethead garbage; s3 get HEAD > head.was
+  local n got tree="" root="" last="" answer
+  for n in $(seq 1 90); do
+    ONLY=1 WHERE='^GET .*/repo/data/[0-9a-f]' denier r $n || return 1; relayed || return 1
+    [ -s denier.seen ] || break
+    [ "$got" != "0|-|-|0" ] || [ -z "$(jget lr.json unconfirmed_volume.0)" ] || continue # (the root of an older version, which isn't chosen)
+    [ "$got" = "1|read-failed|refused|0" ] || { fail "read $n refused: $got, $(tail -n 2 lr.err | cut -c1-600)"; return 1; }
+    ! grep -q "a snapshot's tree" lr.err || tree=$n
+    ! grep -q "its root couldn't be read" lr.err || root=$n
+    ! grep -q "read in full against the list" lr.err || last=$n
+  done
+  [ -n "$tree" ] && [ -n "$root" ] && [ -n "$last" ] && [ $n -lt 90 ] || { fail "$n reads; a tree's for the choice of index files: $tree, a root's: $root, in the last check: $last"; return 1; }
+  # (with --apply, which would write HEAD)
+  for n in $root $tree $last; do
+    ONLY=1 WHERE='^GET .*/repo/data/[0-9a-f]' denier r $n || return 1; relayed --apply || return 1
+    [ "$got" = "1|read-failed|refused|0" ] || { fail "--apply, read $n refused: $got, $(tail -n 2 lr.err | cut -c1-600)"; return 1; }
+  done
+  # (the same read of a tree with other answers: the pack is gone since it was listed, or holds something else. Nothing is said of
+  #  credentials, and nothing written or rejected)
+  for answer in "404 NoSuchKey" damaged; do
+    ONLY=1 ANSWER=$answer WHERE='^GET .*/repo/data/[0-9a-f]' denier r $tree || return 1; relayed --apply || return 1
+    [ "$got" = "1|index-damaged|-|0" ] && grep -q "a snapshot's tree" lr.err || { fail "$answer: $got: $(tail -n 2 lr.err | cut -c1-600)"; return 1; }
+  done
+  # (and the index files, which are read more than once)
+  for n in $(seq 1 40); do
+    ONLY=1 WHERE='^GET .*/repo/index/[0-9a-f]' denier r $n || return 1; relayed || return 1
+    [ -s denier.seen ] || break
+    echo "index $n: $got $(grep -v "credentials were refused" lr.err | head -n 1 | cut -c1-160)" >> index.txt
+    [[ "$got" = "1|read-failed|refused|0" || "$got" = "1|text|refused|0" ]] || { fail "read $n of an index file refused: $got, $(tail -n 2 lr.err | cut -c1-600)"; return 1; }
+  done
+  grep -q "its root couldn't be read" index.txt || { fail "the index was never what the roots couldn't be read for: $(cat index.txt)"; return 1; }
+  # (and without the relay it writes HEAD)
+  expect 0 $B repair-head --apply && ! { s3 get HEAD > head.now; cmp -s head.was head.now; } || { fail "the repair itself"; return 1; }
+  echo "(lr13) of the reads of packs, $root was a root's, $tree a tree's and $last in the last check"
+}
+itemlr14() { # a HEAD that is right, and a read of its own version refused: said so too, and no other version is considered
+  versions 2 || return; s3 get HEAD > head.was
+  local n got judged=0
+  for n in $(seq 1 90); do
+    ONLY=1 WHERE='^GET .*/repo/data/[0-9a-f]' denier r $n || return 1; relayed || return 1
+    [ -s denier.seen ] || break
+    [ "$got" != "0|-|-|0" ] || continue
+    [ "$got" = "1|read-failed|refused|0" ] || { fail "read $n refused: $got, $(tail -n 2 lr.err | cut -c1-600)"; return 1; }
+    ! grep -q "HEAD's snapshot .* couldn't be judged" lr.err || judged=$((judged + 1))
+  done
+  [ $judged -ge 1 ] && [ $n -lt 90 ] || { fail "$n reads, $judged of them in the check of HEAD's version"; return 1; }
+  echo "(lr14) $judged reads of HEAD's version refused"
+}
+itemlr15() { # a version's own file that the storage refuses: said so, also when another one's can't be read for a reason of its own
+  versions 3 || return; s3 get HEAD > head.was
+  local got ids; ids=($(s3 list repo/snapshots/ | sed 's,.*/,,' | sort)); [ ${#ids[@]} -ge 3 ] || { fail "versions: ${ids[*]}"; return 1; }
+  WHERE='^GET .*/repo/snapshots/[0-9a-f]' denier r 1 || return 1; relayed || return 1
+  [ "$got" = "1|read-failed|refused|0" ] && grep -q "snapshot file .* can't be read" lr.err || { fail "all refused: $got, $(tail -n 2 lr.err)"; return 1; }
+  ANSWER=damaged WHERE="^GET .*/repo/snapshots/${ids[0]}" denier r 1 || return 1; relayed || return 1
+  [ "$got" = "1|read-failed|-|0" ] && grep -q "snapshot file ${ids[0]:0:8}.* can't be read" lr.err || { fail "one damaged: $got, $(tail -n 2 lr.err)"; return 1; }
+  ALSO="0 ^GET .*/repo/snapshots/${ids[0]}|damaged" WHERE="^GET .*/repo/snapshots/${ids[2]}" denier r 1 || return 1; relayed || return 1
+  [ "$got" = "1|read-failed|refused|0" ] && grep -q "snapshot file ${ids[2]:0:8}.* can't be read" lr.err || { fail "one damaged, one refused: $got, $(tail -n 2 lr.err)"; return 1; }
+}
+itemlr16() { # a refusal that was got over (the versions' files are read once more, each alone) isn't blamed for a later read that failed otherwise
+  versions 2 || return; local n got head judged last=0
+  for head in right garbage; do
+    [ $head = right ] || sethead garbage; s3 get HEAD > head.was; judged=0
+    for n in $(seq 1 2 90); do # (every other one: each takes a second or two)
+      ALSO="$n ^GET .*/repo/data/[0-9a-f]|404 NoSuchKey" ONLY=1 WHERE='^GET .*/repo/snapshots/[0-9a-f]' denier r 1 || return 1; relayed || return 1
+      [ -s denier.seen ] || { fail "no version's file was refused"; return 1; }
+      [ -s denier.also ] || break
+      [ "$(cut -d'|' -f3 <<< "$got")" = - ] || { fail "HEAD $head, read $n not there: $got, $(tail -n 2 lr.err | cut -c1-600)"; return 1; }
+      ! grep -q "couldn't be judged" lr.err || judged=$((judged + 1))
+      ! grep -q "read in full against the list" lr.err || last=$((last + 1))
+    done
+    [ $judged -ge 1 ] && [ $n -lt 90 ] || { fail "HEAD $head: $n reads, $judged in a check"; return 1; }
+  done
+  [ $last -ge 1 ] || { fail "none was in the last check"; return 1; }
+}
+itemlr18() { # an older version that lacks data, its packs being gone, is passed over all the same (missing-data), and HEAD is written
+  needhooks || return 1
+  local old n rc; echo 1 > A/x; expect 0 $B push A || return 1
+  packs | cut -d' ' -f1 > p1; echo 2 > A/x; expect 0 $B push A || return 1; packs | cut -d' ' -f1 > p2; old=$(headsnap)
+  echo 3 > A/x; expect 0 $B push A || return 1
+  comm -13 p1 p2 > gone; [ -s gone ] || { fail "no packs of the second version alone"; return 1; }
+  for n in $(cat gone); do s3 delete "$n" || { fail "deleting $n"; return 1; }; done
+  sethead garbage; $B --json repair-head --apply > lr.json 2> lr.err; rc=$?
+  python3 -c 'import json, sys
+d = json.load(open("lr.json")); r = d.get("rejected") or []
+sys.exit(0 if d.get("applied") and [(x["snapshot"], x["reason"]) for x in r] == [(sys.argv[1], "missing-data")] else 1)' "$old" && [ $rc = 0 ] || { fail "exit $rc: $(head -c 1200 lr.json) $(tail -n 2 lr.err)"; return 1; }
+  rm -rf R; expect 0 $B pull --to R && [ "$(cat R/x)" = 3 ] || { fail "HEAD isn't the newest version"; return 1; }
+}
+itemlr17() { # the same for a push's plan: one read of the volume that was refused and got over, then a folder of the version to compare with
+             # that isn't there
+  versions 2 || return; local n rc over=0
+  for n in $(seq 1 12); do
+    rm -rf fresh; ALSO="1 ^GET .*/repo/data/[0-9a-f]|404 NoSuchKey" ONLY=1 WHERE='^GET .*/repo/(config|index/[0-9a-f]|snapshots/[0-9a-f])' denier r $n || return 1
+    XDG_CACHE_HOME=$PWD/fresh SBCLOUD_CREDS=$PWD/deny.creds $SBH --json push A --plan > lr.json 2> lr.err; rc=$?; kill $DENIER; wait $DENIER 2>/dev/null
+    [ -s denier.seen ] || break
+    grep -q "couldn't read all of snapshot" lr.err || continue
+    over=$((over + 1))
+    [ $rc != 0 ] && ! grep -q "credentials were refused" lr.err && [[ "$(refusal)" = *"|-" ]] || { fail "after $(cat denier.seen): exit $rc, $(refusal | cut -c1-200), $(head -n 2 lr.err | cut -c1-400)"; return 1; }
+  done
+  [ $over -ge 1 ] && [ $n -lt 12 ] || { fail "$n reads refused, $over of them got over"; return 1; }
+  echo "(lr17) $over refusals got over"
+}
 itemlr11() { refused_prune prune; } # a prune and a squash too say on the screen that the storage refused the credentials, when it was the write of a pack or
 itemlr12() { refused_prune squash; } # of an index file (these go another way than a push's) or a delete, and which way: `error` is a class of its own there
 refused_prune() { # COMMAND
@@ -10646,7 +10770,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -10658,4 +10782,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18})"

@@ -549,7 +549,9 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   verifies at the level asked, so a dry run at `--verify=index` can pass where `--apply` then stops); a failure is
   `index-damaged`, nothing written. Where a blob or tree has two stored copies and one is corrupt, which copy a verify
   reads can differ between runs, so the same volume can pass once and stop the next time; neither can become a
-  rejection. A failed read stops it with `read-failed` (run it again). `repair-head` never deletes anything.
+  rejection. A failed read stops it with `read-failed` (run it again), and it says so when it was the storage that refused the credentials.
+  (Only a refusal is told apart while the covering set is made: a folder of a version that can't be read then for another reason, an error of the
+  server too, is `index-damaged`, so run that again first as well.) `repair-head` never deletes anything.
 - **Binding `--apply` to what was reviewed:** the dry run and `--apply` report `head_validator`, HEAD's exact stored
   version (a broken HEAD has one too), or `absent` when there is none. It is opaque: pass it back exactly as given,
   its quotes included (as one argument, never through a shell). `--apply --expect-head V` moves HEAD only from

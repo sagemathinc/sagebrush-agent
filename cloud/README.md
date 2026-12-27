@@ -81,6 +81,29 @@ incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repai
 disk, a pipe that nobody reads any more), a command still does all its work; it then ends with 1 instead of 0, and stderr says why. So a
 1 alone doesn't say that nothing was changed.
 
+**No room on a disk here** (bytes, files or a quota): exit 1, and with `--json` `error` is `disk-full`, whichever disk it is; stderr says
+what couldn't be written. Trying again doesn't help before there is room. Nobody else has pushed, and HEAD is as it was, except when a merge
+says that HEAD has it: the next `sync` brings the rest to the folder then.
+
+**The folder's files are on the disk first.** Before a push moves HEAD, and before a folder is recorded as holding another version, `sb-cloud`
+has the filesystems that lie in the folder written out (`syncfs`): so a power failure doesn't leave a record of files that never got to the
+disk, which the next `sync` would take for your own change. It waits for what other programs have written there too. When the disk reports an
+error, the command ends with exit 1, and `error` is `not-on-disk` (`disk-full` for want of room): a push hasn't moved HEAD then, and a pull hasn't
+recorded the folder; pull into a new one, on a disk that is all right. This is Linux's: before version 5.8 it waits, and isn't told of errors, and
+other systems don't promise the order.
+
+**A push that is stopped just when it has moved HEAD,** or finds no room then to record that in `~/.sb-cloud`, is no push of somebody
+else's: before HEAD moves, `sb-cloud` writes down there, synced to the disk, which version it is about to publish, and without room for that it
+uploads nothing. The next command in the folder goes by that note if HEAD is that very version, or was since, and if the folder is the same one
+and has no other record by then. Else that push looks like somebody else's (exit 3, and a `sync` merges); so it does with a damaged note, and
+a warning says so. A command that would have to guess stops instead (exit 1), changes nothing, and says what to do: when versions were
+removed from the history meanwhile (`forget`), when another volume was pulled into the folder since, or when the note or another volume's list of
+folders in `~/.sb-cloud` can't be read. `pull` and `push --force` don't go by what the folder last matched, so they go on. To `pull --delete` such
+a folder counts as synced, also as another volume's.
+A push that couldn't record what it had pushed is done all the same: exit 0, a warning, and `record_pending` in
+`--json`. Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
+with a version and no HEAD, and the next command says exit 5 (for that, see `age` below).
+
 **Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a
 program needn't read the text:
 - `moved`: HEAD was seen at another version than the one the command began from, or the one the folder last matched, or it is gone.
@@ -141,8 +164,7 @@ looked at, that is left the same way, and the command says so (exit 1); a plan l
 meanwhile, or is at work in it. A folder that is *removed* while it is pushed or merged keeps its record, and the next `sync` refuses it as gone.
 
 **The command looks when it ends:** if the disk goes away later, or the command is killed or crashes, the record stays, and the next `sync`
-of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. HEAD and the record are written one after the other,
-too: a push or merge that is killed between the two leaves the record of the version before. So a program that syncs a disk that can go away
+of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. So a program that syncs a disk that can go away
 should always pass `--fail-on-empty`.
 A `pull` of the whole volume into a folder with files reads the folder's record just before it opens the folder: if the folder is
 replaced between the two and that pull then stops part-way, the old record can stay on the other folder.

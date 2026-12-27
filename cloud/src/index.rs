@@ -126,6 +126,8 @@ fn safe(p: &Path, what: &str) -> Result<(), String> {
     let md = std::fs::symlink_metadata(p).map_err(|e| format!("{what} can't be read ({e})"))?;
     // SAFETY: geteuid has no preconditions and can't fail.
     let me = unsafe { libc::geteuid() };
+    // (CoCalc's hub relies on this for the state directory: with a HOME whose .sb-cloud is a link, it restores without a local index
+    //  where there is little room. It must know before this changes)
     if md.file_type().is_symlink() {
         return Err(format!("{what} is a symlink"));
     }

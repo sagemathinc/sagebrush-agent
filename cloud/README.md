@@ -50,6 +50,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
 | `repair-head [--apply [--expect-head V] [--expect-covering-id C]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the version that HEAD named last and check it; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS. Lists the versions when a person has to choose (see below) |
+| `push DIR --last-save ID --disk-wait SECONDS` | the last push of a folder that is given up with its disk: what can't be written on this machine doesn't keep HEAD from moving (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 | `forget NAME [--policy home\|ckpt\|base] [--keep-last N] [--keep-hourly H] [--keep-daily D] [--keep-weekly W] [--keep-monthly M] [--prune] [--apply]` | (the hub's) forget snapshots by a retention policy over HEAD's history; with `--prune`, then prune (see "Retention" below) |
 | `prune NAME [--max-unused P] [--reclaim] [--apply]` | (the hub's) delete the data no kept snapshot needs; with `--reclaim`, also what pushes that stopped before publishing left, past the age bound |
@@ -91,6 +92,19 @@ disk, which the next `sync` would take for your own change. It waits for what ot
 error, the command ends with exit 1, and `error` is `not-on-disk` (`disk-full` for want of room): a push hasn't moved HEAD then, and a pull hasn't
 recorded the folder; pull into a new one, on a disk that is all right. This is Linux's: before version 5.8 it waits, and isn't told of errors, and
 other systems don't promise the order.
+
+A disk that has become read-only while the command ran counts as one with an error, whatever it answers. The system tells of an error once, so
+it is noted in `~/.sb-cloud`: the next `sync` of that folder, or `pull` into it, stops with `not-on-disk` as well and changes nothing. Go on in a new
+folder; or, when the files are as they should be, `push` the folder, which reads them again.
+
+**The last push of a folder that is given up** with its disk (a machine that is about to be deleted, say): `push DIR --last-save ID --disk-wait
+SECONDS`. Then a full, failing or read-only disk here doesn't keep HEAD from moving. All files must still be read, and else the push fails as always.
+When everything can be written the push is the same as without the option. When not, it ends with 0, and `not_recorded` in the answer says why
+(`{"error": "disk-full" | "not-on-disk" | "other", "why": "..."}`): HEAD has the version, and the folder isn't recorded as having it. The disk gets
+`SECONDS` to say that it has the files, and after that nothing on it is touched any more; one that hangs already while the files are read isn't
+helped by this. ID goes into HEAD as `last_save` (`status --json`), so that whoever never got the answer can tell whether that very push moved
+HEAD: it belongs to that version only, and a push that finds nothing new leaves HEAD, and the ID in it, as they are. Should the machine be kept
+after all, `sync` the folder: files that the disk has lost come back, and where both sides differ it stops.
 
 **A push that is stopped just when it has moved HEAD,** or finds no room then to record that in `~/.sb-cloud`, is no push of somebody
 else's: before HEAD moves, `sb-cloud` writes down there, synced to the disk, which version it is about to publish, and without room for that it

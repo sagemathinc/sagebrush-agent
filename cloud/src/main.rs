@@ -1270,7 +1270,8 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
             return Ok(Published::Lost);
         }
         if let Some(gone) = first_gone([&b.snapshot, &new.snapshot], |i| repair::snapshot_exists(s, i))? {
-            return not_again(format!("snapshot {} is gone: HEAD isn't retried", short(gone)));
+            return not_again(format!("snapshot {}, {}, is gone: HEAD isn't retried", short(gone),
+                if gone == new.snapshot { "which this command wrote" } else { "which HEAD names" }));
         }
         let listed = repo_index_ids(s)?;
         if let Some(gone) = mine.iter().find(|i| !listed.contains(i)) {
@@ -1296,6 +1297,11 @@ fn publish_head(s: &Session, mut new: Head, base: &HeadRef, out: &mut Out) -> Re
         etag = cur.etag;
     }
     unreachable!("the loop returns on its last attempt")
+}
+
+/// The end of a refusal's text: what became of the command's snapshot, `id`. (What refused it can have taken that away too, so this looks)
+fn not_head(s: &Session, id: &str) -> String {
+    format!("snapshot {} is {}", short(id), if matches!(repair::snapshot_exists(s, id), Ok(true)) { "stored but is not HEAD" } else { "not HEAD" })
 }
 
 /// The first of `ids` that isn't `there`. They are asked for one after the other, and none after the first that is gone: its
@@ -4533,7 +4539,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. Run sync.", short(&id))))),
         Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!(
-            "{why}: snapshot {} is not HEAD. Push again.", short(&id))))),
+            "{why}: {}. {}", not_head(s, &id), if reason == StaleReason::Moved { "Run sync." } else { "Push again." })))),
     };
     recorded_or_noted(here, record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out), out)?;
     report_skips(out);
@@ -6521,14 +6527,42 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
     }
 }
 
+/// When the snapshot of the HEAD that the command began from is gone: the HEAD that is there by now, or a HEAD problem (another version
+/// may be there, and the old one's snapshot removed since). HEAD is read again only then, so a command whose version is there makes one
+/// request here; and one that couldn't read HEAD doesn't try again.
+fn head_replaced(s: &Session) -> Result<Option<Head>> {
+    let Ok(HeadRef { head: Some(h), .. }) = s.head() else { return Ok(None) };
+    if !matches!(repair::snapshot_exists(s, &h.snapshot), Ok(false)) {
+        return Ok(None);
+    }
+    let now = read_head_inner(&s.op).ok().and_then(|n| n.head).filter(|n| n.snapshot != h.snapshot);
+    match now {
+        Some(n) if repair::snapshot_exists(s, &n.snapshot).unwrap_or(true) => Ok(Some(n)),
+        now => Err(absent_snapshot(now.as_ref().unwrap_or(h)).into()),
+    }
+}
+
 /// (Ok(false): the folder can't be compared with HEAD as it stands (see `sparse_status`): exit 4)
 fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<bool> {
-    let h = s.head()?.head.clone();
+    let mut h = s.head()?.head.clone();
+    // (HEAD alone: it reads no snapshot, so it looks whether the one that HEAD names is there. This is how HEAD is looked at)
+    let mut problem = None;
+    if dir.is_none() {
+        test_pause("SBCLOUD_TEST_PAUSE_STATUS");
+        match head_replaced(s) {
+            Ok(Some(now)) => h = Some(now),
+            Ok(None) => {}
+            Err(e) => problem = Some(e),
+        }
+    }
     out.say(match &h {
         Some(h) => format!("volume {:?}  HEAD {} (generation {}, {}, t={})", s.c.name, short(&h.snapshot), h.generation, h.host, h.time),
         None => format!("volume {:?}  HEAD none", s.c.name),
     });
     out.put("head", &h);
+    if let Some(e) = problem {
+        return Err(e);
+    }
     if let Some(d) = dir {
         let d = std::fs::canonicalize(d)?;
         settle(s, &d, false, false)?;
@@ -7080,7 +7114,7 @@ fn commit_tree<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>, t
     let new = match published {
         Published::Head(new) => new,
         Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!("someone pushed first; snapshot {} is stored but is not HEAD. Retry.", short(&id))))),
-        Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!("{why}: snapshot {} is not HEAD. Retry.", short(&id))))),
+        Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!("{why}: {}. Retry.", not_head(s, &id))))),
     };
     // (a sub-path push records its folder's base next)
     if tag != "push-subtree" {
@@ -9010,17 +9044,9 @@ fn main() {
             Cmd::RepairHead { .. } | Cmd::Forget { .. } | Cmd::Prune { .. } | Cmd::Squash { .. } => unreachable!("handled above"),
         }) })();
         // (a command that failed or stopped (exit 3, 4) on a HEAD naming a snapshot the volume doesn't have: that is a
-        //  HEAD problem, exit 5. `status` alone reads no snapshot, so it checks every time: it is how HEAD is looked at)
-        let check = match &r {
-            Err(e) => e.downcast_ref::<HeadProblem>().is_none(),
-            Ok(code) => *code != 0 || matches!(cli.cmd, Cmd::Status { dir: None, .. }),
-        };
-        if check {
-            if let Ok(HeadRef { head: Some(h), .. }) = c.head() {
-                if let Ok(false) = repair::snapshot_exists(c, &h.snapshot) {
-                    return Err(absent_snapshot(&h).into());
-                }
-            }
+        //  HEAD problem, exit 5)
+        if match &r { Err(e) => e.downcast_ref::<HeadProblem>().is_none(), Ok(code) => *code != 0 } {
+            head_replaced(c)?;
         }
         r
     })();

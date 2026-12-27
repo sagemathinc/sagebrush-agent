@@ -5412,8 +5412,9 @@ os.setxattr("R/1", "trusted.mine", b"1"); os.setxattr("R/2", "security.capabilit
 itemln4() { # links that are there already: the same one is left as it is, by a pull with --delete and without; another one there is replaced where
             # the pull may do that, else the pull ends with an error that names it
   ln -s one A/l && mkfifo A/p && expect 0 $B push A && expect 0 $B pull --to T || return 1
-  local was=$(stat -c '%i %Y' T/l T/p) how rc
-  for how in "" --delete; do expect 0 $B --json pull --to T $how && [ "$(notset)" = "0 0 0" ] && [ "$(stat -c '%i %Y' T/l T/p)" = "$was" ] || { cat out.txt err.txt; stat T/l T/p; echo "$was"; fail "the same links, pull $how"; return 1; }; done
+  # (the time it was made, too, where the filesystem has it: what is made anew can get the same number)
+  local was=$(stat -c '%i %Y %w' T/l T/p) how rc
+  for how in "" --delete; do expect 0 $B --json pull --to T $how && [ "$(notset)" = "0 0 0" ] && [ "$(stat -c '%i %Y %w' T/l T/p)" = "$was" ] || { cat out.txt err.txt; stat T/l T/p; echo "$was"; fail "the same links, pull $how"; return 1; }; done
   for how in "ln -sfn two T/l" "rm T/p; echo file > T/p" "rm T/l; mkfifo T/l"; do
     expect 0 $B pull --to T --delete; eval "$how"; $B --json pull --to T > out.txt 2> err.txt; rc=$?; echo "(ln4) $how: exit $rc, $(readlink T/l) $(stat -c %F T/l T/p | xargs)"
     case "$(readlink T/l) $(stat -c %F T/p)" in "one fifo") ;; *) grep -Eq '\b[lp]\b' err.txt && [ $rc != 0 ] || { cat out.txt err.txt; fail "$how: nothing is said"; return 1; } ;; esac

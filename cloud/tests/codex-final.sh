@@ -4637,7 +4637,7 @@ RETENTION_KEYS="new_index_unread layout server_time applied head snapshot genera
   partly_used_packs kept_packs unreferenced_packs unreferenced_bytes marked_delete_packs marked_delete_bytes
   marked_kept_packs recovered_packs index_files index_files_rewritten packs_within_grace snapshot_files_deleted
   snapshot_files_refused prune_result packs_deleted pack_bytes_deleted index_files_deleted packs_kept pack_bytes_kept
-  index_files_kept head_index_updated history_orphaned grace newest named refused head-moved error"
+  index_files_kept head_index_updated history_orphaned history_ends older_beside grace newest named refused head-moved error"
 
 itemrt1() { # forget --policy counts only HEAD's history: 8 newer orphans (pushes that lost the race for HEAD) never
             # fill a keep-last slot, are kept within the grace and forgotten past it; readers hide forgotten ids at once
@@ -4818,6 +4818,233 @@ itemrt5() { # squash without --immediate: "removed from history now; the bytes s
   diff -r A P > /dev/null || fail "the pull isn't byte-identical"
 }
 
+# (rows about a history that was cut off: HEAD, or a version in its history, has no parent, though there were versions before)
+cutoff() { # A's next push makes a version without a parent, and HEAD: the volume's versions so far aren't there while it runs. HEAD's generation goes on
+  local f g; g=$(gen_n) && s3 get HEAD > cut.head && s3 delete HEAD || return 1
+  for f in $(s3 list repo/snapshots/ | sed 's# .*##'); do s3 get "$f" > "cut.${f##*/}" && s3 delete "$f" || return 1; done
+  echo "after $g" > A/after && expect 0 env HOME="$PWD/hc" $B push A && for f in cut.????????????????????????????????????????????????????????????????; do s3 put "repo/snapshots/${f#cut.}" "$f" || return 1; done
+  # (its list has the older index files too, as a push over them would leave it)
+  s3 get HEAD > head.cut && sethead "$(python3 -I -c 'import json; o, h = (json.load(open(f)) for f in ("cut.head", "head.cut")); h["generation"] = o["generation"] + 1; h["index"] = sorted({*o["index"], *h["index"]}); print(json.dumps(h))')" && rm -f cut.* && [ "$(gen_n)" = $((g + 1)) ] && [ "$(logids | wc -w)" = 1 ]
+}
+places() { expect 0 $B --json log --all && python3 -I -c 'import json; print(*(r["place"] + ("" if r["parent"] else "-") for r in json.load(open("out.txt"))["log"]))'; }
+nothingdone() { # $1: how many older versions there are; the rest is the command, which stops and changes nothing in the volume
+  local n=$1; shift; s3 list "" | grep -v '^prune.lock ' > before.txt; expect 1 aged 9d $SBH --json "$@" && s3 list "" | grep -v '^prune.lock ' > after.txt && cmp -s before.txt after.txt \
+    && [ "$(jget out.txt error)" = history-orphaned ] && [ "$(jget out.txt older_beside)" = "$n" ] && [ "$(jget out.txt history_ends)" = "$end" ] && grep -q "log --all" err.txt || { cat out.txt err.txt; fail "$*: not stopped"; return 1; }
+}
+itemho1() { # a forget, a prune and a squash stop for a person when HEAD's history ends at a version without a parent and older ones lie beside it: from one such
+            # version on, and with newer versions on top. `log --all` lists them all. With --allow-orphaned-history they go on
+  needhooks || return 1
+  local end old rc n; old=$(headsnap); mkdir -m 700 hc && cutoff && end=$(headsnap) && [ "$end" != "$old" ] || { cat out.txt err.txt; fail "no history that was cut off"; return 1; }
+  nothingdone 1 forget "$SBCLOUD_NAME" --keep-last 5 --apply && nothingdone 1 forget "$SBCLOUD_NAME" --keep-last 5 && nothingdone 1 forget "$SBCLOUD_NAME" --policy home --prune --apply && nothingdone 1 prune "$SBCLOUD_NAME" --apply && nothingdone 1 squash "$SBCLOUD_NAME" --apply || return 1
+  [ "$(places)" = "head- beside-" ] && expect 0 $B log --all && grep -q "not in HEAD's history.*no parent" out.txt && grep -q "$(cut -c1-8 <<< "$old")" out.txt && expect 0 $B cat x --rev "$old" && [ "$(cat out.txt)" = AAAA ] || { cat out.txt err.txt; fail "log --all"; return 1; }
+  # (the option is for this alone: a version that can't be read, and a list of forgotten ones that can't, stop it as ever, though what can't be read may be the older one)
+  for rc in "3 snapshots-unreadable repo/snapshots/$old" "1 forgotten-list forgotten.json"; do
+    set -- $rc; s3 get "$3" > kept 2> /dev/null || : > kept; head -c 400 /dev/urandom > bad && s3 put "$3" bad
+    for n in "" --allow-orphaned-history; do expect "$1" $B --json forget "$SBCLOUD_NAME" --keep-last 5 --apply $n && [ "$(jget out.txt error)" = "$2" ] || { cat out.txt err.txt; fail "$2 $n"; return 1; }; done
+    if [ -s kept ]; then s3 put "$3" kept; else s3 delete "$3"; fi
+  done
+  # (newer versions on top, and one more before)
+  expect 0 $B push A --force && pushes 3 && [ "$(places)" = "head history history history- beside-" ] && nothingdone 1 forget "$SBCLOUD_NAME" --keep-last 2 --apply && [ "$($B log --all -n 2 | grep -c "^[0-9a-f]\{8\}  ")" = 2 ] && $B log --all -n 2 | grep -q "and 3 older" || { cat out.txt; fail "with newer versions on top"; return 1; }
+  expect 0 aged 9d $SBH --json forget "$SBCLOUD_NAME" --keep-last 5 --apply --allow-orphaned-history && planrows out.txt > plan && grep -q "^forget orphan $old$" plan && [ "$(jget out.txt history_orphaned)" = True ] || { cat out.txt err.txt; fail "--allow-orphaned-history"; return 1; }
+  # (nothing of them is there any more: the next one needs no option)
+  expect 0 aged 9d $SBH --json forget "$SBCLOUD_NAME" --keep-last 5 --apply && [ "$(places)" = "head history history history-" ] || { cat out.txt err.txt; fail "the forget after it"; return 1; }
+  # (a version in the middle isn't stored any more, and nobody removed it: the ones before it are older)
+  local gone; gone=$(places > /dev/null; python3 -I -c 'import json; print(json.load(open("out.txt"))["log"][1]["snapshot"])') && s3 get "repo/snapshots/$gone" > gone && s3 delete "repo/snapshots/$gone" && end=$(headsnap) \
+    && nothingdone 2 forget "$SBCLOUD_NAME" --keep-last 5 --apply && grep -q "whose parent $gone isn't stored" err.txt && s3 put "repo/snapshots/$gone" gone && expect 0 aged 9d $SBH --json forget "$SBCLOUD_NAME" --keep-last 5 --apply || { cat out.txt err.txt; fail "a version in the middle"; return 1; }
+}
+itemho2() { # what isn't cut off, and is forgotten as ever: a volume's first version beside one that lost the race with it, a push that lost HEAD on top of the
+            # history, and a history that a forget has shortened, or removed the first version of
+  needhooks || return 1
+  local n pid a name=$SBCLOUD_NAME; mkdir -m 700 hc h2
+  # (two first pushes: the one that began before the other loses HEAD, and its version is the older one)
+  export SBCLOUD_NAME=$name-first; expect 0 $B init && mkdir F G && echo f > F/f && echo g > G/g || return 1
+  rm -f lo.*; HOME="$PWD/h2" SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$PWD/lo" $SBH push F > lo.out 2>&1 & pid=$!
+  waitpause "$PWD/lo" $pid; a=$(s3 list repo/snapshots/ | sed 's#.*/##; s# .*##'); s3 get "repo/snapshots/$a" > lost && s3 delete "repo/snapshots/$a" && sleep 1.1 && expect 0 env HOME="$PWD/hc" $B push G; touch lo.go; wait $pid; n=$?
+  [ $n = 3 ] && s3 put "repo/snapshots/$a" lost && [ "$(places)" = "head- beside-" ] && [ "$(gen_n)" = 1 ] || { cat out.txt err.txt lo.out; fail "two first pushes: exit $n"; return 1; }
+  # (the volume's first version is kept, as a folder is at it, and those after it are removed: that the history is shorter than HEAD's generation says is no cut)
+  expect 0 env HOME="$PWD/hc" $B pull --to G1 || return 1
+  for n in 2 3 4 5; do echo "g$n" > G/g; expect 0 env HOME="$PWD/hc" $B push G || return 1; done
+  for n in 1 2; do expect 0 $B --json forget "$SBCLOUD_NAME" --keep-last 2 --apply && [ -z "$(jget out.txt history_orphaned)" ] && [ "$(places)" = "head history history- beside-" ] && [ "$(gen_n)" = 5 ] || { cat out.txt err.txt; places; fail "the first version kept, those after it removed ($n)"; return 1; }; done
+  expect 0 aged 9d $SBH --json forget "$SBCLOUD_NAME" --keep-last 5 --apply && planrows out.txt | grep -q "^forget orphan $a$" || { cat out.txt err.txt; fail "a volume's first version"; return 1; }
+  export SBCLOUD_NAME=$name
+  # (on top of the history: whatever its clock said)
+  pushes 3 && expect 0 $B pull --to F2 && echo f > F2/f && rm -f lo.* || return 1
+  SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$PWD/lo" $SBH push F2 > lo.out 2>&1 & pid=$!
+  waitpause "$PWD/lo" $pid; pushes 1; touch lo.go; wait $pid; n=$?
+  [ $n = 3 ] && [ "$(places | tr ' ' '\n' | sort | uniq -c | xargs)" = "1 beside 1 head 3 history 1 history-" ] && s3 get HEAD > head.now && sethead "$(python3 -I -c 'import json; h = json.load(open("head.now")); h["generation"] += 7; print(json.dumps(h))')" || { cat out.txt lo.out; places; fail "a push that lost HEAD: exit $n"; return 1; }
+  expect 0 aged 9d $SBH --json forget "$SBCLOUD_NAME" --keep-last 3 --apply && [ "$(planrows out.txt | grep -c "^forget orphan")" = 1 ] || { cat out.txt err.txt; fail "a version on top of the history"; return 1; }
+  # (the first version was removed: the history says so)
+  [ "$(places)" = "head history history" ] && expect 0 aged 9d $SBH --json forget "$SBCLOUD_NAME" --keep-last 2 --apply && pushes 1 && expect 0 aged 9d $SBH --json forget "$SBCLOUD_NAME" --keep-last 2 --apply || { cat out.txt err.txt; places; fail "after a forget"; return 1; }
+  # (a forget removed the version that a push which lost HEAD was made on: the history's end is newer than that push, and nothing says that it was cut off. As long as the
+  #  removed ones are there, and when a prune has deleted them)
+  export SBCLOUD_NAME=$name-removed; expect 0 $B init && pushes 2 && expect 0 $B pull --to F4 && echo f > F4/f && rm -f lo.* || return 1
+  SBCLOUD_TEST_PAUSE_BEFORE_HEAD="$PWD/lo" $SBH push F4 > lo.out 2>&1 & pid=$!
+  waitpause "$PWD/lo" $pid; sleep 1.1; pushes 4; touch lo.go; wait $pid; n=$?
+  # (HEAD's generation is further on than the versions are, as after a repair: so it is the forgotten list, and the history that a forget recorded, that say why it ends there)
+  # (F4's sync takes it to HEAD, so that its base isn't kept; what the sync read is stored on top of that base too)
+  [ $n = 3 ] && expect 0 $B sync F4 && s3 get HEAD > head.now && sethead "$(python3 -I -c 'import json; h = json.load(open("head.now")); h["generation"] += 7; print(json.dumps(h))')" && expect 0 $B --json log --all || { cat out.txt err.txt; places; fail "a push on top of an older version: exit $n"; return 1; }
+  a=$(python3 -I -c 'import json; print(json.load(open("out.txt"))["log"][-1]["snapshot"])'); s3 get "repo/snapshots/$a" > was
+  expect 0 $B --json forget "$SBCLOUD_NAME" --keep-last 2 --apply && [ "$(places)" = "head beside history beside" ] && expect 0 $B --json forget "$SBCLOUD_NAME" --keep-last 2 --apply && [ -z "$(jget out.txt history_orphaned)" ] || { cat out.txt err.txt; places; fail "a push on top of a version that was removed"; return 1; }
+  # (a version that was removed from history isn't listed, though its file is still there, as under a lock)
+  s3 get forgotten.json > fl.was && a=$a python3 -I -c 'import json, os; f = json.load(open("fl.was")); f["forgotten"].append({"id": os.environ["a"], "after": "2099-01-01T00:00:00Z"}); print(json.dumps(f))' > fl.more && s3 put forgotten.json fl.more && s3 put "repo/snapshots/$a" was \
+    && [ "$(places)" = "head beside history beside" ] && [ "$(jget out.txt removed)" = 1 ] && s3 delete "repo/snapshots/$a" && s3 put forgotten.json fl.was || { cat out.txt; places; fail "a removed version is listed"; return 1; }
+  expect 0 aged 3d $SBH --json prune "$SBCLOUD_NAME" --apply && expect 0 $B --json forget "$SBCLOUD_NAME" --keep-last 2 --apply && [ "$(places)" = "head beside history beside" ] || { cat out.txt err.txt; places; fail "the same after a prune"; return 1; }
+}
+itemho3() { # histories that are shorter than HEAD's generation says, and weren't cut off: after a squash, one that was stopped too, after HEAD was set back to an older version, and
+            # after a push --force over somebody else's HEAD. All go on, before the grace is over and after it
+  needhooks || return 1
+  local n d pid a name=$SBCLOUD_NAME
+  # (HEAD's generation counts every move; here more of them than there are versions, as after repairs)
+  ahead() { s3 get HEAD > head.now && sethead "$(python3 -I -c 'import json, sys; h = json.load(open("head.now")); h["generation"] += 7; h["snapshot"] = sys.argv[1] or h["snapshot"]; print(json.dumps(h))' "${1:-}")"; }
+  # (a policy forget and a prune, before the grace is over and after it, with a push between)
+  goeson3() { for d in 0d 9d; do
+      expect 0 aged $d $SBH --json forget "$SBCLOUD_NAME" --keep-last 3 --prune --apply && [ -z "$(jget out.txt history_orphaned)" ] && expect 0 aged $d $SBH --json prune "$SBCLOUD_NAME" --apply && [ -z "$(jget out.txt history_orphaned)" ] && pushes 1 || { cat out.txt err.txt; places; fail "$1, $d"; return 1; }
+    done; rm -rf P; expect 0 $B pull --to P && diff -r A P > /dev/null || fail "$1: the pull"; }
+  # (a squash keeps HEAD's version as it is, whose parent is named, and writes the others down as removed; HEAD doesn't move. Their files go at once, or later when the
+  #  bucket keeps them)
+  for n in "" snapshots; do
+    export SBCLOUD_NAME=$name-sq$n; expect 0 $B init && pushes 4 && ahead && a=$(headsnap) && expect 0 env ${n:+SBCLOUD_TEST_REFUSE_DELETE=$n} $SBH --json squash "$SBCLOUD_NAME" --apply && [ "$(headsnap)" = "$a" ] && [ "$(places)" = head ] && [ "$(jget out.txt removed)" = $([ -z "$n" ] && echo 0 || echo 3) ] || { cat out.txt err.txt; places; fail "a squash $n"; return 1; }
+    goeson3 "after a squash $n" || return 1
+  done
+  # (a squash that is killed: before that write nothing is done, and after it all that counts is)
+  for n in AFTER_PLAN BEFORE_PACK_DELETES; do
+    export SBCLOUD_NAME=$name-k${n:0:1}; rm -f sq.*; head -c 200000 /dev/urandom > A/big; expect 0 $B init && pushes 1 && rm A/big && pushes 3 && ahead || return 1
+    env "SBCLOUD_TEST_PAUSE_$n=$PWD/sq" SBCLOUD_TEST_SERVER_CLOCK_SHIFT=9d $SBH --json squash "$SBCLOUD_NAME" --prune --immediate --no-push-in-flight --apply > sq.out 2>&1 & pid=$!
+    waitpause "$PWD/sq" $pid && kill -9 $pid; wait $pid 2> /dev/null; [ "$(places)" = "$([ $n = AFTER_PLAN ] && echo "head history history history-" || echo head)" ] || { cat sq.out; places; fail "a squash that was killed, $n: $(cat out.txt)"; return 1; }
+    s3 delete prune.lock; goeson3 "after a squash that was killed, $n" || return 1
+  done
+  # (HEAD set back to the volume's second version, as by a person: what is beside it is newer than the end)
+  export SBCLOUD_NAME=$name-back; expect 0 $B init && pushes 2 && a=$(headsnap) && pushes 3 && ahead "$a" && expect 0 $B push A --force && pushes 1 && [ "$(places | tr ' ' '\n' | sort | uniq -c | xargs)" = "3 beside 1 head 2 history 1 history-" ] || { cat out.txt err.txt; places; fail "HEAD set back"; return 1; }
+  goeson3 "HEAD set back" || return 1
+  # (a folder that is still at the first version, pushed with --force over the others')
+  export SBCLOUD_NAME=$name-force; expect 0 $B init && pushes 1 && rm -rf O && expect 0 $B pull --to O && pushes 3 && ahead && echo o > O/o && expect 0 $B push O --force && [ "$(places | grep -o 'history-')" = history- ] || { cat out.txt err.txt; places; fail "a push --force"; return 1; }
+  rm -rf A && cp -a O A && expect 0 $B push A --force && goeson3 "after a push --force"
+}
+itemho4() { # a version that was stored before a volume had a HEAD, by a push that the folder's disk stopped: the next push makes HEAD, and that one isn't in its history. Nothing tells it
+            # from a push that lost a race. It is listed, and can be read, until a forget and a prune remove it, a week later at the earliest
+  needhooks || return 1
+  local how again versions one d; note_start first || return 1
+  SBCLOUD_TEST_FAIL_SYNCFS=5 expect 1 v --json push V && one=$(jget out.txt stored) && [ -n "$one" ] || { cat out.txt err.txt; fail "the first one"; return 1; }
+  # (a file is gone from the folder, as after a disk's error)
+  rm V/mine; echo 2 > V/two; expect 0 v push V && [ "$(gen_n)" = 1 ] && [ "$(places)" = "head- beside-" ] || { cat out.txt err.txt; places; fail "HEAD at last"; return 1; }
+  # (before that nothing is removed, though the rule keeps one version)
+  for d in 0d 6d; do expect 0 aged $d $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --prune --apply && [ -z "$(jget out.txt history_orphaned)" ] && [ "$(places)" = "head- beside-" ] && expect 0 $B cat mine --rev "$one" && [ "$(cat out.txt)" = mine ] || { cat out.txt err.txt; places; fail "$d"; return 1; }; done
+  expect 0 aged 9d $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --prune --apply && [ "$(planrows out.txt | grep -c "^forget orphan $one$")" = 1 ] && [ "$(places)" = head- ] || { cat out.txt err.txt; places; fail "a week later"; return 1; }
+}
+nine() { # a new volume with nine versions, v1 to v9, and a forget that keeps 9, 8, 6, 5, 4 and 3: the files of the others are gone, and their lines in the forgotten list too
+  local i; rm -rf K?; expect 0 $B init && pushes 1 && v1=$(headsnap) || return 1
+  for i in 2 3 4 5 6 7 8 9; do pushes 1 && eval "v$i=$(headsnap)" || return 1; case $i in [${AT:-3456}]) expect 0 $B pull --to "K$i" || return 1;; esac; done
+}
+nineforgotten() { # (the versions in between are kept because folders are at them. Then these don't count any more, as a month later)
+  local f; expect 0 $B --json forget "$SBCLOUD_NAME" --keep-last 2 --apply && for f in $(s3 list bases/ | sed 's# .*##'); do s3 delete "$f" || return 1; done
+  [ "$(s3 list repo/snapshots/ | wc -l)" = 6 ] && [ "$(s3 get forgotten.json | python3 -I -c 'import json, sys; f = json.load(sys.stdin); n = {v: i for i, v in enumerate(sys.argv[1:], 1)}; print(len(f["forgotten"]), *(str(n[c["id"]]) + ("-" if c.get("gap") else "") for c in f["chain"]))' "$v1" "$v2" "$v3" "$v4" "$v5" "$v6" "$v7" "$v8" "$v9")" = "0 8- 6 3-" ] && [ "$(gen_n)" = 9 ] \
+    || { cat out.txt err.txt; s3 get forgotten.json; fail "the forget before it"; return 1; }
+}
+lose() { local v; for v in "$@"; do s3 get "repo/snapshots/$v" > "lost.$v" && s3 delete "repo/snapshots/$v" || return 1; done; }
+bringback() { local v; for v in "$@"; do s3 put "repo/snapshots/$v" "lost.$v" || return 1; done; }
+passes() { expect 0 aged 9d $SBH --json "$@" && [ -z "$(jget out.txt history_orphaned)" ] || { cat out.txt err.txt; fail "$*: stopped, or a warning"; return 1; }; }
+itemho5() { # a version that is lost after a forget: the history that this forget recorded doesn't hide it. A forget, a prune and a squash stop when the version that is lost is the
+            # parent of one that the walk ends at, though HEAD's recorded depth is as high as its generation; or of one after which it goes on at the next that was recorded; or when it
+            # is itself one that was recorded. What a forget removed stops nothing, also when it is gone from the list. A file that was put back needs no option
+  needhooks || return 1
+  local v1 v2 v3 v4 v5 v6 v7 v8 v9 n lost what end; export SBCLOUD_NAME=$SBCLOUD_NAME-nine; nine || return 1
+  # (before the forget, to compare with)
+  end=$v6; lose "$v5" && nothingdone 4 forget "$SBCLOUD_NAME" --keep-last 2 --apply && bringback "$v5" && nineforgotten || return 1
+  for what in "1 $v5 $v4" "1 $v6 $v5" "2 $v8 $v6" "2 $v8 $v6 $v3"; do
+    read -r n end lost <<< "$what"; lose $lost && nothingdone $n forget "$SBCLOUD_NAME" --keep-last 2 --apply && nothingdone $n forget "$SBCLOUD_NAME" --keep-last 2 --prune --apply && nothingdone $n forget "$SBCLOUD_NAME" --keep-last 9 \
+      && nothingdone $n prune "$SBCLOUD_NAME" --apply && nothingdone $n squash "$SBCLOUD_NAME" --apply || { fail "lost: $lost"; return 1; }
+    bringback $lost; passes forget "$SBCLOUD_NAME" --keep-last 9 && passes prune "$SBCLOUD_NAME" && passes squash "$SBCLOUD_NAME" || return 1
+  done
+  # (nothing is beside the history: 5 and 4 are lost, and 3 is still reached)
+  lose "$v5" "$v4" && passes forget "$SBCLOUD_NAME" --keep-last 9 && passes prune "$SBCLOUD_NAME" --apply && [ "$(places)" = "head history history history" ] && bringback "$v5" "$v4" || { places; fail "nothing beside it"; return 1; }
+  # (one that is lost for a while, and has a gap under it, while the bucket keeps the files of the removed ones, so that they stay on the list: nothing is beside the
+  #  history then, and a forget goes on. When the file is back, so is that version, with what comes after its gap)
+  export SBCLOUD_NAME=${SBCLOUD_NAME%-nine}-gap SBCLOUD_TEST_REFUSE_DELETE=snapshots; AT=2356 nine && expect 0 $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --apply && [ "$(places)" = "head history history history history" ] && [ "$(jget out.txt removed)" = 4 ] \
+    && lose "$v5" && passes forget "$SBCLOUD_NAME" --keep-last 9 --apply && [ "$(places)" = "head history history history" ] && bringback "$v5" && passes forget "$SBCLOUD_NAME" --keep-last 9 --apply && [ "$(places)" = "head history history history history" ] || { cat out.txt err.txt; places; fail "one with a gap under it, back again"; return 1; }
+  # (HEAD is moved to a version whose parent was removed, and nothing recorded says that HEAD's history had that one: the others are older. A run
+  #  with the option doesn't settle that for the next one)
+  end=$v8; s3 get HEAD > head.was && sethead "$(python3 -I -c 'import json, sys; h = json.load(open("head.was")); h["generation"] += 1; h["snapshot"] = sys.argv[1]; print(json.dumps(h))' "$v8")" && nothingdone 4 forget "$SBCLOUD_NAME" --keep-last 9 --apply \
+    && grep -q "whose parent $v7 was removed, though" err.txt && nothingdone 4 prune "$SBCLOUD_NAME" --apply \
+    && s3 get forgotten.json > list.was && expect 0 aged 0d $SBH --json forget "$SBCLOUD_NAME" --keep-last 9 --apply --allow-orphaned-history && nothingdone 4 forget "$SBCLOUD_NAME" --keep-last 9 --apply && s3 put forgotten.json list.was && s3 put HEAD head.was && passes forget "$SBCLOUD_NAME" --keep-last 9 || { cat out.txt err.txt; fail "HEAD on a version whose parent was removed"; return 1; }
+  unset SBCLOUD_TEST_REFUSE_DELETE; export SBCLOUD_NAME=${SBCLOUD_NAME%-gap}-nine
+  # (what was removed: three more forgets, as time goes on)
+  for n in 5 4 3; do passes forget "$SBCLOUD_NAME" --keep-last $n --prune --apply && pushes 1 && passes prune "$SBCLOUD_NAME" --apply || return 1; done
+  rm -rf P; expect 0 $B pull --to P && diff -r A P > /dev/null || fail "the pull"
+}
+itemho6() { # --allow-orphaned-history goes on after such a loss, and an applied run with it doesn't write down as removed what nobody removed: the same run without it stops again, until
+            # the older versions are gone; and when the file is back, the versions are in the history again. But for a run that removes the version above the cut itself
+  needhooks || return 1
+  local v1 v2 v3 v4 v5 v6 v7 v8 v9 n end lost beside after what pid rc name=$SBCLOUD_NAME
+  moved() { sethead "$(python3 -I -c 'import json, sys; h = json.load(open("head.was")); h["generation"] += int(sys.argv[1]); h["snapshot"] = sys.argv[2]; print(json.dumps(h))' "$@")"; }
+  allowed() { expect 0 aged "$1" $SBH --json forget "$SBCLOUD_NAME" --keep-last "$2" --apply --allow-orphaned-history && [ "$(jget out.txt history_orphaned)" = True ] || { cat out.txt err.txt; fail "the option, $lost"; return 1; }; }
+  # (the parent of one that is recorded; and one that is recorded itself)
+  for what in 5 6; do
+    export SBCLOUD_NAME=$name-$what; nine && nineforgotten || return 1
+    if [ $what = 5 ]; then n=1 end=$v6 lost=$v5 beside="head history history beside history" after="head history history history"; else n=2 end=$v8 lost=$v6 beside="head history beside beside history" after="head history history"; fi
+    lose "$lost" && allowed 0d 9 && [ "$(jget out.txt older_beside)" = $n ] && [ "$(jget out.txt history_ends)" = "$end" ] && [ "$(places)" = "$beside" ] && nothingdone $n forget "$SBCLOUD_NAME" --keep-last 9 --apply && nothingdone $n prune "$SBCLOUD_NAME" --apply || { places; fail "inside the waits, $what"; return 1; }
+    bringback "$lost" && passes forget "$SBCLOUD_NAME" --keep-last 9 && [ "$(places)" = "head history history history history history" ] || { cat out.txt err.txt; places; fail "the file is back, $what"; return 1; }
+    # (a week later the older ones go, and then nothing stops)
+    lose "$lost" && allowed 9d 9 && [ "$(planrows out.txt | grep -c "^forget orphan ")" = $n ] && [ "$(places)" = "$after" ] && passes forget "$SBCLOUD_NAME" --keep-last 9 --apply && [ "$(places)" = "$after" ] || { cat out.txt err.txt; places; fail "a week later, $what"; return 1; }
+  done
+  # (the version above the cut is removed by the run with the option: the next one can't see the cut any more, as the README says)
+  export SBCLOUD_NAME=$name-above; nine && nineforgotten && lost=$v5 && lose "$v5" && allowed 0d 2 && [ "$(places)" = "head history beside" ] && passes forget "$SBCLOUD_NAME" --keep-last 2 || { cat out.txt err.txt; places; fail "the version above the cut"; return 1; }
+  # (HEAD is moved to another line, from v3 on, and a forget goes by that one. When HEAD is back, nothing recorded explains any more what was removed on its line, or is lost: it
+  #  stops, also when the file is back)
+  export SBCLOUD_NAME=$name-line; nine && nineforgotten && lose "$v6" && s3 get HEAD > head.was && moved 1 "$v3" && echo line > K3/x && expect 0 $B push K3 --force && [ "$(places | tr ' ' '\n' | sort | uniq -c | xargs)" = "4 beside 1 head 1 history" ] && allowed 0d 9 \
+    && end=$v8 && moved 3 "$v9" && nothingdone 3 forget "$SBCLOUD_NAME" --keep-last 9 --apply && bringback "$v6" && nothingdone 4 forget "$SBCLOUD_NAME" --keep-last 9 --apply || { cat out.txt err.txt; places; fail "HEAD on another line, and back"; return 1; }
+  # (the record is written once more when a folder registers a version while the forget runs: the lost one is in that too)
+  export SBCLOUD_NAME=$name-again; rm -f again.*; nine && nineforgotten && lose "$v6" "$v5" "$v4" || return 1
+  SBCLOUD_TEST_PAUSE_AFTER_PLAN="$PWD/again" $SBH --json forget "$SBCLOUD_NAME" --keep-last 2 --apply > again.out 2>&1 & pid=$!
+  waitpause "$PWD/again" $pid && expect 0 $B pull --rev "$v3" --to Q; rc=$?; touch again.go; wait $pid && [ $rc = 0 ] && grep -q "\"rescued\":\[\"$v3\"\]" again.out && [ "$(places)" = "head history history" ] \
+    && s3 get forgotten.json | grep -q "$v6" && bringback "$v6" "$v5" "$v4" && passes forget "$SBCLOUD_NAME" --keep-last 9 && [ "$(places)" = "head history history history history history" ] || { cat again.out out.txt err.txt; places; s3 get forgotten.json; fail "the second write"; return 1; }
+}
+itemho8() { # a lost version with a gap under it, on which later ones were pushed: a run with --allow-orphaned-history keeps in the record what was recorded below it, too. So the
+            # next run goes on there without the option; and when the file is back, the older version is in the history, and a forget after the waits keeps it
+  needhooks || return 1
+  stopsprune() { s3 list repo/ | sort > before.txt; expect 1 aged 9d $SBH --json prune "$SBCLOUD_NAME" --apply && grep -q "Tree ID .* not found in index" err.txt && s3 list repo/ | sort | comm -23 before.txt - > gone.txt && [ ! -s gone.txt ] || { cat out.txt err.txt gone.txt; fail "a prune with that version back"; return 1; }; }
+  local three six end f name=$SBCLOUD_NAME back; for back in at-once later pruned; do
+    export SBCLOUD_NAME=$name-$back; rm -rf K3; expect 0 $B init && pushes 3 && three=$(headsnap) && expect 0 $B pull --to K3 && pushes 3 && six=$(headsnap) && expect 0 $B --json forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+    # (3 is kept because a folder is at it. Then that one doesn't count any more)
+    for f in $(s3 list bases/ | sed 's# .*##'); do s3 delete "$f" || return 1; done
+    pushes 1 && end=$(headsnap) && pushes 3 && [ "$(places)" = "head history history history history history" ] && lose "$six" && nothingdone 1 forget "$SBCLOUD_NAME" --keep-last 9 --apply && [ "$(places)" = "head history history history beside" ] || { cat out.txt err.txt; places; fail "before it, $back"; return 1; }
+    expect 0 aged 0d $SBH --json forget "$SBCLOUD_NAME" --keep-last 9 --apply --allow-orphaned-history && [ "$(jget out.txt older_beside)" = 1 ] && s3 get forgotten.json > list.now && grep -q "$six" list.now && grep -q "$three" list.now || { cat out.txt err.txt list.now; fail "the option, $back"; return 1; }
+    # (no prune here: what only the lost one had is unused for it)
+    if [ $back = later ]; then passes forget "$SBCLOUD_NAME" --keep-last 9 --apply && passes prune "$SBCLOUD_NAME" && [ "$(places)" = "head history history history history" ] || { places; fail "while it is lost"; return 1; }; fi
+    # (put back after a prune that deleted what only the lost one had: a prune stops, and deletes nothing, until a forget has dropped that version and its file is gone)
+    if [ $back = pruned ]; then
+      passes prune "$SBCLOUD_NAME" --apply && passes prune "$SBCLOUD_NAME" --apply && bringback "$six" && stopsprune \
+        && passes forget "$SBCLOUD_NAME" --keep-last 9 --apply && stopsprune && passes forget "$SBCLOUD_NAME" --keep-last 2 --apply && [ "$(places)" = "head history" ] && passes prune "$SBCLOUD_NAME" --apply && rm -rf P && expect 0 $B pull --to P && diff -r A P > /dev/null || { cat out.txt err.txt; places; fail "a prune came first"; return 1; }
+      continue
+    fi
+    # (a prune comes first: it alone took the older version away, without a stop)
+    bringback "$six" && passes prune "$SBCLOUD_NAME" --apply && passes forget "$SBCLOUD_NAME" --keep-last 9 --prune --apply && passes prune "$SBCLOUD_NAME" --apply && [ "$(places)" = "head history history history history history" ] || { cat out.txt err.txt; places; fail "the file is back, $back"; return 1; }
+    expect 0 $B cat x --rev "$three" && diff -q out.txt K3/x > /dev/null || { cat out.txt; fail "the older version, $back"; return 1; }
+  done
+}
+itemho9() { # a recorded version that is lost has its place behind the versions that hang on the last recorded one above it by their parents, though these have no entry: also
+            # when the run that writes it down removes that one. When the file is back, the walk doesn't jump over a version that this run kept
+  needhooks || return 1
+  local v1 v2 v3 v4 v5 v6 v7 v8 v9 what want f name=$SBCLOUD_NAME; for what in both one; do
+    export SBCLOUD_NAME=$name-$what; rm -rf Q; nine && nineforgotten && expect 0 $B pull --rev "$v5" --to Q && lose "$v4" "$v3" || return 1
+    # (5 is kept because a folder is at it. 8 and 6 are removed)
+    expect 0 $SBH --json forget "$SBCLOUD_NAME" --keep-last 1 --apply && [ -z "$(jget out.txt history_orphaned)" ] && [ "$(places)" = "head history" ] || { cat out.txt err.txt; places; fail "the forget, $what"; return 1; }
+    s3 get forgotten.json | python3 -I -c 'import json, sys; c = [x["id"] for x in json.load(sys.stdin)["chain"]]; sys.exit(c.index(sys.argv[1]) > c.index(sys.argv[2]))' "$v5" "$v3" || { s3 get forgotten.json; fail "the order, $what"; return 1; }
+    if [ $what = both ]; then bringback "$v4" "$v3"; want="$v9 $v5 $v4 $v3"; else bringback "$v3"; want="$v9 $v5 $v3"; fi
+    for f in $(s3 list bases/ | sed 's# .*##'); do s3 delete "$f" || return 1; done
+    expect 0 $B --json log -n 99 && [ "$(python3 -I -c 'import json; print(*(r["snapshot"] for r in json.load(open("out.txt"))["log"]))')" = "$want" ] || { cat out.txt; fail "the history, $what"; return 1; }
+    passes forget "$SBCLOUD_NAME" --keep-last 9 --prune --apply && passes prune "$SBCLOUD_NAME" --apply && expect 0 $B --json log -n 99 && [ "$(python3 -I -c 'import json; print(*(r["snapshot"] for r in json.load(open("out.txt"))["log"]))')" = "$want" ] && expect 0 $B cat x --rev "$v5" || { cat out.txt err.txt; fail "a run after it, $what"; return 1; }
+  done
+}
+itemho7() { # log --all asks for each stored version once, and for several at a time: not for one after the other along HEAD's history
+  grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS" || { echo "($ITEM) needs a local S3 server: skipped"; return 77; }
+  needhooks || return 1
+  local rc want; pushes 8 && want=$($B --json log --all | python3 -I -c 'import json, sys; print(*(r["snapshot"] + r["place"] for r in json.load(sys.stdin)["log"]))') && [ "$(wc -w <<< "$want")" = "$(s3 list repo/snapshots/ | wc -l)" ] || { fail "the versions: $want"; return 1; }
+  rm -rf fresh; WHERE='^GET .*/repo/snapshots/[0-9a-f]' HOLD=0.5 denier r 9999 || return 1
+  SBCLOUD_CREDS=$PWD/deny.creds XDG_CACHE_HOME=$PWD/fresh $SBH --json log --all -n 2 > out.txt 2> err.txt; rc=$?; kill $DENIER; wait $DENIER 2>/dev/null
+  [ $rc = 0 ] && [ "$(python3 -I -c 'import json; print(*(r["snapshot"] + r["place"] for r in json.load(open("out.txt"))["log"]))')" = "$(cut -d' ' -f1,2 <<< "$want")" ] || { cat out.txt err.txt; fail "through the relay: exit $rc"; return 1; }
+  [ "$(cut -d' ' -f2 denier.held | sort | uniq -c | awk '{print $1}' | xargs)" = "$(wc -w <<< "$want" | xargs -I{} seq {} | sed 's/.*/1/' | xargs)" ] && [ "$(cut -d' ' -f1 denier.held | sort -n | tail -1)" -gt 1 ] || { cat denier.held; fail "how it asked for them"; return 1; }
+  echo "(ho7) $(wc -l < denier.held) versions, $(cut -d' ' -f1 denier.held | sort -n | tail -1) at a time"
+}
 itemrt6() { # a push during a prune: HEAD moved after the plan, exit 3 and nothing written; moved before the packs'
             # deletes, exit 3 with every pack kept; a safe result either way (HEAD verifies, pull byte-identical)
   needhooks || return 1
@@ -9478,7 +9705,8 @@ itemrt11() { # what a VM can write never drives an early drop: HEAD moved (by a 
 }
 
 itemrt12() { # a tombstone a VM adds (unsigned) drops nothing before max(7 days, grace, lock age + 48 h): the snapshot
-             # stays and restores once the tombstone is gone; the hub's own tombstones carry its MAC
+             # stays and restores once the tombstone is gone; the hub's own tombstones carry its MAC. No forget recorded a gap there,
+             # so a run stops and changes nothing, goes on with --allow-orphaned-history, and stops again without it
   needhooks || return 1
   pushes 3 || return 1
   local h; h=($(logids)) || return 1
@@ -9486,11 +9714,15 @@ itemrt12() { # a tombstone a VM adds (unsigned) drops nothing before max(7 days,
   printf '{"v":1,"forgotten":[{"id":"%s","after":"2026-01-01T00:00:00Z","mac":"%s"}]}' "${h[2]}" "$(printf '0%.0s' $(seq 64))" > fl.vm
   s3 put forgotten.json fl.vm || { fail "writing the list failed"; return 1; }
   local run d l
+  stops12() { s3 list "" | grep -v '^prune.lock ' > before.txt; expect 1 hub aged $1 $SBH --json forget "$SBCLOUD_NAME" --keep-last 8 --prune --apply --lock-age $2 && [ "$(jget out.txt error)" = history-orphaned ] \
+    && s3 list "" | grep -v '^prune.lock ' > after.txt && cmp -s before.txt after.txt || { cat out.txt err.txt; fail "($run) a parent that no forget recorded as removed: not stopped"; return 1; }; }
   for run in "6d 0" "8d 7d"; do
     read -r d l <<< "$run"
-    expect 0 hub aged $d $SBH --json forget "$SBCLOUD_NAME" --keep-last 8 --prune --apply --lock-age $l || return 1
+    stops12 $d $l || return 1
+    expect 0 hub aged $d $SBH --json forget "$SBCLOUD_NAME" --keep-last 8 --prune --apply --lock-age $l --allow-orphaned-history || return 1
     planrows out.txt | grep -q "^kept unsigned tombstone ${h[2]}$" || { fail "($run) the VM's tombstone: $(planrows out.txt)"; return 1; }
     [ "$(nsnaps)" = 4 ] && [ "$(jget out.txt prune_result.packs_deleted)" = 0 ] || { fail "($run) something was deleted"; return 1; }
+    stops12 $d $l || return 1
   done
   s3 delete forgotten.json || { fail "deleting the list failed"; return 1; }
   expect 0 $B cat x --rev "${h[2]}" && cmp -s out.txt x.h2 || fail "the snapshot a VM tombstoned doesn't restore"
@@ -10169,9 +10401,10 @@ itemls22() { # what is said when it isn't known what came of HEAD: within the li
 
 # denier KIND N: a relay in front of the S3 server (DENIER) that answers the Nth request of KIND (r: GET and HEAD, w: the others) and
 # all of KIND after it with S3's "AccessDenied". denier.seen has a line for each of these
-denier() { rm -f denier.port denier.seen; touch denier.seen; python3 - "$1" "$2" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > denier.port 2>/dev/null <<'PYN' &
-import http.client, http.server, os, socketserver, sys, threading
+denier() { rm -f denier.port denier.seen denier.held; touch denier.seen; python3 - "$1" "$2" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > denier.port 2>/dev/null <<'PYN' &
+import http.client, http.server, os, re, socketserver, sys, threading, time
 kind, left, up, parent, lock = sys.argv[1], int(sys.argv[2]), sys.argv[3].strip("/"), os.getppid(), threading.Lock()
+held = 0
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def _r(self):
@@ -10179,10 +10412,18 @@ class H(http.server.BaseHTTPRequestHandler):
         sent = self.rfile.read(int(self.headers.get("content-length") or 0))
         with lock:
             deny = False
-            if (self.command in ("GET", "HEAD")) == (kind == "r"):
+            if (self.command in ("GET", "HEAD")) == (kind == "r") and re.search(os.environ.get("WHERE", ""), self.command + " " + self.path):
                 left -= 1; deny = left == 0 if os.environ.get("ONLY") else left <= 0
             if deny:
                 with open("denier.seen", "a") as f: f.write(self.command + " " + self.path + "\n")
+        # (HOLD: each such request waits so long, and denier.held has how many of them were there at that time, this one too)
+        if os.environ.get("HOLD") and (self.command in ("GET", "HEAD")) == (kind == "r") and re.search(os.environ.get("WHERE", ""), self.command + " " + self.path):
+            global held
+            with lock:
+                held += 1
+                with open("denier.held", "a") as f: f.write("%d %s\n" % (held, self.path))
+            time.sleep(float(os.environ["HOLD"]))
+            with lock: held -= 1
         answer = os.environ.get("ANSWER", "403 AccessDenied")
         if deny and answer == "none":
             self.close_connection = True; return
@@ -10372,6 +10613,32 @@ itemlr10() { # repair-head says on the screen that the storage refused, also whe
   echo "(lr10) $seen refusals by the storage, $verify in a verify"
 }
 
+itemlr11() { refused_prune prune; } # a prune and a squash too say on the screen that the storage refused the credentials, when it was the write of a pack or
+itemlr12() { refused_prune squash; } # of an index file (these go another way than a push's) or a delete, and which way: `error` is a class of its own there
+refused_prune() { # COMMAND
+  grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS" || { echo "($ITEM) needs a local S3 server: skipped"; return 77; }
+  needhooks || return 1
+  local rc i=0 what where answer class why name=$SBCLOUD_NAME
+  # (a delete refused with 403 is no error: the file is kept for the next run)
+  for what in "PUT data 403 ExpiredToken" "PUT data 403 AccessDenied" "PUT data 400 ExpiredToken" "PUT index 403 ExpiredToken" "PUT index 403 AccessDenied" "PUT index 400 ExpiredToken" \
+              "DELETE index 400 ExpiredToken" "DELETE data 400 ExpiredToken"; do
+    read -r where class answer <<< "$what"; where="$where .*/repo/$class/"
+    why="expired or invalid"; [ "$answer" != "403 AccessDenied" ] || why="outside the credential's scope"; class=prune-failed; [ "${what%% *}" = PUT ] || class=delete-failed
+    i=$((i + 1)); export SBCLOUD_NAME=$name-$i
+    # (a pack of which a part is still used: it is packed anew)
+    head -c 300000 /dev/urandom > A/kept; head -c 900000 /dev/urandom > A/gone; expect 0 $B init && pushes 1 && rm A/gone && pushes 2 || return 1
+    [ $1 = squash ] || expect 0 aged 9d $SBH forget "$SBCLOUD_NAME" --keep-last 1 --apply || return 1
+    s3 get HEAD > head.was; WHERE=$where ANSWER=$answer denier w 1 || return 1
+    SBCLOUD_CREDS=$PWD/deny.creds aged 20d $SBH --json $1 "$SBCLOUD_NAME" $([ $1 = prune ] || echo --prune) --immediate --no-push-in-flight --apply > lr.json 2> lr.err; rc=$?; kill $DENIER; wait $DENIER 2>/dev/null
+    [ -s denier.seen ] || { fail "$1: no $what: exit $rc, $(tail -n 2 lr.err)"; return 1; }
+    [ $rc = 1 ] && [ "$(refusal)" = "$class|-|-" ] && grep -q "credentials were refused: $why" lr.err || { fail "$1, refused: $what: exit $rc, $(refusal), $(cut -c1-600 lr.err | tail -n 4)"; return 1; }
+    rm -rf P; expect 0 $B pull --to P && diff -r A P > /dev/null || { fail "$1, refused: $what: HEAD's files aren't as before"; return 1; }
+    [ "${what%% *}" = DELETE ] || same_head head.was || { fail "$1, refused: $what: HEAD moved"; return 1; }
+    # (the next one goes through)
+    expect 0 aged 20d $SBH prune "$SBCLOUD_NAME" --immediate --no-push-in-flight --apply || return 1
+  done
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -10379,7 +10646,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 lr8 lr9 lr10}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -10391,4 +10658,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 lr8 lr9 lr10})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12})"

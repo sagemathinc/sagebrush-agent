@@ -22,6 +22,7 @@
 //! from `repo_op()`, and `--lock-age` goes.
 
 use super::*;
+use crate::refusal::{as_refused, of_read, of_storage, Cause};
 use crate::retention::{self, Ages, Decision, Forgotten, Keep, PlanIn, Snap, Tombstone};
 use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend};
 use std::collections::BTreeSet;
@@ -32,6 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) struct Stop {
     pub class: &'static str,
     pub msg: String,
+    /// Who refused, when it stopped for that.
+    pub by: Option<Refusal>,
 }
 
 impl std::fmt::Display for Stop {
@@ -48,7 +51,12 @@ pub(crate) fn stop_err(class: &'static str, msg: impl Into<String>) -> anyhow::E
 }
 
 fn stop(class: &'static str, msg: impl Into<String>) -> anyhow::Error {
-    Stop { class, msg: msg.into() }.into()
+    Stop { class, msg: msg.into(), by: None }.into()
+}
+
+/// [`stop`] for the error `e`.
+pub(crate) fn stop_for(class: &'static str, e: &(impl Cause + ?Sized), msg: impl Into<String>) -> anyhow::Error {
+    Stop { class, msg: msg.into(), by: e.by() }.into()
 }
 
 // ---------- the repository's backend: deletes only through a plan's gate ----------
@@ -134,11 +142,11 @@ impl ReadBackend for Guarded {
     }
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<bytes::Bytes> {
         injected_read_failure(tpe, id)?;
-        self.inner.read_full(tpe, id)
+        of_read(self.inner.read_full(tpe, id))
     }
     fn read_partial(&self, tpe: FileType, id: &Id, cacheable: bool, offset: u32, length: u32) -> RusticResult<bytes::Bytes> {
         injected_read_failure(tpe, id)?;
-        self.inner.read_partial(tpe, id, cacheable, offset, length)
+        of_read(self.inner.read_partial(tpe, id, cacheable, offset, length))
     }
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
         self.inner.warmup_path(tpe, id)
@@ -147,7 +155,7 @@ impl ReadBackend for Guarded {
 
 impl WriteBackend for Guarded {
     fn create(&self) -> RusticResult<()> {
-        self.inner.create()
+        self.inner.create().map_err(of_storage)
     }
     fn write_bytes(&self, tpe: FileType, id: &Id, cacheable: bool, content: BytesList) -> RusticResult<()> {
         if self.gate.is_some() && matches!(tpe, FileType::Pack | FileType::Index) {
@@ -168,7 +176,7 @@ impl WriteBackend for Guarded {
             crate::marker::record_index(id.to_hex().as_str());
         }
         let size = content.size() as u64;
-        self.inner.write_bytes(tpe, id, cacheable, content)?;
+        self.inner.write_bytes(tpe, id, cacheable, content).map_err(of_storage)?;
         match tpe {
             FileType::Index => {
                 WRITTEN_INDEX.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_hex().to_string());
@@ -402,9 +410,9 @@ impl Gate {
             match self.op.write_with(&key, buf).if_not_exists(true).await {
                 Ok(_) => Ok(()),
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(()),
-                Err(e) => Err(RusticError::new(rustic_core::ErrorKind::Backend, "Writing a {what} failed: {kind}.")
+                Err(e) => Err(as_refused(&e, RusticError::new(rustic_core::ErrorKind::Backend, "Writing a {what} failed: {kind}.")
                     .attach_context("what", if tpe == FileType::Pack { "pack" } else { "index file" })
-                    .attach_context("kind", e.kind().to_string())),
+                    .attach_context("kind", e.kind().to_string()))),
             }
         })
     }
@@ -487,7 +495,7 @@ impl Gate {
     /// repository's own read can come from this machine's cache, which has what was written).
     fn stored_index(&self, id: &str) -> Result<()> {
         use sha2::Digest;
-        let b = rt().block_on(self.op.read(&format!("repo/index/{id}"))).map_err(|e| anyhow!("repo/index/{id} can't be read: {}", e.kind()))?;
+        let b = rt().block_on(self.op.read(&format!("repo/index/{id}"))).map_err(|e| said!(e, "repo/index/{id} can't be read: {}", e.kind()))?;
         let hash = hex::encode(sha2::Sha256::digest(b.to_vec()));
         if hash == id { Ok(()) } else { Err(anyhow!("repo/index/{id} holds other bytes: nothing names it, so delete it first")) }
     }
@@ -525,8 +533,8 @@ impl Gate {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(true),
             Err(e) if refused(&e) => Ok(false),
-            Err(e) => Err(RusticError::new(rustic_core::ErrorKind::Backend, "Deleting a file of the repository failed: {kind}.")
-                .attach_context("kind", e.kind().to_string())),
+            Err(e) => Err(as_refused(&e, RusticError::new(rustic_core::ErrorKind::Backend, "Deleting a file of the repository failed: {kind}.")
+                .attach_context("kind", e.kind().to_string()))),
         }
     }
 
@@ -656,7 +664,7 @@ impl Gate {
                 self.keep(&mut st, "index", &key, "lease-lost");
                 continue;
             }
-            match self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
+            match self.delete(&key).map_err(|e| stop_for("delete-failed", &e, format!("{e}; the repository is readable, run again")))? {
                 true => {
                     st.index_deleted += 1;
                     if st.index_deleted == 1 {
@@ -734,7 +742,7 @@ impl Gate {
                 // (the lease checked (renewed) right before EVERY pack delete: one taken over deletes nothing more)
                 st.lease_lost = true;
                 self.keep(&mut st, "pack", &key, "lease-lost");
-            } else if self.delete(&key).map_err(|e| stop("delete-failed", format!("{e}; the repository is readable, run again")))? {
+            } else if self.delete(&key).map_err(|e| stop_for("delete-failed", &e, format!("{e}; the repository is readable, run again")))? {
                 st.packs_deleted += 1;
                 st.pack_bytes_deleted += self.sizes.get(&key).copied().unwrap_or(0);
                 if first {
@@ -940,7 +948,7 @@ fn reclaim(s: &Session, o: &Opts, clock: &Clock, lease: Option<&Lease>, out: &mu
             Ok(()) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(true),
             Err(e) if refused(&e) => Ok(false),
-            Err(e) => Err(stop("delete-failed", format!("deleting {key}: {e}; run again"))),
+            Err(e) => Err(stop_for("delete-failed", &e, format!("deleting {key}: {e}; run again"))),
         }
     };
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_RECLAIM_INDEX");
@@ -1067,7 +1075,17 @@ impl ClockSrc {
 /// The storage server's time now, read afresh (never this host's clock, which may be wrong, or stopped while the
 /// machine slept). Err: why it couldn't be read.
 pub(crate) fn server_date(src: &ClockSrc) -> std::result::Result<jiff::Timestamp, String> {
-    let client = s3::http_client(src.plain).map_err(|e| format!("HTTP client: {e}"))?;
+    // (made once, for the first write at the latest: that reads the system's certificates, and a push with --last-save touches no disk of this
+    //  machine while it moves HEAD)
+    static CLIENTS: [std::sync::OnceLock<reqwest::Client>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    let made = &CLIENTS[usize::from(src.plain)];
+    let client = match made.get() {
+        Some(c) => c,
+        None => {
+            let c = s3::http_client(src.plain).map_err(|e| format!("HTTP client: {e}"))?;
+            made.get_or_init(|| c)
+        }
+    };
     let url = format!("{}/{}", src.endpoint.trim_end_matches('/'), src.bucket);
     // (an unsigned HEAD of the bucket: whatever its status, the response carries the server's Date)
     let date = rt().block_on(async { client.head(&url).send().await.ok()?.headers().get("date")?.to_str().ok().map(str::to_string) })
@@ -1145,7 +1163,7 @@ impl Lease {
                 Err(e) if e.kind() == opendal::ErrorKind::PermissionDenied => return Err(stop("lease-refused",
                     "this credential can't take the volume's lease: forget, prune, squash and repair-head --apply must \
                      be run by the volume's owner or the hub. Nothing was done")),
-                Err(e) => return Err(anyhow!("the prune lease couldn't be written: {}", e.kind())),
+                Err(e) => return Err(said!(e, "the prune lease couldn't be written: {}", e.kind())),
             }
             // (there already: taken over by CAS on the ETag read, only once it is released or expired)
             let (etag, modified) = match lease_etag(op) {
@@ -1164,7 +1182,7 @@ impl Lease {
                         return Ok(Lease { op: op.clone(), etag: Mutex::new(etag) });
                     }
                     Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
-                    Err(e) => return Err(anyhow!("the prune lease couldn't be taken over: {}", e.kind())),
+                    Err(e) => return Err(said!(e, "the prune lease couldn't be taken over: {}", e.kind())),
                 }
             }
             let until = expires.and_then(|x| jiff::Timestamp::from_second(x).ok()).map(|t| t.to_string()).unwrap_or_else(|| "?".into());
@@ -1231,7 +1249,7 @@ impl Drop for RepairLease {
 }
 
 fn lease_etag(op: &opendal::Operator) -> Result<(String, Option<jiff::Timestamp>)> {
-    let m = rt().block_on(op.stat(LEASE)).map_err(|e| anyhow!("the prune lease: {}", e.kind()))?;
+    let m = rt().block_on(op.stat(LEASE)).map_err(|e| said!(e, "the prune lease: {}", e.kind()))?;
     let etag = m.etag().map(str::to_string).ok_or_else(|| anyhow!("the prune lease has no ETag"))?;
     Ok((etag, m.last_modified().map(|t| t.into_inner())))
 }
@@ -1244,7 +1262,7 @@ pub(crate) fn list_meta(op: &opendal::Operator, dir: &str) -> Result<Vec<(String
         let entries = match op.list_with(dir).recursive(true).await {
             Ok(v) => v,
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(anyhow!("listing {dir}: {}", e.kind())),
+            Err(e) => return Err(said!(e, "listing {dir}: {}", e.kind())),
         };
         Ok(entries.into_iter().filter(|e| !e.path().ends_with('/'))
             .map(|e| (e.path().to_string(), e.metadata().last_modified().map(|t| t.into_inner()), e.metadata().content_length()))
@@ -1259,16 +1277,16 @@ pub(crate) fn read_forgotten(op: &opendal::Operator) -> Result<(Forgotten, Optio
             let m = match op.stat(retention::FORGOTTEN_FILE).await {
                 Ok(m) => m,
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok((Forgotten::default(), None)),
-                Err(e) => return Err(anyhow!("the forgotten list: {}", e.kind())),
+                Err(e) => return Err(said!(e, "the forgotten list: {}", e.kind())),
             };
             let etag = m.etag().map(str::to_string).ok_or_else(|| anyhow!("the forgotten list has no ETag"))?;
             match op.read_with(retention::FORGOTTEN_FILE).if_match(&etag).await {
                 Ok(b) => {
-                    let f = Forgotten::parse(&b.to_vec()).map_err(|e| stop("forgotten-list", format!("{e:#}; nothing was done")))?;
+                    let f = Forgotten::parse(&b.to_vec()).map_err(|e| stop_for("forgotten-list", &e, format!("{e:#}; nothing was done")))?;
                     return Ok((f, Some(etag)));
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => continue,
-                Err(e) => return Err(anyhow!("the forgotten list: {}", e.kind())),
+                Err(e) => return Err(said!(e, "the forgotten list: {}", e.kind())),
             }
         }
         Err(anyhow!("the forgotten list kept changing while read"))
@@ -1284,7 +1302,7 @@ fn read_bases(op: &opendal::Operator, now: jiff::Timestamp) -> Result<(BTreeSet<
         if !key.ends_with(".json") {
             continue;
         }
-        let b = rt().block_on(op.read(&key)).map_err(|e| anyhow!("a bases/ record: {}", e.kind()))?;
+        let b = rt().block_on(op.read(&key)).map_err(|e| said!(e, "a bases/ record: {}", e.kind()))?;
         let Some(base) = serde_json::from_slice::<serde_json::Value>(&b.to_vec()).ok()
             .and_then(|v| v.get("base").and_then(|x| x.as_str()).map(str::to_string))
             .filter(|s| retention::is_snapshot_id(s)) else { continue };
@@ -1330,7 +1348,7 @@ pub(crate) struct Opts {
 /// it, every tombstone of an earlier run counts as unsigned.
 fn hub_key() -> Result<Option<Vec<u8>>> {
     let Some(p) = std::env::var_os("SBCLOUD_HUB_KEY_FILE") else { return Ok(None) };
-    let k = std::fs::read_to_string(&p).map_err(|_| stop("usage", "SBCLOUD_HUB_KEY_FILE can't be read"))?;
+    let k = std::fs::read_to_string(&p).map_err(|e| Stop { class: "usage", msg: "SBCLOUD_HUB_KEY_FILE can't be read".into(), by: told_at(Path::new(&p), String::new(), &e).by() })?;
     let k = k.trim();
     if k.len() < 32 {
         return Err(stop("usage", "the hub key (SBCLOUD_HUB_KEY_FILE) must be at least 32 bytes"));
@@ -1392,6 +1410,73 @@ fn orphaned_history(history: &[String], snaps: &BTreeMap<String, Snap>, forgotte
     let recorded_now: Vec<&retention::ChainEntry> = recorded.iter().filter(|c| snaps.contains_key(&c.id) && !forgotten.contains(&c.id)).collect();
     let lost = recorded_now.iter().filter(|c| !in_history.contains(&c.id)).count();
     (older >= 2 && older > history.len()) || lost * 2 > recorded_now.len()
+}
+
+/// The places in `history` of the versions from which it goes on wrongly, or ends: it was cut off there.
+/// - The parent isn't stored, or was removed, and the history that a forget `recorded` has no gap there: a forget writes that down with
+///   what it removes. Also when the walk goes on after it, at a version that was recorded.
+/// - The walk passes over a recorded version that isn't stored, though nobody removed it.
+/// - It has no parent, and isn't the volume's first one: HEAD's generation says how many there were, and `depth`, that of HEAD, is as many
+///   then. (The depth says nothing of the others: it is what a forget recorded when the history was whole.)
+fn cuts(history: &[String], depth: u64, generation: u64, snaps: &BTreeMap<String, Snap>, forgotten: &BTreeSet<String>,
+        recorded: &[retention::ChainEntry], parent_of: &dyn Fn(&str) -> Option<String>) -> Vec<usize> {
+    let place: BTreeMap<&String, usize> = recorded.iter().enumerate().rev().map(|(n, c)| (&c.id, n)).collect();
+    let cut_at = |i: usize| {
+        let (next, at) = (history.get(i + 1), place.get(&history[i]).copied());
+        let Some(p) = parent_of(&history[i]) else { return depth < generation };
+        let gap = at.is_some_and(|n| recorded[n].gap);
+        let lost = |id: &String| !snaps.contains_key(id) && !forgotten.contains(id);
+        ((!snaps.contains_key(&p) || forgotten.contains(&p)) && !gap)
+            || (next != Some(&p) && at.is_some_and(|n| recorded[n + 1..].iter().take_while(|c| Some(&c.id) != next).any(|c| lost(&c.id))))
+    };
+    (0..history.len()).filter(|i| cut_at(*i)).collect()
+}
+
+/// Of the `cuts` of HEAD's history, the first one beside which something was left, and that: the versions that aren't in this history and are
+/// older than the one above the cut (not the forgotten ones, nor failed pushes). One of them is enough.
+///
+/// What was stored on top of a version of this history isn't from before it: a push that lost the race for HEAD, or was stopped. Unless that
+/// version is itself one from before the cut, that the walk came to by what is recorded.
+///
+/// Two first pushes at once leave the one that lost beside the volume's first version, and when the generation has gone on without a
+/// version since (a repair), the two can't be told apart: then it is stopped for, too. Older by one of the two clocks is older, that of
+/// the machine that pushed or the server's.
+fn cut_off<'a>(history: &[String], cuts: &[usize], snaps: &'a BTreeMap<String, Snap>, forgotten: &BTreeSet<String>,
+               parent_of: &dyn Fn(&str) -> Option<String>) -> Option<(usize, Vec<&'a String>)> {
+    let cuts: Vec<(usize, &Snap)> = cuts.iter().filter_map(|i| Some((*i, snaps.get(&history[*i])?))).collect();
+    if cuts.is_empty() {
+        return None;
+    }
+    // (the place in this history that each version was made on top of, MAX for none: each is walked once, however many there are)
+    let mut on: BTreeMap<String, usize> = history.iter().enumerate().map(|(i, id)| (id.clone(), i)).collect();
+    let mut made_on = |id: &String| {
+        let (mut way, mut cur, mut place) = (vec![], Some(id.clone()), usize::MAX);
+        while let Some(id) = cur.take() {
+            if let Some(n) = on.get(&id) {
+                place = *n;
+                break;
+            }
+            cur = parent_of(&id);
+            // (on none until the walk says so: one that comes back to itself ends here)
+            on.insert(id.clone(), usize::MAX);
+            way.push(id);
+        }
+        if place != usize::MAX {
+            on.extend(way.into_iter().map(|id| (id, place)));
+        }
+        place
+    };
+    let in_history: BTreeSet<&String> = history.iter().collect();
+    let older = |x: &Snap, than: &Snap| x.time < than.time || x.modified.zip(than.modified).is_none_or(|(a, b)| a < b);
+    let (mut first, mut found) = (usize::MAX, vec![]);
+    for (id, x) in snaps.iter().filter(|(id, x)| !in_history.contains(id) && !forgotten.contains(*id) && !x.failed) {
+        let place = made_on(id);
+        if let Some((i, _)) = cuts.iter().find(|(i, end)| place > *i && older(x, end)) {
+            first = first.min(*i);
+            found.push(id);
+        }
+    }
+    (!found.is_empty()).then_some((first, found))
 }
 
 fn when(t: jiff::Timestamp) -> String {
@@ -1497,6 +1582,28 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
     })).collect();
     let key = hub_key()?;
     let unsigned: BTreeSet<String> = fl.forgotten.iter().filter(|t| !signed(key.as_deref(), &s.c.name, t)).map(|t| t.id.clone()).collect();
+    let cuts = cuts(&history, depths(&history, &fl.depths())[0], head.generation, &snaps, &forgotten_ids, &fl.chain, &parent_of);
+    let cut_here: BTreeSet<String> = cuts.iter().map(|i| history[*i].clone()).collect();
+    if let Some((i, older)) = cut_off(&history, &cuts, &snaps, &forgotten_ids, &parent_of) {
+        let (end, goes_on) = (&history[i], i + 1 < history.len());
+        out.put("history_orphaned", true);
+        out.put("history_ends", end);
+        out.put("older_beside", older.len());
+        let why = match parent_of(end) {
+            None => "which has no parent, though the volume had more versions before it".into(),
+            Some(_) if fl.chain.iter().any(|c| c.id == *end && c.gap) =>
+                "and the version that a forget recorded as the next one isn't stored, and nothing says that it was removed".into(),
+            Some(p) if forgotten_ids.contains(&p) => format!("whose parent {p} was removed, though no forget recorded that this history had it"),
+            Some(p) => format!("whose parent {p} isn't stored, and nothing says that it was removed"),
+        };
+        let what = format!("HEAD's history {} at version {end}, {why}, and {} is stored beside it that is older",
+            if goes_on { "has a hole" } else { "ends" }, if older.len() == 1 { "one".into() } else { format!("each of {}", older.len()) });
+        if !o.allow_orphaned_history {
+            return Err(stop("history-orphaned", format!("{what}: history may have been cut off there, and this would delete what was before. Nothing \
+                was done. A person should look: `sb-cloud log --all` lists every stored version; --allow-orphaned-history plans anyway")));
+        }
+        out.say(format!("warning: {what} (--allow-orphaned-history: planning anyway)"));
+    }
     if orphaned_history(&history, &snaps, &forgotten_ids, &fl.chain) {
         out.put("history_orphaned", true);
         if !o.allow_orphaned_history {
@@ -1527,7 +1634,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         };
         next_list.forgotten.push(Tombstone { id: d.id.clone(), after, mac, pending });
     }
-    next_list.chain = recorded_history(&history, &by_id, &all, &fl.depths(), &BTreeSet::new());
+    next_list.chain = recorded_history(&history, &by_id, &all, &fl.chain, &next_list.ids(), &cut_here, &BTreeSet::new());
     // (a squash's prune repacks with max-unused 0, and so does every prune after it until one has no pack too young)
     if keep == Keep::Squash {
         next_list.purge = true;
@@ -1595,7 +1702,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let mut left_unused = false;
         if prune {
             let popts = prune_options(o, &ages, purge, live_dropped(&files_go.iter().cloned().collect()))?;
-            let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
+            let plan = repo.prune_plan(&popts).map_err(|e| said!(e, "planning the prune: {e}"))?;
             let (packs, _) = pack_ages(&s.op)?;
             let young = packs.values().filter(|(m, _)| !ages.may_delete(*m, now)).count();
             put_prune_plan(&plan.stats, young, out);
@@ -1777,7 +1884,9 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         }
         let in_history: BTreeSet<&str> = history.iter().map(String::as_str).collect();
         let by_id_line: BTreeMap<&str, &Decision> = by_id.iter().filter(|(k, _)| in_history.contains(*k)).map(|(k, v)| (*k, *v)).collect();
-        let chain = recorded_history(&line, &by_id_line, &all, &fl.depths(), &rescued);
+        // (the rescued ones aren't removed any more. No gap is asked about there, though: one that was rescued comes right after its child on `line`)
+        let gone: BTreeSet<String> = written.ids().into_iter().filter(|id| !rescued.contains(id)).collect();
+        let chain = recorded_history(&line, &by_id_line, &all, &fl.chain, &gone, &cut_here, &rescued);
         let (cur, etag) = read_forgotten(&s.op)?;
         forgotten_update(&s.op, etag, cur, |f| {
             f.forgotten.retain(|t| !rescued.contains(&t.id));
@@ -1811,7 +1920,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             Ok(()) => deleted.push(id.clone()),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => deleted.push(id.clone()),
             Err(e) if refused(&e) => refused_files.push(id.clone()),
-            Err(e) => return Err(stop("delete-failed", format!("deleting a snapshot file failed ({}); the repository is readable, run again", e.kind()))),
+            Err(e) => return Err(stop_for("delete-failed", &e, format!("deleting a snapshot file failed ({}); the repository is readable, run again", e.kind()))),
         }
         if deleted.len() == 1 {
             // (tests: one snapshot file deleted, the others not yet)
@@ -1843,8 +1952,8 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let index = list_meta(&s.op, "repo/index/")?;
         let mut index_packs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut index_blobs: BTreeMap<String, BTreeMap<String, Vec<rustic_core::BlobId>>> = BTreeMap::new();
-        for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| anyhow!("reading the index: {e}"))? {
-            let (id, ix) = f.map_err(|e| anyhow!("reading the index: {e}"))?;
+        for f in repo.stream_files::<rustic_core::repofile::IndexFile>().map_err(|e| said!(e, "reading the index: {e}"))? {
+            let (id, ix) = f.map_err(|e| said!(e, "reading the index: {e}"))?;
             index_packs.insert(id.to_hex().to_string(), ix.packs.iter().map(|p| p.id.to_hex().to_string()).collect());
             index_blobs.insert(id.to_hex().to_string(), pack_blobs(&ix.packs));
         }
@@ -1853,7 +1962,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         let gate = Gate { op: s.op.clone(), head_etag: head_etag.clone(), clock: *clock, ages, modified, sizes,
                           index_packs, index_blobs, st: Mutex::new(GateState::default()) };
         let _ = slot.set(gate);
-        let plan = repo.prune_plan(&popts).map_err(|e| anyhow!("planning the prune: {e}"))?;
+        let plan = repo.prune_plan(&popts).map_err(|e| said!(e, "planning the prune: {e}"))?;
         put_prune_plan(&plan.stats, young, out);
         let r = repo.prune(&popts, plan);
         let g = slot.get().unwrap();
@@ -1862,7 +1971,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
             let read_index = |id: &str| -> Result<IndexRead> {
                 let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {id}: {e:?}"))?;
                 let ix: rustic_core::repofile::IndexFile = repo.get_file(&rustic_core::repofile::IndexId::from(iid))
-                    .map_err(|e| anyhow!("reading index file {id}: {e}"))?;
+                    .map_err(|e| said!(e, "reading index file {id}: {e}"))?;
                 // (live and marked apart: both are named (kept by this run), only live ones are found by readers)
                 Ok(IndexRead { live: pack_blobs(&ix.packs), marked: pack_blobs(&ix.packs_to_delete) })
             };
@@ -1887,7 +1996,7 @@ fn run_leased(s: &Session, keep: Keep, o: &Opts, clock: &Clock, lease: Option<&L
         out.say(format!("prune: {} pack(s) ({}) deleted, {} kept ({}){}; {} index file(s) deleted, {} kept{}",
             st.packs_deleted, human(st.pack_bytes_deleted), st.packs_kept.values().sum::<u64>(), human(st.pack_bytes_kept),
             reasons(&st.packs_kept), st.index_deleted, st.index_kept.values().sum::<u64>(), reasons(&st.index_kept)));
-        r.map_err(|e| stop("prune-failed", format!("the prune stopped ({e}); the repository is readable, run again")))?;
+        r.map_err(|e| stop_for("prune-failed", &e, format!("the prune stopped ({e}); the repository is readable, run again")))?;
         // (unused packs are marked, and deleted only by a later run, unless --immediate)
         pending |= !st.packs_kept.is_empty() || !popts.instant_delete || left_unused;
         if let Some((id, why)) = st.own_unread.clone() {
@@ -2045,12 +2154,8 @@ fn stale(out: &mut Out, why: StaleReason, text: &str) -> i32 {
     3
 }
 
-/// The kept part of HEAD's history the next walk needs to cross gaps, newest first, with depths: every kept
-/// snapshot next to a gap (a parent that is forgotten or gone).
-fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: &BTreeMap<String, SnapshotFile>,
-                    old: &BTreeMap<String, u64>, also_kept: &BTreeSet<String>) -> Vec<retention::ChainEntry> {
-    let parent = |id: &str| all.get(id).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
-    // (depths, from the oldest up: a recorded one as recorded, else one more than the next older)
+/// The depth of each version of `history`, from the oldest up: a recorded one as recorded, else one more than the next older.
+fn depths(history: &[String], old: &BTreeMap<String, u64>) -> Vec<u64> {
     let mut depth = vec![0u64; history.len()];
     for i in (0..history.len()).rev() {
         depth[i] = match old.get(&history[i]) {
@@ -2059,18 +2164,52 @@ fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: 
             None => 1,
         };
     }
+    depth
+}
+
+/// The kept part of HEAD's history the next walk needs to cross gaps, newest first, with depths: every kept
+/// snapshot next to a gap (a parent that is forgotten or gone). `gap` says that the parent was removed from this history: it is on the list of
+/// `forgotten` ones that this run leaves, or was a gap in the `old` record. One whose parent is gone though nobody removed it stays without
+/// the mark, one at which the history was `cut` off before this run too, and an old entry that is gone so stays, as it was: the next run sees
+/// again that the history was cut off there ([`cuts`]). So do the recorded ones below it that this history doesn't come to now, though they are
+/// stored: without them that gap would say, once the version is back, that nothing kept came after it.
+///
+/// An old entry's place is where this history came past it: behind the last version that had an entry above it or was made on it, and behind
+/// those that follow that one by their parents. (Without one it isn't of this history: HEAD was moved.)
+fn recorded_history(history: &[String], by_id: &BTreeMap<&str, &Decision>, all: &BTreeMap<String, SnapshotFile>,
+                    old: &[retention::ChainEntry], forgotten: &BTreeSet<String>, cut: &BTreeSet<String>,
+                    also_kept: &BTreeSet<String>) -> Vec<retention::ChainEntry> {
+    let parent = |id: &str| all.get(id).and_then(|x| x.parent).map(|p| p.to_hex().to_string());
+    let was_gap: BTreeSet<&String> = old.iter().filter(|c| c.gap).map(|c| &c.id).collect();
+    let depth = depths(history, &old.iter().map(|c| (c.id.clone(), c.depth)).collect());
     let kept: Vec<usize> = (0..history.len())
         .filter(|i| also_kept.contains(&history[*i]) || by_id.get(history[*i].as_str()).is_some_and(|d| d.keep)).collect();
-    let mut rec: Vec<retention::ChainEntry> = vec![];
+    let mut rec: Vec<(usize, retention::ChainEntry)> = vec![];
     for (j, &i) in kept.iter().enumerate() {
         let next = kept.get(j + 1).map(|&k| history[k].clone());
-        let gap_below = parent(&history[i]).is_some() && parent(&history[i]) != next;
+        let gap_below = parent(&history[i]).filter(|p| Some(p) != next.as_ref());
         let gap_above = j > 0 && parent(&history[kept[j - 1]]).as_deref() != Some(history[i].as_str());
-        if gap_below || gap_above {
-            rec.push(retention::ChainEntry { id: history[i].clone(), depth: depth[i], gap: gap_below });
+        if gap_below.is_some() || gap_above {
+            let gap = gap_below.is_some_and(|p| was_gap.contains(&history[i]) || (forgotten.contains(&p) && !cut.contains(&history[i])));
+            rec.push((i, retention::ChainEntry { id: history[i].clone(), depth: depth[i], gap }));
         }
     }
-    rec
+    let place: BTreeMap<&String, usize> = history.iter().enumerate().map(|(i, id)| (id, i)).collect();
+    let made_on: BTreeMap<String, usize> = history.iter().enumerate().filter_map(|(i, id)| Some((parent(id)?, i))).collect();
+    let mut past: Option<usize> = None;
+    for c in old {
+        past = past.max(place.get(&c.id).copied()).max(made_on.get(&c.id).copied());
+        // (and past those that follow by their parents, which may have no entry: were it between two of them, the upper one's parent would be another)
+        while let Some(i) = past.filter(|i| history.get(i + 1).is_some_and(|next| parent(&history[*i]).as_ref() == Some(next))) {
+            past = Some(i + 1);
+        }
+        if let Some(i) = past.filter(|_| !place.contains_key(&c.id) && !forgotten.contains(&c.id)) {
+            rec.push((i, c.clone()));
+        }
+    }
+    // (stable: the old ones come after the one that they were passed at, in their old order)
+    rec.sort_by_key(|x| x.0);
+    rec.into_iter().map(|x| x.1).collect()
 }
 
 /// Every object of the repository, in bytes (what storage bills).
@@ -2287,21 +2426,70 @@ mod tests {
         let history: Vec<String> = (1..=5u32).rev().map(id).collect();
         let decisions: Vec<Decision> = (1..=5u32).map(|i| Decision { id: id(i), keep: [5, 4, 2].contains(&i), reasons: vec![], was_forgotten: false }).collect();
         let by_id: BTreeMap<&str, &Decision> = decisions.iter().map(|d| (d.id.as_str(), d)).collect();
-        let rec = recorded_history(&history, &by_id, &all, &BTreeMap::new(), &BTreeSet::new());
+        let forgotten: BTreeSet<String> = [id(3), id(1)].into();
+        let rec = recorded_history(&history, &by_id, &all, &[], &forgotten, &BTreeSet::new(), &BTreeSet::new());
         let got: Vec<(String, u64, bool)> = rec.iter().map(|c| (c.id.clone(), c.depth, c.gap)).collect();
         // (5 is its child's parent: not needed; 4's parent is gone (a gap), 2 is past it, and its parent is gone too)
         assert_eq!(got, vec![(id(4), 4, true), (id(2), 2, true)]);
         // (the walk over it: 5, 4, then 2 past the gap, then the end)
-        let forgotten: BTreeSet<String> = [id(3), id(1)].into();
         let mut exists = |_: &str| -> Result<bool> { Ok(true) };
         assert_eq!(retention::next_in_history(&id(5), Some(&id(4)), &forgotten, &rec, &mut exists).unwrap(), (Some(id(4)), false));
         assert_eq!(retention::next_in_history(&id(4), Some(&id(3)), &forgotten, &rec, &mut exists).unwrap(), (Some(id(2)), true));
         assert_eq!(retention::next_in_history(&id(2), Some(&id(1)), &forgotten, &rec, &mut exists).unwrap(), (None, true));
         // (a later forget keeps what was recorded: depths from the record, not from the gap)
-        let old: BTreeMap<String, u64> = rec.iter().map(|c| (c.id.clone(), c.depth)).collect();
+        // (and the gaps, also when the list has none of the removed ones any more)
         let history2 = vec![id(5), id(4), id(2)];
-        let rec2 = recorded_history(&history2, &by_id, &all, &old, &BTreeSet::new());
+        let none = BTreeSet::new();
+        let rec2 = recorded_history(&history2, &by_id, &all, &rec, &none, &none, &none);
         assert_eq!(rec2.iter().map(|c| (c.depth, c.gap)).collect::<Vec<_>>(), vec![(4, true), (2, true)]);
+        let all_ids = |keep: &[u32]| keep.iter().map(|i| id(*i)).collect::<BTreeSet<_>>();
+        // (nobody removed 3 and 1: they are lost, and that isn't written down as a gap)
+        let short = |rec: Vec<retention::ChainEntry>| rec.iter().map(|c| (c.depth, c.gap)).collect::<Vec<_>>();
+        assert_eq!(short(recorded_history(&history2, &by_id, &all, &[], &none, &none, &none)), [(2, false), (1, false)]);
+        // (nor is a recorded one that is lost, 2: it stays in its place, until it is removed)
+        let without: BTreeMap<String, SnapshotFile> = all.iter().filter(|(i, _)| **i != id(2)).map(|(i, x)| (i.clone(), x.clone())).collect();
+        let rec3 = recorded_history(&[id(5), id(4)], &by_id, &without, &rec, &none, &none, &none);
+        assert_eq!(rec3.iter().map(|c| (c.id.clone(), c.gap)).collect::<Vec<_>>(), [(id(4), true), (id(2), true)]);
+        assert_eq!(short(recorded_history(&[id(5), id(4)], &by_id, &without, &rec, &BTreeSet::from([id(2)]), &none, &none)), [(4, true)]);
+        // (3 and 1 were removed before, and no gap was recorded: the history was cut off at 4 and at 2 before this run, and that isn't settled by it)
+        assert_eq!(short(recorded_history(&history2, &by_id, &all, &[], &forgotten, &all_ids(&[4, 2]), &none)), [(2, false), (1, false)]);
+        // (4 is lost, which has a gap under it: 5 has none, though its parent isn't there, and 4 keeps its own for when it is back)
+        let without: BTreeMap<String, SnapshotFile> = all.iter().filter(|(i, _)| **i != id(4)).map(|(i, x)| (i.clone(), x.clone())).collect();
+        let first = vec![retention::ChainEntry { id: id(5), depth: 5, gap: false }, rec[0].clone(), rec[1].clone()];
+        assert_eq!(short(recorded_history(&[id(5), id(2)], &by_id, &without, &first, &none, &none, &none)), [(5, false), (4, true), (2, true)]);
+        // (3 comes back, as a base does that was registered meanwhile: 4 has no gap any more, and 3 has none that 2 doesn't fill)
+        assert_eq!(short(recorded_history(&history, &by_id, &all, &[], &all_ids(&[1]), &none, &all_ids(&[3]))), [(2, true)]);
+    }
+
+    #[test]
+    fn a_recorded_version_that_is_lost_stays_where_the_history_came_past_it() {
+        // (one line, 10 to 1; those in `history` and beside it are stored, the ones to `keep` stay)
+        let rec = |history: &[u32], beside: &[u32], keep: &[u32], old: &[(u32, bool)], removed: &[u32], cut: &[u32]| {
+            let ids = |v: &[u32]| v.iter().map(|i| id(*i)).collect::<BTreeSet<_>>();
+            let all: BTreeMap<String, SnapshotFile> = history.iter().chain(beside).map(|i| {
+                let mut s = SnapshotFile::default();
+                s.parent = (*i > 1).then(|| id(i - 1).parse::<Id>().unwrap().into());
+                (id(*i), s)
+            }).collect();
+            let old: Vec<_> = old.iter().map(|(i, gap)| retention::ChainEntry { id: id(*i), depth: u64::from(*i), gap: *gap }).collect();
+            let rec = recorded_history(&history.iter().map(|i| id(*i)).collect::<Vec<_>>(), &BTreeMap::new(), &all, &old, &ids(removed), &ids(cut), &ids(keep));
+            rec.iter().map(|c| ((1..=10).find(|n| id(*n) == c.id).unwrap(), c.gap)).collect::<Vec<_>>()
+        };
+        // (2 is lost, which was passed after 4. 5 has been pushed since, and is newer: 2 comes after it, though 8 and 4, its old neighbours, are removed now)
+        assert_eq!(rec(&[10, 8, 7, 6, 5, 4], &[], &[10, 5], &[(10, true), (8, false), (4, true), (2, false)], &[9, 8, 7, 6, 4, 3], &[]), [(10, true), (5, true), (2, false)]);
+        // (8 is lost, on which 9 was made after the last record, and 6, that the walk didn't come to: all after 9, which gets no mark)
+        assert_eq!(rec(&[10, 9], &[3], &[10, 9], &[(8, true), (6, true), (3, true)], &[7, 5, 4, 2, 1], &[9]), [(9, false), (8, true), (6, true), (3, true)]);
+        // (3 is stored, and stays too: 6 has a gap under it, and 3 is what comes after that. Not when this run removes it)
+        assert_eq!(rec(&[10, 9], &[3], &[10, 9], &[(8, true), (6, true), (3, true)], &[7, 5, 4, 3, 2, 1], &[9]), [(9, false), (8, true), (6, true)]);
+        // (nor one that is stored and not of this history: HEAD was moved back, or to a line from 3 on)
+        assert_eq!(rec(&[4, 3], &[8, 6], &[4, 3], &[(8, true), (6, false), (3, true)], &[7, 2], &[]), [(3, true)]);
+        // (the second write, after a folder registered 9 while the forget ran, so that 8 is removed and 9 isn't: 7 is lost, on which 8 was made, and 5 below it stays with it)
+        assert_eq!(rec(&[10, 9, 8], &[5], &[10, 9], &[(7, true), (5, true)], &[8, 6, 4, 3, 2, 1], &[]), [(9, true), (7, true), (5, true)]);
+        // (4 and 3 are lost. 5 has no entry, and follows 6 by its parent: 3 comes after it, though 6 is removed now. 1 is stored, and stays behind 3)
+        assert_eq!(rec(&[8, 6, 5], &[1], &[8, 5], &[(8, true), (6, false), (3, true), (1, false)], &[7, 6, 2], &[5]), [(8, true), (5, false), (3, true), (1, false)]);
+        // (between two that are kept; and one above all that this history has, as when HEAD was moved back: it isn't of this history)
+        assert_eq!(rec(&[10, 9, 8, 3], &[], &[10, 9, 8, 3], &[(8, true), (6, false), (3, true)], &[7, 2], &[8]), [(8, true), (6, false), (3, true)]);
+        assert_eq!(rec(&[4, 3], &[], &[4, 3], &[(8, true), (3, true)], &[7, 2], &[]), [(3, true)]);
     }
 
     #[test]
@@ -2371,6 +2559,105 @@ mod tests {
         t.id = id(1);
         t.pending = None;
         assert!(!pending_valid(Some(key), "vol", &t, s0));
+    }
+
+    #[test]
+    fn a_history_that_was_cut_off_is_told_from_a_whole_one() {
+        let t = |d: u32| format!("2026-12-{d:02}T00:00:00Z").parse::<jiff::Timestamp>().unwrap();
+        let snap = |d: u32| Snap { time: t(d), failed: false, modified: Some(t(d)) };
+        let none = BTreeSet::new();
+        // (HEAD 9 on 8, which has no parent; 1 is older)
+        let history = [9, 8].map(id);
+        let parents: BTreeMap<String, String> = [(9, 8), (5, 8), (4, 5), (3, 1)].iter().map(|(a, b)| (id(*a), id(*b))).collect();
+        let parent_of = |i: &str| parents.get(i).cloned();
+        let of = |days: &[(u32, u32)]| days.iter().map(|(i, d)| (id(*i), snap(*d))).collect::<BTreeMap<_, _>>();
+        let cut = |snaps: &BTreeMap<String, Snap>, depth, generation, forgotten: &BTreeSet<String>|
+            cut_off(&history, &cuts(&history, depth, generation, snaps, forgotten, &[], &parent_of), snaps, forgotten, &parent_of).map_or(0, |(i, older)| { assert_eq!(i, 1); older.len() });
+        let one = of(&[(9, 9), (8, 8), (1, 1)]);
+        assert_eq!(cut(&one, 2, 12, &none), 1);
+        // (HEAD's generation says that there were no more; or they were forgotten, or failed)
+        assert_eq!((cut(&one, 2, 2, &none), cut(&one, 12, 12, &none), cut(&one, 2, 12, &BTreeSet::from([id(1)]))), (0, 0, 0));
+        let mut failed = one.clone();
+        failed.get_mut(&id(1)).unwrap().failed = true;
+        assert_eq!(cut(&failed, 2, 12, &none), 0);
+        // (stored on top of this history, though a clock says that they are older; newer ones beside it; one older than that on an old one)
+        assert_eq!(cut(&of(&[(9, 9), (8, 8), (5, 1), (4, 2)]), 2, 12, &none), 0);
+        assert_eq!(cut(&of(&[(9, 9), (8, 8), (1, 10)]), 2, 12, &none), 0);
+        assert_eq!(cut(&of(&[(9, 9), (8, 8), (1, 1), (3, 2)]), 2, 12, &none), 2);
+        // (the first version is kept and the ones after it were removed: the depth that was recorded says that it is the first, not how many are left)
+        let entry = |i: u32, depth: u64, gap: bool| retention::ChainEntry { id: id(i), depth, gap };
+        let recorded = [entry(9, 12, true), entry(8, 1, false)];
+        let known = recorded.iter().map(|c| (c.id.clone(), c.depth)).collect();
+        assert_eq!((depths(&history, &known)[0], cut(&one, depths(&history, &known)[0], 12, &none), cut(&one, history.len() as u64, 12, &none)), (12, 0, 1));
+        // (older by one clock alone, or one that isn't known)
+        for (time, modified) in [(1, Some(t(10))), (10, Some(t(1))), (10, None)] {
+            let mut snaps = of(&[(9, 9), (8, 8)]);
+            snaps.insert(id(1), Snap { time: t(time), failed: false, modified });
+            assert_eq!(cut(&snaps, 2, 12, &none), 1);
+        }
+    }
+
+    #[test]
+    fn a_version_that_was_lost_after_a_forget_cuts_the_history_off() {
+        let t = |d: u32| format!("2026-12-{d:02}T00:00:00Z").parse::<jiff::Timestamp>().unwrap();
+        // (one line, 9 to 1, a day apart; HEAD's generation is 9, and its depth too, as a forget records it. `stored` are the ones that are there)
+        let parent_of = |i: &str| (2..=9).find(|n| id(*n) == i).map(|n| id(n - 1));
+        let entry = |(i, gap): &(u32, bool)| retention::ChainEntry { id: id(*i), depth: u64::from(*i), gap: *gap };
+        let cut = |stored: &[u32], recorded: &[(u32, bool)], forgotten: &[u32]| {
+            let snaps: BTreeMap<String, Snap> = stored.iter().map(|i| (id(*i), Snap { time: t(*i), failed: false, modified: Some(t(*i)) })).collect();
+            let (chain, gone): (Vec<_>, BTreeSet<String>) = (recorded.iter().map(entry).collect(), forgotten.iter().map(|i| id(*i)).collect());
+            let mut history = vec![id(9)];
+            while let Some(n) = { let cur = history.last().unwrap(); retention::next_in_history(cur, parent_of(cur).as_deref(), &gone, &chain, &mut |p| Ok(snaps.contains_key(p))).unwrap().0 } {
+                history.push(n);
+            }
+            let n = |i: &String| (1..=9).find(|n| id(*n) == *i).unwrap();
+            cut_off(&history, &cuts(&history, 9, 9, &snaps, &gone, &chain, &parent_of), &snaps, &gone, &parent_of).map(|(i, older)| (n(&history[i]), older.into_iter().map(n).collect::<Vec<_>>()))
+        };
+        // (nothing was forgotten: 5 is lost)
+        assert_eq!(cut(&[9, 8, 7, 6, 4, 3, 2, 1], &[], &[]), Some((6, vec![1, 2, 3, 4])));
+        // (7 was forgotten, and is gone from the list or not; nothing is lost)
+        let daily = [(8, true), (6, false)];
+        assert_eq!((cut(&[9, 8, 6, 5, 4, 3, 2, 1], &daily, &[]), cut(&[9, 8, 7, 6, 5, 4, 3, 2, 1], &daily, &[7])), (None, None));
+        // (then 4 is: the walk ends at 5)
+        assert_eq!(cut(&[9, 8, 6, 5, 3, 2, 1], &daily, &[]), Some((5, vec![1, 2, 3])));
+        // (2 and 1 were forgotten too: the walk goes on at 3, and what is between isn't reached: 5 is lost, so 4 is beside it; or 6, which was recorded itself; or 4)
+        let three = [(8, true), (6, false), (3, true)];
+        assert_eq!(cut(&[9, 8, 6, 5, 4, 3], &three, &[]), None);
+        assert_eq!(cut(&[9, 8, 6, 4, 3], &three, &[]), Some((6, vec![4])));
+        assert_eq!(cut(&[9, 8, 5, 4, 3], &three, &[]), Some((8, vec![4, 5])));
+        assert_eq!(cut(&[9, 8, 5, 4], &three, &[]), Some((8, vec![4, 5])));
+        assert_eq!(cut(&[9, 8, 6, 5, 3], &three, &[]), Some((5, vec![3])));
+        // (3 is lost, which was recorded: it is 4 at which the history ends, not 8, from which the walk went on at 6 as it should)
+        assert_eq!(cut(&[9, 8, 6, 5, 4, 2, 1], &three, &[]), Some((4, vec![1, 2])));
+        // (6 was recorded, and removed since)
+        assert_eq!(cut(&[9, 8, 5, 4, 3], &three, &[6]), None);
+        // (the parent of 8 was removed, and nothing that was recorded says that 8 was in the history then: HEAD was moved to it, say)
+        assert_eq!(cut(&[9, 8, 7, 6, 5], &[], &[7]), Some((8, vec![5, 6])));
+        // (nothing is beside it: 5 and 4 are lost, and the walk goes on at 3, which isn't in danger; or 3 is, with nothing before it)
+        assert_eq!((cut(&[9, 8, 6, 3], &three, &[]), cut(&[9, 8, 6, 5, 4], &three, &[])), (None, None));
+    }
+
+    #[test]
+    fn many_versions_beside_a_history_that_was_cut_off_are_told_in_time() {
+        // (in one chain, beside the history or on top of it, each version walked once: a walk for each of them from its start takes hours)
+        const N: u32 = 20_000;
+        let name = |i: u32| format!("{i:064x}");
+        let t = |s: u32| jiff::Timestamp::from_second(1_800_000_000 + i64::from(s)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let none = BTreeSet::new();
+            let snaps: BTreeMap<String, Snap> = (0..=N).map(|i| (name(i), Snap { time: t(i), failed: false, modified: Some(t(i)) })).collect();
+            // (HEAD is the newest one, and has no parent. The others in one chain, by their names forwards and backwards; in a circle; and on top of HEAD)
+            let up = |i: &str| u32::from_str_radix(&i[56..], 16).unwrap();
+            let chain = |i: &str| Some(up(i)).filter(|i| *i != 0 && *i != N).map(|i| name(i - 1));
+            let back = |i: &str| Some(up(i)).filter(|i| *i < N - 1).map(|i| name(i + 1));
+            let circle = |i: &str| Some(up(i)).filter(|i| *i != N).map(|i| name((i + 1) % N));
+            let on_top = |i: &str| Some(up(i)).filter(|i| *i != N).map(|i| name(i + 1));
+            let count = |parent_of: &dyn Fn(&str) -> Option<String>| cut_off(&[name(N)], &cuts(&[name(N)], 1, u64::from(N) + 1, &snaps, &none, &[], parent_of), &snaps, &none, parent_of).map_or(0, |x| x.1.len());
+            _ = tx.send([count(&chain), count(&back), count(&circle), count(&on_top)]);
+        });
+        let n = N as usize;
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(60)).expect("it takes too long"), [n, n, n, 0]);
     }
 
     #[test]

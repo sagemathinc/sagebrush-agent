@@ -2766,6 +2766,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hostname",
+ "http",
  "jiff 0.2.46",
  "libc",
  "log",
@@ -2779,6 +2780,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "walkdir",
 ]
 
 [[package]]

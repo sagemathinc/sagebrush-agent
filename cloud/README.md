@@ -43,6 +43,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `sync DIR [--plan] [--hash] [--delete-gone] [--fail-on-empty]` | nothing to do / only local changes: push / only HEAD moved: pull / both changed: three-way merge if no path conflicts (checked by a dry run first), else exit 4 listing the conflicts and the choices |
 | `status [DIR] [--hash]` | HEAD; the counts a push of DIR would send (rustic's comparison, racy rule included); and the files changed since DIR's base (`+` new, `M` size or mtime differs, `-` gone; up to 200 shown, all in `--json`) |
 | `log [PATH] [-n N]` | HEAD's history along the snapshot parents, each with its kind; with PATH, only the versions where that file changed (a file's history) |
+| `log --all [-n N]` | every stored version that wasn't removed from history, newest first, also those that HEAD's history doesn't reach: pushes that lost the race for HEAD, or what was before a history that was cut off. `--json`: each has its `parent` and its `place` (`head`, `history`, `beside`, `incomplete`), and `stored` is how many there are |
 | `ls [PATH] [-r] [--rev REV]` | list HEAD's tree (or an older version's) |
 | `cat PATH [--range a:b] [--rev REV]` | a file or a byte range; only the chunks under the range are fetched |
 | `rm PATH [--plan]` | a new snapshot without PATH; the Trash (an R2 object moved by CAS) records where it was |
@@ -50,6 +51,7 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `bases` | the base registry: each synced folder's base snapshot (what retention must keep) |
 | `restore [PATH] [--plan]` | list the Trash, or graft PATH back from the snapshot it was removed from |
 | `repair-head [--apply [--expect-head V] [--expect-covering-id C]] [--verify=full\|index] [--snapshot ID]` | for a broken HEAD (exit 5): find the version that HEAD named last and check it; with `--apply` (the volume's owner or the hub), move HEAD to it by CAS. Lists the versions when a person has to choose (see below) |
+| `push DIR --last-save ID --disk-wait SECONDS` | the last push of a folder that is given up with its disk: what can't be written on this machine doesn't keep HEAD from moving (see below) |
 | `push DIR --keep-both` | when HEAD moved: three-way merge with HEAD against DIR's base; a file both changed keeps theirs at its name and yours at `NAME.conflict-HOST-TIME`; DIR then matches the merge |
 | `forget NAME [--policy home\|ckpt\|base] [--keep-last N] [--keep-hourly H] [--keep-daily D] [--keep-weekly W] [--keep-monthly M] [--prune] [--apply]` | (the hub's) forget snapshots by a retention policy over HEAD's history; with `--prune`, then prune (see "Retention" below) |
 | `prune NAME [--max-unused P] [--reclaim] [--apply]` | (the hub's) delete the data no kept snapshot needs; with `--reclaim`, also what pushes that stopped before publishing left, past the age bound |
@@ -87,6 +89,13 @@ disk, a pipe that nobody reads any more), a command still does all its work; it 
 what couldn't be written. Trying again doesn't help before there is room. Nobody else has pushed, and HEAD is as it was, except when a merge
 says that HEAD has it: the next `sync` brings the rest to the folder then.
 
+**This machine's own system refused** (a file or folder that you may not read, write or enter): exit 1, and with `--json` `error` is
+`local-refused` and `path` the file or folder, always in full, from `/`; it may be one of `sb-cloud`'s own, as the credential file or
+`~/.sb-cloud`. Other credentials don't help. A push that ends for want of a file that it may not read has the list `unreadable` as well, and `path`
+is the first of them. (Not so for `forget`, `prune` and `squash`, whose `error` is a fixed class, nor where another command stops with a class of its
+own, as `repair-head`: there stderr says who refused.) `credentials_refused` is there only when the storage refused, whatever a file is called. `disk-full` and `not-on-disk` come
+before both.
+
 **The folder's files are on the disk first.** Before a push moves HEAD, and before a folder is recorded as holding another version, `sb-cloud`
 has the filesystems that lie in the folder written out (`syncfs`): so a power failure doesn't leave a record of files that never got to the
 disk, which the next `sync` would take for your own change. It waits for what other programs have written there too. When the disk reports an
@@ -103,6 +112,86 @@ it when one does. Look at `modes`: others may be able to read more than in the v
 doesn't let this user make (mostly only the superuser may, and in a container often nobody) are left out, with a warning and their number in
 `devices_left_out`. The folder that a pull of the whole volume goes into keeps its own permissions, attributes and access control lists, and
 they aren't counted: a push doesn't store those of the volume's top folder. The next push of that folder stores it as it is then: without what couldn't be set, and without those device files.
+A pull also ends when it reaches an entry of another kind than the version has at that place. What it wrote before stays, so the folder is part old,
+part new until a pull goes through. When the system didn't let it write, give yourself write permission on the folder that the error names, then
+pull again. A `.rustic-<pid>-<n>` in the folder is left from a pull that was killed while it replaced a link: it may be deleted, but only when no pull is
+running in that folder.
+
+A disk that has become read-only while the command ran counts as one with an error, whatever it answers. The system tells of an error once, so the
+folder is marked in `~/.sb-cloud`, and stays so whatever its disk answers later: `sync`, and a `pull` into it, stop with `not-on-disk` as well and
+change nothing. **Go on in a new folder,** on a disk that is all right. Until the machine is started anew, `push` still brings the marked folder's
+files to HEAD, time and again, as long as nobody else has pushed (else exit 3, and `--keep-both` stops with `not-on-disk`: nothing is merged with
+such a folder). It ends with 0 then, and says with `not_recorded` that the folder isn't recorded as having that version. After a new start (or when
+that can't be told) a push stops with `not-on-disk` too, and so does everything when the mark is damaged. `--force` makes the folder's files HEAD
+as they are, in all these cases: it is for somebody who has looked at them. After a new start that counts for the pushes after it only once HEAD
+has moved: one that is refused or killed before that, or just after, or that can't note it then (a warning says so), leaves the mark as it was, and
+the next push asks for `--force` once more. `status` says that a folder is marked, and `status --json` has
+`not_on_disk: {"restarted_since_mark": true | false}`.
+
+A mark that is damaged or can't be read doesn't say which folder it is for either, so any folder at that path counts as it: a `pull` that would
+make one there stops before it writes anything (`not-on-disk`), and names the file. Another path works; and if the folder that was there is gone for
+good, that one file may be deleted by hand, and the pull run again. `sb-cloud` doesn't delete it by itself.
+
+Such a folder may have files that are nowhere else, and no record. So no `pull --delete`, of any volume, reaches it: into it, into a folder above it
+or one that lies in it. It stops before it changes anything (exit 1) and names the folder. (When one isn't at its path any more, the folders in the
+target are looked at for it first.) Its path counts as well: with another folder there by now, a pull into that one without `--delete`, or a `sync`
+of it, with the volume of the mark takes the mark away; or, if the marked folder is gone for good, delete the file that the message names. After that
+nothing protects a marked folder that was only moved. A mark that is damaged or can't be read stops every `pull --delete` that would remove
+something, and is named.
+
+When the mark itself can't be written, a warning says so and `--json` has `"not_marked": true`: the next command will find all well, so don't go on in
+that folder.
+
+A volume's first push stores its version before the disk is asked. When that push ends with `not-on-disk`, the volume has a version and no HEAD:
+`stored` in the answer names it, in full (so it does when that push is refused before HEAD moves, exit 3, and there is still no HEAD). The marked folder's next push makes HEAD all the same, as long as every version that is stored is one of
+its own; with any other one, or one that can't be read, it ends with exit 5 and `repair-head` is needed. So it is for a first push that was stopped
+between the two without a mark. Once `repair-head --apply` has made its version HEAD, `sb-cloud` may know that the folder had that version (the
+push was stopped after it had noted it): then the next `push` goes on. If it doesn't, `push` ends with exit 3: `push --force` makes the folder HEAD
+as it is, with what was changed and deleted in it since, and the older version stays in `log`; somebody else's HEAD that arrives while it runs isn't
+replaced (exit 3). `push --keep-both` merges instead, which brings back what was deleted in the folder since, and gives a file that was changed
+since HEAD's contents, with the folder's own beside it as `.conflict-...`; a `sync` stops at such a file with exit 4 and changes nothing.
+
+What the mark can't do: the system may drop from memory at any time what the disk didn't take, and read the disk again, so what such a push saves
+is likely right, not for certain; a disk that was unmounted and mounted again has lost it too, without a new
+start of the machine (the HEAD that a push makes then can lack files that the one before has, and that one is still in `log`); on a full or
+read-only disk there may be no room for a mark at all; a disk that was read-only before the command began isn't noticed; when a folder or a file of
+the volume is pulled into a place inside a synced folder, that folder isn't marked by it (and nobody asks the disk about a single file); a folder
+that is synced with two volumes is marked only for the one whose command met the error, and the other's next command asks the disk again, hears that
+all is well, and records the folder; a pull
+that broke off half-way makes no mark, since the folder isn't recorded then either: pull again. And an older `sb-cloud` doesn't know the mark: it
+syncs the folder, and records it.
+
+**The last push of a folder that is given up** with its disk (a machine that is about to be deleted, say): `push DIR --last-save ID --disk-wait
+SECONDS`. Then a full, failing or read-only disk here doesn't keep HEAD from moving. All files must still be read, and else the push fails as
+always. When everything can be written the push is the same as without the option. When not, it ends with 0, and `not_recorded` in the answer says
+why (`{"error": "disk-full" | "not-on-disk" | "other", "why": "..."}`): HEAD has the version, and the folder isn't recorded as having it. The disk
+gets `SECONDS` to say that it has the files. A marked folder (see above) is pushed with this option after a new start of the machine too, unless
+somebody else has moved HEAD: the answer has `restarted_since_mark: {"head_before": "<id>"}` then, the version that was HEAD before the first push
+since, in full (`null`: there was none; `stored_before` names the last version that was stored then, if there is one), to compare with, since what
+this one took from the folder can be old, empty or missing. ID goes into HEAD as `last_save` (`status --json`), so that whoever never got the answer
+can tell whether that very push moved HEAD: it belongs to that version only, and a push that finds nothing new leaves HEAD, and the ID in it, as they
+are. Should the machine be kept after all: when the disk was the reason, the folder is marked, and the way on is a new one; when it was only
+`~/.sb-cloud` that couldn't be written, `sync` the folder.
+
+The answer comes within `SECONDS` and a few more, and the command has ended then, even when the disk of the folder, that of `~/.sb-cloud`, or both
+hang once the files are read and uploaded (on Linux; the time that the storage takes to answer isn't counted, so a slow one is never taken for a
+disk that hangs). It is one limit for all that waits for a disk, and the last
+fifth of it, 10 seconds at most, is kept from the folder's disk for what comes after that. When the folder's disk doesn't answer, HEAD moves, with
+`not_recorded`. When that of `~/.sb-cloud` hangs before it is noted what is about to be pushed, HEAD isn't moved, now or later: exit 1,
+`not-on-disk`. While HEAD is moved, none of `sb-cloud`'s own files here is used; and from
+then on the command has ended within 30 minutes in any case. A second process does
+the work, and may be left behind until the disk answers; it does nothing more then, but the folder counts as in use until it is gone (`another
+sb-cloud command is working on it`). If that process is ended before it said how it went, by the system for want of memory, say, `error` is `ended`
+when HEAD isn't moved.
+
+`error` is `head-unknown` (exit 1, with `last_save`) when HEAD may have been moved and nothing says so: that process was ended just then, the 30
+minutes are over, or the storage's answer to the write of HEAD never came. Then HEAD's `last_save` tells. If that isn't ID, ask again some minutes
+later before you rely on it: a write that is still on its way can arrive after the answer.
+
+What this doesn't promise: a disk that hangs already before the files are read, or while they are read and uploaded, `~/.sb-cloud`'s too, is waited
+for without a limit (HEAD isn't moved there), and so is a storage that is slow then: whoever calls the command needs a limit of their own. A program, or a file of the system's, that lies on the
+disk that hangs is no better off: keep `sb-cloud` on another one where you can. And with its output sent to a file on that disk, the command can wait
+there.
 
 **A push that is stopped just when it has moved HEAD,** or finds no room then to record that in `~/.sb-cloud`, is no push of somebody
 else's: before HEAD moves, `sb-cloud` writes down there, synced to the disk, which version it is about to publish, and without room for that it
@@ -126,8 +215,8 @@ program needn't read the text:
   which a prune may delete it. Nobody need have changed anything: run the same command again. A command that needs that
   long for its upload alone says `age` every time, so a program should give up after a few tries. When this was the volume's first
   push, its version is stored and no HEAD names it, so the next command says exit 5: `repair-head` shows that version, and
-  `repair-head --apply --snapshot <id>` takes it; then `sync` the folder. (If another first push won meanwhile, there is a HEAD, and
-  the next push says what to do.)
+  `repair-head --apply --snapshot <id>` takes it; then `push` the folder, with `--force` when that says exit 3 (see `--last-save` above).
+  (If another first push won meanwhile, there is a HEAD, and the next push says what to do.)
 - `other`: only the text says what. Data the command wrote, loaded or reuses isn't stored any more or can't be shown to be, HEAD
   couldn't be read again or its list of index files was written anew at every try, with no other version seen, or the folder changed
   while a merge was made (HEAD has the merge by then). Do as for `moved`.
@@ -474,7 +563,9 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   verifies at the level asked, so a dry run at `--verify=index` can pass where `--apply` then stops); a failure is
   `index-damaged`, nothing written. Where a blob or tree has two stored copies and one is corrupt, which copy a verify
   reads can differ between runs, so the same volume can pass once and stop the next time; neither can become a
-  rejection. A failed read stops it with `read-failed` (run it again). `repair-head` never deletes anything.
+  rejection. A failed read stops it with `read-failed` (run it again), and it says so when it was the storage that refused the credentials.
+  (Only a refusal is told apart while the covering set is made: a folder of a version that can't be read then for another reason, an error of the
+  server too, is `index-damaged`, so run that again first as well.) `repair-head` never deletes anything.
 - **Binding `--apply` to what was reviewed:** the dry run and `--apply` report `head_validator`, HEAD's exact stored
   version (a broken HEAD has one too), or `absent` when there is none. It is opaque: pass it back exactly as given,
   its quotes included (as one argument, never through a shell). `--apply --expect-head V` moves HEAD only from
@@ -673,7 +764,9 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
   `--json`, by path in the plain output), and takes them out of the Trash.
 - Orphans (not in HEAD's history: a push that lost the race for HEAD, or one about to move it) until their file is
   older than max(7 days, `--grace`, lock age + 48 h), by LastModified, even with `--immediate`. A failed push's
-  snapshot (its summary counts errors) is never kept. Neither ever fills a policy slot. Snapshots written after the
+  snapshot (its summary counts errors) is never kept. Neither ever fills a policy slot. A version that a push stored
+  before the volume had a HEAD, stopped by its folder's disk, is an orphan too: it can have a file that the disk lost
+  since, so look at it in time (`log --all`, `pull --rev`): no option keeps a single version. Snapshots written after the
   plan's listing aren't in it, and stay.
 
 **VM-writable state never drives an early drop.** HEAD and `forgotten.json` are writable by a VM, so:
@@ -690,6 +783,32 @@ why it is kept or forgotten (`kept: HEAD`, `kept: policy daily`, `kept: base`, `
   nor failed, and more of them than its history holds; or more than half of the history the last forget recorded), a
   run stops with exit 1 and `error: history-orphaned`, changing nothing, for a person to look at.
   `--allow-orphaned-history` plans anyway (the waits above still apply).
+- The same when HEAD's history was cut off at one version, and one stored version or more is older than that one and not
+  in this history. It was cut off
+  - where a version's parent isn't stored, or was removed, and the history that the last forget recorded has no gap there
+    (a forget records one with what it removes), also when the history goes on after that at a version that was recorded;
+  - where a version that the last forget recorded isn't stored, though it was never removed;
+  - at a version that has no parent, though the volume had more versions than its history has now (HEAD's generation
+    counts them). A volume's first version rightly has none.
+
+  Versions that this history still reaches don't count, nor what was stored on top of its part above the cut: a push that
+  lost the race for HEAD, whatever its clock said. `--json` has `history_ends`, the version above the cut, and
+  `older_beside`, how many there are; `sb-cloud log --all` lists them, and `ls`, `cat` and `pull` take their ids with
+  `--rev`.
+- Not seen: HEAD's generation is written by the volume's machines, so a HEAD without a parent that claims to be the first,
+  or no more than its history has, isn't stopped for this. Stopped for, though nothing was lost: two first pushes at once,
+  and later a repair of HEAD, look the same as a history that was cut off.
+- A person who has looked runs the same command with `--allow-orphaned-history`. That doesn't make a removed version of
+  one that was lost: the next run needs the option again, until the older versions are past their waits and gone. Older
+  versions that the last forget recorded are in the history again after an applied run with it that didn't remove them.
+  But a later run sees no cut when a run with the option, or one that found nothing older beside the cut, removed the
+  version above it: older versions that are there then, or are put back, go after their waits. If the lost file can be
+  had, put it back before using the option, and before any prune runs: the history then goes on as it did. Put back
+  later, it does so too as long as the version above the cut is there, but older versions that were forgotten meanwhile
+  don't come back; and if the lost version was pushed after the last forget, the runs keep stopping until a person
+  decides. A prune past the waits may delete data that only the lost version had: with its file back after that, that
+  version can't be restored, and every prune stops with "Tree ID ... not found in index" until the retention has
+  dropped it and its file is gone.
 
 **The forgotten list** (`vols/<name>/forgotten.json`, moved by CAS like HEAD) holds every forgotten snapshot id with
 the date its file may be deleted after, plus the kept snapshots next to removed history (with their depth). Every

@@ -68,6 +68,15 @@ pub fn phase(name: &str) {
 /// The final line: the exit code, the bytes and files every phase counted, and `head` ({generation, snapshot}): the
 /// HEAD the command ended with (`ended`, the new one after a push or sync), else the last one it read (a refusal's).
 pub fn done(exit_code: i32, ended: Option<(u64, String)>) {
+    emit(last(exit_code, ended));
+}
+
+/// The same, scrubbed, for somebody else to print; empty without --progress.
+pub fn done_line(exit_code: i32, ended: Option<(u64, String)>) -> String {
+    if on() { crate::redact::scrub_json(&last(exit_code, ended)) + "\n" } else { String::new() }
+}
+
+fn last(exit_code: i32, ended: Option<(u64, String)>) -> Value {
     let (bytes, files) = *totals().lock().unwrap_or_else(|e| e.into_inner());
     let mut v = json!({ "phase": "done", "exit_code": exit_code, "bytes": bytes });
     // (files only where a phase counted them: a restore and a backup count bytes)
@@ -80,7 +89,7 @@ pub fn done(exit_code: i32, ended: Option<(u64, String)>) {
     if let (Some((generation, snapshot)), Some(m)) = (ended.or(seen), v.as_object_mut()) {
         m.insert("head".into(), json!({ "generation": generation, "snapshot": snapshot }));
     }
-    emit(v);
+    v
 }
 
 // ---------- the files a backup couldn't read (#1082) ----------
@@ -198,14 +207,16 @@ fn failed() -> &'static Mutex<Collect> {
     FAILED.get_or_init(|| Mutex::new(Collect { roots: vec![], report: Report::default(), refused: Default::default() }))
 }
 
-/// A backup of `root` starts: an empty report.
-pub fn collect_start(root: &Path) {
+/// A backup of `root` starts, stored as `stored`: an empty report.
+pub fn collect_start(root: &Path, stored: &str) {
     let mut roots = vec![root.to_path_buf()];
     if let Ok(c) = std::fs::canonicalize(root) {
         if c != root {
             roots.push(c);
         }
     }
+    // (an error about the whole folder can come with the path that it is stored under)
+    roots.push(stored.into());
     *failed().lock().unwrap_or_else(|e| e.into_inner()) = Collect { roots, report: Report::default(), refused: Default::default() };
 }
 
@@ -437,7 +448,7 @@ mod tests {
     #[test]
     fn a_file_named_like_a_marker_that_fails_is_reported_with_its_errno() {
         let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        collect_start(Path::new("/v"));
+        collect_start(Path::new("/v"), "/volume");
         let name = format!("/v/d/x\n{}y", crate::KEPT_VANISHED);
         record_error(Some(&name), &wrapped("Permission denied (os error 13)".into(), &name).display_log());
         let rel = format!("d/x\n{}y", crate::KEPT_VANISHED);
@@ -447,7 +458,7 @@ mod tests {
     #[test]
     fn a_refused_file_keeps_its_class_whatever_the_message() {
         let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        collect_start(Path::new("/v"));
+        collect_start(Path::new("/v"), "/volume");
         note_refused("/v/d/big", Class::TooLarge);
         note_refused("/v/d/gone", Class::Vanished);
         record_error(Some("/v/d/big"), "Error: something rustic said (kind: related to input/output operations)");
@@ -456,7 +467,7 @@ mod tests {
         let e = |p: &str, class| Entry { path: Some(p.into()), class };
         assert_eq!(collect_take().entries, vec![e("d/big", Class::TooLarge), e("d/gone", Class::Vanished), e("d/other", Class::Permission)]);
         // (a new backup forgets the old refusals)
-        collect_start(Path::new("/v"));
+        collect_start(Path::new("/v"), "/volume");
         record_error(Some("/v/d/big"), "Error: Input/output error (os error 5)");
         assert_eq!(collect_take().entries, vec![e("d/big", Class::Io)]);
     }
@@ -483,7 +494,7 @@ mod tests {
     #[test]
     fn the_hook_keeps_relative_paths_and_classes_but_never_the_message() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        collect_start(Path::new("/no/such/root"));
+        collect_start(Path::new("/no/such/root"), "/volume");
         let bars = JsonBars;
         let p = bars.progress(ProgressType::Bytes, "backing up...");
         p.error(Some("/no/such/root/b/secret.txt"), "archival", "Error: Failed to open file at `/no/such/root/b/secret.txt` MESSAGE-TEXT (os error 13)");

@@ -10207,8 +10207,8 @@ PYN
 # refusal: "error|path|credentials_refused" of the answer in lr.json (- where there is none, "yes" for the last)
 refusal() { python3 -c 'import json
 d = json.load(open("lr.json")); print("|".join([str(d.get("error", "-")).split("\n")[0], str(d.get("path", "-")), "yes" if "credentials_refused" in d else "-"]))'; }
-# refused PATH COMMAND...: it must end with 1 and say that this machine refused PATH, in --json and on the screen, and nothing of credentials
-refused() { local p=$1 rc; shift
+# refused_here PATH COMMAND...: it must end with 1 and say that this machine refused PATH, in --json and on the screen, and nothing of credentials
+refused_here() { local p=$1 rc; shift
   $B --json "$@" > lr.json 2> lr.err; rc=$?
   [ $rc = 1 ] && [ "$(refusal)" = "local-refused|$p|-" ] || { tail -n 3 lr.err; fail "$*: exit $rc, $(refusal), wanted $p"; return 1; }
   ! grep -qi "credential.* refused" lr.err || { fail "$* speaks of refused credentials: $(tail -n 2 lr.err)"; return 1; }
@@ -10254,19 +10254,19 @@ itemlr2() { # what this machine's own system refuses is local-refused with the f
   [ "$(id -u)" != 0 ] || { echo "(lr2) skipped as root"; return 77; }
   local n=PermissionDenied g; g=$(gen); local here=$PWD
   echo secret > A/d/$n; chmod 000 A/d/$n
-  refused "$here/A/d/$n" push A && refused "$here/A/d/$n" sync A && refused "$here/A/d/$n" push A --hash && refused "$here/A/d/$n" push A --last-save shut --disk-wait 20 || return 1
+  refused_here "$here/A/d/$n" push A && refused_here "$here/A/d/$n" sync A && refused_here "$here/A/d/$n" push A --hash && refused_here "$here/A/d/$n" push A --last-save shut --disk-wait 20 || return 1
   $B --json push A > lr.json 2> lr.err
   [ "$(python3 -c 'import json; print(json.load(open("lr.json"))["unreadable"])')" = "[{'class': 'permission', 'path': 'd/$n'}]" ] || { fail "its list of unreadable files: $(cat lr.json)"; return 1; }
   chmod 644 A/d/$n; mkdir A/shut; chmod 000 A/shut
-  refused "$here/A/shut" push A || { chmod 755 A/shut; return 1; }
+  refused_here "$here/A/shut" push A || { chmod 755 A/shut; return 1; }
   chmod 755 A/shut; [ "$(gen)" = "$g" ] || { fail "a refused push moved HEAD"; return 1; }
   # (a folder that can't be listed at all)
-  chmod 000 A; refused "$here/A" push A; local rc=$?; chmod 755 A; [ $rc = 0 ] || return 1
+  chmod 000 A; refused_here "$here/A" push A; local rc=$?; chmod 755 A; [ $rc = 0 ] || return 1
   # (the push that leaves files out by itself answers as before: no error)
   expect 0 $B push A || return 1
   # (a pull: a new folder in one that can't be written, and a folder of it that can't)
   mkdir ro; chmod 555 ro
-  refused "$here/ro/R" pull --to ro/R || return 1
+  refused_here "$here/ro/R" pull --to ro/R || return 1
   expect 0 $B pull --to P || return 1
   echo more > A/d/k; echo more > A/d/k2; expect 0 $B push A || return 1; chmod 555 P/d
   $B --json pull --to P > lr.json 2> lr.err; rc=$?; chmod 755 P/d
@@ -10284,8 +10284,8 @@ itemlr3() { # the same for the program's own files: the credential file, the pas
   [ "$(id -u)" != 0 ] || { echo "(lr3) skipped as root"; return 77; }
   local here=$PWD rc
   ( umask 077; cp "$SBCLOUD_CREDS" own.creds; printf %s "$SBCLOUD_PASSWORD" > own.pass; mkdir -p hh/.sb-cloud )
-  chmod 000 own.creds; SBCLOUD_CREDS=$here/own.creds refused "$here/own.creds" status || return 1
-  chmod 000 own.pass; ( unset SBCLOUD_PASSWORD; SBCLOUD_PASSWORD_FILE=own.pass refused "$here/own.pass" status own.pass ) || return 1
+  chmod 000 own.creds; SBCLOUD_CREDS=$here/own.creds refused_here "$here/own.creds" status || return 1
+  chmod 000 own.pass; ( unset SBCLOUD_PASSWORD; SBCLOUD_PASSWORD_FILE=own.pass refused_here "$here/own.pass" status own.pass ) || return 1
   export HOME=$here/hh
   expect 0 $B pull --to C --delete || return 1
   local note; note=$(ls hh/.sb-cloud/*.json | head -n 1)
@@ -10299,6 +10299,35 @@ itemlr3() { # the same for the program's own files: the credential file, the pas
   expect 0 $B push C
 }
 
+itemlr8() { # one file pulled alone: `path` is the file that this machine refused, whether --to names the file or the folder it goes into
+  [ "$(id -u)" != 0 ] || { echo "(lr8) skipped as root"; return 77; }
+  local here=$PWD to rc
+  mkdir -p A/d/e; echo one > A/x; echo one > A/d/e/y; expect 0 $B push A || return 1
+  # (it goes into a folder of the whole volume, or into one of the folder that it is in: any other is refused before)
+  expect 0 $B pull --to D && expect 0 $B pull d/e --to S || return 1
+  echo two > A/x; echo two > A/d/e/y; expect 0 $B push A || return 1
+  chmod 444 D/x D/d/e/y S/y
+  for to in D D/ "$here/D" D/x; do refused_here "$here/D/x" pull x --to "$to" || return 1; done
+  for to in S S/ S/y; do refused_here "$here/S/y" pull d/e/y --to "$to" || return 1; done
+  refused_here "$here/D/d/e/y" pull d/e/y --to D/d/e/y || return 1
+  [ "$(cat D/x D/d/e/y S/y | tr '\n' ' ')" = "one one one " ] || { fail "a refused pull changed a file"; return 1; }
+  # (a file that isn't there yet, in a folder that can't be written)
+  rm -f D/x S/y; chmod 555 D S
+  for to in D D/x; do refused_here "$here/D/x" pull x --to "$to" || { chmod 755 D S; return 1; }; done
+  for to in S S/y; do refused_here "$here/S/y" pull d/e/y --to "$to" || { chmod 755 D S; return 1; }; done
+  refused_here "$here/D/new" pull x --to D/new; rc=$?; chmod 755 D S; [ $rc = 0 ] || return 1
+  # (no refusal by the system: a folder that isn't there, one that isn't the file's, and a folder pulled to a path that is a file)
+  echo here > f; chmod 444 f
+  for to in "x --to none/" "d/e/y --to D/d/e" "d --to f"; do
+    $B --json pull $to > lr.json 2> lr.err; rc=$?
+    [ $rc != 0 ] && [ "$(refusal | cut -d'|' -f2-)" = "-|-" ] && ! refusal | grep -q "^local-refused" || { fail "pull $to: exit $rc, $(refusal), $(tail -n 1 lr.err)"; return 1; }
+  done
+  [ ! -e none ] && [ "$(cat f)" = here ] || { fail "a refused pull made or changed something"; return 1; }
+  # (with the permission given back, both forms go through)
+  chmod 644 D/d/e/y; expect 0 $B pull x --to D && expect 0 $B pull d/e/y --to D/d/e/y && expect 0 $B pull d/e/y --to S || return 1
+  [ "$(cat D/x D/d/e/y S/y | tr '\n' ' ')" = "two two two " ] || fail "a pull after the repair brought $(cat D/x D/d/e/y S/y | tr '\n' ' ')"
+}
+
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
 for ITEM in $XFAIL; do
@@ -10306,7 +10335,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 lr8}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -10318,4 +10347,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 lr8})"

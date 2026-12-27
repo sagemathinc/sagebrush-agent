@@ -87,20 +87,24 @@ pub(crate) use said;
 pub(crate) struct Destination {
     to: LocalDestination,
     path: PathBuf,
-    single: bool,
+    /// `path` is the file itself: the library restores to it whatever name it has for what it restores.
+    itself: bool,
 }
 
 impl Destination {
     /// `path` is made, with those above it, if it isn't there; with `single` it is a file's, and only those above are.
     pub(crate) fn new(path: &str, single: bool) -> anyhow::Result<Self> {
+        // (the library's own rule, asked of the same path before it makes anything: a single file goes into a folder that is there)
+        let at = Path::new(path);
+        let itself = at.is_file() || (single && !at.is_dir() && !path.ends_with('/'));
         let to = LocalDestination::new(path, true, single).map_err(|e| said!(e, "{e}"))?;
-        Ok(Destination { to, path: path.into(), single })
+        Ok(Destination { to, path: path.into(), itself })
     }
     /// As [`said!`], for an error of a restore to it. (Where the library doesn't say which file it was, the folder that it is in)
     pub(crate) fn said(&self, what: &str, e: Box<rustic_core::RusticError>) -> anyhow::Error {
         let by = e.by().map(|by| match by {
             Refusal::Local(Some(p)) if p.is_absolute() => Refusal::Local(Some(p)),
-            Refusal::Local(Some(p)) if !self.single => Refusal::Local(Some(self.path.join(p))),
+            Refusal::Local(Some(p)) if !self.itself => Refusal::Local(Some(self.path.join(p))),
             Refusal::Local(_) => Refusal::Local(Some(self.path.clone())),
             by => by,
         });
@@ -320,6 +324,25 @@ mod tests {
         let e = opendal::Error::new(opendal::ErrorKind::Unexpected, "send http request").set_source(eacces());
         assert_eq!(of(&e.into()), None);
         assert_eq!(of(&opendal::Error::new(opendal::ErrorKind::NotFound, "keys/AccessDenied").into()), None);
+    }
+
+    #[test]
+    fn a_refusal_of_a_restore_names_the_file_wherever_it_went() {
+        let dir = std::env::temp_dir().join(format!("sb-cloud-refusal-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("D")).unwrap();
+        std::fs::write(dir.join("f"), "").unwrap();
+        let named = |to: &str, single: bool, name: &str| {
+            let to = Destination::new(dir.join(to).to_str().unwrap(), single).unwrap();
+            let e = rustic_core::RusticError::with_source(rustic_core::ErrorKind::InputOutput, "refused", eacces()).attach_context("path", name);
+            of(&to.said("", e)).map(|by| match by {
+                Refusal::Local(Some(p)) => p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned(),
+                by => format!("{by:?}"),
+            })
+        };
+        // (one file: into a folder that is there, to a path that isn't, to a file, and into a folder that the slash asks for)
+        let got = [("D", true), ("D/new", true), ("f", true), ("made/", true), ("D", false), ("f", false)].map(|(to, single)| named(to, single, "x").unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, ["D/x", "D/new", "f", "made/x", "D/x", "f"]);
     }
 
     #[test]

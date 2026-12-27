@@ -6241,7 +6241,7 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
     }
     #[cfg(not(unix))]
     if let Some(t) = node.meta.mtime {
-        let t = std::time::SystemTime::try_from(t).map_err(|e| said!(e, "{e}"))?;
+        let t = std::time::SystemTime::try_from(t).map_err(|e| anyhow!("{e}"))?;
         std::fs::File::open(&target).and_then(|f| f.set_modified(t)).at("can't set the time of", &target)?;
     }
     #[cfg(unix)]

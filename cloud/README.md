@@ -91,7 +91,8 @@ says that HEAD has it: the next `sync` brings the rest to the folder then.
 **This machine's own system refused** (a file or folder that you may not read, write or enter): exit 1, and with `--json` `error` is
 `local-refused` and `path` the file or folder, always in full, from `/`; it may be one of `sb-cloud`'s own, as the credential file or
 `~/.sb-cloud`. Other credentials don't help. A push that ends for want of a file that it may not read has the list `unreadable` as well, and `path`
-is the first of them. `credentials_refused` is there only when the storage refused, whatever a file is called. `disk-full` and `not-on-disk` come
+is the first of them. (Not so for `forget`, `prune` and `squash`, whose `error` is a fixed class, nor where another command stops with a class of its
+own, as `repair-head`: there stderr says who refused.) `credentials_refused` is there only when the storage refused, whatever a file is called. `disk-full` and `not-on-disk` come
 before both.
 
 **The folder's files are on the disk first.** Before a push moves HEAD, and before a folder is recorded as holding another version, `sb-cloud`

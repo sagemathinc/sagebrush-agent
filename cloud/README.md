@@ -81,6 +81,20 @@ incomplete one; `--json`: `error` is `head`). Exit 5 changes nothing: run `repai
 disk, a pipe that nobody reads any more), a command still does all its work; it then ends with 1 instead of 0, and stderr says why. So a
 1 alone doesn't say that nothing was changed.
 
+**No room on a disk here** (bytes, files or a quota): exit 1, and with `--json` `error` is `disk-full`, whichever disk it is; stderr says
+what couldn't be written. Trying again doesn't help before there is room. Nobody else has pushed, and HEAD is as it was, except when a merge
+says that HEAD has it: the next `sync` brings the rest to the folder then.
+
+**A push that is stopped just when it has moved HEAD,** or finds no room then to record that in `~/.sb-cloud`, is no push of somebody
+else's: before HEAD moves, `sb-cloud` writes down there, synced to the disk, which version it is about to publish, and without room for that it
+uploads nothing. The next command in the folder goes by that note if HEAD is that very version, or was since, and if the folder is the same one
+and has no other record by then, from another volume's pull either. A note that is damaged or can't be read doesn't count, and a warning says
+so; the push then looks like somebody else's (exit 3), and a `sync` merges. When versions were removed from the history meanwhile (`forget`), it can
+be unknown whether HEAD has had the noted one: a command that would have to guess stops (exit 1), changes nothing, and says what to do.
+A push that couldn't record what it had pushed is done all the same: exit 0, a warning, and `record_pending` in
+`--json`. Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
+with a version and no HEAD, and the next command says exit 5 (for that, see `age` below).
+
 **Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a
 program needn't read the text:
 - `moved`: HEAD was seen at another version than the one the command began from, or the one the folder last matched, or it is gone.
@@ -141,8 +155,7 @@ looked at, that is left the same way, and the command says so (exit 1); a plan l
 meanwhile, or is at work in it. A folder that is *removed* while it is pushed or merged keeps its record, and the next `sync` refuses it as gone.
 
 **The command looks when it ends:** if the disk goes away later, or the command is killed or crashes, the record stays, and the next `sync`
-of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. HEAD and the record are written one after the other,
-too: a push or merge that is killed between the two leaves the record of the version before. So a program that syncs a disk that can go away
+of the empty mount point takes every file as deleted, unless it has `--fail-on-empty`. So a program that syncs a disk that can go away
 should always pass `--fail-on-empty`.
 A `pull` of the whole volume into a folder with files reads the folder's record just before it opens the folder: if the folder is
 replaced between the two and that pull then stops part-way, the old record can stay on the other folder.

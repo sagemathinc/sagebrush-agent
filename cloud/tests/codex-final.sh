@@ -6897,6 +6897,8 @@ itemls13() { # a new volume's first push is killed when its version is stored an
   saved() { rm -rf got && expect 0 $B pull --to got && [ -z "$(diff -r V got)" ] && [[ " $(logids) " = *" $a "* ]] && rm -rf got && expect 0 $B pull --rev "$a" --to got && [ "$(cat got/one got/gone | xargs)" = "1 gone" ]; }
   # a) before the note
   first a && killstored push V && unnoted && repaired && expect 3 v --json push V && same && [ "$(headsnap)" = "$a" ] || { cat out.txt err.txt; fail "killed before the note: a push"; return 1; }
+  # (a status shows what a --force would take away and change)
+  expect 0 v --json status V && [ "$(python3 -I -c 'import json; print(*sorted(c["kind"] + c["path"] for c in json.load(open("out.txt"))["local_changes"]))')" = "-/gone M/one" ] && same || { cat out.txt err.txt; fail "killed before the note: status"; return 1; }
   expect 0 v --json push V --force --plan && same && [ "$(headsnap)" = "$a" ] && expect 0 v --json push V --force && same && [ "$(gen_n)" = $((g + 1)) ] && saved && echo more > V/more && expect 0 v --json push V && [ "$(gen_n)" = $((g + 2)) ] && saved || { cat out.txt err.txt; fail "killed before the note: push --force"; return 1; }
   # (somebody else's HEAD while that --force runs)
   first c && killstored push V && repaired && rm -f fo.* && expect 0 $B pull --to T6 && echo theirs > T6/theirs || return 1

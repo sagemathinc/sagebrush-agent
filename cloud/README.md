@@ -91,8 +91,18 @@ says that HEAD has it: the next `sync` brings the rest to the folder then.
 has the filesystems that lie in the folder written out (`syncfs`): so a power failure doesn't leave a record of files that never got to the
 disk, which the next `sync` would take for your own change. It waits for what other programs have written there too. When the disk reports an
 error, the command ends with exit 1, and `error` is `not-on-disk` (`disk-full` for want of room): a push hasn't moved HEAD then, and a pull hasn't
-recorded the folder; pull into a new one, on a disk that is all right. This is Linux's: before version 5.8 it waits, and isn't told of errors, and
-other systems don't promise the order.
+recorded the folder; pull into a new one, on a disk that is all right. With `--json`, `disk_errors_unseen` is
+the number of filesystems in the folder that you may not open: it has waited for those too, but couldn't see their errors. This is Linux's: before
+version 5.8 it waits, and isn't told of errors, and other systems don't promise the order.
+
+**What a pull can't make or set.** A link, a named pipe or a socket that can't be made ends the pull (exit 1), as a file does: `disk-full` when there
+is no room for it, `attribute-too-large` when an extended attribute is larger than the filesystem allows a file. Permissions (with access
+control lists), times and extended attributes that can't be set here, because the file is another user's or the filesystem keeps none, say, don't
+end it: with `--json`, `not_set` says how many files and folders lack them, `{"modes": 0, "times": 0, "attributes": 0}` when none does, and stderr says
+it when one does. Look at `modes`: others may be able to read more than in the version. Device files that the system
+doesn't let this user make (mostly only the superuser may, and in a container often nobody) are left out, with a warning and their number in
+`devices_left_out`. The folder that a pull of the whole volume goes into keeps its own permissions, attributes and access control lists, and
+they aren't counted: a push doesn't store those of the volume's top folder. The next push of that folder stores it as it is then: without what couldn't be set, and without those device files.
 
 **A push that is stopped just when it has moved HEAD,** or finds no room then to record that in `~/.sb-cloud`, is no push of somebody
 else's: before HEAD moves, `sb-cloud` writes down there, synced to the disk, which version it is about to publish, and without room for that it

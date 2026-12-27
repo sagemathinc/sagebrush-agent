@@ -3771,7 +3771,7 @@ itempr4() { # no --json object of a failed push uses a path as a key (the #1081 
   expect 0 $B --json pull --to P || return 1
   cp out.txt pl.json; [ "$(jget pl.json stale_total)" -gt 0 ] || { fail "the pull reported no stale files"; return 1; }
   keys_only pl.json head restore_bytes restore_files restored stale stale_total path class generation host index snapshot time \
-    modify restore unchanged verified > bad.txt || fail "pull: keys that aren't field names: $(cat bad.txt)"
+    modify restore unchanged verified not_set modes times attributes > bad.txt || fail "pull: keys that aren't field names: $(cat bad.txt)"
 }
 itempr5() { # --skip-larger-than: a file over the limit that HEAD has keeps HEAD's version in the new snapshot (never a
             # deletion), a new one is left out; both are reported (`skipped`, too-large, kept true/false), the snapshot
@@ -5039,6 +5039,175 @@ itemrt22() { # (#1184) a push older than the prune grace doesn't publish: a push
   expect 0 $B repair-head || return 1; grep -q "nothing to repair" out.txt || { fail "HEAD doesn't verify"; return 1; }
 }
 
+# (rows about what a disk refuses, and what it can't keep. `canmount`: sudo without a password, for disks of their own under disk/)
+canmount() { [ "$(uname)" = Linux ] && sudo -n true 2> /dev/null || { echo "($ITEM) skipped: needs Linux and sudo"; return 1; }; }
+nomore() { local m; for m in disk disk2; do mountpoint -q $m && sudo -n umount $m; done; true; }
+tmpdisk() { mountpoint -q disk && { sudo -n umount disk || return 1; }; mkdir -p disk; sudo -n mount -t tmpfs -o "mode=755,uid=$(id -u),gid=$(id -g),$1" tmpfs disk; }
+extdisk() { # $1: MB, $2: mount options, $3..: for mkfs. An ext4 of its own, which belongs to this user
+  local mb=$1 o=$2; shift 2; mountpoint -q disk && { sudo -n umount disk || return 1; }
+  mkdir -p disk; rm -f disk.img; truncate -s "${mb}M" disk.img && mkfs.ext4 -q -m 0 -E root_owner="$(id -u):$(id -g)" "$@" disk.img && sudo -n mount -o "loop,$o" disk.img disk
+}
+notset() { # the answer's three numbers
+  python3 -I -c 'import json, sys; n = json.load(open("out.txt")).get("not_set"); print("unknown" if n is None else "%d %d %d" % (n["modes"], n["times"], n["attributes"]))'; }
+itemln1() { # a link that can't be made ends a pull (and a sync): a disk with 1 to 5 inodes too few for the volume's links, and one where the user's quota
+            # ends there. `disk-full`, the folder isn't recorded as having the version, and the same again with room for them brings them all
+  canmount || return 77
+  local k n nd n1 how links was; was=$(headsnap)
+  for k in 1 2 3 4 5; do ln -s "to $k" A/d/zz-l$k; done; mkfifo A/d/zz-p; expect 0 $B push A || return 1
+  tmpdisk nr_inodes=1000 && expect 0 $B pull --to disk/T && n=$(df --output=iused disk | tail -1) && tmpdisk nr_inodes=1000 && expect 0 $B pull d --to disk/T && nd=$(df --output=iused disk | tail -1) || { nomore; return 1; }
+  links=$(cd A && find . -type l -o -type p | sort)
+  for how in "pull --to disk/T" "pull d --to disk/T" "sync disk/T"; do
+    for k in 1 2 3 4 5; do
+      case $how in *" d "*) n1=$nd;; *) n1=$n;; esac
+      case $how in
+        sync*) expect 0 $B pull --rev $was --to U$k > /dev/null || { nomore; return 1; }; tmpdisk nr_inodes=1000; expect 0 $B pull --rev $was --to disk/T && sudo -n mount -o "remount,nr_inodes=$((n - k))" disk || { nomore; return 1; } ;;
+        *) tmpdisk "nr_inodes=$((n1 - k))" || { nomore; return 1; } ;;
+      esac
+      expect 1 $B --json $how && [ "$(jget out.txt error)" = disk-full ] && [ -z "$(jget out.txt not_set)" ] || { cat out.txt err.txt; ls -lR disk; nomore; fail "$how with $k inodes too few"; return 1; }
+      sudo -n mount -o remount,nr_inodes=1000 disk && expect 0 $B --json $how && [ "$(notset)" = "0 0 0" ] || { cat out.txt err.txt; nomore; fail "$how with room again"; return 1; }
+      case $how in *" d "*) [ -z "$(diff <(cd A/d && ls -l | awk '{print $1, $9, $10, $11}') <(cd disk/T && ls -l | awk '{print $1, $9, $10, $11}'))" ];; *) [ "$(cd disk/T && find . -type l -o -type p | sort)" = "$links" ];; esac || { ls -lR disk; nomore; fail "$how: links are missing"; return 1; }
+    done
+  done
+  # (one that is there and has to be replaced, which takes an inode for a moment: another link, and a pipe that has a second name)
+  for how in "ln -sfn other disk/T/d/zz-l1" "ln disk/T/d/zz-p disk/T/two"; do
+    tmpdisk nr_inodes=1000 && expect 0 $B pull --to disk/T && eval "$how" && sudo -n mount -o "remount,nr_inodes=$(df --output=iused disk | tail -1 | tr -d ' ')" disk || { nomore; return 1; }
+    expect 1 $B --json pull --to disk/T && [ "$(jget out.txt error)" = disk-full ] && [ -z "$(ls -A disk/T/d | grep rustic)" ] || { cat out.txt err.txt; ls -la disk/T/d; nomore; fail "no room to replace one: $how"; return 1; }
+    sudo -n mount -o remount,nr_inodes=1000 disk && expect 0 $B --json pull --to disk/T && [ "$(readlink disk/T/d/zz-l1)" = "to 1" ] && [ "$(stat -c '%h %F' disk/T/d/zz-p)" = "1 fifo" ] || { cat out.txt err.txt; ls -la disk/T/d; nomore; fail "room to replace one: $how"; return 1; }
+  done
+  if tmpdisk "usrquota,usrquota_inode_hardlimit=$((n - 2)),nr_inodes=1000" 2> /dev/null; then
+    expect 1 $B --json pull --to disk/T && [ "$(jget out.txt error)" = disk-full ] || { cat out.txt err.txt; nomore; fail "a quota"; return 1; }
+  else echo "(ln1) no quota on a tmpfs here"; nomore; return 78; fi
+  nomore
+}
+itemln2() { # an extended attribute that has no room: on a full disk `disk-full`; one that is larger than ext4's block, on a disk with room,
+            # `attribute-too-large`, and stderr names the file and the attribute. For a path's own folder too
+  canmount || return 77
+  local how
+  mkdir A/e && echo e > A/e/e && python3 -I -c 'import os; os.setxattr("A/e/e", "user.large", b"l" * 3000)' && expect 0 $B push A || return 1
+  # (blocks of 1 kB: 3,000 bytes have no place)
+  extdisk 20 defaults -b 1024 || { nomore; fail "no disk"; return 1; }
+  for how in "pull --to disk/T" "pull e --to disk/T2"; do
+    expect 1 $B --json $how && [ "$(jget out.txt error)" = attribute-too-large ] && grep -q "user.large of .*e.* is too large" err.txt && [ "$(ls -A disk | grep -vc '^T\|lost+found')" = 0 ] || { cat out.txt err.txt; nomore; fail "$how: an attribute that is too large"; return 1; }
+  done
+  python3 -I -c 'import os; os.removexattr("A/e/e", "user.large"); os.setxattr("A/e", "user.large", b"l" * 3000)' && expect 0 $B push A || { nomore; return 1; }
+  rm -rf disk/T disk/T2; expect 1 $B --json pull e --to disk/T && [ "$(jget out.txt error)" = attribute-too-large ] && grep -q "user.large of the folder itself" err.txt || { cat out.txt err.txt; nomore; fail "the folder's own attribute"; return 1; }
+  # (blocks of 4 kB: it has a place, but the disk has no block left for it)
+  python3 -I -c 'import os; os.removexattr("A/e", "user.large"); os.setxattr("A/e/e", "user.large", b"l" * 3000)' && expect 0 $B push A && extdisk 20 defaults -b 4096 && expect 0 $B pull --to disk/T || { cat out.txt err.txt; nomore; return 1; }
+  python3 -I -c 'import os; os.removexattr("disk/T/e/e", "user.large")' && sync && { head -c 100M /dev/zero > disk/fill 2> /dev/null; sync; true; }
+  expect 1 $B --json pull --to disk/T && [ "$(jget out.txt error)" = disk-full ] || { cat out.txt err.txt; df disk; nomore; fail "an attribute without room"; return 1; }
+  rm disk/fill && expect 0 $B --json pull --to disk/T && [ "$(notset)" = "0 0 0" ] || { cat out.txt err.txt; nomore; return 1; }
+  nomore
+}
+itemln8() { # the same for a folder on which another filesystem is mounted, which is the one that is asked: full under a disk with room; and with room, too
+            # large. For a path's own folder on a disk that has room, but less than the attribute needs: `disk-full`. And one that the
+            # disk doesn't let go of ends the pull too
+  canmount || return 77
+  mounts() { [ ! -d T/m ] || ! mountpoint -q T/m || sudo -n umount T/m; nomore; }
+  mkdir A/m && python3 -I -c 'import os; os.setxattr("A/m", "user.large", b"l" * 3000)' && expect 0 $B push A && expect 0 $B pull --to T || return 1
+  extdisk 20 defaults -b 4096 && { head -c 100M /dev/zero > disk/fill 2> /dev/null; sync; true; } && sudo -n mount --bind disk T/m || { mounts; return 1; }
+  expect 1 $B --json pull --to T && [ "$(jget out.txt error)" = disk-full ] || { cat out.txt err.txt; df disk; mounts; fail "a full disk mounted in the folder"; return 1; }
+  sudo -n umount T/m && extdisk 20 defaults -b 1024 && sudo -n mount --bind disk T/m || { mounts; return 1; }
+  expect 1 $B --json pull --to T && [ "$(jget out.txt error)" = attribute-too-large ] && grep -q "user.large of .*m.* is too large" err.txt || { cat out.txt err.txt; mounts; fail "a disk mounted in the folder, with small blocks"; return 1; }
+  mounts
+  # (attributes with blocks of their own, so that one needs more than one)
+  extdisk 20 defaults -b 4096 -O ea_inode && mkdir -p disk/S/e && echo e > disk/S/e/e && python3 -I -c 'import os; os.setxattr("disk/S/e", "user.large", b"l" * 60000)' && expect 0 $B push disk/S --force || { cat err.txt; nomore; fail "no disk for large attributes"; return 1; }
+  extdisk 20 defaults -b 4096 -O ea_inode && expect 0 $B --json pull e --to disk/T && [ "$(notset)" = "0 0 0" ] && python3 -I -c 'import os; os.removexattr("disk/T", "user.large")' && sync || { cat out.txt err.txt; nomore; return 1; }
+  head -c 100M /dev/zero > disk/fill 2> /dev/null; sync; truncate -s -12K disk/fill; sync; echo "(ln8) $(df --output=avail -B1 disk | tail -1) bytes free"
+  [ "$(df --output=avail -B1 disk | tail -1)" -gt 0 ] && expect 1 $B --json pull e --to disk/T && [ "$(jget out.txt error)" = disk-full ] || { cat out.txt err.txt; df disk; nomore; fail "less room than the attribute needs"; return 1; }
+  rm disk/fill && expect 0 $B --json pull e --to disk/T && [ "$(notset)" = "0 0 0" ] || { cat out.txt err.txt; nomore; return 1; }
+  python3 -I -c 'import os; os.setxattr("disk/T", "user.extra", b"x")' && sync && sudo -n mount -o remount,ro disk || { nomore; return 1; }
+  expect 1 $B --json pull e --to disk/T && grep -q "removing the extended attribute user.extra of the folder itself.*Read-only" err.txt && [ -z "$(jget out.txt not_set)" ] || { cat out.txt err.txt; nomore; fail "an attribute that can't be removed"; return 1; }
+  sudo -n mount -o remount,rw disk && python3 -I -c 'import os; os.removexattr("disk/T", "user.large"); os.removexattr("disk/T", "user.extra")' && sync && sudo -n mount -o remount,ro disk || { nomore; return 1; }
+  expect 1 $B --json pull e --to disk/T && grep -q "setting the extended attribute user.large of the folder itself.*Read-only" err.txt && [ -z "$(jget out.txt not_set)" ] || { cat out.txt err.txt; nomore; fail "an attribute that can't be set"; return 1; }
+  sudo -n mount -o remount,rw disk && expect 0 $B --json pull e --to disk/T && [ "$(notset)" = "0 0 0" ] && [ "$(python3 -I -c 'import os; print(os.listxattr("disk/T"))')" = "['user.large']" ] || { cat out.txt err.txt; nomore; return 1; }
+  nomore
+}
+itemlna() { # the folder itself. A path's: an access control list, or an attribute that isn't the user's, that is there already isn't counted, and a list that
+            # the version doesn't have is. The whole volume's: it keeps its permissions, attributes and lists, none of them is counted, and a push doesn't store them
+  canmount && [ "$(id -u)" != 0 ] || return 77
+  setfacl -m u:1234:r A/x 2> /dev/null && setfacl -b A/x || { echo "(lna) skipped: no ACLs here"; return 77; }
+  security() { sudo -n python3 -I -c 'import os, sys; os.setxattr(sys.argv[1], "security.mine", b"s")' $1; }
+  own() { expect 0 $B --json pull d --to D && [ "$(notset)" = "$1" ] || { cat out.txt err.txt; getfacl D; fail "$2: wanted $1"; return 1; }; }
+  setfacl -m u:1234:rx A/d && expect 0 $B push A && own "1 0 0" "a list that isn't there" && getfacl -c A/d 2> /dev/null | setfacl --set-file=- D && own "0 0 0" "the same list" || return 1
+  setfacl -m u:1235:rwx D && own "1 0 0" "another list" && setfacl -b A/d && expect 0 $B push A && own "1 0 0" "a list that the version doesn't have" && setfacl -b D && own "0 0 0" "none" || return 1
+  setfacl -d -m u:1234:r D && own "1 0 0" "a list for what is made in it" && setfacl -b D || return 1
+  security A/d && expect 0 $B push A --force && own "0 0 1" "an attribute that isn't the user's" && security D && own "0 0 0" "the same attribute" && sudo -n python3 -I -c 'import os; os.removexattr("A/d", "security.mine")' || return 1
+  # (the volume's top folder)
+  chmod 700 A && python3 -I -c 'import os; os.setxattr("A", "user.top", b"t")' && setfacl -m u:1234:rwx A && echo top > A/top && expect 0 $B push A && mkdir T && chmod 755 T && setfacl -m u:1235:r T || return 1
+  local was=$(stat -c %a T; getfacl -c T 2> /dev/null)
+  expect 0 $B --json pull --to T && [ "$(notset)" = "0 0 0" ] && [ "$(stat -c %a T; getfacl -c T 2> /dev/null)" = "$was" ] && [ "$(python3 -I -c 'import os; print(os.listxattr("T"))')" = "['system.posix_acl_access']" ] && [ -e T/top ] || { cat out.txt err.txt; getfacl T; fail "the top folder"; return 1; }
+}
+itemln3() { # an ordinary user pulls a volume with root's files, attributes that only root may set, and a device: it ends with 0, the numbers say how
+            # many lack something, stderr names the device; with a local index and without one. The next push takes the device out of HEAD
+  canmount && [ "$(id -u)" != 0 ] || return 77
+  local h
+  mkdir R && for f in 1 2 3; do echo $f > R/$f; done && mkfifo R/pipe && ln -s 1 R/link || return 1
+  sudo -n chown -R 0:0 R && sudo -n python3 -I -c 'import os
+os.setxattr("R/1", "trusted.mine", b"1"); os.setxattr("R/2", "security.capability", bytes.fromhex("0100000200200000000000000000000000000000"))' && sudo -n mknod R/null c 1 3 && sudo -n mknod R/loop b 7 200 || return 1
+  sudo -n env "HOME=$PWD/rh" "SBCLOUD_NAME=$SBCLOUD_NAME" "SBCLOUD_CREDS=$SBCLOUD_CREDS" "SBCLOUD_BUCKET=$SBCLOUD_BUCKET" "SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-}" bash -c 'umask 077; mkdir -p "$HOME"; "$0" push R --force' $B > out.txt 2> err.txt || { cat out.txt err.txt; fail "root's push"; return 1; }
+  sudo -n rm -rf rh
+  for h in with without; do
+    rm -rf T h2 && mkdir -m 700 h2 && if [ $h = without ]; then mkdir other && ln -s ../other h2/.sb-cloud; else true; fi || return 1
+    HOME="$PWD/h2" expect 0 $B --json pull --to T && [ "$(notset)" = "0 0 2" ] && [ "$(jget out.txt devices_left_out)" = 2 ] && grep -q "2 without the extended attributes" err.txt && grep -q "device files, so 2 were left out: .*null" err.txt \
+      && [ "$(ls T | xargs)" = "1 2 3 link pipe" ] || { cat out.txt err.txt; ls -la T; fail "an ordinary user's pull, $h an index"; return 1; }
+    if [ $h = with ]; then HOME="$PWD/h2" expect 0 $B push T && [ "$($B ls | xargs)" = "1 2 3 link pipe" ] && expect 0 $B push R --force --plan || { cat out.txt err.txt; fail "the push after it"; return 1; }; fi
+    [ $h = without ] || { sudo -n env "HOME=$PWD/rh" "SBCLOUD_NAME=$SBCLOUD_NAME" "SBCLOUD_CREDS=$SBCLOUD_CREDS" "SBCLOUD_BUCKET=$SBCLOUD_BUCKET" "SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-}" bash -c 'umask 077; mkdir -p "$HOME"; "$0" push R --force' $B > out.txt 2> err.txt && sudo -n rm -rf rh; } || { cat err.txt; fail "root's second push"; return 1; }
+  done
+  # (root that may not make one, as in a container)
+  sudo -n setpriv --bounding-set=-mknod --inh-caps=-mknod env "HOME=$PWD/rh" "SBCLOUD_NAME=$SBCLOUD_NAME" "SBCLOUD_CREDS=$SBCLOUD_CREDS" "SBCLOUD_BUCKET=$SBCLOUD_BUCKET" "SBCLOUD_PASSWORD=${SBCLOUD_PASSWORD:-}" bash -c 'umask 077; mkdir -p "$HOME"; "$0" --json pull --to RT' $B > out.txt 2> err.txt; h=$?
+  [ $h = 0 ] && [ "$(jget out.txt devices_left_out)" = 2 ] && [ "$(notset)" = "0 0 0" ] && grep -q "2 were left out: .*null" err.txt && [ "$(sudo -n ls RT | xargs)" = "1 2 3 link pipe" ] || { cat out.txt err.txt; sudo -n ls -la RT; sudo -n rm -rf rh RT; fail "root that may not make devices: exit $h"; return 1; }
+  sudo -n rm -rf rh RT
+}
+itemln4() { # links that are there already: the same one is left as it is, by a pull with --delete and without; another one there is replaced where
+            # the pull may do that, else the pull ends with an error that names it
+  ln -s one A/l && mkfifo A/p && expect 0 $B push A && expect 0 $B pull --to T || return 1
+  local was=$(stat -c '%i %Y' T/l T/p) how rc
+  for how in "" --delete; do expect 0 $B --json pull --to T $how && [ "$(notset)" = "0 0 0" ] && [ "$(stat -c '%i %Y' T/l T/p)" = "$was" ] || { cat out.txt err.txt; stat T/l T/p; echo "$was"; fail "the same links, pull $how"; return 1; }; done
+  for how in "ln -sfn two T/l" "rm T/p; echo file > T/p" "rm T/l; mkfifo T/l"; do
+    expect 0 $B pull --to T --delete; eval "$how"; $B --json pull --to T > out.txt 2> err.txt; rc=$?; echo "(ln4) $how: exit $rc, $(readlink T/l) $(stat -c %F T/l T/p | xargs)"
+    case "$(readlink T/l) $(stat -c %F T/p)" in "one fifo") ;; *) grep -Eq '\b[lp]\b' err.txt && [ $rc != 0 ] || { cat out.txt err.txt; fail "$how: nothing is said"; return 1; } ;; esac
+  done
+  expect 0 $B pull --to T --delete && [ "$(readlink T/l)" = one ] && [ -p T/p ] || { ls -l T; fail "with --delete"; return 1; }
+}
+itemln5() { # the three numbers, for files that aren't this user's: a mode for one among many; an entry that lacks all three; words for both
+  canmount && [ "$(id -u)" != 0 ] || return 77
+  local n
+  for n in $(seq 30); do echo $n > A/f$n; done; python3 -I -c 'import os; os.setxattr("A/f8", "user.a", b"a")' && chmod 600 A/f7 && expect 0 $B push A && expect 0 $B --json pull --to T && [ "$(notset)" = "0 0 0" ] && ! grep -q "could be set" err.txt || { cat out.txt err.txt; fail "an ordinary pull"; return 1; }
+  chmod 644 T/f7 && sudo -n chown 0:0 T/f7 && expect 0 $B --json pull --to T && [ "$(notset)" = "1 0 0" ] && [ "$(stat -c %a T/f7)" = 644 ] && grep -q "1 without the permissions that" err.txt || { cat out.txt err.txt; fail "one mode"; return 1; }
+  chmod 600 T/f8 && touch T/f8 && python3 -I -c 'import os; os.removexattr("T/f8", "user.a")' && sudo -n chown 0:0 T/f8 && sudo -n chmod 604 T/f8 && expect 0 $B --json pull --to T && [ "$(notset)" = "2 1 1" ] && grep -q "2 without the permissions, 1 without the times, 1 without the extended attributes" err.txt || { cat out.txt err.txt; fail "all three"; return 1; }
+  # (a path's own folder, which is another user's: neither its mode nor its time ends the pull)
+  expect 0 $B pull d --to D && echo new > A/d/new && expect 0 $B push A && sudo -n chown 0:0 D && sudo -n chmod 777 D && expect 0 $B --json pull d --to D && [ "$(notset)" = "1 1 0" ] && [ "$(cat D/new)" = new ] || { cat out.txt err.txt; ls -la D; fail "another user's folder"; return 1; }
+  # (another filesystem in the folder that this user can't open: it is waited for, and the answer says that its errors couldn't be seen)
+  mkdir W && echo a > W/a && expect 0 $B push W --force && expect 0 $B --json pull --to W2 && [ "$(jget out.txt disk_errors_unseen)" = "" ] && mkdir W2/m && sudo -n mount -t tmpfs -o mode=700,uid=0 tmpfs W2/m && expect 0 $B --json pull --to W2; local rc=$?
+  sudo -n umount W2/m; [ $rc = 0 ] && [ "$(jget out.txt disk_errors_unseen)" = 1 ] && grep -q "W2/m.*couldn't be seen" err.txt || { cat out.txt err.txt; fail "a filesystem that can't be opened"; return 1; }
+}
+itemln6() { # an access control list that can't be set counts as a mode that isn't, though the mode is set. A set-group-id bit that the system takes away
+            # without a word, too. A sync and a merge say the numbers
+  canmount && [ "$(id -u)" != 0 ] || return 77
+  setfacl -m u:1234:r A/x 2> /dev/null && [ "$(python3 -I -c 'import os; print(len(os.listxattr("A/x")))')" = 1 ] || { echo "(ln6) skipped: no ACLs here"; return 77; }
+  # (ramfs keeps modes, and no lists)
+  expect 0 $B push A && mkdir -p disk && sudo -n mount -t ramfs ramfs disk && sudo -n chown "$(id -u):$(id -g)" disk && expect 0 $B --json pull --to disk/H --no-space-check && [ "$(notset)" = "1 0 0" ] && [ "$(stat -c %a disk/H/x)" = "$(stat -c %a A/x)" ] \
+    || { cat out.txt err.txt; nomore; fail "an ACL on a disk without them"; return 1; }
+  # (a single file; and a path's own folder, with an attribute that ramfs doesn't keep either)
+  expect 0 $B --json pull x --to disk/one --no-space-check && [ "$(notset)" = "1 0 0" ] || { cat out.txt err.txt; nomore; fail "a single file"; return 1; }
+  setfacl -m u:1234:r A/d && python3 -I -c 'import os; os.setxattr("A/d", "user.a", b"a")' && expect 0 $B push A && expect 0 $B --json pull d --to disk/D --no-space-check && [ "$(notset)" = "1 0 1" ] || { cat out.txt err.txt; nomore; fail "a path's own folder"; return 1; }
+  # (what is made there belongs to a group that this user isn't in)
+  setfacl -b A/d && chmod 2755 A/x && expect 0 $B push A && extdisk 50 defaults && sudo -n chgrp 4242 disk && sudo -n chmod 2755 disk && expect 0 $B pull --to disk/H && expect 0 $B --json pull d --to disk/D && [ "$(notset)" = "0 0 0" ] || { cat out.txt err.txt; nomore; return 1; }
+  chmod 2755 A/d/k && expect 0 $B push A && expect 0 $B --json sync disk/D && [ "$(notset)" = "1 0 0" ] || { cat out.txt err.txt; nomore; fail "a sync"; return 1; }
+  # (a merge)
+  expect 0 $B pull --to disk/M && echo mine > disk/M/mine && chmod 2755 A/z && expect 0 $B push A && expect 0 $B --json sync disk/M && [ -f disk/M/mine ] && [ "$(notset)" != unknown ] && [ "$(jget out.txt not_set.modes)" -ge 1 ] || { cat out.txt err.txt; nomore; fail "a merge"; return 1; }
+  nomore
+}
+itemln7() { # a filesystem that keeps no permissions (vfat): the pull ends with 0, the numbers say it, and stderr says that none could be changed
+  canmount && command -v mkfs.vfat > /dev/null || { nomore; return 77; }
+  mkdir -p disk && truncate -s 40M disk.img && mkfs.vfat disk.img > /dev/null && sudo -n mount -o "loop,uid=$(id -u),gid=$(id -g),fmask=0077,dmask=0077" disk.img disk || { nomore; fail "no disk"; return 1; }
+  chmod 640 A/x && expect 0 $B push A && expect 0 $B --json pull --to disk/T && [ "$(jget out.txt not_set.modes)" -ge 1 ] && grep -q "No permissions could be changed at all" err.txt && [ "$(cat disk/T/x)" = AAAA ] || { cat out.txt err.txt; nomore; fail "vfat"; return 1; }
+  # (a path's own folder counts too)
+  chmod 711 A/d && chmod 700 A/d/k && expect 0 $B push A && expect 0 $B --json pull d --to disk/D && [ "$(notset)" = "1 0 0" ] && cmp -s A/d/k disk/D/k || { cat out.txt err.txt; nomore; fail "vfat: a path's own folder"; return 1; }
+  # (and no links: that ends the pull, and it names the link)
+  ln -s k A/d/link && expect 0 $B push A && expect 1 $B --json pull --to disk/L && grep -q "d/link" err.txt && [ -z "$(jget out.txt not_set)" ] || { cat out.txt err.txt; nomore; fail "vfat: a link"; return 1; }
+  nomore
+}
 itemsx1() { # `stale_reason` with --json, on every way out of a refused publish: a command that waited 3 days on the storage
             # server's clock says `age` (push, push --keep-both that merges, rm, restore and the push of a sub-path exit 3; a
             # sync that pushes, a whole folder or a sub-path, exits 1, one that merges exits 4), with HEAD unmoved
@@ -9546,7 +9715,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 sx1 sx2 sx3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 sx1 sx2 sx3 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -9558,4 +9727,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 sx1 sx2 sx3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 sx1 sx2 sx3 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna})"

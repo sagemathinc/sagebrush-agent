@@ -678,6 +678,10 @@ impl Conf {
     fn open_uncached(&self) -> Result<Repository<rustic_core::OpenStatus>> {
         self.open_with_password(self.repo_with(RepositoryOptions::default().no_cache(true))?)
     }
+    /// The same, and nothing here is written or read for it.
+    fn no_cache(&self) -> Result<Repository<rustic_core::OpenStatus>> {
+        self.repo_with(RepositoryOptions::default().no_cache(true))?.open(&self.creds()).map_err(|e| anyhow!("{e}"))
+    }
     fn repo_with(&self, options: RepositoryOptions) -> Result<Repository<()>> {
         self.repo_with_backend(options, None)
     }
@@ -719,7 +723,7 @@ impl Conf {
         };
         let client = http_client(self.plain_http())?;
         let ctx = opendal::OperationContext::new()
-            .with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client)));
+            .with_http_transport(opendal::HttpTransporter::new(HeadWrites(opendal_http_transport_reqwest::ReqwestTransport::new(client))));
         Ok(opendal::Operator::new(b)?.with_context(ctx))
     }
     fn creds(&self) -> Credentials {
@@ -876,6 +880,16 @@ macro_rules! with_trees {
     };
 }
 
+/// Run `$body` with `$r` bound to the repository that the index files themselves are read with: the one without a cache once there is one.
+macro_rules! with_files {
+    ($s:expr, $r:ident => $body:expr) => {
+        match $s.uncached.get() {
+            Some($r) => $body,
+            None => with_trees!($s, $r => $body),
+        }
+    };
+}
+
 /// Run `$body` with `$r` bound to the session's repository at the ids level or above (code generic over
 /// `S: IndexedIds`, such as a backup), opening it if needed.
 macro_rules! with_ids {
@@ -903,6 +917,9 @@ struct Session<'a> {
     forgotten: std::sync::OnceLock<retention::Forgotten>,
     /// The snapshots stored on the volume, listed when a command first walks history.
     stored: std::sync::OnceLock<std::collections::BTreeSet<String>>,
+    /// The repository without a local cache, and no index loaded: once it is there, the checks before HEAD is moved read the volume's index files
+    /// with it, and nothing of ~/.sb-cloud ([`Session::no_cache_from_here`]).
+    uncached: std::sync::OnceLock<Repository<rustic_core::OpenStatus>>,
     /// What says that this command writes into a folder (see [`Session::writing`]): the marks' files, by name.
     marks: std::sync::Mutex<BTreeMap<PathBuf, std::fs::File>>,
 }
@@ -922,7 +939,18 @@ impl<'a> Session<'a> {
         });
         Ok(Session { c, op, head_job: std::sync::Mutex::new(Some(job)), repo_job: std::sync::Mutex::new(repo_job),
                      head: Default::default(), repo: Default::default(), ids: Default::default(), trees: Default::default(),
-                     forgotten: Default::default(), stored: Default::default(), marks: Default::default() })
+                     forgotten: Default::default(), stored: Default::default(), uncached: Default::default(), marks: Default::default() })
+    }
+    /// For a push with --last-save, before it asks for HEAD: while HEAD is moved nothing here waits for this machine's disk. What this command loaded
+    /// is what it was: no index is.
+    fn no_cache_from_here(&self) -> Result<()> {
+        #[cfg(feature = "test-index-hooks")]
+        let loaded = (loaded_index(), loaded_for_checks());
+        let r = self.c.no_cache()?;
+        #[cfg(feature = "test-index-hooks")]
+        assert!(loaded == (loaded_index(), loaded_for_checks()), "opening the repository changed what this command counts as loaded");
+        let _ = self.uncached.set(r);
+        Ok(())
     }
     /// Says that this command writes into `dir`, and with `delete` that it removes files there too, until it ends ([`mark`]); then
     /// refuses if another one pulls into a folder in one that files are removed in, either way round. Each says so first and looks
@@ -1111,6 +1139,50 @@ fn http_client(plain_http: bool) -> Result<reqwest::Client> {
         .build()
         .map_err(|e| anyhow!("HTTP client: {e}"))
 }
+
+/// The network client of the volume's small objects, which notes what became of the last request that writes HEAD: [`HEAD_WRITE`].
+struct HeadWrites(opendal_http_transport_reqwest::ReqwestTransport);
+
+/// The status of the answer to the last request that writes HEAD; [`NOT_SENT`], or [`NO_ANSWER`] when none has come (yet).
+static HEAD_WRITE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(NOT_SENT);
+const NOT_SENT: u16 = 0;
+const NO_ANSWER: u16 = 1;
+
+impl opendal::HttpTransport for HeadWrites {
+    async fn fetch(&self, req: http::Request<opendal::Buffer>) -> opendal::Result<http::Response<opendal::HttpBody>> {
+        if req.method() != http::Method::PUT || !req.uri().path().ends_with("/HEAD") {
+            return self.0.fetch(req).await;
+        }
+        let note = |became| HEAD_WRITE.store(became, std::sync::atomic::Ordering::SeqCst);
+        note(NO_ANSWER);
+        let answer = self.0.fetch(req).await;
+        match &answer {
+            Ok(a) => note(a.status().as_u16()),
+            // (no connection: the server hasn't seen it)
+            Err(e) if std::error::Error::source(e).and_then(|e| e.downcast_ref::<reqwest::Error>()).is_some_and(|e| e.is_connect() || e.is_builder()) => note(NOT_SENT),
+            Err(_) => {}
+        }
+        answer
+    }
+}
+
+/// Whether HEAD may have been written although its write failed: the request was sent, and no answer says that the storage refused it (a server
+/// in between that gave up says nothing of the storage: 5xx, 408, and 499, which R2 gives).
+fn may_be_written(became: u16) -> bool {
+    became != NOT_SENT && !((400..500).contains(&became) && became != 408 && became != 499)
+}
+
+/// The write of HEAD was sent, and nothing says what came of it.
+#[derive(Debug)]
+struct HeadUnknown(String);
+
+impl std::fmt::Display for HeadUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HeadUnknown {}
 
 /// How long a request that reads HEAD may take before it is made again, when its answer has `bytes` bytes. HEAD lists the
 /// volume's index files, so it grows: a line of only 10 kB/s still gets it in one try.
@@ -1393,7 +1465,7 @@ fn reused_packs(s: &Session, base: &HeadRef) -> Result<Vec<(String, u64)>> {
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
     for id in ids {
         let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(&id)))?;
-        let ix: rustic_core::repofile::IndexFile = with_trees!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
+        let ix: rustic_core::repofile::IndexFile = with_files!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
             .map_err(|e| anyhow!("reading index file {} (this command reuses what it names): {e}", short(&id)))?;
         for p in &ix.packs {
             let pid = p.id.to_hex().to_string();
@@ -1484,7 +1556,7 @@ fn added_index_refusal(s: &Session, new: &[String], named: &std::collections::BT
     let mut packs: BTreeMap<String, u64> = BTreeMap::new();
     for id in added {
         let iid: rustic_core::Id = id.parse().map_err(|e| anyhow!("index id {}: {e:?}", short(id)))?;
-        let ix: rustic_core::repofile::IndexFile = with_trees!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
+        let ix: rustic_core::repofile::IndexFile = with_files!(s, r => r.get_file(&rustic_core::repofile::IndexId::from(iid)))
             .map_err(|e| anyhow!("reading index file {} (the new HEAD names it): {e}", short(id)))?;
         for p in &ix.packs {
             packs.insert(p.id.to_hex().to_string(), u64::from(p.pack_size()));
@@ -1619,6 +1691,7 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
         bail!("HEAD's generation can't go higher than {}: nothing was written", new.generation);
     }
     let body = serde_json::to_vec(new)?;
+    HEAD_WRITE.store(NOT_SENT, std::sync::atomic::Ordering::SeqCst);
     rt().block_on(async {
         let w = op.write_with("HEAD", body);
         test_step("move HEAD");
@@ -1633,6 +1706,7 @@ fn cas_head(op: &opendal::Operator, new: &Head, etag: Option<&str>) -> Result<bo
                 Ok(true)
             }
             Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(false),
+            Err(e) if may_be_written(HEAD_WRITE.load(std::sync::atomic::Ordering::SeqCst)) => Err(HeadUnknown(format!("HEAD write: {e}")).into()),
             Err(e) => Err(anyhow!("HEAD write: {e}")),
         }
     })
@@ -1863,7 +1937,7 @@ fn noted_folders(c: &Conf, dir: &Path) -> (Vec<(String, Publishing)>, Option<any
 /// Refuses a --delete in `dir` where that would reach a folder that is marked ([`Mark`]), for any volume: `dir` itself, one in it, or one that it
 /// lies in. Such a folder has no record, or an older one, and files that may be nowhere else. Its path counts, whatever stands there now, and
 /// the folder itself, wherever it is by now: only when one isn't at its path any more are the folders in `dir` looked at for it. `dir`'s own mark
-/// of this volume is the pull's to look at ([`trusted`]).
+/// of this volume is the pull's to look at ([`trusted`]), but for that: the folder may be another one now, and the marked one in it, or above it.
 fn not_marked_ones(c: &Conf, dir: &Path) -> Result<()> {
     let (files, unread) = state_files(c, MARK);
     unread.map_or(Ok(()), |e| Err(e.context("--delete is refused; nothing was changed")))?;
@@ -1871,18 +1945,20 @@ fn not_marked_ones(c: &Conf, dir: &Path) -> Result<()> {
     let mut moved = vec![];
     let refuse = |at: &Path, volume: &str, then: &str| Err(anyhow!("{} was synced with the volume {volume}, and its disk didn't say that it has the files: with --delete in {}, \
         files there that were never pushed could go, and they may be nowhere else; nothing was changed. Pull into a new folder.{then}", at.display(), dir.display()));
-    for (name, p) in files.into_iter().filter(|(_, p)| *p != mark_path(c, dir)) {
+    for (name, p) in files {
+        let own = p == mark_path(c, dir);
         let volume = name.rsplit_once('.').map_or(name.as_str(), |(volume, _)| volume);
         let mark = match read_noted::<Mark>(&p) {
             Ok(None) => continue,
             Ok(Some(mark)) => mark,
+            Err(_) if own => continue,
             Err(e) => bail!("the disk of a folder of the volume {volume} didn't say that it has the files, and which folder that is can't be told, since {} {e}. So --delete is \
                 refused; nothing was changed. (Pull into a new folder without --delete; or, if that folder is gone for good, delete that one file)", p.display()),
         };
         let its = Path::new(&mark.dir);
         let there = !matches!(std::fs::symlink_metadata(its), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory));
         let there_now = which(std::fs::metadata(its));
-        if there && (its.starts_with(dir) || dir.starts_with(its)) {
+        if there && !own && (its.starts_with(dir) || dir.starts_with(its)) {
             return refuse(its, volume, &Some(()).filter(|()| mark.is.is_some() && there_now != mark.is).map(|()| format!(" Another folder is at that path now: a pull into \
                 it without --delete, or a sync of it, with the volume {volume} takes this away; or, if the folder that was there is gone for good, delete the file {}",
                 p.display())).unwrap_or_default());
@@ -2272,20 +2348,22 @@ fn set_state_of(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
         //  read this registration before deleting (and keeps the snapshot), or marked it before this read, or has
         //  already deleted the file. Anything else (a failed write or read, the base forgotten or gone) and the folder
         //  records no base, failing closed: its next sync merges two-way rather than rely on a base that may be gone)
-        let written = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await }).is_ok();
-        let why = if !written {
-            Some("its registration couldn't be written")
-        } else {
-            match prune::read_forgotten(&op) {
-                Err(_) => Some("the forgotten list couldn't be read"),
-                Ok((fl, _)) if fl.contains(&base) => Some("it was removed from history meanwhile (a forget)"),
-                Ok(_) => match rt().block_on(op.stat(&format!("{}snapshots/{base}", repair::repo_dir_of(c)))) {
-                    Ok(_) => None,
-                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => Some("its snapshot is gone (a forget)"),
-                    Err(_) => Some("its snapshot couldn't be checked"),
-                },
+        let why = storage_only(|| {
+            let written = rt().block_on(async { op.write(&name, serde_json::to_vec(&rec).unwrap_or_default()).await }).is_ok();
+            if !written {
+                Some("its registration couldn't be written")
+            } else {
+                match prune::read_forgotten(&op) {
+                    Err(_) => Some("the forgotten list couldn't be read"),
+                    Ok((fl, _)) if fl.contains(&base) => Some("it was removed from history meanwhile (a forget)"),
+                    Ok(_) => match rt().block_on(op.stat(&format!("{}snapshots/{base}", repair::repo_dir_of(c)))) {
+                        Ok(_) => None,
+                        Err(e) if e.kind() == opendal::ErrorKind::NotFound => Some("its snapshot is gone (a forget)"),
+                        Err(_) => Some("its snapshot couldn't be checked"),
+                    },
+                }
             }
-        };
+        });
         if let Some(why) = why {
             say_err(&format!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so its next sync \
                        merges two-way", short(&base)));
@@ -2454,6 +2532,7 @@ struct Room(PathBuf);
 
 impl Drop for Room {
     fn drop(&mut self) {
+        test_step("room");
         if !disk_hangs() {
             let _ = std::fs::remove_file(&self.0);
         }
@@ -2588,8 +2667,16 @@ fn not_recorded(dir: &Path, why: Option<(&'static str, String)>, out: &mut Out) 
 /// far, and gives its lines for stderr and for stdout.
 #[cfg(target_os = "linux")]
 fn instead(out: &Out, code: i32, say: impl FnOnce(&mut Out) -> (Vec<String>, Option<String>)) -> limit::Answer {
+    instead_of(out, |o| {
+        let (err, line) = say(o);
+        (code, err, line)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn instead_of(out: &Out, say: impl FnOnce(&mut Out) -> (i32, Vec<String>, Option<String>)) -> limit::Answer {
     let mut o = Out { json: out.json, obj: out.obj.clone(), opened: false };
-    let (err, line) = say(&mut o);
+    let (code, err, line) = say(&mut o);
     o.put_unmarked();
     let plain = line.filter(|_| !o.json).map(|l| redact::scrub(&l) + "\n").unwrap_or_default();
     let last = progress::done_line(code, ended_with(&o));
@@ -2611,13 +2698,21 @@ fn may_wait(dir: &Path, stored: Option<&str>, out: &Out) {
         o.put("error", class);
         (said, None)
     });
-    limit::waits(not_moved(&format!("this machine's disk didn't answer within {} seconds, so what is about to be pushed couldn't be noted", l.wait.as_secs()), "not-on-disk"),
-        not_moved(ENDED, "ended"));
+    let late = not_moved(&format!("this machine's disk didn't answer within {} seconds", l.wait.as_secs()), "not-on-disk");
+    limit::waits(late.clone(), not_moved(ENDED, "ended"), late);
 }
 #[cfg(not(target_os = "linux"))]
 fn may_wait(_: &Path, _: Option<&str>, _: &Out) {}
 
 const ENDED: &str = "the process that did the push was ended, by the system or by somebody, before it said how it went";
+
+/// Runs `ask`, which waits for the storage alone, and touches nothing here: that isn't the disk's time.
+fn storage_only<T>(ask: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "linux")]
+    return limit::storage(ask);
+    #[cfg(not(target_os = "linux"))]
+    ask()
+}
 
 /// The disk isn't waited for now.
 fn waits_no_more() {
@@ -2630,7 +2725,11 @@ fn waits_no_more() {
 fn may_move(dir: &Path, out: &Out) {
     if limit::on() {
         test_step("ask");
-        limit::asks(not_known(dir, ENDED, out));
+        limit::asks(not_known(dir, &format!("the storage didn't say within {} minutes what came of the push", limit::HEAD.as_secs() / 60), out), not_known(dir, ENDED, out));
+        // (tests: nothing here touches a local disk until it is known what came of it)
+        trace("HEAD may be moved");
+        test_step("yes");
+        test_pause("SBCLOUD_TEST_PAUSE_AFTER_YES");
     }
 }
 #[cfg(not(target_os = "linux"))]
@@ -2639,44 +2738,122 @@ fn may_move(_: &Path, _: &Out) {}
 #[cfg(target_os = "linux")]
 fn not_known(dir: &Path, why: &str, out: &Out) -> limit::Answer {
     instead(out, 1, |o| {
-        let id = last_save().map(|l| l.id.as_str()).unwrap_or_default();
-        o.put("error", "head-unknown");
-        o.put("last_save", id);
-        (vec![format!("sb-cloud: {}: {why}. Whether HEAD was moved isn't known: it was if HEAD's `last_save` is {id} (`sb-cloud status --json`)", dir.display())], None)
+        (vec![format!("sb-cloud: {}", put_unknown(dir, why, o))], None)
     })
 }
 
-/// What came of it, before anything here is touched.
+/// Whether HEAD was moved isn't known, for the reason `why`: puts that into the answer, and gives the text.
+fn put_unknown(dir: &Path, why: &str, out: &mut Out) -> String {
+    let id = last_save().map(|l| l.id.as_str()).unwrap_or_default();
+    out.put("error", "head-unknown");
+    out.put("last_save", id);
+    // (a write that is still on its way can arrive after the answer)
+    format!("{}: {why}. Whether HEAD was moved isn't known: it was if HEAD's `last_save` is {id} (`sb-cloud status --json`). If it isn't, ask again some minutes \
+        later before you rely on it", dir.display())
+}
+
+/// What came of it, before anything here is touched. `stored`: the version that a volume without a HEAD has by now.
 #[cfg(target_os = "linux")]
-fn came_of_it(dir: &Path, published: &Result<Published>, then: &str, out: &Out) {
+fn came_of_it(dir: &Path, published: &Result<Published>, stored: Option<&str>, then: &str, out: &Out) {
     let Some(l) = last_save().filter(|_| limit::on()) else { return };
-    let answer = match published {
+    trace("it is known what came of HEAD");
+    match published {
         Ok(Published::Head(new)) => has_it(dir, new, l, out, |o| o.put("head", new)),
-        Ok(Published::Lost) => instead(out, 3, |o| {
-            stale_put(StaleReason::Moved, o);
-            (vec![format!("sb-cloud: {}: someone pushed first (while we uploaded). {then}", dir.display())], None)
-        }),
-        Ok(Published::Refused(reason, why)) => instead(out, 3, |o| {
-            stale_put(*reason, o);
-            (vec![format!("sb-cloud: {}: {why}. HEAD isn't moved", dir.display())], None)
-        }),
-        Err(e) => not_known(dir, &format!("{e:#}"), out),
-    };
-    limit::waits(answer.clone(), answer);
+        Ok(Published::Lost) => will_end(&Ok(Err(Stale(StaleReason::Moved, format!("{}: someone pushed first (while we uploaded). {then}", dir.display())))), dir, out),
+        Ok(Published::Refused(reason, why)) => {
+            let mut o = Out { json: out.json, obj: out.obj.clone(), opened: false };
+            if let Some(id) = stored.filter(|_| *reason != StaleReason::Moved) {
+                o.put("stored", id);
+            }
+            will_end(&Ok(Err(Stale(*reason, format!("{}: {why}. HEAD isn't moved", dir.display())))), dir, &o);
+        }
+        // (`push_held` says it: this is what it ends with)
+        Err(_) => {}
+    }
 }
 #[cfg(not(target_os = "linux"))]
-fn came_of_it(_: &Path, _: &Result<Published>, _: &str, _: &Out) {}
+fn came_of_it(_: &Path, _: &Result<Published>, _: Option<&str>, _: &str, _: &Out) {}
 
-/// HEAD, `head`, has all of the folder, and what is left is this machine's.
+/// HEAD, `head`, has all of the folder, and what is left is this machine's, and to register the folder's version in the volume.
 #[cfg(target_os = "linux")]
-fn has_it(dir: &Path, head: &Head, l: &LastSave, out: &Out, put: impl FnOnce(&mut Out)) -> limit::Answer {
-    instead(out, 0, |o| {
-        let why = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).why.clone()
-            .unwrap_or_else(|| ("not-on-disk", format!("this machine's disk didn't answer within {} seconds, or the push was ended", l.wait.as_secs())));
-        let said = not_recorded(dir, Some(why), o);
+fn has_it(dir: &Path, head: &Head, l: &LastSave, out: &Out, put: impl Fn(&mut Out)) {
+    let answer = |class, why: String| instead(out, 0, |o| {
+        let (class, why) = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).why.clone().unwrap_or((class, why));
+        let said = not_recorded(dir, Some((class, why)), o);
         put(o);
         (said, Some(format!("pushed {}: HEAD is {} (generation {})", dir.display(), short(&head.snapshot), head.generation)))
-    })
+    });
+    let late = answer("not-on-disk", format!("this machine's disk didn't answer within {} seconds, or the push was ended", l.wait.as_secs()));
+    limit::waits(late.clone(), late, answer("other", format!("the storage didn't answer in time: all was ended {} minutes after HEAD was asked for", limit::HEAD.as_secs() / 60)));
+}
+
+/// What the push will end with, `done`, before anything here is touched again on the way to that end: said if the disk holds it up.
+#[cfg(target_os = "linux")]
+fn will_end(done: &Result<Result<(), Stale>>, dir: &Path, out: &Out) {
+    if !limit::on() {
+        return;
+    }
+    let answer = match done {
+        // (`has_it`)
+        Ok(Ok(())) => return,
+        Ok(Err(Stale(reason, m))) => instead(out, 3, |o| {
+            stale_put(*reason, o);
+            (vec![format!("sb-cloud: {m}")], None)
+        }),
+        Err(e) => instead_of(out, |o| {
+            let (code, said, line) = ended_by(e, Some(dir), false, o);
+            (code, vec![said], line)
+        }),
+    };
+    limit::waits(answer.clone(), answer.clone(), answer);
+}
+#[cfg(not(target_os = "linux"))]
+fn will_end(_: &Result<Result<(), Stale>>, _: &Path, _: &Out) {}
+
+/// What a command ends with that failed with `e`: puts it into the answer, and gives the exit code, the text for stderr, and a line for the plain
+/// output. `last`: the folder of a push with --last-save. `deleting`: it is a forget, prune or squash.
+fn ended_by(e: &anyhow::Error, last: Option<&Path>, deleting: bool, out: &mut Out) -> (i32, String, Option<String>) {
+    // (an error may replace a stop already put on `out`, a HEAD problem found after it say (exit 5): only the
+    //  reason of the error itself is left, and none if another folder is in its place by now)
+    out.obj.remove("stale_reason");
+    match e.downcast_ref::<Stale>() {
+        Some(Stale(why, _)) if stopped_by(e).is_none() => out.put("stale_reason", why),
+        _ => {}
+    }
+    let unknown = last.filter(|_| e.is::<HeadUnknown>()).map(|dir| put_unknown(dir, &format!("{e:#}"), out));
+    // (every message through the redaction of the credentials, #1008)
+    let full = redact::scrub(&unknown.clone().unwrap_or_else(|| format!("{e:#}")));
+    let said = match credential_refusal(&full) {
+        Some(why) => format!("sb-cloud: {why}\nsb-cloud: {full}"),
+        None => format!("sb-cloud: {full}"),
+    };
+    // (the files: only on stdout, the list or the plain summary; the message above names none)
+    let line = e.downcast_ref::<FileReport>().map(|r| r.put(out));
+    let code = if let Some(problem) = e.downcast_ref::<HeadProblem>() {
+        out.put("error", "head");
+        out.put("head_problem", redact::scrub(&problem.to_string()));
+        5
+    } else if deleting {
+        // (forget, prune and squash: --json says what stopped them as a fixed class, never a raw error; the
+        //  message is on stderr)
+        out.put("error", e.downcast_ref::<prune::Stop>().map(|s| s.class).unwrap_or("failed"));
+        if e.downcast_ref::<prune::Stop>().is_some_and(|s| s.class == "usage") { 2 } else { 1 }
+    } else {
+        if let Some(st) = e.downcast_ref::<prune::Stop>() {
+            // (another command stopped by the volume's lease or the server's clock, repair-head --apply's among
+            //  them: the same fixed class (lease-held, lease-refused, lease-lost, ...), the message on stderr)
+            out.put("error", st.class);
+        } else if unknown.is_none() {
+            // (a disk here without room is a class of its own: trying again doesn't help, and nobody else has pushed)
+            out.put("error", local_class(e).map_or_else(|| redact::scrub(&e.to_string()), str::to_string));
+            if let Some(why) = credential_refusal(&full) {
+                out.put("credentials_refused", why);
+            }
+        }
+        put_stopped(e, out);
+        1
+    };
+    (code, said, line)
 }
 
 /// The class in `error` of a failure of this machine's own disks.
@@ -2735,6 +2912,13 @@ fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, the
         if had_all && marked.is_none() {
             return note_push(c, here, new, then, &p);
         }
+        // (~/.sb-cloud can be on the same disk: not even its state is read for a mark that couldn't be written)
+        if disk_hangs() {
+            if marked.is_none() {
+                say_unmarked(here, ", which isn't written to any more either");
+            }
+            return Ok(Noted::Hangs);
+        }
     }
     // (HEAD's next version stands in the mark before it is HEAD: a push that is killed right after goes on from there. Nothing else of
     //  what only a push that gets to HEAD may change: see `pushed`)
@@ -2742,9 +2926,6 @@ fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, the
     let mark = mark.before(&new.snapshot);
     let earlier = Mark { next, ..mark.clone() };
     test_step("mark");
-    if disk_hangs() && going(&here.path).is_none() {
-        say_unmarked(here, ", which isn't written to any more either");
-    }
     let done = write_mark(c, here, &mark)
         .inspect_err(|e| if going(&here.path).is_none() { say_unmarked(here, &format!(" ({e:#})")) })
         .context(if last_save().is_some() { "it couldn't be noted what was pushed" } else {
@@ -2777,6 +2958,8 @@ enum Noted {
     Yes(Option<Vec<u8>>),
     /// It couldn't be written
     No,
+    /// The folder's disk doesn't answer: nothing is read or written here any more
+    Hangs,
     /// The folder is marked, and isn't recorded: with the mark as it is when the version doesn't become HEAD, which names the version
     /// that the push before was about to make HEAD, and still has what is stored
     Marked(Box<Mark>),
@@ -2785,10 +2968,11 @@ enum Noted {
 impl Noted {
     /// The version didn't become HEAD.
     fn undo(&self, c: &Conf, here: &MadeDir) {
+        test_step("undo");
         match self {
             Noted::Yes(earlier) => unnote(c, here, earlier.as_deref()),
             Noted::Marked(earlier) => put_mark_back(c, here, earlier),
-            Noted::No => {}
+            Noted::No | Noted::Hangs => {}
         }
     }
 }
@@ -3402,13 +3586,20 @@ fn disk_has(fd: std::os::fd::RawFd, writable: bool, all: bool) -> i32 {
     if writable && read_only(fd) { libc::EROFS } else { 0 }
 }
 
+/// Tests only (hooks build): SBCLOUD_TEST_HANG_SYNCFS: a disk that doesn't answer for a minute, or with SECONDS:ERRNO for so long, and then with that error (0: none).
+#[cfg(all(target_os = "linux", feature = "test-index-hooks"))]
+fn test_hang_syncfs() -> Option<(u32, i32)> {
+    let how = std::env::var("SBCLOUD_TEST_HANG_SYNCFS").ok()?;
+    Some(how.split_once(':').and_then(|(s, e)| Some((s.parse().ok()?, e.parse().ok()?))).unwrap_or((60, 0)))
+}
+
 /// [`disk_has`], and after `wait` an error, whatever it still does: in a process of its own, since a call to a disk that hangs can't be
 /// ended. That one holds nothing but `fd`: no output that somebody reads to its end, and no lock.
 #[cfg(target_os = "linux")]
 fn disk_has_within(fd: std::os::fd::RawFd, writable: bool, all: bool, wait: std::time::Duration) -> std::io::Result<()> {
     let until = std::time::Instant::now() + wait;
     #[cfg(feature = "test-index-hooks")]
-    let hang = std::env::var_os("SBCLOUD_TEST_HANG_SYNCFS").is_some();
+    let hang = test_hang_syncfs();
     // (whoever started this command may have had it ignore its children's end: then nobody could ask how this one ended)
     // SAFETY: no handler, but what the system does by itself.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
@@ -3426,11 +3617,14 @@ fn disk_has_within(fd: std::os::fd::RawFd, writable: bool, all: bool, wait: std:
                 }
             }
             #[cfg(feature = "test-index-hooks")]
-            if hang {
+            if let Some((seconds, answer)) = hang {
                 let mut all: libc::sigset_t = std::mem::zeroed();
                 libc::sigfillset(&mut all);
                 libc::sigprocmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
-                libc::sleep(60);
+                libc::sleep(seconds);
+                if answer > 0 {
+                    libc::_exit(answer);
+                }
             }
             libc::_exit(disk_has(fd, writable, all));
         }
@@ -3444,7 +3638,7 @@ fn disk_has_within(fd: std::os::fd::RawFd, writable: bool, all: bool, wait: std:
                 UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).hung = true;
                 // SAFETY: a child of this process. (It isn't waited for: it may not end before the disk answers)
                 unsafe { libc::kill(child, libc::SIGKILL) };
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer within {:.0} seconds", wait.as_secs_f64())));
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer in time{}", last_save().map(|l| format!(" (--disk-wait {})", l.wait.as_secs())).unwrap_or_default())));
             }
             n if n == child && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 => return Ok(()),
             n if n == child && libc::WIFEXITED(status) => return Err(std::io::Error::from_raw_os_error(libc::WEXITSTATUS(status))),
@@ -3515,6 +3709,12 @@ fn disks_below(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// How long the folder's disk is waited for with --disk-wait `wait`, when `left` of that is left: a fifth is kept, 10 s at most.
+#[cfg(any(target_os = "linux", test))]
+fn for_the_folder(left: std::time::Duration, wait: std::time::Duration) -> std::time::Duration {
+    left.saturating_sub((wait / 5).min(std::time::Duration::from_secs(10)))
+}
+
 #[cfg(target_os = "linux")]
 fn filesystems_on_disk(here: &MadeDir) -> Result<()> {
     use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
@@ -3523,7 +3723,9 @@ fn filesystems_on_disk(here: &MadeDir) -> Result<()> {
     assert!(disks.is_some(), "the filesystems of {} weren't opened before the first write", here.path.display());
     let disks = disks.ok_or_else(|| anyhow!("its filesystems weren't opened"))?;
     let (mut done, mut unopened) = (std::collections::BTreeSet::new(), false);
-    let until = last_save().map(|l| std::time::Instant::now() + l.wait);
+    // (one limit for all that waits for a disk: what was used before is gone. And something of it is kept for what follows, the note or the
+    //  mark, and the question for HEAD)
+    let until = last_save().map(|l| std::time::Instant::now() + for_the_folder(limit::left().unwrap_or(l.wait), l.wait));
     let ask = |fd: std::os::fd::RawFd, writable: bool, all: bool| match until {
         Some(until) => disk_has_within(fd, writable, all, until.saturating_duration_since(std::time::Instant::now())),
         None => match disk_has(fd, writable, all) {
@@ -4970,12 +5172,12 @@ impl FileReport {
         let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
         redact::scrub(&format!("{} file(s) {what}: {}{tail}", self.report.total, names.join(", ")))
     }
-    /// Into the output: the list and total (`--json`) or the summary (plain, on stdout).
-    fn put(&self, out: &mut Out) {
+    /// Into the output: the list and total (`--json`), and the summary for the plain one, on stdout.
+    fn put(&self, out: &mut Out) -> String {
         let (list, total) = self.keys();
         out.put(list, self.entries());
         out.put(total, self.report.total);
-        out.say(self.summary());
+        self.summary()
     }
 }
 
@@ -5351,6 +5553,10 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         report_skips(out);
         return Ok(Ok(()));
     }
+    // (the index files are read without a cache from here on)
+    if last_save().is_some() {
+        s.no_cache_from_here()?;
+    }
     may_wait(dir, None, out);
     let _room = or_given_up(reserve_note(s.c, here))?;
     // (what this stores isn't from before it, should it be killed)
@@ -5358,23 +5564,37 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         or_given_up(write_mark(s.c, here, &Mark { head_before: m.then.head_before, stored_before: m.then.stored_before, ..m.now }))?;
     }
     waits_no_more();
-    let (snap, marker) = backup_resuming(s, dir, hs.as_deref(), hash, true, out)?;
+    let done = backup_resuming(s, dir, hs.as_deref(), hash, true, out).and_then(|(snap, marker)| push_read(s, here, h, marked, &then, &snap, &marker, out));
+    // (on the way out the room is given back, and locks are)
+    will_end(&done, dir, out);
+    done
+}
+
+/// The rest of a push, once its files are read and stored, as `snap` ([`push_held`]). With --last-save all that touches a disk of this machine, a read
+/// or a listing too, is under the limit from here on ([`may_wait`]), and what only waits for the storage isn't.
+#[allow(clippy::too_many_arguments)]
+fn push_read(s: &Session, here: &MadeDir, h: &HeadRef, marked: bool, then: &str, snap: &SnapshotFile, marker: &Path, out: &mut Out) -> Result<Result<(), Stale>> {
+    let dir = here.path.as_path();
+    let hs = h.head.as_ref().map(|h| h.snapshot.clone());
     test_pause("SBCLOUD_TEST_PAUSE_AFTER_BACKUP");
+    let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
+    may_wait(dir, hs.is_none().then_some(&*id), out);
+    test_step("read");
     // (refused as empty first, which changes no state; said to be emptied only when it is still the folder that was read)
     if fail_on_empty() {
-        check_empty(s, dir, hs.as_deref(), VOL, Some(&snap), out)?;
+        check_empty(s, dir, hs.as_deref(), VOL, Some(snap), out)?;
     }
     still_read(s.c, here, "")?;
-    check_empty(s, dir, hs.as_deref(), VOL, Some(&snap), out)?;
+    check_empty(s, dir, hs.as_deref(), VOL, Some(snap), out)?;
     // (nothing changed since HEAD: the backup wrote no snapshot, and HEAD stays as it is (#1050). The folder matches HEAD,
     //  so it is recorded as its base, as a pull would: with --force from another base, the folder now equals HEAD)
-    if unchanged(&snap) {
+    if unchanged(snap) {
         if let (Some(hh), Some(hsnap)) = (h.head.as_ref(), hs.as_deref()) {
             // (nothing is committed, so no conditional write says whether HEAD moved meanwhile: HEAD is read again, and
             //  if another client committed since this push read it, the push is stale (exit 3), as a lost write is.
             //  Success would report a HEAD that is no longer HEAD, #1051 Codex)
             test_hook("push-unchanged", dir, None);
-            if !head_is(&s.op, h)? {
+            if !storage_only(|| head_is(&s.op, h))? {
                 return Ok(Err(Stale(StaleReason::Moved, format!(
                     "someone pushed first (while we checked for changes): {} matches HEAD {} as it was, but HEAD has moved \
                      since. {then}", dir.display(), short(hsnap)))));
@@ -5382,7 +5602,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             // (the backup compared the folder with HEAD's snapshot as the local cache holds it: the snapshot itself
             //  must still be in the volume, or HEAD names one that is gone, a HEAD problem (exit 5), as every command
             //  reading it reports. Success here would hide it, #1051 Codex)
-            if !repair::snapshot_exists(s, hsnap)? {
+            if !storage_only(|| repair::snapshot_exists(s, hsnap))? {
                 return Err(HeadProblem(format!("HEAD names snapshot {}, which isn't in the volume", short(hsnap))).into());
             }
             // (every push registers its folder's base, the unchanged one too: the record refreshes bases/<client>.json's
@@ -5391,12 +5611,11 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             // (another folder in its place by now isn't recorded, and this says so, as after a push that commits, #1271)
             #[cfg(target_os = "linux")]
             if let Some(l) = last_save().filter(|_| limit::on()) {
-                let answer = has_it(dir, hh, l, out, |o| {
+                has_it(dir, hh, l, out, |o| {
                     o.put("unchanged", true);
                     o.put("summary", &snap.summary);
                     o.put("head", hh);
                 });
-                limit::waits(answer.clone(), answer);
             }
             let recorded = if marked { nothing_new(s.c, here, hsnap).map(|()| false) } else {
                 files_on_disk_for(s.c, here, hsnap)
@@ -5407,7 +5626,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             }
             // (what an unfinished push uploaded is of no use to this folder any more)
             if !disk_hangs() {
-                let _ = std::fs::remove_file(&marker);
+                let _ = std::fs::remove_file(marker);
             }
             report_skips(out);
             out.say(format!("{} matches HEAD {} (generation {}): nothing to push", dir.display(), short(hsnap), hh.generation));
@@ -5417,7 +5636,8 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             return Ok(Ok(()));
         }
     }
-    let id = snap.id.to_hex().to_string(); // (the full id: a prefix would make readers list snapshots/)
+    // (only the storage is asked until all is ready for the note)
+    waits_no_more();
     // (tests: the snapshot and its packs and index are stored, HEAD not yet moved; a prune may run here)
     test_pause("SBCLOUD_TEST_PAUSE_BEFORE_HEAD");
     let index = publish_index_list(h.head.as_ref(), &repo_index_ids(s)?);
@@ -5433,7 +5653,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     })?;
     may_move(dir, out);
     let published = publish_head(s, new, h, out);
-    came_of_it(dir, &published, &then, out);
+    came_of_it(dir, &published, hs.is_none().then_some(&*id), then, out);
     let published = published?;
     match &published {
         Published::Head(new) => head_moved(s.c, here, &new.snapshot),
@@ -5447,17 +5667,17 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
     }
     // (only now: a push that stops before this, or loses HEAD, uploaded everything, and the next one must reuse it)
     if let (Published::Head(_), false) = (&published, disk_hangs()) {
-        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_file(marker);
     }
     let new = match published {
         Published::Head(new) => new,
         Published::Lost => return Ok(Err(Stale(StaleReason::Moved, format!(
             "someone pushed first (while we uploaded): snapshot {} is stored but is not HEAD. {then}", short(&id))))),
         Published::Refused(reason, why) => return Ok(Err(Stale(reason, format!(
-            "{why}: {}. {}", not_head(s, &id), if reason == StaleReason::Moved { &then } else { "Push again." })))),
+            "{why}: {}. {}", storage_only(|| not_head(s, &id)), if reason == StaleReason::Moved { then } else { "Push again." })))),
     };
     // (with --last-save, files that may not be on the disk: no record says that the folder has this version)
-    let recorded = if matches!(noted, Noted::Marked(_)) { None } else {
+    let recorded = if matches!(noted, Noted::Marked(_) | Noted::Hangs) { None } else {
         let done = record_pushed(s.c, here, "", FolderState { base: id.clone(), ..Default::default() }, out);
         or_given_up(if matches!(noted, Noted::Yes(_)) { recorded_or_noted(here, done, out) } else { done.map(drop) })?
     };
@@ -5465,7 +5685,7 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
         say_not_recorded(dir, out);
     }
     report_skips(out);
-    out.say(format!("pushed: {}", plan_line(&snap)));
+    out.say(format!("pushed: {}", plan_line(snap)));
     out.put("summary", &snap.summary);
     out.say(format!("pushed {}: HEAD {} -> {} (generation {})", dir.display(), hs.as_deref().map(short).unwrap_or("none"), short(&id), new.generation));
     out.put("head", &new);
@@ -5562,7 +5782,17 @@ fn deletes_files<S: rustic_core::IndexedTree>(s: &Session, repo: &Repository<S>,
 fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Option<&SnapshotFile>, out: &mut Out) -> Result<()> {
     let some_read = read.and_then(|r| r.summary.as_ref()).is_some_and(|m| m.total_files_processed > 0);
     let Some(over) = over.filter(|_| !some_read && !out.obj.contains_key("emptied") && is_empty(dir)) else { return Ok(()) };
-    if with_trees!(s, r => deletes_files(s, r, over, root))? {
+    let deletes = if read.is_some() && last_save().is_some() {
+        // (emptied while it was read: the versions are read without the cache, which can be on a disk that hangs)
+        let ids = s.head()?.head.as_ref().map(|h| h.index.clone()).unwrap_or_default();
+        storage_only(|| -> Result<bool> {
+            let r = s.c.no_cache()?.to_indexed_ids_from_ids(&ids).map_err(|e| anyhow!("loading the index: {e}"))?;
+            deletes_files(s, &r, over, root)
+        })
+    } else {
+        with_trees!(s, r => deletes_files(s, r, over, root))
+    };
+    if deletes? {
         if fail_on_empty() {
             return Err(NoFiles::Empty(dir.to_path_buf()).into());
         }
@@ -7982,8 +8212,10 @@ fn publish_list(base: &[String], usable: &std::collections::BTreeSet<String>, li
 
 /// The index files now (one listing, on writes only).
 fn repo_index_ids(s: &Session) -> Result<Vec<String>> {
-    let ids = with_trees!(s, r => r.list_index_ids()).map_err(|e| anyhow!("list index: {e}"))?;
-    s.c.save_index_cache(&ids);
+    let ids = with_files!(s, r => r.list_index_ids()).map_err(|e| anyhow!("list index: {e}"))?;
+    if s.uncached.get().is_none() {
+        s.c.save_index_cache(&ids);
+    }
     Ok(ids)
 }
 
@@ -10043,47 +10275,11 @@ fn main() {
     let code = match code {
         Ok(c) => c,
         Err(e) => {
-            // (an error may replace a stop already put on `out`, a HEAD problem found after it say (exit 5): only the
-            //  reason of the error itself is left, and none if another folder is in its place by now)
-            out.obj.remove("stale_reason");
-            match e.downcast_ref::<Stale>() {
-                Some(Stale(why, _)) if stopped_by(&e).is_none() => out.put("stale_reason", why),
-                _ => {}
-            }
-            // (every message through the redaction of the credentials, #1008)
-            let full = redact::scrub(&format!("{e:#}"));
-            match credential_refusal(&full) {
-                Some(why) => say_err(&format!("sb-cloud: {why}\nsb-cloud: {full}")),
-                None => say_err(&format!("sb-cloud: {full}")),
-            }
-            if let Some(r) = e.downcast_ref::<FileReport>() {
-                // (the files: only on stdout, the list or the plain summary; the message above names none)
-                r.put(&mut out);
-            }
-            if let Some(problem) = e.downcast_ref::<HeadProblem>() {
-                out.put("error", "head");
-                out.put("head_problem", redact::scrub(&problem.to_string()));
-                5
-            } else if deleting {
-                // (forget, prune and squash: --json says what stopped them as a fixed class, never a raw error; the
-                //  message is on stderr)
-                out.put("error", e.downcast_ref::<prune::Stop>().map(|s| s.class).unwrap_or("failed"));
-                if e.downcast_ref::<prune::Stop>().is_some_and(|s| s.class == "usage") { 2 } else { 1 }
-            } else if let Some(st) = e.downcast_ref::<prune::Stop>() {
-                // (another command stopped by the volume's lease or the server's clock, repair-head --apply's among
-                //  them: the same fixed class (lease-held, lease-refused, lease-lost, ...), the message on stderr)
-                out.put("error", st.class);
-                put_stopped(&e, &mut out);
-                1
-            } else {
-                // (a disk here without room is a class of its own: trying again doesn't help, and nobody else has pushed)
-                out.put("error", local_class(&e).map_or_else(|| redact::scrub(&e.to_string()), str::to_string));
-                if let Some(why) = credential_refusal(&full) {
-                    out.put("credentials_refused", why);
-                }
-                put_stopped(&e, &mut out);
-                1
-            }
+            let dir = if let Cmd::Push { dir, last_save: Some(_), .. } = &cli.cmd { Some(&**dir) } else { None };
+            let (code, said, line) = ended_by(&e, dir, deleting, &mut out);
+            say_err(&said);
+            line.into_iter().for_each(|l| out.say(l));
+            code
         }
     };
     let mut code = code;
@@ -10968,7 +11164,7 @@ mod repo_tests {
         fn session(&self, head: Option<&str>, repo: Option<Repo>) -> Session<'_> {
             let s = Session { c: &self.c, op: self.c.op().unwrap(), head_job: std::sync::Mutex::new(None),
                 repo_job: std::sync::Mutex::new(None), head: Default::default(), repo: Default::default(), ids: Default::default(),
-                trees: Default::default(), forgotten: Default::default(), stored: Default::default(), marks: Default::default() };
+                trees: Default::default(), forgotten: Default::default(), stored: Default::default(), uncached: Default::default(), marks: Default::default() };
             let head = head.map(|id| Head { snapshot: id.into(), generation: 1, host: "unit".into(), time: 0, index: vec![], index_missing: false, last_save: None });
             let _ = s.head.set(HeadRef { head, etag: None });
             if let Some(r) = repo {
@@ -11494,6 +11690,18 @@ mod new_volume_password_tests {
         assert_eq!(first_gone(["base", "new"], |_| Ok(true)).unwrap(), None);
         assert!(first_gone(["base", "new"], |i| if i == "base" { Ok(true) } else { failed() }).is_err());
         assert!(first_gone(["base", "new"], |_| failed()).is_err());
+    }
+
+    #[test]
+    fn a_fifth_of_disk_wait_is_kept() {
+        let s = |left, wait| for_the_folder(std::time::Duration::from_secs(left), std::time::Duration::from_secs(wait)).as_secs();
+        assert_eq!([s(10, 10), s(9, 10), s(2, 10), s(1, 10), s(0, 10), s(50, 50), s(100, 100), s(600, 600), s(9, 600)], [8, 7, 0, 0, 0, 40, 90, 590, 0]);
+    }
+
+    #[test]
+    fn only_a_refusal_says_that_head_was_not_written() {
+        assert_eq!([400, 401, 403, 404, 409, 412, 429, NOT_SENT].map(may_be_written), [false; 8]);
+        assert_eq!([NO_ANSWER, 200, 408, 499, 500, 502, 503, 504, 520, 524].map(may_be_written), [true; 10]);
     }
 
     #[test]

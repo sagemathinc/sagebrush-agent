@@ -152,12 +152,24 @@ are. Should the machine be kept after all: when the disk was the reason, the fol
 `~/.sb-cloud` that couldn't be written, `sync` the folder.
 
 The answer comes within `SECONDS` and a few more, and the command has ended then, even when the disk of the folder, that of `~/.sb-cloud`, or both
-hang (on Linux; the time that the network takes isn't counted). When the folder's disk doesn't answer, HEAD moves, with `not_recorded`. When that of
-`~/.sb-cloud` hangs before it is noted what is about to be pushed, HEAD isn't moved, now or later: exit 1, `not-on-disk`. A second process does the work,
-and may be left behind until the disk answers; it does nothing more then, but the folder counts as in use until it is gone (`another sb-cloud
-command is working on it`). If that process is ended before it said how it went, by the system for want of memory, say, `error` is `ended` when HEAD
-isn't moved, and `head-unknown` when it may be: then HEAD's `last_save` tells. A disk that hangs already before the files are read, or while they
-are, isn't helped by any of this, nor is a program that lies on the disk that hangs itself: keep `sb-cloud` on another one where you can.
+hang once the files are read and uploaded (on Linux; the time that the storage takes to answer isn't counted, so a slow one is never taken for a
+disk that hangs). It is one limit for all that waits for a disk, and the last
+fifth of it, 10 seconds at most, is kept from the folder's disk for what comes after that. When the folder's disk doesn't answer, HEAD moves, with
+`not_recorded`. When that of `~/.sb-cloud` hangs before it is noted what is about to be pushed, HEAD isn't moved, now or later: exit 1,
+`not-on-disk`. While HEAD is moved, none of `sb-cloud`'s own files here is used; and from
+then on the command has ended within 30 minutes in any case. A second process does
+the work, and may be left behind until the disk answers; it does nothing more then, but the folder counts as in use until it is gone (`another
+sb-cloud command is working on it`). If that process is ended before it said how it went, by the system for want of memory, say, `error` is `ended`
+when HEAD isn't moved.
+
+`error` is `head-unknown` (exit 1, with `last_save`) when HEAD may have been moved and nothing says so: that process was ended just then, the 30
+minutes are over, or the storage's answer to the write of HEAD never came. Then HEAD's `last_save` tells. If that isn't ID, ask again some minutes
+later before you rely on it: a write that is still on its way can arrive after the answer.
+
+What this doesn't promise: a disk that hangs already before the files are read, or while they are read and uploaded, `~/.sb-cloud`'s too, is waited
+for without a limit (HEAD isn't moved there), and so is a storage that is slow then: whoever calls the command needs a limit of their own. A program, or a file of the system's, that lies on the
+disk that hangs is no better off: keep `sb-cloud` on another one where you can. And with its output sent to a file on that disk, the command can wait
+there.
 
 **A push that is stopped just when it has moved HEAD,** or finds no room then to record that in `~/.sb-cloud`, is no push of somebody
 else's: before HEAD moves, `sb-cloud` writes down there, synced to the disk, which version it is about to publish, and without room for that it

@@ -1852,10 +1852,11 @@ fakecreds() { printf 'access_key_id=FAKEKEYID7Q\nsecret_access_key=FAKESECRET9Z\
 # dropper N KIND [SKIP]: a relay in front of the S3 server (DROPPER, its port in dropper.port) that closes the connection on N
 # requests of KIND for the volume's HEAD (-1: all) once it has the request, unanswered; SKIP: after that many of them.
 # KIND: r (a read, S3's HEAD or GET), g (a GET), w (a write), a (a write that is done, only its answer is lost), s (a GET, but its answer stops one byte before the end and the
-# connection stays open), p (a GET of a pack, instead of requests for HEAD).
+# connection stays open), p (a GET of a pack, instead of requests for HEAD), f (a write that the storage refuses, with 403), v (one that is answered with 503, and doesn't get there), t (a write that takes 8 s to get there), o (instead of requests for HEAD: a listing of the index files, a read of a
+# snapshot's time, or a folder's registration, each of which takes 5 s to get there), b (only such a registration, and it takes 15 s).
 # dropper.seen has one line per request for HEAD: r, g or w (r: S3's HEAD), and "dropped" or "relayed"
 dropper() { rm -f dropper.port dropper.seen; touch dropper.seen; python3 - "$1" "$2" "${3:-0}" "$(sed -n 's,^s3_endpoint=http://,,p' "$SBCLOUD_CREDS")" > dropper.port 2>/dev/null <<'PYD' &
-import os, re, socket, sys, threading
+import os, re, socket, sys, threading, time
 left, kind, skip, up = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4].strip("/").split(":")
 lock, parent = threading.Lock(), os.getppid()
 def end(*socks):
@@ -1882,15 +1883,18 @@ def serve(c):
     try:
         while (b := c.recv(65536)):
             # (HTTP/1.1: the next request comes only after the last answer, so a request starts what is read)
-            m = re.match(rb"(GET) [^ ?]*/data/[0-9a-f/]+[ ?]" if kind == "p" else rb"(HEAD|GET|PUT) [^ ?]*/HEAD[ ?]", b)
+            m = re.match({"p": rb"(GET) [^ ?]*/data/[0-9a-f/]+[ ?]", "o": rb"(GET|HEAD|PUT) [^ ]*(?:prefix=[^ &]*index|/snapshots/[0-9a-f]{64}|/bases/)", "b": rb"(PUT) [^ ]*/bases/"}.get(kind, rb"(HEAD|GET|PUT) [^ ?]*/HEAD[ ?]"), b)
             if m:
-                k = "p" if kind == "p" else {b"HEAD": "r", b"GET": "g", b"PUT": "w"}[m[1]]
+                k = kind if kind in "pob" else {b"HEAD": "r", b"GET": "g", b"PUT": "w"}[m[1]]
                 with lock:
-                    drop = (k == kind or kind in "rs" and k == "g" or kind == "a" and k == "w") and left != 0
+                    drop = (k == kind or kind in "rs" and k == "g" or kind in "aftv" and k == "w") and left != 0
                     if drop and skip: skip -= 1; drop = False
                     if drop: left -= 1
                     with open("dropper.seen", "a") as f: f.write("%s %s\n" % (k, "dropped" if drop else "relayed"))
-                if drop and kind in "sa": stop.set()
+                if drop and kind == "t": time.sleep(8); s.sendall(b); time.sleep(2); break
+                elif drop and kind in "ob": time.sleep(5 if kind == "o" else 15)
+                elif drop and kind in "fv": c.sendall((b"HTTP/1.1 403 Forbidden\r\n" if kind == "f" else b"HTTP/1.1 503 Service Unavailable\r\n") + b"Content-Length: 0\r\nConnection: close\r\n\r\n"); break
+                elif drop and kind in "sa": stop.set()
                 elif drop: break
             s.sendall(b)
     except OSError: pass
@@ -6721,7 +6725,7 @@ itemls3() { # the disk doesn't answer: after --disk-wait HEAD moves all the same
   for p in $(seq 200); do p=$(pgrep -f "push $PWD/V --last-save hung " | while read -r q; do [ "$(ls /proc/$q/fd 2> /dev/null | wc -l)" = 1 ] && echo $q; done); [ -z "$p" ] || break; sleep 0.05; done
   [ -n "$p" ] && [ "$(readlink /proc/$p/fd/*)" = "$PWD/V" ] || { pgrep -af "push $PWD/V"; wait $pid; fail "the process that asks isn't there, or holds something else"; return 1; }
   wait $pid; took=$(( $(date +%s) - t0 ))
-  [ "$(jget out.txt not_recorded.error)" = not-on-disk ] && grep -q "no answer within 5 seconds" <(jget out.txt not_recorded.why) && [ "$(headid)" = hung ] && [ "$(gen_n)" = $((g + 1)) ] && [ $took -lt 30 ] || { cat out.txt err.txt; fail "after $took s"; return 1; }
+  [ "$(jget out.txt not_recorded.error)" = not-on-disk ] && grep -q "no answer in time (--disk-wait 5)" <(jget out.txt not_recorded.why) && [ "$(headid)" = hung ] && [ "$(gen_n)" = $((g + 1)) ] && [ $took -lt 30 ] || { cat out.txt err.txt; fail "after $took s"; return 1; }
   [ "$(v_base)" = "$was" ] && unnoted && unmarked && expect 0 v sync V && [ "$(v_base)" = "$(headsnap)" ] || { cat out.txt err.txt; fail "the folder afterwards"; return 1; }
   # (stopped at the disk's answer, the files of this machine are as they were when the answer was asked for: nothing was removed or written after it.
   #  Nor when there is nothing new to push: a folder that isn't recorded, and has just what HEAD has; nor a marked folder)
@@ -6729,7 +6733,7 @@ itemls3() { # the disk doesn't answer: after --disk-wait HEAD moves all the same
   case $p in new) note_start push;; nothing) note_start push && expect 0 v push V && rm h/.sb-cloud/"$SBCLOUD_NAME".json;; marked) marked && echo "$p" > V/new;; marked-nothing) marked && goeson;; esac || return 1
   [ $p = new ] || was=$(headid); [ $p != marked ] || was=
   HOME="$PWD/h" SBCLOUD_TEST_HANG_SYNCFS=1 strace -f -y -e trace=openat,unlink,unlinkat,rename,renameat,renameat2,mkdir,rmdir,ftruncate,write,exit_group,kill -o st.txt $SBH --json push V $([ $p != nothing ] || echo --force) --last-save hung-$p --disk-wait 2 > out.txt 2> err.txt \
-    && case $p in *nothing) [ "$(jget out.txt unchanged)" = True ] && [ "$(headid)" = "$was" ];; *) [ "$(headid)" = hung-$p ];; esac && notrec && grep -q "no answer within 2 seconds" err.txt && { case $p in marked*) true;; *) unmarked;; esac; } && python3 -I -c '
+    && case $p in *nothing) [ "$(jget out.txt unchanged)" = True ] && [ "$(headid)" = "$was" ];; *) [ "$(headid)" = hung-$p ];; esac && notrec && grep -q "no answer in time (--disk-wait 2)" err.txt && { case $p in marked*) true;; *) unmarked;; esac; } && python3 -I -c '
 import re, sys
 here = sys.argv[1]; after = False
 for l in open("st.txt", errors="replace"):
@@ -9911,9 +9915,9 @@ itemls16() { # what a push --last-save answers when this machine's disk holds it
   local how again versions g rc took step pid w n id
   new() { note_start push && echo "$RANDOM" > V/new && g=$(gen_n); }
   bad() { cat out.txt err.txt; fail "$1: exit $rc after $took s, generation $g, then $(gen_n)"; }
-  # before HEAD: the note (its room taken, or itself), and just when all is ready for HEAD
+  # before HEAD: the note (its room taken, or itself), what is looked at once the files are read, and just when all is ready for HEAD
   # (an id of this run's own, since its processes are looked for by it)
-  for step in reserve note ask; do
+  for step in reserve read note ask; do
     id=late-$step-$$; new && held $step 2 $id --json
     [ "$rc" = 1 ] && [ "$(jget out.txt error)" = not-on-disk ] && grep -q "HEAD isn't moved" err.txt && [ $took -ge 4 ] && [ $took -lt 15 ] && nomove $id && sleep 2 && nomove $id && [ -z "$(pgrep -f "last-save $id")" ] || { bad "$step"; return 1; }
     expect 0 v push V && [ "$(gen_n)" = $((g + 1)) ] && expect 0 v sync V || { fail "$step: the push after it"; return 1; }
@@ -9953,28 +9957,46 @@ itemls17() { # the same on a real disk that stops answering once the version is 
   local on
   for on in both state folder; do one_hangs $on || return 1; done
 }
-one_hangs() {
-  local on=$1 n=ls17-$$-$1 l z d=$PWD/disk-$1 vd pid t0 took rc g ok=0
+one_hangs() { # ON [WHEN]: the disk of V and ~/.sb-cloud (both), or of one of them, hangs once the version is stored; WHEN: yes..., when HEAD may be moved; upload8, once the version
+              # is stored and 8 s before the push goes on, with something on its way to that disk; same, as upload8 with a folder that has nothing new
+  local on=$1 n=ls17-$$-$1${2:-} l z d=$PWD/disk-$1${2:-} vd pid t0 took rc g ok=0 at=BEFORE_HEAD moved=1 want=0
+  case ${2:-} in yes*) at=AFTER_YES;; same) at=AFTER_BACKUP moved=0;; *) [ $on != state ] || moved=0 want=1;; esac
   mkdir "$d" "$d/m" "$d/ok"; truncate -s 60M "$d/img"; l=$(sudo -n losetup -f --show "$d/img") && z=$(sudo -n blockdev --getsz "$l") && echo "0 $z linear $l 0" | sudo -n dmsetup create "$n" \
     && sudo -n mkfs.ext4 -q -E root_owner="$(id -u):$(id -g)" "/dev/mapper/$n" && sudo -n mount "/dev/mapper/$n" "$d/m" || { fail "no such disk"; return 1; }
   vd=$d/m; [ $on != state ] || vd=$d/ok
   local home=$d/m/h; [ $on != folder ] || home=$d/ok/h
   mkdir -m 700 "$home"; mkdir "$vd/V"; echo 1 > "$vd/V/one"
-  export SBCLOUD_NAME=cf-$STAMP-ls17-$on; expect 0 $B init && HOME=$home expect 0 $SBH push "$vd/V"; for g in $(seq 200); do head -c 2000 /dev/urandom > "$vd/V/f$g"; done; g=$(gen_n)
+  export SBCLOUD_NAME=cf-$STAMP-ls17-$on${2:-}; expect 0 $B init && HOME=$home expect 0 $SBH push "$vd/V"; [ "${2:-}" = same ] || for g in $(seq 200); do head -c 2000 /dev/urandom > "$vd/V/f$g"; done; g=$(gen_n)
   # (its outputs, and another one that it is given besides, are read to the end: the process that is left behind must hold none of them)
-  { { HOME=$home SBCLOUD_TEST_PAUSE_BEFORE_HEAD=$PWD/p-$on $SBH --json push "$vd/V" --last-save real --disk-wait 3 8>&1; echo $? > rc.txt; } | cat > out.txt; } 2>&1 | cat > err.txt & pid=$!
-  waitpause "$PWD/p-$on" $pid || { fail "$on: never got there"; ok=1; }
-  sudo -n dmsetup suspend --nolockfs --noflush "$n"; t0=$(date +%s); touch "p-$on.go"
+  { { HOME=$home env SBCLOUD_TEST_PAUSE_$at=$PWD/p-$on${2:-} $SBH --json push "$vd/V" --last-save real --disk-wait 3 8>&1; echo $? > rc.txt; } | cat > out.txt; } 2>&1 | cat > err.txt & pid=$!
+  waitpause "$PWD/p-$on${2:-}" $pid || { fail "$on: never got there"; ok=1; }
+  [ $at != AFTER_YES ] || { rm -rf "$home"/.cache/rustic/*/index; sync -f "$home"; sudo -n blockdev --flushbufs "/dev/mapper/$n"; }
+  # (nothing of the files there is in memory any more)
+  [ "${2:-}" != upload8 ] || find "$home" -type f -exec dd of={} oflag=nocache conv=notrunc,fdatasync count=0 status=none \;
+  sudo -n dmsetup suspend --nolockfs --noflush "$n"; case ${2:-} in upload8 | same) echo x > "$d/m/dirty"; sleep 8;; esac; t0=$(date +%s); touch "p-$on${2:-}.go"
   for _ in $(seq 200); do kill -0 $pid 2> /dev/null || break; sleep 0.1; done; took=$(( $(date +%s) - t0 ))
   kill -0 $pid 2> /dev/null && { fail "$on: still there after $took s"; ok=1; }
   cp out.txt "out-$on.txt"
-  if [ $on = state ]; then nomove real && [ "$(jget out.txt error)" = not-on-disk ]; else moves real && notrec && [ "$(jget out.txt head.snapshot)" = "$(headsnap)" ] && [ -n "$(jget out.txt summary)" ]; fi || { cat out.txt err.txt; fail "$on: what it says, or HEAD"; ok=1; }
+  if [ "${2:-}" = same ]; then nomove real && [ "$(jget out.txt unchanged)" = True ] && notrec && [ "$(jget out.txt head.snapshot)" = "$(headsnap)" ]
+  elif [ $moved = 0 ]; then nomove real && [ "$(jget out.txt error)" = not-on-disk ]; else moves real && notrec && [ "$(jget out.txt head.snapshot)" = "$(headsnap)" ] && { [ $at = AFTER_YES ] || [ -n "$(jget out.txt summary)" ]; }; fi || { cat out.txt err.txt; fail "$on: what it says, or HEAD"; ok=1; }
   sudo -n dmsetup resume "$n"; wait $pid; rc=$(cat rc.txt)
-  [ $rc = $([ $on = state ] && echo 1 || echo 0) ] && sleep 2 && { if [ $on = state ]; then nomove real; else moves real; fi; } || { cat out.txt err.txt; fail "$on: exit $rc, or HEAD once the disk answers"; ok=1; }
-  rm -rf got-$on; [ $on != state ] || HOME=$home expect 0 $SBH push "$vd/V" || ok=1
+  [ $rc = $want ] && sleep 2 && { if [ $moved = 0 ]; then nomove real; else moves real; fi; } || { cat out.txt err.txt; fail "$on: exit $rc, or HEAD once the disk answers"; ok=1; }
+  rm -rf got-$on; [ $moved = 1 ] || HOME=$home expect 0 $SBH push "$vd/V" || ok=1
   expect 0 $B pull --to got-$on && [ -z "$(diff -r got-$on "$vd/V")" ] || { fail "$on: HEAD and the folder"; ok=1; }
   sudo -n umount "$d/m"; sudo -n dmsetup remove "$n"; sudo -n losetup -d "$l"
-  [ $ok = 0 ] && echo "(ls17) $on: exit $rc after $took s"; return $ok
+  [ $ok = 0 ] && echo "($([ -z "${2:-}" ] && echo ls17 || echo "ls23, $2")) $on: exit $rc after $took s"; return $ok
+}
+itemls23() { # as ls17, but the disk of ~/.sb-cloud, or both, stop answering when HEAD may be moved, and the cache there lacks index files: HEAD moves, also when it was only written anew before
+  needhooks || return 1
+  sudo -n dmsetup version > /dev/null 2>&1 && sudo -n losetup -f > /dev/null 2>&1 || { echo "(ls23) needs sudo, losetup and dmsetup: skipped"; return 77; }
+  local on
+  for on in both state; do one_hangs $on yes && SBCLOUD_TEST_INDEX_ONLY_REWRITE=once one_hangs $on yes2 || return 1; done
+}
+itemls24() { # and it hangs a while before the push goes on, once the version is stored: every read there, and the listing of a folder, can wait then. With a folder that has nothing new, too
+  needhooks || return 1
+  sudo -n dmsetup version > /dev/null 2>&1 && sudo -n losetup -f > /dev/null 2>&1 || { echo "(ls24) needs sudo, losetup and dmsetup: skipped"; return 77; }
+  local on
+  for on in both state; do one_hangs $on upload8 && one_hangs $on same || return 1; done
 }
 itemls18() { # a marked folder has files that may be nowhere else, and no record: no pull --delete reaches it, from any volume, into it, or a folder above or below it, wherever it is
              # by now. A folder beside it is pulled as ever
@@ -10005,6 +10027,11 @@ itemls18() { # a marked folder has files that may be nowhere else, and no record
       expect 1 v pull --to Q --delete && grep -qF "$m" err.txt && [ -f Q/q ] || { chmod 600 "$m"; cat err.txt; fail "$kind: a mark that is $t"; return 1; }
     done; chmod 600 "$m"; expect 0 v pull --to Q && rm "$m" && expect 0 v pull --to Q --delete && [ ! -e Q/q ] || { cat err.txt; fail "$kind: without that mark"; return 1; }
   done
+  # the volume's own mark at the target counts where its folder is now, too: in the target, or the target in it. Beside it: pulled as ever
+  kind=own
+  mk same && mv P/V W && mkdir P/V && mv W P/V/old && no "$PWD/P/V/old was synced" pull --to P/V --delete && no "$PWD/P/V/old was synced" pull --to P/V --delete --plan || return 1
+  mk same && mv P/V W && rm -r P && mv W P && mkdir P/V && echo x > P/V/stray && no "$PWD/P was synced" pull --to P/V --delete && [ -f P/V/stray ] || return 1
+  mk same && mv P/V W && mkdir P/V && echo x > P/V/stray && expect 0 v pull --to P/V --delete && [ ! -e P/V/stray ] && [ -f W/sub/unsaved ] || { cat out.txt err.txt; fail "the marked folder is beside the target"; return 1; }
 }
 itemls19() { # a folder that should be marked, and the mark can't be written: a warning, and not_marked in the answer. Not in any other answer
   needhooks || return 1
@@ -10018,6 +10045,127 @@ itemls19() { # a folder that should be marked, and the mark can't be written: a 
   done
   marked && goeson && [ -z "$(jget out.txt not_marked)" ] || { cat out.txt; fail "a mark that is there"; return 1; }
 }
+itemls20() { # one limit for all that waits for a disk: what the note's room took is gone for the question to the folder's disk, and that one leaves a fifth for what follows it
+  needhooks || return 1
+  local how again versions g rc took
+  # one WAIT STEP:SECONDS SECONDS:ERRNO ID: the step that takes long, and when and how the folder's disk answers. HEAD has moved
+  one() { note_start push && echo "$RANDOM" > V/new && g=$(gen_n) && SBCLOUD_TEST_HANG_SYNCFS=$3 held "$2" "$1" "$4" --json; [ "$rc" = 0 ] && moves "$4"; }
+  is() { cat out.txt err.txt; fail "$1: exit $rc after $took s, generation $g, then $(gen_n)"; }
+  # the note's room takes most of it, or nearly all, and the folder's disk never answers
+  one 8 reserve:5 60:0 room-5 && notrec && [ $took -le 9 ] && unmarked && unnoted || { is "5 of 8 seconds are gone"; return 1; }
+  one 8 reserve:7 60:0 room-7 && notrec && [ $took -le 9 ] && unmarked && unnoted || { is "7 of 8 seconds are gone"; return 1; }
+  # the disk answers just in time, with a yes or with an error, and the note, or the mark, takes long, but not longer than what is left
+  one 10 note:3 7:0 late-yes && [ -z "$(jget out.txt not_recorded)" ] && [ "$(v_base)" = "$(headsnap)" ] && [ $took -ge 10 ] && unnoted && unmarked || { is "a late yes, and a slow note"; return 1; }
+  one 10 mark:3 7:5 late-no && notrec && [ $took -ge 10 ] && ! unmarked && unnoted || { is "a late error, and a slow mark"; return 1; }
+  # it answers when only what is kept for the rest is left: that is no answer any more, and nothing is written
+  one 10 note:5 9:0 later-yes && notrec && [ $took -le 11 ] && unmarked && unnoted || { is "a yes that is too late"; return 1; }
+  one 10 mark:5 9:5 later-no && notrec && unmarked && unnoted || { is "an error that is too late"; return 1; }
+}
+itemls25() { # a storage that is slow, and a disk that is all right: no answer speaks of the disk. For a push, and one with nothing new
+  needhooks || return 1
+  grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS" || { echo "(ls25) needs a local S3 server: skipped"; return 0; }
+  local how again versions g rc took kind want
+  for kind in new same; do
+    note_start push && expect 0 v push V && g=$(gen_n) || return 1; want=$(headid); [ $kind = same ] || { echo "$RANDOM" > V/new; want=slow-new; }
+    dropper -1 o 0 || return 1; SBCLOUD_CREDS=$PWD/drop.creds held none 1 slow-$kind --json; kill $DROPPER; wait $DROPPER 2> /dev/null
+    [ "$rc" = 0 ] && [ $took -ge 10 ] && [ "$(headid)" = "$want" ] && [ -z "$(jget out.txt not_recorded)" ] && [ "$(v_base)" = "$(headsnap)" ] && [ "$(jget out.txt unchanged)" = "$([ $kind = new ] || echo True)" ] || { cat out.txt err.txt dropper.seen; fail "$kind: exit $rc after $took s"; return 1; }
+  done
+}
+itemls26() { # only the answer to the write of HEAD itself says what came of it, and the write is sent once: a read of HEAD that found none before it, or a write that lost to a prune's, says
+             # nothing. And that HEAD has moved is known at once, not only when the push is done
+  needhooks || return 1
+  grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS" || { echo "(ls26) needs a local S3 server: skipped"; return 0; }
+  local how again versions g rc took kind
+  new() { note_start push && echo "$RANDOM" > V/new && g=$(gen_n); }
+  bad() { cat out.txt err.txt dropper.seen; fail "$1: exit $rc after $took s"; return 1; }
+  unknown() { [ "$rc" = 1 ] && [ "$(jget out.txt error)" = head-unknown ] && [ "$(jget out.txt last_save)" = "$1" ]; }
+  # through ID KIND SKIP
+  through() { dropper 1 $2 $3 || return 1; SBCLOUD_CREDS=$PWD/drop.creds held none 9 "$1" --json; kill $DROPPER; wait $DROPPER 2> /dev/null; }
+  writes() { [ "$(grep "^w" dropper.seen | tr '\n' ' ')" = "$1" ]; }
+  # no answer, or 503: one write was sent
+  for kind in w v a; do new && through once-$kind $kind 0; unknown once-$kind && writes "w dropped " || bad "$kind" || return 1; done
+  # (the first write here is the prune's. A push that goes on from an unfinished one isn't tried again, so one is finished first)
+  new && expect 0 v push V && echo again > V/again && g=$(gen_n) && SBCLOUD_TEST_INDEX_ONLY_REWRITE=once through again w 2; unknown again && writes "w relayed w relayed w dropped " && nomove again || bad "the second write" || return 1
+  # HEAD has moved, and the process that did it ends before it has said so; and it says so before anything else
+  new && SBCLOUD_TEST_HEAD_SECONDS=3 held "HEAD moved" 2 unsaid --json; unknown unsaid && moves unsaid || bad "moved, and not said" || return 1
+  new && SBCLOUD_TEST_HEAD_SECONDS=9 held register 2 said --json; [ "$rc" = 0 ] && moves said && notrec || bad "moved, and said" || return 1
+  # a volume without a HEAD
+  note_start first && through none w 0; unknown none && writes "w dropped " || bad "no HEAD yet" || return 1
+}
+itemls27() { # what the start of a push read of a folder's mark is what counts, also when the disk hangs later: the mark is as it was, and so is what the answer says of it
+  needhooks || return 1
+  local how again versions g rc took m n
+  for n in "" s2; do
+    marked && echo m > V/m && m=$(md5sum "$(themark)") && was=$(headsnap) && g=$(gen_n) || return 1
+    SBCLOUD_TEST_HANG_SYNCFS=1 ${n:+anew $n} held none 2 late-mark --json --force
+    [ "$rc" = 0 ] && moves late-mark && notrec && [ "$(md5sum "$(themark)")" = "$m" ] && [ "$(jget out.txt restarted_since_mark.head_before)" = "$([ -z "$n" ] || echo "$was")" ] || { cat out.txt err.txt; fail "start '$n': exit $rc after $took s"; return 1; }
+    # (as after any such push: the folder is still marked, by the start of the machine that it was)
+    expect 1 v sync V && expect 1 anew s3 v --json push V && [ "$(jget out.txt error)" = not-on-disk ] && [ "$(md5sum "$(themark)")" = "$m" ] || { cat out.txt err.txt; fail "start '$n': the push after it"; return 1; }
+  done
+}
+itemls21() { # from the yes until it is known what came of HEAD nothing touches ~/.sb-cloud or the cache, whose disk may hang by then: with a cache that lacks index files, when HEAD
+             # was only written anew meanwhile, and when packs of a stopped push are used, whose index file is read again
+  needhooks || return 1
+  local how again versions kind pid new
+  for kind in plain rewritten resumed; do
+    rm -f yes.*; note_start push && echo "$kind $RANDOM" > V/new || return 1; new=
+    [ $kind != resumed ] || { head -c 300000 /dev/urandom > V/big; SBCLOUD_TEST_STEP=stop@note v push V > nt.out 2> nt.err; grep -q "stop at the step note" nt.err || { cat nt.err; fail "no stopped push"; return 1; }; echo more > V/more; }
+    [ $kind != rewritten ] || new=once
+    HOME="$PWD/h" SBCLOUD_TRACE=1 ${new:+env SBCLOUD_TEST_INDEX_ONLY_REWRITE=$new} env SBCLOUD_TEST_PAUSE_AFTER_YES="$PWD/yes" strace -f -y -s 100 -e trace=%file,%desc -o st.txt $SBH --json push V --last-save yes-$kind --disk-wait 60 > out.txt 2> err.txt & pid=$!
+    waitpause "$PWD/yes" $pid; find h cache -path "*index*" -type f -delete; touch yes.go; wait $pid || { cat out.txt err.txt; fail "$kind"; return 1; }
+    [ "$(headid)" = yes-$kind ] && [ "$(jget out.txt head_retries)" = "$([ $kind = rewritten ] && echo 1 || echo 0)" ] && { [ $kind != resumed ] || [ "$(jget out.txt resumed.packs)" -gt 0 ]; } || { cat out.txt; fail "$kind: not what it should show"; return 1; }
+    python3 -I - "$PWD" <<'PY' || { fail "$kind: a local file is touched before it is known what came of HEAD"; return 1; }
+import re, sys
+here = sys.argv[1]; on = False; seen = 0
+for l in open("st.txt", errors="replace"):
+    if "write(2" in l and "HEAD may be moved" in l: on = True; seen += 1
+    elif "write(2" in l and "it is known what came of HEAD" in l: on = False; seen += 1
+    # (nor the system's certificates)
+    elif on and re.search(re.escape(here) + "/(h|cache)/|/etc/(ssl|pki)/|/ca-certificates", l): sys.exit(l)
+# (each is written twice: by the process that does the push into a pipe, and then by the first one)
+sys.exit(0 if seen >= 2 else "the two marks aren't there")
+PY
+  done
+}
+itemls22() { # what is said when it isn't known what came of HEAD: within the limit for that, and when the storage doesn't say. A refusal, or an error before HEAD is written, is no such case
+  needhooks || return 1
+  local how again versions g rc took kind d t
+  new() { rm -f yes.* unread; note_start push && echo "$RANDOM" > V/new && g=$(gen_n); }
+  bad() { cat out.txt err.txt; fail "$1: exit $rc after $took s, generation $g, then $(gen_n)"; }
+  unknown() { [ "$rc" = 1 ] && [ "$(jget out.txt error)" = head-unknown ] && [ "$(jget out.txt last_save)" = "$1" ] && grep -q "ask again some minutes later" err.txt && [ -z "$(jget out.txt credentials_refused)" ]; }
+  export SBCLOUD_TEST_HEAD_SECONDS=5
+  new && held yes 2 never --json; unknown never && [ $took -ge 5 ] && [ $took -lt 12 ] && nomove never && grep -q "didn't say within" err.txt && sleep 2 && nomove never || { bad "it hangs for good"; return 1; }
+  new && held "move HEAD:3" 2 slow --json; [ "$rc" = 0 ] && moves slow && [ -z "$(jget out.txt not_recorded)" ] && [ "$(v_base)" = "$(headsnap)" ] || { bad "a slow one"; return 1; }
+  # through a relay: ID N KIND
+  through() { dropper $2 $3 0 || return 1; SBCLOUD_CREDS=$PWD/drop.creds held none 9 "$1" --json; }
+  if grep -q "^s3_endpoint=http://127.0.0.1" "$SBCLOUD_CREDS"; then
+    # (the write is on its way when the limit ends, and arrives later)
+    new && through late 1 t; unknown late && nomove late || { kill $DROPPER; bad "on its way"; return 1; }
+    for _ in $(seq 100); do [ "$(headid)" != late ] || break; sleep 0.1; done; d=$DROPPER; moves late || { kill $d; bad "on its way, and never there"; return 1; }; kill $d; wait $d 2> /dev/null
+    # (HEAD has moved, and to register the folder's version there takes too long: that isn't this machine's disk)
+    new && through reg 1 b; kill $DROPPER; wait $DROPPER 2> /dev/null; [ "$rc" = 0 ] && moves reg && notrec other && [ $took -lt 12 ] && grep -q "the storage didn't answer in time" err.txt || { bad "a slow registration"; return 1; }
+    unset SBCLOUD_TEST_HEAD_SECONDS
+    for kind in a w f; do
+      new && through "$kind" 1 $kind; kill $DROPPER; wait $DROPPER 2> /dev/null; [ "$(grep -c "w dropped" dropper.seen)" = 1 ] || { bad "$kind: no write of HEAD"; return 1; }
+      case $kind in a) unknown a && moves a;; w) unknown w && nomove w;; f) [ "$rc" = 1 ] && [ "$(jget out.txt error)" != head-unknown ] && [ -z "$(jget out.txt last_save)" ] && [ -n "$(jget out.txt credentials_refused)" ] && nomove f;; esac || { bad "a write of HEAD, $kind"; return 1; }
+      expect 0 v push V || { cat err.txt; fail "$kind: the push after it"; return 1; }
+    done
+  else echo "(ls22) in part: the relay needs a local S3 server"; fi
+  unset SBCLOUD_TEST_HEAD_SECONDS
+  # an error of the checks before it; the same when the disk then holds the push up on its way out
+  for kind in none room; do
+    new && { SBCLOUD_TEST_PAUSE_AFTER_YES=$PWD/yes SBCLOUD_TEST_HEAD_UNREADABLE=$PWD/unread held $kind 2 unread --json & d=$!; waitpause "$PWD/yes" $d; touch unread yes.go; t=$(date +%s); wait $d; took=$(( $(date +%s) - t )); rc=$(cat rc.txt); rm unread; }
+    [ "$rc" = 1 ] && [ $took -lt 15 ] && [ "$(jget out.txt error)" = "HEAD: SBCLOUD_TEST_HEAD_UNREADABLE" ] && [ -z "$(jget out.txt last_save)" ] && nomove unread || { bad "a check before it, $kind"; return 1; }
+  done
+  # emptied while it is read: that is looked at in the volume, without the cache
+  new && { SBCLOUD_TEST_PAUSE_BEFORE_BACKUP=$PWD/yes held none 9 emptied --json & d=$!; waitpause "$PWD/yes" $d; find V -mindepth 1 -delete; touch yes.go; wait $d; rc=$(cat rc.txt) took=0; }
+  [ "$rc" = 0 ] && moves emptied && [ "$(jget out.txt emptied)" = True ] || { bad "emptied while it is read"; return 1; }
+  # a volume's first push that may not publish, being too old, and is then held up by the disk where it takes the note back: the version is named, as without that
+  for kind in none undo; do
+    rm -f yes.*; note_start first && : > shift && { SBCLOUD_TEST_PAUSE_AFTER_YES=$PWD/yes SBCLOUD_TEST_SERVER_CLOCK_SHIFT_FILE=$PWD/shift held $kind 2 old --json & d=$!; waitpause "$PWD/yes" $d; echo 100d > shift; touch yes.go; wait $d; rc=$(cat rc.txt) took=0; }
+    [ "$rc" = 3 ] && [ "$(jget out.txt stale_reason)" = age ] && [ "$(jget out.txt stored | wc -c)" = 65 ] && [ -z "$(headid 2> /dev/null)" ] && { [ $kind = none ] || grep -q "HEAD isn't moved" err.txt; } || { cat out.txt err.txt; fail "a first push that is refused, $kind: exit $rc"; return 1; }
+  done
+}
 
 # (expected failures, if any: each is run and must fail; one that passes is reported, to move it to the list)
 XFAIL=${XFAIL-}
@@ -10026,7 +10174,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 sx1 sx2 sx3}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -10038,4 +10186,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 sx1 sx2 sx3})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3})"

@@ -565,7 +565,9 @@ fn order(cands: &[Cand], parents: &BTreeMap<String, Option<String>>, rec: &Recor
     o
 }
 
+/// The snapshot `c` verified. (The library lists what it couldn't read as text: [`crate::refusal::refused_read`] has who refused, after it)
 fn verified(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify) -> Result<rustic_core::SnapshotVerification> {
+    crate::refusal::refused_read();
     repo.verify_snapshot(c.tree, verify == Verify::Full).map_err(|e| said!(e, "verifying {}: {e}", short(&c.id)))
 }
 
@@ -576,20 +578,20 @@ fn reverify(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, index: &[Strin
     prune::set_index_allow(Some(index.iter().cloned().collect()));
     let v = verified(repo, c, level);
     prune::set_index_allow(None);
-    reverify_verdict(&v?, c)
+    reverify_verdict(&v?, crate::refusal::refused_read(), c)
 }
 
 /// What the final verify before the write decides (pure, unit-tested): `read-failed` for an unreadable index file of the
-/// list (even with zero problems) or a read that failed, `index-damaged` for any other problem, else Ok.
-fn reverify_verdict(v: &rustic_core::SnapshotVerification, c: &Cand) -> Result<()> {
+/// list (even with zero problems) or a read that failed (`by`: who refused one), `index-damaged` for any other problem, else Ok.
+fn reverify_verdict(v: &rustic_core::SnapshotVerification, by: Option<crate::refusal::Refusal>, c: &Cand) -> Result<()> {
     // (an index file of the list that couldn't be read: the list about to be published isn't known to be whole, even
     //  with zero problems (the others covered the snapshot this time). Fail closed: nothing is published on it)
     if let Some(f) = v.unreadable_index_files.first() {
-        return Err(prune::stop_err("read-failed", format!("an index file of the list that would be published couldn't \
+        return Err(prune::stop_for("read-failed", &by, format!("an index file of the list that would be published couldn't \
             be read while verifying snapshot {} ({f}); nothing was written. Run it again", short(&c.id))));
     }
     if v.problems.iter().any(|p| p.contains(") can't be read: ") || p.to_lowercase().contains("error reading pack")) {
-        return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be read in full against the list that \
+        return Err(prune::stop_for("read-failed", &by, format!("snapshot {} couldn't be read in full against the list that \
             would be published ({}); nothing was written. Run it again", short(&c.id), why(&v))));
     }
     if v.problem_count > 0 {
@@ -794,7 +796,7 @@ fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, i
     prune::set_index_allow(Some(intact.iter().cloned().collect()));
     let vi = verified(repo, c, verify);
     prune::set_index_allow(None);
-    let vi = vi?;
+    let (vi, by) = (vi?, crate::refusal::refused_read());
     if vi.problem_count == 0 {
         return Ok(vi);
     }
@@ -803,7 +805,7 @@ fn judge(repo: &Repository<rustic_core::OpenStatus>, c: &Cand, verify: Verify, i
         Outcome::Missing => {}
         Outcome::Damaged(why) => return Err(prune::stop_err("index-damaged", format!("snapshot {} doesn't verify, but not \
             for missing data: {why}. Nothing was written and no older snapshot is chosen over it; a person should look", short(&c.id)))),
-        Outcome::Indeterminate(why) => return Err(prune::stop_err("read-failed", format!("snapshot {} couldn't be judged: \
+        Outcome::Indeterminate(why) => return Err(prune::stop_for("read-failed", &by, format!("snapshot {} couldn't be judged: \
             {why}. A read that fails says nothing about the data: nothing was written and nothing rejected. Run it again", short(&c.id)))),
     }
     // (missing data: rejected; its problems reported as the listing's read found them, which names the packs. A
@@ -1892,18 +1894,18 @@ mod tests {
                        has_children: false, generation: None, registered: false };
         let class = |r: Result<()>| r.err().and_then(|e| e.downcast_ref::<prune::Stop>().map(|s| s.class));
         let ok = rustic_core::SnapshotVerification::default();
-        assert!(reverify_verdict(&ok, &c).is_ok());
+        assert!(reverify_verdict(&ok, None, &c).is_ok());
         let mut unreadable = ok.clone();
         unreadable.unreadable_index_files = vec!["index file x: read failed".into()];
-        assert_eq!(class(reverify_verdict(&unreadable, &c)), Some("read-failed"));
+        assert_eq!(class(reverify_verdict(&unreadable, None, &c)), Some("read-failed"));
         let mut failed_read = ok.clone();
         failed_read.problems = vec!["pack 1234abcd (/volume/x) can't be read: timeout".into()];
         failed_read.problem_count = 1;
-        assert_eq!(class(reverify_verdict(&failed_read, &c)), Some("read-failed"));
+        assert_eq!(class(reverify_verdict(&failed_read, None, &c)), Some("read-failed"));
         let mut missing = ok.clone();
         missing.problems = vec!["blob 1234abcd is not in the index".into()];
         missing.problem_count = 1;
-        assert_eq!(class(reverify_verdict(&missing, &c)), Some("index-damaged"));
+        assert_eq!(class(reverify_verdict(&missing, None, &c)), Some("index-damaged"));
     }
 
     #[test]

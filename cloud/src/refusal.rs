@@ -54,6 +54,11 @@ impl Cause for std::io::Error {
         by(self)
     }
 }
+impl Cause for Option<Refusal> {
+    fn by(&self) -> Option<Refusal> {
+        self.clone()
+    }
+}
 impl Cause for At {
     fn by(&self) -> Option<Refusal> {
         by(self)
@@ -252,6 +257,22 @@ pub(crate) fn of_storage(e: Box<rustic_core::RusticError>) -> Box<rustic_core::R
         Some(why) => e.attach_source(NotAllowed(why)),
         None => e,
     }
+}
+
+/// Why the storage refused a read of the repository, the first one since [`refused_read`].
+static REFUSED_READ: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// A read of the repository's storage: that it was refused is kept, for a library call that only logs or lists its errors, as text.
+pub(crate) fn of_read<T>(r: rustic_core::RusticResult<T>) -> rustic_core::RusticResult<T> {
+    if let Some(Refusal::Storage(why)) = r.as_ref().err().and_then(Cause::by) {
+        REFUSED_READ.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
+    }
+    r
+}
+
+/// Who refused a read of the repository since the last call of this one: it is called before the library's work and after it.
+pub(crate) fn refused_read() -> Option<Refusal> {
+    REFUSED_READ.lock().unwrap_or_else(|e| e.into_inner()).take().map(Refusal::Storage)
 }
 
 /// An S3 refusal of the credentials themselves, said plainly (#1008): expired, invalid or unknown temporary

@@ -22,7 +22,7 @@
 //! from `repo_op()`, and `--lock-age` goes.
 
 use super::*;
-use crate::refusal::{of_storage, Cause};
+use crate::refusal::{of_read, of_storage, Cause};
 use crate::retention::{self, Ages, Decision, Forgotten, Keep, PlanIn, Snap, Tombstone};
 use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend};
 use std::collections::BTreeSet;
@@ -142,11 +142,11 @@ impl ReadBackend for Guarded {
     }
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<bytes::Bytes> {
         injected_read_failure(tpe, id)?;
-        self.inner.read_full(tpe, id)
+        of_read(self.inner.read_full(tpe, id))
     }
     fn read_partial(&self, tpe: FileType, id: &Id, cacheable: bool, offset: u32, length: u32) -> RusticResult<bytes::Bytes> {
         injected_read_failure(tpe, id)?;
-        self.inner.read_partial(tpe, id, cacheable, offset, length)
+        of_read(self.inner.read_partial(tpe, id, cacheable, offset, length))
     }
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
         self.inner.warmup_path(tpe, id)

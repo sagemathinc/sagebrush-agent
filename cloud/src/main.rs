@@ -4499,6 +4499,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
     };
     progress::collect_start(dir, root);
     take_unread_parent();
+    refusal::refused_read();
     let r = match (&skips, restored) {
         (Some(k), _) => wrapped(snap, k)?,
         // (without the local index's trust: the wrapper, so a whole folder's volume root is always there, and the end of
@@ -4544,7 +4545,7 @@ fn backup_at_in<S: rustic_core::IndexedIds>(s: &Session, repo: &Repository<S>, d
         bail!("the folder can't be compared: the library's warnings don't arrive");
     }
     if let (true, Some(p), Some(e)) = (plan, parent, take_unread_parent()) {
-        bail!("couldn't read all of snapshot {} to compare the folder with it: {e}", short(p));
+        return Err(said!(refusal::refused_read(), "couldn't read all of snapshot {} to compare the folder with it: {e}", short(p)));
     }
     // (and when it can't read the parent's snapshot file, it goes on with no parent: a version stored like that would have no history)
     if let (Some(p), true) = (parent, r.parent != parent_id && !old_client()) {

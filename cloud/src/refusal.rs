@@ -259,6 +259,14 @@ pub(crate) fn of_storage(e: Box<rustic_core::RusticError>) -> Box<rustic_core::R
     }
 }
 
+/// `to`, an error made of `e` for the library: marked when the storage refused.
+pub(crate) fn as_refused(e: &opendal::Error, to: Box<rustic_core::RusticError>) -> Box<rustic_core::RusticError> {
+    match answered(e) {
+        Some(why) => to.attach_source(NotAllowed(why)),
+        None => to,
+    }
+}
+
 /// Why the storage refused a read of the repository, the first one since [`refused_read`].
 static REFUSED_READ: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
 

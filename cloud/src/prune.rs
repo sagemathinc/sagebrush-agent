@@ -22,7 +22,7 @@
 //! from `repo_op()`, and `--lock-age` goes.
 
 use super::*;
-use crate::refusal::{of_read, of_storage, Cause};
+use crate::refusal::{as_refused, of_read, of_storage, Cause};
 use crate::retention::{self, Ages, Decision, Forgotten, Keep, PlanIn, Snap, Tombstone};
 use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend};
 use std::collections::BTreeSet;
@@ -410,9 +410,9 @@ impl Gate {
             match self.op.write_with(&key, buf).if_not_exists(true).await {
                 Ok(_) => Ok(()),
                 Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(()),
-                Err(e) => Err(RusticError::new(rustic_core::ErrorKind::Backend, "Writing a {what} failed: {kind}.")
+                Err(e) => Err(as_refused(&e, RusticError::new(rustic_core::ErrorKind::Backend, "Writing a {what} failed: {kind}.")
                     .attach_context("what", if tpe == FileType::Pack { "pack" } else { "index file" })
-                    .attach_context("kind", e.kind().to_string())),
+                    .attach_context("kind", e.kind().to_string()))),
             }
         })
     }
@@ -533,8 +533,8 @@ impl Gate {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(true),
             Err(e) if refused(&e) => Ok(false),
-            Err(e) => Err(RusticError::new(rustic_core::ErrorKind::Backend, "Deleting a file of the repository failed: {kind}.")
-                .attach_context("kind", e.kind().to_string())),
+            Err(e) => Err(as_refused(&e, RusticError::new(rustic_core::ErrorKind::Backend, "Deleting a file of the repository failed: {kind}.")
+                .attach_context("kind", e.kind().to_string()))),
         }
     }
 

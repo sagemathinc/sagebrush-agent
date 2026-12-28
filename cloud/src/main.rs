@@ -1989,7 +1989,7 @@ fn noted_folders(c: &Conf, dir: &Path) -> (Vec<(String, Publishing)>, Option<any
     for (name, p) in files {
         let name = name.rsplit_once('.').map_or(name.as_str(), |(volume, _)| volume).to_string();
         match read_note(&p) {
-            Ok(Some(n)) if p != note_path(c, dir) || which(std::fs::metadata(dir)) == Some(n.is) => all.push((name, n)),
+            Ok(Some(n)) if p != note_path(c, dir) || which(dir).ok() == Some(n.is) => all.push((name, n)),
             Err(_) if p == note_path(c, dir) => {}
             Ok(_) => {}
             Err(e) => unread = unread.or_else(|| Some(said!(e, "which folder of the volume {name} was being pushed isn't known, since {} {e}, so --delete is refused; \
@@ -2022,14 +2022,14 @@ fn not_marked_ones(c: &Conf, dir: &Path) -> Result<()> {
         };
         let its = Path::new(&mark.dir);
         let there = !matches!(std::fs::symlink_metadata(its), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory));
-        let there_now = which(std::fs::metadata(its));
+        let there_now = which(its).ok();
         if there && !own && (its.starts_with(dir) || dir.starts_with(its)) {
             return refuse(its, volume, &Some(()).filter(|()| mark.is.is_some() && there_now != mark.is).map(|()| format!(" Another folder is at that path now: a pull into \
                 it without --delete, or a sync of it, with the volume {volume} takes this away; or, if the folder that was there is gone for good, delete the file {}",
                 p.display())).unwrap_or_default());
         }
         if mark.is.is_some() && there_now != mark.is {
-            let above: &Vec<_> = above.get_or_init(|| dir.ancestors().map(|p| (p, which(std::fs::metadata(p)))).collect());
+            let above: &Vec<_> = above.get_or_init(|| dir.ancestors().map(|p| (p, which(p).ok())).collect());
             if let Some((at, _)) = above.iter().find(|(_, is)| *is == mark.is) {
                 return refuse(at, volume, "");
             }
@@ -2042,7 +2042,7 @@ fn not_marked_ones(c: &Conf, dir: &Path) -> Result<()> {
         for e in std::fs::read_dir(&d).map_err(unlisted)? {
             let e = e.map_err(unlisted)?;
             if e.file_type().map_err(unlisted)?.is_dir() {
-                let is = which(e.metadata());
+                let is = stat_which(None, &e.path(), false).ok();
                 if let Some((_, volume)) = moved.iter().find(|(m, _)| *m == is) {
                     return refuse(&e.path(), volume, "");
                 }
@@ -2581,15 +2581,103 @@ impl std::fmt::Display for NoteError {
     }
 }
 
-/// Which folder `md` is of, for [`Publishing`] (the time only where the filesystem keeps it: an inode's number is used again).
-fn which(md: std::io::Result<std::fs::Metadata>) -> Option<(u64, Option<u64>)> {
-    let md = md.ok()?;
+/// Which folder is at `p`, for [`Publishing`]: its inode's number, and when it was made where the filesystem keeps that (the number is used again).
+fn which(p: &Path) -> std::io::Result<(u64, Option<u64>)> {
+    stat_which(None, p, true)
+}
+
+/// Asked of the kernel itself: in a static build (musl) the standard library doesn't know when a folder was made, and one that was made anew with
+/// the number of the old one would be that. Of the folder that is `held` open, else of the one at `p`, a link there followed or not.
+fn stat_which(held: Option<&std::fs::File>, p: &Path, follow: bool) -> std::io::Result<(u64, Option<u64>)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let path = if held.is_some() { c"".to_owned() } else { std::ffi::CString::new(p.as_os_str().as_bytes())? };
+        let (fd, flags) = match held {
+            Some(f) => (f.as_raw_fd(), libc::AT_EMPTY_PATH),
+            None => (libc::AT_FDCWD, if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW }),
+        };
+        // SAFETY: a zeroed statx is valid, the path is NUL-terminated, and the kernel writes one statx.
+        let st = unsafe {
+            let mut st: libc::statx = std::mem::zeroed();
+            (libc::statx(fd, path.as_ptr(), flags, libc::STATX_INO | libc::STATX_BTIME, &mut st) == 0).then_some(st)
+        };
+        if let Some(st) = st.filter(|st| st.stx_mask & libc::STATX_INO != 0) {
+            let made = (st.stx_mask & libc::STATX_BTIME != 0).then(|| {
+                u64::try_from(st.stx_btime.tv_sec).ok()?.checked_mul(1_000_000_000)?.checked_add(st.stx_btime.tv_nsec.into())
+            });
+            return Ok((st.stx_ino, made.flatten()));
+        }
+    }
+    // (not Linux, or a kernel or sandbox without that call)
+    let md = match held {
+        Some(f) => f.metadata(),
+        None if follow => std::fs::metadata(p),
+        None => std::fs::symlink_metadata(p),
+    }?;
     #[cfg(unix)]
     let ino = std::os::unix::fs::MetadataExt::ino(&md);
     #[cfg(not(unix))]
     let ino = 0;
     let made = md.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).and_then(|d| u64::try_from(d.as_nanos()).ok());
-    Some((ino, made))
+    Ok((ino, made))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod which_folder_tests {
+    use super::*;
+
+    /// (in a static build too, where the standard library leaves O_PATH out; root may read anything, so the flag itself is looked at)
+    #[test]
+    fn a_folder_that_cant_be_read_is_held_and_a_link_isnt() {
+        use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+        let t = std::env::temp_dir().join(format!("sbcloud-hold-{}", std::process::id()));
+        let (a, l) = (t.join("a"), t.join("l"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::os::unix::fs::symlink(&a, &l).unwrap();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let d = hold_dir(&a).unwrap();
+        // SAFETY: asks for the flags of a descriptor that is open.
+        let flags = unsafe { libc::fcntl(d.held.as_ref().unwrap().as_raw_fd(), libc::F_GETFL) };
+        assert!(flags & libc::O_PATH != 0 && same_dir(&d), "{flags:o}");
+        assert!(hold_dir(&l).is_err() && hold_dir(&t.join("none")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// (in a static build too, where the standard library doesn't know when a folder was made)
+    #[test]
+    fn a_folder_that_was_made_anew_at_its_path_is_another() {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        let t = std::env::temp_dir().join(format!("sbcloud-which-{}", std::process::id()));
+        let (a, l) = (t.join("a"), t.join("l"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::os::unix::fs::symlink(&a, &l).unwrap();
+        let held = hold_dir(&a).unwrap();
+        let is = which(&a).unwrap();
+        // (it was made just now; and a filesystem that keeps when something was made has to say so: ext4, btrfs and xfs do)
+        let path = std::ffi::CString::new(a.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a zeroed statfs is valid, the path is NUL-terminated, and the kernel writes one statfs.
+        let kind = unsafe {
+            let mut st: libc::statfs = std::mem::zeroed();
+            (libc::statfs(path.as_ptr(), &mut st) == 0).then_some(st.f_type as u64 & 0xffff_ffff)
+        };
+        let keeps = kind.is_some_and(|k| [0xef53, 0x9123_683e, 0x5846_5342].contains(&k));
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+        assert!(is.0 == std::fs::metadata(&a).unwrap().ino() && is.1.map_or(!keeps, |made| now.abs_diff(made) < 60_000_000_000), "{now} {is:?} {kind:x?}");
+        assert_eq!((is, is), (stat_which(held.held.as_ref(), Path::new("/"), true).unwrap(), which(&l).unwrap()));
+        assert_ne!(is, stat_which(None, &l, false).unwrap());
+        drop(held);
+        for _ in 0..20 {
+            std::fs::remove_dir(&a).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::create_dir(&a).unwrap();
+            assert!(is.1.is_none() || which(&a).unwrap() != is);
+        }
+        std::fs::remove_dir_all(&a).unwrap();
+        assert_eq!(which(&a).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
 }
 
 /// The room that [`reserve_note`] took, given back when the push ends without a note.
@@ -2966,7 +3054,7 @@ fn note_of(c: &Conf, here: &MadeDir, id: &str, generation: u64, mut then: Folder
     then.state_version = STATE_VERSION;
     let (dir, was) = (here.path.to_string_lossy().into_owned(), raw_state(c, &here.path)?);
     // (the folder that was read, held since, whatever is at its path by now)
-    let is = which(here.held.as_ref().map_or_else(|| std::fs::metadata(&here.path), |held| held.metadata())).unwrap_or_default();
+    let is = stat_which(here.held.as_ref(), &here.path, true).unwrap_or_default();
     note_bytes(&Publishing { is, dir, snapshot: id.to_string(), generation, others: others_entries(c, &here.path).ok(), was, then })
 }
 
@@ -3119,7 +3207,7 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
         }
     };
     // (the disk that the folder is on may be away, and an empty place there)
-    if which(std::fs::metadata(dir)) != Some(note.is) {
+    if which(dir).ok() != Some(note.is) {
         return Ok(true);
     }
     let had = was_head(s, &note.snapshot, note.generation).with_context(|| format!("an earlier push of {} was stopped before it was recorded here, \
@@ -3297,7 +3385,7 @@ impl Was {
 
 impl Mark {
     fn new(here: &MadeDir, prefix: Option<String>, had: Option<Was>) -> Self {
-        Mark { dir: here.path.to_string_lossy().into_owned(), is: here.held.as_ref().and_then(|f| which(f.metadata())), start: system_start(), prefix, had, ..Default::default() }
+        Mark { dir: here.path.to_string_lossy().into_owned(), is: here.held.as_ref().and_then(|f| stat_which(Some(f), &here.path, true).ok()), start: system_start(), prefix, had, ..Default::default() }
     }
 
     /// With the version `id`, which is stored and is about to be HEAD
@@ -3338,11 +3426,11 @@ fn mark_path(c: &Conf, dir: &Path) -> PathBuf {
 /// The mark that stands for the folder `dir`, if there is one. One that can't be read says nothing, and is of this folder for all that is known.
 fn mark_of(c: &Conf, dir: &Path) -> Option<Mark> {
     let mark = read_noted::<Mark>(&mark_path(c, dir)).unwrap_or(Some(Mark::default()))?;
-    let now = std::fs::metadata(dir);
+    let now = which(dir);
     if now.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return None;
     }
-    let now = which(now);
+    let now = now.ok();
     Some(mark).filter(|m| m.is.is_none() || now.is_none() || m.is == now)
 }
 
@@ -3476,7 +3564,7 @@ fn go_by_mark(s: &Session, dir: &Path, force: bool, merge: bool) -> Result<bool>
     let stored_before = if first { last_stored(s, &now)? } else { now.stored_before.clone() };
     let then = Mark {
         dir: dir.to_string_lossy().into_owned(),
-        is: which(std::fs::metadata(dir)).or(now.is),
+        is: which(dir).ok().or(now.is),
         prefix: now.prefix.clone().or_else(|| folder_state(s.c, dir).filter(|_| !known).and_then(|f| f.prefix)),
         had: if mine || head.is_none() { Some(Was::at(head)) } else { now.had.clone() },
         head_before: head_before.clone(),
@@ -6789,14 +6877,27 @@ fn hold_dir(p: &Path) -> std::io::Result<MadeDir> {
     if mkdir_race_hook("unheld", p) {
         return Err(std::io::Error::other("a test hook: unheld"));
     }
-    #[cfg(unix)]
+    // (by the system's own call: in a static build (musl) `custom_flags` drops O_PATH, and the open needs the permission to read then)
+    #[cfg(target_os = "linux")]
+    let held = {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(p.as_os_str().as_bytes())?;
+        loop {
+            // SAFETY: the path is NUL-terminated, and the call takes no other pointer.
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH | libc::O_CLOEXEC) };
+            let e = std::io::Error::last_os_error();
+            match own_opened_fd(fd) {
+                Some(fd) => break Some(std::fs::File::from(fd)),
+                None if fd >= 0 => return Err(std::io::Error::other("standard input, output or errors aren't open")),
+                None if e.kind() == std::io::ErrorKind::Interrupted => {}
+                None => return Err(e),
+            }
+        }
+    };
+    #[cfg(all(unix, not(target_os = "linux")))]
     let held = {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        let how = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH;
-        #[cfg(not(target_os = "linux"))]
-        let how = libc::O_DIRECTORY | libc::O_NOFOLLOW;
-        Some(std::fs::OpenOptions::new().read(true).custom_flags(how).open(p)?)
+        Some(std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(p)?)
     };
     #[cfg(not(unix))]
     let held = None;

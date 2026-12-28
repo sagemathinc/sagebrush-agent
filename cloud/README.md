@@ -124,8 +124,8 @@ again afterwards. Only a file that has just the names that the version gives it,
 
 - It takes the file's whole size in room, also when only its permissions change. When its content changes, that is counted before the pull begins; else a disk without room ends the pull with `disk-full`, and the old file is whole.
 - Files that a tool here has linked to save room come apart when the version has them different, if only in their times.
-- The folder that the file lies in has to be writable for you, and the new file is yours.
-- When a file gets another name while a pull writes it, the pull ends and names the file; pull again.
+- The folder that the file lies in has to be writable for you, and the new file is yours, with your group (or the folder's, where that is set so): with permissions for the group, look at which it is.
+- When a file gets another name while a pull writes it, or is changed while it is made anew, the pull ends and names the file; pull again.
 - On Linux the new file has no name before it is whole, so a pull that is killed leaves nothing of it, but for the moment in which it gets its place. On a
   filesystem that has no such files (some network ones), and on other systems, it is called `.rustic-<pid>-<n>` from the beginning.
 - When a pull is killed before it has set the permissions, the new file is readable for you alone. The next pull sets them.

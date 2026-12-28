@@ -1860,6 +1860,7 @@ fn restore_error(dest: &Destination, what: &str, e: Box<rustic_core::RusticError
     match e.context_value("too_large_attribute") {
         Some(name) => AttributeTooLarge(format!("the extended attribute {name} of {} is too large for the filesystem here, though there is room \
             on it: the restore stopped there. Pull into a folder on another filesystem", e.context_value("path").unwrap_or("an entry"))).into(),
+        None if refusal::disk_failed(&e) => dest.said(what, e).context(NotOnDisk(dest.place().to_path_buf())),
         None => dest.said(what, e),
     }
 }

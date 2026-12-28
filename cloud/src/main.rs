@@ -2648,16 +2648,23 @@ mod which_folder_tests {
     /// (in a static build too, where the standard library doesn't know when a folder was made)
     #[test]
     fn a_folder_that_was_made_anew_at_its_path_is_another() {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
         let t = std::env::temp_dir().join(format!("sbcloud-which-{}", std::process::id()));
         let (a, l) = (t.join("a"), t.join("l"));
         std::fs::create_dir_all(&a).unwrap();
         std::os::unix::fs::symlink(&a, &l).unwrap();
         let held = hold_dir(&a).unwrap();
         let is = which(&a).unwrap();
-        // (what `stat` says of it, in whole seconds; 0 where the filesystem doesn't keep when it was made)
-        let said = std::process::Command::new("stat").args(["-c", "%i %W"]).arg(&a).output().ok().and_then(|o| String::from_utf8(o.stdout).ok());
-        let known = said.and_then(|s| Some((s.split_whitespace().next()?.parse::<u64>().ok()?, s.split_whitespace().nth(1)?.parse::<u64>().ok()?))).filter(|s| s.1 > 0);
-        assert!(known.is_none_or(|known| Some(known) == is.1.map(|t| (is.0, t / 1_000_000_000))), "{known:?} {is:?}");
+        // (it was made just now; and a filesystem that keeps when something was made has to say so: ext4, btrfs and xfs do)
+        let path = std::ffi::CString::new(a.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a zeroed statfs is valid, the path is NUL-terminated, and the kernel writes one statfs.
+        let kind = unsafe {
+            let mut st: libc::statfs = std::mem::zeroed();
+            (libc::statfs(path.as_ptr(), &mut st) == 0).then_some(st.f_type as u64 & 0xffff_ffff)
+        };
+        let keeps = kind.is_some_and(|k| [0xef53, 0x9123_683e, 0x5846_5342].contains(&k));
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+        assert!(is.0 == std::fs::metadata(&a).unwrap().ino() && is.1.map_or(!keeps, |made| now.abs_diff(made) < 60_000_000_000), "{now} {is:?} {kind:x?}");
         assert_eq!((is, is), (stat_which(held.held.as_ref(), Path::new("/"), true).unwrap(), which(&l).unwrap()));
         assert_ne!(is, stat_which(None, &l, false).unwrap());
         drop(held);
@@ -2665,7 +2672,7 @@ mod which_folder_tests {
             std::fs::remove_dir(&a).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));
             std::fs::create_dir(&a).unwrap();
-            assert!(known.is_none() || which(&a).unwrap() != is);
+            assert!(is.1.is_none() || which(&a).unwrap() != is);
         }
         std::fs::remove_dir_all(&a).unwrap();
         assert_eq!(which(&a).unwrap_err().kind(), std::io::ErrorKind::NotFound);

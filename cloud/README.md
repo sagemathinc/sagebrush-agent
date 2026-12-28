@@ -218,7 +218,7 @@ A push that couldn't record what it had pushed is done all the same: exit 0, a w
 `--json`. That is also so when the storage failed just then, and `sb-cloud` couldn't make sure that the version stays there for this folder: the
 next command does that again. (A push that finds nothing new writes such a note too, if the folder's record names another version.) When that fails at the
 next push as well, and that one isn't known to have moved HEAD, the folder has no base: the version in its record is older than what it had pushed, and a sync by it could
-take out again what others have put back since. A push is stale then (exit 3), and a `sync` merges two-way. (A path's folder can't be pushed or synced then, exit 1. Pull the path into a new folder, compare the two, and copy there what only the old one has: a `pull` into the old one would put HEAD's files over those changed there since.) A copy of the folder at the same path, after its files moved to another disk, say, isn't the one that was
+take out again what others have put back since. A push is stale then (exit 3), and a `sync` merges two-way. (A path's folder can't be pushed or synced then, exit 1. Pull the path into a new folder, compare the two, and copy there the files you changed or added in the old one (one that differs in HEAD too: put both changes together by hand): a `pull` into the old one would put HEAD's files over those changed there since.) A copy of the folder at the same path, after its files moved to another disk, say, isn't the one that was
 pushed: until it is recorded itself it counts as never synced there, so a push of it is stale and a sync merges two-way. (So does an empty folder there, but for a command with `--fail-on-empty`.) Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
 with a version and no HEAD, and the next command says exit 5 (for that, see `age` below).
 
@@ -292,7 +292,10 @@ replaced between the two and that pull then stops part-way, the old record can s
 A disk that goes away often leaves an empty folder in its place. If that happens while a command works on it, then with `--fail-on-empty`
 the empty folder isn't filled, and the record stays for the disk (exit 1, `refused` is `empty-folder`; a `push` that HEAD has already: exit
 0, `replaced`). Mount the disk, then `sync`. (A folder of part of the volume whose disk goes away just when a pull has filled it says that the
-pull didn't finish: run that `pull` again.) Before that, keep `--fail-on-empty`: a `sync` without it takes every file as deleted. To have
+pull didn't finish: run that `pull` again. It puts HEAD's files over those that differ, so if you changed files there since, pull
+into a new folder instead, compare the two, and copy there the files you changed or added in the old one; for one that differs in HEAD
+too, put both changes together by hand.) Before that, keep `--fail-on-empty`: a `sync`
+without it takes every file as deleted. To have
 the files in the empty folder instead, use `sb-cloud pull --to` it.
 **When the command had no `--fail-on-empty`, or the folder there has any file, the next `sync` of a whole-volume folder fills it and records it. When the
 disk is mounted there again, files that it lacks count as deleted.** `pull` into it before a `sync` then: that brings those files back, but

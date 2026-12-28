@@ -1240,7 +1240,7 @@ itemspp6() { # (#899 part 2) the prefix's parent removed from HEAD (rm d): a pla
   [ "$(cat V/d/e/f)" = f ] && [ "$(cat V/d/e/g)" = g ] && [ ! -e V/d/k ] && [ "$(cat V/x)" = AAAA ] || fail "push --force didn't put back just /d/e"
 }
 itemspp7() { # (#899 part 2) a sub-path folder that records no matched subtree (its pull didn't finish, or an older CLI
-  # dropped the field) refuses push --force, sync and status, saying to pull it again; HEAD doesn't move
+  # dropped the field) refuses push --force, sync and status, saying to pull it again, or into a new folder when files were changed there; HEAD doesn't move
   local g; g=$(gen)
   expect 0 $B pull d --to S || return 1
   python3 - "$(cd S && pwd -P)" "$SBCLOUD_NAME" <<'PY10' || { fail "couldn't drop prefix_base"; return 1; }
@@ -1252,8 +1252,10 @@ PY10
   local c
   for c in "push S --force" "sync S" "status S"; do
     $B $c >out.txt 2>err.txt && { fail "$c succeeded without a matched subtree"; return 1; }
-    grep -q "Pull it again" err.txt || { tail -n 3 err.txt; fail "$c didn't say to pull again"; return 1; }
+    grep -q "If you changed nothing in it since, pull it again: .sb-cloud pull d --to " err.txt && grep -q "if you did change something, pull into a new folder (.sb-cloud pull d --to NEW.), compare the two, copy there the files you changed or added here (" err.txt || { tail -n 3 err.txt; fail "$c didn't say how to go on"; return 1; }
   done
+  # (what that says: the pull there takes HEAD's files, a new folder leaves the old one alone)
+  echo mine > S/k && expect 0 $B pull d --to S.new && [ "$(cat S/k) $(cat S/new)" = "mine more" ] && expect 0 $B pull d --to S && [ "$(cat S/k)" = "$(cat S.new/k)" ] || { fail "a pull into it, or into a new folder"; return 1; }
   [ "$(gen)" = "$g" ] || fail "HEAD moved"
 }
 itemspp8() { # (#899 part 2) status of a sub-path folder lists its changes under /d, against the subtree it last matched,
@@ -7560,6 +7562,8 @@ second_relay() {
   where="four in a row"; af_first WRITE && af_lost w push V && af_lost v push V --force && af_lost a push V --force && [ "$(headsnap)" != "$first" ] && af_is "$(headsnap)" && af_lost w push V --force && af_lost v push V --force && af_is "" && af_after
 }
 second_late() {
+  # (a push with --last-save whose entry can't be written, and which doesn't get to HEAD: the first note still counts)
+  af_new "" && where="--last-save, no way to write the entry, HEAD isn't written" && af_first && mkdir "h/.sb-cloud/$SBCLOUD_NAME.tmp" && af_lost w push V --last-save id --disk-wait 20 && [ "$(headsnap)" = "$first" ] && rmdir "h/.sb-cloud/$SBCLOUD_NAME.tmp" && af_is "$first" && af_after || { cat out.txt err.txt; fail "$where"; return 1; }
   # (HEAD can't be read any more, from each time on: before the note, and between that and the write)
   af_new "" || return 1; lost=0
   for s in $(seq 8); do

@@ -2415,7 +2415,7 @@ fn note_head(c: &Conf, here: &MadeDir, then: &FolderState) -> bool {
 }
 
 /// Says that a folder's base isn't recorded, and why; the last word on it goes into --json ([`Out::put_last`]).
-fn say_unbased(why: Option<(String, NoBase)>, noted: bool) {
+fn say_unbased(why: Option<(String, NoBase)>, noted: bool, part: bool) {
     let last = why.map(|(base, why)| {
         let (class, why) = match why {
             NoBase::Passing(why) => ("unchecked", why),
@@ -2423,6 +2423,9 @@ fn say_unbased(why: Option<(String, NoBase)>, noted: bool) {
         };
         say_err(&if noted {
             format!("sb-cloud: warning: this folder's base {}: {why}; it is noted, and the next command here records it", short(&base))
+        } else if part {
+            // (one of a path isn't merged, nor pushed without a base: see `sparse_of`)
+            format!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so it can't be pushed or synced now, and the next command there says how to go on", short(&base))
         } else {
             format!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so its next sync merges two-way", short(&base))
         });
@@ -2518,7 +2521,7 @@ fn set_state_as(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     }
     let noted = unwritten && matches!(unbased, Some((_, NoBase::Passing(_))))
         && (says_so(c, dir, here, st.get(&key), &whole) || here.is_some_and(|here| note_head(c, here, &whole)));
-    say_unbased(unbased, noted);
+    say_unbased(unbased, noted, is_partial(&f));
     if noted {
         // (until that is recorded, this command goes by it too)
         SETTLED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, FolderState { state_version: STATE_VERSION, ..whole });
@@ -3350,8 +3353,8 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
             return Ok(true);
         }
         bail!("an earlier push of {} was stopped before it was recorded here, and whether HEAD and this folder have had its version {} since can't be told: \
-               {why}. Nothing was changed. Pull HEAD into a new folder (`sb-cloud pull{} --to NEW`), compare the two, copy there what only this one \
-               has, and go on in the new one",
+               {why}. Nothing was changed. Pull HEAD into a new folder (`sb-cloud pull{} --to NEW`), compare the two, copy there the files you \
+               changed or added here (one that differs in HEAD too: put both changes together by hand), and go on in the new one",
               dir.display(), short(&note.snapshot), note.then.prefix.as_ref().map(|p| format!(" {p}")).unwrap_or_default())
     };
     match had {
@@ -3788,7 +3791,8 @@ enum Why {
 
 /// The way on from a marked folder, one of the volume's path `prefix`.
 fn new_folder(prefix: Option<&str>) -> String {
-    format!("Pull into a new folder, on a disk that is all right (`sb-cloud pull{} --to NEW`), and copy there what only this one has.",
+    format!("Pull into a new folder, on a disk that is all right (`sb-cloud pull{} --to NEW`), and copy there the files you changed or added here, \
+             after a look at each.",
         prefix.map(|p| format!(" {p}")).unwrap_or_default())
 }
 
@@ -6161,7 +6165,7 @@ fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Op
 /// (a push that couldn't be recorded took it out, say: [`lose_base`], or its first pull was cut off: [`put_aside`]), or of one that a push noted ([`Publishing`]) and that isn't this one.
 /// It would be recorded in that one's place, filled now or later, and the disk, once it is mounted again, would have the state of what
 /// was filled in there. So this refuses it, as [`gone`] does one that isn't there; true: HEAD has no files for it either, so there is
-/// nothing to do, and nothing is recorded. A note that can't be used refuses in any case. `base`: the version it is recorded with, `prefix`: a sub-path folder's place in the volume.
+/// nothing to do, and nothing is recorded. A note that can't be read refuses in any case. `base`: the version it is recorded with, `prefix`: a sub-path folder's place in the volume.
 fn check_place(s: &Session, dir: &Path, prefix: Option<&str>, base: Option<&str>, out: &mut Out) -> Result<bool> {
     if !fail_on_empty() || !is_empty(dir) {
         return Ok(false);
@@ -6279,8 +6283,11 @@ fn sparse_of(c: &Conf, dir: &Path) -> Result<Option<(String, String)>> {
             let p = p.map(|p| format!("/{p}")).unwrap_or_else(|| "a sub-path".into());
             bail!(
                 "{} holds only {p} of the volume, and its pull didn't finish (or a CLI before this one changed its \
-                 state), so nothing shows what it last matched. Pull it again: `sb-cloud pull {} --to {}`.",
-                dir.display(), p.trim_start_matches('/'), dir.display()
+                 state), so nothing shows what it last matched. If you changed nothing in it since, pull it again: `sb-cloud pull {1} \
+                 --to {0}`. That puts HEAD's files over those that differ, so if you did change something, pull into a new folder \
+                 (`sb-cloud pull {1} --to NEW`), compare the two, copy there the files you changed or added here (one that \
+                 differs in HEAD too: put both changes together by hand), and go on in the new one",
+                dir.display(), p.trim_start_matches('/')
             )
         }
     }

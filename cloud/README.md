@@ -247,7 +247,9 @@ HEAD no longer has): running it again doesn't help.
 is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
 folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes them from the volume (exit 4, nothing
 removed, when one of them changed there since). When the version it last matched isn't known any more (`forget` removed it from the
-history, say), `--delete-gone` is refused in the same way: which files were its can't be told. `push` of a
+history, say), `--delete-gone` is refused in the same way: which files were its can't be told. So is a `sync` of a folder whose last `pull`
+was cut off and that is gone now: its disk may have a part of the files. If you removed it, `pull --to DIR` makes it anew. When HEAD has no
+files either, a `sync` of one of these two does nothing: the folder isn't made, and nothing is recorded. `push` of a
 folder that isn't there always fails. One that is removed while it is read is refused, except when it was listed whole before that
 and every file could still be read: the version is complete then, and can be pushed.
 

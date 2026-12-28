@@ -6048,6 +6048,8 @@ enum NoFiles {
     Gone { dir: PathBuf, from: Option<String> },
     /// The same, of one that records no version that it matched: what it had can't be told
     GoneNoBase(PathBuf),
+    /// The same, of one whose last pull was cut off ([`put_aside`]): what it had written is on a disk that isn't mounted, or was removed
+    GoneAside(PathBuf),
     /// A folder that was removed while a push read it
     Removed(PathBuf),
     /// An empty one, with --fail-on-empty
@@ -6063,7 +6065,7 @@ enum NoFiles {
 impl NoFiles {
     fn kind(&self) -> &'static str {
         match self {
-            NoFiles::Gone { .. } | NoFiles::GoneNoBase(_) | NoFiles::Removed(_) => "folder-gone",
+            NoFiles::Gone { .. } | NoFiles::GoneNoBase(_) | NoFiles::GoneAside(_) | NoFiles::Removed(_) => "folder-gone",
             NoFiles::Empty(_) | NoFiles::EmptyNoBase { .. } | NoFiles::EmptyNoted { .. } | NoFiles::Swapped(_) => "empty-folder",
         }
     }
@@ -6082,6 +6084,8 @@ impl std::fmt::Display for NoFiles {
                 matched isn't known any more (it was removed from the volume's history, say), so neither is which files were its: \
                 nothing was done. If its disk isn't mounted, mount it. To get the files back: `sb-cloud pull --to {0}`; then what \
                 isn't wanted can be deleted there, and the folder synced", d.display()),
+            NoFiles::GoneAside(d) => write!(f, "the last pull into {0} didn't finish, and {0} is gone now, and HEAD has files: nothing was done. If \
+                its disk isn't mounted, mount it. If you removed the folder, or to have it anew: `sb-cloud pull --to {0}`", d.display()),
             NoFiles::Removed(d) => write!(f, "{} was removed while it was read", d.display()),
             NoFiles::Empty(d) => write!(f, "{} is empty, and the version it would replace has files: nothing was committed \
                 (--fail-on-empty). Is its disk mounted?", d.display()),
@@ -6223,7 +6227,11 @@ fn path_to_be(dir: &Path) -> Result<PathBuf> {
 /// What syncing `path`, a folder that isn't there, as an empty one would delete: files that it had when this machine last
 /// synced it, and that HEAD has. The refusal of it, or None (one that was never synced here, say, is made and pulled into).
 fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
-    let Some(f) = load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).cloned() else { return Ok(None) };
+    let Some(f) = load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).cloned() else {
+        // (made anew and recorded, it would have the state of the one with a part of the files once the disk is back: what that lacks would count as deleted)
+        let Some(head) = s.head()?.head.as_ref().filter(|_| is_aside(s.c, path)) else { return Ok(None) };
+        return Ok(with_trees!(s, r => has_entries(r, &head.snapshot, VOL)?).then(|| NoFiles::GoneAside(path.to_path_buf())));
+    };
     // (a sub-path's folder whose last pull didn't finish: that is said, not that its files are gone)
     sparse_of(s.c, path)?;
     let Some(head) = &s.head()?.head else { return Ok(None) };
@@ -6231,6 +6239,11 @@ fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
     let deletes = with_trees!(s, r => has_entries(r, &head.snapshot, &root)?) && had_files(s, &f)?;
     let no_base = f.prefix.is_none() && f.base.is_empty();
     Ok(deletes.then(|| if no_base { NoFiles::GoneNoBase(path.to_path_buf()) } else { NoFiles::Gone { dir: path.to_path_buf(), from: f.prefix } }))
+}
+
+/// Whether the entry of `dir`, a folder of the whole volume, names no version that it matched, or is one that a pull has set aside.
+fn without_base(c: &Conf, dir: &Path) -> Result<bool> {
+    Ok(is_aside(c, dir) || load_state_checked(c)?.get(&*dir.to_string_lossy()).is_some_and(|f| f.prefix.is_none() && f.base.is_empty()))
 }
 
 /// Whether the version that a folder with state `f` last matched has files for it (one that can't be read is taken to).
@@ -7438,7 +7451,7 @@ fn replaced(c: &Conf, here: &MadeDir, rel: &str, before: Option<&FolderState>) -
 fn none_gone_above(s: &Session, path: &Path) -> Result<()> {
     for dir in path.ancestors().skip(1).take_while(|dir| !dir.exists()) {
         // (with a damaged state only a plan of the whole volume gets further than this)
-        if folder_state(s.c, dir).is_none() {
+        if folder_state(s.c, dir).is_none() && !is_aside(s.c, dir) {
             continue;
         }
         if let Some(gone) = gone(s, dir)? {
@@ -8059,8 +8072,15 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     let gone = gone(s, &path)?;
     let deletes = gone.is_some();
     // (--delete-gone removes what the folder had: not known, for one that records no version)
-    if let Some(gone) = gone.filter(|g| !delete_gone || matches!(g, NoFiles::GoneNoBase(_))) {
+    if let Some(gone) = gone.filter(|g| !delete_gone || matches!(g, NoFiles::GoneNoBase(_) | NoFiles::GoneAside(_))) {
         return Err(gone.into());
+    }
+    // (HEAD has no files either: one made here would be recorded in the place of the one that is away, as in `check_place`)
+    if let (false, Some(head), true) = (deletes, &head, without_base(s.c, &path)?) {
+        out.say(format!("{} is gone, and HEAD {} (generation {}) has no files: nothing to do", path.display(), short(&head.snapshot), head.generation));
+        out.put("head", head);
+        out.put("unchanged", true);
+        return Ok(Ok(()));
     }
     none_gone_above(s, &path)?;
     none_marks_any(s.c, &path)?;

@@ -1793,6 +1793,77 @@ struct FolderState {
     stamp: Option<i64>,
 }
 
+/// How many entries of a version lack something that it says of them where it was restored: it couldn't be set there, and the pull went
+/// on. One entry counts at most once in each number. `not_set` in --json, with all three, 0 too; without it nothing is known.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+struct NotSet {
+    /// The permissions: the mode, or an access control list, by which others may be allowed more
+    modes: u64,
+    times: u64,
+    /// Other extended attributes
+    attributes: u64,
+}
+
+impl std::ops::AddAssign for NotSet {
+    fn add_assign(&mut self, other: Self) {
+        self.modes += other.modes;
+        self.times += other.times;
+        self.attributes += other.attributes;
+    }
+}
+
+/// What the restore into `dest` couldn't set, with `own` for the folder itself, in words and in `out`; and the devices it left out.
+fn say_not_set(dest: &LocalDestination, own: NotSet, out: &mut Out) {
+    let of = dest.not_set();
+    let mut all = NotSet { modes: of.modes, times: of.times, attributes: of.attributes };
+    all += own;
+    let some: Vec<String> = [(all.modes, "permissions"), (all.times, "times"), (all.attributes, "extended attributes")].into_iter()
+        .filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} without the {what}")).collect();
+    if !some.is_empty() {
+        say_err(&format!("sb-cloud: warning: not all that the version says of its files and folders could be set here: {} that it gives them. \
+            The next push of the folder stores them as they are now{}", some.join(", "),
+            if all.modes > 0 && !of.any_mode_changed { ". No permissions could be changed at all: some filesystems keep none (exFAT, say)" } else { "" }));
+    }
+    let devices = dest.left_out();
+    if !devices.is_empty() {
+        let shown: Vec<String> = devices.iter().take(5).map(|p| plain_path(&p.to_string_lossy())).collect();
+        say_err(&format!("sb-cloud: warning: this command may not make device files, so {} left out: {}{}. The next push of the folder \
+            takes them for deleted", if devices.len() == 1 { "one was".into() } else { format!("{} were", devices.len()) }, shown.join(", "),
+            if devices.len() > shown.len() { ", ..." } else { "" }));
+    }
+    out.put("not_set", all);
+    if !devices.is_empty() {
+        out.put("devices_left_out", devices.len());
+    }
+}
+
+/// An extended attribute is larger than its filesystem allows an entry: `attribute-too-large` in --json. (The system says "no space" of it.)
+#[derive(Debug)]
+struct AttributeTooLarge(String);
+
+impl std::fmt::Display for AttributeTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AttributeTooLarge {}
+
+/// Whether the system says that something can't be set by this user, or on this filesystem, rather than that the disk fails.
+#[cfg(unix)]
+fn not_here(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EPERM | libc::EACCES | libc::EINVAL | libc::ENOTSUP | libc::ENOSYS))
+}
+
+/// The library's error in making a plan's changes in `dest`: in its words, after `what`, but for an attribute that is too large.
+fn restore_error(dest: &Destination, what: &str, e: Box<rustic_core::RusticError>) -> anyhow::Error {
+    match e.context_value("too_large_attribute") {
+        Some(name) => AttributeTooLarge(format!("the extended attribute {name} of {} is too large for the filesystem here, though there is room \
+            on it: the restore stopped there. Pull into a folder on another filesystem", e.context_value("path").unwrap_or("an entry"))).into(),
+        None => dest.said(what, e),
+    }
+}
+
 /// The folder state format written by this CLI (see [`FolderState::state_version`]).
 const STATE_VERSION: u32 = 2;
 
@@ -2668,8 +2739,9 @@ fn instead(out: &Out, code: i32, say: impl FnOnce(&mut Out) -> (Vec<String>, Opt
 #[cfg(target_os = "linux")]
 fn instead_of(out: &Out, say: impl FnOnce(&mut Out) -> (i32, Vec<String>, Option<String>)) -> limit::Answer {
     let mut o = Out { json: out.json, obj: out.obj.clone(), opened: false };
-    let (code, err, line) = say(&mut o);
+    let (code, mut err, line) = say(&mut o);
     o.put_unmarked();
+    err.extend(put_unseen(&mut o));
     let plain = line.filter(|_| !o.json).map(|l| redact::scrub(&l) + "\n").unwrap_or_default();
     let last = progress::done_line(code, ended_with(&o));
     let mut b = vec![];
@@ -2865,7 +2937,10 @@ fn ended_by(e: &anyhow::Error, last: Option<&Path>, deleting: bool, out: &mut Ou
 /// The class in `error` of a failure of this machine's own disks.
 fn local_class(e: &anyhow::Error) -> Option<&'static str> {
     let read_only = || e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::ReadOnlyFilesystem));
-    if no_space(e) {
+    // (first: the system says "no space" of it too)
+    if e.is::<AttributeTooLarge>() {
+        Some("attribute-too-large")
+    } else if no_space(e) {
         Some("disk-full")
     } else if e.is::<NotOnDisk>() || e.is::<Unsure>() || read_only() {
         Some("not-on-disk")
@@ -3127,7 +3202,7 @@ fn no_space(e: &anyhow::Error) -> bool {
     // (the library's errors arrive as text; and so do the local index's, which says it of some of its files only in general)
     let text = format!("{e:#}");
     let says = |t: &[&str]| t.iter().any(|t| text.contains(t));
-    says(&["(os error 28)", "(os error 122)", "kind: StorageFull", "kind: QuotaExceeded", "database or disk is full"])
+    says(&["(os error 28)", "(os error 122)", "kind: StorageFull", "kind: QuotaExceeded", "`ENOSPC: ", "`EDQUOT: ", "database or disk is full"])
         || says(&["disk I/O error", "unable to open database file"]) && none_free(&Path::new(&home_dir()).join(".sb-cloud"))
 }
 
@@ -3715,6 +3790,19 @@ fn disks_below(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The filesystems in the folder whose errors [`files_on_disk`] couldn't be told of, since they can't be opened.
+static UNSEEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Says which, in the text for stderr that this gives: `disk_errors_unseen` in --json.
+fn put_unseen(out: &mut Out) -> Option<String> {
+    let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let first = unseen.first()?;
+    let more = if unseen.len() > 1 { format!(" and {} more", unseen.len() - 1) } else { String::new() };
+    out.put("disk_errors_unseen", unseen.len());
+    Some(format!("sb-cloud: warning: another filesystem lies in the folder that can't be opened here ({}{more}): this waited until it was \
+        written out, but an error of its disk couldn't be seen", plain_path(&first.to_string_lossy())))
+}
+
 /// How long the folder's disk is waited for with --disk-wait `wait`, when `left` of that is left: a fifth is kept, 10 s at most.
 #[cfg(any(target_os = "linux", test))]
 fn for_the_folder(left: std::time::Duration, wait: std::time::Duration) -> std::time::Duration {
@@ -3728,7 +3816,7 @@ fn filesystems_on_disk(here: &MadeDir) -> Result<()> {
     #[cfg(feature = "test-index-hooks")]
     assert!(disks.is_some(), "the filesystems of {} weren't opened before the first write", here.path.display());
     let disks = disks.ok_or_else(|| anyhow!("its filesystems weren't opened"))?;
-    let (mut done, mut unopened) = (std::collections::BTreeSet::new(), false);
+    let (mut done, mut unopened) = (std::collections::BTreeSet::new(), Vec::new());
     // (one limit for all that waits for a disk: what was used before is gone. And something of it is kept for what follows, the note or the
     //  mark, and the question for HEAD)
     let until = last_save().map(|l| std::time::Instant::now() + for_the_folder(limit::left().unwrap_or(l.wait), l.wait));
@@ -3741,7 +3829,7 @@ fn filesystems_on_disk(here: &MadeDir) -> Result<()> {
     };
     let mut sync = |d: &Disk| -> Result<()> {
         let Some(of) = &d.of else {
-            unopened = true;
+            unopened.push(d.at.clone());
             return Ok(());
         };
         if done.insert(of.metadata()?.dev()) {
@@ -3758,10 +3846,11 @@ fn filesystems_on_disk(here: &MadeDir) -> Result<()> {
     }
     // (one that may not be opened, say, whose files are hardly this command's: all filesystems are waited for then, without a word of
     //  what failed)
-    if let (true, Some(own)) = (unopened, disks.first()) {
+    if let (false, Some(own)) = (unopened.is_empty(), disks.first()) {
         if let Some(of) = &own.of {
             ask(of.as_raw_fd(), own.writable, true).at("the filesystem at", &own.at)?;
         }
+        *UNSEEN.lock().unwrap_or_else(|e| e.into_inner()) = unopened;
     }
     Ok(())
 }
@@ -5952,6 +6041,12 @@ fn is_user_xattr(name: &str) -> bool {
     name.starts_with("user.")
 }
 
+/// Whether an extended attribute is an access control list: it says who may do what, as the mode does.
+#[cfg(target_os = "linux")]
+fn is_access_list(name: &str) -> bool {
+    name.starts_with("system.posix_acl_")
+}
+
 /// A node's extended attributes as (name, value) pairs, sorted.
 fn node_xattrs(n: &rustic_core::repofile::Node) -> Vec<(String, Vec<u8>)> {
     let mut x: Vec<(String, Vec<u8>)> = n.meta.extended_attributes.iter().map(|a| (a.name.clone(), a.value.clone().unwrap_or_default())).collect();
@@ -6110,6 +6205,12 @@ fn base64(b: &[u8]) -> String {
 /// The user-namespace extended attributes of `p` itself (not followed), sorted by name; none where they can't be read.
 #[cfg(target_os = "linux")]
 fn local_xattrs(p: &Path) -> Vec<(String, Vec<u8>)> {
+    all_xattrs(p).into_iter().filter(|(n, _)| is_user_xattr(n)).collect()
+}
+
+/// The same with those of the system: access control lists, say.
+#[cfg(target_os = "linux")]
+fn all_xattrs(p: &Path) -> Vec<(String, Vec<u8>)> {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return vec![] };
     // SAFETY: a NUL-terminated path; a null buffer of length 0 asks for the size.
@@ -6124,7 +6225,7 @@ fn local_xattrs(p: &Path) -> Vec<(String, Vec<u8>)> {
         return vec![];
     }
     let mut out = vec![];
-    for name in names[..n as usize].split(|&b| b == 0).filter(|x| !x.is_empty() && x.starts_with(b"user.")) {
+    for name in names[..n as usize].split(|&b| b == 0).filter(|x| !x.is_empty()) {
         let Ok(cn) = std::ffi::CString::new(name) else { continue };
         // SAFETY: as above.
         let len = unsafe { libc::lgetxattr(c.as_ptr(), cn.as_ptr(), std::ptr::null_mut(), 0) };
@@ -6202,38 +6303,62 @@ fn utime_parts(t: jiff::Timestamp) -> libc::timespec {
 /// Done on the folder's resolved path (a `--to` that is a symlink: the directory it leads to, as the restore did),
 /// owner-writable while its extended attributes change (a read-only directory keeps its tags too), tags HEAD's node
 /// lacks removed, the mtime set by path (no open, so a mode without owner read doesn't stop it), and the mode last.
-fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Result<()> {
-    let target = std::fs::canonicalize(target).at("can't look at", target)?;
+fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Result<NotSet> {
+    let mut not_set = NotSet::default();
+    // (its mode, or an access control list: one entry)
+    let mut mode_missing = false;
+    let target = &std::fs::canonicalize(target).at("can't look at", target)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let now = std::fs::metadata(&target).at("can't look at", &target)?.permissions().mode() & 0o7777;
+        let now = std::fs::metadata(target).at("can't look at", target)?.permissions().mode() & 0o7777;
         if now & 0o700 != 0o700 {
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(now | 0o700)).at("can't set the mode of", &target)?;
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(now | 0o700)).at("can't set the mode of", target)?;
         }
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
-        let want: Vec<(String, Vec<u8>)> = node_xattrs(node).into_iter().filter(|(n, _)| is_user_xattr(n)).collect();
+        let (want, others): (Vec<_>, Vec<_>) = node_xattrs(node).into_iter().partition(|(n, _)| is_user_xattr(n));
         // (only the attributes that differ are set or removed: an unchanged folder keeps its ctime, #1001)
-        let have = local_xattrs(&target);
-        for (name, _) in have.iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)).cloned() {
-            let Ok(n) = std::ffi::CString::new(name) else { continue };
+        let (have, system): (Vec<_>, Vec<_>) = all_xattrs(target).into_iter().partition(|(n, _)| is_user_xattr(n));
+        // (what isn't the user's stays as it is here: said, not set. The access control lists are looked at below)
+        let mut failed = others.iter().any(|a| !is_access_list(&a.0) && !system.contains(a));
+        // (what the disk refuses ends the pull, as for an entry in the folder)
+        let refused = |e: &std::io::Error| matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT | libc::EIO | libc::EROFS));
+        for (name, _) in have.iter().filter(|(n, _)| !want.iter().any(|(w, _)| w == n)) {
+            let Ok(n) = std::ffi::CString::new(name.as_bytes()) else { continue };
             // SAFETY: NUL-terminated path and name.
-            let _ = unsafe { libc::lremovexattr(p.as_ptr(), n.as_ptr()) };
+            if unsafe { libc::lremovexattr(p.as_ptr(), n.as_ptr()) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if refused(&e) {
+                    return Err(e).with_context(|| format!("removing the extended attribute {name} of the folder itself"));
+                }
+                failed = true;
+            }
         }
         for (name, v) in want.iter().filter(|w| !have.contains(w)) {
             let Ok(n) = std::ffi::CString::new(name.as_bytes()) else { continue };
             // SAFETY: NUL-terminated path and name, and a buffer of the given length, all owned here.
-            let _ = unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+            if unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), v.as_ptr().cast(), v.len(), 0) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ENOSPC) && rustic_core::has_room(target, v.len()) {
+                    return Err(AttributeTooLarge(format!("the extended attribute {name} of the folder itself is too large for the filesystem here, though \
+                        there is room on it. Pull into a folder on another filesystem")).into());
+                }
+                if refused(&e) {
+                    return Err(e).with_context(|| format!("setting the extended attribute {name} of the folder itself"));
+                }
+                failed = true;
+            }
         }
+        not_set.attributes += u64::from(failed);
     }
     #[cfg(unix)]
     if let Some(t) = node.meta.mtime.filter(|t| {
         // (only when it differs, #1001)
-        std::fs::metadata(&target).ok().and_then(|m| m.modified().ok()).and_then(|m| jiff::Timestamp::try_from(m).ok()) != Some(*t)
+        std::fs::metadata(target).ok().and_then(|m| m.modified().ok()).and_then(|m| jiff::Timestamp::try_from(m).ok()) != Some(*t)
     }) {
         use std::os::unix::ffi::OsStrExt;
         let p = std::ffi::CString::new(target.as_os_str().as_bytes())?;
@@ -6243,13 +6368,18 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
         ];
         // SAFETY: a NUL-terminated path and two timespecs, all owned here.
         if unsafe { libc::utimensat(libc::AT_FDCWD, p.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-            return Err(std::io::Error::last_os_error()).at("can't set the time of", &target).map_err(Into::into);
+            let e = std::io::Error::last_os_error();
+            // (not for this user, or not on this filesystem: counted, as for an entry in the folder)
+            if !not_here(&e) {
+                return Err(e).at("can't set the time of", target).map_err(Into::into);
+            }
+            not_set.times += 1;
         }
     }
     #[cfg(not(unix))]
     if let Some(t) = node.meta.mtime {
         let t = std::time::SystemTime::try_from(t).map_err(|e| anyhow!("{e}"))?;
-        std::fs::File::open(&target).and_then(|f| f.set_modified(t)).at("can't set the time of", &target)?;
+        std::fs::File::open(target).and_then(|f| f.set_modified(t)).at("can't set the time of", target)?;
     }
     #[cfg(unix)]
     if let Some(mode) = node.meta.mode {
@@ -6257,11 +6387,24 @@ fn restore_prefix_meta(target: &Path, node: &rustic_core::repofile::Node) -> Res
         // (as root, no setuid or setgid bit: as for files, #910)
         // (only when it differs: an unchanged folder keeps its ctime)
         let want = recorded_mode_bits(mode);
-        if std::fs::metadata(&target).at("can't look at", &target)?.permissions().mode() & 0o7777 != want {
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(want)).at("can't set the mode of", &target)?;
+        let is = || std::fs::metadata(target).map(|m| m.permissions().mode() & 0o7777).at("can't look at", target);
+        if is()? != want {
+            match std::fs::set_permissions(target, std::fs::Permissions::from_mode(want)) {
+                Err(e) if !not_here(&e) => return Err(e).at("can't set the mode of", target).map_err(Into::into),
+                // (some filesystems say yes and keep theirs)
+                _ => mode_missing |= is()? != want,
+            }
         }
     }
-    Ok(())
+    // (they stay as they are here too, one that the version doesn't have as well: by it others may be allowed more. Looked at last, since
+    //  the mode is part of the list)
+    #[cfg(target_os = "linux")]
+    {
+        let lists = |of: Vec<(String, Vec<u8>)>| of.into_iter().filter(|(n, _)| is_access_list(n)).collect::<BTreeMap<_, _>>();
+        mode_missing |= lists(node_xattrs(node)) != lists(all_xattrs(target));
+    }
+    not_set.modes += u64::from(mode_missing);
+    Ok(not_set)
 }
 
 /// push of a sub-path folder: back it up as `/volume/<prefix>` against the subtree it last matched, graft that
@@ -7499,14 +7642,19 @@ fn pull_into<'a>(s: &Session<'a>, path: Option<&str>, to: Option<&Path>, delete:
         report_stale(&snap, rel, out)?;
         out.put("restore_bytes", bytes);
         if plan || (!node.is_dir() && !rel.is_empty()) {
+            if !plan {
+                say_not_set(&dest, NotSet::default(), out);
+            }
             return Ok(());
         }
         let Some(here) = here else { return Ok(()) };
+        let mut own = NotSet::default();
         // (one put in its place meanwhile isn't recorded as synced, nor given /<prefix>'s mode)
         if !rel.is_empty() {
             still_there(s.c, here, rel, before.as_ref(), "restored")?;
-            restore_prefix_meta(&target, &node)?;
+            own = restore_prefix_meta(&target, &node)?;
         }
+        say_not_set(&dest, own, out);
         if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_RECORD") {
             return Err(e);
         }
@@ -8779,6 +8927,11 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
         let then = if e.is::<NotOnDisk>() { String::new() } else { format!("; run `sb-cloud sync {}`", dir.display()) };
         e.context(format!("{}, but restoring it into {} failed{then}", merged_yet(), dir.display()))
     })?;
+    for key in ["not_set", "devices_left_out"] {
+        if let Some(n) = o2.obj.remove(key) {
+            out.put(key, n);
+        }
+    }
     let n = conflicts.iter().filter(|c| !matches!(c, rustic_core::MergeConflict::Renamed { .. })).count();
     out.say(format!("merged into HEAD {}; {} now matches it ({} conflict(s))", short(&new.snapshot), dir.display(), n));
     Ok(Ok(()))
@@ -9324,8 +9477,8 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
             if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_APPLY") {
                 return Err(e);
             }
-            plan.apply_pending(dest, ropts).map_err(|e| dest.said("", e))?;
-            repo.restore(plan, ropts, ls, dest).map_err(|e| dest.said("restore: ", e))?;
+            plan.apply_pending(dest, ropts).map_err(|e| restore_error(dest, "", e))?;
+            repo.restore(plan, ropts, ls, dest).map_err(|e| restore_error(dest, "restore: ", e))?;
             // (no local index on this system: the folder-wide stamp for the next backup)
             if whole.is_some() {
                 return Ok((r.0, r.1, Some(pull_done())));
@@ -9389,7 +9542,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
     if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_APPLY") {
         return Err(e);
     }
-    plan.apply_pending(dest, ropts).map_err(|e| dest.said("", e))?;
+    plan.apply_pending(dest, ropts).map_err(|e| restore_error(dest, "", e))?;
     // (a damaged or missing index is replaced by a new one, filled by this pull)
     let mut ix = match ix.filter(|_| !damaged.get()) {
         Some(ix) => ix,
@@ -9400,7 +9553,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
                 //  read every file already, and restores without recording; the next one reads every file again)
                 out.say(format!("not keeping a local index: {why}; every pull into this folder reads every file"));
                 out.put("index_unusable", &why);
-                repo.restore(plan, ropts, ls, dest).map_err(|e| dest.said("restore: ", e))?;
+                repo.restore(plan, ropts, ls, dest).map_err(|e| restore_error(dest, "restore: ", e))?;
                 // (and no folder-wide stamp either: the next backup reads every file it can't vouch for)
                 return Ok((r.0, r.1, None));
             }
@@ -9461,7 +9614,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
             failed = Some(e);
         }
     };
-    repo.restore_recording(plan, ropts, ls, dest, &mut on_file).map_err(|e| dest.said("restore: ", e))?;
+    repo.restore_recording(plan, ropts, ls, dest, &mut on_file).map_err(|e| restore_error(dest, "restore: ", e))?;
     // (the restore is done; recording what it proved can still fail on a damaged index: then the index is dropped and
     //  the pull completes, and the next backup, with nothing to vouch, reads every file)
     let recorded = match failed {
@@ -9965,6 +10118,7 @@ fn pull_snapshot(s: &Session, repo: &Repo, id: &str, here: &MadeDir, out: &mut O
     ropts.delete = true;
     let (counts, _, stamp) = restore_folder(s, repo, Some(dir), None, dir, &snap, ls, &dest, &mut ropts, false, 0, &|| still_there(s.c, here, "", None, "to-write"), out)?;
     out.put("restore_files", counts);
+    say_not_set(&dest, NotSet::default(), out);
     report_stale(&snap, "", out)?;
     record_of(s.c, here, "", None, FolderState { base: id.to_string(), restored_before: stamp.map(|t| t.to_string()), ..Default::default() })?;
     out.put("pulled", id);
@@ -10359,6 +10513,7 @@ fn main() {
     };
     let mut code = code;
     out.put_unmarked();
+    put_unseen(&mut out).into_iter().for_each(|l| say_err(&l));
     let head = ended_with(&out);
     // (what can't be written out any more, on a full disk say, isn't all said: no success)
     let said = if is_cat {

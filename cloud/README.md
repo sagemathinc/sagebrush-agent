@@ -100,8 +100,22 @@ before both.
 has the filesystems that lie in the folder written out (`syncfs`): so a power failure doesn't leave a record of files that never got to the
 disk, which the next `sync` would take for your own change. It waits for what other programs have written there too. When the disk reports an
 error, the command ends with exit 1, and `error` is `not-on-disk` (`disk-full` for want of room): a push hasn't moved HEAD then, and a pull hasn't
-recorded the folder; pull into a new one, on a disk that is all right. This is Linux's: before version 5.8 it waits, and isn't told of errors, and
-other systems don't promise the order.
+recorded the folder; pull into a new one, on a disk that is all right. With `--json`, `disk_errors_unseen` is
+the number of filesystems in the folder that you may not open: it has waited for those too, but couldn't see their errors. This is Linux's: before
+version 5.8 it waits, and isn't told of errors, and other systems don't promise the order.
+
+**What a pull can't make or set.** A link, a named pipe or a socket that can't be made ends the pull (exit 1), as a file does: `disk-full` when there
+is no room for it, `attribute-too-large` when an extended attribute is larger than the filesystem allows a file. Permissions (with access
+control lists), times and extended attributes that can't be set here, because the file is another user's or the filesystem keeps none, say, don't
+end it: with `--json`, `not_set` says how many files and folders lack them, `{"modes": 0, "times": 0, "attributes": 0}` when none does, and stderr says
+it when one does. Look at `modes`: others may be able to read more than in the version. Device files that the system
+doesn't let this user make (mostly only the superuser may, and in a container often nobody) are left out, with a warning and their number in
+`devices_left_out`. The folder that a pull of the whole volume goes into keeps its own permissions, attributes and access control lists, and
+they aren't counted: a push doesn't store those of the volume's top folder. The next push of that folder stores it as it is then: without what couldn't be set, and without those device files.
+A pull also ends when it reaches an entry of another kind than the version has at that place. What it wrote before stays, so the folder is part old,
+part new until a pull goes through. When the system didn't let it write, give yourself write permission on the folder that the error names, then
+pull again. A `.rustic-<pid>-<n>` in the folder is left from a pull that was killed while it replaced a link: it may be deleted, but only when no pull is
+running in that folder.
 
 A disk that has become read-only while the command ran counts as one with an error, whatever it answers. The system tells of an error once, so the
 folder is marked in `~/.sb-cloud`, and stays so whatever its disk answers later: `sync`, and a `pull` into it, stop with `not-on-disk` as well and

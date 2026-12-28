@@ -2599,6 +2599,9 @@ struct Publishing {
 /// The folders' records that a note says and the state file doesn't have ([`settle`]).
 static SETTLED: std::sync::Mutex<BTreeMap<String, FolderState>> = std::sync::Mutex::new(BTreeMap::new());
 
+/// The version of a note that HEAD never had, as [`settle`] found, and which one HEAD was then.
+static NEVER_HEAD: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
 /// How the name of a note ends.
 const NOTE: &str = ".publishing";
 const MARK: &str = ".not-on-disk";
@@ -3153,7 +3156,7 @@ fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, the
         }
         let had_all = or_given_up(said.context(if last_save().is_some() { "the folder's own disk" } else { "HEAD isn't moved; nothing was committed" }))?.is_some();
         if had_all && marked.is_none() {
-            return note_push(c, here, new, then, &p);
+            return note_push(c, here, head, new, then, &p);
         }
         // (~/.sb-cloud can be on the same disk: not even its state is read for a mark that couldn't be written)
         if disk_hangs() {
@@ -3181,18 +3184,67 @@ fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, the
     Ok(Noted::Marked(Box::new(earlier)))
 }
 
-fn note_push(c: &Conf, here: &MadeDir, new: &Head, then: FolderState, p: &Path) -> Result<Noted> {
+fn note_push(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, then: FolderState, p: &Path) -> Result<Noted> {
+    const NOT_NOTED: &str = "HEAD isn't moved, since it couldn't be noted that this folder is about to be; nothing was committed";
     test_step("note");
-    let earlier = std::fs::read(p).ok().filter(|_| matches!(read_note(p), Ok(Some(_))));
+    let earlier = match or_given_up(earlier_note(c, &here.path, head, p).context(if last_save().is_some() { "it couldn't be noted what was pushed" } else { NOT_NOTED }))? {
+        Some(earlier) => earlier,
+        // (and what that one says still holds)
+        None => return Ok(Noted::No),
+    };
     let done = note_of(c, here, &new.snapshot, new.generation, then)
         .and_then(|note| write_whole(p, &p.with_extension("publishing-tmp"), &note))
-        .context(if last_save().is_some() { "it couldn't be noted what was pushed" } else {
-            "HEAD isn't moved, since it couldn't be noted that this folder is about to be; nothing was committed" });
+        .context(if last_save().is_some() { "it couldn't be noted what was pushed" } else { NOT_NOTED });
     // (it can be there all the same, when only the directory couldn't be synced: HEAD never was that)
     if done.is_err() && matches!(read_note(p), Ok(Some(n)) if n.snapshot == new.snapshot) {
         unnote(c, here, earlier.as_deref());
     }
     Ok(if or_given_up(done)?.is_some() { Noted::Yes(earlier) } else { Noted::No })
+}
+
+/// The note that is there, for [`unnote`], before a push that is about to replace the version `head` writes its own over it. HEAD had, or
+/// may have had, what that note says, and the folder's entry is older: if this push doesn't get to HEAD, its note says nothing, and by the
+/// entry the next sync would take out again what others have put back since. So the entry loses its version first, and the folder has no
+/// base until one is recorded. Not when HEAD never had what the note says: then the entry is right.
+fn earlier_note(c: &Conf, dir: &Path, head: Option<&str>, p: &Path) -> Result<Option<Vec<u8>>> {
+    let was = match read_note(p) {
+        Ok(None) => return Ok(None),
+        Ok(Some(note)) => Some(note),
+        Err(_) => None,
+    };
+    // (looked at when this command began: HEAD is still the same if this push gets there)
+    let never = |note: &Publishing| matches!(&*NEVER_HEAD.lock().unwrap_or_else(|e| e.into_inner()), Some((id, then)) if *id == note.snapshot && head == Some(then));
+    if let Some(note) = &was {
+        if note.dir != dir.to_string_lossy() || note.was != raw_state(c, dir)? {
+            // (of another entry: it says nothing any more, see `settle`)
+            return Ok(None);
+        }
+        if never(note) {
+            return Ok(std::fs::read(p).ok());
+        }
+    }
+    lose_base(c, dir)?;
+    // (put back, it is of the entry as it is now)
+    let entry = raw_state(c, dir)?;
+    was.map(|note| note_bytes(&Publishing { was: entry, ..note })).transpose()
+}
+
+/// Takes the version out of the folder's entry: it has no base then, as after a pull that couldn't be recorded.
+fn lose_base(c: &Conf, dir: &Path) -> Result<()> {
+    let (p, key) = (state_path(c), dir.to_string_lossy().to_string());
+    let _lock = state_lock(&p)?;
+    let (mut st, entry) = (raw_states(c)?, load_state_at(&p)?.remove(&key));
+    let Some(mut f) = entry.filter(|f| if is_partial(f) { f.prefix_base.is_some() } else { !f.base.is_empty() }) else { return Ok(()) };
+    if is_partial(&f) {
+        f.prefix_base = None;
+    } else {
+        f.base = String::new();
+    }
+    f.stamp = Some(index::now_ns());
+    st.insert(key, serde_json::to_value(f)?);
+    write_states(&p, &st)?;
+    test_step("lost");
+    Ok(())
 }
 
 /// What became of [`note_publishing`]: with --last-save, HEAD moves in any case.
@@ -3279,11 +3331,11 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
             return Ok(false);
         }
     };
-    // (the disk that the folder is on may be away, and an empty place there. A folder with files of its own there has nothing of what was
-    //  pushed, and the entry isn't of it either: by that older version it would take out what others have put back since. So this command
-    //  takes it for one without a base; entry and note stay, since the folder that was pushed may come back)
+    // (another folder there has nothing of what was pushed, and the entry isn't of it either: by that older version it would take out what
+    //  others have put back since. So this command takes it for one without a base; entry and note stay, since the folder that was pushed
+    //  may come back. With --fail-on-empty an empty one is the place of a disk that isn't mounted, and isn't filled: see `replaced`)
     if which(dir).ok() != Some(note.is) {
-        if !anew && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+        if !anew && dir.exists() && !(fail_on_empty() && is_empty(dir)) {
             say_err(&format!("sb-cloud: warning: {} isn't the folder that an earlier push from there was of, so it counts as one that was never synced", dir.display()));
             let f = if is_partial(&note.then) { FolderState { base: NO_BASE.into(), prefix: note.then.prefix, ..Default::default() } } else { FolderState::default() };
             SETTLED.lock().unwrap_or_else(|e| e.into_inner()).insert(note.dir, f);
@@ -3305,7 +3357,11 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
     match had {
         Some(true) => {}
         // (not published yet: the note stays, for a write of HEAD that is still under way)
-        Some(false) => return Ok(false),
+        Some(false) => {
+            // (with no HEAD at all, it may have been)
+            *NEVER_HEAD.lock().unwrap_or_else(|e| e.into_inner()) = s.head()?.head.as_ref().map(|h| (note.snapshot, h.snapshot.clone()));
+            return Ok(false);
+        }
         None => return untold("HEAD's history doesn't go back to it, or versions were removed from it"),
     }
     let others = match others_entries(s.c, dir) {

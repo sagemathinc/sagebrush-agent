@@ -216,8 +216,10 @@ folders in `~/.sb-cloud` can't be read. `pull` and `push --force` don't go by wh
 a folder counts as synced, also as another volume's.
 A push that couldn't record what it had pushed is done all the same: exit 0, a warning, and `record_pending` in
 `--json`. That is also so when the storage failed just then, and `sb-cloud` couldn't make sure that the version stays there for this folder: the
-next command does that again. (A push that finds nothing new writes such a note too, if the folder's record names another version.) A copy of the folder at the same path, after its files moved to another disk, say, isn't the one that was
-pushed: until it is recorded itself it counts as never synced there, so a push of it is stale and a sync merges two-way. Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
+next command does that again. (A push that finds nothing new writes such a note too, if the folder's record names another version.) When that fails at the
+next push as well, and that one isn't known to have moved HEAD, the folder has no base: the version in its record is older than what it had pushed, and a sync by it could
+take out again what others have put back since. A push is stale then (exit 3), and a `sync` merges two-way. (A path's folder can't be pushed or synced then, exit 1. Pull the path into a new folder, compare the two, and copy there what only the old one has: a `pull` into the old one would put HEAD's files over those changed there since.) A copy of the folder at the same path, after its files moved to another disk, say, isn't the one that was
+pushed: until it is recorded itself it counts as never synced there, so a push of it is stale and a sync merges two-way. (So does an empty folder there, but for a command with `--fail-on-empty`.) Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
 with a version and no HEAD, and the next command says exit 5 (for that, see `age` below).
 
 **Why a command stopped as stale.** With `error` `stale` or `head_changed` (exit 3), `--json` has `stale_reason`, so that a

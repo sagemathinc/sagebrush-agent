@@ -1860,6 +1860,7 @@ fn restore_error(dest: &Destination, what: &str, e: Box<rustic_core::RusticError
     match e.context_value("too_large_attribute") {
         Some(name) => AttributeTooLarge(format!("the extended attribute {name} of {} is too large for the filesystem here, though there is room \
             on it: the restore stopped there. Pull into a folder on another filesystem", e.context_value("path").unwrap_or("an entry"))).into(),
+        None if refusal::disk_failed(&e) => dest.said(what, e).context(NotOnDisk(dest.place().to_path_buf())),
         None => dest.said(what, e),
     }
 }
@@ -9471,7 +9472,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
         // (planned dry, then checked, then the planner's changes made: see space_or_refuse)
         let plan = repo.prepare_restore(ropts, ls.clone(), dest, true).map_err(|e| dest.said("", e))?;
         let r = (restore_counts(&plan), plan.restore_size);
-        space_or_refuse(space_at, plan.restore_size, dry, out)?;
+        space_or_refuse(space_at, plan.restore_size.saturating_add(plan.anew_size), dry, out)?;
         if !dry {
             first_write()?;
             if let Some(e) = test_fail("SBCLOUD_TEST_FAIL_APPLY") {
@@ -9534,7 +9535,7 @@ fn restore_folder(s: &Session, repo: &Repo, whole: Option<&Path>, sub: Option<(&
         out.put("verify_all", why);
     }
     let r = (restore_counts(&plan), plan.restore_size);
-    space_or_refuse(space_at, plan.restore_size, dry, out)?;
+    space_or_refuse(space_at, plan.restore_size.saturating_add(plan.anew_size), dry, out)?;
     if dry {
         return Ok((r.0, r.1, None));
     }

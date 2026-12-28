@@ -105,6 +105,10 @@ impl Destination {
         let to = LocalDestination::new(path, true, single).map_err(|e| said!(e, "{e}"))?;
         Ok(Destination { to, path: path.into(), itself })
     }
+    /// The folder, or the file itself.
+    pub(crate) fn place(&self) -> &Path {
+        &self.path
+    }
     /// As [`said!`], for an error of a restore to it. (Where the library doesn't say which file it was, the folder that it is in)
     pub(crate) fn said(&self, what: &str, e: Box<rustic_core::RusticError>) -> anyhow::Error {
         let by = e.by().map(|by| match by {
@@ -233,6 +237,19 @@ fn untyped(e: &(dyn StdError + 'static)) -> bool {
             return true;
         }
     }
+    false
+}
+
+/// Whether the library's error `e` is that the disk here failed, or is read-only by now: its cause has the system's answer as its last words.
+pub(crate) fn disk_failed(e: &rustic_core::RusticError) -> bool {
+    let Some(text) = e.source().map(ToString::to_string) else { return false };
+    #[cfg(unix)]
+    for (errno, words) in [(libc::EIO, "EIO: "), (libc::EROFS, "EROFS: ")] {
+        if text.starts_with(words) || text.ends_with(&format!("`{:?}`", std::io::Error::from_raw_os_error(errno))) {
+            return true;
+        }
+    }
+    let _ = text;
     false
 }
 
@@ -390,5 +407,13 @@ mod tests {
         assert!(!is(format!("directory creation error: `{:?}`", Error::from_raw_os_error(28))));
         assert!(!is("failed for \"a: `Os { code: 13, kind: PermissionDenied, message: \"Permission denied\" }`\"".into()));
         assert!(!is(format!("\"a name\": `{:?}`", eacces())));
+        // (and a disk that failed, or is read-only by now)
+        let failed = |text: String| disk_failed(&rustic_core::RusticError::with_source(rustic_core::ErrorKind::InputOutput, "a restore", Text(text)));
+        for (errno, want) in [(5, true), (30, true), (28, false), (13, false)] {
+            assert_eq!(failed(format!("couldn't write to buffer: `{:?}`", Error::from_raw_os_error(errno))), want, "{errno}");
+        }
+        assert!(failed("EIO: I/O error".into()) && failed("EROFS: Read-only file system".into()) && !failed("ENOSPC: No space left on device".into()));
+        assert!(!failed(format!("`{:?}` got another name", Error::from_raw_os_error(5))) && !failed("a file called EIO: x".into()));
+        assert!(!disk_failed(&rustic_core::RusticError::new(rustic_core::ErrorKind::InputOutput, "EIO: ")));
     }
 }

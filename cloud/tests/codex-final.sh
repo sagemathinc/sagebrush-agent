@@ -5421,6 +5421,218 @@ itemln4() { # links that are there already: the same one is left as it is, by a 
   done
   expect 0 $B pull --to T --delete && [ "$(readlink T/l)" = one ] && [ -p T/p ] || { ls -l T; fail "with --delete"; return 1; }
 }
+# looks DIR...: what each file there is: its content, mode, time, attributes and access control list, and the first of the names there that is the same file
+looks() { python3 -I - "$@" <<'PYL'
+import hashlib, os, sys
+for top in sys.argv[1:]:
+    first = {}
+    for n in sorted(os.path.relpath(os.path.join(r, f), top) for r, _, fs in os.walk(top) for f in fs):
+        p = os.path.join(top, n); st = os.lstat(p)
+        with open(p, "rb") as f: h = hashlib.file_digest(f, "sha256").hexdigest()[:12] if hasattr(hashlib, "file_digest") else hashlib.sha256(f.read()).hexdigest()[:12]
+        x = [(k, os.getxattr(p, k).hex()) for k in sorted(os.listxattr(p)) if k.startswith(("user.", "system.posix_acl"))] if hasattr(os, "listxattr") else []
+        print(n, h, st.st_size, oct(st.st_mode & 0o7777), st.st_mtime_ns, x, first.setdefault((st.st_dev, st.st_ino), n))
+PYL
+}
+# begun: files a and b of A as the arguments make them, pushed and pulled into T; O is a folder beside it
+begun() { rm -rf T O H; rm -f A/a A/b A/c; mkdir O; echo "one text" > A/a; "$@" && expect 0 $B push A && expect 0 $B pull --to T; }
+# asis HOW WHAT: after a pull (or sync) into T like HOW: T is like A, O as it was (O.was), nothing else lies there; and after a push of T, HEAD is like A too
+asis() { local how=$1 what=$2
+  expect 0 $B --json $how || return 1
+  diff <(looks A) <(looks T) && [ -z "$(find T -name '.rustic*')" ] || { fail "$what, $how: the folder isn't like the version"; return 1; }
+  diff O.was <(looks O) || { fail "$what, $how: another name got something of it"; return 1; }
+  rm -rf H; expect 0 $B push T && expect 0 $B pull --to H && diff <(looks A) <(looks H) || { fail "$what, $how: a push afterwards stored something else"; return 1; }
+  expect 0 $B push A --force
+}
+three() { ln A/a A/b && ln A/a A/c; }
+twice() { cp -p A/a A/b; }
+itemhl1() { # a file here with several names, and the version has them as different files: each gets its own content, mode and time, and a push afterwards
+            # brings nothing wrong into the volume. For names that were linked in the volume before, and for ones that were linked only here
+  local how
+  for how in "pull --to T" "pull --to T --delete" "sync T"; do
+    begun ln A/a A/b && looks O > O.was && echo "a NEW TX" > A/n && mv A/n A/a && expect 0 $B push A && asis "$how" "linked before, one saved anew" || return 1
+    begun three && looks O > O.was && echo "a NEW TX" > A/n && mv A/n A/b && expect 0 $B push A && asis "$how" "one taken out of a group of three" || return 1
+    begun three && looks O > O.was && rm A/c && echo "a NEW TX" > A/a && expect 0 $B push A && { [ "$how" != "pull --to T" ] || rm T/c; } && asis "$how" "one of three removed, the others changed" || return 1
+    begun twice && looks O > O.was && ln -f T/a T/b && echo "a NEW TX" > A/a && expect 0 $B push A && asis "$how" "linked here, one changed" || return 1
+    begun twice && looks O > O.was && ln -f T/a T/b && echo "a NEW TX" > A/a && echo "b NEW TX" > A/b && expect 0 $B push A && asis "$how" "linked here, both changed" || return 1
+    begun twice && looks O > O.was && ln -f T/a T/b && : > A/a && expect 0 $B push A && asis "$how" "linked here, one emptied" || return 1
+    begun twice && looks O > O.was && chmod 600 A/a && expect 0 $B push A && ln -f T/a T/b && asis "$how" "linked here, one is private" || return 1
+  done
+  # (changed on both sides, elsewhere and here)
+  begun ln A/a A/b && looks O > O.was && echo "a NEW TX" > A/n && mv A/n A/a && expect 0 $B push A && echo here > T/other && expect 0 $B --json sync T && [ "$(cat T/a T/b)" = "$(cat A/a A/b)" ] && [ "$($B cat b)" = "one text" ] || { cat T/a T/b; fail "a sync of two changes"; return 1; }
+  expect 0 $B push A --force || return 1
+  # (a pull of one file alone, which the version links to another: that one isn't restored, so it keeps what it has)
+  begun ln A/a A/b && echo "a NEW TX" > A/a && expect 0 $B push A && expect 0 $B --json pull a --to T && [ "$(cat T/a)" = "a NEW TX" ] && [ "$(cat T/b)" = "one text" ] || { tail -n 2 T/a T/b; fail "a pull of one name alone"; return 1; }
+}
+itemhl2() { outside "pull --to T"; }
+itemhl10() { outside "pull --to T --delete"; }
+itemhl11() { outside "sync T"; }
+outside() { # a name outside of the folder keeps the old content, mode, time and attributes, whatever changes of the file: a backup made of links, say
+  local how=$1 what
+  for what in 'echo "a NEW TX" > A/a' 'echo "a longer text than before" > A/a' 'echo less > A/a' ': > A/a' 'chmod 600 A/a' 'chmod 755 A/a' 'touch -d "2020-01-02 03:04:05" A/a' \
+    'python3 -I -c "import os; os.setxattr(\"A/a\", \"user.k\", b\"new\")"' 'python3 -I -c "import os; os.removexattr(\"A/a\", \"user.old\")"' 'chmod 600 A/a; echo private > A/a'; do
+    begun python3 -I -c 'import os; os.setxattr("A/a", "user.old", b"old")' && ln T/a O/a && looks O > O.was && eval "$what" && expect 0 $B push A && asis "$how" "$what" || return 1
+  done
+  # (an empty one that gets content; a group of three with a fourth name outside: the three are one file again; and a whole copy made of links)
+  begun touch A/b && ln T/b O/b && looks O > O.was && echo "not empty" > A/b && expect 0 $B push A && asis "$how" "an empty file" || return 1
+  begun three && ln T/b O/a && looks O > O.was && echo "a NEW TX" > A/a && expect 0 $B push A && asis "$how" "a group of three" || return 1
+  begun three && ln T/b O/a && looks O > O.was && chmod 600 A/a && expect 0 $B push A && asis "$how" "a group of three, its mode" || return 1
+  begun three && cp -al T O/T && looks O > O.was && echo "a NEW TX" > A/a && echo new > A/d/k && expect 0 $B push A && asis "$how" "cp -al" || return 1
+  # (of two that the version links, one is another file here, and the other has a name outside)
+  begun ln A/a A/b && cp -p T/b T/n && mv T/n T/b && ln T/a O/a && looks O > O.was && echo "a NEW TX" > A/a && expect 0 $B push A && asis "$how" "one of the group is another file" || return 1
+  # (two files here that are one, with a third name outside)
+  begun twice && ln -f T/a T/b && ln T/a O/a && looks O > O.was && echo "a NEW TX" > A/a && chmod 600 A/b && expect 0 $B push A && asis "$how" "two, and one outside" || return 1
+}
+large() { python3 -I -c 'import random, sys; random.seed(int(sys.argv[1])); sys.stdout.buffer.write(random.randbytes(int(sys.argv[2])))' "$1" "$2"; }
+part() { printf changed | dd "of=$1" bs=1 "seek=$2" conv=notrunc 2> /dev/null; }
+itemhl3() { # large files: a part changes, one gets longer, shorter; many small ones at the same time; parts that two of them share; one with holes
+  local how
+  many() { rm -rf A/many; mkdir A/many; local k; for k in $(seq 60); do large $k 70000 > A/many/$k; done; large 7 9000000 > A/b; { large 8 3000000; head -c 5000000 /dev/zero; large 9 3000000; } > A/c; }
+  for how in "pull --to T" "sync T"; do
+    begun many && cp -al T O/T && looks O > O.was || return 1
+    part A/b 5000000; part A/c 1000000; for k in $(seq 2 60); do part A/many/$k 60000; done; { cat A/b; cat A/many/1; } > A/a; cp A/b A/many/b; expect 0 $B push A && asis "$how" "parts of large files" || return 1
+    rm -rf O/T; cp -al T O/T; looks O > O.was; truncate -s 100 A/a; truncate -s 4000000 A/b; large 10 2000000 >> A/c; expect 0 $B push A && asis "$how" "large files, longer and shorter" || return 1
+    [ "$(stat -c %b T/c)" -lt "$((10000000 / 512 + 1500))" ] || { stat T/c; fail "$how: the holes took room"; return 1; }
+    rm -rf O/T; cp -al T O/T; looks O > O.was; chmod 600 A/c; expect 0 $B push A && asis "$how" "the mode of a large file" && [ "$(stat -c %b T/c)" -lt "$((10000000 / 512 + 1500))" ] || { stat T/c; fail "$how: the holes took room, the mode alone"; return 1; }
+  done
+}
+itemhl4() { # what has no other name than those that the version gives it is written where it is, and needs no more room: a file with one, and a group. On a
+            # disk that just fits, too, when a pull was cut off in the middle of them. And a file that is the same in all isn't touched, whatever names it has
+  local was how
+  begun three && was=$(stat -c %i T/a) && echo "a NEW TX" > A/a && echo new > A/x && chmod 600 A/a && expect 0 $B push A && looks O > O.was && set -- "$(stat -c %i T/x)" && asis "pull --to T" "a group" && [ "$(stat -c '%i %h' T/a T/b T/c T/x | xargs)" = "$was 3 $was 3 $was 3 $1 1" ] || { stat -c '%i %h %n' T/*; fail "made anew without need"; return 1; }
+  begun twice && ln -f T/a T/b && ln T/a O/a && was=$(stat -c '%i %z' T/a) && echo new > A/x && expect 0 $B push A && expect 0 $B --json pull --to T && [ "$(stat -c '%i %z' T/a)" = "$was" ] && [ "$(stat -c %h T/b)" = 3 ] || { stat T/a; fail "touched without need"; return 1; }
+  # (a path of the volume too, and one file alone, which is asked for its content and gets what differs)
+  rm -rf A/p; mkdir A/p; echo one > A/p/a; echo one > A/p/b; expect 0 $B push A && expect 0 $B pull p --to T3 && ln T3/a O/p && was=$(stat -c %i T3/a) && echo two > A/p/b && expect 0 $B push A && expect 0 $B --json pull p --to T3 && [ "$(stat -c '%i %h' T3/a) $(cat T3/b)" = "$was 2 two" ] && expect 0 $B --json pull p/a --to T3 && [ "$(stat -c '%i %h' T3/a)" = "$was 2" ] || { stat T3/a; fail "a path, or one file: made anew without need"; return 1; }
+  rm -rf A/p
+  # (an empty one, too)
+  begun touch A/b && ln T/b O/b && was=$(stat -c '%i %z' T/b) && echo newer > A/x && expect 0 $B push A && expect 0 $B --json pull --to T && [ "$(stat -c '%i %z' T/b)" = "$was" ] || { stat T/b; fail "an empty file touched without need"; return 1; }
+  canmount || return 78
+  for how in "" "ln A/a A/b"; do
+    rm -f A/b A/c; large 20 9000000 > A/a; eval "$how"; expect 0 $B push A && tmpdisk size=10m && expect 0 $B pull --to disk/T --no-space-check && python3 -I -c 'import sys
+with open("disk/T/a", "r+b") as f: f.seek(4000000); f.write(b"\0" * 5000000)' && expect 0 $B --json pull --to disk/T --no-space-check && diff <(looks A) <(looks disk/T) || { cat out.txt err.txt; df disk; nomore; fail "a file that was half there, on a disk that just fits ($how)"; return 1; }
+    fallocate -p -o 4000000 -l 5000000 disk/T/a && expect 0 $B --json pull --to disk/T --no-space-check && diff <(looks A) <(looks disk/T) || { cat out.txt err.txt; df disk; nomore; fail "a file that was half there with a hole, on a disk that just fits ($how)"; return 1; }
+  done
+  nomore
+}
+itemhl5() { # no room for a file that has to be made anew: the pull ends, the old file is whole with all its names, and nothing lies beside it
+  canmount || return 77
+  local bad; bad() { cat out.txt err.txt; df disk; ls -laR disk | tail -n 20; nomore; fail "$1"; return 1; }
+  rm -f A/a; large 20 9000000 > A/a; expect 0 $B push A && tmpdisk size=20m && expect 0 $B pull --to disk/T && mkdir disk/O && ln disk/T/a disk/O/a && looks disk > was.txt || { nomore; return 1; }
+  # (known before it begins, when content changes: what is reused of the old one takes room as well)
+  part A/a 5000000; expect 0 $B push A && expect 1 $B --json pull --to disk/T && [ -n "$(jget out.txt too_big)" ] && diff was.txt <(looks disk) || { bad "a part of it changed"; return 1; }
+  expect 0 $B --json pull --to disk/T --plan && [ -n "$(jget out.txt too_big)" ] || { bad "the plan says nothing"; return 1; }
+  large 20 9000000 > A/a; chmod 600 A/a; touch -d "2021-01-02 03:04:05" A/a; expect 0 $B push A && head -c 5m /dev/zero > disk/fill && expect 1 $B --json pull --to disk/T && rm disk/fill && [ "$(jget out.txt error)" = disk-full ] && grep -q "\ba\b" err.txt && diff was.txt <(looks disk) || { bad "its mode"; return 1; }
+  # (with room)
+  sudo -n mount -o remount,size=40m disk && expect 0 $B --json pull --to disk/T && diff <(looks A) <(looks disk/T) && [ "$(looks disk/O)" = "$(grep '^O/' was.txt | sed 's,O/a,a,g')" ] || { bad "with room"; return 1; }
+  nomore
+}
+# known FOLDER: a cache of its own that has the version's folders, so that what a pull into FOLDER still reads is content
+known() { rm -rf cache; expect 0 env XDG_CACHE_HOME="$PWD/cache" $SBH pull --to "$1" --plan; }
+# killwhile COMMAND...: it is killed as soon as it waits for the relay
+killwhile() { local n p; n=$(cat denier.held 2> /dev/null | wc -l); SBCLOUD_CREDS=deny.creds "$@" > k.txt 2>&1 & p=$!
+  for _ in $(seq 300); do [ "$(cat denier.held 2> /dev/null | wc -l)" -gt "$n" ] && break; sleep 0.1; done; sleep 1; kill -0 $p 2> /dev/null || { cat k.txt; fail "$*: it had ended"; return 1; }; kill -9 $p; wait $p 2> /dev/null; true; }
+itemhl6() { # a pull that is killed in the middle of a large file leaves no name that the version doesn't have (Linux), the other name has the old content, and the next
+            # pull goes through: for a file that is made anew, and for one that is written where it is. And killed while it links files
+  needhooks || return 1
+  [ "$(uname)" = Linux ] || { echo "(hl6) skipped: Linux"; return 77; }
+  local k
+  : > A/b; begun eval 'large 20 9000000 > A/a' && ln T/a O/a && looks O > O.was && { large 21 9000000 | cat - A/x > A/a; } && expect 0 $B push A || return 1
+  WHERE='/repo/data/[0-9a-f]' HOLD=4 denier r 9999 || return 1
+  known T && XDG_CACHE_HOME=$PWD/cache killwhile $SBH pull --to T && [ -z "$(find T -name '.rustic*')" ] && [ "$(looks O)" = "$(cat O.was)" ] && [ "$(looks T | grep '^a ')" = "$(grep '^a ' O.was)" ] || { kill $DENIER; ls -la T O; fail "killed while a file was made anew"; return 1; }
+  asis "pull --to T" "after a killed one" || { kill $DENIER; return 1; }
+  rm -rf T; known T && XDG_CACHE_HOME=$PWD/cache killwhile $SBH pull --to T; kill $DENIER
+  [ -d T ] || { fail "killed before it began"; return 1; }
+  asis "pull --to T" "after a killed first one" || return 1
+  mkdir A/l; for k in $(seq 1500); do echo $k > A/l/$k.a; ln A/l/$k.a A/l/$k.b; done; expect 0 $B push A || return 1
+  for k in 1 2 3 4 5 6; do
+    rm -rf T; python3 -I - $B pull --to T <<'PYK'
+import os, signal, subprocess, sys
+p = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while p.poll() is None:
+    try:
+        if os.stat("T/l/700.a").st_nlink > 1: p.send_signal(signal.SIGKILL); break
+    except OSError: pass
+p.wait()
+PYK
+    [ "$(find T/l -links 1 -name '*.a' | wc -l)" -gt 0 ] && [ "$(find T/l -links 2 -name '*.a' | wc -l)" -gt 0 ] && break
+    [ $k != 6 ] || { fail "never killed while it linked"; return 1; }
+  done
+  echo "(hl6) killed while it linked: $(find T/l -links 2 -name '*.a' | wc -l) of 1500"
+  asis "pull --to T" "after one that was killed while it linked"
+}
+itemhl7() { # a file that gets another name while a pull waits for its content: nothing is written into it, the pull ends and names it
+  needhooks || return 1
+  begun eval 'large 20 9000000 > A/a' && large 21 9000000 > A/a && expect 0 $B push A && WHERE='/repo/data/[0-9a-f]' HOLD=4 denier r 9999 || return 1
+  local rc p; known T || return 1; XDG_CACHE_HOME=$PWD/cache SBCLOUD_CREDS=deny.creds $SBH --json pull --to T > out.txt 2> err.txt & p=$!
+  for _ in $(seq 300); do [ -s denier.held ] && break; sleep 0.1; done; ln T/a O/a; looks O > O.was; wait $p; rc=$?; kill $DENIER
+  [ $rc = 1 ] && grep -q "\ba\b.*another name\|another name.*\ba\b\|AnotherName" err.txt && diff O.was <(looks O) || { cat out.txt err.txt; fail "exit $rc: a name made meanwhile"; return 1; }
+  asis "pull --to T" "the next one"
+}
+itemhl8() { # a folder that has an access control list for new files, one that may not be written, one that is mounted at two places of the folder
+  local d d2
+  if command -v setfacl > /dev/null; then
+    begun touch A/b && ln T/a O/a && looks O > O.was && setfacl -d -m u:12345:rwx,g::rwx T && chmod 640 A/a && echo "a NEW TX" > A/a && touch -r T/b A/b && expect 0 $B push A && expect 0 $B --json pull --to T && [ "$(looks A)" = "$(looks T)" ] && diff O.was <(looks O) || { getfacl T T/a; diff <(looks A) <(looks T); fail "the folder's list for new files"; return 1; }
+    begun touch A/b && ln T/a O/a && looks O > O.was && setfacl -d -m u:12345:rwx,g::rwx T && chmod 640 A/a && expect 0 $B push A && expect 0 $B --json pull --to T && [ "$(looks A)" = "$(looks T)" ] && diff O.was <(looks O) || { getfacl T T/a; fail "the folder's list for new files, the mode alone"; return 1; }
+  else echo "(hl8) no setfacl here"; d=78; fi
+  if [ "$(id -u)" != 0 ]; then
+    begun true && ln T/d/k O/a && looks O > O.was && looks T > T.was && echo "a NEW TX" > A/d/k && expect 0 $B push A && chmod 555 T/d && expect 1 $B --json pull --to T && grep -q "d/k" err.txt && diff O.was <(looks O) && diff T.was <(looks T) || { chmod 755 T/d; cat out.txt err.txt; fail "a folder that may not be written"; return 1; }
+    chmod 755 T/d; asis "pull --to T" "the folder may be written" || return 1
+  fi
+  canmount || return 78
+  rm -rf T O; rm -f A/a A/b; mkdir O A/e A/m; echo "one text" > A/e/a; ln A/e/a A/m/a; expect 0 $B push A && expect 0 $B pull --to T || return 1
+  rm T/m/a; sudo -n mount --bind T/e T/m && ln T/e/a O/a && looks O > O.was && echo "a NEW TX" > A/e/a && expect 0 $B push A; $B --json pull --to T > out.txt 2> err.txt; d2=$?; diff O.was <(looks O) && [ $d2 = 0 ] && [ "$(cat T/e/a)" = "a NEW TX" ] && [ "$(stat -c %h T/e/a)" = 1 ] || { cat out.txt err.txt; sudo -n umount T/m; fail "a folder that is mounted twice: exit $d2"; return 1; }
+  sudo -n umount T/m
+  # (a file that is mounted by itself isn't a name of the folder's: the pull may end there, but nothing outside changes)
+  begun ln A/a A/b; rm T/a T/b; touch T/a; echo "one text" > O/a; ln O/a T/b; sudo -n mount --bind O/a T/a; looks O > O.was; echo "a NEW TX" > A/a; expect 0 $B push A; $B --json pull --to T > out.txt 2> err.txt; d2=$?; sudo -n umount T/a; echo "(hl8) a file mounted by itself: exit $d2"
+  diff O.was <(looks O) || { cat out.txt err.txt; fail "a file that is mounted by itself"; return 1; }
+  return ${d:-0}
+}
+itemhl9() { # a filesystem that has no files without a name (bindfs): the same, and a pull that ends early removes what it began
+  canmount && command -v bindfs > /dev/null || { echo "(hl9) skipped: needs bindfs"; return 77; }
+  needhooks || return 1
+  local rc bad; bad() { cat out.txt err.txt; ls -la disk/T; fusermount -u disk; fail "$1"; return 1; }
+  mkdir -p disk real; bindfs --no-allow-other real disk && mkdir disk/O || return 1
+  python3 -I -c 'import os, sys
+try: os.open("disk", os.O_TMPFILE | os.O_RDWR); sys.exit(1)
+except OSError: pass' || { bad "it has files without a name"; return 1; }
+  rm -f A/a; large 20 9000000 > A/a; echo "one text" > A/b; expect 0 $B push A && expect 0 $B pull --to disk/T && ln disk/T/a disk/O/a && ln disk/T/b disk/O/b && looks disk/O > O.was && part A/a 5000000 && chmod 600 A/b && expect 0 $B push A || { bad begun; return 1; }
+  WHERE='/repo/data/[0-9a-f]' denier r 1 || { bad relay; return 1; }
+  known disk/T && XDG_CACHE_HOME=$PWD/cache SBCLOUD_CREDS=deny.creds $SBH --json pull --to disk/T > out.txt 2> err.txt; rc=$?; kill $DENIER
+  [ $rc != 0 ] && [ -z "$(find disk -name '.rustic*')" ] && diff O.was <(looks disk/O) && [ "$(looks disk/T | grep '^a ')" = "$(grep '^a ' O.was)" ] || { bad "a refused read: exit $rc"; return 1; }
+  expect 0 $B --json pull --to disk/T && diff <(looks A) <(looks disk/T) && diff O.was <(looks disk/O) && [ -z "$(find disk -name '.rustic*')" ] || { bad "the pull"; return 1; }
+  fusermount -u disk
+}
+itemhl12() { # a disk that fails while a file is made anew: the pull ends with `not-on-disk`, the old file is whole with both names, nothing lies beside it, and the next
+             # pull there ends so as well. And one that turns out to be full only when the file is written out: `disk-full`. (Devices of their own)
+  canmount && sudo -n dmsetup version > /dev/null 2>&1 && sudo -n losetup -f > /dev/null 2>&1 && { sudo -n modprobe dm-flakey 2> /dev/null; sudo -n dmsetup targets | grep -q flakey; } || { echo "(hl12) needs sudo, losetup, dmsetup and dm-flakey: skipped"; return 77; }
+  local n=hl12-$$ l z what rc
+  off() { mountpoint -q disk && sudo -n umount disk; sudo -n dmsetup remove --retry "$n" 2> /dev/null; sudo -n losetup -d "$l"; }
+  bad() { cat out.txt err.txt; ls -la disk/T disk/O; fail "$1"; off; }
+  for what in "large 31 3000000 > A/a" "chmod 600 A/a"; do
+    rm -rf A/a; large 30 3000000 > A/a; expect 0 $B push A || return 1
+    rm -f img; truncate -s 60M img; mkdir -p disk; l=$(sudo -n losetup -f --show img) && z=$(sudo -n blockdev --getsz "$l") && echo "0 $z flakey $l 0 1 0" | sudo -n dmsetup create "$n" && sudo -n mkfs.ext4 -q -O ^has_journal -E "root_owner=$(id -u):$(id -g)" "/dev/mapper/$n" && sudo -n mount "/dev/mapper/$n" disk || { off; fail "no disk"; return 1; }
+    expect 0 $B pull --to disk/T && mkdir disk/O && ln disk/T/a disk/O/a && sync -f disk && looks disk > was.txt && eval "$what" && expect 0 $B push A || { bad "before it"; return 1; }
+    echo "0 $z flakey $l 0 0 1 1 error_writes" | sudo -n dmsetup reload "$n" && sudo -n dmsetup suspend --nolockfs --noflush "$n" && sudo -n dmsetup resume "$n" || { bad "the disk goes on"; return 1; }
+    $B --json pull --to disk/T > out.txt 2> err.txt; rc=$?
+    [ $rc = 1 ] && [ "$(jget out.txt error)" = not-on-disk ] && diff was.txt <(looks disk) || { bad "$what, on a disk that fails: exit $rc"; return 1; }
+    $B --json pull --to disk/T > out.txt 2> err.txt; rc=$?; [ $rc = 1 ] && [ "$(jget out.txt error)" = not-on-disk ] || { bad "$what, the next pull there: exit $rc"; return 1; }
+    off
+  done
+  # (a disk that lies on one with less room than it has: it hears of that when it writes. Few inodes: the system fills their tables afterwards, and that would take the room)
+  local under=$PWD/under; off() { mountpoint -q disk && sudo -n umount disk; sudo -n losetup -d "$l"; sudo -n umount "$under"; }
+  rm -rf A/a; large 30 3000000 > A/a; expect 0 $B push A && mkdir -p "$under" && sudo -n mount -t tmpfs -o "size=8m,uid=$(id -u)" tmpfs "$under" && truncate -s 200M "$under/img" && l=$(sudo -n losetup -f --show "$under/img") && sudo -n mkfs.ext4 -q -O ^has_journal -N 128 -E "root_owner=$(id -u):$(id -g)" "$l" && sudo -n mount "$l" disk || { off; fail "no disk on a small one"; return 1; }
+  expect 0 $B pull --to disk/T && mkdir disk/O && ln disk/T/a disk/O/a && sync -f disk && looks disk > was.txt && large 31 3000000 > A/a && large 32 3000000 >> A/a && expect 0 $B push A || { bad "before that"; return 1; }
+  $B --json pull --to disk/T > out.txt 2> err.txt; rc=$?; [ $rc = 1 ] && [ "$(jget out.txt error)" = disk-full ] && diff was.txt <(looks disk) || { df "$under" disk; bad "a disk on a full one: exit $rc"; return 1; }
+  off
+}
+itemhl13() { # a file that is saved while a pull makes it anew keeps what was saved: the pull ends and names it, and the next one goes on as with any change here
+  needhooks || return 1
+  local rc p
+  begun eval 'large 20 9000000 > A/a' && ln T/a O/a && large 21 9000000 > A/a && expect 0 $B push A && WHERE='/repo/data/[0-9a-f]' HOLD=4 denier r 9999 && known T || return 1
+  XDG_CACHE_HOME=$PWD/cache SBCLOUD_CREDS=deny.creds $SBH --json pull --to T > out.txt 2> err.txt & p=$!
+  for _ in $(seq 300); do [ -s denier.held ] && break; sleep 0.1; done; sleep 1; echo saved > T/n; mv T/n T/a; looks O > O.was; wait $p; rc=$?; kill $DENIER
+  [ $rc = 1 ] && [ "$(cat T/a)" = saved ] && grep -q "\ba\b" err.txt && diff O.was <(looks O) && [ -z "$(find T -name '.rustic*')" ] || { cat out.txt err.txt; ls -la T; fail "saved meanwhile: exit $rc"; return 1; }
+  asis "pull --to T" "the next one"
+}
 itemln5() { # the three numbers, for files that aren't this user's: a mode for one among many; an entry that lacks all three; words for both
   canmount && [ "$(id -u)" != 0 ] || return 77
   local n
@@ -10960,7 +11172,7 @@ for ITEM in $XFAIL; do
   cd "$ROOT"
 done
 
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   case $rc in
@@ -10972,4 +11184,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb})"

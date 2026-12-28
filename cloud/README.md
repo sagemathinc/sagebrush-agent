@@ -114,8 +114,21 @@ doesn't let this user make (mostly only the superuser may, and in a container of
 they aren't counted: a push doesn't store those of the volume's top folder. The next push of that folder stores it as it is then: without what couldn't be set, and without those device files.
 A pull also ends when it reaches an entry of another kind than the version has at that place. What it wrote before stays, so the folder is part old,
 part new until a pull goes through. When the system didn't let it write, give yourself write permission on the folder that the error names, then
-pull again. A `.rustic-<pid>-<n>` in the folder is left from a pull that was killed while it replaced a link: it may be deleted, but only when no pull is
+pull again. A `.rustic-<pid>-<n>` in the folder is left from a pull that was killed while it replaced a link or a file (see below): it may be deleted, but only when no pull is
 running in that folder.
+
+**Files with more than one name** (hard links). What a pull changes of a file, no other name of it gets: neither one outside of the folder, in a backup made
+with `cp -al`, say, nor one inside that the version has as a file of its own. A file whose content, permissions, attributes or time have to
+change is made anew beside the old one and then put in its place, so the other names keep the old file; what the version has as one file is one file
+again afterwards. Only a file that has just the names that the version gives it, and that this pull restores, is written where it is. So:
+
+- It takes the file's whole size in room, also when only its permissions change. When its content changes, that is counted before the pull begins; else a disk without room ends the pull with `disk-full`, and the old file is whole.
+- Files that a tool here has linked to save room come apart when the version has them different, if only in their times.
+- The folder that the file lies in has to be writable for you, and the new file is yours, with your group (or the folder's, where that is set so): with permissions for the group, look at which it is.
+- When a file gets another name while a pull writes it, or is changed while it is made anew, the pull ends and names the file; pull again.
+- On Linux the new file has no name before it is whole, so a pull that is killed leaves nothing of it, but for the moment in which it gets its place. On a
+  filesystem that has no such files (some network ones), and on other systems, it is called `.rustic-<pid>-<n>` from the beginning.
+- When a pull is killed before it has set the permissions, the new file is readable for you alone. The next pull sets them.
 
 A disk that has become read-only while the command ran counts as one with an error, whatever it answers. The system tells of an error once, so the
 folder is marked in `~/.sb-cloud`, and stays so whatever its disk answers later: `sync`, and a `pull` into it, stop with `not-on-disk` as well and

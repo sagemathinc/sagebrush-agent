@@ -125,7 +125,7 @@ again afterwards. Only a file that has just the names that the version gives it,
 - It takes the file's whole size in room, also when only its permissions change. When its content changes, that is counted before the pull begins; else a disk without room ends the pull with `disk-full`, and the old file is whole.
 - Files that a tool here has linked to save room come apart when the version has them different, if only in their times.
 - The folder that the file lies in has to be writable for you, and the new file is yours, with your group (or the folder's, where that is set so): with permissions for the group, look at which it is.
-- When a file gets another name while a pull writes it, or is changed while it is made anew, the pull ends and names the file; pull again.
+- When a file gets another name while a pull writes it, or is changed before the new one has its place, the pull ends and names the file; pull again.
 - On Linux the new file has no name before it is whole, so a pull that is killed leaves nothing of it, but for the moment in which it gets its place. On a
   filesystem that has no such files (some network ones), and on other systems, it is called `.rustic-<pid>-<n>` from the beginning.
 - When a pull is killed before it has set the permissions, the new file is readable for you alone. The next pull sets them.
@@ -259,7 +259,8 @@ the folder had files and HEAD has moved since it was last synced, files that wer
 again before a `sync`. A `pull` that fails before it writes leaves the folder as it was, its missing files too. Neither `pull` nor `sync`
 makes a folder inside one of the same volume that is gone and had files, since that would make the gone one too (exit 1, `folder-gone`): pull
 into another place, or get that one back. While a pull writes there is no protection against other programs: don't change files in a folder
-that a pull is writing.
+that a pull is writing. It looks at each file just before it first writes to it: when that was saved since the pull compared it with the version, the pull leaves it
+as it is, ends with exit 1 and names it. A file that you save after that, while it is being written, can end as a mixture of both.
 
 **Two pulls at once, one into a folder inside the other's**, of the same volume or of two: when the outer one removes files (`--delete`, or
 a `sync` or `push --keep-both` that takes in what others pushed), the two are never both let through, since it could remove what the inner one has just

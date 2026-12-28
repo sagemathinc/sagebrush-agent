@@ -5882,6 +5882,9 @@ fn push_held(s: &Session, here: &MadeDir, plan: bool, force: bool, hash: bool, o
             short(&hh.snapshot), hh.generation, hh.host, dir.display(), base.as_deref().map(short).unwrap_or("nothing"),
             dir.display()))));
     }
+    if check_place(s, dir, None, base.as_deref(), out)? {
+        return Ok(Ok(()));
+    }
     check_empty(s, dir, hs.as_deref(), VOL, None, out)?;
     // (--plan: a dry run only. A real push reads the folder once, not twice: its own summary is the report)
     if plan {
@@ -6045,6 +6048,10 @@ enum NoFiles {
     Removed(PathBuf),
     /// An empty one, with --fail-on-empty
     Empty(PathBuf),
+    /// The same, of one that records no version that it matched: what it had can't be told
+    EmptyNoBase { dir: PathBuf, from: Option<String> },
+    /// The same, where an earlier push left a note that can't be used, for this reason: it may be of another folder
+    EmptyNoted { dir: PathBuf, note: PathBuf, why: String },
     /// An empty one in the place of the one the command worked on, with --fail-on-empty
     Swapped(PathBuf),
 }
@@ -6053,7 +6060,7 @@ impl NoFiles {
     fn kind(&self) -> &'static str {
         match self {
             NoFiles::Gone { .. } | NoFiles::GoneNoBase(_) | NoFiles::Removed(_) => "folder-gone",
-            NoFiles::Empty(_) | NoFiles::Swapped(_) => "empty-folder",
+            NoFiles::Empty(_) | NoFiles::EmptyNoBase { .. } | NoFiles::EmptyNoted { .. } | NoFiles::Swapped(_) => "empty-folder",
         }
     }
 }
@@ -6074,6 +6081,14 @@ impl std::fmt::Display for NoFiles {
             NoFiles::Removed(d) => write!(f, "{} was removed while it was read", d.display()),
             NoFiles::Empty(d) => write!(f, "{} is empty, and the version it would replace has files: nothing was committed \
                 (--fail-on-empty). Is its disk mounted?", d.display()),
+            NoFiles::EmptyNoBase { dir, from } => {
+                let (d, from) = (dir.display(), from.as_ref().map(|p| format!("{p} ")).unwrap_or_default());
+                write!(f, "{d} was synced here before and is empty, and HEAD has files there. Which version it last matched isn't \
+                    known for sure, so neither is which files were its: nothing was done (--fail-on-empty). If its disk isn't mounted, \
+                    mount it. To get the files back there: `sb-cloud pull {from}--to {d}`")
+            }
+            NoFiles::EmptyNoted { dir, note, why } => write!(f, "{} is empty, and what an earlier push from there noted ({}) {why}, so whether this is \
+                the folder that was pushed can't be told: nothing was done (--fail-on-empty). If its disk isn't mounted, mount it", dir.display(), note.display()),
             NoFiles::Swapped(d) => write!(f, "{0} was replaced meanwhile by an empty folder, which isn't recorded as synced \
                 (--fail-on-empty). If its disk isn't mounted any more, mount it, then sync: until then, `sync {0}` without \
                 --fail-on-empty can take all its files as deleted", d.display()),
@@ -6140,6 +6155,36 @@ fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Op
         out.put("emptied", true);
     }
     Ok(())
+}
+
+/// With --fail-on-empty, whether the empty `dir` is the place of a folder that was synced here and records no version that it matched
+/// (a push that couldn't be recorded took it out, say: [`lose_base`], or its first pull was cut off: [`put_aside`]), or of one that a push noted ([`Publishing`]) and that isn't this one.
+/// It would be recorded in that one's place, filled now or later, and the disk, once it is mounted again, would have the state of what
+/// was filled in there. So this refuses it, as [`gone`] does one that isn't there; true: HEAD has no files for it either, so there is
+/// nothing to do, and nothing is recorded. A note that can't be used refuses in any case. `base`: the version it is recorded with, `prefix`: a sub-path folder's place in the volume.
+fn check_place(s: &Session, dir: &Path, prefix: Option<&str>, base: Option<&str>, out: &mut Out) -> Result<bool> {
+    if !fail_on_empty() || !is_empty(dir) {
+        return Ok(false);
+    }
+    // (one that can't be read may be of another folder: a push with --force goes on past it, see `settle`)
+    let note = note_path(s.c, dir);
+    let noted = match read_note(&note) {
+        Ok(noted) => noted.is_some_and(|n| which(dir).ok() != Some(n.is)),
+        Err(e) => return Err(NoFiles::EmptyNoted { dir: dir.to_path_buf(), note, why: e.to_string() }.into()),
+    };
+    // (an entry that a pull has set aside too: when it was cut off, the disk has some of the files, and what it lacks would count as deleted)
+    if !noted && (base.is_some() || raw_state(s.c, dir)?.is_none()) {
+        return Ok(false);
+    }
+    let Some(head) = &s.head()?.head else { return Ok(false) };
+    let root = prefix.map_or_else(|| VOL.to_string(), |p| format!("{VOL}/{p}"));
+    if with_trees!(s, r => has_entries(r, &head.snapshot, &root)?) {
+        return Err(NoFiles::EmptyNoBase { dir: dir.to_path_buf(), from: prefix.map(String::from) }.into());
+    }
+    out.say(format!("{} is empty, and HEAD {} (generation {}) has no files there: nothing to do", dir.display(), short(&head.snapshot), head.generation));
+    out.put("head", head);
+    out.put("unchanged", true);
+    Ok(true)
 }
 
 /// The path `dir`, which isn't there, would have (a folder's state is recorded under its canonical path): that of its
@@ -6681,6 +6726,9 @@ fn sparse_push_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
                          the old /{prefix} stays in history", short(&head.snapshot), if plan { "a push would" } else { "this push" }));
         out.put("replaces_non_directory", true);
     }
+    if check_place(s, dir, Some(prefix), Some(pb), out)? {
+        return Ok(Ok(()));
+    }
     check_empty(s, dir, Some(&head.snapshot), &root, None, out)?;
     if plan {
         mkdir_race_hook("to-plan", dir);
@@ -6806,6 +6854,9 @@ fn sparse_sync_held(s: &Session, here: &MadeDir, prefix: &str, pb: &str, plan: b
     let head = s.head()?.head.clone().ok_or_else(|| anyhow!("nothing pushed yet"))?;
     // (before it is compared with, or recorded as what the folder matches)
     refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
+    if check_place(s, dir, Some(prefix), Some(pb), out)? {
+        return Ok(Ok(()));
+    }
     let (theirs, mine) = with_trees!(s, r => (subtree_at(r, &head.snapshot, &root)?, subtree_at(r, pb, &root)?));
     if let Some((false, _, _)) = theirs {
         return Ok(Err(Both(None, format!(
@@ -7310,7 +7361,7 @@ fn stopped_by(e: &anyhow::Error) -> Option<String> {
 ///
 /// For a plan (`plan`: see [`plan_of`]) also when it ends well: what it says is of a folder that isn't there any more.
 fn stopped<E: Into<String>>(c: &Conf, here: &MadeDir, rel: &str, plan: Option<PlanOf>, done: Result<Result<(), E>>) -> Result<Result<(), E>> {
-    let said = |e: &anyhow::Error| e.is::<Another>() || e.is::<Replaced>() || matches!(e.downcast_ref(), Some(NoFiles::Empty(_) | NoFiles::Swapped(_)));
+    let said = |e: &anyhow::Error| e.is::<Another>() || e.is::<Replaced>() || matches!(e.downcast_ref(), Some(NoFiles::Empty(_) | NoFiles::EmptyNoBase { .. } | NoFiles::EmptyNoted { .. } | NoFiles::Swapped(_)));
     if plan.is_none() && matches!(&done, Ok(Ok(()))) || matches!(&done, Err(e) if said(e)) {
         return done;
     }
@@ -8085,6 +8136,9 @@ fn sync_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, out: &mut Out)
     // ("up to date" with a failed push's snapshot would be wrong: exit 5, as any other command on it)
     refuse_incomplete_ids(s, Some(&head.snapshot), None)?;
     let base = base_of(s.c, dir);
+    if check_place(s, dir, None, base.as_deref(), out)? {
+        return Ok(Ok(()));
+    }
     if base.as_deref() == Some(head.snapshot.as_str()) {
         let same = unchanged_since(s, dir, &head.snapshot, hash, out)?;
         compared()?;
@@ -9033,6 +9087,9 @@ fn merge_held(s: &Session, here: &MadeDir, plan: bool, hash: bool, require_clean
     let head = s.head()?.head.clone();
     let base = base_of(s.c, dir);
     let Some(head) = head else { return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(MergeStop::Stale)); };
+    if check_place(s, dir, None, base.as_deref(), out)? {
+        return Ok(Ok(()));
+    }
     if base.as_deref() == Some(head.snapshot.as_str()) {
         // (HEAD hasn't moved: a plain push)
         return Ok(push(s, dir, Some(here).filter(|_| !plan), plan, false, hash, out)?.map_err(MergeStop::Stale));

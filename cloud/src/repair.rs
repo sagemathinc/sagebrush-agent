@@ -34,6 +34,7 @@
 //!   depth of every snapshot, so it never goes back below what a folder or a record saw.
 
 use super::*;
+use crate::refusal::Cause;
 use std::collections::BTreeSet;
 
 /// A HEAD problem: exit 5, which the hub keys on to run `repair-head`.
@@ -728,8 +729,12 @@ fn covering_index(s: &Session, scan: &IndexScan, intact: &[String], snaps: &[Sna
         if !needed.insert(t.to_hex().to_string()) {
             continue;
         }
-        let tree = trees_repo.get_tree(&t)
-            .map_err(|e| damaged(format!("a snapshot's tree {} can't be read ({e}); nothing was written", short(&t.to_hex()))))?;
+        let tree = trees_repo.get_tree(&t).map_err(|e| {
+            let what = format!("a snapshot's tree {} can't be read ({e}); nothing was written. Run it again; \
+                one that never reads is for a person to look at", short(&t.to_hex()));
+            // (a read that the storage refused says nothing about the tree)
+            if e.by().is_some() { prune::stop_for("read-failed", &e, what) } else { damaged(what) }
+        })?;
         for n in tree.nodes {
             if let Some(st) = n.subtree {
                 todo.push(st);
@@ -999,12 +1004,12 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     // (every snapshot: all at once, else one by one, so one that can't be read is reported, not fatal)
     let ids: Vec<String> = repo.list::<rustic_core::repofile::SnapshotId>().map_err(|e| said!(e, "listing snapshots: {e}"))?
         .map(|i| i.to_hex().to_string()).collect();
-    let mut unreadable = vec![];
+    let (mut unreadable, mut unread_by) = (vec![], vec![]);
     let snaps: Vec<SnapshotFile> = match repo.get_all_snapshots() {
         Ok(v) => v,
         Err(_) => ids.iter().filter_map(|id| match repo.get_snapshots(&[id.as_str()]) {
             Ok(mut v) => v.pop(),
-            Err(e) => { unreadable.push(serde_json::json!({"snapshot": id, "error": e.to_string()})); None }
+            Err(e) => { unreadable.push(serde_json::json!({"snapshot": id, "error": e.to_string()})); unread_by.push(e.by()); None }
         }).collect(),
     };
     for u in &unreadable {
@@ -1013,9 +1018,11 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("unreadable_snapshots", &unreadable);
     // (a snapshot file that can't be read may be the newest: no candidate is judged against what can't be seen, and
     //  its index files would drop out of the list. A forgotten one is history removed: no matter)
-    if let Some(u) = unreadable.iter().filter_map(|u| u["snapshot"].as_str()).find(|id| !forgotten.contains(id)) {
+    let unseen: Vec<_> = unreadable.iter().filter_map(|u| u["snapshot"].as_str()).zip(&unread_by).filter(|(id, _)| !forgotten.contains(id)).collect();
+    // (one that the storage refused first: that is what a person can do something about)
+    if let Some((u, by)) = unseen.iter().find(|(_, by)| by.is_some()).or(unseen.first()) {
         out.put("applied", false);
-        return Err(prune::stop_err("read-failed", format!("snapshot file {} can't be read, so whether it is newer than \
+        return Err(prune::stop_for("read-failed", *by, format!("snapshot file {} can't be read, so whether it is newer than \
             the snapshot a repair would choose can't be known: nothing was written and nothing rejected. Run it again; a \
             file that never reads is for a person to look at", short(u))));
     }
@@ -1074,6 +1081,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
     out.put("index_not_intact", &not_intact);
     let mut no_volume = BTreeSet::new();
     let mut unconfirmed = BTreeSet::new();
+    let mut root_by = BTreeMap::new();
     // (read through the intact index files only: a root they don't hold is unconfirmed, and that candidate's own
     //  verdict (judge) then says whether it is missing data or a damaged index)
     match s.c.open_uncached().and_then(|r| r.to_indexed_ids_from_ids(&intact).map_err(|e| said!(e, "{e}"))) {
@@ -1083,13 +1091,17 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                 match ix.get_tree(&x.tree) {
                     Ok(t) if t.nodes.iter().any(|n| n.is_dir() && *n.name() == *std::ffi::OsStr::new(&crate::VOL[1..])) => {}
                     Ok(_) => { no_volume.insert(id); }
-                    Err(_) => { unconfirmed.insert(id); }
+                    Err(e) => {
+                        root_by.insert(id.clone(), e.by());
+                        unconfirmed.insert(id);
+                    }
                 }
             }
         }
         Err(e) => {
             out.say(format!("the index can't be read ({e}): no snapshot can be shown to hold /volume, so none is chosen"));
             unconfirmed.extend(snaps.iter().map(|x| x.id.to_hex().to_string()));
+            root_by.extend(unconfirmed.iter().map(|id| (id.clone(), e.by())));
         }
     }
     for id in &no_volume {
@@ -1177,6 +1189,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                     prune::set_index_allow(Some(h.index.iter().cloned().collect()));
                     let v = verified(&repo, c, verify);
                     prune::set_index_allow(None);
+                    let by = crate::refusal::refused_read();
                     // (HEAD's own verify failing on a read that failed, or text not known to be deterministic, says
                     //  nothing about it: the repair stops before any other snapshot is considered. Unless the list names a
                     //  pack that is gone: reading that fails each time, and the version is judged below as every other is)
@@ -1185,7 +1198,7 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
                         if v.problem_count > 0 && !gone {
                             if let Outcome::Indeterminate(why) = classify(v, &scan) {
                                 out.put("applied", false);
-                                return Err(prune::stop_err("read-failed", format!("HEAD's snapshot {} couldn't be judged: \
+                                return Err(prune::stop_for("read-failed", &by, format!("HEAD's snapshot {} couldn't be judged: \
                                     {why}. Nothing was written and no other snapshot considered. Run it again", short(&c.id))));
                             }
                         }
@@ -1306,8 +1319,8 @@ pub(crate) fn repair_head(s: &Session, apply: bool, verify: Verify, pick: Option
             //  no proof of missing data, so the repair stops, nothing written)
             if unconfirmed.contains(&c.id) {
                 out.put("applied", false);
-                return Err(prune::stop_err("read-failed", format!("snapshot {} verifies, but its root couldn't be read to \
-                    show it holds /volume: no older snapshot is chosen over it, nothing was written and nothing rejected. \
+                return Err(prune::stop_for("read-failed", &root_by.remove(&c.id).flatten(), format!("snapshot {} verifies, but its \
+                    root couldn't be read to show it holds /volume: no older snapshot is chosen over it, nothing was written and nothing rejected. \
                     Run it again", short(&c.id))));
             }
             return Ok(Some(i));

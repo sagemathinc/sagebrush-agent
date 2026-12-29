@@ -180,7 +180,7 @@ test("cli: the pinned Claude Code gives our tool's image to the model as an imag
   const data = pic.toString("base64");
   const seen = [];
   const api = await fakeAnthropic((body) => {
-    const last = body.messages.at(-1);
+    const last = body.messages.findLast((m) => m.role === "user"); // (a system message can stand behind it: see toolResults)
     const result = Array.isArray(last?.content) ? last.content.find((c) => c.type === "tool_result") : null;
     if (result) { seen.push(result.content); return [{ type: "text", text: "a picture" }]; }
     return (body.tools ?? []).some((t) => t.name === "mcp__sagebrush__view") ? [{ type: "tool_use", name: "mcp__sagebrush__view", input: { path: "/a.png" } }] : [{ type: "text", text: "ok" }];

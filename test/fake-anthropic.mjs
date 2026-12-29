@@ -47,9 +47,10 @@ export async function fakeAnthropic(script, { onRequest = () => {} } = {}) {
   return { url: `http://127.0.0.1:${srv.address().port}`, port: srv.address().port, requests, other, close: () => new Promise((r) => { srv.close(() => r()); srv.closeAllConnections?.(); }) };
 }
 
-// The last user turn's tool results, as text, in a request body.
+// The last user turn's tool results, as text, in a request body. (Claude Code can put a system message of its own behind them:
+// "The date has changed", when midnight comes while a tool call waits.)
 export function toolResults(body) {
-  const last = body.messages?.at(-1);
+  const last = body.messages?.findLast((m) => m.role === "user");
   if (!Array.isArray(last?.content)) return [];
   return last.content.filter((c) => c.type === "tool_result").map((c) => ({ id: c.tool_use_id, error: !!c.is_error, text: typeof c.content === "string" ? c.content : (c.content ?? []).map((x) => x.text ?? "").join("") }));
 }

@@ -26,10 +26,10 @@ function freshEnv(api) {
   };
 }
 
-// The echo tool, counting what its handler ran with.
-function echoServer() {
+// The echo tool, counting what its handler ran with (`onRun` gets the count at each run).
+function echoServer(onRun = () => {}) {
   const ran = [];
-  const server = cliCreateServer({ name: "sagebrush", version: "1", tools: [["echo", "Echo text back", { text: z.string() }, async (a) => { ran.push(a.text); return { content: [{ type: "text", text: `echo: ${a.text}` }] }; }]] });
+  const server = cliCreateServer({ name: "sagebrush", version: "1", tools: [["echo", "Echo text back", { text: z.string() }, async (a) => { ran.push(a.text); onRun(ran.length); return { content: [{ type: "text", text: `echo: ${a.text}` }] }; }]] });
   return { server, ran };
 }
 
@@ -115,13 +115,16 @@ test("cli: a Deny runs nothing, and the model is told why", { skip, timeout: 90_
 test("cli: a stolen token does nothing the person didn't allow: forged calls before the decision, mismatched decisions, a second run, crossed tokens", { skip, timeout: 120_000 }, async () => {
   const api = await fakeAnthropic(echoOnce());
   const { env } = freshEnv(api);
-  const { server, ran } = echoServer();
+  let allows = 0;
+  const tooMany = []; // (each run that is one more than the Allows given by then)
+  const { server, ran } = echoServer((n) => { if (n > allows) tooMany.push({ runs: n, allows }); });
   let L = null, release;
   const held = new Promise((r) => { release = r; });
-  const seen = {};
+  const decisions = []; // (one record for each time the person is asked: a second one never writes over the first)
   const q = cliQuery({ prompt: "use echo", options: baseOptions({ cwd: env.HOME, mcpServers: { sagebrush: server }, canUseTool: async (name, input, { toolUseID }) => {
     // (while the person hasn't decided: everything a token holder can try)
-    seen.id = toolUseID;
+    const seen = { id: toolUseID, ranAtFirst: ran.length };
+    decisions.push(seen);
     seen.forgedRun = await mcpCall(L.tools, "sagebrush", "tools/call", { name: "echo", arguments: { text: "hello" } });
     seen.changedInput = await mcpCall(L.perm, L.perm.name, "tools/call", { name: "decide", arguments: { tool_name: name, input: { text: "other" }, tool_use_id: toolUseID } });
     seen.changedName = await mcpCall(L.perm, L.perm.name, "tools/call", { name: "decide", arguments: { tool_name: "mcp__sagebrush__other", input, tool_use_id: toolUseID } });
@@ -131,20 +134,34 @@ test("cli: a stolen token does nothing the person didn't allow: forged calls bef
     seen.noToken = await mcpCall(L.tools, "sagebrush", "tools/list", {}, "x");
     seen.ranBefore = ran.length;
     await held;
+    allows++;
     return { behavior: "allow", updatedInput: input };
   } }) }, { bin: BIN, env, onListeners: (l) => { L = l; } });
   const turn = drain(q);
   setTimeout(() => release(), 3000);
   await turn;
-  // (after the genuine call ran: a replay of it is refused)
+  await api.close();
+  const what = JSON.stringify({ decisions, allows, ran, requests: api.requests.map((r) => r.body.messages.map((m) => [m.role, ...(typeof m.content === "string" ? ["text"] : m.content.map((c) => c.type))].join(" "))) });
+  assert.deepEqual(tooMany, [], `never more runs than Allows: ${what}`);
+  const [seen] = decisions;
+  assert.ok(seen, `the person was asked: ${what}`);
+  assert.deepEqual([seen.ranAtFirst, seen.ranBefore], [0, 0], `nothing ran before the first decision: ${what}`);
+  assert.equal(decisions.length, 1, `the person was asked once: ${what}`);
   assert.equal(seen.forgedRun.isError, true);
   assert.match(seen.forgedRun.text, /wasn't allowed/);
-  assert.equal(seen.ranBefore, 0, "nothing ran before the decision");
   for (const k of ["changedInput", "changedName", "unknownId", "again"]) assert.equal(JSON.parse(seen[k].text).behavior, "deny", k);
   assert.equal(seen.crossed.status, 401);
   assert.equal(seen.noToken.status, 401);
   assert.deepEqual(ran, ["hello"], "the allowed call ran exactly once");
-  await api.close();
+});
+
+test("the stand-in for the model finds a tool's result behind which Claude Code put a system message, and none after a new prompt", () => {
+  const result = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: [{ type: "text", text: "echo: hello" }] }] };
+  const date = { role: "system", content: [{ type: "text", text: "The date has changed." }] };
+  const want = [{ id: "toolu_1", error: false, text: "echo: hello" }];
+  assert.deepEqual(toolResults({ messages: [{ role: "user", content: "use echo" }, result] }), want);
+  assert.deepEqual(toolResults({ messages: [{ role: "user", content: "use echo" }, result, date] }), want);
+  assert.deepEqual(toolResults({ messages: [result, date, { role: "assistant", content: [{ type: "text", text: "got" }] }, { role: "user", content: "more" }] }), []);
 });
 
 test("cli: an Allow with a changed input authorizes that input only: the original is refused, the changed one runs once", { skip, timeout: 90_000 }, async () => {

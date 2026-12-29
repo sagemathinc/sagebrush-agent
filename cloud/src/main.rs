@@ -2682,9 +2682,122 @@ struct DirId {
 }
 
 impl DirId {
-    fn is(&self, at: (u64, Option<u64>), tag: &str) -> bool {
-        at.0 == self.inode && at.1.and_then(|t| i64::try_from(t).ok()) == Some(self.born_ns) && (self.tag == tag || self.or_tag.as_deref() == Some(tag))
+    /// Whether the folder there is this one. `or`: tags that are as good as its own ([`Publishing::tags`]).
+    fn is(&self, at: (u64, Option<u64>), tag: &str, or: &[String]) -> bool {
+        same_one(&Told { inode: self.inode, born: Some(self.born_ns), tags: Some(self.tags().chain(or.iter().map(|t| &**t)).collect()), ..Default::default() }, &Now::of(at, Some(tag), None))
     }
+
+    fn tags(&self) -> impl Iterator<Item = &str> {
+        [Some(&*self.tag), self.or_tag.as_deref()].into_iter().flatten()
+    }
+}
+
+/// What was written down of a folder when something was said of it: that it has a version, say.
+#[derive(Default)]
+struct Told<'a> {
+    inode: u64,
+    born: Option<i64>,
+    /// Any of them. None: it had none, or that wasn't written down
+    tags: Option<Vec<&'a str>>,
+    /// See [`mount_of`]
+    mount: Option<&'a str>,
+}
+
+/// What is there now.
+#[derive(Default)]
+struct Now<'a> {
+    inode: u64,
+    born: Option<i64>,
+    tag: Option<&'a str>,
+    mount: Option<&'a str>,
+}
+
+impl<'a> Now<'a> {
+    fn of(at: (u64, Option<u64>), tag: Option<&'a str>, mount: Option<&'a str>) -> Self {
+        Now { inode: at.0, born: ns(at.1), tag, mount }
+    }
+}
+
+fn ns(t: Option<u64>) -> Option<i64> {
+    t.and_then(|t| i64::try_from(t).ok())
+}
+
+/// The one question for all that was written down of a folder, in an entry, a push's note or a mark: is what is there now that very one? By its number,
+/// the time it was made, and one of its tags; or, when it had no tag, the very mount it was on. (The number alone says nothing on the same mount either: a folder that is
+/// made there after this one was removed often gets it.) Whatever isn't known is no. (Elsewhere than on Linux, where there are no tags: by number and time)
+fn same_one(told: &Told<'_>, now: &Now<'_>) -> bool {
+    if cfg!(not(target_os = "linux")) {
+        return (told.inode, told.born) == (now.inode, now.born);
+    }
+    if now.inode == 0 || told.inode != now.inode || told.born.is_none() || told.born != now.born {
+        return false;
+    }
+    match &told.tags {
+        Some(tags) => now.tag.is_some_and(|tag| tags.contains(&tag)),
+        None => told.mount.is_some() && told.mount == now.mount,
+    }
+}
+
+/// The mount that the folder is on, by a number that no other mount gets until the machine is started anew, and that start. None: the system has no such numbers (Linux
+/// before 6.8); the folder is in a btrfs subvolume which isn't what is mounted: a snapshot can be put in its place there, with the same numbers, times and tags; or it is on
+/// a filesystem that can be set back while it stays mounted ([`stays`]).
+#[cfg(target_os = "linux")]
+fn mount_of(d: &MadeDir) -> Option<String> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let held = d.held.as_ref().filter(|f| stays(f))?;
+    let id = mount_at(held.as_raw_fd(), Path::new(""), true)?;
+    let dev = held.metadata().ok()?.dev();
+    for above in d.path.ancestors().skip(1) {
+        if mount_at(libc::AT_FDCWD, above, true)? != id {
+            break;
+        }
+        if std::fs::symlink_metadata(above).ok()?.dev() != dev {
+            return None;
+        }
+    }
+    Some(format!("{}:{id}", system_start()?))
+}
+#[cfg(not(target_os = "linux"))]
+fn mount_of(_: &MadeDir) -> Option<String> {
+    None
+}
+
+/// Whether the filesystem of `f` is one that nothing sets back to an older state while it is mounted: one on a disk of this machine, or in its memory. ZFS does that
+/// (`zfs rollback`), a server can for a network's, and of a program's (FUSE), an overlay (its upper layer can lie on any of these) and any other it isn't known.
+#[cfg(target_os = "linux")]
+fn stays(f: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    const EXT: u64 = 0xef53;
+    const XFS: u64 = 0x5846_5342;
+    const BTRFS: u64 = 0x9123_683e;
+    const F2FS: u64 = 0xf2f5_2010;
+    const TMPFS: u64 = 0x0102_1994;
+    // SAFETY: a zeroed statfs is valid, and the kernel writes one statfs.
+    let kind = unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        (libc::fstatfs(f.as_raw_fd(), &mut st) == 0).then_some(st.f_type as u64 & 0xffff_ffff)
+    };
+    matches!(kind, Some(EXT | XFS | BTRFS | F2FS | TMPFS))
+}
+
+/// The number of the mount that `p` is on; `unique`: one that no other gets until the machine is started anew.
+#[cfg(target_os = "linux")]
+fn mount_at(fd: std::os::fd::RawFd, p: &Path, unique: bool) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    // (libc doesn't have it: Linux 6.8)
+    const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+    // (tests only: as if the system had only the numbers that a later mount gets again)
+    if unique && cfg!(feature = "test-index-hooks") && std::env::var_os("SBCLOUD_TEST_OLD_MOUNT_IDS").is_some() {
+        return None;
+    }
+    let path = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let want = if unique { STATX_MNT_ID_UNIQUE } else { libc::STATX_MNT_ID };
+    // SAFETY: a zeroed statx is valid, the path is NUL-terminated, and the kernel writes one statx.
+    let st = unsafe {
+        let mut st: libc::statx = std::mem::zeroed();
+        (libc::statx(fd, path.as_ptr(), libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT | libc::AT_EMPTY_PATH, want, &mut st) == 0).then_some(st)
+    }?;
+    (st.stx_mask & want != 0).then_some(st.stx_mnt_id)
 }
 
 const TAG: &str = "user.sb-cloud.";
@@ -2732,7 +2845,12 @@ fn set_opened(dir: &Path, here: Option<&MadeDir>) {
     }
 }
 
-/// The folder of `dir` that this command holds, or else, from now on, the one that is there.
+/// The folder of `dir` that this command holds, or else the one that is there.
+fn held_or_there(dir: &Path) -> std::io::Result<MadeDir> {
+    opened(dir).map_or_else(|| hold_dir(dir), Ok)
+}
+
+/// The same, held from now on.
 fn open_there(dir: &Path) -> std::io::Result<MadeDir> {
     if let Some(here) = opened(dir) {
         return Ok(here);
@@ -2986,7 +3104,7 @@ static OLD_TAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 fn same_yet(here: &MadeDir, had: &FolderState, f: &FolderState) -> Option<DirId> {
     let id = had.folder.clone().filter(|_| !had.old_tag && version_of(had).is_some() && version_of(had) == version_of(f) && had.prefix == f.prefix)?;
     let tag = read_tag(here, &had.client).ok().flatten()?;
-    id.is(stat_which(here.held.as_deref(), &here.path, true).ok()?, &tag).then_some(id)
+    id.is(stat_which(here.held.as_deref(), &here.path, true).ok()?, &tag, &[]).then_some(id)
 }
 
 fn say_old_tag(dir: &Path, why: &str) {
@@ -3070,9 +3188,8 @@ fn by_entry(c: &Conf, dir: &Path, or: &[String], anew: bool, enough: bool) -> Re
         tag => tag?,
     };
     let at = which_held(dir).at("can't look at", dir)?;
-    let is = |id: &DirId, tag: &String| id.is(at, tag) || or.contains(tag) && id.is(at, &id.tag);
     match (&f.folder, tag) {
-        (Some(id), Some(tag)) if is(id, &tag) => {
+        (Some(id), Some(tag)) if id.is(at, &tag, or) => {
             set_tagged(dir, Some(tag));
             if f.old_tag && !enough {
                 // (a path's folder is refused, with the same words: `sparse_of`)
@@ -3116,7 +3233,8 @@ struct Publishing {
     /// The folder's record, once HEAD has that version. With the tag that the folder gets after this is written, and before HEAD moves: so a folder
     /// without it, an older copy, isn't taken for the one that was pushed.
     then: FolderState,
-    /// The tags with which the folder is still that of its entry `was`, as long as HEAD never had the version: the new one among them.
+    /// The tags with which the folder is still that of its entry `was`, as long as HEAD never had the version: the new one among them, but not when it
+    /// wasn't the entry's when this was written.
     #[serde(default)]
     tags: Vec<String>,
 }
@@ -3409,7 +3527,7 @@ fn not_recorded(dir: &Path, why: Option<(&'static str, String)>, out: &mut Out) 
             (_, Some(id)) => format!("The volume had no HEAD before it; the last version that was stored is {id}"),
             _ => "There was no version before it".into(),
         };
-        said.push(format!("sb-cloud: warning: the machine was started anew since that was written, or that can't be told: files that this push took from the folder can \
+        said.push(format!("sb-cloud: warning: the machine was started anew since that was written, or its disk mounted anew, or that can't be told: files that this push took from the folder can \
             be old, empty or gone. {was}"));
         let mut since = serde_json::json!({"head_before": head});
         if let (None, Some(id)) = (head, m.stored_before) {
@@ -3681,7 +3799,7 @@ fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, the
         if let (Err(e), None) = (&said, last_save()) {
             // (what this folder has is stored: a repair can make it HEAD, that of a volume that had none, say. For a merge that is the folder's
             //  own side: the merged version has others' changes too, which the folder doesn't)
-            set_mark(c, here, e, Mark::new(here, then.prefix.clone(), had_now(c, here, head)).before(then.prefix_base.as_ref().unwrap_or(&then.base)));
+            set_mark(c, here, e, Mark::new(c, here, then.prefix.clone(), had_now(c, here, head)).before(then.prefix_base.as_ref().unwrap_or(&then.base)));
         }
         let had_all = or_given_up(said.context(if last_save().is_some() { "the folder's own disk" } else { "HEAD isn't moved; nothing was committed" }))?.is_some();
         if had_all && marked.is_none() {
@@ -3697,7 +3815,7 @@ fn note_publishing(c: &Conf, here: &MadeDir, head: Option<&str>, new: &Head, the
     }
     // (HEAD's next version stands in the mark before it is HEAD: a push that is killed right after goes on from there. Nothing else of
     //  what only a push that gets to HEAD may change: see `pushed`)
-    let (next, mark) = marked.map_or_else(|| (None, Mark::new(here, then.prefix, had_now(c, here, head))), |m| (m.now.next, m.then));
+    let (next, mark) = marked.map_or_else(|| (None, Mark::new(c, here, then.prefix, had_now(c, here, head))), |m| (m.now.next, m.then));
     let mark = mark.before(&new.snapshot);
     let earlier = Mark { next, ..mark.clone() };
     test_step("mark");
@@ -3760,7 +3878,10 @@ fn note_and_tag(c: &Conf, here: &MadeDir, id: &str, generation: u64, mut then: F
             NextTag::No(_) => None,
         };
         if let Some(id) = &new {
-            tags.push(id.tag.clone());
+            // (not of a folder that isn't the entry's, an older copy of it, say: with its new tag among `tags` it would be the entry's while HEAD never
+            //  has this version, and what it lacks deleted)
+            let other = SETTLED.lock().unwrap_or_else(|e| e.into_inner()).get(&*here.path.to_string_lossy()).is_some_and(|f| f.not == Some(NotBy::Another));
+            tags.extend((!other).then(|| id.tag.clone()));
             then.folder = Some(id.clone());
         }
         let write = |then: &FolderState| note_of(c, here, id, generation, then.clone(), tags.clone()).and_then(|note| write_whole(p, &p.with_extension("publishing-tmp"), &note));
@@ -3916,7 +4037,7 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool, old_tag: bool) -> Re
         if write {
             return Err(marked(s.c, dir, mark));
         }
-        by_mark(s, dir, &mark)?;
+        by_mark(s, dir, &mark, false)?;
         return Ok(false);
     }
     let mut tags = vec![];
@@ -3963,17 +4084,19 @@ fn settle_note(s: &Session, dir: &Path, write: bool, anew: bool, tags: &mut Vec<
     //  may come back. With --fail-on-empty an empty one is the place of a disk that isn't mounted, and isn't filled: see `replaced`)
     // (nor has an older copy of that very folder, by its tag. One of the entry's is that folder too, when it was stopped before it got the new one)
     let tag = tag_there(dir, &note.then.client)?;
-    let then_has = |tag: &Option<String>| tag.as_ref().is_some_and(|tag| note.then.folder.as_ref().is_some_and(|id| id.tag == *tag || id.or_tag.as_ref() == Some(tag)));
-    let entry_has = |tag: &Option<String>| tag.as_ref().is_some_and(|tag| note.tags.contains(tag) || note.was.as_ref().and_then(|e| e.pointer("/folder/tag")).is_some_and(|t| t == tag));
-    let tagless = !cfg!(target_os = "linux");
-    if which_held(dir).ok() != Some(note.is) || !tagless && !then_has(&tag) && !entry_has(&tag) {
+    let there = which_held(dir).unwrap_or_default();
+    let is_one = |tags: Vec<&str>| same_one(&Told { inode: note.is.0, born: ns(note.is.1), tags: Some(tags), ..Default::default() }, &Now::of(there, tag.as_deref(), None));
+    let then_has = is_one(note.then.folder.iter().flat_map(|id| id.tags()).collect());
+    let entry_has = is_one(note.tags.iter().map(|t| &**t).chain(note.was.as_ref().and_then(|e| e.pointer("/folder/tag")?.as_str())).collect());
+    if !then_has && !entry_has {
         if opened(dir).is_some() || dir.exists() {
             another(dir, note.then, anew);
         }
         return Ok(true);
     }
-    // (when what the note says can't be told, a pull or a push with --force goes on: the folder is the one of the entry all the same, with a later tag)
-    if then_has(&tag) {
+    // (when what the note says can't be told, a pull or a push with --force goes on: the folder is the one of the entry all the same, with a later tag,
+    //  if it was that when it was pushed)
+    if then_has && entry_has {
         tags.extend(tag.clone());
     }
     let had = was_head(s, &note.snapshot, note.generation).with_context(|| format!("an earlier push of {} was stopped before it was recorded here, \
@@ -3994,7 +4117,7 @@ fn settle_note(s: &Session, dir: &Path, write: bool, anew: bool, tags: &mut Vec<
     };
     match had {
         // (HEAD has it, and this folder hasn't its tag: the one that was pushed got it before HEAD moved)
-        Some(true) if !tagless && !then_has(&tag) => {
+        Some(true) if !then_has => {
             another(dir, note.then, anew);
             return Ok(true);
         }
@@ -4141,6 +4264,15 @@ struct Mark {
     dir: String,
     /// As in [`Publishing`]. None: not known, so any folder at the place is taken for it.
     is: Option<(u64, Option<u64>)>,
+    /// The tag that the folder has, for the entry with the id `client`: `had` and `next` are only the versions of that very one ([`same_one`]). None: it had none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    client: String,
+    /// The mount that it was on ([`mount_of`]), while its disk was still the one that didn't say that it has the files: with another one it is as after another start of the
+    /// machine. (What marks the folder, and its pushes from then on, give it no new tag, so an older copy can have the same one: only the mount tells them apart.) None: not known
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mount: Option<String>,
     /// Which start of the machine it was ([`system_start`]). None: not known, and counts as another one.
     start: Option<String>,
     /// The path of the volume that the folder is for (None: all of it)
@@ -4174,8 +4306,29 @@ impl Was {
 }
 
 impl Mark {
-    fn new(here: &MadeDir, prefix: Option<String>, had: Option<Was>) -> Self {
-        Mark { dir: here.path.to_string_lossy().into_owned(), is: here.held.as_deref().and_then(|f| stat_which(Some(f), &here.path, true).ok()), start: system_start(), prefix, had, ..Default::default() }
+    fn new(c: &Conf, here: &MadeDir, prefix: Option<String>, had: Option<Was>) -> Self {
+        Mark { dir: here.path.to_string_lossy().into_owned(), start: system_start(), prefix, had, ..Default::default() }.of(c, here)
+    }
+
+    /// The same, of the folder `here`. (Not once the disk didn't answer in time: it isn't asked anything any more, and the mark isn't written either)
+    fn of(self, c: &Conf, here: &MadeDir) -> Self {
+        if disk_hangs() {
+            return self;
+        }
+        let entry = || load_state_at(&state_path(c)).ok()?.remove(&*here.path.to_string_lossy());
+        let client = Some(self.client.clone()).filter(|id| !id.is_empty()).or_else(|| Some(entry()?.client)).unwrap_or_default();
+        let is = here.held.as_deref().and_then(|f| stat_which(Some(f), &here.path, true).ok());
+        let tag = read_tag(here, &client).ok().flatten();
+        Mark { is, tag, client, mount: mount_of(here), ..self }
+    }
+
+    /// Whether it is of the folder that is at `dir`. (One that an earlier sb-cloud wrote doesn't say)
+    fn is_of(&self, dir: &Path) -> bool {
+        let (Some(is), Ok(here)) = (self.is, held_or_there(dir)) else { return false };
+        let tag = read_tag(&here, &self.client).ok().flatten();
+        let mount = mount_of(&here);
+        same_one(&Told { inode: is.0, born: ns(is.1), tags: self.tag.as_deref().map(|t| vec![t]), mount: self.mount.as_deref() },
+            &Now::of(stat_which(here.held.as_deref(), dir, true).unwrap_or_default(), tag.as_deref(), mount.as_deref()))
     }
 
     /// With the version `id`, which is stored and is about to be HEAD
@@ -4195,8 +4348,10 @@ impl Mark {
         self.stored.iter().any(|id| *id == v.id.to_hex().as_str()) || self.word.as_ref().is_some_and(|w| v.tags.contains(w))
     }
 
-    fn restarted(&self) -> bool {
-        self.start.is_none() || self.start != system_start()
+    /// Whether the folder can be as its disk had it, without what that didn't take, or an older copy: after another start of the machine, or on another mount; or that can't be told.
+    fn restarted(&self, dir: &Path) -> bool {
+        let anew = || self.mount.is_none() || held_or_there(dir).ok().and_then(|here| mount_of(&here)) != self.mount;
+        self.start.is_none() || self.start != system_start() || cfg!(target_os = "linux") && anew()
     }
 }
 
@@ -4259,7 +4414,7 @@ fn say_unmarked(here: &MadeDir, why: &str) {
 
 /// [`set_mark`], for a folder that is synced as its record says.
 fn distrust(c: &Conf, here: &MadeDir, e: &anyhow::Error, had: Option<Was>) {
-    set_mark(c, here, e, Mark::new(here, folder_state(c, &here.path).and_then(|f| f.prefix), had));
+    set_mark(c, here, e, Mark::new(c, here, folder_state(c, &here.path).and_then(|f| f.prefix), had));
 }
 
 /// What the folder of a push has while HEAD is `head`, by its record: whatever HEAD is, only a version that this folder matched.
@@ -4290,8 +4445,17 @@ fn going(dir: &Path) -> Option<Going> {
 }
 
 /// What the mark of `dir` says that the folder has goes in place of its record, for this command: `next` if that is HEAD, else `had`. For a
-/// path's folder, HEAD is any version that has the same at that path. Returns whether HEAD is one of the two, and whether that can be told.
-fn by_mark(s: &Session, dir: &Path, mark: &Mark) -> Result<(bool, bool)> {
+/// path's folder, HEAD is any version that has the same at that path. Returns whether HEAD is one of the two, and whether that can be told. Of a folder that isn't
+/// the one of the mark, an older copy of it, say, nothing is known, by its record neither. `given_up`: it isn't asked ([`go_by_mark`]).
+fn by_mark(s: &Session, dir: &Path, mark: &Mark, given_up: bool) -> Result<(bool, bool)> {
+    if !given_up && !mark.is_of(dir) {
+        // (without an entry the mark still knows that this is a path's: never taken for the whole volume)
+        let entry = load_state_at(&state_path(s.c))?.remove(&*dir.to_string_lossy());
+        if let Some(f) = entry.or_else(|| Some(prefix_state(mark.prefix.as_deref()?, ""))) {
+            not_by(dir, f, NotBy::Another);
+        }
+        return Ok((false, false));
+    }
     let had = match &mark.had {
         Some(Was::Version(id)) => Some(id),
         _ => None,
@@ -4337,14 +4501,17 @@ fn go_by_mark(s: &Session, dir: &Path, force: bool, merge: bool) -> Result<bool>
     // (held first, as in `settle`)
     set_opened(dir, hold_dir(dir).ok().as_ref());
     test_pause("SBCLOUD_TEST_PAUSE_MARK");
-    let Some(now) = mark_of(s.c, dir) else { return Ok(false) };
-    let (mine, known) = by_mark(s, dir, &now)?;
+    let Some(mut now) = mark_of(s.c, dir) else { return Ok(false) };
+    let restarted = now.restarted(dir);
+    // (a last save after another start of the machine: the folder is given up, as its disk has it, which can be with an older tag)
+    let given_up = restarted && last_save().is_some() && !force;
+    let same = given_up || now.is_of(dir);
+    let (mine, known) = by_mark(s, dir, &now, given_up)?;
     test_pause("SBCLOUD_TEST_PAUSE_MARK_ASKED");
-    let restarted = now.restarted();
     if !force {
         let stop = |why| Err(Unsure { dir: dir.to_path_buf(), prefix: now.prefix.clone(), why }.into());
         if !known {
-            return stop(Why::Unknown);
+            return stop(if same || now.is.is_none() { Why::Unknown } else { Why::Another });
         }
         if restarted && last_save().is_none() {
             return stop(Why::Restarted);
@@ -4357,9 +4524,12 @@ fn go_by_mark(s: &Session, dir: &Path, force: bool, merge: bool) -> Result<bool>
     let first = restarted && now.head_before.is_none();
     let head_before = now.head_before.clone().or_else(|| first.then(|| Was::at(head)));
     let stored_before = if first { last_stored(s, &now)? } else { now.stored_before.clone() };
+    if !same {
+        // (what it was noted for is another one's, and HEAD can be that very version: nothing that is written from here on says it of this folder)
+        now = Mark { had: None, next: None, ..now }.of(s.c, &open_there(dir).at("can't open", dir)?);
+    }
     let then = Mark {
         dir: dir.to_string_lossy().into_owned(),
-        is: which_held(dir).ok().or(now.is),
         prefix: now.prefix.clone().or_else(|| folder_state(s.c, dir).filter(|_| !known).and_then(|f| f.prefix)),
         had: if mine || head.is_none() { Some(Was::at(head)) } else { now.had.clone() },
         head_before: head_before.clone(),
@@ -4398,7 +4568,7 @@ fn pushed(c: &Conf, here: &MadeDir, head: &str) -> Result<()> {
         stored: vec![],
         word: None,
         ..m.then
-    })
+    }.of(c, here))
 }
 
 /// [`pushed`], once HEAD has moved: that is done, whatever becomes of this.
@@ -4434,6 +4604,8 @@ enum Why {
     Restarted,
     /// What it had isn't known
     Unknown,
+    /// It isn't the folder that the mark is of, or that can't be told
+    Another,
     /// Somebody else has pushed since: no merge with it
     Moved,
     /// This mark doesn't say which folder it is for
@@ -4601,7 +4773,8 @@ impl std::fmt::Display for Unsure {
         f.write_str(match self.why {
             Why::Whichever(_) => "",
             Why::Stands => "files there can be old, empty or gone after the machine's next start, whatever they show now",
-            Why::Restarted => "the machine was started anew since, or that can't be told, so files there can be old, empty or gone",
+            Why::Restarted => "the machine was started anew since, or its disk mounted anew, or that can't be told, so files there can be old, empty or gone",
+            Why::Another => "the folder that is there isn't known to be that one (another disk, a copy or an older state of it, one that an earlier sb-cloud wrote into, or its filesystem can't tell it from a copy), so which version it had isn't known",
             Why::Unknown => "what was noted about it can't be used, so which version the folder had isn't known",
             Why::Moved => "it isn't merged with what others have pushed since",
         })?;
@@ -4609,6 +4782,8 @@ impl std::fmt::Display for Unsure {
         match self.why {
             Why::Stands => Ok(()),
             Why::Whichever(_) => f.write_str(" (Or, if that folder is gone for good, delete that one file, and run this again)"),
+            // (a path's folder that isn't the entry's is refused with it too: see `sparse_of`)
+            Why::Another if self.prefix.is_some() => Ok(()),
             _ => write!(f, " {FORCE}"),
         }
     }
@@ -8618,7 +8793,7 @@ fn record_of(c: &Conf, here: &MadeDir, rel: &str, before: Option<&FolderState>, 
     still_there(c, here, rel, before, "filled")?;
     files_on_disk(here).inspect_err(|e| {
         let version = f.prefix_base.as_ref().unwrap_or(&f.base).clone();
-        set_mark(c, here, e, Mark::new(here, f.prefix.clone(), Some(Was::Version(version))));
+        set_mark(c, here, e, Mark::new(c, here, f.prefix.clone(), Some(Was::Version(version))));
     }).with_context(|| format!("{NOT_RECORDED}. Don't go on with it there: what was written may not be what the disk holds. \
         Pull into a new folder, on a disk that is all right"))?;
     set_state_of(c, &here.path, Some(here), f).map_err(|e| if e.is::<Other>() { replaced(c, here, rel, before) } else { e })?;
@@ -9601,9 +9776,9 @@ fn status(s: &Session, dir: Option<&Path>, hash: bool, out: &mut Out) -> Result<
         let d = std::fs::canonicalize(d).at("can't look at", d)?;
         settle(s, &d, false, false, true)?;
         if let Some(mark) = mark_of(s.c, &d) {
-            let restarted = mark.restarted();
+            let restarted = mark.restarted(&d);
             out.say(format!("folder {}  can't be synced any more: an earlier command wrote into it, and its disk didn't say that it has all of that{}", d.display(),
-                if restarted { ". The machine was started anew since, or that can't be told: files there can be old, empty or gone" } else { "" }));
+                if restarted { ". The machine was started anew since, or its disk mounted anew, or that can't be told: files there can be old, empty or gone" } else { "" }));
             out.put("not_on_disk", serde_json::json!({"restarted_since_mark": restarted}));
         }
         if let Some((prefix, pb)) = sparse_of(s, &d)? {
@@ -12474,6 +12649,7 @@ mod path_tests {
     }
 
     /// The place for a new folder that a message names isn't there, and is beside the folder, not in it.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_folder_is_told_by_all_three() {
         let id = "0123456789abcdef".repeat(2);
@@ -12482,12 +12658,21 @@ mod path_tests {
             assert!(!is_tag(&other), "{other}");
         }
         let mut is = DirId { inode: 7, born_ns: 9, tag: "new".into(), or_tag: None };
-        assert!(is.is((7, Some(9)), "new"));
+        assert!(is.is((7, Some(9)), "new", &[]));
         for (at, tag) in [((8, Some(9)), "new"), ((7, Some(8)), "new"), ((7, None), "new"), ((7, Some(u64::MAX)), "new"), ((7, Some(9)), "old"), ((7, Some(9)), "")] {
-            assert!(!is.is(at, tag), "{at:?} {tag}");
+            assert!(!is.is(at, tag, &[]), "{at:?} {tag}");
         }
         is.or_tag = Some("old".into());
-        assert!(is.is((7, Some(9)), "old") && is.is((7, Some(9)), "new") && !is.is((8, Some(9)), "old"));
+        assert!(is.is((7, Some(9)), "old", &[]) && is.is((7, Some(9)), "new", &[]) && !is.is((8, Some(9)), "old", &[]) && is.is((7, Some(9)), "noted", &["noted".into()]) && !is.is((7, Some(9)), "other", &["noted".into()]));
+        // (a mark's, where the folder had no tag: the time it was made and the very mount. A folder that was made anew on that mount can have the same number)
+        let told = |tags, mount| Told { inode: 7, born: Some(9), tags, mount };
+        let now = |born, tag, mount| Now { inode: 7, born, tag, mount };
+        assert!(same_one(&told(None, Some("b:1")), &now(Some(9), None, Some("b:1"))) && same_one(&told(None, Some("b:1")), &now(Some(9), Some("x"), Some("b:1"))));
+        assert!(!same_one(&told(None, Some("b:1")), &now(Some(8), None, Some("b:1"))) && !same_one(&told(None, Some("b:1")), &now(None, None, Some("b:1"))));
+        assert!(!same_one(&Told { born: None, ..told(None, Some("b:1")) }, &now(Some(9), None, Some("b:1"))) && !same_one(&Told { born: None, ..told(None, Some("b:1")) }, &now(None, None, Some("b:1"))));
+        assert!(!same_one(&told(None, Some("b:1")), &now(Some(9), None, Some("b:2"))) && !same_one(&told(None, None), &now(Some(9), None, None)));
+        assert!(same_one(&told(Some(vec!["t"]), None), &now(Some(9), Some("t"), None)) && !same_one(&told(Some(vec!["t"]), Some("b:1")), &now(Some(9), None, Some("b:1"))));
+        assert!(!same_one(&told(Some(vec![]), None), &now(Some(9), None, None)) && !same_one(&Told::default(), &Now::default()));
         // (an entry of an earlier version has neither field, and one written now is read as it was)
         let old: FolderState = serde_json::from_str(r#"{"base":"b","client":"c"}"#).unwrap();
         assert!(old.folder.is_none() && !old.old_tag && old.not.is_none());

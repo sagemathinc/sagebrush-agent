@@ -135,14 +135,30 @@ again afterwards. Only a file that has just the names that the version gives it,
 
 A disk that has become read-only while the command ran counts as one with an error, whatever it answers. The system tells of an error once, so the
 folder is marked in `~/.sb-cloud`, and stays so whatever its disk answers later: `sync`, and a `pull` into it, stop with `not-on-disk` as well and
-change nothing. **Go on in a new folder,** on a disk that is all right. Until the machine is started anew, `push` still brings the marked folder's
+change nothing. **Go on in a new folder,** on a disk that is all right. Until the machine is started anew, or the disk mounted anew, `push` still brings the marked folder's
 files to HEAD, time and again, as long as nobody else has pushed (else exit 3, and `--keep-both` stops with `not-on-disk`: nothing is merged with
-such a folder). It ends with 0 then, and says with `not_recorded` that the folder isn't recorded as having that version. After a new start (or when
+such a folder). It ends with 0 then, and says with `not_recorded` that the folder isn't recorded as having that version. After a new start or a new mount (or when
 that can't be told) a push stops with `not-on-disk` too, and so does everything when the mark is damaged. `--force` makes the folder's files HEAD
 as they are, in all these cases: it is for somebody who has looked at them (and asks for `--delete-from-head=N` when files of HEAD aren't there, see below). After a new start that counts for the pushes after it only once HEAD
 has moved: one that is refused or killed before that, or just after, or that can't note it then (a warning says so), leaves the mark as it was, and
 the next push asks for `--force` once more. `status` says that a folder is marked, and `status --json` has
 `not_on_disk: {"restarted_since_mark": true | false}`.
+
+**The mark is for that very folder,** as its record is (see "Which folder it is" below): for any other at its path, an older copy of it, say, nothing
+that the mark or the record knows counts, and a push stops with `not-on-disk`. A folder gets no new tag when it is marked, nor from its pushes then, so
+what tells a copy apart that is as old as that is the mount that the folder is on. A mark that an earlier `sb-cloud` wrote doesn't say which folder it is
+for: a push asks for `--force` once. (A folder of a path that isn't known to be the marked one is refused with `--force` too: pull the path into a new
+folder.) A last save (`--last-save`, see below) after a new start or a new mount, or where that can't be told, takes the folder as it is there, an older
+copy too.
+
+**Where a copy can't be told apart so, each push of a marked folder asks for `--force`:** on any filesystem other than ext, xfs, btrfs, f2fs and tmpfs (ZFS, a
+network's filesystem and one by FUSE can be set back to an older state while they are mounted, and so can what an overlay lies on), on one that doesn't keep
+when a folder was made (an ext4 with inodes of 128 bytes, say), in a btrfs subvolume that isn't itself what is mounted (a snapshot can be put in its place),
+and on Linux before 6.8. A program with a mount namespace of its own, such as a service with a sandbox, sees other mounts than the rest of the machine: there
+a push asks for it whenever that namespace is a new one. (There a path's folder that its first pull marked is refused with `--force` too: pull the path into a
+new folder.) `--force` is a person's word that these are the right files, so a program that pushes by itself doesn't add it, there or anywhere: when a push
+ends with `not-on-disk`, it stops pushing that folder and tells a person, or pulls into a new folder and goes on there, and leaves the marked one as it is for
+the changes that HEAD doesn't have.
 
 A mark that is damaged or can't be read doesn't say which folder it is for either, so any folder at that path counts as it: a `pull` that would
 make one there stops before it writes anything (`not-on-disk`), and names the file. Another path works; and if the folder that was there is gone for
@@ -181,7 +197,7 @@ syncs the folder, and records it.
 SECONDS`. Then a full, failing or read-only disk here doesn't keep HEAD from moving. All files must still be read, and else the push fails as
 always. When everything can be written the push is the same as without the option. When not, it ends with 0, and `not_recorded` in the answer says
 why (`{"error": "disk-full" | "not-on-disk" | "other", "why": "..."}`): HEAD has the version, and the folder isn't recorded as having it. The disk
-gets `SECONDS` to say that it has the files. A marked folder (see above) is pushed with this option after a new start of the machine too, unless
+gets `SECONDS` to say that it has the files. A marked folder (see above) is pushed with this option after a new start of the machine, or a new mount, too, unless
 somebody else has moved HEAD: the answer has `restarted_since_mark: {"head_before": "<id>"}` then, the version that was HEAD before the first push
 since, in full (`null`: there was none; `stored_before` names the last version that was stored then, if there is one), to compare with, since what
 this one took from the folder can be old, empty or missing. ID goes into HEAD as `last_save` (`status --json`), so that whoever never got the answer

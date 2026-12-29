@@ -7968,16 +7968,17 @@ itemls3() { # the disk doesn't answer: after --disk-wait HEAD moves all the same
   [ "$(v_base)" = "$was" ] && unnoted && unmarked && expect 0 v sync V && [ "$(v_base)" = "$(headsnap)" ] || { cat out.txt err.txt; fail "the folder afterwards"; return 1; }
   # (stopped at the disk's answer, the files of this machine are as they were when the answer was asked for: nothing was removed or written after it.
   #  Nor when there is nothing new to push: a folder that isn't recorded, and has just what HEAD has; nor a marked folder)
-  for p in new nothing marked marked-nothing; do
-  case $p in new) note_start push;; nothing) note_start push && expect 0 v push V && rm h/.sb-cloud/"$SBCLOUD_NAME".json;; marked) marked && echo "$p" > V/new;; marked-nothing) marked && goeson;; esac || return 1
+  for p in new nothing marked marked-nothing marked-force; do
+  case $p in new) note_start push;; nothing) note_start push && expect 0 v push V && rm h/.sb-cloud/"$SBCLOUD_NAME".json;; marked | marked-force) marked && echo "$p" > V/new;; marked-nothing) marked && goeson;; esac || return 1
   [ $p = new ] || was=$(headid); [ $p != marked ] || was=
-  HOME="$PWD/h" SBCLOUD_TEST_HANG_SYNCFS=1 strace -f -y -e trace=openat,unlink,unlinkat,rename,renameat,renameat2,mkdir,rmdir,ftruncate,write,exit_group,kill -o st.txt $SBH --json push V $([ $p != nothing ] || echo --force) --last-save hung-$p --disk-wait 2 > out.txt 2> err.txt \
+  HOME="$PWD/h" SBCLOUD_TEST_HANG_SYNCFS=1 strace -f -y -e trace=openat,unlink,unlinkat,rename,renameat,renameat2,mkdir,rmdir,ftruncate,write,exit_group,kill,getxattr,fgetxattr,statfs,fstatfs -o st.txt $SBH --json push V $(case $p in nothing | marked-force) echo --force;; esac) --last-save hung-$p --disk-wait 2 > out.txt 2> err.txt \
     && case $p in *nothing) [ "$(jget out.txt unchanged)" = True ] && [ "$(headid)" = "$was" ];; *) [ "$(headid)" = hung-$p ];; esac && notrec && grep -q "no answer in time (--disk-wait 2)" err.txt && { case $p in marked*) true;; *) unmarked;; esac; } && python3 -I -c '
 import re, sys
 here = sys.argv[1]; after = False
 for l in open("st.txt", errors="replace"):
     if re.search(r"\bkill\(\d+, SIGKILL\)", l): after = True; continue
     if after and here + "/" in l and not (re.search(r"write\(\d+<" + re.escape(here) + "/(out|err).txt>", l) or "O_RDONLY" in l): sys.exit("touched after the limit: " + l)
+    if after and re.search(r"(xattr|statfs)\((\d+<|\")" + re.escape(here) + r"/V[>\"/]", l): sys.exit("asked the disk after the limit: " + l) # (it may never answer)
 sys.exit(0 if after else "the limit was never reached")' "$PWD" || { cat out.txt err.txt; fail "after the limit, $p"; return 1; }
   done
 }
@@ -11812,7 +11813,124 @@ if len(sys.argv) > 2:
 print(" ".join(sorted(os.getxattr(at, n).decode() for n in names)))
 P
 }
+wd_end() { local m; for m in $(awk -v at="$PWD/" 'index($5, at) == 1 {print $5}' /proc/self/mountinfo | sort -r); do sudo -n umount -l "$m"; done; }
+wd_make() { # an ext4 of its own in the file $1, which belongs to this user, without lost+found
+  truncate -s 16M "$1" && mkfs.ext4 -q -F -m 0 -E root_owner="$(id -u):$(id -g)" "$1" && mkdir -p mnt && sudo -n mount -o loop "$1" mnt && sudo -n rmdir mnt/lost+found && sudo -n umount mnt; }
+wd_on() { sudo -n mount -o "loop${3:+,$3}" "$1" "$2"; }
+wf_head() { $B cat "$1" 2> /dev/null || echo none; } # what HEAD has at $1
+itemwf15() { # an older copy of the folder is at its place (its disk was put back), and a sync or a push --force of that is stopped where the copy has its new tag, and HEAD may not have moved: it isn't the entry's folder with that
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wf_older; local rc=$?; wd_end; return $rc; }
+wf_older() {
+  local p= at by then where rc n=0 name=$SBCLOUD_NAME
+  for by in sync "push --force"; do for at in tagged "move HEAD" "HEAD moved"; do for then in push sync; do where="$by stopped at $at, then $then"; [ "$by $at" != "push --force HEAD moved" ] || continue; wd_end; n=$((n + 1)); export SBCLOUD_NAME=$name-o$n
+    rm -rf A V h one.img old.img; mkdir A V h; chmod 700 h; echo 1 > A/one; echo z > A/z
+    wd_make one.img && wd_on one.img V && expect 0 $B init && expect 0 $B push A && expect 0 wf_v pull --to V && echo a > V/a && expect 0 wf_v push V && sudo -n umount V && cp one.img old.img && wd_on one.img V && echo f > V/f && expect 0 wf_v push V && \
+      sudo -n umount V && wd_on old.img V && [ ! -e V/f ] && echo own > V/own || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wfe=("SBCLOUD_TEST_STEP=stop@$at"); wf_v ${by% *} V $([ "$by" = sync ] || echo "--force --delete-from-head=9") > out.txt 2> err.txt; rc=$?; wfe=(SBCLOUD_TEST_NONE=1); [ $rc != 0 ] || { cat out.txt err.txt; fail "$where: it wasn't stopped"; return 1; }
+    echo "(wf15) $where: exit $rc, HEAD has f: $(wf_head f)"
+    wf_v $then V > out.txt 2> err.txt; [ "$(wf_head f)" = f ] && { [ $then = push ] || [ "$(wf_head own)" = own ]; } || { cat out.txt err.txt; fail "$where: HEAD has f: $(wf_head f), own: $(wf_head own)"; return 1; }
+    expect 0 wf_v sync V && [ "$(wf_head f) $(wf_head own) $(cat V/f)" = "f own f" ] || { cat out.txt err.txt; fail "$where: and a sync: HEAD has f: $(wf_head f)"; return 1; }
+  done; done; done
+}
 wf_xattrs() { python3 -I -c 'import os; os.setxattr(".", "user.probe", b"x"); os.removexattr(".", "user.probe")' 2> /dev/null && [ "$(stat -c %W .)" != 0 ] || { echo "($ITEM) skipped: no user xattrs, or no time of making, here"; return 77; }; }
+itemwf16() { wf_copies ""; } # a marked folder (its disk didn't say that it has the files): only the one that was marked, on the mount that it was on, is gone on with by that
+itemwf17() { wf_copies d/; }
+wf_copies() {
+  needhooks && { canmount || return 77; } && { wf_xattrs || return; } || return 1
+  local wfe=(SBCLOUD_TEST_NONE=1); wf_copies_all "$1"; local rc=$?; wd_end; return $rc; }
+wf_swap() { sudo -n umount V && wd_on "$1" V; }
+wf_disk() { # V is a disk of its own with a and f, as HEAD has them; old.img is a copy from before f
+  wd_end; rm -rf A V h one.img old.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n; mkdir -p A/$p V h; chmod 700 h; echo 1 > A/${p}one; echo z > A/z
+  wd_make one.img && wd_on one.img V && expect 0 $B init && expect 0 $B push A && expect 0 wf_v pull ${p%/} --to V && echo a > V/a && expect 0 wf_v push V && sudo -n umount V && cp one.img old.img && wd_on one.img V && echo f > V/f && expect 0 wf_v push V && expect 0 wf_v sync V && sync V; }
+wf_marks() { # V is marked by $1, with n new in it
+  case $1 in push | sync) echo n > V/n; SBCLOUD_TEST_FAIL_SYNCFS=5 wf_v $1 V > out.txt 2> err.txt ;;
+    pull) rm -rf W; expect 0 $B pull --to W && echo w > W/${p}w && expect 0 $B push W || return 1; SBCLOUD_TEST_FAIL_SYNCFS=5 wf_v sync V > out.txt 2> err.txt ;; esac
+  [ $? = 1 ] && [ "$(jget out.txt error)" = not-on-disk ]; }
+wf_stops() { expect 1 wf_v "$@" && [ "$(jget out.txt error)" = not-on-disk ]; }
+wf_copies_all() {
+  local p=$1 name=$SBCLOUD_NAME n=0 by then where g at left=
+  wf_h() { wf_head "$p$1"; }
+  for by in push sync pull; do for then in "push V" "sync V" "push V --fail-on-empty"; do where="/$p, marked by $by, an older copy, $then"
+    wf_disk && wf_marks $by && wf_swap old.img && [ ! -e V/f ] && echo own > V/own && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wf_stops $then && wf_stops push V && [ "$(gen) $(wf_h f)" = "$g f" ] || { cat out.txt err.txt; fail "$where: HEAD has f: $(wf_h f)"; return 1; }
+  done; done
+  # (nothing that marks it gives the folder a new tag, nor do its pushes then: a copy from just before a pull that marked it, or from after it was marked, has the same one)
+  for at in "" SBCLOUD_TEST_OLD_MOUNT_IDS=1; do where="/$p, a copy from before the pull that marked it${at:+, $at}"
+    wf_disk && wfe=(${at:-SBCLOUD_TEST_NONE=1}) && sync V && cp one.img late.img && wf_marks pull && [ -e V/w ] && wf_swap late.img && [ ! -e V/w ] && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wf_stops push V && wf_stops push V --fail-on-empty && [ "$(gen) $(wf_h w)" = "$g w" ] || { cat out.txt err.txt; fail "$where: HEAD has w: $(wf_h w)"; return 1; }
+    where="/$p, a copy from after it was marked${at:+, $at}"
+    wf_disk && wfe=(${at:-SBCLOUD_TEST_NONE=1}) && wf_marks push && sync V && cp one.img late.img && echo g > V/g || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    if [ -z "$at" ]; then expect 0 wf_v push V && echo g2 > V/g && expect 0 wf_v push V && [ "$(wf_h f) $(wf_h n) $(wf_h g)" = "f n g2" ] || { cat out.txt err.txt; fail "$where: the same folder"; return 1; }
+    else wf_stops push V && expect 0 wf_v push V --force && [ "$(wf_h f) $(wf_h n) $(wf_h g)" = "f n g" ] && wf_stops push V || { cat out.txt err.txt; fail "$where: the same folder"; return 1; }; fi
+    wf_swap late.img && [ ! -e V/g ] && g=$(gen) && wf_stops push V && wf_stops push V --fail-on-empty && [ "$(gen) $(wf_h f)" = "$g f" ] && [[ "$(wf_h g)" = g* ]] || { cat out.txt err.txt; fail "$where: HEAD has g: $(wf_h g)"; return 1; }
+    # (and push --force of that one, stopped: until HEAD has moved, the mark goes on saying which mount the folder was on)
+    local stop; for stop in mark "move HEAD"; do where="/$p, push --force of a copy from after it was marked${at:+, $at}, stopped at $stop"; wfe=("SBCLOUD_TEST_STEP=stop@$stop" ${at:-SBCLOUD_TEST_NONE=1}); wf_v push V --force --delete-from-head=9 > out.txt 2> err.txt
+      [ $? = 134 ] && [ "$(gen)" = "$g" ] || { cat out.txt err.txt; fail "$where: not stopped"; return 1; }; wfe=(${at:-SBCLOUD_TEST_NONE=1}); wf_stops push V && [ "$(gen)" = "$g" ] && [[ "$(wf_h g)" = g* ]] || { cat out.txt err.txt; fail "$where: HEAD has g: $(wf_h g)"; return 1; }; done
+    rm -f late.img
+  done
+  # (push --force of the copy, stopped: the mark never says of the copy what the folder had)
+  for at in mark "move HEAD"; do where="/$p, push --force of an older copy, stopped at $at"
+    wf_disk && wfe=(SBCLOUD_TEST_NONE=1) && wf_marks push && echo n2 > V/n && expect 0 wf_v push V && wf_swap old.img && [ ! -e V/f ] && echo own > V/own && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wfe=("SBCLOUD_TEST_STEP=stop@$at"); wf_v push V --force --delete-from-head=9 > out.txt 2> err.txt; [ $? = $([ -z "$p" ] && echo 134 || echo 1) ] && [ "$(gen)" = "$g" ] || { cat out.txt err.txt; fail "$where: not stopped"; return 1; }; wfe=(SBCLOUD_TEST_NONE=1) # (a path's is refused)
+    wf_stops push V && [ "$(gen) $(wf_h f) $(wf_h n)" = "$g f n2" ] || { cat out.txt err.txt; fail "$where: HEAD has f: $(wf_h f), n: $(wf_h n)"; return 1; }
+    # (nor of the folder what the copy has, once that is back)
+    wf_swap one.img && [ -e V/f ] && wf_stops push V && [ "$(gen)" = "$g" ] || { cat out.txt err.txt; fail "$where: the folder is back"; return 1; }
+    # (somebody has looked: from then on it is this one)
+    expect 0 wf_v push V --force --delete-from-head=9 && echo n3 > V/n && expect 0 wf_v push V && [ "$(wf_h f) $(wf_h n)" = "f n3" ] || { cat out.txt err.txt; fail "$where: --force"; return 1; }
+  done
+  [ -z "$p" ] || wf_path || return 1
+  wf_anew ext4 && wf_anew "ext4 -I 128" && wf_anew xfs && wf_anew "xfs -m crc=0" || return 1
+  where="/$p, the same disk, mounted anew"; wf_disk && wf_marks push && wf_swap one.img && g=$(gen) && expect 0 wf_v status V && [ "$(jget out.txt not_on_disk.restarted_since_mark)" = True ] && env HOME="$PWD/h" $SBH status V > err.txt && grep -q "mounted anew" err.txt && wf_stops push V && grep -q "mounted anew" err.txt && [ "$(gen)" = "$g" ] || { cat out.txt err.txt; fail "$where"; return 1; }
+  where="/$p, a mark that an earlier sb-cloud wrote"; wf_disk && wf_marks push && python3 -I - h/.sb-cloud/*.not-on-disk <<'P' && g=$(gen) && wf_stops push V && if [ -z "$p" ]; then grep -q "with --force" err.txt && expect 0 wf_v push V --force && echo n4 > V/n && expect 0 wf_v push V && [ "$(wf_h n)" = n4 ]; else ! grep -q "with --force" err.txt && expect 1 wf_v push V --force && [ "$(gen)" = "$g" ]; fi || { cat out.txt err.txt; fail "$where"; return 1; }
+import hashlib, json, sys
+p, = sys.argv[1:]; m = json.loads(open(p, "rb").read()[65:]); assert m.pop("tag") and m.pop("client"); m.pop("mount"); m.pop("gone_on", 0)
+b = json.dumps(m).encode(); open(p, "wb").write(hashlib.sha256(b).hexdigest().encode() + b"\n" + b)
+P
+  if [ -z "$p" ]; then
+    where="a last save after a new start of the machine, with an older copy"; wf_disk && wf_marks push && wf_swap old.img && echo own > V/own && wfe=(SBCLOUD_TEST_BOOT_ID=s2) && wf_stops push V && expect 0 wf_v push V --last-save s1 --disk-wait 20 && [ "$(wf_h own)" = own ] || { cat out.txt err.txt; fail "$where"; return 1; }
+    wfe=(SBCLOUD_TEST_NONE=1); wf_snapshot || return 1
+  fi
+  [ -z "$left" ] || return 78
+}
+wf_path() { # a path's folder that its first pull marked, and whose entry is gone: an older copy in its place is still one of a path
+  local then g; for then in "push V" "push V --force --delete-from-head=99"; do where="/$p, marked by its first pull, its entry gone, an older copy, $then"; wd_end; rm -rf A V h one.img old.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n
+    mkdir -p A/$p V h; chmod 700 h; echo 1 > A/${p}one; echo z > A/z; wd_make one.img && cp one.img old.img && wd_on one.img V && expect 0 $B init && expect 0 $B push A && wfe=(SBCLOUD_TEST_FAIL_SYNCFS=5) && wf_stops pull ${p%/} --to V && [ -n "$(wf_marked)" ] && \
+      echo '{}' > h/.sb-cloud/"$SBCLOUD_NAME".json && wf_swap old.img && [ ! -e V/one ] && echo own > V/own && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wfe=(SBCLOUD_TEST_NONE=1); expect 1 wf_v $then && [ "$(gen) $(wf_h one) $(wf_head z)" = "$g 1 z" ] || { cat out.txt err.txt; fail "$where: HEAD has one: $(wf_h one), z: $(wf_head z)"; return 1; }
+  done
+}
+wf_anew() { # a folder that was marked by its first pull, so before it had a tag; it is removed, and another is made there, on the same mount and with the same number. (An ext4 with -I 128 and an xfs without crc don't say when a folder was made)
+  command -v mkfs.${1%% *} > /dev/null || { echo "($ITEM) no mkfs.${1%% *}: a folder made anew there is left out"; left=1; return 0; }
+  if [ "$1" = "xfs -m crc=0" ]; then rm -rf T0 big0.img; mkdir T0; truncate -s 320M big0.img; mkfs.$1 -q big0.img 2> /dev/null && sudo -n mount -o loop big0.img T0 2> /dev/null && sudo -n umount T0 || { echo "($ITEM) no xfs without crc on this machine: left out"; return 0; }; fi
+  local then no i; for then in "" "push T/V" "sync T/V" "push T/V --fail-on-empty"; do where="/$p, on $1, marked by its first pull, ${then:-the folder itself}${then:+ of one made anew there}"; wd_end; rm -rf A T h big.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n
+    mkdir -p A/$p T h; chmod 700 h; echo 1 > A/${p}one; echo 2 > A/${p}two; echo z > A/z; wfe=(SBCLOUD_TEST_FAIL_SYNCFS=5)
+    truncate -s 320M big.img && mkfs.$1 -q big.img 2> /dev/null && sudo -n mount -o loop big.img T && sudo -n chown "$(id -u):$(id -g)" T && expect 0 $B init && expect 0 $B push A && wf_stops pull ${p%/} --to T/V && [ -n "$(wf_marked)" ] && [ -z "$(wf_tag T/V)" ] && [ -e T/V/two ] && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wfe=(SBCLOUD_TEST_NONE=1)
+    if [[ "$1" = *" "* ]] && [ -z "$then" ]; then [ "$(stat -c %W T/V)" = 0 ] || { fail "$where: it does say when"; return 1; }; # (it can't be told from one made anew. One of a path is refused with --force too)
+      echo n > T/V/n; wf_stops push T/V && grep -q "its filesystem can't tell it from a copy" err.txt && [ "$(gen)" = "$g" ] && if [ -n "$p" ]; then expect 1 wf_v push T/V --force && [ "$(gen)" = "$g" ]
+      else expect 0 wf_v push T/V --force && [ "$(wf_h one) $(wf_h two) $(wf_h n)" = "1 2 n" ] && echo n2 > T/V/n && wf_stops push T/V && [ "$(wf_h n)" = n ]; fi || { cat out.txt err.txt; fail "$where"; return 1; }; continue; fi
+    if [ -z "$then" ]; then echo n > T/V/n; rm T/V/two; expect 0 wf_v push T/V && [ "$(wf_h one) $(wf_h two) $(wf_h n)" = "1 none n" ] || { cat out.txt err.txt; fail "$where"; return 1; }; continue; fi
+    no=$(stat -c %i T/V); rm -rf T/V; for i in $(seq 500); do mkdir T/V; [ "$(stat -c %i T/V)" != $no ] || break; mv T/V T/V.$i; done
+    [ "$(stat -c %i T/V)" = $no ] || { echo "($ITEM) $where: none of the 500 folders made there got the number $no: left out"; left=1; continue; }
+    echo "($ITEM) $where: it has the same number, $no, at try $i"; echo own > T/V/own
+    # (nothing goes from HEAD. A sync may merge the two; a push is refused, whichever way)
+    wf_v $then > out.txt 2> err.txt; [ $? != 0 ] || [ "${then% *}" = sync ] && [ "$(wf_h one) $(wf_h two)" = "1 2" ] && { [ "${then% *}" = sync ] || { ! wf_v push T/V > out.txt 2> err.txt && [ "$(gen)" = "$g" ]; }; } && [ "$(wf_h one) $(wf_h two)" = "1 2" ] || { cat out.txt err.txt; fail "$where: HEAD has one: $(wf_h one), two: $(wf_h two)"; return 1; }
+  done
+}
+wf_snapshot() { # a btrfs subvolume that isn't what is mounted: a snapshot of it is put in its place, on the same mount, with the same number and time. On an overlay: in its upper layer, below
+  command -v mkfs.btrfs > /dev/null || { echo "($ITEM) no mkfs.btrfs: the snapshot is left out"; left=1; return 0; }
+  local by on at v; for on in "" overlay; do for by in push pull; do where="a snapshot in the place of a subvolume${on:+ below an overlay} that is marked by $by"; wd_end; rm -rf A T O W h big.img; n=$((n + 1)); export SBCLOUD_NAME=$name-c$n; mkdir A T h; chmod 700 h; echo z > A/z
+    at=T v=T/V; [ -z "$on" ] || at=T/up v=O/V
+    truncate -s 200M big.img && mkfs.btrfs -q big.img && sudo -n mount -o loop,user_subvol_rm_allowed big.img T && sudo -n chown "$(id -u):$(id -g)" T && mkdir -p $at && btrfs -q subvolume create $at/V && \
+      if [ -n "$on" ]; then mkdir T/low T/work O && sudo -n mount -t overlay overlay -o "lowerdir=T/low,upperdir=T/up,workdir=T/work" O; fi && expect 0 $B init && expect 0 $B push A && expect 0 wf_v pull --to $v && \
+      if [ $by = push ]; then echo n > $v/n && ! SBCLOUD_TEST_FAIL_SYNCFS=5 wf_v push $v > out.txt 2> err.txt && btrfs -q subvolume snapshot $at/V $at/S && echo g > $v/g && wf_stops push $v && expect 0 wf_v push $v --force
+      else expect 0 $B pull --to W && echo g > W/g && expect 0 $B push W && btrfs -q subvolume snapshot $at/V $at/S && ! SBCLOUD_TEST_FAIL_SYNCFS=5 wf_v sync $v > out.txt 2> err.txt && [ -e $v/g ]; fi && \
+      [ -n "$(wf_marked)" ] && mv $at/V $at/V0 && mv $at/S $at/V && { [ -z "$on" ] || echo 2 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null; } && [ ! -e $v/g ] && g=$(gen) || { cat out.txt err.txt; fail "$where: setting up"; return 1; }
+    wf_stops push $v && [ "$(gen) $(wf_head g)" = "$g g" ] || { cat out.txt err.txt; fail "$where: HEAD has g: $(wf_head g)"; return 1; }
+  done; done
+}
+wf_marked() { ls h/.sb-cloud/*.not-on-disk 2> /dev/null; }
 wf_says() { grep -q "isn't the folder that was last synced there" err.txt || { cat out.txt err.txt; fail "$where: it doesn't say that the folder is another"; return 1; }; }
 wf_all() { # another folder in the place: a copy, an older state of it, a new one, one whose entry is an earlier sb-cloud's. y, in HEAD, is missing there
   needhooks && { wf_xattrs || return; } || return 1
@@ -12271,7 +12389,7 @@ for ITEM in $XFAIL; do
 done
 
 SHARED=$(compgen -A function); shared() { declare -f $SHARED | md5sum; }; shared_was=$(shared)
-for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf2 wf3 wf4 wf5 wf6 wf7 wf8 wf9 wf10 wf11 wf12 wf13 wf14 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb}; do
+for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf2 wf3 wf4 wf5 wf6 wf7 wf8 wf9 wf10 wf11 wf12 wf13 wf14 wf15 wf16 wf17 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb}; do
   # (an item returns 77 when it was skipped here, 78 when part of it was: neither counts as ok)
   if setup; then "item$ITEM"; rc=$?; else rc=1; fi
   # (one that gives a name of its own to a function that the others share would break those after it)
@@ -12285,4 +12403,4 @@ for ITEM in ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6
   cd "$ROOT"
 done
 [ -z "$FAILED" ] || { echo "FAILED items:$FAILED"; exit 1; }
-echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf2 wf3 wf4 wf5 wf6 wf7 wf8 wf9 wf10 wf11 wf12 wf13 wf14 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb})"
+echo "PASS (codex-final, items ${ITEMS:-1 1b 1c 1d 1e 2 3 4 5 6 7 8 9 10 11 12 c0 c1 c2 c3 c4 c5 c6 c7 c8 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i15x i16x i19 i19b i20 i20s i21 i22 i22b p1 p2 p3 p4 v1 v2 v3 v2s v3s v5 v6 x1 x1f x2 x2f v4 v7 v8 v9 p5 p6 p7 p8 p9 p10 p11 p12 sp1 sp2 sp3 sp4 sp5 sp5b sp6 sp7 spp1 spp2 spp3 spp4 spp5 spp6 spp7 spp8 spp9 spp10 spp11 spp12 spp13 spp14 spq1 spq2 spq3 spq4 spq5 spq6 spq7 spq8 spq9 spq10 spq11 spq12 spq13 spq14 spf1 fm1 fm2 fm3 fm4 fm5 fm6 fx1 fx2 fx3 ro1 ro2 ro3 rd1 rd2 rd3 rd4 rd5 rv1 fp1 sc8 md1 rs2 dm1 dm2 pm1 pg1 pw1 pw2 pw3 pw4 hc1 ct1 ct2 ct3 ct4 wq1 sc1 sc2 sc3 sc4 sc5 sc6 sc7 d1 lv1 rs1 m1 o1 n1 n2 n3 n4 n5 n6 n6b n7 n8 n9 n10 n11 n12 n13 n14 n15 n16 n17 n18 n19 n20 n21 fd1 hs1 rh1 rh2 rh3 rh4 rh5 rh6 rg1 rg2 rg3 rh7 nc1 nc2 nc3 nc4 nc5 nc6 nc7 of1 of2 of3 of4 of5 of6 of7 of8 of9 of10 of11 of12 of13 of14 em1 em2 em3 em4 em5 em6 em7 em8 em9 em10 em11 pr1 pr2 pr3 pr4 pr5 pr6 pr7 pr8 pr9 pr10 pr11 ic5 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rt10 rt11 rt12 rt13 rt14 rt15 rt16 rt17 rt18 rt19 rt20 rt21 rt22 rt23 rt24 rt25 rt26 rp1 rp2 rk1 rk2 rk3 rk4 rk5 rk6 rk7 rk8 rk9 rk10 rk11 rk12 rh8 id1 bh1 bh2 bh3 bh4 bh5 cx1 rc1 rc2 rc3 rc4 rc5 rc6 rc7 rc8 rc9 rc10 rc11 rc12 rc13 rc14 rc15 rc16 rc17 rc18 rc19 rcc sh1 sh2 sh3 rr1 rr2 rr3 rr4 ri1 dd1 dr1 tr1 us1 rr5 ac1 cp1 fp2 pc1 ll1 ll2 lm1 li1 hd1 h6r sl1 ds1 fg1 fg2 fg3 fg4 fg5 fg6 fg7 fg8 fg9 fg10 fg11 fg12 fg13 fg14 fg15 fg16 sr1 sr2 sr3 sr4 sr5 lg9 mc1 yo1 yo2 yo3 yo4 yo5 yo6 yo7 yo8 yo9 yo10 yo11 nb2 rq1 rf1 rf2 rf3 rf4 rf5 ow1 ow2 nb1 lg1 lg2 lg3 lg4 lg5 lg6 lg7 lg8 vs1 vs2 mg1 cr1 cr2 fr1 co1 co2 co3 co4 co5 co6 co7 pk1 rn1 rn2 rn3 rn4 rn5 rn6 rn7 rn8 rtm1 rtm2 rtm3 rz1 rz2 rz3 rz4 rz5 rz6 rz7 rz8 rz9 rz10 rz11 od1 od2 od3 xc1 od4 od5 od6 od7 od8 od9 lk1 lk2 lk3 lk4 lk5 lk6 lk7 lk8 lk9 nt1 nt2 nt3 nt4 nt5 nt6 nt7 nt8 nt9 nt10 nt11 nt12 nt13 nt14 nt15 nt16 nt17 nt18 nt19 nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf2 wf3 wf4 wf5 wf6 wf7 wf8 wf9 wf10 wf11 wf12 wf13 wf14 wf15 wf16 wf17 ls1 ls2 ls3 ls4 ls5 ls6 ls7 ls8 ls9 ls10 ls11 ls12 ls13 ls14 ls15 ls16 ls17 ls18 ls19 ls20 ls21 ls22 ls23 ls24 ls25 ls26 ls27 sx1 sx2 sx3 lr1 lr2 lr3 lr4 lr5 lr6 lr7 ho1 ho2 ho3 ho4 ho5 ho6 ho7 ho8 ho9 lr8 lr9 lr10 lr11 lr12 lr13 lr14 lr15 lr16 lr17 lr18 hl1 hl2 hl3 hl4 hl5 hl6 hl7 hl8 hl9 hl10 hl11 hl12 hl13 hl14 hl15 hl16 hl17 ln1 ln2 ln3 ln4 ln5 ln6 ln7 ln8 lna lnb})"

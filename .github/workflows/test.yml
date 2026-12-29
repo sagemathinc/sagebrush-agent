@@ -389,3 +389,24 @@ jobs:
       - run: cloud/tests/ci.sh
         env:
           WEED: ${{ runner.temp }}/weed/bin/weed
+
+  # The same with a static build of sb-cloud (musl): its unit tests, and the rows that a static build once failed. A job of its own, so that
+  # neither takes longer.
+  cloud-static:
+    needs: changes
+    # (as for `cloud`)
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.cloud != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: sudo scripts/apt-install.sh musl-tools strace
+      - run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0 && rustup target add x86_64-unknown-linux-musl
+      - run: scripts/fetch-test-s3.sh "$RUNNER_TEMP/weed"
+      - run: cloud/tests/ci.sh static
+        env:
+          WEED: ${{ runner.temp }}/weed/bin/weed

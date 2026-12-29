@@ -1,7 +1,9 @@
 #!/bin/bash
 # CI for cloud/ (sb-cloud and cloud/search), with no R2 bucket and no secret: the unit tests, the release binary's hygiene, and the
 # codex-final rows that need no DEV bucket, against SeaweedFS on loopback with throwaway credentials (#1010).
-#   WEED=<path to the pinned weed, scripts/fetch-test-s3.sh> cloud/tests/ci.sh
+#   WEED=<path to the pinned weed, scripts/fetch-test-s3.sh> cloud/tests/ci.sh [static]
+# With `static`: the unit tests and a few rows with a static build (musl), where some calls of Rust's standard library do less than in a
+# normal one and say so nowhere. It needs musl-tools, the Rust target x86_64-unknown-linux-musl, strace and sudo.
 # Every row in CI_ITEMS and CI_SLOW must print "ok"; a row that skips, or is missing, fails the job. Rows that need R2 run on the
 # review VMs and in the DEV suite (tests/codex-final.sh with SBCLOUD_CREDS for DEV).
 set -euo pipefail
@@ -11,6 +13,13 @@ CI_SLOW="em6 em7 em8 em9 em10 em11" # (minutes each, mostly waiting: run at the 
 WEED=${WEED:?set WEED to the pinned weed binary (scripts/fetch-test-s3.sh)}
 die() { echo "cloud ci: $*" >&2; exit 1; }
 
+if [ "${1:-}" = static ]; then
+  CI_ITEMS="nt11 nt19" CI_SLOW="nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31" T=x86_64-unknown-linux-musl; export CC_x86_64_unknown_linux_musl=musl-gcc
+  cargo test --release --locked --features test-index-hooks --bin sb-cloud --target $T --target-dir target-static
+  cargo build --release --locked --features test-index-hooks --target $T --target-dir target-static
+  H=$PWD/target-static/$T/release/sb-cloud
+  ../scripts/backup-static-check.sh "$H" || die "the static build isn't static"
+else
 cargo test --release --locked --target-dir target
 # (the search index crate beside the CLI, cloud/search: its own tests, in debug as before #1010)
 cargo test --locked --manifest-path search/Cargo.toml --target-dir target-search
@@ -22,6 +31,7 @@ B=$PWD/target/release/sb-cloud H=$PWD/target-hooks/release/sb-cloud
 #  own rows run first; a missing, empty or unreadable binary fails it)
 bash tests/hook-names-test.sh || die "hook-names.sh's own rows failed"
 bash tests/hook-names.sh "$B" "$H" src ../backup/src || die "the test hooks' names are wrong in a build"
+fi
 
 # (SeaweedFS on loopback: S3 on 18333, its other ports beside it, all below the ephemeral range)
 # (the cleanup never stops at a process that already exited: kill and wait may fail, rm still runs, and the exit status
@@ -56,4 +66,4 @@ for i in $CI_ITEMS $CI_SLOW; do
   skips=$(grep -i 'skip' <<<"$out" | grep -E "(^|[^A-Za-z0-9])$i([^A-Za-z0-9]|\$)" || true)
   [ -z "$skips" ] || die "row $i skipped: $(head -n 1 <<<"$skips")"
 done
-echo "cloud ci: PASS ($CI_ITEMS $CI_SLOW)"
+echo "cloud ci: PASS (${1:-normal build}: $CI_ITEMS $CI_SLOW)"

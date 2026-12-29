@@ -39,8 +39,8 @@ export const OWN = Object.freeze({
   // (node --test "test/fleet-*.test.mjs" test/tags.test.mjs test/canon.test.mjs: matched by name, so a deleted one counts)
   fleet: [/^test\/fleet-[^/]*\.test\.mjs$/, /^test\/(tags|canon)\.test\.mjs$/],
   python: [/^python\//],
-  // (sb-cloud: its crate, the backup sources it builds in (#[path] modules), and the scripts its step runs)
-  cloud: [/^cloud\//, /^backup\/src\/(config|error|redact|s3)\.rs$/, /^scripts\/fetch-test-s3\.sh$/],
+  // (sb-cloud: its crate, the backup sources it builds in (#[path] modules), and the scripts its steps run, cloud-static's too)
+  cloud: [/^cloud\//, /^backup\/src\/(config|error|redact|s3)\.rs$/, /^scripts\/(fetch-test-s3|apt-install|backup-static-check)\.sh$/],
 });
 
 /**

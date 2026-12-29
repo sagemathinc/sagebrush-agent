@@ -254,7 +254,7 @@ pub fn refused(path: &str) -> Option<Class> {
 fn record_error(item: Option<&str>, message: &str) {
     let mut c = failed().lock().unwrap_or_else(|e| e.into_inner());
     let class = item.and_then(|i| c.refused.get(i).copied()).unwrap_or_else(|| Class::of_message(message));
-    let path = item.map(|i| relative(&c.roots, i));
+    let path = item.map(|i| relative(&c.roots, &crate::named(Path::new(i)).to_string_lossy()));
     c.report.add(Entry { path, class });
 }
 

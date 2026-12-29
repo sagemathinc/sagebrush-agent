@@ -14,7 +14,7 @@ WEED=${WEED:?set WEED to the pinned weed binary (scripts/fetch-test-s3.sh)}
 die() { echo "cloud ci: $*" >&2; exit 1; }
 
 if [ "${1:-}" = static ]; then
-  CI_ITEMS="nt11 nt19" CI_SLOW="nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32" T=x86_64-unknown-linux-musl; export CC_x86_64_unknown_linux_musl=musl-gcc
+  CI_ITEMS="nt11 nt19" CI_SLOW="nt20 nt21 nt22 nt23 nt24 nt25 nt26 nt27 nt28 nt29 nt30 nt31 nt32 nt33 wf1 wf5 wf7 wf10 wf11" T=x86_64-unknown-linux-musl; export CC_x86_64_unknown_linux_musl=musl-gcc
   cargo test --release --locked --features test-index-hooks --bin sb-cloud --target $T --target-dir target-static
   cargo build --release --locked --features test-index-hooks --target $T --target-dir target-static
   H=$PWD/target-static/$T/release/sb-cloud

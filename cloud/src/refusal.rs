@@ -157,10 +157,10 @@ pub(crate) trait Paths<T> {
 
 impl<T> Paths<T> for std::io::Result<T> {
     fn at(self, what: &str, path: &Path) -> std::result::Result<T, At> {
-        self.at_with(path, || format!("{what} {}", path.display()))
+        self.at_with(path, || format!("{what} {}", crate::named(path).display()))
     }
     fn at_with(self, path: &Path, text: impl FnOnce() -> String) -> std::result::Result<T, At> {
-        self.map_err(|e| At { path: path.to_path_buf(), text: text(), e })
+        self.map_err(|e| At { path: crate::named(path), text: text(), e })
     }
 }
 
@@ -208,7 +208,7 @@ fn by(e: &(dyn StdError + 'static)) -> Option<Refusal> {
             path = Some(p.into());
         }
         if e.downcast_ref::<std::io::Error>().is_some_and(refuses) || library.and_then(|e| e.source()).is_some_and(untyped) {
-            return Some(Refusal::Local(path));
+            return Some(Refusal::Local(path.map(|p| crate::named(&p))));
         }
         next = e.source();
     }

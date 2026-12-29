@@ -57,6 +57,9 @@ without the passphrase, so on a shared or untrusted machine set `SBCLOUD_NO_KEY_
 | `prune NAME [--max-unused P] [--reclaim] [--apply]` | (the hub's) delete the data no kept snapshot needs; with `--reclaim`, also what pushes that stopped before publishing left, past the age bound |
 | `squash NAME [--prune] [--apply]` | (the hub's) keep only HEAD (and what `bases/` names); the Trash's entries go with the rest, and are listed |
 
+A message often names the command that goes on. It can be copied into a shell as it is: names in it are in quotes where they need them. A name
+with a line end or another control character is shown as `$'...'`, which bash, zsh and ksh read, and dash doesn't.
+
 `--progress` (any command) writes progress as JSON lines on stderr, one object per line, while stdout (and `--json`'s
 single object) is unchanged:
 - A line starts each phase (`{"phase": ...}`). The phases are `plan` (a pull's plan), `restore` (file contents
@@ -218,7 +221,7 @@ A push that couldn't record what it had pushed is done all the same: exit 0, a w
 `--json`. That is also so when the storage failed just then, and `sb-cloud` couldn't make sure that the version stays there for this folder: the
 next command does that again. (A push that finds nothing new writes such a note too, if the folder's record names another version.) When that fails at the
 next push as well, and that one isn't known to have moved HEAD, the folder has no base: the version in its record is older than what it had pushed, and a sync by it could
-take out again what others have put back since. A push is stale then (exit 3), and a `sync` merges two-way. (A path's folder can't be pushed or synced then, exit 1. Pull the path into a new folder, compare the two, and copy there the files you changed or added in the old one (one that differs in HEAD too: put both changes together by hand): a `pull` into the old one would put HEAD's files over those changed there since.) A copy of the folder at the same path, after its files moved to another disk, say, isn't the one that was
+take out again what others have put back since. A push is stale then (exit 3), and a `sync` merges two-way. (A path's folder can't be pushed or synced then, exit 1. Pull the path into a new folder, compare the two, and copy there the files you changed or added in the old one (one that differs in HEAD too: put both changes together by hand): a `pull` into the old one would put HEAD's files over those changed there, and bring back those deleted there. When HEAD has no such path any more, the message says so, and how to bring the folder's files back.) A copy of the folder at the same path, after its files moved to another disk, say, isn't the one that was
 pushed: until it is recorded itself it counts as never synced there, so a push of it is stale and a sync merges two-way. (So does an empty folder there, but for a command with `--fail-on-empty`.) Only the volume's *first* push is not so easy: one that is killed after its version is stored and before HEAD is there leaves a volume
 with a version and no HEAD, and the next command says exit 5 (for that, see `age` below).
 
@@ -247,7 +250,8 @@ HEAD no longer has): running it again doesn't help.
 away, and once it is back, what the new folder lacked would count as deleted. When HEAD has files there, the `sync` stops (exit 1, `--json`:
 `refused` is `folder-gone`), and no version is made and no folder, whether the folder had files when it was last synced or none. When HEAD
 has none, or the volume has no version yet, there is nothing to do (exit 0), and nothing is recorded. The same goes for a folder of which only
-an unfinished `pull` or `push` is known here. If the disk isn't mounted, mount it. If you removed the folder, `pull --to DIR` makes it anew with
+an unfinished `pull` or `push` is known here. If the disk isn't mounted, mount it and run the same command again, and nothing else: a
+`pull` would put HEAD's files over what was changed on the disk. Only if the folder itself was removed, `pull --to DIR` makes it anew with
 HEAD's files (for a folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes the files it had from the volume
 (exit 4, nothing removed, when one of them changed there since). Which files were its can't be told when the version it last matched isn't known
 any more (`forget` removed it from the history, say), or its last `pull` was cut off: `--delete-gone` is refused then too, and so it is for one that
@@ -296,7 +300,7 @@ replaced between the two and that pull then stops part-way, the old record can s
 A disk that goes away often leaves an empty folder in its place. If that happens while a command works on it, then with `--fail-on-empty`
 the empty folder isn't filled, and the record stays for the disk (exit 1, `refused` is `empty-folder`; a `push` that HEAD has already: exit
 0, `replaced`). Mount the disk, then `sync`. (A folder of part of the volume whose disk goes away just when a pull has filled it says that the
-pull didn't finish: run that `pull` again. It puts HEAD's files over those that differ, so if you changed files there since, pull
+pull didn't finish: run that `pull` again. It puts HEAD's files over those that differ, and brings back those that aren't there, so if anything there has a change of yours that isn't pushed (edited, added or deleted), whenever you made it, pull
 into a new folder instead, compare the two, and copy there the files you changed or added in the old one; for one that differs in HEAD
 too, put both changes together by hand.) Before that, keep `--fail-on-empty`: a `sync`
 without it takes every file as deleted. To have
@@ -633,8 +637,9 @@ rewrites anything. Without `--apply` it is a dry run: it says what it found and 
   anything is restored, merged, deleted or written. HEAD moved back past a folder's base usually means someone else
   changed the volume. The ways out, also in the message:
   1. (the default; loses nothing) move DIR aside, `pull --to DIR` (an empty folder has nothing to lose), copy back
-     what to keep, then `sync DIR`.
-  2. Only when the folder is known to be the copy to keep: `push DIR --force` publishes it as it is. It DISCARDS
+     what to keep, then `sync DIR`. For a folder of a path, `pull PATH --to DIR`: its files belong under PATH, not at the volume's
+     root. (When HEAD has no PATH any more, the message says how to bring its files back.)
+  2. Only for a folder of the whole volume, and only when it is known to be the copy to keep: `push DIR --force` publishes it as it is. It DISCARDS
      HEAD's changes that aren't in the folder: those stay only in older snapshots, until retention removes them.
   A hub or service treats it as a failed save to show the user, never one to retry, and never runs `--force` on its
   own.
@@ -765,7 +770,8 @@ that run tombstoned; that includes putting back a mark a later squash, purge or 
 forgotten list, then checks that the snapshot's file exists; if any of that fails, or the snapshot is forgotten or
 gone, the folder records **no base** and warns; `--json` has `no_base` then, with `error` `removed` (forgotten or gone) or `unchecked` (any
 other failure) and `why`. Its next sync then merges two-way: a change of its own alone goes
-through, and a path that differs on both sides stops with the usual conflict status (exit 4). A `push` of it is stale (exit 3) until then.
+through, and a path that differs on both sides stops with the usual conflict status (exit 4). A `push` of it is stale (exit 3) until then. (A folder of part of the volume isn't merged: `push` and
+`sync` of it stop then, exit 1, and say how to go on with a new folder.)
 (After a push the folder hasn't changed, so an `unchecked` one is noted instead, and the next command does it: see `record_pending` above.) So a folder never relies
 on a base a forget removed; it may lose the base and merge two-way instead.
 

@@ -243,13 +243,15 @@ has the field too, with its own exit code and `error` (1 with the text, or 4 wit
 without `stale_reason` is a conflict (a file changed on both sides, a folder of part of the volume that changed on both, one that
 HEAD no longer has): running it again doesn't help.
 
-**A folder that is gone or empty.** `sync` of a folder that was synced here before and is gone stops (exit 1, `--json`: `refused`
-is `folder-gone`) when HEAD has files there: no version is made and no folder. `pull --to DIR` gets the files back (for a
-folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes them from the volume (exit 4, nothing
-removed, when one of them changed there since). When the version it last matched isn't known any more (`forget` removed it from the
-history, say), `--delete-gone` is refused in the same way: which files were its can't be told. So is a `sync` of a folder whose last `pull`
-was cut off and that is gone now: its disk may have a part of the files. If you removed it, `pull --to DIR` makes it anew. When HEAD has no
-files either, a `sync` of one of these two does nothing: the folder isn't made, and nothing is recorded. `push` of a
+**A folder that is gone or empty.** A `sync` doesn't make a folder anew that was synced here before and is gone: its disk may only be
+away, and once it is back, what the new folder lacked would count as deleted. When HEAD has files there, the `sync` stops (exit 1, `--json`:
+`refused` is `folder-gone`), and no version is made and no folder, whether the folder had files when it was last synced or none. When HEAD
+has none, or the volume has no version yet, there is nothing to do (exit 0), and nothing is recorded. The same goes for a folder of which only
+an unfinished `pull` or `push` is known here. If the disk isn't mounted, mount it. If you removed the folder, `pull --to DIR` makes it anew with
+HEAD's files (for a folder of part of the volume, `pull PATH --to DIR`), and `sync DIR --delete-gone` removes the files it had from the volume
+(exit 4, nothing removed, when one of them changed there since). Which files were its can't be told when the version it last matched isn't known
+any more (`forget` removed it from the history, say), or its last `pull` was cut off: `--delete-gone` is refused then too, and so it is for one that
+had no files. `push` of a
 folder that isn't there always fails. One that is removed while it is read is refused, except when it was listed whole before that
 and every file could still be read: the version is complete then, and can be pushed.
 
@@ -263,7 +265,7 @@ folder was gone or empty, or was at HEAD's version, or with `--rev`. A folder of
 merges it with HEAD, or stops (exit 4) at a file or folder that wasn't finished. One of a sub-path is refused until it is pulled again. If
 the folder had files and HEAD has moved since it was last synced, files that were missing before still count as deleted: run the `pull`
 again before a `sync`. A `pull` that fails before it writes leaves the folder as it was, its missing files too. Neither `pull` nor `sync`
-makes a folder inside one of the same volume that is gone and had files, since that would make the gone one too (exit 1, `folder-gone`): pull
+makes a folder inside one of the same volume that was synced here and is gone, since that would make the gone one too (exit 1, `folder-gone`): pull
 into another place, or get that one back. While a pull writes there is no protection against other programs: don't change files in a folder
 that a pull is writing. It looks at each file just before it first writes to it: when that was saved since the pull compared it with the version, the pull leaves it
 as it is, ends with exit 1 and names it. A file that you save after that, while it is being written, can end as a mixture of both.

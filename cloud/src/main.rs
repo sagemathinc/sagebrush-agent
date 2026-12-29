@@ -2415,7 +2415,7 @@ fn note_head(c: &Conf, here: &MadeDir, then: &FolderState) -> bool {
 }
 
 /// Says that a folder's base isn't recorded, and why; the last word on it goes into --json ([`Out::put_last`]).
-fn say_unbased(why: Option<(String, NoBase)>, noted: bool) {
+fn say_unbased(why: Option<(String, NoBase)>, noted: bool, part: bool) {
     let last = why.map(|(base, why)| {
         let (class, why) = match why {
             NoBase::Passing(why) => ("unchecked", why),
@@ -2423,6 +2423,9 @@ fn say_unbased(why: Option<(String, NoBase)>, noted: bool) {
         };
         say_err(&if noted {
             format!("sb-cloud: warning: this folder's base {}: {why}; it is noted, and the next command here records it", short(&base))
+        } else if part {
+            // (one of a path isn't merged, nor pushed without a base: see `sparse_of`)
+            format!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so it can't be pushed or synced now, and the next command there says how to go on", short(&base))
         } else {
             format!("sb-cloud: warning: this folder's base {}: {why}; the folder records no base, so its next sync merges two-way", short(&base))
         });
@@ -2518,7 +2521,7 @@ fn set_state_as(c: &Conf, dir: &Path, here: Option<&MadeDir>, mut f: FolderState
     }
     let noted = unwritten && matches!(unbased, Some((_, NoBase::Passing(_))))
         && (says_so(c, dir, here, st.get(&key), &whole) || here.is_some_and(|here| note_head(c, here, &whole)));
-    say_unbased(unbased, noted);
+    say_unbased(unbased, noted, is_partial(&f));
     if noted {
         // (until that is recorded, this command goes by it too)
         SETTLED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, FolderState { state_version: STATE_VERSION, ..whole });
@@ -3350,8 +3353,8 @@ fn settle(s: &Session, dir: &Path, write: bool, anew: bool) -> Result<bool> {
             return Ok(true);
         }
         bail!("an earlier push of {} was stopped before it was recorded here, and whether HEAD and this folder have had its version {} since can't be told: \
-               {why}. Nothing was changed. Pull HEAD into a new folder (`sb-cloud pull{} --to NEW`), compare the two, copy there what only this one \
-               has, and go on in the new one",
+               {why}. Nothing was changed. Pull HEAD into a new folder (`sb-cloud pull{} --to NEW`), compare the two, copy there the files you \
+               changed or added here (one that differs in HEAD too: put both changes together by hand), and go on in the new one",
               dir.display(), short(&note.snapshot), note.then.prefix.as_ref().map(|p| format!(" {p}")).unwrap_or_default())
     };
     match had {
@@ -3788,7 +3791,8 @@ enum Why {
 
 /// The way on from a marked folder, one of the volume's path `prefix`.
 fn new_folder(prefix: Option<&str>) -> String {
-    format!("Pull into a new folder, on a disk that is all right (`sb-cloud pull{} --to NEW`), and copy there what only this one has.",
+    format!("Pull into a new folder, on a disk that is all right (`sb-cloud pull{} --to NEW`), and copy there the files you changed or added here, \
+             after a look at each.",
         prefix.map(|p| format!(" {p}")).unwrap_or_default())
 }
 
@@ -6044,6 +6048,8 @@ enum NoFiles {
     Gone { dir: PathBuf, from: Option<String> },
     /// The same, of one that records no version that it matched: what it had can't be told
     GoneNoBase(PathBuf),
+    /// The same, of one whose last pull was cut off ([`put_aside`]): what it had written is on a disk that isn't mounted, or was removed
+    GoneAside(PathBuf),
     /// A folder that was removed while a push read it
     Removed(PathBuf),
     /// An empty one, with --fail-on-empty
@@ -6059,7 +6065,7 @@ enum NoFiles {
 impl NoFiles {
     fn kind(&self) -> &'static str {
         match self {
-            NoFiles::Gone { .. } | NoFiles::GoneNoBase(_) | NoFiles::Removed(_) => "folder-gone",
+            NoFiles::Gone { .. } | NoFiles::GoneNoBase(_) | NoFiles::GoneAside(_) | NoFiles::Removed(_) => "folder-gone",
             NoFiles::Empty(_) | NoFiles::EmptyNoBase { .. } | NoFiles::EmptyNoted { .. } | NoFiles::Swapped(_) => "empty-folder",
         }
     }
@@ -6078,6 +6084,8 @@ impl std::fmt::Display for NoFiles {
                 matched isn't known any more (it was removed from the volume's history, say), so neither is which files were its: \
                 nothing was done. If its disk isn't mounted, mount it. To get the files back: `sb-cloud pull --to {0}`; then what \
                 isn't wanted can be deleted there, and the folder synced", d.display()),
+            NoFiles::GoneAside(d) => write!(f, "the last pull into {0} didn't finish, and {0} is gone now, and HEAD has files: nothing was done. If \
+                its disk isn't mounted, mount it. If you removed the folder, or to have it anew: `sb-cloud pull --to {0}`", d.display()),
             NoFiles::Removed(d) => write!(f, "{} was removed while it was read", d.display()),
             NoFiles::Empty(d) => write!(f, "{} is empty, and the version it would replace has files: nothing was committed \
                 (--fail-on-empty). Is its disk mounted?", d.display()),
@@ -6161,7 +6169,7 @@ fn check_empty(s: &Session, dir: &Path, over: Option<&str>, root: &str, read: Op
 /// (a push that couldn't be recorded took it out, say: [`lose_base`], or its first pull was cut off: [`put_aside`]), or of one that a push noted ([`Publishing`]) and that isn't this one.
 /// It would be recorded in that one's place, filled now or later, and the disk, once it is mounted again, would have the state of what
 /// was filled in there. So this refuses it, as [`gone`] does one that isn't there; true: HEAD has no files for it either, so there is
-/// nothing to do, and nothing is recorded. A note that can't be used refuses in any case. `base`: the version it is recorded with, `prefix`: a sub-path folder's place in the volume.
+/// nothing to do, and nothing is recorded. A note that can't be read refuses in any case. `base`: the version it is recorded with, `prefix`: a sub-path folder's place in the volume.
 fn check_place(s: &Session, dir: &Path, prefix: Option<&str>, base: Option<&str>, out: &mut Out) -> Result<bool> {
     if !fail_on_empty() || !is_empty(dir) {
         return Ok(false);
@@ -6219,7 +6227,11 @@ fn path_to_be(dir: &Path) -> Result<PathBuf> {
 /// What syncing `path`, a folder that isn't there, as an empty one would delete: files that it had when this machine last
 /// synced it, and that HEAD has. The refusal of it, or None (one that was never synced here, say, is made and pulled into).
 fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
-    let Some(f) = load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).cloned() else { return Ok(None) };
+    let Some(f) = load_state_checked(s.c)?.get(&path.to_string_lossy().to_string()).cloned() else {
+        // (made anew and recorded, it would have the state of the one with a part of the files once the disk is back: what that lacks would count as deleted)
+        let Some(head) = s.head()?.head.as_ref().filter(|_| is_aside(s.c, path)) else { return Ok(None) };
+        return Ok(with_trees!(s, r => has_entries(r, &head.snapshot, VOL)?).then(|| NoFiles::GoneAside(path.to_path_buf())));
+    };
     // (a sub-path's folder whose last pull didn't finish: that is said, not that its files are gone)
     sparse_of(s.c, path)?;
     let Some(head) = &s.head()?.head else { return Ok(None) };
@@ -6227,6 +6239,11 @@ fn gone(s: &Session, path: &Path) -> Result<Option<NoFiles>> {
     let deletes = with_trees!(s, r => has_entries(r, &head.snapshot, &root)?) && had_files(s, &f)?;
     let no_base = f.prefix.is_none() && f.base.is_empty();
     Ok(deletes.then(|| if no_base { NoFiles::GoneNoBase(path.to_path_buf()) } else { NoFiles::Gone { dir: path.to_path_buf(), from: f.prefix } }))
+}
+
+/// Whether the entry of `dir`, a folder of the whole volume, names no version that it matched, or is one that a pull has set aside.
+fn without_base(c: &Conf, dir: &Path) -> Result<bool> {
+    Ok(is_aside(c, dir) || load_state_checked(c)?.get(&*dir.to_string_lossy()).is_some_and(|f| f.prefix.is_none() && f.base.is_empty()))
 }
 
 /// Whether the version that a folder with state `f` last matched has files for it (one that can't be read is taken to).
@@ -6279,8 +6296,11 @@ fn sparse_of(c: &Conf, dir: &Path) -> Result<Option<(String, String)>> {
             let p = p.map(|p| format!("/{p}")).unwrap_or_else(|| "a sub-path".into());
             bail!(
                 "{} holds only {p} of the volume, and its pull didn't finish (or a CLI before this one changed its \
-                 state), so nothing shows what it last matched. Pull it again: `sb-cloud pull {} --to {}`.",
-                dir.display(), p.trim_start_matches('/'), dir.display()
+                 state), so nothing shows what it last matched. If you changed nothing in it since, pull it again: `sb-cloud pull {1} \
+                 --to {0}`. That puts HEAD's files over those that differ, so if you did change something, pull into a new folder \
+                 (`sb-cloud pull {1} --to NEW`), compare the two, copy there the files you changed or added here (one that \
+                 differs in HEAD too: put both changes together by hand), and go on in the new one",
+                dir.display(), p.trim_start_matches('/')
             )
         }
     }
@@ -7431,7 +7451,7 @@ fn replaced(c: &Conf, here: &MadeDir, rel: &str, before: Option<&FolderState>) -
 fn none_gone_above(s: &Session, path: &Path) -> Result<()> {
     for dir in path.ancestors().skip(1).take_while(|dir| !dir.exists()) {
         // (with a damaged state only a plan of the whole volume gets further than this)
-        if folder_state(s.c, dir).is_none() {
+        if folder_state(s.c, dir).is_none() && !is_aside(s.c, dir) {
             continue;
         }
         if let Some(gone) = gone(s, dir)? {
@@ -8052,8 +8072,15 @@ fn sync(s: &Session, dir: &Path, plan: bool, hash: bool, delete_gone: bool, out:
     let gone = gone(s, &path)?;
     let deletes = gone.is_some();
     // (--delete-gone removes what the folder had: not known, for one that records no version)
-    if let Some(gone) = gone.filter(|g| !delete_gone || matches!(g, NoFiles::GoneNoBase(_))) {
+    if let Some(gone) = gone.filter(|g| !delete_gone || matches!(g, NoFiles::GoneNoBase(_) | NoFiles::GoneAside(_))) {
         return Err(gone.into());
+    }
+    // (HEAD has no files either: one made here would be recorded in the place of the one that is away, as in `check_place`)
+    if let (false, Some(head), true) = (deletes, &head, without_base(s.c, &path)?) {
+        out.say(format!("{} is gone, and HEAD {} (generation {}) has no files: nothing to do", path.display(), short(&head.snapshot), head.generation));
+        out.put("head", head);
+        out.put("unchanged", true);
+        return Ok(Ok(()));
     }
     none_gone_above(s, &path)?;
     none_marks_any(s.c, &path)?;
